@@ -540,23 +540,25 @@ impl Invocation {
                     .map_err(|error| tool_error(&error))
             }
             BuiltinTool::FsSearch => {
-                let workspace = Arc::clone(self.workspace()?);
+                let workspace = self.workspace()?;
                 let mut search: Search = parse(args)?;
                 search.path = search.path.filter(|path| !path.is_empty());
+                let reader = workspace.reader().await;
                 let references = self.references.clone();
-                self.blocking(move || workspace.search(&search, &references))
+                self.blocking(move || reader.search(&search, &references))
                     .await?
             }
             BuiltinTool::FsList | BuiltinTool::FsRead => {
-                let workspace = Arc::clone(self.workspace()?);
+                let workspace = self.workspace()?;
                 let args: FsArgs = parse(args)?;
+                let reader = workspace.reader().await;
                 let references = self.references.clone();
                 self.blocking(move || match tool {
-                    BuiltinTool::FsList => workspace.list(&args.path),
+                    BuiltinTool::FsList => reader.list(&args.path),
                     _ if args.view == View::Evidence => {
-                        workspace.read_evidence(&args.path, args.start, &references)
+                        reader.read_evidence(&args.path, args.start, &references)
                     }
-                    _ => workspace.read(&args.path, args.start),
+                    _ => reader.read(&args.path, args.start),
                 })
                 .await?
             }
@@ -663,33 +665,24 @@ impl Invocation {
         let (original, stored) = self.original(&request.card, &request.path).await?;
         let workspace = self.workspace()?;
         let writer = workspace.writer().await;
-        let ((target, staged), writer) = {
+        let prepared = {
             let destination = request.destination.clone();
             self.blocking(move || writer.begin_download(&destination, stored.size))
                 .await??
         };
-        let writer = Arc::new(writer);
-        self.evidence
-            .stage(&stored, None, &staged, writer.staging())
+        let staged = prepared
+            .transfer(&self.evidence, &stored)
             .await
             .map_err(blocked)?;
         let placed = DownloadedArtifact {
-            path: request.destination.clone(),
+            path: request.destination,
             card: original.card.clone(),
             artifact_path: original.path.clone(),
             size_bytes: stored.size,
             sha256: stored.sha256,
         };
-        self.blocking(move || {
-            writer.place_download(
-                staged,
-                &target,
-                &request.destination,
-                stored.sha256,
-                original,
-            )
-        })
-        .await??;
+        self.blocking(move || staged.place_download(stored.sha256, original))
+            .await??;
         to_value(Ok(placed))
     }
 
@@ -736,15 +729,16 @@ impl Invocation {
                 (loaded, file.sha256, None, format, Some(file), false)
             }
             ArtifactSource::Workspace { path } => {
-                let workspace = Arc::clone(self.workspace()?);
+                let workspace = self.workspace()?;
                 let OpenedFile {
                     bytes,
                     charge,
                     format,
                     slot,
                 } = {
+                    let reader = workspace.reader().await;
                     let path = path.clone();
-                    self.blocking(move || workspace.opened(&path)).await??
+                    self.blocking(move || reader.opened(&path)).await??
                 };
                 let sha256 = Sha256Hex::digest(&bytes);
                 let pinned = slot.is_some();

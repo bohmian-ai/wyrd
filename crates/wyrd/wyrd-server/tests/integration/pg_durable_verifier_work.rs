@@ -1681,10 +1681,12 @@ async fn publication_mounts_preserve_status_and_lineage() {
         ),
     ]);
     let workspaces = workspaces(limits);
-    let mounted = workspaces
-        .open(&files, &evidence)
-        .await
-        .expect("the publications mount");
+    let mounted = Arc::new(
+        workspaces
+            .open(&files, &evidence)
+            .await
+            .expect("the publications mount"),
+    );
     let inputs = mounted.inputs_dir();
     let text = |relative: &str| {
         std::fs::read_to_string(inputs.join(relative))
@@ -1740,7 +1742,11 @@ async fn publication_mounts_preserve_status_and_lineage() {
         json!({"status": "skipped", "reason": "when `inputs.answer.go` was false", "speculation": "none", "invocations": [], "entries": []})
     );
 
-    let listed = mounted.list("/inputs").expect("the inputs list");
+    let listed = mounted
+        .reader()
+        .await
+        .list("/inputs")
+        .expect("the inputs list");
     let sources: BTreeMap<&str, &Value> = listed["files"]
         .as_array()
         .expect("files")
@@ -2389,28 +2395,36 @@ async fn agent_publications_reach_a_recovered_consumer() {
         attempts(&leased.accepted().await),
         [("draft".to_owned(), 1), ("consume".to_owned(), 1)]
     );
-    let mounted = workspaces(limits)
-        .open(
-            &BTreeMap::from([(
-                "/inputs/report.md".to_owned(),
-                CallInput {
-                    value: CallValue::Publication {
-                        producer,
-                        name: PublicationName::new("report").expect("name"),
+    let mounted = Arc::new(
+        workspaces(limits)
+            .open(
+                &BTreeMap::from([(
+                    "/inputs/report.md".to_owned(),
+                    CallInput {
+                        value: CallValue::Publication {
+                            producer,
+                            name: PublicationName::new("report").expect("name"),
+                        },
+                        sources: BTreeSet::from([SlotName::new("x").expect("slot")]),
                     },
-                    sources: BTreeSet::from([SlotName::new("x").expect("slot")]),
-                },
-            )]),
-            &evidence,
-        )
-        .await
-        .expect("the accepted file mounts from its descriptor");
+                )]),
+                &evidence,
+            )
+            .await
+            .expect("the accepted file mounts from its descriptor"),
+    );
     assert_eq!(
         std::fs::read(mounted.inputs_dir().join("report.md")).expect("mounted"),
         KEPT
     );
-    let read = serde_json::to_vec(&mounted.read("/inputs/report.md", 0).expect("reads"))
-        .expect("the read serializes");
+    let read = serde_json::to_vec(
+        &mounted
+            .reader()
+            .await
+            .read("/inputs/report.md", 0)
+            .expect("reads"),
+    )
+    .expect("the read serializes");
     let consumed = &outcome.steps[1].tool_calls[0];
     assert_eq!(
         (

@@ -446,20 +446,24 @@ async fn artifact_evidence_and_code_reach_every_consumer() {
         "only the lines the pinned file has, and text it holds once, are accepted: {reasons:?}"
     );
 
-    let workspace = workspaces(HostedLimits::default())
-        .open(
-            &BTreeMap::from([(
-                "/inputs/notes.txt".to_owned(),
-                CallInput {
-                    value: CallValue::Evidence(declaration),
-                    sources: BTreeSet::from([notes()]),
-                },
-            )]),
-            &evidence,
-        )
-        .await
-        .expect("the workspace opens");
+    let workspace = Arc::new(
+        workspaces(HostedLimits::default())
+            .open(
+                &BTreeMap::from([(
+                    "/inputs/notes.txt".to_owned(),
+                    CallInput {
+                        value: CallValue::Evidence(declaration),
+                        sources: BTreeSet::from([notes()]),
+                    },
+                )]),
+                &evidence,
+            )
+            .await
+            .expect("the workspace opens"),
+    );
     let read = workspace
+        .reader()
+        .await
         .read("/inputs/notes.txt", 0)
         .expect("the file mounts");
     assert_eq!(read["sources"], json!(["notes"]), "{read}");
@@ -864,21 +868,24 @@ async fn evidence_metadata_is_resolved_once() {
         value: CallValue::Evidence(value),
         sources: BTreeSet::from([slot.clone()]),
     };
-    let workspace = workspaces(HostedLimits::default())
-        .open(
-            &BTreeMap::from([
-                ("/inputs/doc.json".to_owned(), mounted(file.clone(), &doc)),
-                (
-                    "/inputs/notes.txt".to_owned(),
-                    mounted(registered.file("notes.txt"), &notes()),
-                ),
-            ]),
-            &evidence,
-        )
-        .await
-        .expect("the workspace opens");
+    let workspace = Arc::new(
+        workspaces(HostedLimits::default())
+            .open(
+                &BTreeMap::from([
+                    ("/inputs/doc.json".to_owned(), mounted(file.clone(), &doc)),
+                    (
+                        "/inputs/notes.txt".to_owned(),
+                        mounted(registered.file("notes.txt"), &notes()),
+                    ),
+                ]),
+                &evidence,
+            )
+            .await
+            .expect("the workspace opens"),
+    );
+    let reader = workspace.reader().await;
     for path in ["/inputs/doc.json", "/inputs/notes.txt"] {
-        workspace.read(path, 0).expect("the input mounts");
+        reader.read(path, 0).expect("the input mounts");
     }
 
     let after = server

@@ -315,12 +315,12 @@ sqlparser = { git = "https://github.com/bohmian-ai/datafusion-sqlparser-rs", rev
 # worker without the ty/ruff type checker, and worker hosts report memory in a
 # `MemorySample` event that the pool reads outside turns, including from idle
 # workers. Every Monty crate comes from this rev so the graph holds one copy.
-monty = { git = "https://github.com/bohmian-ai/monty", rev = "e54ecafaad8323d88ded7ca2a73ede62d30cf441" }
-monty-fs = { git = "https://github.com/bohmian-ai/monty", rev = "e54ecafaad8323d88ded7ca2a73ede62d30cf441" }
-monty-macros = { git = "https://github.com/bohmian-ai/monty", rev = "e54ecafaad8323d88ded7ca2a73ede62d30cf441" }
-monty-pool = { git = "https://github.com/bohmian-ai/monty", rev = "e54ecafaad8323d88ded7ca2a73ede62d30cf441" }
-monty-proto = { git = "https://github.com/bohmian-ai/monty", rev = "e54ecafaad8323d88ded7ca2a73ede62d30cf441" }
-monty-types = { git = "https://github.com/bohmian-ai/monty", rev = "e54ecafaad8323d88ded7ca2a73ede62d30cf441" }
+monty = { git = "https://github.com/bohmian-ai/monty", rev = "57ed76db99f3961c099a43568336a35362694250" }
+monty-fs = { git = "https://github.com/bohmian-ai/monty", rev = "57ed76db99f3961c099a43568336a35362694250" }
+monty-macros = { git = "https://github.com/bohmian-ai/monty", rev = "57ed76db99f3961c099a43568336a35362694250" }
+monty-pool = { git = "https://github.com/bohmian-ai/monty", rev = "57ed76db99f3961c099a43568336a35362694250" }
+monty-proto = { git = "https://github.com/bohmian-ai/monty", rev = "57ed76db99f3961c099a43568336a35362694250" }
+monty-types = { git = "https://github.com/bohmian-ai/monty", rev = "57ed76db99f3961c099a43568336a35362694250" }
 # Every DataFusion crate the graph resolves comes from one immutable revision of
 # the Wyrd DataFusion fork, so no registry copy sits beside a fork copy.
 datafusion = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4" }

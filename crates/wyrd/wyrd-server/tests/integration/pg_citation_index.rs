@@ -1288,7 +1288,7 @@ async fn index_work_is_per_document_at_one_and_fifty_citations() {
         tokio::join!(pool.open(&mounts, &evidence), pool.open(&mounts, &evidence))
     }))
     .await;
-    let workspace = first.expect("the workspace opens");
+    let workspace = Arc::new(first.expect("the workspace opens"));
     drop(second.expect("the concurrent workspace opens"));
     assert_eq!(
         staging.gets, 1,
@@ -1315,13 +1315,15 @@ async fn index_work_is_per_document_at_one_and_fifty_citations() {
     }
     drop(pressure);
     assert_eq!(memory.used(), original.len() as u64, "one shared source");
+    let reader = workspace.reader().await;
+    drop(workspace);
     let (found, cost) = measured(
         &files,
         capture,
         &metrics,
         &index,
         blocking(move || {
-            workspace.search(
+            reader.search(
                 &Search {
                     query: "rule".to_owned(),
                     path: Some("/inputs/policy.txt".to_owned()),
@@ -1436,7 +1438,7 @@ async fn search_mount_costs(
             ("/inputs/docs", counts(0, 1, 0), 1, 0),
             ("/inputs", counts(1, 1, 0), 2, 1),
         ] {
-            let workspace = Arc::clone(&workspace);
+            let reader = workspace.reader().await;
             let ((result, references), cost) = measured(
                 files,
                 capture,
@@ -1444,7 +1446,7 @@ async fn search_mount_costs(
                 &index,
                 blocking(move || {
                     let references = EvidenceReferences::new();
-                    let result = workspace.search(
+                    let result = reader.search(
                         &Search {
                             query: "refund".to_owned(),
                             path: Some(directory.to_owned()),
@@ -1782,12 +1784,14 @@ async fn index_failures_are_retryable_and_never_reject_a_citation() {
             .await
             .expect("the workspace opens"),
     );
-    let view = |workspace: Arc<Workspace>| {
+    let view = |workspace: Arc<Workspace>| async move {
+        let reader = workspace.reader().await;
         blocking(move || {
-            workspace
+            reader
                 .read_evidence("/inputs/policy.pdf", 0, &EvidenceReferences::new())
                 .map(|_| ())
         })
+        .await
     };
     let viewed = view(Arc::clone(&workspace)).await;
     assert!(
@@ -2017,18 +2021,21 @@ async fn a_validator_waits_for_the_evidence_views_outstanding_build() {
     let evidence = files
         .reader(tenant, HostedLimits::default(), &index, &slots)
         .await;
-    let workspace = workspaces(HostedLimits::default())
-        .open(&mounted_policy(&slots), &evidence)
-        .await
-        .expect("the workspace opens");
+    let workspace = Arc::new(
+        workspaces(HostedLimits::default())
+            .open(&mounted_policy(&slots), &evidence)
+            .await
+            .expect("the workspace opens"),
+    );
     let held = Arc::new(ReadStall::default());
     files
         .probe
         .arm_put(&index_prefix(tenant), PutFault::Stall(Arc::clone(&held)));
     let references = Arc::new(EvidenceReferences::new());
+    let reader = workspace.reader().await;
     let viewer = tokio::spawn(blocking({
         let references = Arc::clone(&references);
-        move || workspace.read_evidence("/inputs/policy.pdf", 0, &references)
+        move || reader.read_evidence("/inputs/policy.pdf", 0, &references)
     }));
     held.wait_until_reached().await;
     let validator = tokio::spawn({
@@ -2267,27 +2274,29 @@ async fn reloaded_outputs_validate_the_locations_and_quotes_they_showed() {
         let evidence = files
             .reader(tenant, HostedLimits::default(), index, &slots)
             .await;
-        let workspace = workspaces(HostedLimits::default())
-            .open(&mounts, &evidence)
-            .await
-            .expect("the workspace opens");
+        let workspace = Arc::new(
+            workspaces(HostedLimits::default())
+                .open(&mounts, &evidence)
+                .await
+                .expect("the workspace opens"),
+        );
         let references = Arc::new(EvidenceReferences::new());
         let paths: Vec<String> = mounts.keys().cloned().collect();
         let views = {
             let references = Arc::clone(&references);
+            let reader = workspace.reader().await;
             blocking(move || {
-                let views: Vec<Value> = paths
+                paths
                     .iter()
                     .map(|path| {
-                        workspace
+                        reader
                             .read_evidence(path, 0, &references)
                             .unwrap_or_else(|error| panic!("{path}: {error:?}"))
                     })
-                    .collect();
-                (views, workspace)
+                    .collect::<Vec<Value>>()
             })
         };
-        let (views, workspace) = views.await;
+        let views = views.await;
         let mut cases: Vec<(Citation, Option<&str>)> = Vec::new();
         for view in &views {
             for unit in view["units"].as_array().expect("units") {
@@ -2418,10 +2427,11 @@ async fn reloaded_outputs_validate_the_locations_and_quotes_they_showed() {
         }
         shown.push(units);
 
+        let reader = workspace.reader().await;
         let plain = blocking(move || {
             (
-                workspace.read("/inputs/notes.txt", 0),
-                workspace
+                reader.read("/inputs/notes.txt", 0),
+                reader
                     .read("/inputs/memo.docx", 0)
                     .map(|_| ())
                     .map_err(|error| format!("{error:?}")),

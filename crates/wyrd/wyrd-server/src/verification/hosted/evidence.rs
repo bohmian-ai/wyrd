@@ -448,42 +448,94 @@ impl TenantEvidence {
         dest: &Path,
         staging: Staging,
     ) -> Result<(), BlockError> {
+        let path = dest.to_owned();
+        let custody = staging.clone();
+        #[cfg(test)]
+        let before_write = self.before_write.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let file = std::fs::File::create_new(path).map_err(stage_failed)?;
+            Ok::<_, BlockError>(StagingFile {
+                file,
+                _staging: custody,
+                #[cfg(test)]
+                before_write,
+            })
+        })
+        .await
+        .map_err(|error| BlockError::Retryable {
+            reason: format!("the evidence file open stopped: {error}"),
+        })??;
+        self.stage_into(file, out, sniff.map(|format| (dest, staging, format)))
+            .await
+    }
+
+    /// Stage an authorized Artifact download directly into an already-opened
+    /// staging descriptor owned alongside `staging`, avoiding a second create.
+    ///
+    /// # Errors
+    /// Returns [`Self::stage`]'s errors.
+    #[tracing::instrument(
+        level = "debug",
+        name = "verification.workspace.stage",
+        skip_all,
+        fields(bytes = file.size, chunks = tracing::field::Empty)
+    )]
+    pub(super) async fn stage_download(
+        &self,
+        file: &StoredFile,
+        out: std::fs::File,
+        staging: Staging,
+    ) -> Result<(), BlockError> {
+        self.stage_into(
+            file,
+            StagingFile {
+                file: out,
+                _staging: staging,
+                #[cfg(test)]
+                before_write: self.before_write.clone(),
+            },
+            None,
+        )
+        .await
+    }
+
+    /// Shared implementation of [`Self::stage`] and [`Self::stage_download`].
+    ///
+    /// # Errors
+    /// Returns [`Self::stage`]'s errors.
+    async fn stage_into(
+        &self,
+        file: &StoredFile,
+        out: StagingFile,
+        sniff_target: Option<(&Path, Staging, MediaFormat)>,
+    ) -> Result<(), BlockError> {
         if file.size > self.limits.file_max_bytes {
             return Err(terminal("the file exceeds the input file limit"));
         }
-        let open = async || {
-            let out = tokio::fs::File::create_new(dest)
-                .await
-                .map_err(stage_failed)?;
-            Ok::<_, BlockError>(StagingFile {
-                file: out.into_std().await,
-                _staging: staging.clone(),
-                #[cfg(test)]
-                before_write: self.before_write.clone(),
-            })
-        };
         if let Some(cell) = self.source_cell(file) {
-            let mut staged = false;
+            let mut output = Some(out);
+
             let source = cell
                 .get_or_try_init(|| async {
-                    let out = open().await.map_err(Some)?;
+                    let out = output.take().expect("initializer owns the file");
                     let mut retained = self.buffer(file).ok();
                     self.download(file, Destination::Scratch(out, &mut retained))
                         .await
                         .map_err(Some)?;
-                    staged = true;
+
                     // A complete scratch file can outlive a refused cache
                     // allocation. Leave the cell empty so a later read can retry.
                     retained.map(Arc::new).ok_or(None)
                 })
                 .await;
-            match source {
-                Ok(loaded) if !staged => {
+            match (source, output) {
+                (Ok(loaded), Some(mut out)) => {
                     // Tokio's file writer would copy into a second buffer.
                     // Keep the original and its charge on the blocking worker
                     // through the write, even if the caller is cancelled.
                     let loaded = Arc::clone(loaded);
-                    let mut out = open().await?;
+                    let sniff = sniff_target.as_ref().map(|(_, _, format)| *format);
+
                     return tokio::task::spawn_blocking(move || {
                         if let Some(format) = sniff {
                             loaded.check_format(format)?;
@@ -495,20 +547,21 @@ impl TenantEvidence {
                         reason: format!("the cached evidence write stopped: {error}"),
                     })?;
                 }
-                Err(Some(error)) => return Err(error),
-                Ok(_) | Err(None) => {}
+                (Err(Some(error)), _) => return Err(error),
+                (Ok(_) | Err(None), _) => {}
             }
         } else {
-            self.download(file, Destination::Scratch(open().await?, &mut None))
+            self.download(file, Destination::Scratch(out, &mut None))
                 .await?;
         }
-        let Some(format) = sniff else {
+        let Some((staged, staging, format)) = sniff_target else {
             return Ok(());
         };
-        let staged = dest.to_owned();
+        let staged = staged.to_owned();
         let sniffed = tokio::task::spawn_blocking(move || {
             let _staging = staging;
-            std::fs::File::open(staged).map(|staged| sniffs_as(staged, format))
+            let file = std::fs::File::open(staged)?;
+            Ok::<_, std::io::Error>(sniffs_as(file, format))
         })
         .await
         .map_err(|error| BlockError::Retryable {
@@ -1497,6 +1550,119 @@ mod pg_tests {
             assert_eq!(process.scratch().used(), 0);
             let retry = pool.open(&files, &evidence).await.expect("retry");
             assert_eq!(std::fs::read(retry.inputs_dir().join("doc.txt")).expect("retry bytes"), bytes);
+        });
+    }
+
+    /// Rejecting a downloaded file's digest keeps the workspace writer turn
+    /// and scratch charge held until the staged temporary file is unlinked,
+    /// then allows a retry to succeed with exact bytes.
+    ///
+    /// # Panics
+    /// Panics on premature unlock, early charge reduction, partial destination,
+    /// or failed retry.
+    #[test]
+    fn download_digest_rejection_keeps_writer_locked_until_cleanup_completes() {
+        use futures_util::FutureExt as _;
+
+        wyrd_runtime::runtime().block_on(async {
+            let bytes = b"downloaded artifact payload".to_vec();
+            let size = bytes.len() as u64;
+            let good_digest = Sha256Hex::digest(&bytes);
+            let bad_digest = Sha256Hex::digest(b"different bytes");
+            let process = ProcessResources::new(std::num::NonZeroUsize::MIN, size * 4, size * 2);
+            let limits = HostedLimits::default();
+            let root = tempfile::tempdir().expect("scratch root");
+            let pool = Workspaces::new(limits, &process, root.path().to_owned());
+            let evidence = TenantEvidence::new(
+                test_state().await,
+                test_caller([]),
+                limits,
+                process.memory().clone(),
+                CitationIndex::unbounded(),
+            );
+            let object = tenant_path::evidence(evidence.tenant(), &good_digest, &UploadId::new());
+            evidence
+                .state
+                .storage
+                .put_object(&object, bytes.clone(), ObjectDetail::default())
+                .await
+                .expect("store object");
+
+            let workspace = Arc::new(
+                pool.open(&BTreeMap::new(), &evidence)
+                    .await
+                    .expect("empty workspace"),
+            );
+            let bad_file = StoredFile {
+                object: object.clone(),
+                size,
+                sha256: bad_digest,
+                format: None,
+                listed: None,
+            };
+            let prepared = workspace
+                .writer()
+                .await
+                .begin_download("/work/item.bin", size)
+                .expect("admitted");
+            assert_eq!(process.scratch().used(), size);
+
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            workspace.set_before_stage_cleanup(Box::new(move |_| {
+                entered_tx.send(()).expect("test awaits cleanup");
+                release_rx.recv().expect("test releases cleanup");
+            }));
+            let result = prepared.transfer(&evidence, &bad_file).await;
+            assert!(matches!(result, Err(BlockError::Terminal { ref reason }) if reason.contains("digest")), "expected digest rejection");
+            entered_rx.await.expect("cleanup paused before unlink");
+
+            let mut waiting = Box::pin(workspace.writer());
+            assert!(
+                waiting.as_mut().now_or_never().is_none(),
+                "queued writer cannot enter before staged download is unlinked"
+            );
+            assert_eq!(
+                process.scratch().used(),
+                size,
+                "scratch charge stays held while staged bytes remain on disk"
+            );
+            assert!(
+                !workspace.work_dir().join("item.bin").exists(),
+                "rejected download never publishes destination"
+            );
+
+            release_tx.send(()).expect("release cleanup");
+
+
+
+            let retry_writer = waiting.await;
+            assert_eq!(process.scratch().used(), 0, "confirmed unlink returns scratch");
+            let good_file = StoredFile {
+                object,
+                size,
+                sha256: good_digest,
+                format: None,
+                listed: None,
+            };
+            let prepared = retry_writer
+                .begin_download("/work/item.bin", size)
+                .expect("retry admitted");
+            let staged = prepared.transfer(&evidence, &good_file).await.expect("verified download");
+            let original: wyrd_spec::registry::ArtifactFileRef = serde_json::from_value(
+                serde_json::json!({
+                    "card": {"kind": "Artifact", "name": "outputs", "version": "1.0.0"},
+                    "path": "item.bin",
+                }),
+            )
+            .expect("original");
+            staged.place_download(good_digest, original)
+                .expect("retry places");
+            assert_eq!(
+                std::fs::read(workspace.work_dir().join("item.bin")).expect("placed bytes"),
+                bytes
+            );
+            assert_eq!(process.scratch().used(), size);
         });
     }
 }

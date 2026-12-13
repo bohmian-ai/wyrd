@@ -28,8 +28,8 @@ use futures_util::StreamExt as _;
 use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
 use monty_pool::{
-    MountSpec, Pool, PoolConfig, PoolError, ReplConfig, ResumeValue, TurnEvent, WorkerMemory,
-    on_print_sync,
+    MountAccess, MountSpec, Pool, PoolConfig, PoolError, ReplConfig, ResumeValue, TurnEvent,
+    WorkerMemory, on_print_sync,
 };
 use monty_types::unstable::{self, MontyNode};
 use monty_types::{
@@ -58,7 +58,7 @@ use wyrd_spec::verification::execution::{CallProvenance, Verdict};
 
 use super::HostedLimits;
 use super::evidence::TenantEvidence;
-use super::workspace::{Workspace, WriteRefusal};
+use super::workspace::{Workspace, WorkspaceReader, WorkspaceWriter, WriteRefusal};
 use crate::app::metrics::{
     VERIFICATION_HOSTED_BYTES, VERIFICATION_HOSTED_OPERATIONS, VERIFICATION_HOSTED_REFUSALS_TOTAL,
     VERIFICATION_HOSTED_WAIT_SECONDS, VERIFICATION_PYTHON_WORKER_EVENTS_TOTAL,
@@ -111,6 +111,11 @@ pub struct Sandbox {
     /// so a test holding it keeps operations counted as waiting.
     #[cfg(feature = "test-support")]
     admission_gate: Arc<tokio::sync::Semaphore>,
+    /// One-shot callback invoked inside Monty's blocking mount job right
+    /// before host filesystem IO, taken out of the mutex before running so no
+    /// lock is held while blocked.
+    #[cfg(feature = "test-support")]
+    mount_entry: Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>,
 }
 
 impl Sandbox {
@@ -172,6 +177,8 @@ impl Sandbox {
             limits,
             #[cfg(feature = "test-support")]
             admission_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            #[cfg(feature = "test-support")]
+            mount_entry: Mutex::new(None),
         })
     }
 
@@ -234,6 +241,29 @@ impl Sandbox {
     #[cfg(feature = "test-support")]
     pub fn hold_admission_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
         super::hold_all(&self.admission_gate)
+    }
+
+    /// Install a one-shot callback invoked inside the next Monty blocking
+    /// mount job immediately before host filesystem I/O.
+    ///
+    /// The callback is removed from the mutex before it runs, so a test
+    /// barrier never blocks while holding any lock.
+    #[cfg(feature = "test-support")]
+    pub fn pause_next_mount_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .mount_entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    /// Take any installed one-shot mount entry callback before handing it to
+    /// Monty's blocking mount job.
+    #[cfg(feature = "test-support")]
+    fn take_mount_entry_for_test(&self) -> Option<Box<dyn FnOnce() + Send + 'static>> {
+        self.mount_entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// Report one worker committing more memory than the process ceiling
@@ -405,10 +435,13 @@ impl Sandbox {
     /// and [`BlockError::Terminal`] for a Python error (including memory
     /// exhaustion), a crashed or killed worker, or a timeout while running.
     ///
-    /// With `workspace`, each Python file write waits for
-    /// [`Workspace::writer`] and is refused with `OSError` when
-    /// [`super::workspace::WorkspaceWriter::admit_write`] refuses it; the caller must not hold
-    /// the writer itself. With `bridge`, the program can
+    /// With `workspace`, each mounted Python read acquires [`Workspace::reader`]
+    /// and each mounted mutation acquires [`Workspace::writer`], admitting
+    /// payload growth through [`WorkspaceWriter::admit_write`] and refusing
+    /// `/work` limit breaches with `OSError`, process scratch exhaustion with
+    /// [`BlockError::Busy`], and disk measurement failures with
+    /// [`BlockError::Retryable`]; the caller must not hold workspace access
+    /// itself. With `bridge`, the program can
     /// `await call_tool(name, arguments)`; its calls run while the program
     /// is suspended, and a stopped session ends it.
     ///
@@ -560,90 +593,56 @@ impl Sandbox {
                         loop {
                             event = match event {
                                 TurnEvent::Complete(value) => return Ok(Some(value)),
-                                TurnEvent::OsCall {
-                                    function_name,
-                                    args,
-                                    ..
-                                } => {
-                                    let writing = workspace.zip(written(&function_name, &args));
-                                    let _writer = match writing {
-                                        Some((workspace, bytes)) => {
-                                            let writer = drive(
-                                                workspace.writer(),
-                                                &mut calls,
-                                                &mut answered,
-                                            )
-                                            .await;
-                                            let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-                                            let admitted = drive(
-                                                tokio::task::spawn_blocking(move || {
-                                                    writer.admit_write(bytes)
+                                TurnEvent::OsCall { .. } => {
+                                    let access = checkout.pending_mount_access();
+                                    let owner = drive(
+                                        MountOwner::acquire(workspace, access),
+                                        &mut calls,
+                                        &mut answered,
+                                    )
+                                    .await;
+                                    let reply = match owner {
+                                        Ok(Some(owner)) => {
+                                            #[cfg(feature = "test-support")]
+                                            let hook = self.take_mount_entry_for_test();
+                                            drive(
+                                                checkout.service_mounts_with(move || {
+                                                    #[cfg(feature = "test-support")]
+                                                    if let Some(hook) = hook {
+                                                        hook();
+                                                    }
+                                                    owner
                                                 }),
                                                 &mut calls,
                                                 &mut answered,
                                             )
-                                            .await
-                                            .map_err(|error| {
-                                                PoolError::Protocol(error.to_string().into())
-                                            })?;
-                                            match admitted {
-                                                Ok(writer) => Some(writer),
-                                                Err(WriteRefusal::Scratch) => {
-                                                    stopped = Some(busy(
-                                                        WriteRefusal::Scratch.to_string(),
-                                                    ));
-                                                    return Ok(None);
-                                                }
-                                                Err(refusal) => {
-                                                    event = run_turn(
-                                                        self.workloads.lanes(),
-                                                        context,
-                                                        envelopes,
-                                                        Box::pin(checkout.resume(
-                                                            ResumeValue::Error(
-                                                                MontyException::new(
-                                                                    ExcType::OSError,
-                                                                    Some(refusal.to_string()),
-                                                                ),
-                                                            ),
-                                                            &mut on_print,
-                                                        )),
-                                                        &mut calls,
-                                                        &mut answered,
-                                                    )
-                                                    .await?;
-                                                    continue;
-                                                }
-                                            }
+                                            .await?
+                                            .unwrap_or(ResumeValue::NotHandled)
                                         }
-                                        None => None,
+                                        Ok(None) => ResumeValue::NotHandled,
+                                        Err(WriteRefusal::Limit) => {
+                                            ResumeValue::Error(MontyException::new(
+                                                ExcType::OSError,
+                                                Some(WriteRefusal::Limit.to_string()),
+                                            ))
+                                        }
+                                        Err(refusal) => {
+                                            stopped = Some(match refusal {
+                                                WriteRefusal::Scratch => busy(refusal.to_string()),
+                                                _ => retryable(refusal.to_string()),
+                                            });
+                                            return Ok(None);
+                                        }
                                     };
-                                    let mounted = run_turn(
+                                    run_turn(
                                         self.workloads.lanes(),
                                         context,
                                         envelopes,
-                                        Box::pin(checkout.resume_from_mounts(&mut on_print)),
+                                        Box::pin(checkout.resume_serviced(reply, &mut on_print)),
                                         &mut calls,
                                         &mut answered,
                                     )
-                                    .await?;
-                                    match mounted {
-                                        Some(event) => event,
-                                        None => {
-                                            run_turn(
-                                                self.workloads.lanes(),
-                                                context,
-                                                envelopes,
-                                                Box::pin(checkout.resume(
-                                                    ResumeValue::NotHandled,
-                                                    &mut on_print,
-                                                )),
-                                                &mut calls,
-                                                &mut answered,
-                                            )
-                                            .await?
-                                        }
-                                    }
+                                    .await?
                                 }
                                 TurnEvent::NameLookup {
                                     name,
@@ -1094,20 +1093,51 @@ fn refused(reason: &'static str, waited: Instant, message: &str) -> BlockError {
     busy(message.to_owned())
 }
 
-/// The bytes a Python file-write OS call adds, or `None` for every other
-/// call. Only these four calls carry data; `open()` and the rest add none.
-fn written(function_name: &str, args: &CallArgs) -> Option<usize> {
-    if !matches!(
-        function_name,
-        "Path.write_text" | "Path.append_text" | "Path.write_bytes" | "Path.append_bytes"
-    ) {
-        return None;
+/// Workspace access moved into one Monty blocking mount job until host
+/// filesystem I/O exits, never retained in the awaiting async future.
+enum MountOwner {
+    /// No workspace was attached to the sandbox invocation.
+    Unscoped,
+    /// Shared `/work` read access held through a non-mutating mount call.
+    Read {
+        /// Dropped inside Monty's blocking job after host I/O exits.
+        _reader: WorkspaceReader,
+    },
+    /// Exclusive `/work` write access held through a mutating mount call.
+    Write {
+        /// Dropped inside Monty's blocking job after host I/O exits.
+        _writer: WorkspaceWriter,
+    },
+}
+
+impl MountOwner {
+    /// Acquire only for mounted calls. Admission moves the writer into the
+    /// blocking scan so cancellation cannot expose a half-measured workspace.
+    ///
+    /// # Errors
+    /// Refuses writes when measurement fails or a byte limit is exhausted.
+    async fn acquire(
+        workspace: Option<&Arc<Workspace>>,
+        access: Option<MountAccess>,
+    ) -> Result<Option<Self>, WriteRefusal> {
+        let owner = match (workspace, access) {
+            (_, None) => return Ok(None),
+            (None, Some(_)) => Self::Unscoped,
+            (Some(workspace), Some(MountAccess::Read)) => Self::Read {
+                _reader: workspace.reader().await,
+            },
+            (Some(workspace), Some(MountAccess::Write { bytes })) => {
+                let mut writer = workspace.writer().await;
+                if bytes > 0 {
+                    writer = tokio::task::spawn_blocking(move || writer.admit_write(bytes))
+                        .await
+                        .map_err(|error| WriteRefusal::Measure(error.to_string()))??;
+                }
+                Self::Write { _writer: writer }
+            }
+        };
+        Ok(Some(owner))
     }
-    Some(match args.arg(1).map(unstable::node) {
-        Some(MontyNode::String(text)) => text.len(),
-        Some(MontyNode::Bytes(bytes)) => bytes.len(),
-        _ => 0,
-    })
 }
 
 /// The Python name of the nested-call bridge.

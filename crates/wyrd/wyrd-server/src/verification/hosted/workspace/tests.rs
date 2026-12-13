@@ -75,6 +75,19 @@ fn open(files: Vec<Staged>) -> Result<Workspace, BlockError> {
     Workspace::materialize(files, HostedLimits::default(), None)
 }
 
+/// Acquire the exclusive `/work` writer turn synchronously in single-threaded
+/// unit tests, exercising the same [`WorkspaceWriter`] path as production.
+///
+/// # Panics
+/// Panics if another reader or writer currently holds the workspace lock.
+fn writer_of(workspace: &Arc<Workspace>) -> WorkspaceWriter {
+    use futures_util::FutureExt as _;
+    workspace
+        .writer()
+        .now_or_never()
+        .expect("exclusive test access")
+}
+
 /// A gzip tar holding `entries`, each a raw header name, type, and body.
 ///
 /// # Panics
@@ -109,25 +122,27 @@ fn targz(entries: &[(&[u8], tar::EntryType, &[u8])]) -> Vec<u8> {
 /// extraction output is lost or overwritten.
 #[test]
 fn workspace_reads_lines_and_extracts_on_request() {
-    let workspace = open(vec![
-        staged("/inputs/deck.pdf", sample("sample.pdf"), MediaFormat::Pdf),
-        staged(
-            "/inputs/memo.docx",
-            sample("sample.docx"),
-            MediaFormat::Docx,
-        ),
-        staged(
-            "/inputs/data.json",
-            br#"{"total": 42}"#.to_vec(),
-            MediaFormat::Json,
-        ),
-        staged(
-            "/inputs/policy/refunds.md",
-            b"# Refunds\nwithin 30 days\n".to_vec(),
-            MediaFormat::Markdown,
-        ),
-    ])
-    .expect("materializes");
+    let workspace = Arc::new(
+        open(vec![
+            staged("/inputs/deck.pdf", sample("sample.pdf"), MediaFormat::Pdf),
+            staged(
+                "/inputs/memo.docx",
+                sample("sample.docx"),
+                MediaFormat::Docx,
+            ),
+            staged(
+                "/inputs/data.json",
+                br#"{"total": 42}"#.to_vec(),
+                MediaFormat::Json,
+            ),
+            staged(
+                "/inputs/policy/refunds.md",
+                b"# Refunds\nwithin 30 days\n".to_vec(),
+                MediaFormat::Markdown,
+            ),
+        ])
+        .expect("materializes"),
+    );
 
     assert_eq!(
         workspace.read("/inputs/data.json", 0).expect("json")["units"],
@@ -153,7 +168,7 @@ fn workspace_reads_lines_and_extracts_on_request() {
         );
     }
 
-    let extracted = workspace
+    let extracted = writer_of(&workspace)
         .extract("/inputs/deck.pdf", "/work/deck.json")
         .expect("pdf extracts");
     assert_eq!(
@@ -171,7 +186,7 @@ fn workspace_reads_lines_and_extracts_on_request() {
             .is_some_and(|units| !units.is_empty())
     );
     assert!(
-        workspace
+        writer_of(&workspace)
             .extract("/inputs/memo.docx", "/work/nested/memo.json")
             .is_ok()
     );
@@ -187,7 +202,7 @@ fn workspace_reads_lines_and_extracts_on_request() {
         ),
     ] {
         assert_eq!(
-            refusal(workspace.extract(path, output)),
+            refusal(writer_of(&workspace).extract(path, output)),
             invalid(rule),
             "{path} -> {output}"
         );
@@ -198,9 +213,9 @@ fn workspace_reads_lines_and_extracts_on_request() {
         MediaFormat::Pdf,
     );
     corrupt.format = None;
-    let workspace = open(vec![corrupt]).expect("materializes");
+    let workspace = Arc::new(open(vec![corrupt]).expect("materializes"));
     assert_eq!(
-        refusal(workspace.extract("/inputs/bad.pdf", "/work/bad.json")),
+        refusal(writer_of(&workspace).extract("/inputs/bad.pdf", "/work/bad.json")),
         invalid("extraction_refused")
     );
     assert!(!workspace.work_dir().join("bad.json").exists());
@@ -621,12 +636,14 @@ fn workspace_refuses_bad_paths_and_limits() {
         .is_err()
     );
 
-    let workspace = open(vec![staged(
-        "/inputs/img.png",
-        b"\x89PNG\r\n\x1a\n".to_vec(),
-        MediaFormat::Png,
-    )])
-    .expect("binary materializes");
+    let workspace = Arc::new(
+        open(vec![staged(
+            "/inputs/img.png",
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+            MediaFormat::Png,
+        )])
+        .expect("binary materializes"),
+    );
     assert_eq!(
         refusal(workspace.read("/inputs/img.png", 0)),
         invalid("utf8_text")
@@ -643,7 +660,7 @@ fn workspace_refuses_bad_paths_and_limits() {
     );
     assert_eq!(refusal(workspace.list("/etc")), invalid("workspace_path"));
     assert_eq!(
-        refusal(workspace.extract("/inputs/img.png", "/work/img.json")),
+        refusal(writer_of(&workspace).extract("/inputs/img.png", "/work/img.json")),
         invalid("extractable_document")
     );
 }
@@ -661,24 +678,26 @@ fn workspace_writes_private_scratch() {
         work_write_max_bytes: 16,
         ..HostedLimits::default()
     };
-    let workspace = Workspace::materialize(
-        vec![staged(
-            "/inputs/a.txt",
-            b"input".to_vec(),
-            MediaFormat::Text,
-        )],
-        limits,
-        None,
-    )
-    .expect("workspace");
+    let workspace = Arc::new(
+        Workspace::materialize(
+            vec![staged(
+                "/inputs/a.txt",
+                b"input".to_vec(),
+                MediaFormat::Text,
+            )],
+            limits,
+            None,
+        )
+        .expect("workspace"),
+    );
     assert_eq!(
-        workspace
+        writer_of(&workspace)
             .write("/work/notes/day 1/é.md", "draft")
             .expect("written"),
         json!({"path": "/work/notes/day 1/é.md", "bytes": 5})
     );
     assert_eq!(
-        workspace
+        writer_of(&workspace)
             .write("/work/notes/day 1/é.md", "final text!!")
             .expect("replaced"),
         json!({"path": "/work/notes/day 1/é.md", "bytes": 12})
@@ -688,11 +707,11 @@ fn workspace_writes_private_scratch() {
         "final text!!"
     );
     assert_eq!(
-        refusal(workspace.write("/work/other.md", "12345")),
+        refusal(writer_of(&workspace).write("/work/other.md", "12345")),
         invalid("work_budget"),
         "twelve held plus five passes sixteen"
     );
-    workspace
+    writer_of(&workspace)
         .write("/work/notes/day 1/é.md", "sixteen bytes!!!")
         .expect("a replacement counts the replaced file once");
     for path in [
@@ -705,7 +724,7 @@ fn workspace_writes_private_scratch() {
         "/work",
     ] {
         assert_eq!(
-            refusal(workspace.write(path, "x")),
+            refusal(writer_of(&workspace).write(path, "x")),
             invalid("write_path"),
             "{path}"
         );
@@ -716,13 +735,13 @@ fn workspace_writes_private_scratch() {
     );
     std::fs::write(workspace.work_dir().join("flat"), b"").expect("file");
     assert_eq!(
-        refusal(workspace.write("/work/flat/child.md", "x")),
+        refusal(writer_of(&workspace).write("/work/flat/child.md", "x")),
         invalid("write_parent")
     );
     let outside = tempfile::tempdir().expect("outside");
     std::os::unix::fs::symlink(outside.path(), workspace.work_dir().join("escape")).expect("link");
     assert_eq!(
-        refusal(workspace.write("/work/escape/deeper/x.md", "x")),
+        refusal(writer_of(&workspace).write("/work/escape/deeper/x.md", "x")),
         invalid("write_parent")
     );
     std::os::unix::fs::symlink(
@@ -731,11 +750,11 @@ fn workspace_writes_private_scratch() {
     )
     .expect("link");
     assert_eq!(
-        refusal(workspace.write("/work/linked.md", "x")),
+        refusal(writer_of(&workspace).write("/work/linked.md", "x")),
         invalid("regular_file")
     );
     assert_eq!(
-        refusal(workspace.write("/work/notes", "x")),
+        refusal(writer_of(&workspace).write("/work/notes", "x")),
         invalid("regular_file")
     );
     assert_eq!(
@@ -747,9 +766,9 @@ fn workspace_writes_private_scratch() {
         work_write_max_bytes: 4,
         ..HostedLimits::default()
     };
-    let small = Workspace::materialize(Vec::new(), big, None).expect("workspace");
+    let small = Arc::new(Workspace::materialize(Vec::new(), big, None).expect("workspace"));
     assert_eq!(
-        refusal(small.write("/work/new/deep/x.md", "hello")),
+        refusal(writer_of(&small).write("/work/new/deep/x.md", "hello")),
         invalid("work_budget")
     );
     assert!(
@@ -784,7 +803,7 @@ fn cancelled_snapshot_keeps_writer_exclusion() {
         assert!(polled.is_pending(), "the read waits for the blocking pool");
         drop(freeze);
         assert!(
-            workspace.writer.try_lock().is_err(),
+            workspace.access.try_write().is_err(),
             "the queued read still owns the turn"
         );
         release.send(()).expect("release");
@@ -836,16 +855,16 @@ fn extraction_charges_process_memory_and_scratch() {
         .expect("materializes");
         let memory = ByteLedger::new(memory);
         workspace.memory = Some(memory.clone());
-        (workspace, memory, scratch)
+        (Arc::new(workspace), memory, scratch)
     };
 
     let (workspace, memory, _) = open(size - 1, 1 << 20);
-    let refused = workspace.extract("/inputs/a.txt", "/work/a.json");
+    let refused = writer_of(&workspace).extract("/inputs/a.txt", "/work/a.json");
     assert!(busy_stop(&refused, "memory"), "{refused:?}");
     assert_eq!(memory.used(), 0);
 
     let (workspace, memory, _) = open(size + 1, 1 << 20);
-    let refused = workspace.extract("/inputs/a.txt", "/work/a.json");
+    let refused = writer_of(&workspace).extract("/inputs/a.txt", "/work/a.json");
     assert!(
         busy_stop(&refused, "memory"),
         "memory that holds the document but not its encoded output: {refused:?}"
@@ -854,14 +873,14 @@ fn extraction_charges_process_memory_and_scratch() {
     assert!(!workspace.work_dir().join("a.json").exists());
 
     let (workspace, memory, scratch) = open(1 << 20, size + 1);
-    let refused = workspace.extract("/inputs/a.txt", "/work/a.json");
+    let refused = writer_of(&workspace).extract("/inputs/a.txt", "/work/a.json");
     assert!(busy_stop(&refused, "scratch"), "{refused:?}");
     assert_eq!(memory.used(), 0);
     assert_eq!(scratch.used(), size, "only the inputs stay charged");
     assert!(!workspace.work_dir().join("a.json").exists());
 
     let (workspace, memory, scratch) = open(1 << 20, 1 << 20);
-    workspace
+    writer_of(&workspace)
         .extract("/inputs/a.txt", "/work/a.json")
         .expect("extracts");
     let view_text = size - 128;
@@ -906,11 +925,11 @@ fn extracted_views_stay_charged_for_their_units() {
         .expect("materializes");
         let memory = ByteLedger::new(memory);
         workspace.memory = Some(memory.clone());
-        (workspace, memory)
+        (Arc::new(workspace), memory)
     };
 
     let (workspace, memory) = open(1 << 20);
-    workspace
+    writer_of(&workspace)
         .extract("/inputs/nulls.json", "/work/nulls.json")
         .expect("extracts");
     let retained = memory.used();
@@ -945,7 +964,7 @@ fn extracted_views_stay_charged_for_their_units() {
     );
 
     let (workspace, memory) = open(size + written + retained - 1);
-    let refused = workspace.extract("/inputs/nulls.json", "/work/nulls.json");
+    let refused = writer_of(&workspace).extract("/inputs/nulls.json", "/work/nulls.json");
     assert!(busy_stop(&refused, "memory"), "{refused:?}");
     assert_eq!(memory.used(), 0);
     assert!(!workspace.work_dir().join("nulls.json").exists());
@@ -980,7 +999,8 @@ fn extracted_readers_keep_their_charge_until_the_last_drops() {
         .expect("materializes");
         let memory = ByteLedger::new(1 << 20);
         workspace.memory = Some(memory.clone());
-        workspace
+        let workspace = Arc::new(workspace);
+        writer_of(&workspace)
             .extract("/inputs/nulls.json", "/work/view.json")
             .expect("extracts");
         let retained = memory.used();
@@ -1018,7 +1038,7 @@ fn extracted_readers_keep_their_charge_until_the_last_drops() {
         };
 
     let (workspace, memory, retained, readers) = extracted();
-    workspace
+    writer_of(&workspace)
         .write("/work/view.json", "{}")
         .expect("rewrites the output");
     let stale = workspace.units_of("/work/view.json").expect("reads");
@@ -1116,46 +1136,51 @@ fn admitted_writes_charge_process_scratch() {
         ..HostedLimits::default()
     };
     let open = || {
-        Workspace::materialize(
-            vec![staged("/inputs/a.txt", vec![b'x'; 100], MediaFormat::Text)],
-            limits,
-            ScratchRoot {
-                dir: std::env::temp_dir(),
-                ledger: ledger.clone(),
-            },
+        Arc::new(
+            Workspace::materialize(
+                vec![staged("/inputs/a.txt", vec![b'x'; 100], MediaFormat::Text)],
+                limits,
+                ScratchRoot {
+                    dir: std::env::temp_dir(),
+                    ledger: ledger.clone(),
+                },
+            )
+            .expect("materializes"),
         )
-        .expect("materializes")
     };
 
     let first = open();
     assert_eq!(ledger.used(), 100, "inputs are charged as written");
-    assert_eq!(first.work_room(), 500);
+    assert_eq!(first.work_room().expect("work room"), 500);
     assert_eq!(ledger.used(), 100, "unused room is not charged");
-    assert_eq!(first.admit_write(600), Err(WriteRefusal::Limit));
+    assert_eq!(
+        writer_of(&first).admit_write(600).err(),
+        Some(WriteRefusal::Limit)
+    );
     assert_eq!(ledger.used(), 100);
-    first.admit_write(200).expect("admits");
+    writer_of(&first).admit_write(200).expect("admits");
     assert_eq!(ledger.used(), 300, "the admitted write is charged");
     std::fs::write(first.work_dir().join("w.txt"), [b'y'; 200]).expect("work file");
 
     let second = open();
-    second.admit_write(500).expect("admits");
+    writer_of(&second).admit_write(500).expect("admits");
     assert_eq!(ledger.used(), 900);
     std::fs::write(second.work_dir().join("w.txt"), [b'y'; 500]).expect("work file");
-    first.admit_write(100).expect("admits");
+    writer_of(&first).admit_write(100).expect("admits");
     assert_eq!(ledger.used(), 1_000);
     assert_eq!(
-        second.admit_write(1),
-        Err(WriteRefusal::Limit),
+        writer_of(&second).admit_write(1).err(),
+        Some(WriteRefusal::Limit),
         "/work is full"
     );
     std::fs::remove_file(second.work_dir().join("w.txt")).expect("removes");
-    second.admit_write(0).expect("admits");
+    writer_of(&second).admit_write(0).expect("admits");
     assert_eq!(ledger.used(), 500, "a removed file returns its charge");
 
     let third = open();
     assert_eq!(
-        third.admit_write(450),
-        Err(WriteRefusal::Scratch),
+        writer_of(&third).admit_write(450).err(),
+        Some(WriteRefusal::Scratch),
         "process scratch is shared"
     );
     assert_eq!(ledger.used(), 600, "a refused write leaves no charge");
@@ -1178,27 +1203,29 @@ fn admitted_writes_charge_process_scratch() {
 #[test]
 fn writes_charge_process_scratch() {
     let ledger = ByteLedger::new(450);
-    let workspace = Workspace::materialize(
-        vec![staged("/inputs/a.txt", vec![b'x'; 100], MediaFormat::Text)],
-        HostedLimits::default(),
-        ScratchRoot {
-            dir: std::env::temp_dir(),
-            ledger: ledger.clone(),
-        },
-    )
-    .expect("materializes");
+    let workspace = Arc::new(
+        Workspace::materialize(
+            vec![staged("/inputs/a.txt", vec![b'x'; 100], MediaFormat::Text)],
+            HostedLimits::default(),
+            ScratchRoot {
+                dir: std::env::temp_dir(),
+                ledger: ledger.clone(),
+            },
+        )
+        .expect("materializes"),
+    );
     let written = workspace.work_dir().join("w.txt");
 
-    workspace
+    writer_of(&workspace)
         .write("/work/w.txt", &"y".repeat(150))
         .expect("writes");
     assert_eq!(ledger.used(), 250, "the written bytes are charged");
-    workspace
+    writer_of(&workspace)
         .write("/work/w.txt", &"y".repeat(200))
         .expect("a replacement whose copy fits writes");
     assert_eq!(ledger.used(), 300, "a replaced file is charged once");
 
-    let refused = workspace.write("/work/w.txt", &"z".repeat(200));
+    let refused = writer_of(&workspace).write("/work/w.txt", &"z".repeat(200));
     assert!(busy_stop(&refused, "scratch"), "{refused:?}");
     assert_eq!(
         std::fs::read_to_string(&written).expect("original"),
@@ -1207,7 +1234,7 @@ fn writes_charge_process_scratch() {
     );
     assert_eq!(ledger.used(), 300, "a refused replacement adds no charge");
 
-    let refused = workspace.write("/work/more.txt", &"z".repeat(151));
+    let refused = writer_of(&workspace).write("/work/more.txt", &"z".repeat(151));
     assert!(busy_stop(&refused, "scratch"), "{refused:?}");
     assert!(!workspace.work_dir().join("more.txt").exists());
     assert_eq!(ledger.used(), 300, "a refused write adds no charge");
@@ -1654,14 +1681,16 @@ fn sources(workspace: &Workspace, path: &str, references: &EvidenceReferences) -
 /// Panics when a citation, refusal, listing flag, or file read differs.
 #[test]
 fn extracted_documents_cite_their_original_pages_while_unchanged() {
-    let workspace = open(vec![staged(
-        "/inputs/policy.pdf",
-        sample("three-pages.pdf"),
-        MediaFormat::Pdf,
-    )])
-    .expect("materializes");
+    let workspace = Arc::new(
+        open(vec![staged(
+            "/inputs/policy.pdf",
+            sample("three-pages.pdf"),
+            MediaFormat::Pdf,
+        )])
+        .expect("materializes"),
+    );
     let references = EvidenceReferences::new();
-    workspace
+    writer_of(&workspace)
         .extract("/inputs/policy.pdf", "/work/policy.json")
         .expect("extracts");
     let output: Value = serde_json::from_slice(
@@ -1713,7 +1742,7 @@ fn extracted_documents_cite_their_original_pages_while_unchanged() {
         Some(evidence_at(Some(Locator::Page(3))))
     );
 
-    workspace
+    writer_of(&workspace)
         .extract("/inputs/policy.pdf", "/work/again.json")
         .expect("extracts again");
     let restored = workspace
@@ -1723,7 +1752,7 @@ fn extracted_documents_cite_their_original_pages_while_unchanged() {
         restored["matches"][0]["source"]["locator"],
         json!({"page": 3})
     );
-    workspace
+    writer_of(&workspace)
         .write("/work/again.json", "{}")
         .expect("fs.write replaces the output");
     assert_eq!(
@@ -1731,7 +1760,7 @@ fn extracted_documents_cite_their_original_pages_while_unchanged() {
         invalid("evidence_view")
     );
 
-    workspace
+    writer_of(&workspace)
         .write("/work/notes.txt", "Refunds are issued within 14 days\n")
         .expect("scratch");
     assert_eq!(
@@ -1768,31 +1797,35 @@ fn extracted_documents_cite_their_original_pages_while_unchanged() {
 /// Panics when a document's view cites another kind of location.
 #[test]
 fn extracted_office_documents_cite_their_original_coordinates() {
-    let workspace = open(vec![
-        staged(
-            "/inputs/deck.pptx",
-            sample("sample.pptx"),
-            MediaFormat::Pptx,
-        ),
-        staged(
-            "/inputs/memo.docx",
-            sample("sample.docx"),
-            MediaFormat::Docx,
-        ),
-        staged(
-            "/inputs/sheet.xlsx",
-            sample("sample.xlsx"),
-            MediaFormat::Xlsx,
-        ),
-    ])
-    .expect("materializes");
+    let workspace = Arc::new(
+        open(vec![
+            staged(
+                "/inputs/deck.pptx",
+                sample("sample.pptx"),
+                MediaFormat::Pptx,
+            ),
+            staged(
+                "/inputs/memo.docx",
+                sample("sample.docx"),
+                MediaFormat::Docx,
+            ),
+            staged(
+                "/inputs/sheet.xlsx",
+                sample("sample.xlsx"),
+                MediaFormat::Xlsx,
+            ),
+        ])
+        .expect("materializes"),
+    );
     let references = EvidenceReferences::new();
     for (input, output, format) in [
         ("/inputs/deck.pptx", "/work/deck.json", MediaFormat::Pptx),
         ("/inputs/memo.docx", "/work/memo.json", MediaFormat::Docx),
         ("/inputs/sheet.xlsx", "/work/sheet.json", MediaFormat::Xlsx),
     ] {
-        workspace.extract(input, output).expect("extracts");
+        writer_of(&workspace)
+            .extract(input, output)
+            .expect("extracts");
         let bytes = std::fs::read(workspace.host(input).expect("host")).expect("input");
         let mut expected = Units::new(workspace.projection_charge());
         expected
@@ -1893,16 +1926,18 @@ fn selected_and_derived_json_keep_honest_coordinates() {
 /// Panics when the view cites a page of an undeclared document.
 #[test]
 fn an_undeclared_document_offers_only_its_whole_source() {
-    let workspace = open(vec![Staged {
-        format: None,
-        ..staged(
-            "/inputs/policy.pdf",
-            sample("three-pages.pdf"),
-            MediaFormat::Pdf,
-        )
-    }])
-    .expect("materializes");
-    workspace
+    let workspace = Arc::new(
+        open(vec![Staged {
+            format: None,
+            ..staged(
+                "/inputs/policy.pdf",
+                sample("three-pages.pdf"),
+                MediaFormat::Pdf,
+            )
+        }])
+        .expect("materializes"),
+    );
+    writer_of(&workspace)
         .extract("/inputs/policy.pdf", "/work/policy.json")
         .expect("extracts by extension");
     assert_eq!(
@@ -2109,17 +2144,23 @@ fn downloads_stage_outside_mounts_and_place_only_new_work_files() {
         work_write_max_bytes: 16,
         ..HostedLimits::default()
     };
-    let workspace = Workspace::materialize(
-        vec![staged(
-            "/inputs/a.txt",
-            b"input".to_vec(),
-            MediaFormat::Text,
-        )],
-        limits,
-        None,
-    )
-    .expect("workspace");
-    let begin = |path: &str, size: u64| workspace.begin_download(path, size).map(|_| Value::Null);
+    let workspace = Arc::new(
+        Workspace::materialize(
+            vec![staged(
+                "/inputs/a.txt",
+                b"input".to_vec(),
+                MediaFormat::Text,
+            )],
+            limits,
+            None,
+        )
+        .expect("workspace"),
+    );
+    let begin = |path: &str, size: u64| {
+        writer_of(&workspace)
+            .begin_download(path, size)
+            .map(|_| Value::Null)
+    };
     for path in [
         "/inputs/a.txt",
         "/inputs/new.txt",
@@ -2151,15 +2192,27 @@ fn downloads_stage_outside_mounts_and_place_only_new_work_files() {
             .expect("root")
             .count()
     };
+    let staging_entries = || {
+        std::fs::read_dir(workspace.root.join("staging"))
+            .expect("staging")
+            .count()
+    };
     let before = root_entries();
-    let (target, staged_copy) = workspace
+    let PreparedDownload { mut file, staged } = writer_of(&workspace)
         .begin_download("/work/cancelled.bin", 5)
         .expect("admitted");
-    assert!(!staged_copy.starts_with(workspace.work_dir()));
-    assert!(!staged_copy.starts_with(workspace.inputs_dir()));
-    std::fs::write(&staged_copy, b"parti").expect("partial bytes");
-    drop(staged_copy);
-    assert!(!target.exists(), "a dropped staging is never placed");
+    let temp_path = staged.cleanup.as_ref().expect("armed").temp_path.clone();
+    assert!(temp_path.starts_with(workspace.root.join("staging")));
+    assert!(!temp_path.starts_with(workspace.work_dir()));
+    assert!(!temp_path.starts_with(workspace.inputs_dir()));
+    file.write_all(b"parti").expect("partial bytes");
+    drop(file);
+    drop(staged);
+    assert!(
+        !workspace.work_dir().join("cancelled.bin").exists(),
+        "a dropped staging is never placed"
+    );
+    assert_eq!(staging_entries(), 0, "a dropped staging leaves nothing");
     assert_eq!(root_entries(), before, "a dropped staging leaves nothing");
 
     let original: ArtifactFileRef = serde_json::from_value(json!({
@@ -2168,39 +2221,35 @@ fn downloads_stage_outside_mounts_and_place_only_new_work_files() {
     }))
     .expect("original");
     let digest = Sha256Hex::digest(b"alpha");
-    let (target, staged_copy) = workspace
+    let PreparedDownload { mut file, staged } = writer_of(&workspace)
         .begin_download("/work/copy/notes.txt", 5)
         .expect("admitted");
-    std::fs::write(&staged_copy, b"alpha").expect("verified bytes");
-    let (raced, raced_copy) = workspace
-        .begin_download("/work/copy/notes.txt", 5)
-        .expect("not yet placed");
-    std::fs::write(&raced_copy, b"alpha").expect("raced bytes");
-    workspace
-        .place_download(
-            staged_copy,
-            &target,
-            "/work/copy/notes.txt",
-            digest,
-            original.clone(),
-        )
+    file.write_all(b"alpha").expect("verified bytes");
+    drop(file);
+    staged
+        .place_download(digest, original.clone())
         .expect("placed");
+    let target = workspace.work_dir().join("copy/notes.txt");
+    assert_eq!(std::fs::read(&target).expect("placed"), b"alpha");
+
+    let PreparedDownload { mut file, staged } = writer_of(&workspace)
+        .begin_download("/work/copy/raced.txt", 5)
+        .expect("not yet placed");
+    file.write_all(b"raced").expect("raced bytes");
+    drop(file);
+    let raced_target = workspace.work_dir().join("copy/raced.txt");
+    std::fs::write(&raced_target, b"kept!").expect("destination appeared");
     assert_eq!(
         refusal(
-            workspace
-                .place_download(
-                    raced_copy,
-                    &raced,
-                    "/work/copy/notes.txt",
-                    digest,
-                    original.clone()
-                )
+            staged
+                .place_download(digest, original.clone())
                 .map(|()| Value::Null)
         ),
         invalid("output_exists"),
         "a placement never replaces a file"
     );
-    assert_eq!(std::fs::read(&target).expect("placed"), b"alpha");
+    assert_eq!(std::fs::read(&raced_target).expect("kept"), b"kept!");
+    assert_eq!(staging_entries(), 0, "the refused placement left nothing");
     assert_eq!(root_entries(), before, "the refused placement left nothing");
     assert_eq!(
         workspace.downloaded("/work/copy/notes.txt", &digest),
@@ -2253,11 +2302,9 @@ async fn cancelled_write_admission_keeps_writer_turn_until_worker_finishes() {
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let first = workspace.writer().await;
     let waiter = tokio::task::spawn_blocking(move || {
-        first.admit(|writer| {
-            entered_tx.send(()).expect("test awaits worker entry");
-            release_rx.recv().expect("test releases worker");
-            writer.begin_download("/work/cancelled.bin", 1)
-        })
+        entered_tx.send(()).expect("test awaits worker entry");
+        release_rx.recv().expect("test releases worker");
+        first.begin_download("/work/cancelled.bin", 1)
     });
     entered_rx.await.expect("worker entered admission");
 
@@ -2276,9 +2323,19 @@ async fn cancelled_write_admission_keeps_writer_turn_until_worker_finishes() {
     release_tx.send(()).expect("release cancelled worker");
     let second = waiting.await;
     assert!(!workspace.work_dir().join("cancelled.bin").exists());
-    assert_eq!(ledger.used(), 51, "cancelled worker finished admission");
+    assert_eq!(
+        ledger.used(),
+        50,
+        "cancelled download cleaned up its staged file and returned its charge"
+    );
+    assert_eq!(
+        std::fs::read_dir(workspace.root.join("staging"))
+            .expect("staging")
+            .count(),
+        0
+    );
 
-    let ((target, staged_copy), second) = second
+    let PreparedDownload { mut file, staged } = second
         .begin_download("/work/large.bin", 120)
         .expect("large admission succeeds");
     assert_eq!(
@@ -2291,23 +2348,20 @@ async fn cancelled_write_admission_keeps_writer_turn_until_worker_finishes() {
         "placement retains the turn"
     );
     let payload = vec![b'b'; 120];
-    std::fs::write(&staged_copy, &payload).expect("write staged bytes");
+    file.write_all(&payload).expect("write staged bytes");
+    drop(file);
     let original: ArtifactFileRef = serde_json::from_value(json!({
         "card": {"kind": "Artifact", "name": "outputs", "version": "1.0.0"},
         "path": "large.bin",
     }))
     .expect("original");
-    second
-        .place_download(
-            staged_copy,
-            &target,
-            "/work/large.bin",
-            Sha256Hex::digest(&payload),
-            original,
-        )
+    staged
+        .place_download(Sha256Hex::digest(&payload), original)
         .expect("placement succeeds");
-    drop(second);
-    assert_eq!(std::fs::read(target).expect("read placed file"), payload);
+    assert_eq!(
+        std::fs::read(workspace.work_dir().join("large.bin")).expect("read placed file"),
+        payload
+    );
     assert_eq!(ledger.used(), 170);
 
     let python = workspace
@@ -2324,4 +2378,695 @@ async fn cancelled_write_admission_keeps_writer_turn_until_worker_finishes() {
     assert!(workspace.writer().now_or_never().is_some());
     drop(workspace);
     assert_eq!(ledger.used(), 0, "cleanup returns scratch");
+}
+
+/// Concurrent readers enter together while excluding a pending writer until
+/// the last reader drops, and an active writer excludes readers until it
+/// completes.
+///
+/// # Panics
+/// Panics when readers block each other, a writer overtakes an open reader,
+/// or a reader overtakes an open writer.
+#[tokio::test]
+async fn readers_share_access_and_exclude_replacement_until_last_closes() {
+    use futures_util::FutureExt as _;
+
+    let workspace = Arc::new(
+        Workspace::materialize(Vec::new(), HostedLimits::default(), None).expect("workspace"),
+    );
+    workspace
+        .writer()
+        .await
+        .write("/work/doc.txt", "before")
+        .expect("initial write");
+
+    let r1 = workspace.reader().await;
+    let r2 = workspace
+        .reader()
+        .now_or_never()
+        .expect("concurrent readers enter together");
+    assert_eq!(
+        r1.opened("/work/doc.txt").expect("r1 opens").bytes,
+        b"before"
+    );
+    assert_eq!(
+        r2.read("/work/doc.txt", 0).expect("r2 reads")["units"][0]["text"],
+        json!("before")
+    );
+    assert_eq!(
+        r2.list("/work").expect("r2 lists")["files"][0]["path"],
+        json!("/work/doc.txt")
+    );
+
+    let mut replacement = Box::pin(workspace.writer());
+    assert!(
+        replacement.as_mut().now_or_never().is_none(),
+        "writer waits while readers hold access"
+    );
+    drop(r1);
+    assert!(
+        replacement.as_mut().now_or_never().is_none(),
+        "writer still waits until the last reader drops"
+    );
+    drop(r2);
+
+    let writer = replacement.await;
+    assert!(
+        workspace.reader().now_or_never().is_none(),
+        "reader waits while replacement holds exclusive access"
+    );
+    writer
+        .write("/work/doc.txt", "after")
+        .expect("replacement writes");
+
+    let reader = workspace
+        .reader()
+        .now_or_never()
+        .expect("reader enters after writer drops");
+    assert_eq!(
+        reader
+            .opened("/work/doc.txt")
+            .expect("reader sees replacement")
+            .bytes,
+        b"after"
+    );
+}
+
+/// Whether `result` is a host stop carrying a retryable [`BlockError`] naming
+/// `what`.
+fn retryable_stop<T>(result: &Result<T, ToolError>, what: &str) -> bool {
+    matches!(
+        result,
+        Err(ToolError::Invocation { cause: Some(cause), .. })
+            if matches!(
+                cause.downcast_ref::<BlockError>(),
+                Some(BlockError::Retryable { reason }) if reason.contains(what)
+            )
+    )
+}
+
+/// An incomplete `/work` measurement under existing usage never reduces the
+/// prior scratch charge or publishes output, reports a retryable error across
+/// admission, mounts, write, extract, and download, ignores symlinks, and
+/// recovers once `/work` is readable again.
+///
+/// # Panics
+/// Panics when symlinks are counted, uncertainty reduces usage or publishes
+/// files, a non-retryable error is returned, or recovery fails.
+#[tokio::test]
+async fn measurement_failure_preserves_usage_and_recovers() {
+    let scratch_dir = tempfile::tempdir().expect("scratch dir");
+    let ledger = ByteLedger::new(200);
+    let limits = HostedLimits {
+        work_write_max_bytes: 100,
+        scratch_max_bytes: 200,
+        ..HostedLimits::default()
+    };
+    let workspace = Arc::new(
+        Workspace::materialize(
+            vec![staged("/inputs/a.txt", vec![b'x'; 20], MediaFormat::Text)],
+            limits,
+            ScratchRoot {
+                dir: scratch_dir.path().to_path_buf(),
+                ledger: ledger.clone(),
+            },
+        )
+        .expect("workspace"),
+    );
+    workspace
+        .writer()
+        .await
+        .write("/work/existing.txt", "0123456789")
+        .expect("initial write");
+    assert_eq!(ledger.used(), 30);
+
+    // Symlinks to files or directories outside `/work` are never followed.
+    let outside = tempfile::tempdir().expect("outside");
+    let outside_file = outside.path().join("big.bin");
+    std::fs::write(&outside_file, vec![b'z'; 1000]).expect("outside file");
+    std::os::unix::fs::symlink(&outside_file, workspace.work_dir().join("link.bin"))
+        .expect("file symlink");
+    std::os::unix::fs::symlink(outside.path(), workspace.work_dir().join("link_dir"))
+        .expect("dir symlink");
+    assert_eq!(
+        workspace.work_held().expect("measure skips symlinks"),
+        10,
+        "measurement counts only regular files without following symlinks"
+    );
+
+    // Move `/work` aside so measurement fails deterministically on every host
+    // (including root) without touching existing files.
+    let work_dir = workspace.work_dir();
+    let hidden = work_dir.parent().expect("root").join("work.hidden");
+    std::fs::rename(&work_dir, &hidden).expect("hide work dir");
+
+    assert!(
+        matches!(
+            workspace.writer().await.admit_write(5),
+            Err(WriteRefusal::Measure(_))
+        ),
+        "admit_write fails on incomplete scan"
+    );
+    assert_eq!(ledger.used(), 30, "uncertainty never reduces prior charge");
+
+    assert!(
+        matches!(
+            workspace.writer().await.mounts(),
+            Err(BlockError::Retryable { reason }) if reason.contains("measuring /work failed")
+        ),
+        "mounts fails retryably on measurement error"
+    );
+    assert!(
+        retryable_stop(
+            &workspace.writer().await.write("/work/new.txt", "abc"),
+            "measuring /work failed"
+        ),
+        "write propagates retryable host_stop on measurement failure"
+    );
+    assert!(
+        retryable_stop(
+            &workspace
+                .writer()
+                .await
+                .extract("/inputs/a.txt", "/work/out.json"),
+            "measuring /work failed"
+        ),
+        "extract propagates retryable host_stop on measurement failure"
+    );
+    assert!(
+        retryable_stop(
+            &workspace.writer().await.begin_download("/work/dl.bin", 4),
+            "measuring /work failed"
+        ),
+        "begin_download propagates retryable host_stop on measurement failure"
+    );
+    assert_eq!(ledger.used(), 30, "prior charge preserved across failures");
+
+    // Restore `/work` and verify original contents, no publication, and recovery.
+    std::fs::rename(&hidden, &work_dir).expect("restore work dir");
+    assert_eq!(
+        std::fs::read_to_string(work_dir.join("existing.txt")).expect("existing intact"),
+        "0123456789"
+    );
+    assert!(
+        !work_dir.join("new.txt").exists(),
+        "failed write published nothing"
+    );
+    workspace
+        .writer()
+        .await
+        .write("/work/new.txt", "abc")
+        .expect("write recovers after scan succeeds");
+    assert_eq!(ledger.used(), 33);
+    assert!(workspace.writer().await.mounts().is_ok());
+}
+
+/// Pausing failure cleanup while bytes are staged keeps a queued smaller writer
+/// blocked, preserves the staged scratch charge, and leaves no partial
+/// destination until unlink completes; retrying afterward succeeds with exact
+/// bytes.
+///
+/// # Panics
+/// Panics on premature writer entry, early charge reduction, partial output,
+/// or failed retry.
+#[tokio::test]
+async fn staged_failure_cleanup_blocks_smaller_writer_until_unlink_completes() {
+    use futures_util::FutureExt as _;
+
+    let scratch_dir = tempfile::tempdir().expect("scratch dir");
+    let ledger = ByteLedger::new(300);
+    let limits = HostedLimits {
+        work_write_max_bytes: 200,
+        scratch_max_bytes: 300,
+        ..HostedLimits::default()
+    };
+    let workspace = Arc::new(
+        Workspace::materialize(
+            vec![staged("/inputs/a.txt", vec![b'x'; 50], MediaFormat::Text)],
+            limits,
+            ScratchRoot {
+                dir: scratch_dir.path().to_path_buf(),
+                ledger: ledger.clone(),
+            },
+        )
+        .expect("workspace"),
+    );
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    workspace.set_before_stage_cleanup(Box::new(move |temp_path| {
+        assert!(temp_path.is_file());
+        entered_tx.send(()).expect("test awaits cleanup");
+        release_rx.recv().expect("test releases cleanup");
+    }));
+    let PreparedDownload { mut file, staged } = workspace
+        .writer()
+        .await
+        .begin_download("/work/failed.bin", 120)
+        .expect("admitted");
+    file.write_all(&[b'z'; 120]).expect("stage bytes");
+    drop(file);
+    assert_eq!(ledger.used(), 170);
+
+    drop(staged);
+    entered_rx.await.expect("cleanup paused before unlink");
+
+    let mut waiting = Box::pin(workspace.writer());
+    assert!(
+        waiting.as_mut().now_or_never().is_none(),
+        "smaller writer cannot enter while failure cleanup holds the turn"
+    );
+    assert_eq!(
+        ledger.used(),
+        170,
+        "staged scratch stays charged until unlink is confirmed"
+    );
+    assert!(
+        !workspace.work_dir().join("failed.bin").exists(),
+        "no partial destination exists"
+    );
+    assert_eq!(
+        std::fs::read_dir(workspace.root.join("staging"))
+            .expect("staging")
+            .count(),
+        1,
+        "staged file is still present before unlink"
+    );
+
+    release_tx.send(()).expect("release cleanup");
+
+    let retry = waiting.await;
+    assert_eq!(ledger.used(), 50, "confirmed unlink returns staged bytes");
+    assert_eq!(
+        std::fs::read_dir(workspace.root.join("staging"))
+            .expect("staging")
+            .count(),
+        0,
+        "staging is empty after cleanup"
+    );
+    retry
+        .write("/work/failed.bin", "ok")
+        .expect("retry succeeds");
+    assert_eq!(
+        std::fs::read(workspace.work_dir().join("failed.bin")).expect("retry bytes"),
+        b"ok"
+    );
+    assert_eq!(ledger.used(), 52);
+}
+
+/// Refused placement with failed deletion and abandoned cleanup retain their
+/// split scratch charges separately from subsequent resizable admissions,
+/// return them on confirmed root recycle, reject unexpected root entries, and
+/// preserve [`Custody`] retention when root cleanup fails.
+///
+/// # Panics
+/// Panics when retained coverage shrinks early, an unexpected root entry is
+/// recycled, or failed cleanup drops its charge.
+#[tokio::test]
+async fn refused_placement_failed_deletion_and_abandoned_cleanup_preserve_coverage() {
+    let scratch_dir = tempfile::tempdir().expect("scratch dir");
+    let ledger = ByteLedger::new(500);
+    let limits = HostedLimits {
+        work_write_max_bytes: 300,
+        scratch_max_bytes: 500,
+        ..HostedLimits::default()
+    };
+    let free: FreeRoots = Arc::default();
+    let mut workspace = Workspace::materialize(
+        vec![staged("/inputs/a.txt", vec![b'x'; 50], MediaFormat::Text)],
+        limits,
+        ScratchRoot {
+            dir: scratch_dir.path().to_path_buf(),
+            ledger: ledger.clone(),
+        },
+    )
+    .expect("workspace");
+    workspace.free = Some(Arc::clone(&free));
+    let workspace = Arc::new(workspace);
+
+    let staging_dir = workspace.root.join("staging");
+    let unlocked = std::fs::metadata(&staging_dir)
+        .expect("staging meta")
+        .permissions();
+    let mut readonly = unlocked.clone();
+    readonly.set_readonly(true);
+
+    // 1. Refused no-clobber placement whose temp unlink fails retains 80 bytes.
+    let PreparedDownload { mut file, staged } = workspace
+        .writer()
+        .await
+        .begin_download("/work/item.bin", 80)
+        .expect("admitted");
+    file.write_all(&[b'a'; 80]).expect("stage bytes");
+    drop(file);
+    std::fs::write(workspace.work_dir().join("item.bin"), b"pre-exist!").expect("pre-existing");
+
+    let lock_dir = staging_dir.clone();
+    let lock_perms = readonly.clone();
+    workspace.set_before_stage_cleanup(Box::new(move |_| {
+        std::fs::set_permissions(&lock_dir, lock_perms.clone()).expect("lock staging");
+    }));
+    let original: ArtifactFileRef = serde_json::from_value(json!({
+        "card": {"kind": "Artifact", "name": "outputs", "version": "1.0.0"},
+        "path": "item.bin",
+    }))
+    .expect("original");
+    assert_eq!(
+        refusal(
+            staged
+                .place_download(Sha256Hex::digest(&[b'a'; 80]), original)
+                .map(|()| Value::Null)
+        ),
+        invalid("output_exists")
+    );
+
+    assert_eq!(
+        std::fs::read(workspace.work_dir().join("item.bin")).expect("original intact"),
+        b"pre-exist!"
+    );
+    assert_eq!(
+        ledger.used(),
+        130,
+        "failed deletion retains its 80-byte charge alongside inputs"
+    );
+
+    // Unlock staging so subsequent writes can create new temp files while the
+    // surviving temp file remains on disk; its 80-byte retained charge must
+    // never shrink on further admissions.
+    std::fs::set_permissions(&staging_dir, unlocked.clone()).expect("unlock staging");
+    workspace
+        .writer()
+        .await
+        .write("/work/other.txt", "12345")
+        .expect("subsequent write succeeds");
+    assert_eq!(
+        ledger.used(),
+        50 + 10 + 5 + 80,
+        "further admission preserves retained failed-deletion coverage"
+    );
+
+    // 2. Abandoned cleanup (StagedCleanup dropped without cleanup_now) retains
+    // its split charge automatically before releasing the writer turn.
+    let PreparedDownload { mut file, staged } = workspace
+        .writer()
+        .await
+        .begin_download("/work/abandoned.bin", 30)
+        .expect("admitted");
+    file.write_all(&[b'b'; 30]).expect("stage bytes");
+    drop(file);
+    let mut staged = Arc::try_unwrap(staged).ok().expect("sole staged owner");
+    let abandoned = staged.cleanup.take().expect("armed cleanup");
+    drop(abandoned);
+    assert_eq!(
+        ledger.used(),
+        50 + 10 + 5 + 80 + 30,
+        "abandoned cleanup retains its 30-byte split charge"
+    );
+
+    // 3. Dropping the pooled workspace empties inputs/work/staging, recycles
+    // the root, and releases both main and retained charges.
+    let returned = ledger.changed();
+    tokio::pin!(returned);
+    returned.as_mut().enable();
+    drop(workspace);
+    returned.await;
+    assert_eq!(
+        ledger.used(),
+        0,
+        "confirmed recycle releases retained bytes"
+    );
+    let recycled = free
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pop()
+        .expect("root recycled");
+    assert_eq!(
+        std::fs::read_dir(recycled.join("staging"))
+            .expect("staging")
+            .count(),
+        0
+    );
+
+    // 4. An unexpected entry in the root is rejected by empty_root and never
+    // recycled back into free.
+    let mut dirty = Workspace::empty(recycled.clone(), limits, None);
+    dirty.free = Some(Arc::clone(&free));
+    std::fs::write(recycled.join("stray.txt"), b"x").expect("stray root file");
+    assert!(
+        empty_root(&recycled).is_err(),
+        "empty_root rejects unexpected root entries"
+    );
+    std::thread::spawn(move || drop(dirty))
+        .join()
+        .expect("synchronous cleanup");
+    assert!(!recycled.exists());
+    assert!(
+        free.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty(),
+        "dirty root is not recycled"
+    );
+}
+
+/// Cleanup of the whole root must also account for failed staging deletion.
+///
+/// # Panics
+/// Panics if unconfirmed root removal returns any staged capacity.
+#[tokio::test]
+async fn failed_root_removal_retains_staged_bytes() {
+    let scratch_dir = tempfile::tempdir().expect("scratch dir");
+    let limits = HostedLimits::default();
+    let stuck_ledger = ByteLedger::new(200);
+    let stuck = Arc::new(
+        Workspace::materialize(
+            vec![staged("/inputs/a.txt", vec![b'x'; 20], MediaFormat::Text)],
+            limits,
+            ScratchRoot {
+                dir: scratch_dir.path().to_path_buf(),
+                ledger: stuck_ledger.clone(),
+            },
+        )
+        .expect("stuck workspace"),
+    );
+    let stuck_root = stuck.root.clone();
+    let stuck_staging = stuck_root.join("staging");
+    let PreparedDownload { mut file, staged } = stuck
+        .writer()
+        .await
+        .begin_download("/work/stuck.bin", 60)
+        .expect("admitted");
+    file.write_all(&[b's'; 60]).expect("stage bytes");
+    drop(file);
+    let unlocked = std::fs::metadata(&stuck_staging)
+        .expect("staging")
+        .permissions();
+    let mut readonly = unlocked.clone();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&stuck_staging, readonly).expect("lock stuck staging");
+    Arc::try_unwrap(staged).ok().expect("sole owner").abort();
+    assert_eq!(stuck_ledger.used(), 80);
+    drop(stuck);
+    assert_eq!(
+        stuck_ledger.used(),
+        80,
+        "failed root removal keeps merged retained and main charges"
+    );
+    std::fs::set_permissions(&stuck_staging, unlocked).expect("unlock stuck staging");
+    std::fs::remove_dir_all(&stuck_root).expect("clean stuck root");
+}
+
+/// Equal, smaller, and larger `fs.write` replacements each require overlap
+/// room `inputs + held + N` on the process ledger while both files exist; an
+/// insufficient overlap budget stops busy without altering the original file
+/// or leaking staged files, and exact overlap succeeds with final usage
+/// `inputs + N`.
+///
+/// # Panics
+/// Panics when an under-budget replacement succeeds or mutates the original,
+/// or when an exact-budget replacement fails or miscounts bytes.
+#[test]
+fn replacement_overlap_budget_covers_equal_smaller_and_larger_writes() {
+    let inputs = 100_u64;
+    let initial = 200_u64;
+    for next in [200_u64, 150, 250] {
+        let overlap = inputs + initial + next;
+        let short_ledger = ByteLedger::new(overlap - 1);
+        let workspace = Arc::new(
+            Workspace::materialize(
+                vec![staged(
+                    "/inputs/a.txt",
+                    vec![b'i'; usize::try_from(inputs).expect("small fixture")],
+                    MediaFormat::Text,
+                )],
+                HostedLimits::default(),
+                ScratchRoot {
+                    dir: std::env::temp_dir(),
+                    ledger: short_ledger.clone(),
+                },
+            )
+            .expect("workspace"),
+        );
+        writer_of(&workspace)
+            .write(
+                "/work/target.txt",
+                &"o".repeat(usize::try_from(initial).expect("small fixture")),
+            )
+            .expect("initial write");
+        assert_eq!(short_ledger.used(), inputs + initial);
+
+        let refused = writer_of(&workspace).write(
+            "/work/target.txt",
+            &"n".repeat(usize::try_from(next).expect("small fixture")),
+        );
+        assert!(
+            busy_stop(&refused, "scratch"),
+            "next={next}: expected busy stop, got {refused:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.work_dir().join("target.txt")).expect("original"),
+            "o".repeat(usize::try_from(initial).expect("small fixture")),
+            "next={next}: original file stays unchanged"
+        );
+        assert_eq!(short_ledger.used(), inputs + initial);
+        assert_eq!(
+            std::fs::read_dir(workspace.root.join("staging"))
+                .expect("staging")
+                .count(),
+            0
+        );
+
+        let exact_ledger = ByteLedger::new(overlap);
+        let workspace = Arc::new(
+            Workspace::materialize(
+                vec![staged(
+                    "/inputs/a.txt",
+                    vec![b'i'; usize::try_from(inputs).expect("small fixture")],
+                    MediaFormat::Text,
+                )],
+                HostedLimits::default(),
+                ScratchRoot {
+                    dir: std::env::temp_dir(),
+                    ledger: exact_ledger.clone(),
+                },
+            )
+            .expect("workspace"),
+        );
+        writer_of(&workspace)
+            .write(
+                "/work/target.txt",
+                &"o".repeat(usize::try_from(initial).expect("small fixture")),
+            )
+            .expect("initial write");
+        writer_of(&workspace)
+            .write(
+                "/work/target.txt",
+                &"n".repeat(usize::try_from(next).expect("small fixture")),
+            )
+            .expect("exact overlap succeeds");
+        assert_eq!(
+            std::fs::read_to_string(workspace.work_dir().join("target.txt")).expect("replaced"),
+            "n".repeat(usize::try_from(next).expect("small fixture"))
+        );
+        assert_eq!(
+            exact_ledger.used(),
+            inputs + next,
+            "next={next}: obsolete bytes released after publication"
+        );
+    }
+}
+
+/// Extraction preparation failure after staging bytes and direct write rename
+/// failure each clean up their temporary file inline and return their split
+/// scratch charge without publishing a destination.
+///
+/// # Panics
+/// Panics when a failed write leaves staged files, leaks scratch, or publishes
+/// a destination.
+#[test]
+fn distinct_native_write_failure_seams_clean_up_staged_bytes() {
+    // 1. Extraction preparation failure (memory busy while building view after
+    // JSON serialization staged bytes).
+    let nulls = serde_json::to_vec(&json!([null, "", null, "", null, ""])).expect("json");
+    let inputs = nulls.len() as u64;
+    let scratch = ByteLedger::new(1 << 20);
+    let mut workspace = Workspace::materialize(
+        vec![staged("/inputs/nulls.json", nulls, MediaFormat::Json)],
+        HostedLimits::default(),
+        ScratchRoot {
+            dir: std::env::temp_dir(),
+            ledger: scratch.clone(),
+        },
+    )
+    .expect("workspace");
+    // Measure exact view memory by running once on a roomy ledger.
+    let roomy = ByteLedger::new(1 << 20);
+    workspace.memory = Some(roomy.clone());
+    let workspace = Arc::new(workspace);
+    writer_of(&workspace)
+        .extract("/inputs/nulls.json", "/work/measure.json")
+        .expect("measures view");
+    let view_mem = roomy.used();
+    let written = std::fs::metadata(workspace.work_dir().join("measure.json"))
+        .expect("written")
+        .len();
+    drop(workspace);
+    assert_eq!(scratch.used(), 0);
+
+    let mut workspace = Workspace::materialize(
+        vec![staged(
+            "/inputs/nulls.json",
+            serde_json::to_vec(&json!([null, "", null, "", null, ""])).expect("json"),
+            MediaFormat::Json,
+        )],
+        HostedLimits::default(),
+        ScratchRoot {
+            dir: std::env::temp_dir(),
+            ledger: scratch.clone(),
+        },
+    )
+    .expect("workspace");
+    workspace.memory = Some(ByteLedger::new(inputs + written + view_mem - 1));
+    let workspace = Arc::new(workspace);
+    let refused = writer_of(&workspace).extract("/inputs/nulls.json", "/work/fail.json");
+    assert!(busy_stop(&refused, "memory"), "{refused:?}");
+    assert_eq!(
+        scratch.used(),
+        inputs,
+        "extraction view failure cleans up staged scratch bytes"
+    );
+    assert!(!workspace.work_dir().join("fail.json").exists());
+    assert_eq!(
+        std::fs::read_dir(workspace.root.join("staging"))
+            .expect("staging")
+            .count(),
+        0
+    );
+
+    // 2. Direct write failure at atomic rename (read-only destination dir).
+    let ro = workspace.work_dir().join("ro");
+    std::fs::create_dir(&ro).expect("ro dir");
+    let unlocked = std::fs::metadata(&ro).expect("ro meta").permissions();
+    let mut readonly = unlocked.clone();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&ro, readonly).expect("lock ro dir");
+
+    let failed_write = writer_of(&workspace).write("/work/ro/out.txt", "staged payload");
+    assert!(
+        matches!(failed_write, Err(ToolError::Invocation { .. })),
+        "rename failure reports invocation error, got {failed_write:?}"
+    );
+    assert_eq!(
+        scratch.used(),
+        inputs,
+        "direct write rename failure cleans up staged scratch bytes"
+    );
+    assert!(!ro.join("out.txt").exists());
+    assert_eq!(
+        std::fs::read_dir(workspace.root.join("staging"))
+            .expect("staging")
+            .count(),
+        0
+    );
+
+    std::fs::set_permissions(&ro, unlocked).expect("unlock ro dir");
 }

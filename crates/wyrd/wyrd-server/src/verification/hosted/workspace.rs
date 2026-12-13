@@ -107,6 +107,37 @@ impl Workspaces {
         }
     }
 
+    /// Open an empty pooled workspace without external evidence storage, so
+    /// non-Postgres integration tests can exercise root recycling and scratch
+    /// custody directly.
+    ///
+    /// # Errors
+    /// Returns [`BlockError::Retryable`] when a fresh root cannot be created.
+    #[cfg(feature = "test-support")]
+    pub fn open_empty_for_test(&self) -> Result<Workspace, BlockError> {
+        let mut workspace = self.take_root()?;
+        workspace.free = Some(Arc::clone(&self.free));
+        Ok(workspace)
+    }
+
+    /// Reuse a cleaned root or allocate one with the same process resources.
+    ///
+    /// # Errors
+    /// Returns a retryable error if the root cannot be created.
+    fn take_root(&self) -> Result<Workspace, BlockError> {
+        let reused = self
+            .free
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop();
+        let mut workspace = match reused {
+            Some(root) => Workspace::empty(root, self.limits, Some(self.scratch.clone())),
+            None => Workspace::create(self.limits, Some(self.scratch.clone()))?,
+        };
+        workspace.memory = Some(self.memory.clone());
+        Ok(workspace)
+    }
+
     /// Materialize `files`, keyed by `/inputs/...` path, for one invocation.
     ///
     /// Admission never waits: bytes that process memory or scratch cannot
@@ -144,16 +175,7 @@ impl Workspaces {
         let limits = self.limits;
         // Created inline, a few directory creations, so a refusal below
         // answers before the open first awaits.
-        let reused = self
-            .free
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop();
-        let mut workspace = match reused {
-            Some(root) => Workspace::empty(root, limits, Some(self.scratch.clone())),
-            None => Workspace::create(limits, Some(self.scratch.clone()))?,
-        };
-        workspace.memory = Some(self.memory.clone());
+        let mut workspace = self.take_root()?;
         workspace.index = Some(evidence.index());
         let mut pending = Vec::with_capacity(files.len());
         let mut directories = Vec::new();
@@ -476,7 +498,7 @@ pub struct OpenedFile {
 }
 
 /// Why a `/work` write was refused before it ran.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WriteRefusal {
     /// The write would pass the workspace's `/work` or scratch limit.
     #[error("the /work write limit is reached")]
@@ -484,6 +506,9 @@ pub enum WriteRefusal {
     /// Process scratch, shared with every workspace and spill, is full.
     #[error("process scratch has no room for the /work write now")]
     Scratch,
+    /// Measuring `/work` on disk failed, so remaining space is unknown.
+    #[error("measuring /work failed: {0}")]
+    Measure(String),
 }
 
 /// One file to place under `/inputs`.
@@ -544,6 +569,17 @@ impl Drop for Workspace {
     /// spill file's does; boot clears the scratch root.
     fn drop(&mut self) {
         let root = std::mem::take(&mut self.root);
+        let retained = self
+            .retained
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let (Some(scratch), Some(retained)) = (&self.scratch, retained) {
+            scratch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .merge(retained);
+        }
         let scratch = Custody {
             charge: self.scratch.take(),
             root: root.clone(),
@@ -575,17 +611,28 @@ impl Drop for Workspace {
     }
 }
 
+/// One-shot failure or observation point for staged file removal.
+#[cfg(test)]
+type CleanupHook = Box<dyn FnOnce(&Path) + Send>;
+
 /// Directory cleanup and outstanding file descriptors share one reservation.
 type ScratchCharge = Arc<std::sync::Mutex<ByteCharge>>;
 
-/// A staging worker may outlive its waiter. Keep the scratch reservation
-/// and, for a download into `/work`, the writer's turn until the file closes.
+/// A staging worker may outlive its waiter. Keep input scratch custody or a
+/// download's [`StagedWrite`] alive until the last worker closes its file.
 #[derive(Clone)]
-pub(super) struct Staging {
-    /// Prevent reuse of the charge after an open file has been unlinked.
-    _scratch: Option<ScratchCharge>,
-    /// Prevent a subsequent writer from resizing a pending download's charge.
-    _writer: Option<Arc<WorkspaceWriter>>,
+pub(super) enum Staging {
+    /// Prevent reuse of input scratch after an open file has been unlinked.
+    Input {
+        /// Shared workspace scratch charge kept alive until the file closes.
+        _scratch: Option<ScratchCharge>,
+    },
+    /// Keep a `/work` download's writer turn, staged path, and split charge
+    /// alive across every worker until the last descriptor closes.
+    Download {
+        /// Shared staged-write owner kept alive until the last descriptor closes.
+        _staged: Arc<StagedWrite>,
+    },
 }
 
 /// A workspace's scratch charge while its directory is being cleaned up.
@@ -641,13 +688,27 @@ fn remove(root: &Path) -> bool {
     }
 }
 
-/// Empties `root`'s `inputs/`, `work/` and `staging/`, keeping the three
-/// directories, without following any link an invocation left.
+/// Empties `root`'s `inputs/`, `work/` and `staging/`, keeping only those
+/// three directories, without following any link an invocation left.
 ///
 /// # Errors
-/// Returns the IO error when one of the three is missing or not a
-/// directory, or an entry cannot be removed.
+/// Returns an IO error when `root` contains an unexpected entry, when one of
+/// the three expected directories is missing or not a directory, or when an
+/// entry cannot be removed.
 fn empty_root(root: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !WORKSPACE_DIRS
+            .iter()
+            .any(|expected| name == std::ffi::OsStr::new(expected))
+        {
+            return Err(std::io::Error::other(format!(
+                "unexpected workspace root entry {}",
+                entry.path().display()
+            )));
+        }
+    }
     for dir in WORKSPACE_DIRS {
         let dir = root.join(dir);
         if !std::fs::symlink_metadata(&dir)?.is_dir() {
@@ -765,14 +826,19 @@ pub struct Workspace {
     mounts: Mounts,
     /// Bytes the inputs, staged or placed, take from the scratch limit.
     inputs_bytes: u64,
-    /// Held by one `/work` writer at a time, so each sees the space the
-    /// others left; shared so blocking work can own its turn.
-    writer: Arc<tokio::sync::Mutex<()>>,
+    /// Shared by `/work` readers and held exclusively by one `/work` writer at
+    /// a time, so reads see stable files and each writer sees the space the
+    /// others left; shared so blocking work can own its access guard.
+    access: Arc<tokio::sync::RwLock<()>>,
     /// Limits in force.
     limits: HostedLimits,
-    /// The scratch charge for the bytes on disk plus the `/work` write in
-    /// flight. Staging files can hold the same charge across cancellation.
+    /// The scratch charge for the bytes on disk plus any active Python write.
+    /// Input staging files can hold the same charge across cancellation.
     scratch: Option<ScratchCharge>,
+    /// Split scratch charges from staged writes whose temporary file cleanup
+    /// failed or was abandoned. Never shrunk by subsequent admissions; merged
+    /// back into `scratch` once at [`Workspace::drop`] for [`Custody`].
+    retained: std::sync::Mutex<Option<ByteCharge>>,
     /// The process memory ledger `fs.extract` charges for the document it
     /// reads and the output it builds, or `None` for an uncharged workspace.
     memory: Option<ByteLedger>,
@@ -790,6 +856,10 @@ pub struct Workspace {
     /// read documents through, or `None` for a workspace materialized
     /// without an evidence reader, which extracts directly.
     index: Option<TenantIndex>,
+    /// A test hook invoked immediately before unlinking a staged temporary
+    /// file during failure or cancellation cleanup.
+    #[cfg(test)]
+    before_stage_cleanup: std::sync::Mutex<Option<CleanupHook>>,
 }
 
 impl Workspace {
@@ -853,24 +923,49 @@ impl Workspace {
             inputs: BTreeMap::new(),
             mounts: Mounts::default(),
             inputs_bytes: 0,
-            writer: Arc::new(tokio::sync::Mutex::new(())),
+            access: Arc::new(tokio::sync::RwLock::new(())),
             limits,
             scratch: scratch
                 .map(|scratch| Arc::new(std::sync::Mutex::new(scratch.ledger.empty_charge()))),
+            retained: std::sync::Mutex::default(),
             memory: None,
             free: None,
             views: std::sync::Mutex::default(),
             downloads: std::sync::Mutex::default(),
             issued: std::sync::Mutex::default(),
             index: None,
+            #[cfg(test)]
+            before_stage_cleanup: std::sync::Mutex::default(),
         }
     }
 
-    /// Share existing custody with the staging worker without charging again.
+    /// Invoke a test callback before unlinking the next staged file.
+    #[cfg(test)]
+    pub(super) fn set_before_stage_cleanup(&self, hook: CleanupHook) {
+        *self
+            .before_stage_cleanup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    }
+
+    /// Share existing custody with the input staging worker without charging
+    /// again.
     fn staging(&self) -> Staging {
-        Staging {
+        Staging::Input {
             _scratch: self.scratch.clone(),
-            _writer: None,
+        }
+    }
+
+    /// Retain a split scratch charge whose staged temporary file could not be
+    /// confirmed deleted; merged back into `scratch` once at [`Drop`].
+    fn retain_staged(&self, charge: ByteCharge) {
+        let mut retained = self
+            .retained
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match retained.as_mut() {
+            Some(held) => held.merge(charge),
+            None => *retained = Some(charge),
         }
     }
 
@@ -1147,14 +1242,29 @@ impl Workspace {
         self.root.join("work")
     }
 
+    /// Wait for shared `/work` read access, returning a [`WorkspaceReader`]
+    /// bound to this workspace; dropping it lets a waiting writer in once the
+    /// last reader finishes.
+    ///
+    /// Cancelling the wait gives up the request. The returned reader owns both
+    /// the workspace handle and its shared guard, so blocking work moved to
+    /// another thread keeps read access until its descriptors close.
+    pub async fn reader(self: &Arc<Self>) -> WorkspaceReader {
+        let guard = Arc::clone(&self.access).read_owned().await;
+        WorkspaceReader {
+            workspace: Arc::clone(self),
+            _guard: guard,
+        }
+    }
+
     /// Wait to be the only `/work` writer, returning a [`WorkspaceWriter`]
-    /// bound to this workspace; dropping it lets the next writer in.
+    /// bound to this workspace; dropping it lets the next reader or writer in.
     ///
     /// Cancelling the wait gives up the turn. The returned writer owns both
     /// the workspace handle and its exclusive guard, so blocking work moved
     /// to another thread keeps the turn until it ends.
     pub async fn writer(self: &Arc<Self>) -> WorkspaceWriter {
-        let guard = Arc::clone(&self.writer).lock_owned().await;
+        let guard = Arc::clone(&self.access).write_owned().await;
         WorkspaceWriter {
             workspace: Arc::clone(self),
             _guard: guard,
@@ -1162,7 +1272,7 @@ impl Workspace {
     }
 
     /// Freeze `/work` file or directory `path` for publication, read while
-    /// holding [`Self::writer`] so no `/work` writer changes it mid-read and
+    /// holding [`Self::reader`] so no `/work` writer changes it mid-read and
     /// later writes never reach the frozen copy.
     ///
     /// A directory is walked completely or refused: every entry must be a
@@ -1195,17 +1305,17 @@ impl Workspace {
                 "a path under /work without empty, . or .. segments",
             ));
         }
-        let writer = self.writer().await;
+        let reader = self.reader().await;
         let path = path.to_owned();
-        // The blocking read owns the writer turn, so a cancelled caller
-        // never lets a writer in while the read still runs.
-        work.spawn_blocking(move || writer.snapshot(&path))
+        // The blocking read owns shared access, so a cancelled caller never
+        // lets a writer in while the read still runs.
+        work.spawn_blocking(move || reader.snapshot(&path))
             .await
             .map_err(|error| invocation(error.to_string()))?
     }
 
     /// [`Self::freeze`]'s read of `/work` path `path`; the caller holds
-    /// [`Self::writer`] and runs it on the blocking pool.
+    /// [`Self::reader`] and runs it on the blocking pool.
     ///
     /// # Errors
     /// Returns [`Self::freeze`]'s refusals and failures.
@@ -1298,14 +1408,18 @@ impl Workspace {
     /// [`Self::writer`]; otherwise concurrent writers share the remainder.
     ///
     /// # Errors
-    /// Returns [`BlockError::Retryable`] when a mount directory cannot open.
+    /// Returns [`BlockError::Retryable`] when measuring `/work` fails or a
+    /// mount directory cannot open.
     pub fn mounts(&self) -> Result<Vec<MountSpec>, BlockError> {
         let unopened = |error: monty_pool::PoolError| BlockError::Retryable {
             reason: format!("a workspace mount failed: {error}"),
         };
+        let room = self.work_room().map_err(|reason| BlockError::Retryable {
+            reason: format!("measuring /work failed: {reason}"),
+        })?;
         let mut work =
             MountSpec::new("/work", self.work_dir(), MountSpecMode::ReadWrite).map_err(unopened)?;
-        work.write_bytes_limit = Some(self.work_room());
+        work.write_bytes_limit = Some(room);
         Ok(vec![
             MountSpec::new("/inputs", self.inputs_dir(), MountSpecMode::ReadOnly)
                 .map_err(unopened)?,
@@ -1316,40 +1430,67 @@ impl Workspace {
     /// The bytes `/work` may still grow by: the smaller of the `/work` write
     /// limit and the scratch left after inputs, less what `/work` holds now,
     /// measured from disk. Call it while holding [`Self::writer`].
-    #[must_use]
-    fn work_room(&self) -> u64 {
-        self.room_beside(self.work_held())
-    }
-
-    /// Admit one `/work` write of `bytes`: refuse it past [`Self::work_room`],
-    /// and for a charged workspace set its scratch charge to its inputs,
-    /// what `/work` holds, and `bytes`, refusing the write when the process
-    /// scratch ledger cannot grant that. Call it while holding
-    /// [`Self::writer`] and before writing, so the charge always covers
-    /// what is on disk plus the one write in flight; a later admission
-    /// returns what the write did not use or a removed file freed.
     ///
     /// # Errors
-    /// Returns [`WriteRefusal`] naming the limit that refused the write.
-    fn admit_write(&self, bytes: u64) -> Result<(), WriteRefusal> {
-        let held = self.work_held();
-        if bytes > self.room_beside(held) {
+    /// Returns [`Self::work_held`]'s measurement error.
+    fn work_room(&self) -> Result<u64, String> {
+        Ok(self.room_beside(self.work_held()?))
+    }
+
+    /// Admit one `/work` write of `bytes` replacing `replaced` existing bytes
+    /// (`0` for create-only writes and Python mutations).
+    ///
+    /// Enforces the local `/work` final size `(held - replaced) + bytes`
+    /// against [`Self::work_limit`] and covers the peak scratch total
+    /// `inputs_bytes + held + bytes` on the process ledger using checked
+    /// arithmetic. Never shrinks [`Self::retained`]. When `split` is `true`,
+    /// splits off `bytes` into a separate [`ByteCharge`] for a native
+    /// [`StagedWrite`] before any bytes are written.
+    ///
+    /// On a measurement or arithmetic error, the prior scratch charge stays
+    /// untouched. Call only while holding [`Self::writer`].
+    ///
+    /// # Errors
+    /// Returns [`WriteRefusal`] naming the limit, process scratch, or
+    /// measurement failure that refused the write.
+    fn admit_bytes(
+        &self,
+        bytes: u64,
+        replaced: u64,
+        split: bool,
+    ) -> Result<Option<ByteCharge>, WriteRefusal> {
+        let held = self.work_held().map_err(WriteRefusal::Measure)?;
+        let final_work = held
+            .checked_sub(replaced)
+            .and_then(|kept| kept.checked_add(bytes))
+            .ok_or_else(|| WriteRefusal::Measure("workspace byte total overflowed".to_owned()))?;
+        if final_work > self.work_limit() {
             return Err(WriteRefusal::Limit);
         }
         let Some(charge) = &self.scratch else {
-            return Ok(());
+            return Ok(None);
         };
+        let want = self
+            .inputs_bytes
+            .checked_add(held)
+            .and_then(|total| total.checked_add(bytes))
+            .ok_or_else(|| WriteRefusal::Measure("workspace byte total overflowed".to_owned()))?;
         let mut charge = charge
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let want = self.inputs_bytes.saturating_add(held).saturating_add(bytes);
         let charged = charge.bytes();
         match want.checked_sub(charged) {
-            None => {
-                charge.shrink(charged - want);
-                Ok(())
-            }
-            Some(more) => charge.try_grow(more).map_err(|_| WriteRefusal::Scratch),
+            None => charge.shrink(charged - want),
+            Some(more) => charge.try_grow(more).map_err(|_| WriteRefusal::Scratch)?,
+        }
+        if split {
+            Ok(Some(
+                charge
+                    .split(bytes)
+                    .expect("admitted scratch charge covers staged bytes"),
+            ))
+        } else {
+            Ok(None)
         }
     }
 
@@ -1400,25 +1541,28 @@ impl Workspace {
         Ok(shown)
     }
 
-    /// Bytes `/work` holds on disk now.
-    fn work_held(&self) -> u64 {
-        walkdir(&self.work_dir(), usize::MAX)
-            .0
-            .iter()
-            .map(|(_, size)| size)
-            .sum()
+    /// Bytes `/work` holds on disk now, failing on any incomplete scan or
+    /// arithmetic overflow so callers retain their prior charge on uncertainty.
+    ///
+    /// # Errors
+    /// Returns a description of the directory, entry, metadata, or arithmetic
+    /// failure.
+    fn work_held(&self) -> Result<u64, String> {
+        measure_dir_bytes(&self.work_dir())
+    }
+
+    /// Maximum regular-file bytes `/work` may hold after inputs.
+    fn work_limit(&self) -> u64 {
+        self.limits.work_write_max_bytes.min(
+            self.limits
+                .scratch_max_bytes
+                .saturating_sub(self.inputs_bytes),
+        )
     }
 
     /// The room `/work` has while it holds `held` bytes.
     fn room_beside(&self, held: u64) -> u64 {
-        self.limits
-            .work_write_max_bytes
-            .min(
-                self.limits
-                    .scratch_max_bytes
-                    .saturating_sub(self.inputs_bytes),
-            )
-            .saturating_sub(held)
+        self.work_limit().saturating_sub(held)
     }
 
     /// Original slots behind `/inputs` file `path`.
@@ -1455,7 +1599,7 @@ impl Workspace {
     /// Returns [`Self::file`]'s refusals, a busy host stop when process
     /// memory cannot hold the file now, and an [`invocation`] failure for
     /// a local read error.
-    pub fn opened(&self, path: &str) -> Result<OpenedFile, ToolError> {
+    fn opened(&self, path: &str) -> Result<OpenedFile, ToolError> {
         let (host, _) = self.file(path)?;
         let (bytes, charge) = self.read_charged(&host)?;
         let input = self.inputs.get(path);
@@ -1483,7 +1627,7 @@ impl Workspace {
     /// # Errors
     /// Returns a `workspace_path` [`invalid`] refusal for a path outside the
     /// workspace.
-    pub fn list(&self, dir: &str) -> Result<Value, ToolError> {
+    fn list(&self, dir: &str) -> Result<Value, ToolError> {
         let prefix = format!("{}/", dir.trim_end_matches('/'));
         if prefix != "/inputs/" && prefix != "/work/" && self.host(dir).is_none() {
             return Err(outside(dir));
@@ -1546,7 +1690,7 @@ impl Workspace {
     /// # Errors
     /// Returns [`Self::text`]'s errors and a `result_limit` [`invalid`]
     /// refusal for a path too long for any piece to fit the limit.
-    pub fn read(&self, path: &str, start: usize) -> Result<Value, ToolError> {
+    fn read(&self, path: &str, start: usize) -> Result<Value, ToolError> {
         let (text, sources) = self.text(path)?;
         let units = lines(&text);
         let mut out = Collected::new(
@@ -1593,7 +1737,7 @@ impl Workspace {
     /// # Errors
     /// Returns [`Self::evidence`]'s errors and a `result_limit` [`invalid`]
     /// refusal for a path too long for any piece to fit the limit.
-    pub fn read_evidence(
+    fn read_evidence(
         &self,
         path: &str,
         start: usize,
@@ -1652,11 +1796,7 @@ impl Workspace {
     /// Returns an [`invalid`] refusal: `search_query` for an empty query,
     /// `search_pattern` for an invalid pattern, [`glob`]'s refusals, and
     /// [`Self::scope`]'s.
-    pub fn search(
-        &self,
-        search: &Search,
-        references: &EvidenceReferences,
-    ) -> Result<Value, ToolError> {
+    fn search(&self, search: &Search, references: &EvidenceReferences) -> Result<Value, ToolError> {
         if search.query.is_empty() {
             return Err(invalid(
                 "search_query",
@@ -2042,128 +2182,6 @@ impl Workspace {
         }))
     }
 
-    /// `fs.extract`: run the shared extractor over workspace file `path` and
-    /// write its `ExtractOutput` JSON to the new `/work` file `output_path`.
-    ///
-    /// The document's format is its declared or stored format, else its
-    /// extension. The output is written to a temporary file outside `/work`
-    /// and moved into place only when complete and never over an existing
-    /// file, so a failure leaves no usable destination. Call it while
-    /// holding [`Self::writer`] so the `/work` budget it checks stays true.
-    ///
-    /// # Errors
-    /// Returns [`Self::file`]'s errors and an [`invalid`] refusal:
-    /// `extractable_document` for an unextractable file,
-    /// `extraction_refused` when the extractor refuses it, `output_path`
-    /// for an output outside `/work`, `output_exists` for one already
-    /// present, and `work_budget` for one over the `/work` budget. A local
-    /// IO or serialization failure is an [`invocation`] failure. Insufficient
-    /// process memory or scratch stops the call busy.
-    fn extract(&self, path: &str, output_path: &str) -> Result<Value, ToolError> {
-        let (host, sources) = self.file(path)?;
-        let format = self
-            .inputs
-            .get(path)
-            .and_then(|input| input.format)
-            .or_else(|| {
-                path.rsplit_once('.')
-                    .and_then(|(_, extension)| extension.parse().ok())
-            })
-            .filter(|format: &MediaFormat| format.is_extractable())
-            .ok_or_else(|| {
-                invalid(
-                    "extractable_document",
-                    "path",
-                    path,
-                    format!("{path} is not an extractable document"),
-                    "a PDF, DOCX, PPTX, XLSX, HTML, or other extractable document",
-                )
-            })?;
-        let target = self.new_target(output_path, "output_path")?;
-        let (bytes, mut held) = self.read_charged(&host)?;
-        let output = self
-            .extract_document(&bytes, format, held.as_mut())?
-            .map_err(|error| {
-                invalid(
-                    "extraction_refused",
-                    "path",
-                    path,
-                    format!("{path} cannot be extracted: {}", error.0),
-                    "a well-formed document within the extraction limits",
-                )
-            })?;
-        // Only the staged file holds the complete encoding.
-        let written = crate::verification::encoded_len(&output, true);
-        match self.admit_write(written) {
-            Ok(()) => {}
-            Err(WriteRefusal::Scratch) => {
-                return Err(host_stop(BlockError::Busy {
-                    reason: WriteRefusal::Scratch.to_string(),
-                }));
-            }
-            Err(refusal @ WriteRefusal::Limit) => {
-                return Err(invalid(
-                    "work_budget",
-                    "output_path",
-                    output_path,
-                    format!("{output_path} cannot be written: {refusal}"),
-                    "fewer or smaller /work files",
-                ));
-            }
-        }
-        self.confine_parent(&target, output_path, "output_path")?;
-        let mut staged = tempfile::NamedTempFile::new_in(&self.root).map_err(failed)?;
-        let digest = {
-            let mut writer = Hashing {
-                inner: std::io::BufWriter::new(staged.as_file_mut()),
-                hasher: sha2::Sha256::new(),
-            };
-            serde_json::to_writer_pretty(&mut writer, &output).map_err(|error| {
-                invocation(format!("the extraction does not serialize: {error}"))
-            })?;
-            std::io::Write::flush(&mut writer).map_err(failed)?;
-            <[u8; 32]>::from(writer.hasher.finalize())
-        };
-        // The output's evidence view is its one original source's units, so a
-        // passage found in it is cited where it sits in that source. Only a
-        // source's own bytes in a declared format have locations citation
-        // validation can read; any other lineage cites the whole source.
-        let input = self.inputs.get(path).and_then(|input| {
-            let mut sources = input.sources.iter();
-            let slot = sources.next().filter(|_| sources.next().is_none())?;
-            Some((
-                slot,
-                input.format.is_some() && input.origin == Origin::Original,
-            ))
-        });
-        let view = input
-            .map(|(slot, precise)| -> Result<ExtractedView, ToolError> {
-                let mut found = Units::new(self.projection_charge());
-                found.document(&output, &bytes).map_err(|_| memory_busy())?;
-                Ok(ExtractedView {
-                    digest,
-                    units: Self::held(slot, found, precise)?,
-                })
-            })
-            .transpose()?;
-        staged
-            .persist_noclobber(&target)
-            .map_err(|error| placed(error.error, output_path, "output_path"))?;
-        let evidence = view.is_some();
-        if let Some(view) = view {
-            self.views
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(output_path.to_owned(), view);
-        }
-        Ok(json!({
-            "output_path": output_path,
-            "sources": sources,
-            "extractor_version": EXTRACT_VERSION,
-            "evidence": evidence,
-        }))
-    }
-
     /// The host path of `path`, a file path under `/work` that does not
     /// exist yet, named by argument `field`.
     ///
@@ -2208,77 +2226,6 @@ impl Workspace {
         }
     }
 
-    /// Begin `artifacts.download` of `size` bytes to new `/work` file
-    /// `destination`: admit the write, create its parents, and return its
-    /// host path beside a staging path outside every mount, which is removed
-    /// when dropped unplaced.
-    ///
-    /// Call it while holding [`Self::writer`], and hold it until
-    /// [`Self::place_download`], so the admitted charge covers the staged
-    /// bytes.
-    ///
-    /// # Errors
-    /// Returns [`Self::new_target`]'s refusals, a `work_budget` [`invalid`]
-    /// refusal past the `/work` budget, a busy host stop when process scratch
-    /// cannot hold the file now, and an [`invocation`] failure for local IO.
-    fn begin_download(
-        &self,
-        destination: &str,
-        size: u64,
-    ) -> Result<(PathBuf, tempfile::TempPath), ToolError> {
-        let target = self.new_target(destination, "destination")?;
-        match self.admit_write(size) {
-            Ok(()) => {}
-            Err(WriteRefusal::Scratch) => {
-                return Err(host_stop(BlockError::Busy {
-                    reason: WriteRefusal::Scratch.to_string(),
-                }));
-            }
-            Err(refusal @ WriteRefusal::Limit) => {
-                return Err(invalid(
-                    "work_budget",
-                    "destination",
-                    destination,
-                    format!("{destination} cannot be written: {refusal}"),
-                    "fewer or smaller /work files",
-                ));
-            }
-        }
-        self.confine_parent(&target, destination, "destination")?;
-        let staged = tempfile::Builder::new()
-            .prefix("download-")
-            .make_in(&self.root, |path| Ok(path.to_owned()))
-            .map_err(failed)?
-            .into_temp_path();
-        Ok((target, staged))
-    }
-
-    /// Finish a download: rename the verified `staged` file to `target`,
-    /// the host path of `destination`, never replacing a file, and remember
-    /// `original` as the source of bytes with digest `sha256`.
-    ///
-    /// # Errors
-    /// Returns an `output_exists` [`invalid`] refusal when `destination`
-    /// appeared meanwhile and an [`invocation`] failure for local IO; either
-    /// way the staged file is removed.
-    fn place_download(
-        &self,
-        staged: tempfile::TempPath,
-        target: &Path,
-        destination: &str,
-        sha256: Sha256Hex,
-        original: ArtifactFileRef,
-    ) -> Result<(), ToolError> {
-        staged
-            .persist_noclobber(target)
-            .map_err(|error| placed(error.error, destination, "destination"))?;
-        self.downloads
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(destination.to_owned(), (sha256, original));
-        Ok(())
-    }
-
     /// The Artifact original `artifacts.download` placed at `/work` file
     /// `path`, if the file still holds bytes with digest `sha256`.
     pub fn downloaded(&self, path: &str, sha256: &Sha256Hex) -> Option<ArtifactFileRef> {
@@ -2288,149 +2235,6 @@ impl Workspace {
             .get(path)
             .filter(|(written, _)| written == sha256)
             .map(|(_, original)| original.clone())
-    }
-
-    /// `fs.write`: create or replace the regular `/work` file `path` with
-    /// UTF-8 `content`, creating missing parent directories, and return the
-    /// path and byte count written.
-    ///
-    /// Run it on the blocking pool while holding [`Self::writer`], so the
-    /// `/work` budget and scratch charge it admits stay true. Every existing parent must be a
-    /// real directory and an existing target a regular file, so a write never
-    /// follows a link out of `/work`. The budget counts a replaced file once;
-    /// a refused write creates nothing, and the new bytes land by rename, so
-    /// a failed write never leaves a partial file.
-    ///
-    /// # Errors
-    /// Returns an [`invalid`] refusal: `write_path` for a path outside
-    /// `/work` (`/inputs` included), `write_parent` for a parent that is not
-    /// a directory, `regular_file` for a target that is a directory, link, or
-    /// special file, and `work_budget` for content over the `/work` budget. A
-    /// local IO failure is an [`invocation`] failure. A write process scratch
-    /// cannot hold now is a busy host stop, so the session stops rather than
-    /// answering the model.
-    fn write(&self, path: &str, content: &str) -> Result<Value, ToolError> {
-        let rest = relative(path, "/work/").ok_or_else(|| {
-            invalid(
-                "write_path",
-                "path",
-                path,
-                format!("{path} is not a file path under /work; /inputs is read-only"),
-                "a file path under /work without empty, . or .. segments",
-            )
-        })?;
-        let segments: Vec<&str> = rest.split('/').collect();
-        let (name, parents) = segments.split_last().ok_or_else(|| outside(path))?;
-        let mut parent = self.work_dir();
-        let mut missing_parents = Vec::new();
-        for segment in parents {
-            parent.push(segment);
-            if !missing_parents.is_empty() {
-                missing_parents.push(parent.clone());
-                continue;
-            }
-            match parent.symlink_metadata() {
-                Ok(meta) if meta.is_dir() => {}
-                Ok(_) => {
-                    return Err(invalid(
-                        "write_parent",
-                        "path",
-                        path,
-                        format!("a parent of {path} is a file, link, or special file"),
-                        "a path whose existing parents are directories",
-                    ));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    missing_parents.push(parent.clone());
-                }
-                Err(error) => return Err(failed(error)),
-            }
-        }
-        let target = parent.join(name);
-        let replaced = match target.symlink_metadata() {
-            Ok(meta) if meta.is_file() => meta.len(),
-            Ok(_) => {
-                return Err(invalid(
-                    "regular_file",
-                    "path",
-                    path,
-                    format!("{path} is a directory, link, or special file"),
-                    "a new or existing regular file",
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(failed(error)),
-        };
-        let bytes = u64::try_from(content.len()).unwrap_or(u64::MAX);
-        // The new content is written to a temporary file beside the file it
-        // replaces and renamed over it, so for that moment both are on disk.
-        // The admission below holds the replaced file and asks only for what
-        // the write adds; the rest of the copy is charged here first, so a
-        // refusal leaves the original untouched.
-        let ledger = self.scratch.as_ref().map(|charge| {
-            charge
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .ledger()
-                .clone()
-        });
-        let _copy = ledger
-            .as_ref()
-            .map(|ledger| ledger.try_charge(bytes.min(replaced)))
-            .transpose()
-            .map_err(|_| {
-                host_stop(BlockError::Busy {
-                    reason: WriteRefusal::Scratch.to_string(),
-                })
-            })?;
-        match self.admit_write(bytes.saturating_sub(replaced)) {
-            Ok(()) => {}
-            Err(WriteRefusal::Scratch) => {
-                return Err(host_stop(BlockError::Busy {
-                    reason: WriteRefusal::Scratch.to_string(),
-                }));
-            }
-            Err(WriteRefusal::Limit) => {
-                return Err(invalid(
-                    "work_budget",
-                    "content",
-                    path,
-                    format!("{path} would exceed the /work write budget"),
-                    "fewer or smaller /work files",
-                ));
-            }
-        }
-        for directory in &missing_parents {
-            std::fs::create_dir(directory).map_err(failed)?;
-        }
-        let mut staged = tempfile::NamedTempFile::new_in(&self.root).map_err(failed)?;
-        let persisted = match std::io::Write::write_all(&mut staged, content.as_bytes()) {
-            Ok(()) => staged
-                .persist(&target)
-                .map_err(|error| (error.file, error.error)),
-            Err(error) => Err((staged, error)),
-        };
-        if let Err((staged, error)) = persisted {
-            let left = staged.path().to_owned();
-            if let Err(cleanup) = staged.close() {
-                // Nothing on disk accounts for a surviving temporary file,
-                // so its largest size stays charged.
-                if let Some(ledger) = &ledger {
-                    retain(
-                        Arc::new(std::sync::Mutex::new(ledger.charge_infallible(bytes))),
-                        &left,
-                        &cleanup,
-                    );
-                }
-            }
-            return Err(failed(error));
-        }
-        // The new bytes are scratch, never the extraction a view described.
-        self.views
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(path);
-        Ok(json!({"path": path, "bytes": bytes}))
     }
 
     /// Most `/work` entries a list or search visits: no result could show
@@ -2556,22 +2360,21 @@ impl Workspace {
     }
 }
 
-/// Exclusive `/work` writer turn bound to the [`Workspace`] it guards.
+/// Shared `/work` read access bound to the [`Workspace`] it guards.
 ///
-/// Acquired through [`Workspace::writer`]. Every operation that resizes
-/// shared scratch or mutates `/work` runs through this handle, so no caller
-/// can change the workspace's reservation without owning its matching writer
-/// turn. Dropping the handle releases the turn unless a staging worker still
-/// holds a shared guard until its file closes.
-pub struct WorkspaceWriter {
-    /// The workspace whose `/work` turn this handle owns.
+/// Acquired through [`Workspace::reader`]. Every operation that reads the
+/// mutable `/work` tree runs through this handle, so concurrent readers can
+/// enter together while writers wait until the last reader finishes. No
+/// general `Deref` is exposed so callers cannot reach unrestricted methods.
+pub struct WorkspaceReader {
+    /// The workspace whose `/work` read access this handle owns.
     workspace: Arc<Workspace>,
-    /// Release the turn only after the last worker has finished.
-    _guard: tokio::sync::OwnedMutexGuard<()>,
+    /// Release shared access only after the blocking read closes its files.
+    _guard: tokio::sync::OwnedRwLockReadGuard<()>,
 }
 
-impl WorkspaceWriter {
-    /// Own the full writer turn while a publication reads its snapshot.
+impl WorkspaceReader {
+    /// Own shared read access while a publication reads its snapshot.
     ///
     /// # Errors
     /// Propagates path, budget and IO failures from the workspace.
@@ -2579,61 +2382,584 @@ impl WorkspaceWriter {
         self.workspace.snapshot(path)
     }
 
-    /// A download shares its turn with the staged file until the file closes.
-    pub(super) fn staging(self: &Arc<Self>) -> Staging {
-        Staging {
-            _writer: Some(Arc::clone(self)),
-            ..self.workspace.staging()
+    /// Read regular workspace file `path` whole for `artifacts.open` under
+    /// this shared read guard.
+    ///
+    /// # Errors
+    /// Returns path and budget refusals, a busy host stop when process memory
+    /// cannot hold the file now, and an invocation failure for local IO.
+    pub fn opened(&self, path: &str) -> Result<OpenedFile, ToolError> {
+        self.workspace.opened(path)
+    }
+
+    /// `fs.list` under this shared read guard.
+    ///
+    /// # Errors
+    /// Returns a `workspace_path` refusal for a path outside the workspace.
+    pub fn list(&self, dir: &str) -> Result<Value, ToolError> {
+        self.workspace.list(dir)
+    }
+
+    /// `fs.read` under this shared read guard.
+    ///
+    /// # Errors
+    /// Returns text-reading errors and a `result_limit` refusal for an
+    /// oversized path.
+    pub fn read(&self, path: &str, start: usize) -> Result<Value, ToolError> {
+        self.workspace.read(path, start)
+    }
+
+    /// `fs.read` evidence view under this shared read guard.
+    ///
+    /// # Errors
+    /// Returns path, evidence-view, and budget refusals, a busy host stop when
+    /// process memory cannot hold the view or reference, and invocation
+    /// failures for local IO.
+    pub fn read_evidence(
+        &self,
+        path: &str,
+        start: usize,
+        references: &EvidenceReferences,
+    ) -> Result<Value, ToolError> {
+        self.workspace.read_evidence(path, start, references)
+    }
+
+    /// `fs.search` under this shared read guard.
+    ///
+    /// # Errors
+    /// Returns scope, glob, regex, and budget refusals, a busy host stop when
+    /// process memory cannot hold an evidence view or reference, and
+    /// invocation failures for local IO.
+    pub fn search(
+        &self,
+        search: &Search,
+        references: &EvidenceReferences,
+    ) -> Result<Value, ToolError> {
+        self.workspace.search(search, references)
+    }
+}
+
+/// Single cleanup scope guard for one native [`StagedWrite`].
+///
+/// Owns the exclusive [`WorkspaceWriter`], the private temporary file path
+/// under `root/staging/`, and the split scratch [`ByteCharge`]. Calling
+/// [`Self::cleanup_now`] unlinks the file inline and either returns or retains
+/// the charge before releasing the writer turn. Dropping an armed guard
+/// without running [`Self::cleanup_now`] (for example when a `spawn_blocking`
+/// cleanup task is abandoned during runtime shutdown) automatically retains
+/// the charge on the workspace before releasing the writer turn.
+struct StagedCleanup {
+    /// Exclusive writer turn, dropped only after cleanup finishes or retains.
+    writer: WorkspaceWriter,
+    /// Private temporary file under `root/staging/` created with `create_new`.
+    temp_path: PathBuf,
+    /// Split scratch charge covering `temp_path`, if charged.
+    charge: Option<ByteCharge>,
+}
+
+impl StagedCleanup {
+    /// Mark the staged file published, merging its split scratch charge back
+    /// into the workspace's main charge and shrinking obsolete `replaced`
+    /// bytes while still holding the exclusive writer turn.
+    fn disarm_published(&mut self, replaced: u64) {
+        let Some(staged) = self.charge.take() else {
+            return;
+        };
+        if let Some(main) = &self.writer.workspace.scratch {
+            let mut main = main
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            main.merge(staged);
+            main.shrink(replaced);
         }
     }
 
-    /// Run blocking write admission `admit` while owning this writer turn,
-    /// returning the turn alongside a successful result.
-    ///
-    /// Moving `self` into the blocking worker ensures refusal, error, or
-    /// waiter cancellation releases the writer turn only after the worker
-    /// finishes.
+    /// Unlink the staged temporary file inline on the current thread,
+    /// releasing its split scratch charge on confirmed deletion or retaining
+    /// it separately on the workspace when deletion fails.
+    fn cleanup_now(mut self) {
+        #[cfg(test)]
+        {
+            let hook = self
+                .writer
+                .workspace
+                .before_stage_cleanup
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(hook) = hook {
+                hook(&self.temp_path);
+            }
+        }
+        match std::fs::remove_file(&self.temp_path) {
+            Ok(()) => {
+                drop(self.charge.take());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                drop(self.charge.take());
+            }
+            Err(error) => {
+                tracing::warn!(
+                    path = %self.temp_path.display(),
+                    %error,
+                    "staged workspace file removal failed; retaining its scratch charge"
+                );
+                if let Some(charge) = self.charge.take() {
+                    self.writer.workspace.retain_staged(charge);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StagedCleanup {
+    /// Retain the split scratch charge if cleanup was abandoned without
+    /// confirming deletion of the temporary file.
+    fn drop(&mut self) {
+        if let Some(charge) = self.charge.take() {
+            tracing::error!(
+                path = %self.temp_path.display(),
+                retained_bytes = charge.bytes(),
+                "staged workspace cleanup was abandoned; retaining its scratch charge"
+            );
+            self.writer.workspace.retain_staged(charge);
+        }
+    }
+}
+
+/// Workspace-owned staged native write for `artifacts.download`, `fs.extract`,
+/// and `fs.write`.
+///
+/// Constructed only by consuming a matching [`WorkspaceWriter`], moving the
+/// exclusive writer turn, private temporary path under `root/staging/`, split
+/// scratch charge, and destination identity together. Publication atomically
+/// renames the staged file into `/work` via [`rustix::fs::renameat_with`]
+/// inline; every failure, refused placement, or cancellation shares the single
+/// [`StagedCleanup`] path.
+pub(super) struct StagedWrite {
+    /// Cleanup guard owning the writer turn, temporary path, and split charge;
+    /// `None` once published or explicitly cleaned up inline.
+    cleanup: Option<StagedCleanup>,
+    /// Final host path under `/work`.
+    target: PathBuf,
+    /// Publication rules and the size of the previous file, if any.
+    placement: Placement,
+}
+
+/// A new output never replaces an existing destination. Only fs.write may do so.
+enum Placement {
+    /// Create-only publication, preserving the argument name for refusals.
+    Create {
+        destination: String,
+        field: &'static str,
+    },
+    /// Replace a checked regular file, returning its previous bytes on success.
+    Replace(u64),
+}
+
+impl StagedWrite {
+    /// Stage a new extraction or verified download under the same budget and confinement rules.
     ///
     /// # Errors
-    /// Returns `admit`'s error after releasing this writer turn.
-    fn admit<T, E>(self, admit: impl FnOnce(&Workspace) -> Result<T, E>) -> Result<(T, Self), E> {
-        let output = admit(&self.workspace)?;
-        Ok((output, self))
+    /// Refuses invalid parents, insufficient capacity or local IO failures.
+    fn create(
+        writer: WorkspaceWriter,
+        target: PathBuf,
+        destination: &str,
+        field: &'static str,
+        bytes: u64,
+    ) -> Result<(Self, std::fs::File), ToolError> {
+        Self::prepare(
+            writer,
+            target,
+            Placement::Create {
+                destination: destination.to_owned(),
+                field,
+            },
+            bytes,
+            destination,
+            &[],
+        )
     }
 
+    /// Reserve before creating the private temporary file under staging.
+    ///
+    /// # Errors
+    /// Returns a repairable local limit, process Busy or a host failure.
+    fn prepare(
+        writer: WorkspaceWriter,
+        target: PathBuf,
+        placement: Placement,
+        bytes: u64,
+        path: &str,
+        missing_parents: &[PathBuf],
+    ) -> Result<(Self, std::fs::File), ToolError> {
+        let replaced = match placement {
+            Placement::Create { .. } => 0,
+            Placement::Replace(size) => size,
+        };
+        let charge = match writer.workspace.admit_bytes(bytes, replaced, true) {
+            Ok(charge) => charge,
+            Err(WriteRefusal::Scratch) => {
+                return Err(host_stop(BlockError::Busy {
+                    reason: WriteRefusal::Scratch.to_string(),
+                }));
+            }
+            Err(refusal @ WriteRefusal::Measure(_)) => {
+                return Err(host_stop(BlockError::Retryable {
+                    reason: refusal.to_string(),
+                }));
+            }
+            Err(refusal @ WriteRefusal::Limit) => {
+                let (field, message) = match &placement {
+                    Placement::Create { field, .. } => {
+                        (*field, format!("{path} cannot be written: {refusal}"))
+                    }
+                    Placement::Replace(_) => (
+                        "content",
+                        format!("{path} would exceed the /work write budget"),
+                    ),
+                };
+                return Err(invalid(
+                    "work_budget",
+                    field,
+                    path,
+                    message,
+                    "fewer or smaller /work files",
+                ));
+            }
+        };
+        match &placement {
+            Placement::Create { field, .. } => {
+                writer.workspace.confine_parent(&target, path, field)?;
+            }
+            Placement::Replace(_) => {
+                for directory in missing_parents {
+                    std::fs::create_dir(directory).map_err(failed)?;
+                }
+            }
+        }
+        let temp_path = writer
+            .workspace
+            .root
+            .join("staging")
+            .join(format!("write-{}", uuid::Uuid::new_v4()));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(failed)?;
+        Ok((
+            Self {
+                cleanup: Some(StagedCleanup {
+                    writer,
+                    temp_path,
+                    charge,
+                }),
+                target,
+                placement,
+            },
+            file,
+        ))
+    }
+
+    /// The workspace guarded by this staged write.
+    fn workspace(&self) -> &Workspace {
+        &self
+            .cleanup
+            .as_ref()
+            .expect("StagedWrite still owns its cleanup guard")
+            .writer
+            .workspace
+    }
+
+    /// Share this staged download's custody with staging workers until every
+    /// descriptor closes.
+    fn staging(self: &Arc<Self>) -> Staging {
+        Staging::Download {
+            _staged: Arc::clone(self),
+        }
+    }
+
+    /// Clean up the staged temporary file inline on the current blocking
+    /// worker before returning an error to the caller.
+    fn abort(mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup.cleanup_now();
+        }
+    }
+
+    /// Atomically publish the staged file into `/work` via
+    /// [`rustix::fs::renameat_with`], then run `after_publish` while still
+    /// holding the exclusive writer turn.
+    ///
+    /// On success, merges the split charge back into the workspace's main
+    /// charge, shrinks `replaced`, disarms cleanup, runs `after_publish`, and
+    /// releases the writer turn inline with no background task. On failure,
+    /// cleans up the temporary file inline before returning the error.
+    ///
+    /// # Errors
+    /// Returns an `output_exists` validation refusal when a create-only
+    /// destination appeared meanwhile, or an invocation failure for local IO.
+    fn publish_with(mut self, after_publish: impl FnOnce(&Workspace)) -> Result<(), ToolError> {
+        let mut cleanup = self
+            .cleanup
+            .take()
+            .expect("StagedWrite still owns its cleanup guard before publication");
+        let (flags, replaced) = match self.placement {
+            Placement::Create { .. } => (rustix::fs::RenameFlags::NOREPLACE, 0),
+            Placement::Replace(bytes) => (rustix::fs::RenameFlags::empty(), bytes),
+        };
+        let renamed = rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            &cleanup.temp_path,
+            rustix::fs::CWD,
+            &self.target,
+            flags,
+        )
+        .map_err(std::io::Error::from);
+        match renamed {
+            Ok(()) => {
+                cleanup.disarm_published(replaced);
+                after_publish(&cleanup.writer.workspace);
+                Ok(())
+            }
+            Err(error) => {
+                cleanup.cleanup_now();
+                match &self.placement {
+                    Placement::Create { destination, field } => {
+                        Err(placed(error, destination, field))
+                    }
+                    Placement::Replace(_) => Err(failed(error)),
+                }
+            }
+        }
+    }
+
+    /// Finish a verified download: verify no staging worker still shares this
+    /// owner, atomically rename the staged file into `/work` without replacing
+    /// an existing file, and record `original` for bytes with digest `sha256`.
+    ///
+    /// # Errors
+    /// Returns an `output_exists` validation refusal when the destination
+    /// appeared meanwhile, or an invocation failure if a worker still holds a
+    /// clone or local IO fails.
+    pub(super) fn place_download(
+        self: Arc<Self>,
+        sha256: Sha256Hex,
+        original: ArtifactFileRef,
+    ) -> Result<(), ToolError> {
+        let staged = Arc::try_unwrap(self)
+            .map_err(|_| invocation("staged download still has an active worker".to_owned()))?;
+        let Placement::Create {
+            ref destination, ..
+        } = staged.placement
+        else {
+            unreachable!("downloads are create-only")
+        };
+        let destination = destination.clone();
+        staged.publish_with(|workspace| {
+            workspace
+                .downloads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(destination, (sha256, original));
+        })
+    }
+}
+
+impl Drop for StagedWrite {
+    /// On cancellation or unwind before publication, hand cleanup and full
+    /// writer custody to the blocking pool without waiting in the caller.
+    fn drop(&mut self) {
+        let Some(cleanup) = self.cleanup.take() else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(move || cleanup.cleanup_now())),
+            Err(_) => cleanup.cleanup_now(),
+        }
+    }
+}
+
+/// Prepared `artifacts.download` holding the already-opened staging descriptor
+/// alongside its shared [`StagedWrite`] owner.
+///
+/// Field order closes `file` before dropping `staged` if cancelled before
+/// staging starts.
+pub(super) struct PreparedDownload {
+    /// Already-opened descriptor under `root/staging/`, declared first so it
+    /// closes before `staged` releases custody.
+    file: std::fs::File,
+    /// Shared staged-write owner moved into workers via [`StagedWrite::staging`].
+    staged: Arc<StagedWrite>,
+}
+
+impl PreparedDownload {
+    /// Hand the file and its owner to the same staging worker. Only a verified
+    /// transfer returns the right to install the file.
+    ///
+    /// # Errors
+    /// Propagates the evidence transfer failure after scheduling cleanup.
+    pub(super) async fn transfer(
+        self,
+        evidence: &TenantEvidence,
+        stored: &super::evidence::StoredFile,
+    ) -> Result<Arc<StagedWrite>, BlockError> {
+        evidence
+            .stage_download(stored, self.file, self.staged.staging())
+            .await?;
+        Ok(self.staged)
+    }
+}
+
+/// Exclusive `/work` writer turn bound to the [`Workspace`] it guards.
+///
+/// Acquired through [`Workspace::writer`]. Every operation that resizes
+/// shared scratch or mutates `/work` runs through this handle, so no caller
+/// can change the workspace's reservation without owning its matching writer
+/// turn. Native mutations consume this handle into a single [`StagedWrite`].
+pub struct WorkspaceWriter {
+    /// The workspace whose `/work` turn this handle owns.
+    workspace: Arc<Workspace>,
+    /// Release the turn only after the last worker has finished.
+    _guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
+impl WorkspaceWriter {
     /// The sandbox mounts measured under this writer turn: `/inputs` read-only
     /// and `/work` writable up to the space `/work` may still grow by.
     ///
     /// # Errors
-    /// Returns [`BlockError::Retryable`] when a mount directory cannot open.
+    /// Returns [`BlockError::Retryable`] when measuring `/work` fails or a
+    /// mount directory cannot open.
     pub fn mounts(&self) -> Result<Vec<MountSpec>, BlockError> {
         self.workspace.mounts()
     }
 
-    /// Admit one `/work` write of `bytes` under this writer turn.
+    /// Admit one Python `/work` write of `bytes` (`replaced = 0`) under this
+    /// writer turn, returning the turn on success.
     ///
     /// # Errors
-    /// Returns [`WriteRefusal`] naming the limit that refused the write.
+    /// Returns [`WriteRefusal`] naming the limit, scratch, or measurement
+    /// failure that refused the write after releasing this writer turn.
     pub(super) fn admit_write(self, bytes: u64) -> Result<Self, WriteRefusal> {
-        self.admit(|workspace| workspace.admit_write(bytes))
-            .map(|((), writer)| writer)
+        self.workspace.admit_bytes(bytes, 0, false)?;
+        Ok(self)
     }
 
     /// `fs.extract`: run the shared extractor over workspace file `path` and
     /// write its `ExtractOutput` JSON to the new `/work` file `output_path`
-    /// under this writer turn.
+    /// through [`StagedWrite`].
     ///
     /// # Errors
     /// Returns validation refusals for an invalid, missing, unextractable, or
     /// existing path or exceeded `/work` budget, a busy host stop when process
     /// memory or scratch cannot hold the extraction, and an invocation failure
     /// for local IO or serialization errors.
-    pub(super) fn extract(&self, path: &str, output_path: &str) -> Result<Value, ToolError> {
-        self.workspace.extract(path, output_path)
+    pub(super) fn extract(self, path: &str, output_path: &str) -> Result<Value, ToolError> {
+        let (host, sources) = self.workspace.file(path)?;
+        let format = self
+            .workspace
+            .inputs
+            .get(path)
+            .and_then(|input| input.format)
+            .or_else(|| {
+                path.rsplit_once('.')
+                    .and_then(|(_, extension)| extension.parse().ok())
+            })
+            .filter(|format: &MediaFormat| format.is_extractable())
+            .ok_or_else(|| {
+                invalid(
+                    "extractable_document",
+                    "path",
+                    path,
+                    format!("{path} is not an extractable document"),
+                    "a PDF, DOCX, PPTX, XLSX, HTML, or other extractable document",
+                )
+            })?;
+        let target = self.workspace.new_target(output_path, "output_path")?;
+        let (bytes, mut held) = self.workspace.read_charged(&host)?;
+        let output = self
+            .workspace
+            .extract_document(&bytes, format, held.as_mut())?
+            .map_err(|error| {
+                invalid(
+                    "extraction_refused",
+                    "path",
+                    path,
+                    format!("{path} cannot be extracted: {}", error.0),
+                    "a well-formed document within the extraction limits",
+                )
+            })?;
+        // Only the staged file holds the complete encoding.
+        let written = crate::verification::encoded_len(&output, true);
+        let (staged, file) =
+            StagedWrite::create(self, target, output_path, "output_path", written)?;
+        let prepared = (|| -> Result<Option<ExtractedView>, ToolError> {
+            let digest = {
+                let mut writer = Hashing {
+                    inner: std::io::BufWriter::new(file),
+                    hasher: sha2::Sha256::new(),
+                };
+                serde_json::to_writer_pretty(&mut writer, &output).map_err(|error| {
+                    invocation(format!("the extraction does not serialize: {error}"))
+                })?;
+                std::io::Write::flush(&mut writer).map_err(failed)?;
+                <[u8; 32]>::from(writer.hasher.finalize())
+            };
+            // The output's evidence view is its one original source's units, so a
+            // passage found in it is cited where it sits in that source. Only a
+            // source's own bytes in a declared format have locations citation
+            // validation can read; any other lineage cites the whole source.
+            let input = staged.workspace().inputs.get(path).and_then(|input| {
+                let mut sources = input.sources.iter();
+                let slot = sources.next().filter(|_| sources.next().is_none())?;
+                Some((
+                    slot,
+                    input.format.is_some() && input.origin == Origin::Original,
+                ))
+            });
+            input
+                .map(|(slot, precise)| -> Result<ExtractedView, ToolError> {
+                    let mut found = Units::new(staged.workspace().projection_charge());
+                    found.document(&output, &bytes).map_err(|_| memory_busy())?;
+                    Ok(ExtractedView {
+                        digest,
+                        units: Workspace::held(slot, found, precise)?,
+                    })
+                })
+                .transpose()
+        })();
+        let view = match prepared {
+            Ok(view) => view,
+            Err(error) => {
+                staged.abort();
+                return Err(error);
+            }
+        };
+        let evidence = view.is_some();
+        staged.publish_with(|workspace| {
+            if let Some(view) = view {
+                workspace
+                    .views
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(output_path.to_owned(), view);
+            }
+        })?;
+        Ok(json!({
+            "output_path": output_path,
+            "sources": sources,
+            "extractor_version": EXTRACT_VERSION,
+            "evidence": evidence,
+        }))
     }
 
     /// Begin `artifacts.download` of `size` bytes to new `/work` file
-    /// `destination` under this writer turn.
+    /// `destination`: admit the write, confine its parents, and open its
+    /// private staged file under `root/staging/`, consuming this writer turn
+    /// into a shared [`StagedWrite`].
     ///
     /// # Errors
     /// Returns validation refusals for an invalid or existing destination or
@@ -2643,39 +2969,105 @@ impl WorkspaceWriter {
         self,
         destination: &str,
         size: u64,
-    ) -> Result<((PathBuf, tempfile::TempPath), Self), ToolError> {
-        self.admit(|workspace| workspace.begin_download(destination, size))
+    ) -> Result<PreparedDownload, ToolError> {
+        let target = self.workspace.new_target(destination, "destination")?;
+        let (staged, file) = StagedWrite::create(self, target, destination, "destination", size)?;
+        Ok(PreparedDownload {
+            file,
+            staged: Arc::new(staged),
+        })
     }
 
-    /// Finish a download under this writer turn: rename the verified `staged`
-    /// file to `target` without replacing an existing file, and record
-    /// `original` for bytes with digest `sha256`.
-    ///
-    /// # Errors
-    /// Returns an `output_exists` validation refusal when `destination`
-    /// appeared meanwhile and an invocation failure for local IO errors.
-    pub(super) fn place_download(
-        &self,
-        staged: tempfile::TempPath,
-        target: &Path,
-        destination: &str,
-        sha256: Sha256Hex,
-        original: ArtifactFileRef,
-    ) -> Result<(), ToolError> {
-        self.workspace
-            .place_download(staged, target, destination, sha256, original)
-    }
-
-    /// `fs.write`: create or replace the regular `/work` file `path` with
-    /// UTF-8 `content` under this writer turn.
+    /// `fs.write`: create or atomically replace the regular `/work` file
+    /// `path` with UTF-8 `content` through [`StagedWrite`].
     ///
     /// # Errors
     /// Returns validation refusals for an invalid path, non-directory parent,
     /// non-regular target, or exceeded `/work` budget, a busy host stop when
     /// process scratch cannot hold the write now, and an invocation failure
     /// for local IO errors.
-    pub(super) fn write(&self, path: &str, content: &str) -> Result<Value, ToolError> {
-        self.workspace.write(path, content)
+    pub(super) fn write(self, path: &str, content: &str) -> Result<Value, ToolError> {
+        let rest = relative(path, "/work/").ok_or_else(|| {
+            invalid(
+                "write_path",
+                "path",
+                path,
+                format!("{path} is not a file path under /work; /inputs is read-only"),
+                "a file path under /work without empty, . or .. segments",
+            )
+        })?;
+        let segments: Vec<&str> = rest.split('/').collect();
+        let (name, parents) = segments.split_last().ok_or_else(|| outside(path))?;
+        let mut parent = self.workspace.work_dir();
+        let mut missing_parents = Vec::new();
+        for segment in parents {
+            parent.push(segment);
+            if !missing_parents.is_empty() {
+                missing_parents.push(parent.clone());
+                continue;
+            }
+            match parent.symlink_metadata() {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(invalid(
+                        "write_parent",
+                        "path",
+                        path,
+                        format!("a parent of {path} is a file, link, or special file"),
+                        "a path whose existing parents are directories",
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    missing_parents.push(parent.clone());
+                }
+                Err(error) => return Err(failed(error)),
+            }
+        }
+        let target = parent.join(name);
+        let replaced = match target.symlink_metadata() {
+            Ok(meta) if meta.is_file() => meta.len(),
+            Ok(_) => {
+                return Err(invalid(
+                    "regular_file",
+                    "path",
+                    path,
+                    format!("{path} is a directory, link, or special file"),
+                    "a new or existing regular file",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => {
+                return Err(host_stop(BlockError::Retryable {
+                    reason: format!("measuring /work failed: {error}"),
+                }));
+            }
+        };
+        let bytes = u64::try_from(content.len()).unwrap_or(u64::MAX);
+        let (staged, file) = StagedWrite::prepare(
+            self,
+            target,
+            Placement::Replace(replaced),
+            bytes,
+            path,
+            &missing_parents,
+        )?;
+        let written = {
+            let mut file = file;
+            file.write_all(content.as_bytes()).map_err(failed)
+        };
+        if let Err(error) = written {
+            staged.abort();
+            return Err(error);
+        }
+        staged.publish_with(|workspace| {
+            // The new bytes are scratch, never the extraction a view described.
+            workspace
+                .views
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(path);
+        })?;
+        Ok(json!({"path": path, "bytes": bytes}))
     }
 }
 
@@ -2754,6 +3146,36 @@ fn relative<'p>(path: &'p str, prefix: &str) -> Option<&'p str> {
         rest.split('/')
             .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
     })
+}
+
+/// Total bytes of regular files under `dir`, never following links.
+///
+/// Unlike [`walkdir`], this does not materialize or sort paths and fails on
+/// any directory read, entry, metadata, or arithmetic error so capacity
+/// accounting never treats an incomplete scan as zero.
+///
+/// # Errors
+/// Returns a message describing the failing filesystem or arithmetic step.
+fn measure_dir_bytes(dir: &Path) -> Result<u64, String> {
+    let mut total = 0_u64;
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let entries = std::fs::read_dir(&next).map_err(|error| error.kind().to_string())?;
+        for entry in entries {
+            let entry = entry.map_err(|error| error.kind().to_string())?;
+            let path = entry.path();
+            let meta =
+                std::fs::symlink_metadata(&path).map_err(|error| error.kind().to_string())?;
+            if meta.is_dir() {
+                pending.push(path);
+            } else if meta.is_file() {
+                total = total
+                    .checked_add(meta.len())
+                    .ok_or_else(|| "workspace size overflow".to_owned())?;
+            }
+        }
+    }
+    Ok(total)
 }
 
 /// Regular files under `dir` as `(relative path, size)`, never following

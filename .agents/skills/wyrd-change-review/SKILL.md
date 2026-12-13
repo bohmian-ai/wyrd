@@ -55,6 +55,16 @@ integrated target. Re-review an affected task when conflict resolution or other
 integration changes prevent ancestry or exact-patch equivalence from proving
 that its approved candidate is unchanged.
 
+Trace each runtime task to its accepted proof, including remediation.
+Apply the shared [transition rule](../../../changes/spec-driven-development.md#executable-acceptance)
+to previously completed work and preserve any reported process violations.
+Compare integrated tests, support, selectors and measurement sources against
+the accepted identities. Require renewed acceptance review for changed proof
+and rerun results invalidated by integration, including shared fixtures,
+dependencies and configuration. Check deferred controls and confirm cross-task
+callers still exercise real owners. Reconcile the task inventories of added
+or moved hot-path waits with the integrated diff and sanctioned boundaries.
+
 Use the shared review contract: distinguish implementation defects (`MISSING`,
 `INCORRECT`, `DRIFT`, `VIOLATION`, `REGRESSION`) from `EVIDENCE_GAP` and contract
 ambiguity. Check scenario coverage against the spec, independently of passing
@@ -79,7 +89,8 @@ Return `PASS`, `FIX_REQUIRED`, `SPEC_REVISION_REQUIRED`, or `BLOCKED`.
 
 - `FIX_REQUIRED`: write a self-contained remediation task under a new
   `changes/active/<slug>/review/<review-name>/` directory using the same compact
-  contract as `$wyrd-task-review`, then return it to the caller for
+  contract as `$wyrd-task-review`. Return it to the caller. Route missing
+  tests through separate acceptance authorship and independent review before
   `$wyrd-implement`. An evidence gap may require only a test or valid execution
   evidence; do not demand production changes without a code defect.
 - `SPEC_REVISION_REQUIRED`: route to `$wyrd-spec` for explicit human approval.

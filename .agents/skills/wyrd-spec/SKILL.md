@@ -76,8 +76,6 @@ Add alternatives, detailed contracts, definitions, or decision rationale only
 when they explain an actual material choice. Record material revisions briefly.
 
 This spec is the single definition of the change's behavioral requirements.
-Define required acceptance outcomes, not test execution order or RED/GREEN
-cycles. Implementation chooses cohesive increments and verification scheduling.
 Plans define executable scenarios against its IDs; implementations add evidence;
 reviews assess both coverage and correctness. None may create another contract.
 Apply the shared ambiguous-wording rule: settle materially different readings
@@ -96,6 +94,27 @@ user or architecture explicitly makes a mechanism part of the contract.
 Stop elaborating when the agreed outcome, affected owner, material constraints
 and credible verification are clear. A conceivable failure mode alone does not
 authorize another requirement.
+
+## Define falsifiable acceptance contracts
+
+Within the existing acceptance observations, give each runtime obligation an
+executable check. Connect its conditions and trigger to the actual production
+entry point, expected result, positive evidence that the intended work ran,
+prohibited effects and a plausible incorrect implementation the check must
+detect. Name the measured operation, observation window, units, limit or
+ordering where applicable. Missing evidence cannot satisfy a bound.
+
+Cover agreed resource, performance, concurrency, error and cleanup invariants
+as precisely as functional results. Prefer deterministic operation counts,
+ordering or observed release when these establish the promise. For example,
+a warm query must return expected rows through Oracle, show that the intended
+cached path ran and issue zero catalog statements. A known lookup must register
+on the same probe. An unavailable probe cannot prove zero.
+
+Only human-approved behavior and governing authority set thresholds. Return
+unsettled limits to design. Planning authors executable tests and controls,
+independent review assesses them, and implementation supplies passing evidence.
+Keep fixture mechanics out of the spec unless they define the required boundary.
 
 ## Approve and hand off
 

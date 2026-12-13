@@ -55,7 +55,7 @@ use wyrd_spec::verification::execution::{
 };
 
 use super::evidence::TenantEvidence;
-use super::index::TenantIndex;
+use super::index::{Documents, Indexed, Mounts, TenantIndex};
 use super::tools::{host_stop, invocation};
 use super::{HostedLimits, extract_refused};
 use wyrd_spec::card::verifier::extract::ExtractOutput;
@@ -201,7 +201,12 @@ impl Workspaces {
                     count(file.size)?;
                     workspace.reserve(file.size)?;
                     let staged = workspace.staged(pending.len());
-                    evidence.stage(&file, sniff, &staged).await?;
+                    evidence
+                        .stage(&file, sniff, &staged, workspace.staging(None))
+                        .await?;
+                    if let Some(format) = format.filter(|format| format.is_extractable()) {
+                        workspace.mounts.record(file.sha256, format);
+                    }
                     pending.push(Pending {
                         path: path.clone(),
                         body: Body::Staged(staged),
@@ -301,7 +306,7 @@ impl Workspaces {
         })
         .await?;
         // Only an opened workspace is recycled; a refused or cancelled open
-        // removes its partial directory and returns its charge at once.
+        // removes its partial directory. Open files keep their charge.
         workspace.free = Some(Arc::clone(&self.free));
         Ok(workspace)
     }
@@ -331,6 +336,11 @@ impl Workspaces {
         count(size)?;
         workspace.reserve(size)?;
         let bytes = serde_json::to_vec_pretty(value).unwrap_or_default();
+        if origin == Origin::Derived && sources.len() == 1 {
+            workspace
+                .mounts
+                .record(Sha256Hex::digest(&bytes), MediaFormat::Json);
+        }
         Ok(Pending {
             path: path.to_owned(),
             body: Body::Encoded {
@@ -395,7 +405,9 @@ impl Workspaces {
             count(stored.size)?;
             workspace.reserve(stored.size)?;
             let staged = workspace.staged(pending.len());
-            evidence.stage(&stored, None, &staged).await?;
+            evidence
+                .stage(&stored, None, &staged, workspace.staging(None))
+                .await?;
             pending.push(Pending {
                 path: if directory {
                     format!("{path}/{}", file.path)
@@ -517,8 +529,8 @@ enum Body {
 }
 
 impl Drop for Workspace {
-    /// Empties or removes the directory before the scratch charge returns,
-    /// so the charge never outlives the bytes. A workspace from
+    /// Drop directory custody only after cleanup. Staging descriptors
+    /// retain scratch until they close. A workspace from
     /// [`Workspaces::open`] is emptied on a blocking-pool thread and its
     /// root goes back to the free list before the charge returns, so a
     /// caller woken by that return can reopen it; one that cannot be emptied
@@ -533,11 +545,7 @@ impl Drop for Workspace {
     fn drop(&mut self) {
         let root = std::mem::take(&mut self.root);
         let scratch = Custody {
-            charge: self.scratch.take().map(|charge| {
-                charge
-                    .into_inner()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            }),
+            charge: self.scratch.take(),
             root: root.clone(),
         };
         let Some(free) = self.free.take() else {
@@ -567,20 +575,33 @@ impl Drop for Workspace {
     }
 }
 
+/// Directory cleanup and outstanding file descriptors share one reservation.
+type ScratchCharge = Arc<std::sync::Mutex<ByteCharge>>;
+
+/// A staging worker may outlive its waiter. Keep the scratch reservation
+/// and, for a download into `/work`, the writer's turn until the file closes.
+#[derive(Clone)]
+pub(super) struct Staging {
+    /// Prevent reuse of the charge after an open file has been unlinked.
+    _scratch: Option<ScratchCharge>,
+    /// Prevent a subsequent writer from resizing a pending download's charge.
+    _writer: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
+}
+
 /// A workspace's scratch charge while its directory is being cleaned up.
 ///
-/// [`Self::release`] returns it once the bytes are confirmed gone; dropped
+/// [`Self::release`] drops the directory’s share after cleanup. Dropped
 /// any other way, because cleanup failed or never ran, it keeps the charge
 /// promised for the rest of the process.
 struct Custody {
     /// The workspace's whole scratch charge, or `None` when uncharged.
-    charge: Option<ByteCharge>,
+    charge: Option<ScratchCharge>,
     /// The root whose bytes the charge covers, for the log.
     root: PathBuf,
 }
 
 impl Custody {
-    /// Return the charge: the directory no longer holds its bytes.
+    /// Release directory custody. An unlinked file may still be open.
     fn release(mut self) {
         drop(self.charge.take());
     }
@@ -598,10 +619,10 @@ impl Drop for Custody {
 
 /// Keep `charge` promised for the rest of the process for `path`, which
 /// survived deletion with `error`, so its bytes are never offered as free.
-fn retain(charge: ByteCharge, path: &Path, error: &std::io::Error) {
+fn retain(charge: ScratchCharge, path: &Path, error: &std::io::Error) {
     tracing::error!(
         path = %path.display(),
-        retained_bytes = charge.bytes(),
+        retained_bytes = charge.lock().unwrap_or_else(std::sync::PoisonError::into_inner).bytes(),
         %error,
         "workspace scratch survived deletion; its bytes stay charged"
     );
@@ -740,6 +761,8 @@ pub struct Workspace {
     root: PathBuf,
     /// Materialized `/inputs` files by virtual path.
     inputs: BTreeMap<String, Input>,
+    /// Staged identities let searches retain only documents with aliases.
+    mounts: Mounts,
     /// Bytes the inputs, staged or placed, take from the scratch limit.
     inputs_bytes: u64,
     /// Held by one `/work` writer at a time, so each sees the space the
@@ -748,9 +771,8 @@ pub struct Workspace {
     /// Limits in force.
     limits: HostedLimits,
     /// The scratch charge for the bytes on disk plus the `/work` write in
-    /// flight, or `None` for an uncharged workspace. Declared after `root`
-    /// so it returns only after the directory is removed.
-    scratch: Option<std::sync::Mutex<ByteCharge>>,
+    /// flight. Staging files can hold the same charge across cancellation.
+    scratch: Option<ScratchCharge>,
     /// The process memory ledger `fs.extract` charges for the document it
     /// reads and the output it builds, or `None` for an uncharged workspace.
     memory: Option<ByteLedger>,
@@ -829,16 +851,26 @@ impl Workspace {
         Self {
             root,
             inputs: BTreeMap::new(),
+            mounts: Mounts::default(),
             inputs_bytes: 0,
             writer: Arc::new(tokio::sync::Mutex::new(())),
             limits,
-            scratch: scratch.map(|scratch| std::sync::Mutex::new(scratch.ledger.empty_charge())),
+            scratch: scratch
+                .map(|scratch| Arc::new(std::sync::Mutex::new(scratch.ledger.empty_charge()))),
             memory: None,
             free: None,
             views: std::sync::Mutex::default(),
             downloads: std::sync::Mutex::default(),
             issued: std::sync::Mutex::default(),
             index: None,
+        }
+    }
+
+    /// Share existing custody with the staging worker without charging again.
+    pub(super) fn staging(&self, writer: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>) -> Staging {
+        Staging {
+            _scratch: self.scratch.clone(),
+            _writer: writer,
         }
     }
 
@@ -861,9 +893,9 @@ impl Workspace {
                 self.limits.scratch_max_bytes
             )));
         }
-        if let Some(charge) = &mut self.scratch {
+        if let Some(charge) = &self.scratch {
             charge
-                .get_mut()
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .try_grow(bytes)
                 .map_err(|_| BlockError::Busy {
@@ -905,9 +937,9 @@ impl Workspace {
         }
         std::fs::remove_file(staged).map_err(io)?;
         self.inputs_bytes = self.inputs_bytes.saturating_sub(file.size);
-        if let Some(charge) = &mut self.scratch {
+        if let Some(charge) = &self.scratch {
             charge
-                .get_mut()
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .shrink(file.size);
         }
@@ -1064,7 +1096,10 @@ impl Workspace {
             // A member is not its archive's bytes, and no locator names it.
             Origin::Derived,
         )?;
-        let mut out = std::fs::File::create_new(host).map_err(io)?;
+        let mut out = Hashing {
+            inner: std::fs::File::create_new(host).map_err(io)?,
+            hasher: sha2::Sha256::new(),
+        };
         let mut buffer = vec![0_u8; 64 << 10];
         let mut written = 0_u64;
         loop {
@@ -1072,6 +1107,10 @@ impl Workspace {
                 .read(&mut buffer)
                 .map_err(|error| terminal(format!("{}: {error}", archive.path)))?;
             if read == 0 {
+                if let Some(format) = format.filter(|format| format.is_extractable()) {
+                    let digest = <[u8; 32]>::from(out.hasher.finalize());
+                    self.mounts.record(Sha256Hex::from(digest), format);
+                }
                 return Ok(());
             }
             let read_bytes = u64::try_from(read).unwrap_or(u64::MAX);
@@ -1385,6 +1424,20 @@ impl Workspace {
         self.inputs.get(path).map(|input| &input.sources)
     }
 
+    /// Read an already resolved workspace file on the blocking pool.
+    /// Admit the length from the open handle and never read past that charge.
+    ///
+    /// # Errors
+    /// Returns busy before allocation or an invocation failure for local IO.
+    fn read_charged(&self, host: &Path) -> Result<(Vec<u8>, Option<ByteCharge>), ToolError> {
+        let mut file = std::fs::File::open(host).map_err(failed)?;
+        let size = file.metadata().map_err(failed)?.len();
+        let charge = self.charge_memory(size)?;
+        let mut bytes = vec![0; usize::try_from(size).map_err(|_| memory_busy())?];
+        file.read_exact(&mut bytes).map_err(failed)?;
+        Ok((bytes, charge))
+    }
+
     /// The bytes of regular workspace file `path` with the process memory
     /// charge covering them, its declared or stored format, else the one
     /// its extension names, and, for an `/inputs` file holding exactly one
@@ -1401,12 +1454,7 @@ impl Workspace {
     /// a local read error.
     pub fn opened(&self, path: &str) -> Result<OpenedFile, ToolError> {
         let (host, _) = self.file(path)?;
-        let file = std::fs::File::open(&host).map_err(failed)?;
-        let size = file.metadata().map_err(failed)?.len();
-        let charge = self.charge_memory(size)?;
-        let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
-        std::io::Read::read_to_end(&mut std::io::Read::take(file, size), &mut bytes)
-            .map_err(failed)?;
+        let (bytes, charge) = self.read_charged(&host)?;
         let input = self.inputs.get(path);
         let format = input
             .and_then(|input| input.format)
@@ -1711,7 +1759,7 @@ impl Workspace {
     /// truncated even when no match fills it.
     ///
     /// # Errors
-    /// Returns [`Self::units_of`]'s host failures, such as a busy stop when
+    /// Returns [`Self::units_for`]'s host failures, such as a busy stop when
     /// process memory cannot hold a file, rather than counting the file.
     fn search_evidence(
         &self,
@@ -1725,8 +1773,9 @@ impl Workspace {
             self.limits.tool_result_max_bytes,
         );
         let mut unavailable = 0_usize;
+        let mut documents = Documents::default();
         for path in candidates {
-            let Ok(units) = self.units_of(&path)? else {
+            let Ok(units) = self.units_for(&path, &mut documents)? else {
                 unavailable += 1;
                 continue;
             };
@@ -1804,6 +1853,14 @@ impl Workspace {
         })
     }
 
+    /// Read one file without retaining its document for another path.
+    ///
+    /// # Errors
+    /// Returns [`Self::units_for`]'s errors.
+    fn units_of(&self, path: &str) -> Result<Result<HeldUnits, &'static str>, ToolError> {
+        self.units_for(path, &mut Documents::default())
+    }
+
     /// The evidence units of workspace file `path`, each paired with its
     /// canonical original-source citation, or why it has none.
     ///
@@ -1823,7 +1880,11 @@ impl Workspace {
     /// cannot hold the read or its index, and an [`invocation`] failure for a
     /// local IO failure or an index that cannot be read or written now; a
     /// file with no evidence view is not an error.
-    fn units_of(&self, path: &str) -> Result<Result<HeldUnits, &'static str>, ToolError> {
+    fn units_for(
+        &self,
+        path: &str,
+        documents: &mut Documents<Option<Arc<Indexed>>>,
+    ) -> Result<Result<HeldUnits, &'static str>, ToolError> {
         let (host, _) = self.file(path)?;
         if let Some(view) = self.input_view(path) {
             let mut found = Units::new(self.projection_charge());
@@ -1831,9 +1892,7 @@ impl Workspace {
                 InputView::Unavailable(why) => return Ok(Err(why)),
                 InputView::Whole(slot) => return Ok(Ok(Self::held(&slot, found, false)?)),
                 InputView::Selected(slot, selection) => {
-                    let size = std::fs::metadata(&host).map_err(failed)?.len();
-                    let source = self.charge_memory(size)?;
-                    let bytes = std::fs::read(&host).map_err(failed)?;
+                    let (bytes, source) = self.read_charged(&host)?;
                     let mut decoded = self.projection_charge();
                     let Ok(value) =
                         wyrd_extract::decode(&bytes, &mut decoded).map_err(|_| memory_busy())?
@@ -1853,17 +1912,31 @@ impl Workspace {
                     precise,
                 } => (slot, format, precise),
             };
-            let size = std::fs::metadata(&host).map_err(failed)?.len();
-            let _held = self.charge_memory(size)?;
-            let bytes = std::fs::read(&host).map_err(failed)?;
+            let (bytes, mut held) = self.read_charged(&host)?;
             if let Some(format) = format {
-                match self.indexed(&bytes, format, |output| found.document(output, &bytes))? {
-                    Ok(result) => result.map_err(|_| memory_busy())?,
-                    Err(_) => return Ok(Err("does not read as its format")),
-                }
+                let (indexed, extracted);
+                let output = if let Some(index) = &self.index {
+                    indexed = index
+                        .project(&bytes, format, documents, Some(&self.mounts), |output| {
+                            Ok(output.ok())
+                        })
+                        .map_err(host_stop)?;
+                    indexed.as_ref().map(|entry| &entry.output)
+                } else {
+                    extracted = self.extract_document(&bytes, format, held.as_mut())?;
+                    extracted.as_ref().ok()
+                };
+                let Some(output) = output else {
+                    return Ok(Err("does not read as its format"));
+                };
+                found.document(output, &bytes).map_err(|_| memory_busy())?;
             } else if let Ok(text) = std::str::from_utf8(&bytes) {
                 found.lines(text).map_err(|_| memory_busy())?;
             }
+            // The units now own their text. Release the source and any
+            // standalone extraction before allocating the citations.
+            drop(bytes);
+            drop(held);
             return Ok(Ok(Self::held(&slot, found, precise)?));
         }
         let registered = {
@@ -1880,9 +1953,7 @@ impl Workspace {
                 "is scratch with no original source; only an fs.extract output of an /inputs file has one",
             ));
         };
-        let size = std::fs::metadata(&host).map_err(failed)?.len();
-        let _held = self.charge_memory(size)?;
-        let bytes = std::fs::read(&host).map_err(failed)?;
+        let (bytes, _held) = self.read_charged(&host)?;
         if <[u8; 32]>::from(sha2::Sha256::digest(&bytes)) != digest {
             self.views
                 .lock()
@@ -1893,34 +1964,6 @@ impl Workspace {
             ));
         }
         Ok(Ok(units))
-    }
-
-    /// `project` of the canonical output of `/inputs` bytes of `format`: the
-    /// process Citation Index's for an opened workspace, so evidence views
-    /// and citation validation share one extraction, or a direct extraction
-    /// for a workspace materialized without an evidence reader.
-    ///
-    /// # Errors
-    /// Returns a busy host stop when process memory cannot hold the index,
-    /// and an [`invocation`] failure, carrying the retryable cause, when the
-    /// index cannot be read or written now; an extractor refusal is
-    /// `Ok(Err(_))`.
-    fn indexed<T>(
-        &self,
-        bytes: &[u8],
-        format: MediaFormat,
-        project: impl FnOnce(&ExtractOutput) -> T,
-    ) -> Result<Result<T, ExtractError>, ToolError> {
-        let Some(index) = &self.index else {
-            let mut held = self.memory.as_ref().map(ByteLedger::empty_charge);
-            return Ok(self
-                .extract_document(bytes, format, held.as_mut())?
-                .map(|output| project(&output)));
-        };
-        index
-            .output(bytes, format, &self.limits.extract())
-            .map(|found| found.map(|indexed| project(&indexed.output)))
-            .map_err(host_stop)
     }
 
     /// Extract directly for an explicit tool call or a workspace without an
@@ -2034,9 +2077,7 @@ impl Workspace {
                 )
             })?;
         let target = self.new_target(output_path, "output_path")?;
-        let size = std::fs::metadata(&host).map_err(failed)?.len();
-        let mut held = self.charge_memory(size)?;
-        let bytes = std::fs::read(&host).map_err(failed)?;
+        let (bytes, mut held) = self.read_charged(&host)?;
         let output = self
             .extract_document(&bytes, format, held.as_mut())?
             .map_err(|error| {
@@ -2372,7 +2413,11 @@ impl Workspace {
                 // Nothing on disk accounts for a surviving temporary file,
                 // so its largest size stays charged.
                 if let Some(ledger) = &ledger {
-                    retain(ledger.charge_infallible(bytes), &left, &cleanup);
+                    retain(
+                        Arc::new(std::sync::Mutex::new(ledger.charge_infallible(bytes))),
+                        &left,
+                        &cleanup,
+                    );
                 }
             }
             return Err(failed(error));

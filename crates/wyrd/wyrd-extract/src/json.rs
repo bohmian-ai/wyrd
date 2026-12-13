@@ -1,6 +1,7 @@
 //! Admission for JSON documents and stored canonical outputs. Strings and
 //! containers acquire their backing storage from the caller's running charge.
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use wyrd_runtime::resources::{ByteCharge, LedgerRefusal};
 use wyrd_spec::MediaFormat;
@@ -13,8 +14,6 @@ struct Decoder<'a> {
     charge: &'a mut ByteCharge,
     /// First allocation the process could not admit.
     refusal: Option<LedgerRefusal>,
-    /// String storage moved out of the temporary wire representation.
-    moved: u64,
 }
 
 impl Decoder<'_> {
@@ -149,7 +148,6 @@ pub fn decode(
     let mut decoder = Decoder {
         charge,
         refusal: None,
-        moved: 0,
     };
     let mut de = serde_json::Deserializer::from_slice(bytes);
     let result = decoder
@@ -158,23 +156,112 @@ pub fn decode(
     decoder.refusal.map_or(Ok(result), Err)
 }
 
-/// Borrow the JSON payload so the index envelope neither consumes a
-/// document nesting level nor becomes part of its retained memory.
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct JsonDocument<'a> {
-    /// The canonical format discriminator.
-    format: &'a str,
-    /// Original JSON value in the index object.
-    #[serde(borrow)]
-    value: &'a serde_json::value::RawValue,
+/// A fixed record in the stored contract. Borrow each field from the
+/// charged object body, in contract order regardless of its wire order.
+struct Fields<const N: usize>([&'static str; N]);
+
+impl<'de, const N: usize> Visitor<'de> for Fields<N> {
+    type Value = [&'de RawValue; N];
+
+    /// Describe a canonical record in a type error.
+    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str("an extraction record")
+    }
+
+    /// Read exactly the named fields without allocating keys or a map.
+    ///
+    /// # Errors
+    /// Rejects missing, duplicate or unknown fields.
+    ///
+    /// # Panics
+    /// Every slot is filled once all required fields have been checked.
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut values = [None; N];
+        while let Some(name) = map.next_key::<&str>()? {
+            let Some(index) = self.0.iter().position(|&key| key == name) else {
+                return Err(A::Error::custom("unknown extraction field"));
+            };
+            if values[index].is_some() {
+                return Err(A::Error::duplicate_field(self.0[index]));
+            }
+            values[index] = Some(map.next_value()?);
+        }
+        if let Some(index) = values.iter().position(Option::is_none) {
+            return Err(A::Error::missing_field(self.0[index]));
+        }
+        Ok(values.map(|value| value.expect("all required fields are present")))
+    }
 }
 
-/// Reload a canonical index without letting Serde buffer an internally
-/// tagged enum before admission. JSON payloads go straight to the same
-/// decoder used for source documents. Other formats move the strings from
-/// the charged wire tree into their typed vectors, releasing the wire tree
-/// when projection finishes.
+/// Read a named object without accepting positional array representations.
+///
+/// # Errors
+/// Returns the record's shape or syntax error, including trailing data.
+fn fields<'de, const N: usize>(
+    bytes: &'de [u8],
+    names: [&'static str; N],
+) -> serde_json::Result<[&'de RawValue; N]> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let values = de.deserialize_map(Fields(names))?;
+    de.end()?;
+    Ok(values)
+}
+
+/// Count array elements without allocating indexes, text or nested values.
+struct Length;
+
+impl<'de> Visitor<'de> for Length {
+    type Value = usize;
+
+    /// Describe a typed collection in a type error.
+    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str("an array")
+    }
+
+    /// Skip each element using the JSON parser so quoted commas remain text.
+    ///
+    /// # Errors
+    /// Returns the parser error for invalid elements.
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
+        let mut count = 0;
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+            count += 1;
+        }
+        Ok(count)
+    }
+}
+
+/// Fill an already admitted array in wire order, borrowing one element at a time.
+struct List<T, F> {
+    /// Typed slots sized exactly for this array.
+    items: Vec<T>,
+    /// Decodes one element and accounts for its own nested allocations.
+    read: F,
+}
+
+impl<'de, T, F: FnMut(&'de RawValue) -> serde_json::Result<T>> Visitor<'de> for List<T, F> {
+    type Value = Vec<T>;
+
+    /// Describe a typed collection in a type error.
+    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str("an array")
+    }
+
+    /// Populate the final vector directly without retaining a wire tree.
+    ///
+    /// # Errors
+    /// Propagates invalid elements and refused allocations.
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Vec<T>, A::Error> {
+        while let Some(raw) = seq.next_element()? {
+            self.items.push((self.read)(raw).map_err(A::Error::custom)?);
+        }
+        Ok(self.items)
+    }
+}
+
+/// Reload one canonical output without buffering Serde's internally tagged
+/// enums. Only a JSON document needs a retained JSON tree. Every other
+/// format goes directly into its final typed containers.
 ///
 /// # Errors
 /// Returns ledger refusal separately from a malformed stored object.
@@ -183,176 +270,188 @@ pub fn reload(
     format: MediaFormat,
     charge: &mut ByteCharge,
 ) -> Result<serde_json::Result<ExtractOutput>, LedgerRefusal> {
-    charge.try_grow(size_of::<ExtractOutput>() as u64)?;
-    if format == MediaFormat::Json {
-        let document = match serde_json::from_slice::<JsonDocument>(bytes) {
-            Ok(document) if document.format == "json" => document,
-            Ok(_) => return Ok(Err(Error::custom("expected a JSON document"))),
-            Err(error) => return Ok(Err(error)),
-        };
-        return Ok(decode(document.value.get().as_bytes(), charge)?
-            .map(|value| ExtractOutput::Json { value }));
-    }
-    let before = charge.bytes();
-    let mut root = match decode(bytes, charge)? {
-        Ok(root) => root,
-        Err(error) => return Ok(Err(error)),
-    };
-    let wire = charge.bytes() - before;
+    let mut memory = charge.sibling();
+    memory.try_grow(size_of::<ExtractOutput>() as u64)?;
     let mut decoder = Decoder {
-        charge,
+        charge: &mut memory,
         refusal: None,
-        moved: 0,
     };
-    let result = decoder.output(&mut root);
-    drop(root);
-    decoder.charge.shrink(wire - decoder.moved);
-    decoder.refusal.map_or(Ok(result), Err)
-}
-
-/// Take a required field without cloning its allocation.
-///
-/// # Errors
-/// Rejects missing fields and non-object values.
-fn field(value: &mut Value, name: &str) -> serde_json::Result<Value> {
-    value
-        .get_mut(name)
-        .map(Value::take)
-        .ok_or_else(|| Error::custom(format!("missing {name}")))
+    let result = decoder.output(bytes, format);
+    if let Some(error) = decoder.refusal {
+        return Err(error);
+    }
+    if result.is_ok() {
+        charge.merge(memory);
+    }
+    Ok(result)
 }
 
 impl Decoder<'_> {
-    /// Allocate the typed slots before moving the wire elements.
+    /// Count slots before allocating. A row of 96 empty cells must not
+    /// reserve 128 strings just because vector growth normally doubles.
     ///
     /// # Errors
-    /// Stops on invalid shape or insufficient memory.
+    /// Returns a malformed array, invalid item or admission error.
     fn list<T>(
         &mut self,
-        value: Value,
-        mut read: impl FnMut(&mut Self, Value) -> serde_json::Result<T>,
+        raw: &RawValue,
+        mut read: impl FnMut(&mut Self, &RawValue) -> serde_json::Result<T>,
     ) -> serde_json::Result<Vec<T>> {
-        let Value::Array(items) = value else {
-            return Err(Error::custom("expected array"));
-        };
-        self.admit(items.len() * size_of::<T>())?;
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            out.push(read(self, item)?);
-        }
-        Ok(out)
+        let count = serde_json::Deserializer::from_str(raw.get()).deserialize_seq(Length)?;
+        self.admit(count * size_of::<T>())?;
+        serde_json::Deserializer::from_str(raw.get()).deserialize_seq(List {
+            items: Vec::with_capacity(count),
+            read: |item: &RawValue| read(self, item),
+        })
     }
 
-    /// Transfer the capacity of an owned string to the output.
+    /// Use the document string visitor to admit text before copying it.
     ///
     /// # Errors
-    /// Rejects non-string values.
-    fn string(&mut self, value: Value) -> serde_json::Result<String> {
+    /// Rejects non-strings and refused memory.
+    fn string(&mut self, raw: &RawValue) -> serde_json::Result<String> {
+        let value = serde_json::Deserializer::from_str(raw.get()).deserialize_str(self)?;
         let Value::String(text) = value else {
             return Err(Error::custom("expected text"));
         };
-        self.moved += text.capacity() as u64;
         Ok(text)
     }
 
-    /// Project a table without flattening rows or cells.
+    /// Decode a required field that explicitly allows null.
     ///
     /// # Errors
-    /// Stops on invalid rows or insufficient memory.
-    fn rows(&mut self, value: Value) -> serde_json::Result<Vec<Vec<String>>> {
-        self.list(value, |d, row| d.list(row, Self::string))
+    /// Propagates string and capacity errors.
+    fn optional(&mut self, raw: &RawValue) -> serde_json::Result<Option<String>> {
+        (raw.get() != "null").then(|| self.string(raw)).transpose()
     }
 
-    /// Rebuild the typed containers of a canonical document.
+    /// Preserve row and cell boundaries for CSV, Word and PowerPoint.
     ///
     /// # Errors
-    /// Rejects unknown formats, malformed fields and refused allocations.
-    fn output(&mut self, root: &mut Value) -> serde_json::Result<ExtractOutput> {
+    /// Rejects invalid rows, non-string cells and refused allocations.
+    fn rows(&mut self, raw: &RawValue) -> serde_json::Result<Vec<Vec<String>>> {
+        self.list(raw, |d, row| d.list(row, Self::string))
+    }
+
+    /// Dispatch the stored object only under its requested extraction profile.
+    ///
+    /// # Errors
+    /// Rejects noncanonical records, a mismatched format or refused memory.
+    fn output(&mut self, bytes: &[u8], format: MediaFormat) -> serde_json::Result<ExtractOutput> {
         use wyrd_spec::card::verifier::extract::{
-            DocxBlock, PdfPage, PptxSlide, Table, XlsxCell, XlsxSheet,
+            CellValue, DocxBlock, PdfPage, PptxSlide, Table, XlsxCell, XlsxSheet,
         };
-        let format = field(root, "format")?;
-        match format.as_str() {
-            Some("text") => Ok(ExtractOutput::Text {
-                text: self.string(field(root, "text")?)?,
+        let payload = |name| {
+            let [tag, value] = fields(bytes, ["format", name])?;
+            if serde_json::from_str::<&str>(tag.get())? != format.as_str() {
+                return Err(Error::custom("mismatched extraction format"));
+            }
+            Ok(value)
+        };
+        match format {
+            MediaFormat::Json => Ok(ExtractOutput::Json {
+                value: self.deserialize(&mut serde_json::Deserializer::from_str(
+                    payload("value")?.get(),
+                ))?,
             }),
-            Some("markdown") => Ok(ExtractOutput::Markdown {
-                text: self.string(field(root, "text")?)?,
+            MediaFormat::Csv => Ok(ExtractOutput::Csv {
+                rows: self.rows(payload("rows")?)?,
             }),
-            Some("html") => Ok(ExtractOutput::Html {
-                text: self.string(field(root, "text")?)?,
+            MediaFormat::Text => Ok(ExtractOutput::Text {
+                text: self.string(payload("text")?)?,
             }),
-            Some("csv") => Ok(ExtractOutput::Csv {
-                rows: self.rows(field(root, "rows")?)?,
+            MediaFormat::Markdown => Ok(ExtractOutput::Markdown {
+                text: self.string(payload("text")?)?,
             }),
-            Some("pdf") => Ok(ExtractOutput::Pdf {
-                pages: self.list(field(root, "pages")?, |d, mut page| {
+            MediaFormat::Html => Ok(ExtractOutput::Html {
+                text: self.string(payload("text")?)?,
+            }),
+            MediaFormat::Pdf => Ok(ExtractOutput::Pdf {
+                pages: self.list(payload("pages")?, |d, page| {
+                    let [number, text] = fields(page.get().as_bytes(), ["number", "text"])?;
                     Ok(PdfPage {
-                        number: serde_json::from_value(field(&mut page, "number")?)?,
-                        text: d.string(field(&mut page, "text")?)?,
+                        number: serde_json::from_str(number.get())?,
+                        text: d.string(text)?,
                     })
                 })?,
             }),
-            Some("docx") => Ok(ExtractOutput::Docx {
-                blocks: self.list(field(root, "blocks")?, |d, mut block| {
-                    match field(&mut block, "kind")?.as_str() {
-                        Some("paragraph") => Ok(DocxBlock::Paragraph {
-                            text: d.string(field(&mut block, "text")?)?,
-                            style: d.optional(field(&mut block, "style")?)?,
-                        }),
-                        Some("table") => Ok(DocxBlock::Table {
-                            rows: d.rows(field(&mut block, "rows")?)?,
-                        }),
-                        _ => Err(Error::custom("unknown paragraph or table")),
+            MediaFormat::Docx => Ok(ExtractOutput::Docx {
+                blocks: self.list(payload("blocks")?, |d, block| {
+                    /// Read the tag before selecting the required fields.
+                    #[derive(serde::Deserialize)]
+                    struct Block<'a> {
+                        /// Word paragraph or table discriminator.
+                        kind: &'a str,
+                    }
+                    let bytes = block.get().as_bytes();
+                    match serde_json::from_slice::<Block>(bytes)?.kind {
+                        "paragraph" => {
+                            let [_, text, style] = fields(bytes, ["kind", "text", "style"])?;
+                            Ok(DocxBlock::Paragraph {
+                                text: d.string(text)?,
+                                style: d.optional(style)?,
+                            })
+                        }
+                        "table" => {
+                            let [_, rows] = fields(bytes, ["kind", "rows"])?;
+                            Ok(DocxBlock::Table {
+                                rows: d.rows(rows)?,
+                            })
+                        }
+                        _ => Err(Error::custom("unknown Word block")),
                     }
                 })?,
             }),
-            Some("pptx") => Ok(ExtractOutput::Pptx {
-                slides: self.list(field(root, "slides")?, |d, mut slide| {
+            MediaFormat::Pptx => Ok(ExtractOutput::Pptx {
+                slides: self.list(payload("slides")?, |d, slide| {
+                    let [number, title, paragraphs, tables, notes] = fields(
+                        slide.get().as_bytes(),
+                        ["number", "title", "paragraphs", "tables", "notes"],
+                    )?;
                     Ok(PptxSlide {
-                        number: serde_json::from_value(field(&mut slide, "number")?)?,
-                        title: d.optional(field(&mut slide, "title")?)?,
-                        paragraphs: d.list(field(&mut slide, "paragraphs")?, Self::string)?,
-                        tables: d.list(field(&mut slide, "tables")?, |d, mut table| {
+                        number: serde_json::from_str(number.get())?,
+                        title: d.optional(title)?,
+                        paragraphs: d.list(paragraphs, Self::string)?,
+                        tables: d.list(tables, |d, table| {
+                            let [rows] = fields(table.get().as_bytes(), ["rows"])?;
                             Ok(Table {
-                                rows: d.rows(field(&mut table, "rows")?)?,
+                                rows: d.rows(rows)?,
                             })
                         })?,
-                        notes: d.string(field(&mut slide, "notes")?)?,
+                        notes: d.string(notes)?,
                     })
                 })?,
             }),
-            Some("xlsx") => Ok(ExtractOutput::Xlsx {
-                sheets: self.list(field(root, "sheets")?, |d, mut sheet| {
+            MediaFormat::Xlsx => Ok(ExtractOutput::Xlsx {
+                sheets: self.list(payload("sheets")?, |d, sheet| {
+                    let [name, cells] = fields(sheet.get().as_bytes(), ["name", "cells"])?;
                     Ok(XlsxSheet {
-                        name: d.string(field(&mut sheet, "name")?)?,
-                        cells: d.list(field(&mut sheet, "cells")?, |d, mut cell| {
-                            let value = field(&mut cell, "value")?;
-                            if let Value::String(text) = &value {
-                                d.moved += text.capacity() as u64;
-                            }
+                        name: d.string(name)?,
+                        cells: d.list(cells, |d, cell| {
+                            let [address, value, formula, error] = fields(
+                                cell.get().as_bytes(),
+                                ["address", "value", "formula", "error"],
+                            )?;
+                            let value = match d
+                                .deserialize(&mut serde_json::Deserializer::from_str(value.get()))?
+                            {
+                                Value::Null => None,
+                                Value::String(s) => Some(CellValue::String(s)),
+                                Value::Number(n) => Some(CellValue::Number(n)),
+                                Value::Bool(b) => Some(CellValue::Boolean(b)),
+                                _ => return Err(Error::custom("invalid worksheet cell")),
+                            };
                             Ok(XlsxCell {
-                                address: d.string(field(&mut cell, "address")?)?,
-                                value: serde_json::from_value(value)?,
-                                formula: d.optional(field(&mut cell, "formula")?)?,
-                                error: d.optional(field(&mut cell, "error")?)?,
+                                address: d.string(address)?,
+                                value,
+                                formula: d.optional(formula)?,
+                                error: d.optional(error)?,
                             })
                         })?,
                     })
                 })?,
             }),
             _ => Err(Error::custom("unknown extraction format")),
-        }
-    }
-
-    /// Move a nullable string into the output.
-    ///
-    /// # Errors
-    /// Rejects a malformed string.
-    fn optional(&mut self, value: Value) -> serde_json::Result<Option<String>> {
-        if value.is_null() {
-            Ok(None)
-        } else {
-            self.string(value).map(Some)
         }
     }
 }

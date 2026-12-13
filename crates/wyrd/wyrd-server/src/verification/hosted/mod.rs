@@ -39,6 +39,28 @@ pub(crate) fn statement_caller(
     }
 }
 
+/// A stored zip archive holding `parts`.
+///
+/// # Panics
+/// Panics when the in-memory zip cannot be written.
+#[cfg(test)]
+fn zipped(parts: &[(&str, &str)]) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, body) in parts {
+        writer
+            .start_file(
+                *name,
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+            )
+            .expect("start entry");
+        writer.write_all(body.as_bytes()).expect("write entry");
+    }
+    writer.finish().expect("finish zip").into_inner()
+}
+
 /// Every free permit of `permits`, held until the returned permit drops, so
 /// a test can saturate an idle admission.
 ///

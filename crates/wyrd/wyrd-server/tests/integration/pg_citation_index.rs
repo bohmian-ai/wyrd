@@ -22,11 +22,11 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use wyrd_client::cards::Cards;
 use wyrd_loader::{build_declaration_input, load};
 use wyrd_runtime::Permission;
-use wyrd_runtime::resources::ByteLedger;
+use wyrd_runtime::resources::{ByteLedger, ProcessResources};
 use wyrd_server::verification::hosted::HostedLimits;
 use wyrd_server::verification::hosted::evidence::TenantEvidence;
 use wyrd_server::verification::hosted::index::{CitationIndex, IndexCounts};
-use wyrd_server::verification::hosted::workspace::{Search, View, Workspace};
+use wyrd_server::verification::hosted::workspace::{Search, View, Workspace, Workspaces};
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::ids::{CardUid, SlotName};
 use wyrd_spec::verification::execution::{Citation, InputDeclaration, Locator};
@@ -1251,9 +1251,19 @@ async fn index_work_is_per_document_at_one_and_fifty_citations() {
     );
     let large = large.expect("50 units");
 
-    let evidence = files
-        .reader(tenant, HostedLimits::default(), &index, &large)
-        .await;
+    let process = ProcessResources::new(std::num::NonZeroUsize::MIN, 1 << 20, 8 << 20);
+    let memory = process.memory();
+    let evidence = TenantEvidence::new(
+        files.server.state().clone(),
+        user(tenant, []),
+        HostedLimits::default(),
+        memory.clone(),
+        Arc::clone(&index),
+    );
+    evidence
+        .admit(&BTreeMap::new(), &large)
+        .await
+        .expect("admitted");
     let mounts = BTreeMap::from([(
         "/inputs/policy.txt".to_owned(),
         CallInput {
@@ -1261,7 +1271,19 @@ async fn index_work_is_per_document_at_one_and_fifty_citations() {
             sources: BTreeSet::from([slot("policy")]),
         },
     )]);
-    let pool = workspaces(HostedLimits::default());
+    let pool = Workspaces::new(HostedLimits::default(), &process, std::env::temp_dir());
+    let pressure = memory
+        .try_charge(memory.available())
+        .expect("exhaust memory");
+    assert!(
+        matches!(
+            pool.open(&mounts, &evidence).await,
+            Err(BlockError::Busy { .. })
+        ),
+        "a cold download still needs chunk memory"
+    );
+    drop(pressure);
+    assert_eq!(memory.used(), 0, "refusal retained no bytes");
     let ((first, second), staging) = Box::pin(measured(&files, capture, &metrics, &index, async {
         tokio::join!(pool.open(&mounts, &evidence), pool.open(&mounts, &evidence))
     }))
@@ -1273,6 +1295,26 @@ async fn index_work_is_per_document_at_one_and_fifty_citations() {
         "concurrent mounts share the source download"
     );
     assert_eq!(staging.counts, IndexCounts::default(), "mounts are lazy");
+    let original =
+        std::fs::read(workspace.inputs_dir().join("policy.txt")).expect("staged original");
+    assert_eq!(memory.used(), original.len() as u64);
+    let pressure = memory
+        .try_charge(memory.available())
+        .expect("leave only the cached bytes");
+    let ((left, right), reuse) = Box::pin(measured(&files, capture, &metrics, &index, async {
+        tokio::join!(pool.open(&mounts, &evidence), pool.open(&mounts, &evidence))
+    }))
+    .await;
+    assert_eq!(reuse.gets, 0, "cached mounts need no download");
+    for mounted in [left, right] {
+        let mounted = mounted.expect("cached staging needs no new body buffer");
+        assert_eq!(
+            std::fs::read(mounted.inputs_dir().join("policy.txt")).expect("cached file"),
+            original
+        );
+    }
+    drop(pressure);
+    assert_eq!(memory.used(), original.len() as u64, "one shared source");
     let (found, cost) = measured(
         &files,
         capture,
@@ -1332,7 +1374,131 @@ async fn index_work_is_per_document_at_one_and_fifty_citations() {
         "validation reuses the staged source and index"
     );
 
+    drop(evidence);
+    assert_eq!(memory.used(), 0, "last source owner released its charge");
+
+    Box::pin(search_mount_costs(&files, capture, &metrics)).await;
     Box::pin(alias_costs(&files, capture, &metrics)).await;
+}
+
+/// Search distinct mounts of one File without process retention. Each
+/// path must issue its own reference even when the lookup is shared.
+///
+/// # Panics
+/// Panics if a search exceeds the per-document budget, skips a mount,
+/// changes result order or mixes sources or extractor profiles.
+async fn search_mount_costs(
+    files: &Files,
+    capture: &StatementCapture,
+    metrics: &metrics_exporter_prometheus::PrometheusHandle,
+) {
+    let tenant = files.server.data_tenant_id();
+    let index = Arc::new(CitationIndex::new(ByteLedger::new(u64::MAX), 0));
+    for size in [1_usize, 50] {
+        let bytes = json!({"rule": format!("refund {size}")}).to_string();
+        let declaration = files.put(bytes.as_bytes(), MediaFormat::Json).await;
+        let mut slots = BTreeMap::new();
+        let mut mounts = BTreeMap::new();
+        let mut mount = |name: &str, path: String, input: InputDeclaration| {
+            slots.insert(slot(name), input.clone());
+            mounts.insert(
+                path,
+                CallInput {
+                    value: CallValue::Evidence(input),
+                    sources: BTreeSet::from([slot(name)]),
+                },
+            );
+        };
+        for i in 0..size {
+            mount(
+                &format!("policy_{i}"),
+                format!("/inputs/docs/{i:02}.json"),
+                declaration.clone(),
+            );
+        }
+        mount(
+            "text",
+            "/inputs/source.txt".to_owned(),
+            file(bytes.as_bytes(), MediaFormat::Text),
+        );
+        let slots = Arc::new(slots);
+        let evidence = files
+            .reader(tenant, HostedLimits::default(), &index, &slots)
+            .await;
+        let workspace = Arc::new(
+            workspaces(HostedLimits::default())
+                .open(&mounts, &evidence)
+                .await
+                .expect("mounted"),
+        );
+        for (directory, expected, gets, puts) in [
+            ("/inputs/docs", counts(1, 0, 0), 1, 1),
+            ("/inputs/docs", counts(0, 1, 0), 1, 0),
+            ("/inputs", counts(1, 1, 0), 2, 1),
+        ] {
+            let workspace = Arc::clone(&workspace);
+            let ((result, references), cost) = measured(
+                files,
+                capture,
+                metrics,
+                &index,
+                blocking(move || {
+                    let references = EvidenceReferences::new();
+                    let result = workspace.search(
+                        &Search {
+                            query: "refund".to_owned(),
+                            path: Some(directory.to_owned()),
+                            view: View::Evidence,
+                            ..Search::default()
+                        },
+                        &references,
+                    );
+                    (result, references)
+                }),
+            )
+            .await;
+            let result = result.expect("evidence search succeeds");
+            assert_eq!(result["truncated"], false);
+            let hits = result["matches"].as_array().expect("matches");
+            assert_eq!(hits.len(), size + usize::from(directory == "/inputs"));
+            for (i, hit) in hits.iter().enumerate() {
+                let (path, source) = if i == size {
+                    (
+                        "/inputs/source.txt".to_owned(),
+                        cite("text", Some(Locator::Lines { start: 1, end: 1 }), None),
+                    )
+                } else {
+                    (
+                        format!("/inputs/docs/{i:02}.json"),
+                        cite(
+                            &format!("policy_{i}"),
+                            Some(Locator::JsonPointer("/rule".to_owned())),
+                            None,
+                        ),
+                    )
+                };
+                assert_eq!(hit["path"], path);
+                assert_eq!(hit["source"], json!(source));
+                assert_eq!(
+                    references.resolve(hit["reference"].as_str().expect("reference")),
+                    Some(source)
+                );
+            }
+            assert_eq!(
+                cost,
+                Cost {
+                    counts: expected,
+                    gets,
+                    puts,
+                    statements: 0,
+                    indexing_statements: 0,
+                    bifrost_reads: 0,
+                    http: 0,
+                },
+                "{size} mounts in {directory}"
+            );
+        }
+    }
 }
 
 /// Measure cold and reloaded validation of one and fifty aliases of a

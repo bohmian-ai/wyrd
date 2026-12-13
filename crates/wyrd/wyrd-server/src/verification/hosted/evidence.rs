@@ -26,7 +26,7 @@
 //! same way through `steps.<id>.publications` references.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -35,7 +35,6 @@ use base64::Engine as _;
 use futures_util::{TryFutureExt as _, TryStreamExt as _};
 use sha2::Digest as _;
 use skald_spec::{MediaFormat, MediaRef, MediaSource};
-use tokio::io::AsyncWriteExt as _;
 use vala_verify::blocks::{
     ActionExecutor, ActionOutput, BlockCall, BlockError, CallValue, EngineError, EvidenceReader,
     Retained,
@@ -57,9 +56,10 @@ use wyrd_spec::verification::state::AcceptedPublication;
 use wyrd_storage::error::StorageError;
 use wyrd_storage::tenant_path::{self, ValidatedPath};
 
-use super::index::{CitationIndex, TenantIndex};
+use super::index::{CitationIndex, Documents, Indexed, TenantIndex};
 use super::publications::published_object;
 use super::registry::refusal;
+use super::workspace::Staging;
 use super::{HostedLimits, extract_refused};
 use crate::components::auth::Caller;
 use crate::components::cards::routes::{authorize_card_ref, get_card_objects_by_ref_for};
@@ -70,6 +70,9 @@ use crate::verification::state::RunState;
 
 /// Reads one execution's pinned evidence from its tenant's storage.
 pub struct TenantEvidence {
+    /// A test may pause a disk write while the worker owns its descriptor.
+    #[cfg(test)]
+    before_write: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Server state: the storage every read uses and the registry Artifact
     /// reads resolve against.
     state: AppState,
@@ -140,12 +143,41 @@ enum Destination<'a> {
     /// The entire allocation is covered by the caller's charge.
     Memory(&'a mut Vec<u8>),
     /// Charge one chunk at a time while writing a large file.
-    Scratch(&'a mut tokio::fs::File, &'a mut Option<Loaded>),
+    Scratch(StagingFile, &'a mut Option<Loaded>),
 }
 
-/// This validation has one tenant, extractor version and set of limits.
-/// Only the verified digest and format vary between its document keys.
-type LocatedDocuments = HashMap<(Sha256Hex, MediaFormat), Arc<Units>>;
+/// The file owned by a staging worker until the last write completes.
+struct StagingFile {
+    /// The staged input outside all mounts.
+    file: std::fs::File,
+    /// Declared after the descriptor so the file closes before scratch returns.
+    _staging: Staging,
+    /// A deterministic barrier for cancellation tests.
+    #[cfg(test)]
+    before_write: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Write for StagingFile {
+    /// Forward bytes directly to the open file.
+    ///
+    /// # Errors
+    /// Propagates the filesystem write error.
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        if let Some(before_write) = &self.before_write {
+            before_write();
+        }
+        self.file.write(bytes)
+    }
+
+    /// Flush the underlying file.
+    ///
+    /// # Errors
+    /// Propagates the filesystem flush error.
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
 
 /// An exact Artifact reference: its identity and optional pinned UID.
 type ArtifactKey = (CardRefIdentity, Option<CardUid>);
@@ -162,6 +194,7 @@ impl TenantEvidence {
             storage: Arc::clone(&self.state.storage),
             runtime: tokio::runtime::Handle::current(),
             tenant: self.caller.data_tenant_id,
+            limits: self.limits.extract(),
         }
     }
 
@@ -186,6 +219,8 @@ impl TenantEvidence {
             state,
             caller,
             slots: Mutex::default(),
+            #[cfg(test)]
+            before_write: None,
             declared_slots: Mutex::default(),
             consumed: Mutex::default(),
             files: Mutex::default(),
@@ -268,7 +303,7 @@ impl TenantEvidence {
     async fn located(
         &self,
         declaration: &InputDeclaration,
-        documents: &mut LocatedDocuments,
+        documents: &mut Documents<Arc<Units>>,
     ) -> Result<Option<Arc<Units>>, BlockError> {
         let busy = |_| BlockError::Busy {
             reason: "process memory cannot hold the citation locations now".to_owned(),
@@ -295,44 +330,44 @@ impl TenantEvidence {
             Err(error) => return Err(error),
         };
         let format = file.listed;
-        let key = format
-            .filter(|format| format.is_extractable())
-            .map(|format| (file.sha256, format));
-        if let Some(hit) = key.and_then(|key| documents.get(&key)) {
-            return Ok(Some(Arc::clone(hit)));
-        }
-        let limits = self.limits.extract();
         let index = self.index();
-        let found = tokio::task::spawn_blocking(move || {
+        // Move the operation to the blocking worker without a lock or a
+        // copy. A cancelled worker keeps its charges until it finishes.
+        let mut batch = std::mem::take(documents);
+        let (found, batch) = tokio::task::spawn_blocking(move || {
             let bytes = loaded.bytes.as_slice();
-            if let Some(format) = format.filter(|format| {
-                *format == MediaFormat::Tiff
-                    || format.native_kind() == Some(skald_spec::MediaKind::Image)
-            }) {
-                // Every image has its first page, even when its frames cannot be counted.
-                let pages = Image::pages(bytes, format).unwrap_or(1).max(1);
-                found.pages(pages).map_err(busy)?;
-            } else {
-                if let Some((_, format)) = key
-                    && let Ok(indexed) = index.output(bytes, format, &limits)?
-                {
-                    found.document(&indexed.output, bytes).map_err(busy)?;
+            let locate = |indexed: Option<Arc<Indexed>>| {
+                if let Some(format) = format.filter(|format| {
+                    *format == MediaFormat::Tiff
+                        || format.native_kind() == Some(skald_spec::MediaKind::Image)
+                }) {
+                    let pages = Image::pages(bytes, format).unwrap_or(1).max(1);
+                    found.pages(pages).map_err(busy)?;
+                } else {
+                    if let Some(indexed) = indexed {
+                        found.document(&indexed.output, bytes).map_err(busy)?;
+                    }
+                    if !matches!(found.items().first(), Some((Locator::Lines { .. }, _)))
+                        && let Ok(text) = std::str::from_utf8(bytes)
+                    {
+                        found.lines(text).map_err(busy)?;
+                    }
                 }
-                if !matches!(found.items().first(), Some((Locator::Lines { .. }, _)))
-                    && let Ok(text) = std::str::from_utf8(bytes)
-                {
-                    found.lines(text).map_err(busy)?;
-                }
-            }
-            Ok::<_, BlockError>(Arc::new(found))
+                Ok(Arc::new(found))
+            };
+            let locations = match format.filter(|format| format.is_extractable()) {
+                Some(format) => index.project(bytes, format, &mut batch, None, |output| {
+                    locate(output.ok())
+                })?,
+                None => locate(None)?,
+            };
+            Ok::<_, BlockError>((locations, batch))
         })
         .await
         .map_err(|error| BlockError::Retryable {
             reason: format!("citation extraction stopped: {error}"),
         })??;
-        if let Some(key) = key {
-            documents.insert(key, Arc::clone(&found));
-        }
+        *documents = batch;
         Ok(Some(found))
     }
 
@@ -411,19 +446,29 @@ impl TenantEvidence {
         file: &StoredFile,
         sniff: Option<MediaFormat>,
         dest: &Path,
+        staging: Staging,
     ) -> Result<(), BlockError> {
         if file.size > self.limits.file_max_bytes {
             return Err(terminal("the file exceeds the input file limit"));
         }
-        let mut out = tokio::fs::File::create_new(dest)
-            .await
-            .map_err(stage_failed)?;
+        let open = async || {
+            let out = tokio::fs::File::create_new(dest)
+                .await
+                .map_err(stage_failed)?;
+            Ok::<_, BlockError>(StagingFile {
+                file: out.into_std().await,
+                _staging: staging.clone(),
+                #[cfg(test)]
+                before_write: self.before_write.clone(),
+            })
+        };
         if let Some(cell) = self.source_cell(file) {
             let mut staged = false;
             let source = cell
                 .get_or_try_init(|| async {
+                    let out = open().await.map_err(Some)?;
                     let mut retained = self.buffer(file).ok();
-                    self.download(file, Destination::Scratch(&mut out, &mut retained))
+                    self.download(file, Destination::Scratch(out, &mut retained))
                         .await
                         .map_err(Some)?;
                     staged = true;
@@ -434,21 +479,35 @@ impl TenantEvidence {
                 .await;
             match source {
                 Ok(loaded) if !staged => {
-                    out.write_all(&loaded.bytes).await.map_err(stage_failed)?;
+                    // Tokio's file writer would copy into a second buffer.
+                    // Keep the original and its charge on the blocking worker
+                    // through the write, even if the caller is cancelled.
+                    let loaded = Arc::clone(loaded);
+                    let mut out = open().await?;
+                    return tokio::task::spawn_blocking(move || {
+                        if let Some(format) = sniff {
+                            loaded.check_format(format)?;
+                        }
+                        out.write_all(&loaded.bytes).map_err(stage_failed)
+                    })
+                    .await
+                    .map_err(|error| BlockError::Retryable {
+                        reason: format!("the cached evidence write stopped: {error}"),
+                    })?;
                 }
                 Err(Some(error)) => return Err(error),
                 Ok(_) | Err(None) => {}
             }
         } else {
-            self.download(file, Destination::Scratch(&mut out, &mut None))
+            self.download(file, Destination::Scratch(open().await?, &mut None))
                 .await?;
         }
-        out.flush().await.map_err(stage_failed)?;
         let Some(format) = sniff else {
             return Ok(());
         };
         let staged = dest.to_owned();
         let sniffed = tokio::task::spawn_blocking(move || {
+            let _staging = staging;
             std::fs::File::open(staged).map(|staged| sniffs_as(staged, format))
         })
         .await
@@ -614,17 +673,26 @@ impl TenantEvidence {
         declaration: &InputDeclaration,
     ) -> Result<(StoredFile, Arc<Loaded>), BlockError> {
         let file = self.file(declaration).await?;
-        let loaded = match self.source_cell(&file) {
-            Some(cell) => Arc::clone(
-                cell.get_or_try_init(|| self.load(&file).map_ok(Arc::new))
-                    .await?,
-            ),
-            None => Arc::new(self.load(&file).await?),
-        };
+        let loaded = self.source(&file).await?;
         if let InputDeclaration::File { format, .. } = declaration {
             loaded.check_format(*format)?;
         }
         Ok((file, loaded))
+    }
+
+    /// Share the verified original across hosted consumers. Callers must
+    /// resolve the current authorization before requesting its bytes.
+    ///
+    /// # Errors
+    /// A failed or cancelled download leaves no cached body.
+    pub(super) async fn source(&self, file: &StoredFile) -> Result<Arc<Loaded>, BlockError> {
+        match self.source_cell(file) {
+            Some(cell) => cell
+                .get_or_try_init(|| self.load(file).map_ok(Arc::new))
+                .await
+                .cloned(),
+            None => self.load(file).await.map(Arc::new),
+        }
     }
 
     /// Share at most one workspace's worth of documents, leaving most of
@@ -650,7 +718,7 @@ impl TenantEvidence {
     ///
     /// # Errors
     /// Returns busy before allocation or the download's integrity or storage error.
-    pub(super) async fn load(&self, file: &StoredFile) -> Result<Loaded, BlockError> {
+    async fn load(&self, file: &StoredFile) -> Result<Loaded, BlockError> {
         if file.size > self.limits.file_max_bytes {
             return Err(terminal("the file exceeds the input file limit"));
         }
@@ -817,27 +885,11 @@ impl TenantEvidence {
                 return Err(mismatched());
             }
             hasher.update(&chunk);
-            match &mut dest {
-                Destination::Memory(bytes) => bytes.extend_from_slice(&chunk),
+            match dest {
+                Destination::Memory(ref mut bytes) => bytes.extend_from_slice(&chunk),
                 Destination::Scratch(out, retained) => {
-                    // Staging takes priority over optional source retention.
-                    let _chunk = self
-                        .memory
-                        .try_charge(len)
-                        .or_else(|error| {
-                            if retained.take().is_some() {
-                                self.memory.try_charge(len)
-                            } else {
-                                Err(error)
-                            }
-                        })
-                        .map_err(|_| BlockError::Busy {
-                            reason: "process memory cannot hold the evidence read now".to_owned(),
-                        })?;
-                    if let Some(loaded) = retained {
-                        loaded.bytes.extend_from_slice(&chunk);
-                    }
-                    out.write_all(&chunk).await.map_err(stage_failed)?;
+                    let out = write_chunk(out, chunk, &self.memory, retained).await?;
+                    dest = Destination::Scratch(out, retained);
                 }
             }
         }
@@ -1116,7 +1168,7 @@ impl EvidenceReader for TenantEvidence {
     async fn validate(&self, citations: &[&Citation]) -> Result<Vec<Option<String>>, BlockError> {
         let pinned = lock(&self.slots).upgrade();
         let mut located = BTreeMap::new();
-        let mut documents = LocatedDocuments::new();
+        let mut documents = Documents::default();
         let mut reasons = Vec::with_capacity(citations.len());
         let consumed = lock(&self.consumed).clone();
         for citation in citations {
@@ -1324,6 +1376,47 @@ fn lock<T>(memo: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     memo.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Write one storage chunk directly from its admitted buffer. The blocking
+/// worker owns the charge through completion even if the waiter goes away.
+/// Return the writer for the next chunk only after the write succeeds.
+///
+/// # Errors
+/// Returns busy if the chunk cannot fit even without optional retention,
+/// or retryable if the worker or disk write fails.
+async fn write_chunk<W: Write + Send + 'static>(
+    mut out: W,
+    chunk: bytes::Bytes,
+    memory: &ByteLedger,
+    retained: &mut Option<Loaded>,
+) -> Result<W, BlockError> {
+    let len = chunk.len() as u64;
+    let charge = memory
+        .try_charge(len)
+        .or_else(|error| {
+            if retained.take().is_some() {
+                memory.try_charge(len)
+            } else {
+                Err(error)
+            }
+        })
+        .map_err(|_| BlockError::Busy {
+            reason: "process memory cannot hold the evidence read now".to_owned(),
+        })?;
+    if let Some(loaded) = retained {
+        loaded.bytes.extend_from_slice(&chunk);
+    }
+    tokio::task::spawn_blocking(move || {
+        let _charge = charge;
+        let bytes = chunk;
+        out.write_all(&bytes).map_err(stage_failed)?;
+        Ok(out)
+    })
+    .await
+    .map_err(|error| BlockError::Retryable {
+        reason: format!("the evidence write stopped: {error}"),
+    })?
+}
+
 /// Classify scratch IO errors consistently for streamed and cached files.
 fn stage_failed(error: std::io::Error) -> BlockError {
     BlockError::Retryable {
@@ -1339,10 +1432,144 @@ fn terminal(reason: &str) -> BlockError {
 }
 
 #[cfg(test)]
+mod pg_tests {
+    use super::*;
+    use crate::test_support::{test_caller, test_state};
+    use crate::verification::hosted::workspace::Workspaces;
+    use vala_verify::blocks::CallInput;
+    use wyrd_runtime::resources::ProcessResources;
+    use wyrd_spec::storage::{ObjectDetail, UploadId};
+
+    /// A cancelled open cannot offer its scratch to a retry while an
+    /// outstanding write still has the earlier chunks open on disk.
+    ///
+    /// # Panics
+    /// Panics on premature admission, incomplete cleanup or changed retry bytes.
+    #[test]
+    fn cancelled_open_reserves_scratch_until_the_last_write_closes() {
+        wyrd_runtime::runtime().block_on(async {
+            let bytes = b"streamed evidence line\n".repeat(12_000);
+            let size = bytes.len() as u64;
+            let digest = Sha256Hex::digest(&bytes);
+            let process = ProcessResources::new(std::num::NonZeroUsize::MIN, size / 4, size);
+            let limits = HostedLimits::default();
+            let root = tempfile::tempdir().expect("scratch root");
+            let pool = Workspaces::new(limits, &process, root.path().to_owned());
+            let mut evidence = TenantEvidence::new(
+                test_state().await, test_caller([]), limits, process.memory().clone(),
+                CitationIndex::unbounded(),
+            );
+            let object = tenant_path::evidence(evidence.tenant(), &digest, &UploadId::new());
+            evidence.state.storage.put_object(&object, bytes.clone(), ObjectDetail::default())
+                .await.expect("store original");
+            lock(&evidence.files).insert((digest, size), object);
+            let files = BTreeMap::from([("/inputs/doc.txt".to_owned(), CallInput {
+                value: CallValue::Evidence(InputDeclaration::File {
+                    sha256: digest, size_bytes: size, format: MediaFormat::Text, filename: None,
+                }),
+                sources: BTreeSet::from([SlotName::new("doc").expect("slot")]),
+            })]);
+
+            let started = Arc::new(tokio::sync::Notify::new());
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let pause = Arc::clone(&started);
+            let mut writes = 0;
+            let barrier = Mutex::new(move || {
+                writes += 1;
+                if writes == 2 {
+                    pause.notify_one();
+                    wait.recv().expect("release the second write");
+                }
+            });
+            evidence.before_write = Some(Arc::new(move || lock(&barrier)()));
+            tokio::select! {
+                () = started.notified() => {}
+                result = pool.open(&files, &evidence) => panic!("unexpected open: {:?}", result.map(drop)),
+            }
+            assert_eq!(root.path().read_dir().expect("scratch root").count(), 0);
+            assert!(process.scratch().try_charge(1).is_err(), "open file still occupies disk");
+            let returned = process.scratch().changed();
+            tokio::pin!(returned);
+            returned.as_mut().enable();
+            release.send(()).expect("worker is waiting");
+            tokio::time::timeout(std::time::Duration::from_secs(10), returned)
+                .await.expect("last file close returns scratch");
+            assert_eq!(process.scratch().used(), 0);
+            let retry = pool.open(&files, &evidence).await.expect("retry");
+            assert_eq!(std::fs::read(retry.inputs_dir().join("doc.txt")).expect("retry bytes"), bytes);
+        });
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    /// Pause a cold write after the worker takes custody of the chunk.
+    struct PendingWrite {
+        /// Signals that the blocking write has started.
+        started: Arc<tokio::sync::Notify>,
+        /// The test releases the worker after cancelling the waiter.
+        release: std::sync::mpsc::Receiver<()>,
+        /// Closing the channel signals the detached worker returned its writer.
+        _closed: tokio::sync::oneshot::Sender<()>,
+    }
+
+    impl Write for PendingWrite {
+        /// Accept the chunk only after the test releases it.
+        ///
+        /// # Errors
+        /// Returns a broken channel if the test abandons the write.
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.started.notify_one();
+            self.release.recv().map_err(std::io::Error::other)?;
+            Ok(bytes.len())
+        }
+
+        /// There is no additional buffering.
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An abandoned cold write must still own its working memory. Only a
+    /// completed worker can release that capacity for a fresh attempt.
+    ///
+    /// # Panics
+    /// Panics on early release, leaked capacity, or incorrect retry bytes.
+    #[tokio::test]
+    async fn cancelled_staging_keeps_the_chunk_charged_until_write_completion() {
+        let bytes = bytes::Bytes::from_static(b"original");
+        let memory = ByteLedger::new(bytes.len() as u64);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (release, wait) = std::sync::mpsc::channel();
+        let (closed, finished) = tokio::sync::oneshot::channel();
+        let pending = PendingWrite {
+            started: Arc::clone(&started),
+            release: wait,
+            _closed: closed,
+        };
+        let mut retained = None;
+        tokio::select! {
+            () = started.notified() => {}
+            _ = write_chunk(pending, bytes.clone(), &memory, &mut retained) => {
+                panic!("write finished before release")
+            }
+        }
+        assert!(memory.try_charge(1).is_err(), "worker still owns the chunk");
+        release.send(()).expect("worker is waiting");
+        finished.await.expect_err("detached writer dropped");
+        assert_eq!(memory.used(), 0);
+
+        let target = tempfile::NamedTempFile::new().expect("scratch file");
+        let written = write_chunk(target, bytes.clone(), &memory, &mut retained)
+            .await
+            .expect("retry writes the file");
+        assert_eq!(std::fs::read(written.path()).expect("read retry"), bytes);
+        assert_eq!(memory.used(), 0);
+    }
 
     /// A source and its text fit before the JSON envelope needs more memory.
     /// Refusal unwinds both, while success keeps only the output admitted.

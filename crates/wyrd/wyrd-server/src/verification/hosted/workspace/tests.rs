@@ -1,14 +1,12 @@
 //! Workspaces stay inside their directory, inside their limits, serve the
 //! actual lines of their files, and extract only on request.
 
-use std::io::Cursor;
-
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde_json::json;
 use wyrd_spec::verification::execution::Locator;
-use zip::write::SimpleFileOptions;
 
+use super::super::zipped;
 use super::*;
 
 /// The stable code and repair rule of a refused tool call.
@@ -26,24 +24,6 @@ fn refusal(result: Result<Value, ToolError>) -> (String, Value) {
 /// The expected refusal for repair `rule`.
 fn invalid(rule: &str) -> (String, Value) {
     ("WYRD_SPEC_400_VALIDATION".to_owned(), json!(rule))
-}
-
-/// A stored zip archive holding `parts`.
-///
-/// # Panics
-/// Panics when the in-memory zip cannot be written.
-fn zipped(parts: &[(&str, &str)]) -> Vec<u8> {
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, body) in parts {
-        writer
-            .start_file(
-                *name,
-                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
-            )
-            .expect("start entry");
-        writer.write_all(body.as_bytes()).expect("write entry");
-    }
-    writer.finish().expect("finish zip").into_inner()
 }
 
 /// One staged file at `path`, sourced from the `evidence` slot.
@@ -1295,13 +1275,17 @@ fn surviving_workspace_keeps_its_scratch_charge() {
 fn abandoned_cleanup_keeps_its_scratch_charge() {
     let ledger = ByteLedger::new(1_000);
     let released = Custody {
-        charge: Some(ledger.try_charge(10).expect("fits")),
+        charge: Some(Arc::new(std::sync::Mutex::new(
+            ledger.try_charge(10).expect("fits"),
+        ))),
         root: PathBuf::from("released"),
     };
     released.release();
     assert_eq!(ledger.used(), 0, "a confirmed cleanup returns its charge");
     let abandoned = Custody {
-        charge: Some(ledger.try_charge(10).expect("fits")),
+        charge: Some(Arc::new(std::sync::Mutex::new(
+            ledger.try_charge(10).expect("fits"),
+        ))),
         root: PathBuf::from("abandoned"),
     };
     drop(abandoned);

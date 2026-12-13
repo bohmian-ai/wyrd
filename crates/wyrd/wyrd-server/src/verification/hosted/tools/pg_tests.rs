@@ -768,6 +768,65 @@ fn code_workspace_wait_obeys_operation_deadline() {
     });
 }
 
+/// Hosted inspection reuses the index for an original. A scratch copy
+/// with identical bytes has no authority to use that index.
+///
+/// # Panics
+/// Panics if either view changes the text or the wrong source uses storage.
+#[test]
+fn inspection_indexes_only_the_original_document() {
+    wyrd_runtime::runtime().block_on(async {
+        let limits = HostedLimits::default();
+        let mut session = invocation(
+            caller([Permission::tool_invoke(BuiltinTool::ArtifactsOpen)]),
+            limits,
+        )
+        .await;
+        let json = r#"{"policy":"refund"}"#;
+        let workspace = Workspace::materialize(
+            vec![Staged {
+                path: "/inputs/policy.json".to_owned(),
+                bytes: json.as_bytes().to_vec(),
+                format: Some(MediaFormat::Json),
+                sources: BTreeSet::from([SlotName::new("policy").expect("slot")]),
+            }],
+            limits,
+            None,
+        )
+        .expect("workspace opens");
+        workspace
+            .write("/work/copy.json", json)
+            .expect("write scratch copy");
+        session.workspace = Some(Arc::new(workspace));
+        let index = session.evidence.index();
+        for (path, builds, hits) in [
+            ("/inputs/policy.json", 1, 0),
+            ("/work/copy.json", 1, 0),
+            ("/inputs/policy.json", 1, 1),
+        ] {
+            let opened = session
+                .content(
+                    BuiltinTool::ArtifactsOpen,
+                    None,
+                    json!({"source": {"workspace": {"path": path}}, "selection": {"text": {}}}),
+                    None,
+                )
+                .await
+                .expect("open document");
+            assert_eq!(
+                opened.value["content"]["text"]["units"][0]["text"],
+                "refund"
+            );
+            let counts = index.index.counts();
+            assert_eq!(
+                (counts.extracted, counts.memory_hit, counts.storage_hit),
+                (builds, hits, 0),
+                "{path}"
+            );
+        }
+    });
+}
+
 /// What `artifacts.open` returns stays charged to process memory while the
 /// attempt's session keeps it for the model, after the call returns, and
 /// the charge returns when the session drops, as it does whether the
@@ -932,6 +991,7 @@ fn citable_results_charge_their_returned_references() {
             let stored = (std::mem::size_of::<Citation>() + slot.as_str().len()) as u64;
             let read = || {
                 Selection {
+                    index: None,
                     bytes: &bytes,
                     sha256: Sha256Hex::digest(&bytes),
                     format: Some(format),

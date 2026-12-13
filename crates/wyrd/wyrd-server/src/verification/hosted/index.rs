@@ -42,9 +42,31 @@ use wyrd_storage::{StorageHandle, ValidatedPath};
 // Deployment memory limit if retention measurably matters.
 pub const RETAINED_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// One index identity: tenant, server-computed digest, and the extractor
-/// [`profile`] that produced the output.
-type Key = (DataTenantId, Sha256Hex, String);
+/// One identity for operation reuse and the process cache. The extractor
+/// version is constant within a process and included in the storage profile.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Key {
+    /// Execution authority, never supplied by a document.
+    tenant: DataTenantId,
+    /// Hash of the actual authorized bytes.
+    digest: Sha256Hex,
+    /// The interpretation requested for these bytes.
+    format: MediaFormat,
+    /// Changing a limit must invalidate the previous interpretation.
+    limits: ExtractLimits,
+}
+
+impl Key {
+    /// Compute the digest once for all levels of the lookup.
+    fn new(tenant: DataTenantId, bytes: &[u8], format: MediaFormat, limits: ExtractLimits) -> Self {
+        Self {
+            tenant,
+            digest: Sha256Hex::digest(bytes),
+            format,
+            limits,
+        }
+    }
+}
 
 /// The extractor identity of an output: [`EXTRACT_VERSION`], the format the
 /// bytes were read as, and the limits they were read under.
@@ -180,12 +202,6 @@ impl CitationIndex {
     /// # Panics
     /// Panics when called from inside an async task, as
     /// [`tokio::runtime::Handle::block_on`] does.
-    #[tracing::instrument(
-        level = "debug",
-        name = "verification.citation_index",
-        skip_all,
-        fields(%tenant, %format, bytes = bytes.len(), outcome = tracing::field::Empty)
-    )]
     pub fn output(
         &self,
         storage: &StorageHandle,
@@ -195,7 +211,35 @@ impl CitationIndex {
         format: MediaFormat,
         limits: &ExtractLimits,
     ) -> Result<Result<Arc<Indexed>, ExtractError>, BlockError> {
-        let key: Key = (tenant, Sha256Hex::digest(bytes), profile(format, limits));
+        self.lookup(
+            storage,
+            runtime,
+            Key::new(tenant, bytes, format, *limits),
+            bytes,
+        )
+    }
+
+    /// Resolve the same content identity for a single read or a batch.
+    ///
+    /// # Errors
+    /// Propagates the storage, extraction and admission errors of [`Self::output`].
+    ///
+    /// # Panics
+    /// Must run on the blocking pool, as for [`Self::output`].
+    #[tracing::instrument(
+        level = "debug",
+        name = "verification.citation_index",
+        skip_all,
+        fields(tenant = %key.tenant, format = %key.format, bytes = bytes.len(), outcome = tracing::field::Empty)
+    )]
+    fn lookup(
+        &self,
+        storage: &StorageHandle,
+        runtime: &tokio::runtime::Handle,
+        key: Key,
+        bytes: &[u8],
+    ) -> Result<Result<Arc<Indexed>, ExtractError>, BlockError> {
+        let format = key.format;
         if let Some(found) = self.remembered(&key) {
             return Ok(Ok(self.hit(&self.memory_hits, "memory_hit", found)));
         }
@@ -211,11 +255,11 @@ impl CitationIndex {
         if let Some(found) = self.remembered(&key) {
             return Ok(Ok(self.hit(&self.memory_hits, "memory_hit", found)));
         }
-        let path = tenant_path::citation_index(tenant, &key.1, &key.2).map_err(|_| {
-            BlockError::Terminal {
-                reason: "the extractor profile is not a valid index path".to_owned(),
-            }
-        })?;
+        let path =
+            tenant_path::citation_index(key.tenant, &key.digest, &profile(format, &key.limits))
+                .map_err(|_| BlockError::Terminal {
+                    reason: "the extractor profile is not a valid index path".to_owned(),
+                })?;
         if let Some((stored, _body)) = runtime.block_on(self.read(storage, &path))? {
             let mut charge = self.memory.empty_charge();
             if let Ok(output) = wyrd_extract::reload(&stored, format, &mut charge).map_err(busy)? {
@@ -225,7 +269,7 @@ impl CitationIndex {
             tracing::warn!("a citation index object does not decode; extracting again");
         }
         let mut charge = self.memory.empty_charge();
-        let output = match Extraction::charged(limits, &mut charge)
+        let output = match Extraction::charged(&key.limits, &mut charge)
             .run_charged(bytes, format)
             .map_err(busy)?
         {
@@ -282,7 +326,7 @@ impl CitationIndex {
         }
         builds.retain(|_, waiting| waiting.strong_count() > 0);
         let lock = Arc::new(Mutex::new(()));
-        builds.insert(key.clone(), Arc::downgrade(&lock));
+        builds.insert(*key, Arc::downgrade(&lock));
         lock
     }
 
@@ -339,7 +383,7 @@ impl CitationIndex {
                 .entries
                 .iter()
                 .min_by_key(|(_, (_, _, used))| *used)
-                .map(|(key, _)| key.clone())
+                .map(|(key, _)| *key)
             else {
                 break;
             };
@@ -367,6 +411,31 @@ fn busy(_: impl std::error::Error) -> BlockError {
     }
 }
 
+/// Known input multiplicity lets a directory search release unique outputs
+/// immediately. Only a hint for retention, never authority to read a file.
+#[derive(Default)]
+pub(super) struct Mounts(HashMap<(Sha256Hex, MediaFormat), bool>);
+
+impl Mounts {
+    /// Register a staged file without parsing it.
+    pub(super) fn record(&mut self, digest: Sha256Hex, format: MediaFormat) {
+        self.0
+            .entry((digest, format))
+            .and_modify(|seen| *seen = true)
+            .or_insert(false);
+    }
+}
+
+/// Shared results of one operation. The caller chooses the cheapest reusable
+/// representation, such as the canonical output or its charged locations.
+pub(super) struct Documents<T>(HashMap<Key, T>);
+
+impl<T> Default for Documents<T> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
 /// The Citation Index bound to one execution's tenant and storage, as the
 /// evidence reader and its workspaces use it.
 #[derive(Clone)]
@@ -377,23 +446,24 @@ pub struct TenantIndex {
     pub(super) storage: Arc<StorageHandle>,
     /// The runtime that drives storage IO from blocking work.
     pub(super) runtime: tokio::runtime::Handle,
+    /// A reader's profile is fixed throughout every operation.
+    pub(super) limits: ExtractLimits,
     /// The execution tenant, the index namespace.
     pub(super) tenant: DataTenantId,
 }
 
 impl TenantIndex {
-    /// [`CitationIndex::output`] for this tenant.
+    /// Read one authorized document without retaining an operation result.
     ///
     /// # Errors
-    /// Returns [`CitationIndex::output`]'s errors.
+    /// Returns the same failures as [`CitationIndex::output`].
     ///
     /// # Panics
-    /// Panics when called from inside an async task.
-    pub fn output(
+    /// Requires a blocking thread.
+    pub(super) fn output(
         &self,
         bytes: &[u8],
         format: MediaFormat,
-        limits: &ExtractLimits,
     ) -> Result<Result<Arc<Indexed>, ExtractError>, BlockError> {
         self.index.output(
             &self.storage,
@@ -401,8 +471,39 @@ impl TenantIndex {
             self.tenant,
             bytes,
             format,
-            limits,
+            &self.limits,
         )
+    }
+
+    /// Look up and project one authorized document. An operation reuses
+    /// successful projections even when the process retention budget is
+    /// zero. A known mount set restricts retention to duplicate inputs.
+    ///
+    /// # Errors
+    /// Storage and capacity failures leave no entry for a later attempt.
+    ///
+    /// # Panics
+    /// Call from a blocking thread, as for [`CitationIndex::output`].
+    pub(super) fn project<T: Clone>(
+        &self,
+        bytes: &[u8],
+        format: MediaFormat,
+        documents: &mut Documents<T>,
+        mounts: Option<&Mounts>,
+        project: impl FnOnce(Result<Arc<Indexed>, ExtractError>) -> Result<T, BlockError>,
+    ) -> Result<T, BlockError> {
+        let key = Key::new(self.tenant, bytes, format, self.limits);
+        if let Some(hit) = documents.0.get(&key) {
+            return Ok(hit.clone());
+        }
+        let output = self
+            .index
+            .lookup(&self.storage, &self.runtime, key, bytes)?;
+        let result = project(output)?;
+        if mounts.is_none_or(|mounted| mounted.0.get(&(key.digest, format)) == Some(&true)) {
+            documents.0.insert(key, result.clone());
+        }
+        Ok(result)
     }
 }
 

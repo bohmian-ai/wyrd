@@ -441,58 +441,131 @@ async fn outputs_over_the_retention_budget_stay_usable_from_storage() {
 }
 
 /// Empty CSV cells cost no extracted text, but each has a serialized value.
-/// A restarted index must read that structure even without any retention.
+/// The typed table fits the same ledger on build and restart, even when
+/// a second full JSON tree would leave no room for the typed rows.
 ///
 /// # Panics
-/// Panics if the sparse table changes, is extracted twice or causes another PUT.
+/// Panics if the table changes, is republished, or escapes the memory budget.
 #[tokio::test(flavor = "multi_thread")]
 async fn sparse_csv_reloads_after_restart_without_another_write() {
-    let (_root, storage, probe) = probed_storage().await;
-    let tenant = DataTenantId::new_v7();
+    let csv = format!("{}\n", ",".repeat(95)).repeat(32_768);
     let limits = ExtractLimits {
         extract_text_max_bytes: 1024,
         ..ExtractLimits::default()
     };
-    let csv = format!("{}\n", ",".repeat(95)).repeat(4096);
-    let memory = ByteLedger::new(128 * 1024 * 1024);
-    let first = Arc::new(CitationIndex::new(memory.clone(), 0));
-    let built = lookup_as(
-        &first,
-        &storage,
-        tenant,
+    // The encoded body fits in 64 MiB but the decoded cells alone need 72 MiB.
+    let built = restart(
         csv.as_bytes(),
         MediaFormat::Csv,
         limits,
+        128 << 20,
+        64 << 20,
     )
-    .await
-    .expect("cold lookup")
-    .expect("the table extracts");
-    let ExtractOutput::Csv { rows } = &built else {
+    .await;
+    let ExtractOutput::Csv { rows } = built else {
         panic!("expected CSV rows");
     };
-    assert_eq!(rows.len(), 4096);
+    assert_eq!(rows.len(), 32_768);
     assert!(rows.iter().all(|row| row.len() == 96));
+}
+
+/// Repeated small paragraphs fit as typed Word blocks even when a second
+/// document-sized JSON tree would exhaust the restart budget.
+///
+/// # Panics
+/// Panics if a paragraph is lost, a refused build publishes, or reload fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn docx_reloads_after_restart_without_another_write() {
+    let paragraphs = "<w:p><w:r><w:t>x</w:t></w:r></w:p>".repeat(4096);
+    let xml = format!("<w:document><w:body>{paragraphs}</w:body></w:document>");
+    let docx = super::super::zipped(&[("word/document.xml", &xml)]);
+    let built = restart(
+        &docx,
+        MediaFormat::Docx,
+        ExtractLimits::default(),
+        1280 << 10,
+        256 << 10,
+    )
+    .await;
+    let ExtractOutput::Docx { blocks } = built else {
+        panic!("expected Word blocks");
+    };
+    assert_eq!(blocks.len(), 4096);
+}
+
+/// Publish once with enough cold working room, then read with no retention
+/// and a budget that fits the stored body and typed output together.
+///
+/// # Panics
+/// Panics if pressure leaks a charge, publishes a failed build or prevents retry.
+async fn restart(
+    bytes: &[u8],
+    format: MediaFormat,
+    limits: ExtractLimits,
+    budget: u64,
+    available: u64,
+) -> ExtractOutput {
+    let (_root, storage, probe) = probed_storage().await;
+    let tenant = DataTenantId::new_v7();
+    let memory = ByteLedger::new(128 << 20);
+    let first = Arc::new(CitationIndex::new(memory.clone(), 0));
+    let pressure = memory
+        .try_charge(memory.available() - 1024)
+        .expect("apply cold pressure");
+    assert!(matches!(
+        lookup_as(&first, &storage, tenant, bytes, format, limits).await,
+        Err(BlockError::Busy { .. })
+    ));
+    assert_eq!(probe.puts_under(&index_prefix(tenant)), 0);
+    assert_eq!(memory.used(), pressure.bytes());
+    drop(pressure);
+    let built = lookup_as(&first, &storage, tenant, bytes, format, limits)
+        .await
+        .expect("cold lookup")
+        .expect("the document extracts");
     assert_eq!(first.counts(), counts(1, 0, 0));
     assert_eq!(probe.puts_under(&index_prefix(tenant)), 1);
     drop(first);
     assert_eq!(memory.used(), 0);
 
+    let memory = ByteLedger::new(budget);
     let restarted = Arc::new(CitationIndex::new(memory.clone(), 0));
-    let stored = lookup_as(
-        &restarted,
-        &storage,
-        tenant,
-        csv.as_bytes(),
-        MediaFormat::Csv,
-        limits,
-    )
-    .await
-    .expect("restart lookup")
-    .expect("the table reloads");
+    let runtime = tokio::runtime::Handle::current();
+    let reload = || {
+        tokio::task::block_in_place(|| {
+            restarted.output(&storage, &runtime, tenant, bytes, format, &limits)
+        })
+    };
+    let pressure = memory
+        .try_charge(budget - available)
+        .expect("apply pressure");
+    assert!(matches!(reload(), Err(BlockError::Busy { .. })));
+    assert_eq!(
+        memory.used(),
+        pressure.bytes(),
+        "failed reload releases its charge"
+    );
+    assert_eq!(restarted.counts(), IndexCounts::default());
+    drop(pressure);
+
+    let stored = reload()
+        .expect("restart lookup")
+        .expect("the document reloads");
     assert_eq!(restarted.counts(), counts(0, 1, 0));
     assert_eq!(probe.puts_under(&index_prefix(tenant)), 1);
-    assert_eq!(stored, built);
+    assert_eq!(stored.output, built);
+    let slots = match &stored.output {
+        ExtractOutput::Csv { rows } => rows
+            .iter()
+            .map(|row| std::mem::size_of_val(row.as_slice()))
+            .sum(),
+        ExtractOutput::Docx { blocks } => std::mem::size_of_val(blocks.as_slice()),
+        _ => panic!("unexpected structured output"),
+    };
+    assert!(memory.used() >= slots as u64);
+    drop(stored);
     assert_eq!(memory.used(), 0);
+    built
 }
 
 /// Refuse a body that cannot fit before decoding it. With memory available,
@@ -611,28 +684,22 @@ async fn refused_documents_are_never_recorded() {
     let (root, storage) = storage();
     let index = Arc::new(CitationIndex::new(ByteLedger::new(u64::MAX), u64::MAX));
     let tenant = DataTenantId::new_v7();
-    let broken = b"%PDF-1.4 truncated".to_vec();
-    let runtime = tokio::runtime::Handle::current();
-    let (lookup_index, lookup_storage, bytes) =
-        (Arc::clone(&index), Arc::clone(&storage), broken.clone());
-    let refused = tokio::task::spawn_blocking(move || {
-        lookup_index
-            .output(
-                &lookup_storage,
-                &runtime,
-                tenant,
-                &bytes,
-                MediaFormat::Pdf,
-                &ExtractLimits::default(),
-            )
-            .map(|found| found.is_err())
-    })
-    .await
-    .expect("lookup thread")
-    .expect("no infrastructure failure");
-    assert!(refused);
+    let broken = b"%PDF-1.4 truncated";
+    for _ in 0..2 {
+        let result = lookup_as(
+            &index,
+            &storage,
+            tenant,
+            broken,
+            MediaFormat::Pdf,
+            ExtractLimits::default(),
+        )
+        .await
+        .expect("no infrastructure failure");
+        assert!(result.is_err());
+    }
     assert_eq!(index.counts(), IndexCounts::default());
-    let path = tenant_path::citation_index(tenant, &Sha256Hex::digest(&broken), &pdf_profile())
+    let path = tenant_path::citation_index(tenant, &Sha256Hex::digest(broken), &pdf_profile())
         .expect("valid path");
     assert!(!root.path().join(&path.full).exists());
 }

@@ -640,7 +640,7 @@ async fn evidence_reads_charge_process_memory_before_reading() {
 /// with memory charged only for the chunk in flight and the whole file
 /// charged to scratch, and dropping the workspace returns it. A stored body
 /// that no longer matches its declaration is refused terminal and leaves no
-/// file or charge behind.
+/// file or charge behind. Restoring the original permits another mount.
 ///
 /// # Panics
 /// Panics when the File does not stage byte for byte, a charge is wrong or
@@ -740,6 +740,26 @@ async fn workspaces_stream_evidence_to_disk() {
         0,
         "the refused workspace is removed"
     );
+
+    server
+        .state()
+        .storage
+        .put_object(
+            &object,
+            document.clone(),
+            wyrd_spec::storage::ObjectDetail::default(),
+        )
+        .await
+        .expect("restore the original");
+    let retried = workspaces
+        .open(&files, &evidence)
+        .await
+        .expect("a failed stream leaves the mount retryable");
+    assert_eq!(
+        std::fs::read(retried.inputs_dir().join("doc.txt")).expect("retried file"),
+        document
+    );
+    assert_eq!(process.memory().used(), 0);
 }
 
 /// One execution resolves each input's metadata once: an uploaded File's

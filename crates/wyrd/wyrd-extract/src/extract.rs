@@ -11,7 +11,6 @@
 //! actual lines `fs.read` and `fs.search` serve. Extraction is text and
 //! structure only.
 
-use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use calamine::{Data, Reader as _, Xlsx};
@@ -31,7 +30,7 @@ pub const EXTRACT_VERSION: &str = "wyrd-extract/1";
 /// The archive and extraction limits one [`Extraction`] enforces.
 ///
 /// The hosted server projects its configured Deployment limits into this shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ExtractLimits {
     /// Largest decompressed bytes per archive, including OOXML containers.
     pub archive_max_bytes: u64,
@@ -117,8 +116,8 @@ impl<'a> Extraction<'a> {
         .expect("a standalone extraction has no ledger")
     }
 
-    /// Admit output capacity against `memory` before reserving it. Keep
-    /// this charge alive until the last consumer drops the output.
+    /// Admit output capacity before reserving it. Keep this charge through
+    /// the last consumer. Office XML working charges drop with their parts.
     #[must_use]
     pub const fn charged(
         limits: &'a ExtractLimits,
@@ -348,38 +347,50 @@ impl Extraction<'_, Option<&mut ByteCharge>> {
         Ok(ExtractOutput::Pdf { pages })
     }
 
-    /// Join XML runs directly into the output. A paragraph's run lengths
-    /// determine its admission before the first byte is copied. Titles skip
-    /// empty paragraphs while notes and table cells retain their line breaks.
+    /// Append one paragraph after admitting its text and any separator.
     ///
     /// # Errors
     /// Returns a text-limit or ledger refusal.
-    fn paragraphs<'n>(
+    fn append_paragraph(
         &mut self,
-        nodes: impl IntoIterator<Item = &'n Node>,
-        skip_empty: bool,
-    ) -> Result<String, BuildError> {
+        text: &mut String,
+        node: &Node,
+        separator: bool,
+    ) -> Result<(), BuildError> {
+        let mut len = usize::from(separator);
+        node.runs(&mut |run| len += run.len());
+        self.charge(len)?;
+        let needed = text.len() + len;
+        if needed > text.capacity() {
+            let capacity = needed.max(text.capacity().saturating_mul(2));
+            self.admit(capacity - text.capacity())?;
+            text.reserve_exact(capacity - text.len());
+        }
+        if separator {
+            text.push('\n');
+        }
+        node.runs(&mut |run| text.push_str(run));
+        Ok(())
+    }
+
+    /// Extract one paragraph or all paragraphs under a shape or table cell.
+    /// Only titles omit empty paragraphs.
+    ///
+    /// # Errors
+    /// Returns a text-limit or ledger refusal.
+    fn paragraphs(&mut self, node: &Node, title: bool) -> Result<String, BuildError> {
         let mut text = String::new();
-        let mut separator = false;
-        for node in nodes {
-            let mut len = 0;
-            node.runs(&mut |run| len += run.len());
-            if skip_empty && len == 0 {
-                continue;
-            }
-            len += usize::from(separator);
-            self.charge(len)?;
-            let needed = text.len() + len;
-            if needed > text.capacity() {
-                let capacity = needed.max(text.capacity().saturating_mul(2));
-                self.admit(capacity - text.capacity())?;
-                text.reserve_exact(capacity - text.len());
-            }
-            if separator {
-                text.push('\n');
-            }
-            node.runs(&mut |run| text.push_str(run));
-            separator = true;
+        if node.name == "p" {
+            self.append_paragraph(&mut text, node, false)?;
+        } else {
+            let mut separator = false;
+            node.visit("p", &mut |p| {
+                if !title || p.has_text() {
+                    self.append_paragraph(&mut text, p, separator)?;
+                    separator = true;
+                }
+                Ok(())
+            })?;
         }
         Ok(text)
     }
@@ -391,41 +402,50 @@ impl Extraction<'_, Option<&mut ByteCharge>> {
     /// Returns a document refusal for an unsafe container, malformed parts or
     /// breached limits, or a ledger refusal before growing the output.
     fn pptx(&mut self, bytes: &[u8]) -> Result<ExtractOutput, BuildError> {
-        let mut parts = Parts::open(bytes, MediaFormat::Pptx, self.limits)?;
+        let mut parts = Parts::open(bytes, MediaFormat::Pptx, self)?;
         let presentation = parts.xml("ppt/presentation.xml")?;
         let rels = parts.rels("ppt/presentation.xml")?;
-        let ids: Vec<&Node> = presentation.descendants("sldId");
-        self.pages(ids.len(), "slides")?;
-        let mut slides = self.list(ids.len())?;
-        for (index, id) in ids.into_iter().enumerate() {
+        let mut count = 0;
+        presentation.value.visit("sldId", &mut |_| {
+            count += 1;
+            self.pages(count, "slides")?;
+            Ok(())
+        })?;
+        let mut slides = self.list(count)?;
+        presentation.value.visit("sldId", &mut |id| {
             // `sldId` carries both a numeric `id` and the relationship `r:id`.
             let path = id
                 .attrs
                 .iter()
                 .filter(|(key, _)| key == "id")
-                .find_map(|(_, rel)| rels.get(rel))
+                .find_map(|(_, rel)| {
+                    let pos = rels.value.binary_search_by(|(id, _)| id.cmp(rel)).ok()?;
+                    Some(&rels.value[pos].1)
+                })
                 .ok_or_else(|| refused(MediaFormat::Pptx, &"a slide has no part"))?;
             let slide = parts.xml(path)?;
-            let notes = match parts
+            let mut notes = String::new();
+            if let Some((_, target)) = parts
                 .rels(path)?
-                .values()
-                .find(|target| target.contains("notesSlide"))
+                .value
+                .iter()
+                .find(|(_, target)| target.contains("notesSlide"))
             {
-                Some(target) => self.paragraphs(
-                    parts
-                        .xml(target)?
-                        .descendants("sp")
-                        .into_iter()
-                        .filter(|shape| placeholder(shape) == Some("body"))
-                        .flat_map(|shape| shape.descendants("p")),
-                    false,
-                )?,
-                None => String::new(),
-            };
+                let mut separator = false;
+                parts.xml(target)?.value.visit("sp", &mut |shape| {
+                    if placeholder(shape) == Some("body") {
+                        shape.visit("p", &mut |p| {
+                            self.append_paragraph(&mut notes, p, separator)?;
+                            separator = true;
+                            Ok(())
+                        })?;
+                    }
+                    Ok(())
+                })?;
+            }
             let mut title: Option<String> = None;
             let mut paragraphs = Vec::new();
-            for shape in slide.descendants("sp") {
-                let nodes = shape.descendants("p");
+            slide.value.visit("sp", &mut |shape| {
                 if matches!(placeholder(shape), Some("title" | "ctrTitle")) {
                     if let Some(previous) = title.take() {
                         let released = previous.capacity();
@@ -434,18 +454,20 @@ impl Extraction<'_, Option<&mut ByteCharge>> {
                             memory.shrink(released as u64);
                         }
                     }
-                    title = Some(self.paragraphs(nodes, true)?);
+                    title = Some(self.paragraphs(shape, true)?);
                 } else {
-                    for node in nodes {
-                        let text = self.paragraphs([node], false)?;
+                    shape.visit("p", &mut |node| {
+                        let text = self.paragraphs(node, false)?;
                         if !text.is_empty() {
                             self.push(&mut paragraphs, text)?;
                         }
-                    }
+                        Ok(())
+                    })?;
                 }
-            }
+                Ok(())
+            })?;
             let mut tables = Vec::new();
-            for table in slide.descendants("tbl") {
+            slide.value.visit("tbl", &mut |table| {
                 let mut rows = Vec::new();
                 for row in table.children("tr") {
                     let mut cells = Vec::new();
@@ -455,22 +477,24 @@ impl Extraction<'_, Option<&mut ByteCharge>> {
                         let text = if covered {
                             String::new()
                         } else {
-                            self.paragraphs(cell.descendants("p"), false)?
+                            self.paragraphs(cell, false)?
                         };
                         self.push(&mut cells, text)?;
                     }
                     self.push(&mut rows, cells)?;
                 }
                 self.push(&mut tables, Table { rows })?;
-            }
+                Ok(())
+            })?;
             slides.push(PptxSlide {
-                number: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                number: u32::try_from(slides.len() + 1).unwrap_or(u32::MAX),
                 title,
                 paragraphs,
                 tables,
                 notes,
             });
-        }
+            Ok(())
+        })?;
         Ok(ExtractOutput::Pptx { slides })
     }
 
@@ -480,12 +504,10 @@ impl Extraction<'_, Option<&mut ByteCharge>> {
     /// Returns a refusal for an unsafe container, missing or malformed
     /// document parts, or exhausted text or memory budgets.
     fn docx(&mut self, bytes: &[u8]) -> Result<ExtractOutput, BuildError> {
-        let document =
-            Parts::open(bytes, MediaFormat::Docx, self.limits)?.xml("word/document.xml")?;
+        let document = Parts::open(bytes, MediaFormat::Docx, self)?.xml("word/document.xml")?;
         let body = document
-            .descendants("body")
-            .into_iter()
-            .next()
+            .value
+            .descendant("body")
             .ok_or_else(|| refused(MediaFormat::Docx, &"the document has no body"))?;
         let mut blocks = Vec::new();
         self.docx_blocks(body, &mut blocks)?;
@@ -509,7 +531,7 @@ impl Extraction<'_, Option<&mut ByteCharge>> {
         for node in parent.nodes() {
             match node.name.as_str() {
                 "p" => {
-                    let text = self.paragraphs([node], false)?;
+                    let text = self.paragraphs(node, false)?;
                     let style = node
                         .child("pPr")
                         .and_then(|properties| properties.child("pStyle"))
@@ -545,7 +567,7 @@ impl Extraction<'_, Option<&mut ByteCharge>> {
                             let text = if covered {
                                 String::new()
                             } else {
-                                self.paragraphs(cell.descendants("p"), false)?
+                                self.paragraphs(cell, false)?
                             };
                             self.push(&mut cells, text)?;
                             for _ in 1..span {
@@ -821,12 +843,25 @@ pub fn quoted(units: &[(Locator, String)], locator: Option<&Locator>, quote: &st
     }
 }
 
+/// A parsed part or relationship index keeps its working charge until its
+/// last use. Multiple live parts draw from the same ledger as the output.
+struct Part<T> {
+    /// Parsed data independent of the original XML bytes.
+    value: T,
+    /// Capacity owned by this part, absent for standalone extraction.
+    _memory: Option<ByteCharge>,
+}
+
 /// The parts of one guarded OOXML container.
 struct Parts<'a> {
     /// The container.
     archive: ZipArchive<Cursor<&'a [u8]>>,
     /// Format named in refusals.
     format: MediaFormat,
+    /// Same limits as the extraction that opened the archive.
+    limits: &'a ExtractLimits,
+    /// Source of independent working charges for each open part.
+    memory: Option<ByteCharge>,
 }
 
 impl<'a> Parts<'a> {
@@ -837,74 +872,132 @@ impl<'a> Parts<'a> {
     fn open(
         bytes: &'a [u8],
         format: MediaFormat,
-        limits: &ExtractLimits,
+        output: &Extraction<'a, Option<&mut ByteCharge>>,
     ) -> Result<Self, ExtractError> {
-        zip_guard(Cursor::new(bytes), limits)
+        zip_guard(Cursor::new(bytes), output.limits)
             .map_err(|error| terminal(format!("{format}: {error}")))?;
         let archive =
             ZipArchive::new(Cursor::new(bytes)).map_err(|error| refused(format, &error))?;
-        Ok(Self { archive, format })
+        Ok(Self {
+            archive,
+            format,
+            limits: output.limits,
+            memory: output.memory.as_deref().map(ByteCharge::sibling),
+        })
     }
 
-    /// Parse part `name`.
+    /// Use the normal capacity admission helpers with an independent lifetime.
     ///
     /// # Errors
-    /// Returns [`ExtractError`] for a missing or malformed part.
-    fn xml(&mut self, name: &str) -> Result<Node, ExtractError> {
-        let mut bytes = Vec::new();
-        self.archive
+    /// Propagates a document refusal or temporary memory pressure.
+    fn working<T>(
+        &self,
+        build: impl FnOnce(&mut Extraction<'_, Option<&mut ByteCharge>>) -> Result<T, BuildError>,
+    ) -> Result<Part<T>, BuildError> {
+        let mut memory = self.memory.as_ref().map(ByteCharge::sibling);
+        let value = build(&mut Extraction {
+            limits: self.limits,
+            memory: memory.as_mut(),
+            text_bytes: 0,
+        })?;
+        Ok(Part {
+            value,
+            _memory: memory,
+        })
+    }
+
+    /// Read only the admitted part length and keep its charge through parsing.
+    ///
+    /// # Errors
+    /// Returns a document refusal for a bad part or a ledger refusal before growth.
+    fn xml(&mut self, name: &str) -> Result<Part<Node>, BuildError> {
+        let format = self.format;
+        let mut memory = self.memory.as_ref().map(ByteCharge::sibling);
+        let mut part = self
+            .archive
             .by_name(name)
-            .and_then(|mut part| Ok(part.read_to_end(&mut bytes)?))
-            .map_err(|error| refused(self.format, &format!("{name}: {error}")))?;
-        Node::parse(&bytes).map_err(|error| refused(self.format, &format!("{name}: {error}")))
+            .map_err(|error| refused(format, &format!("{name}: {error}")))?;
+        let size = part.size();
+        if size > self.limits.archive_max_bytes {
+            return Err(refused(format, &"the XML part exceeds the archive limit").into());
+        }
+        if let Some(held) = &mut memory {
+            held.try_grow(size)?;
+        }
+        let mut bytes = vec![0; usize::try_from(size).map_err(|error| refused(format, &error))?];
+        part.read_exact(&mut bytes)
+            .map_err(|error| refused(format, &error))?;
+        if part
+            .read(&mut [0])
+            .map_err(|error| refused(format, &error))?
+            != 0
+        {
+            return Err(refused(format, &"the XML part exceeds its declared length").into());
+        }
+        drop(part);
+        self.working(|work| Node::parse(&bytes, format, work))
     }
 
-    /// The relationship targets of part `name` by ID, as container paths.
+    /// Relationship targets sorted by ID for slide lookup and notes selection.
     ///
     /// # Errors
-    /// Returns [`ExtractError`] for a malformed relationships part.
-    fn rels(&mut self, name: &str) -> Result<BTreeMap<String, String>, ExtractError> {
+    /// Returns a document refusal for malformed relationships or a ledger refusal.
+    fn rels(&mut self, name: &str) -> Result<Part<Vec<(String, String)>>, BuildError> {
         let (dir, file) = name.rsplit_once('/').unwrap_or(("", name));
-        let path = format!("{dir}/_rels/{file}.rels");
-        if self.archive.index_for_name(&path).is_none() {
-            return Ok(BTreeMap::new());
+        let mut memory = self.memory.as_ref().map(ByteCharge::sibling);
+        if let Some(held) = &mut memory {
+            held.try_grow((dir.len() + file.len() + "/_rels/.rels".len()) as u64)?;
         }
-        Ok(self
-            .xml(&path)?
-            .children("Relationship")
-            .filter_map(|rel| {
-                let target = rel.attr("Target")?;
-                let resolved = match target.strip_prefix('/') {
-                    Some(absolute) => absolute.to_owned(),
-                    None => resolve(dir, target),
+        let path = [dir, "/_rels/", file, ".rels"].concat();
+        if self.archive.index_for_name(&path).is_none() {
+            return Ok(Part {
+                value: Vec::new(),
+                _memory: None,
+            });
+        }
+        let xml = self.xml(&path)?;
+        self.working(|work| {
+            let mut targets = Vec::new();
+            for rel in xml.value.children("Relationship") {
+                let (Some(id), Some(target)) = (rel.attr("Id"), rel.attr("Target")) else {
+                    continue;
                 };
-                Some((rel.attr("Id")?.to_owned(), resolved))
-            })
-            .collect())
+                let resolved = if let Some(absolute) = target.strip_prefix('/') {
+                    work.copy(absolute)?
+                } else {
+                    work.admit(dir.len() + 1 + target.len())?;
+                    resolve(dir, target)
+                };
+                let id = work.copy(id)?;
+                work.push(&mut targets, (id, resolved))?;
+            }
+            targets.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            Ok(targets)
+        })
     }
 }
 
-/// `target` relative to container directory `dir`, folding `..` segments.
+/// Resolve `target` against the part directory in a single admitted buffer.
 fn resolve(dir: &str, target: &str) -> String {
-    let mut segments: Vec<&str> = dir
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .collect();
-    for segment in target.split('/') {
+    let mut path = String::with_capacity(dir.len() + 1 + target.len());
+    for segment in dir.split('/').chain(target.split('/')) {
         match segment {
-            ".." => {
-                segments.pop();
-            }
+            ".." => path.truncate(path.rfind('/').unwrap_or(0)),
             "." | "" => {}
-            other => segments.push(other),
+            other => {
+                if !path.is_empty() {
+                    path.push('/');
+                }
+                path.push_str(other);
+            }
         }
     }
-    segments.join("/")
+    path
 }
 
 /// The placeholder type of a PPTX shape, `body` for an untyped placeholder.
 fn placeholder(shape: &Node) -> Option<&str> {
-    let ph = shape.descendants("ph").into_iter().next()?;
+    let ph = shape.descendant("ph")?;
     Some(ph.attr("type").unwrap_or("body"))
 }
 
@@ -947,41 +1040,63 @@ enum Child {
 }
 
 impl Node {
-    /// Parse `bytes` into its root element's tree.
+    /// Parse the root element, admitting the open stack and tree before growth.
     ///
     /// # Errors
-    /// Returns the parser error for malformed XML.
-    fn parse(bytes: &[u8]) -> Result<Self, quick_xml::Error> {
+    /// Returns a malformed document or a ledger refusal.
+    fn parse(
+        bytes: &[u8],
+        format: MediaFormat,
+        work: &mut Extraction<'_, Option<&mut ByteCharge>>,
+    ) -> Result<Self, BuildError> {
         let mut reader = quick_xml::Reader::from_reader(bytes);
-        let mut stack = vec![Self::default()];
+        let mut stack = Vec::new();
+        work.push(&mut stack, Self::default())?;
         loop {
-            match reader.read_event()? {
-                Event::Start(start) => stack.push(Self::element(&start)),
-                Event::Empty(empty) => {
-                    let node = Self::element(&empty);
-                    push(&mut stack, Child::Node(node));
+            let event = reader
+                .read_event()
+                .map_err(|error| refused(format, &error))?;
+            let child = match event {
+                Event::Start(start) => {
+                    let node = Self::element(&start, work)?;
+                    work.push(&mut stack, node)?;
+                    continue;
                 }
-                Event::End(_) => {
-                    if stack.len() > 1
-                        && let Some(node) = stack.pop()
-                    {
-                        push(&mut stack, Child::Node(node));
-                    }
+                Event::Empty(empty) => Child::Node(Self::element(&empty, work)?),
+                Event::End(_) if stack.len() > 1 => {
+                    Child::Node(stack.pop().expect("the open element is above the root"))
                 }
-                Event::Text(text) => push(&mut stack, Child::Text(text.decode()?.into_owned())),
-                Event::CData(data) => push(&mut stack, Child::Text(data.decode()?.into_owned())),
+                Event::Text(text) => Child::Text(
+                    work.copy(&text.decode().map_err(|error| refused(format, &error))?)?,
+                ),
+                Event::CData(data) => Child::Text(
+                    work.copy(&data.decode().map_err(|error| refused(format, &error))?)?,
+                ),
                 Event::GeneralRef(reference) => {
-                    let raw = format!("&{};", reference.decode()?);
-                    let text = quick_xml::escape::unescape(&raw)
-                        .map(std::borrow::Cow::into_owned)
-                        .unwrap_or_default();
-                    push(&mut stack, Child::Text(text));
+                    let mut buf = [0; 4];
+                    let text = match reference.resolve_char_ref() {
+                        Ok(Some(ch)) => ch.encode_utf8(&mut buf),
+                        _ => quick_xml::escape::resolve_predefined_entity(
+                            &reference
+                                .decode()
+                                .map_err(|error| refused(format, &error))?,
+                        )
+                        .unwrap_or_default(),
+                    };
+                    Child::Text(work.copy(text)?)
                 }
                 Event::Eof => break,
-                _ => {}
+                _ => continue,
+            };
+            if let Some(parent) = stack.last_mut() {
+                work.push(&mut parent.children, child)?;
             }
         }
+        let stack_bytes = stack.capacity() * size_of::<Self>();
         let document = stack.into_iter().next().unwrap_or_default();
+        if let Some(memory) = &mut work.memory {
+            memory.shrink(stack_bytes as u64);
+        }
         Ok(document
             .children
             .into_iter()
@@ -992,24 +1107,35 @@ impl Node {
             .unwrap_or_default())
     }
 
-    /// An element without children from a start tag.
-    fn element(start: &quick_xml::events::BytesStart<'_>) -> Self {
-        Self {
-            name: String::from_utf8_lossy(start.local_name().as_ref()).into_owned(),
-            attrs: start
-                .attributes()
-                .flatten()
-                .map(|attr| {
-                    (
-                        String::from_utf8_lossy(attr.key.local_name().as_ref()).into_owned(),
-                        attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                            .map(std::borrow::Cow::into_owned)
-                            .unwrap_or_default(),
-                    )
-                })
-                .collect(),
-            children: Vec::new(),
+    /// Copy names and attributes from one XML tag.
+    ///
+    /// # Errors
+    /// Returns a ledger refusal before growing the element.
+    fn element(
+        start: &quick_xml::events::BytesStart<'_>,
+        work: &mut Extraction<'_, Option<&mut ByteCharge>>,
+    ) -> Result<Self, LedgerRefusal> {
+        let name = work.copy(&String::from_utf8_lossy(start.local_name().as_ref()))?;
+        let mut attrs = Vec::new();
+        for attr in start.attributes().flatten() {
+            let key = work.copy(&String::from_utf8_lossy(attr.key.local_name().as_ref()))?;
+            // XML normalization contracts entity references and line endings.
+            // The raw span covers the normalized string's capacity.
+            work.admit(attr.value.len())?;
+            let value = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map(std::borrow::Cow::into_owned)
+                .unwrap_or_default();
+            if let Some(memory) = &mut work.memory {
+                memory.shrink(attr.value.len().saturating_sub(value.capacity()) as u64);
+            }
+            work.push(&mut attrs, (key, value))?;
         }
+        Ok(Self {
+            name,
+            attrs,
+            children: Vec::new(),
+        })
     }
 
     /// Attribute `name`.
@@ -1038,18 +1164,42 @@ impl Node {
         self.children(name).next()
     }
 
-    /// Every descendant element named `name`, in document order, not
-    /// descending into a match.
-    fn descendants(&self, name: &str) -> Vec<&Self> {
-        let mut found = Vec::new();
+    /// Find the first matching descendant without materializing a list.
+    fn descendant(&self, name: &str) -> Option<&Self> {
+        self.nodes().find_map(|node| {
+            if node.name == name {
+                Some(node)
+            } else {
+                node.descendant(name)
+            }
+        })
+    }
+
+    /// Visit matching descendants in document order without descending into
+    /// a match or allocating a second list of all the paragraphs.
+    ///
+    /// # Errors
+    /// Stops at the first failure returned by the consumer.
+    fn visit(
+        &self,
+        name: &str,
+        emit: &mut impl FnMut(&Self) -> Result<(), BuildError>,
+    ) -> Result<(), BuildError> {
         for node in self.nodes() {
             if node.name == name {
-                found.push(node);
+                emit(node)?;
             } else {
-                found.extend(node.descendants(name));
+                node.visit(name, emit)?;
             }
         }
-        found
+        Ok(())
+    }
+
+    /// Whether this paragraph contributes text to a slide title.
+    fn has_text(&self) -> bool {
+        let mut present = false;
+        self.runs(&mut |run| present |= !run.is_empty());
+        present
     }
 
     /// Visit the XML paragraph's text, tabs and breaks in document order
@@ -1069,13 +1219,6 @@ impl Node {
                 _ => node.runs(emit),
             }
         }
-    }
-}
-
-/// Append `child` to the innermost open element.
-fn push(stack: &mut [Node], child: Child) {
-    if let Some(top) = stack.last_mut() {
-        top.children.push(child);
     }
 }
 

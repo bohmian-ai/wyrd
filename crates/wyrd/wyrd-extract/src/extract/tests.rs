@@ -706,6 +706,50 @@ fn outputs_round_trip_through_their_persisted_form() {
     assert!(!locates(&text_units, &Locator::Lines { start: 2, end: 3 }));
 }
 
+/// A malformed index falls through to extraction without retaining a
+/// partial output. A valid object from another profile also cannot be used.
+///
+/// # Panics
+/// Panics if a record with the wrong tag, fields or shape is accepted or
+/// rejected as a capacity problem despite ample memory.
+#[test]
+fn reload_rejects_malformed_records() {
+    let ledger = wyrd_runtime::resources::ByteLedger::new(4096);
+    for (format, invalid) in [
+        (MediaFormat::Csv, r#"["csv",[["x"]]]"#),
+        (MediaFormat::Csv, r#"{"format":"text","rows":[["x"]]}"#),
+        (MediaFormat::Csv, r#"{"format":"csv","rows":["x"]}"#),
+        (MediaFormat::Csv, r#"{"format":"csv","rows":[["x"],[1]]}"#),
+        (
+            MediaFormat::Csv,
+            r#"{"format":"csv","rows":[["x"]],"extra":0}"#,
+        ),
+        (
+            MediaFormat::Docx,
+            r#"{"format":"docx","blocks":[{"kind":"paragraph","text":"x"}]}"#,
+        ),
+        (
+            MediaFormat::Docx,
+            r#"{"format":"docx","blocks":[{"kind":"table","rows":[],"rows":[]}]}"#,
+        ),
+        (
+            MediaFormat::Pptx,
+            r#"{"format":"pptx","slides":[[1,null,[],[],""]]}"#,
+        ),
+        (
+            MediaFormat::Xlsx,
+            r#"{"format":"xlsx","sheets":[{"name":"S","cells":[{"address":"A1","value":[],"formula":null,"error":null}]}]}"#,
+        ),
+        (MediaFormat::Pdf, r#"{"format":"text","text":"x"}"#),
+    ] {
+        let mut charge = ledger.empty_charge();
+        let decoded = crate::reload(invalid.as_bytes(), format, &mut charge)
+            .expect("enough memory to validate a small record");
+        assert!(decoded.is_err(), "{invalid}");
+        assert_eq!(charge.bytes(), 0, "{invalid}");
+    }
+}
+
 /// Many short object keys still need ordered entries, lookup buckets and
 /// nested strings. Reload must retain precisely the same document charge.
 ///
@@ -748,4 +792,77 @@ fn ordered_json_objects_keep_their_charge_across_reload() {
         panic!("expected JSON")
     };
     assert_eq!(serde_json::to_string(&value).expect("JSON"), source);
+}
+
+/// Word paragraphs and overlapping slide and notes parts require temporary
+/// memory beyond the final output. Refusal must preserve the caller's
+/// source, and a retry must release all temporary storage before returning.
+///
+/// # Panics
+/// Panics if a supported part bypasses admission or retains its working memory.
+#[test]
+fn office_xml_charges_live_parts_and_releases_them_on_retry() {
+    let paragraphs = "<p><r><t>x</t></r></p>".repeat(1024);
+    let word = ooxml(&[(
+        "word/document.xml",
+        &format!("<document><body>{paragraphs}</body></document>"),
+    )]);
+    let deck = ooxml(&[
+        (
+            "ppt/presentation.xml",
+            r#"<presentation><sldId id="slide"/></presentation>"#,
+        ),
+        (
+            "ppt/_rels/presentation.xml.rels",
+            r#"<Relationships><Relationship Id="slide" Target="slides/slide.xml"/></Relationships>"#,
+        ),
+        (
+            "ppt/slides/slide.xml",
+            &format!("<sld><sp>{paragraphs}</sp></sld>"),
+        ),
+        (
+            "ppt/slides/_rels/slide.xml.rels",
+            r#"<Relationships><Relationship Id="notes" Target="../notesSlides/notesSlide.xml"/></Relationships>"#,
+        ),
+        (
+            "ppt/notesSlides/notesSlide.xml",
+            &format!("<notes><sp><ph/>{paragraphs}</sp></notes>"),
+        ),
+    ]);
+    for (format, source, room) in [
+        (MediaFormat::Docx, word, 128 << 10),
+        (MediaFormat::Pptx, deck, 512 << 10),
+    ] {
+        let limits = ExtractLimits::default();
+        let ledger = wyrd_runtime::resources::ByteLedger::new(4 << 20);
+        let mut memory = ledger.try_charge(source.len() as u64).expect("source fits");
+        let pressure = ledger
+            .try_charge(ledger.available() - room)
+            .expect("pressure");
+        let before = ledger.used();
+        assert!(
+            Extraction::charged(&limits, &mut memory)
+                .run_charged(&source, format)
+                .is_err(),
+            "{format} must admit its temporary XML parts"
+        );
+        assert_eq!(ledger.used(), before);
+        drop(pressure);
+        let output = Extraction::charged(&limits, &mut memory)
+            .run_charged(&source, format)
+            .expect("pressure released")
+            .expect("valid Office document");
+        match &output {
+            ExtractOutput::Docx { blocks } => assert_eq!(blocks.len(), 1024),
+            ExtractOutput::Pptx { slides } => {
+                assert_eq!(slides[0].paragraphs.len(), 1024);
+                assert_eq!(slides[0].notes.lines().count(), 1024);
+            }
+            _ => panic!("expected a Word document or presentation"),
+        }
+        assert_eq!(ledger.used(), memory.bytes());
+        assert!(memory.bytes() - (source.len() as u64) < 128 << 10);
+        drop((output, memory));
+        assert_eq!(ledger.used(), 0);
+    }
 }

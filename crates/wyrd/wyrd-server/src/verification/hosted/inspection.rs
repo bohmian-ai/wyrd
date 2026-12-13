@@ -29,6 +29,7 @@ use wyrd_spec::registry::{
 };
 use wyrd_spec::verification::execution::Locator;
 
+use super::index::TenantIndex;
 use super::tools::host_stop;
 
 /// Most pixels an image is decoded with: 16 megapixels, 64 MiB as RGBA.
@@ -60,6 +61,9 @@ pub(super) struct Selected {
 
 /// One requested selection of a source whose bytes and digest are known.
 pub(super) struct Selection<'a> {
+    /// Hosted original documents use their execution's index. Standalone
+    /// previews, external handles and scratch files are never persisted.
+    pub(super) index: Option<&'a TenantIndex>,
     /// The source's verified bytes.
     pub(super) bytes: &'a [u8],
     /// SHA-256 of `bytes`.
@@ -531,12 +535,25 @@ impl Selection<'_> {
         format: MediaFormat,
         working: &mut ByteCharge,
     ) -> Result<Vec<(Locator, String)>, ToolError> {
-        let output = Extraction::charged(&self.limits, working)
-            .run_charged(self.bytes, format)
-            .map_err(|_| busy())?
-            .map_err(unreadable)?;
         let mut units = Units::new(working.sibling());
-        units.document(&output, self.bytes).map_err(|_| busy())?;
+        // Server Citation Index, REQ-001 and “Boundaries and acceptance”:
+        // opening an original can be its first extraction in verification.
+        // Only a memory miss may read storage, and only a cold build may write.
+        if let Some(index) = self.index {
+            let indexed = index
+                .output(self.bytes, format)
+                .map_err(host_stop)?
+                .map_err(unreadable)?;
+            units
+                .document(&indexed.output, self.bytes)
+                .map_err(|_| busy())?;
+        } else {
+            let output = Extraction::charged(&self.limits, working)
+                .run_charged(self.bytes, format)
+                .map_err(|_| busy())?
+                .map_err(unreadable)?;
+            units.document(&output, self.bytes).map_err(|_| busy())?;
+        }
         let (items, memory) = units.into_parts();
         working.merge(memory);
         Ok(items)
@@ -649,6 +666,7 @@ pub(super) fn bound_images(
                 )
             })?;
         let selected = Selection {
+            index: None,
             sha256: Sha256Hex::digest(&bytes),
             bytes: &bytes,
             format,
@@ -818,6 +836,7 @@ pub(crate) async fn preview(
     let selected = tokio::task::spawn_blocking(move || {
         let _source = charge;
         Selection {
+            index: None,
             bytes: &bytes,
             sha256,
             format,
@@ -881,6 +900,7 @@ mod tests {
     /// `memory`.
     fn of<'a>(bytes: &'a [u8], format: MediaFormat, memory: &'a ByteLedger) -> Selection<'a> {
         Selection {
+            index: None,
             bytes,
             sha256: Sha256Hex::digest(bytes),
             format: Some(format),

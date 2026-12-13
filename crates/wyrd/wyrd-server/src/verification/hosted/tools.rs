@@ -662,7 +662,7 @@ impl Invocation {
     async fn download(&self, request: DownloadArtifactRequest) -> Result<Value, ToolError> {
         let (original, stored) = self.original(&request.card, &request.path).await?;
         let workspace = Arc::clone(self.workspace()?);
-        let _writer = workspace.writer().await;
+        let writer = Arc::new(workspace.writer().await);
         let (target, staged) = {
             let (workspace, destination) = (Arc::clone(&workspace), request.destination.clone());
             self.blocking(None, move || {
@@ -671,7 +671,12 @@ impl Invocation {
             .await??
         };
         self.evidence
-            .stage(&stored, None, &staged)
+            .stage(
+                &stored,
+                None,
+                &staged,
+                workspace.staging(Some(Arc::clone(&writer))),
+            )
             .await
             .map_err(blocked)?;
         let placed = DownloadedArtifact {
@@ -682,6 +687,7 @@ impl Invocation {
             sha256: stored.sha256,
         };
         self.blocking(None, move || {
+            let _writer = writer;
             workspace.place_download(
                 staged,
                 &target,
@@ -718,26 +724,15 @@ impl Invocation {
         // The source's charge travels with its bytes into the selection
         // worker and returns only when both drop, after the read or, for a
         // cancelled call, once the worker finishes.
-        let (bytes, charge, sha256, original, format, external, unretained) = match &request.source
-        {
+        let (loaded, sha256, original, format, external, retained) = match &request.source {
             ArtifactSource::Artifact(file) => {
                 let (original, stored) = self.original(&file.card, &file.path).await?;
-                let Loaded { bytes, charge } =
-                    self.evidence.load(&stored).await.map_err(blocked)?;
+                let loaded = self.evidence.source(&stored).await.map_err(blocked)?;
                 let format = stored.listed;
-                let bytes = Arc::new(bytes);
-                (
-                    bytes,
-                    Some(charge),
-                    stored.sha256,
-                    Some(original),
-                    format,
-                    None,
-                    None,
-                )
+                (loaded, stored.sha256, Some(original), format, None, true)
             }
             ArtifactSource::External { handle } => {
-                let (file, format, bytes) = self.external.get(handle).ok_or_else(|| {
+                let (file, format, loaded) = self.external.get(handle).ok_or_else(|| {
                     refused(
                         "external_source",
                         "source",
@@ -745,15 +740,7 @@ impl Invocation {
                             .to_owned(),
                     )
                 })?;
-                (
-                    bytes,
-                    None,
-                    file.sha256,
-                    None,
-                    format,
-                    Some(file),
-                    Some(EXTERNAL_UNRETAINED),
-                )
+                (loaded, file.sha256, None, format, Some(file), false)
             }
             ArtifactSource::Workspace { path } => {
                 let workspace = Arc::clone(self.workspace()?);
@@ -788,28 +775,33 @@ impl Invocation {
                     }
                     _ => None,
                 };
-                let unretained = (original.is_none() && !pinned).then_some(COPY_UNRETAINED);
+                let retained = original.is_some() || pinned;
                 (
-                    Arc::new(bytes),
-                    charge,
+                    Arc::new(Loaded {
+                        bytes,
+                        charge: charge.unwrap_or_else(|| self.evidence.memory().empty_charge()),
+                    }),
                     sha256,
                     original,
                     format,
                     None,
-                    unretained,
+                    retained,
                 )
             }
         };
-        let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let size_bytes = u64::try_from(loaded.bytes.len()).unwrap_or(u64::MAX);
         let (result_max_bytes, extract_limits) =
             (self.limits.tool_result_max_bytes, self.limits.extract());
         let selection = request.selection;
         let memory = self.evidence.memory().clone();
+        // Only verified originals enter persistent storage. External handles
+        // and scratch copies retain their attempt-local lifetime.
+        let index = retained.then(|| self.evidence.index());
         let selected = self
             .blocking(None, move || {
-                let _source = charge;
                 Selection {
-                    bytes: &bytes,
+                    bytes: &loaded.bytes,
+                    index: index.as_ref(),
                     sha256,
                     format,
                     result_max_bytes,
@@ -821,7 +813,14 @@ impl Invocation {
             .await??;
         let (mut content, mut charge) = (selected.content, selected.charge);
         let mut limitations = selected.limitations;
-        limitations.extend(unretained.map(str::to_owned));
+        if !retained {
+            let reason = if external.is_some() {
+                EXTERNAL_UNRETAINED
+            } else {
+                COPY_UNRETAINED
+            };
+            limitations.push(reason.to_owned());
+        }
         if let Some(original) = &original {
             self.cite(original, &mut content, &selected.located, &mut charge)?;
         }
@@ -1863,10 +1862,8 @@ struct Admitted {
     file: ExternalFile,
     /// The format its declared MIME type or URI extension names.
     format: Option<MediaFormat>,
-    /// The bytes the server returned.
-    bytes: Arc<Vec<u8>>,
-    /// Holds the bytes' process memory while the file stays admitted.
-    _charge: ByteCharge,
+    /// The bytes and their charge stay together through the last reader.
+    source: Arc<Loaded>,
 }
 
 /// One embedded resource a registered server's tool returned, with what
@@ -1929,8 +1926,10 @@ impl ExternalFiles {
                 Admitted {
                     file: file.clone(),
                     format,
-                    bytes: Arc::new(resource.bytes),
-                    _charge: charge,
+                    source: Arc::new(Loaded {
+                        bytes: resource.bytes,
+                        charge,
+                    }),
                 },
             );
         Ok(file)
@@ -1938,7 +1937,7 @@ impl ExternalFiles {
 
     /// The admitted file `handle` names: its description, format, and
     /// bytes; `None` for a handle this attempt never admitted.
-    fn get(&self, handle: &str) -> Option<(ExternalFile, Option<MediaFormat>, Arc<Vec<u8>>)> {
+    fn get(&self, handle: &str) -> Option<(ExternalFile, Option<MediaFormat>, Arc<Loaded>)> {
         self.files
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1947,7 +1946,7 @@ impl ExternalFiles {
                 (
                     admitted.file.clone(),
                     admitted.format,
-                    Arc::clone(&admitted.bytes),
+                    Arc::clone(&admitted.source),
                 )
             })
     }
@@ -2175,9 +2174,9 @@ mod tests {
             (file.sha256, file.size_bytes, file.tool.as_str()),
             (Sha256Hex::digest(&csv), csv.len() as u64, "get_artifact")
         );
-        let (_, format, bytes) = mine.get(&file.handle).expect("its own attempt resolves it");
+        let (_, format, loaded) = mine.get(&file.handle).expect("its own attempt resolves it");
         assert_eq!(
-            (format, bytes.as_slice()),
+            (format, loaded.bytes.as_slice()),
             (Some(MediaFormat::Csv), csv.as_slice())
         );
         assert!(
@@ -2190,7 +2189,13 @@ mod tests {
             "admitted bytes stay charged"
         );
         drop(mine);
-        assert_eq!(memory.used(), 0, "the charge returns with the attempt");
+        assert_eq!(
+            memory.used(),
+            csv.len() as u64,
+            "in-flight reader holds the charge"
+        );
+        drop(loaded);
+        assert_eq!(memory.used(), 0, "the last reader returns the charge");
 
         let cramped = ByteLedger::new(4);
         let refused = convert(&other, &cramped);

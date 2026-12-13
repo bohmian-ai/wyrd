@@ -3,7 +3,10 @@
 //! `Dict`, and `Constant` aggregate columns.
 
 use arrow::datatypes::DataType;
+use std::sync::Arc;
+
 use datafusion::error::Result as DataFusionResult;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use num_traits::ToPrimitive as _;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::dtype::PType;
@@ -13,16 +16,64 @@ use super::super::german_str::StrStore;
 use super::super::vector::{DecodedSegment, VortexColumn, WorkerScratch, visit_dict_codes};
 use super::worker::{FixedIntKey, WorkerKeyState};
 
-/// Maximum slot range supported by [`DenseU32Table`] before falling back to
-/// open-addressed `FlatTagTable` hashing.
-pub(crate) const DENSE_U32_MAX_RANGE: usize = 131_072;
+/// Maximum dense span per observed input row before a sparse hash table is
+/// preferred (`span <= rows * 64`).
+pub const DENSE_SPAN_PER_ROW: u64 = 64;
 
-/// Minimum initial dense slot capacity when allocating a [`DenseU32Table`].
-const DENSE_U32_MIN_CAP: usize = 1_024;
+/// Evaluates whether direct-indexed dense `u32` aggregation pays for a key
+/// domain of `span` slots with `slot_bytes` accumulator width over `rows`
+/// observed rows inside an admitted `grant_bytes` budget.
+///
+/// Matches the byte-governed density rule:
+/// `span > 0 && span <= rows * 64 && span * (4 + slot_bytes) <= grant_bytes`.
+#[inline]
+#[must_use]
+pub const fn dense_pays(span: u64, slot_bytes: u64, rows: u64, grant_bytes: u64) -> bool {
+    span > 0
+        && span <= rows.saturating_mul(DENSE_SPAN_PER_ROW)
+        && span.saturating_mul(4u64.saturating_add(slot_bytes)) <= grant_bytes
+}
 
-/// Maximum per-worker byte budget for [`DenseU32Table`] accumulator storage
-/// (8 MiB permits 131,072 slots for up to 4 aggregates at 16 B/slot).
-pub(crate) const DENSE_U32_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Computes the exact heap byte footprint of a [`DenseU32Table`] with `cap`
+/// slots and `num_aggs` accumulators (`8 * ceil(cap / 64) + cap * num_aggs * 16`).
+#[inline]
+#[must_use]
+pub const fn dense_storage_bytes(cap: usize, num_aggs: usize) -> usize {
+    cap.div_ceil(64)
+        .saturating_mul(size_of::<u64>())
+        .saturating_add(cap.saturating_mul(num_aggs.saturating_mul(size_of::<AccSlot>())))
+}
+
+/// Computes the maximum dense slot capacity whose concrete storage
+/// ([`dense_storage_bytes`]) fits within `grant_bytes`, capped at `u32::MAX`,
+/// in constant O(1) time.
+#[inline]
+#[must_use]
+const fn max_dense_cap_for_grant(num_aggs: usize, grant_bytes: usize) -> usize {
+    if grant_bytes < size_of::<u64>() {
+        return 0;
+    }
+    let slot_bytes = num_aggs.saturating_mul(size_of::<AccSlot>());
+    let block_bytes = size_of::<u64>().saturating_add(64usize.saturating_mul(slot_bytes));
+    let full_blocks = grant_bytes / block_bytes;
+    let rem = grant_bytes - full_blocks.saturating_mul(block_bytes);
+    let extra = if rem >= size_of::<u64>() {
+        let payload = rem - size_of::<u64>();
+        let slots = match payload.checked_div(slot_bytes) {
+            Some(q) => q,
+            None => 63,
+        };
+        if slots > 63 { 63 } else { slots }
+    } else {
+        0
+    };
+    let cap = full_blocks.saturating_mul(64).saturating_add(extra);
+    if cap > u32::MAX as usize {
+        u32::MAX as usize
+    } else {
+        cap
+    }
+}
 
 /// Lifecycle state of the `FixedU32` direct-indexed dense L2 pre-aggregator.
 pub(crate) enum DenseU32Mode {
@@ -46,19 +97,28 @@ impl DenseU32Mode {
     }
 }
 
-/// Direct-indexed L2 accumulator array for small-range `FixedU32` keys.
+/// Direct-indexed L2 accumulator array for dense `FixedU32` keys.
 ///
 /// Maps each key `k: u32` in `[base_key, base_key + cap)` (under wrapping
 /// `u32` arithmetic, supporting both unsigned and negative signed `i32`
 /// ranges) directly to slot `idx = k.wrapping_sub(base_key) as usize`,
 /// eliminating `FlatTagTable` hash probes and per-row key hashing.
-pub(crate) struct DenseU32Table {
+pub struct DenseU32Table {
     /// Base `u32` key mapped to dense slot `0`.
     base_key: u32,
     /// Currently allocated dense slot count (`<= max_cap`).
     cap: usize,
-    /// Maximum dense slot count permitted before falling back to hash mode.
+    /// Maximum dense slot count permitted by the admitted grant before falling
+    /// back to hash mode.
     max_cap: usize,
+    /// Admitted byte budget governing both initial sizing and subsequent growth.
+    grant_bytes: usize,
+    /// Total rows observed so far for density-eligibility checks on growth.
+    rows_seen: u64,
+    /// Compact single-allocation `COUNT(*)` storage (`0` = unoccupied; non-zero
+    /// = count), used when `aggs == [AggKind::CountStar]` until any count
+    /// would overflow `u32::MAX`.
+    counts_u32: Vec<u32>,
     /// Occupancy bitset (`cap.div_ceil(64)` words; bit `i` marks slot `i` touched).
     occupied: Vec<u64>,
     /// Flat row-major accumulator slots (`cap * num_aggs`).
@@ -67,20 +127,51 @@ pub(crate) struct DenseU32Table {
     num_aggs: usize,
     /// `true` when any aggregate is `MinBytes`/`MaxBytes` (non-zero init state).
     has_bytes_minmax: bool,
+    /// Optional memory-pool reservation continuously covering all live backing
+    /// allocations (and reallocation/promotion overlaps) of this table.
+    reservation: Option<MemoryReservation>,
 }
 
 impl DenseU32Table {
     /// Attempts to initialize a [`DenseU32Table`] from the first observed key
-    /// slice `keys` and aggregate plan `aggs`, returning `None` if `keys` is
-    /// empty or its span exceeds the dense range/byte budget.
-    pub(crate) fn try_init(keys: &[u32], aggs: &[AggKind]) -> Option<Self> {
-        if keys.is_empty() {
+    /// slice `keys` and aggregate plan `aggs` using the default fallback grant
+    /// budget, returning `None` if `keys` is empty or fails [`dense_pays`].
+    #[cfg(test)]
+    #[must_use]
+    pub fn try_init(keys: &[u32], aggs: &[AggKind]) -> Option<Self> {
+        Self::try_init_with_grant(
+            keys,
+            aggs,
+            crate::oracle::memory::UNKNOWN_POOL_FALLBACK_GRANT_BYTES,
+        )
+    }
+
+    /// Attempts to initialize a [`DenseU32Table`] from `keys`, `aggs`, and an
+    /// explicit admitted `grant_bytes` budget without a backing [`MemoryPool`].
+    #[must_use]
+    pub fn try_init_with_grant(keys: &[u32], aggs: &[AggKind], grant_bytes: usize) -> Option<Self> {
+        Self::try_init_with_grant_and_pool(keys, aggs, grant_bytes, None)
+    }
+
+    /// Attempts to initialize a [`DenseU32Table`] from `keys`, `aggs`, an
+    /// explicit admitted `grant_bytes` budget, and an optional [`MemoryPool`].
+    ///
+    /// Admits exact bitmap + accumulator (or compact `u32` count) bytes against
+    /// `pool` BEFORE allocating any backing vector, returning `None` with zero
+    /// allocations if the pool refuses.
+    #[must_use]
+    pub fn try_init_with_grant_and_pool(
+        keys: &[u32],
+        aggs: &[AggKind],
+        grant_bytes: usize,
+        pool: Option<&Arc<dyn MemoryPool>>,
+    ) -> Option<Self> {
+        if keys.is_empty() || grant_bytes == 0 {
             return None;
         }
+        let count_star_only = aggs.len() == 1 && matches!(aggs[0], AggKind::CountStar);
         let slot_bytes = aggs.len().saturating_mul(size_of::<AccSlot>());
-        let max_cap = DENSE_U32_MAX_BYTES
-            .checked_div(slot_bytes)
-            .map_or(DENSE_U32_MAX_RANGE, |cap| cap.min(DENSE_U32_MAX_RANGE));
+        let max_cap = max_dense_cap_for_grant(aggs.len(), grant_bytes);
         if max_cap == 0 {
             return None;
         }
@@ -97,59 +188,316 @@ impl DenseU32Table {
             max_i = max_i.max(ki);
         }
 
-        let max_cap_u32 = u32::try_from(max_cap).expect("DENSE_U32_MAX_RANGE fits in u32");
-        let (base_key, needed) = if max_u < max_cap_u32 {
-            // Anchor at 0 when all keys fit in [0, max_cap) so smaller keys in
-            // later segments (e.g. RegionID = 0) never trigger a fallback.
-            (0u32, (max_u as usize).saturating_add(1))
+        let rows = keys.len() as u64;
+        let slot_bytes_u64 = slot_bytes as u64;
+        let grant_u64 = grant_bytes as u64;
+        let zero_span = u64::from(max_u) + 1;
+        let (base_key, span) = if dense_pays(zero_span, slot_bytes_u64, rows, grant_u64) {
+            // Anchor at 0 when the 0-based span pays so smaller keys in later
+            // segments (e.g. RegionID = 0) never trigger a fallback.
+            (0u32, zero_span)
         } else {
-            let span_u = u64::from(max_u) - u64::from(min_u);
-            let span_i = (i64::from(max_i) - i64::from(min_i)).cast_unsigned();
+            let span_u = (u64::from(max_u) - u64::from(min_u)) + 1;
+            let span_i = (i64::from(max_i) - i64::from(min_i)).cast_unsigned() + 1;
             let (base, span) = if span_i < span_u {
                 (min_i.cast_unsigned(), span_i)
             } else {
                 (min_u, span_u)
             };
-            let needed = usize::try_from(span.saturating_add(1)).ok()?;
-            if needed > max_cap {
+            if !dense_pays(span, slot_bytes_u64, rows, grant_u64) {
                 return None;
             }
-            (base, needed)
+            (base, span)
         };
 
+        let needed = usize::try_from(span).ok()?;
+        if needed > max_cap {
+            return None;
+        }
         let cap = needed
-            .next_power_of_two()
-            .clamp(DENSE_U32_MIN_CAP.min(max_cap), max_cap);
+            .checked_next_power_of_two()
+            .filter(|&p| p <= max_cap && dense_storage_bytes(p, aggs.len()) <= grant_bytes)
+            .unwrap_or(needed);
+        if dense_storage_bytes(cap, aggs.len()) > grant_bytes {
+            return None;
+        }
         let has_bytes_minmax = aggs
             .iter()
             .any(|a| matches!(a, AggKind::MinBytes { .. } | AggKind::MaxBytes { .. }));
+        if count_star_only {
+            let need_bytes = cap.saturating_mul(size_of::<u32>());
+            let mut reservation =
+                pool.map(|p| MemoryConsumer::new("VortexAggregateExec[dense_u32]").register(p));
+            if let Some(res) = reservation.as_mut()
+                && res.try_grow(need_bytes).is_err()
+            {
+                return None;
+            }
+            let mut counts_u32 = Vec::new();
+            counts_u32.try_reserve_exact(cap).ok()?;
+            counts_u32.resize(cap, 0);
+            let actual = counts_u32.capacity().saturating_mul(size_of::<u32>());
+            if let Some(res) = reservation.as_mut() {
+                if actual > need_bytes && res.try_grow(actual - need_bytes).is_err() {
+                    return None;
+                } else if actual < need_bytes {
+                    res.shrink(need_bytes - actual);
+                }
+            }
+            return Some(Self {
+                base_key,
+                cap,
+                max_cap,
+                grant_bytes,
+                rows_seen: 0,
+                counts_u32,
+                occupied: Vec::new(),
+                accs: Vec::new(),
+                num_aggs: aggs.len(),
+                has_bytes_minmax: false,
+                reservation,
+            });
+        }
+        let words = cap.div_ceil(64);
+        let acc_len = cap.saturating_mul(aggs.len());
+        let need_bytes = words
+            .saturating_mul(size_of::<u64>())
+            .saturating_add(acc_len.saturating_mul(size_of::<AccSlot>()));
+        let mut reservation =
+            pool.map(|p| MemoryConsumer::new("VortexAggregateExec[dense_u32]").register(p));
+        if let Some(res) = reservation.as_mut()
+            && res.try_grow(need_bytes).is_err()
+        {
+            return None;
+        }
+        let mut occupied = Vec::new();
+        occupied.try_reserve_exact(words).ok()?;
+        occupied.resize(words, 0);
+        let mut accs = Vec::new();
+        accs.try_reserve_exact(acc_len).ok()?;
+        accs.resize(acc_len, AccSlot::default());
+        let actual = occupied
+            .capacity()
+            .saturating_mul(size_of::<u64>())
+            .saturating_add(accs.capacity().saturating_mul(size_of::<AccSlot>()));
+        if let Some(res) = reservation.as_mut() {
+            if actual > need_bytes && res.try_grow(actual - need_bytes).is_err() {
+                return None;
+            } else if actual < need_bytes {
+                res.shrink(need_bytes - actual);
+            }
+        }
         Some(Self {
             base_key,
             cap,
             max_cap,
-            occupied: vec![0u64; cap.div_ceil(64)],
-            accs: vec![AccSlot::default(); cap.saturating_mul(aggs.len())],
+            grant_bytes,
+            rows_seen: 0,
+            counts_u32: Vec::new(),
+            occupied,
+            accs,
             num_aggs: aggs.len(),
             has_bytes_minmax,
+            reservation,
         })
     }
 
-    /// Returns heap bytes currently retained by `occupied` and `accs`.
+    /// Returns bytes currently charged in this table's memory reservation.
+    #[inline]
+    #[must_use]
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self.reservation.as_ref().map_or(0, MemoryReservation::size)
+    }
+
+    /// Test hook exercising compact `counts_u32` -> `(occupied, accs)`
+    /// promotion directly so stepped-OOM tests can verify simultaneous
+    /// old + replacement pre-admission.
+    #[cfg(test)]
+    pub(crate) fn force_promote_counts_to_accs(&mut self) -> bool {
+        self.promote_counts_to_accs()
+    }
+
+    /// Returns heap bytes currently retained by this dense table.
     #[inline]
     pub(crate) fn allocated_bytes(&self) -> usize {
-        self.occupied
+        self.counts_u32
             .capacity()
-            .saturating_mul(size_of::<u64>())
+            .saturating_mul(size_of::<u32>())
+            .saturating_add(self.occupied.capacity().saturating_mul(size_of::<u64>()))
             .saturating_add(self.accs.capacity().saturating_mul(size_of::<AccSlot>()))
     }
 
-    /// Grows `occupied` and `accs` to at least `needed` slots (`<= max_cap`).
-    fn grow_to(&mut self, needed: usize) {
-        let new_cap = needed.next_power_of_two().min(self.max_cap);
-        self.occupied.resize(new_cap.div_ceil(64), 0);
-        self.accs
-            .resize(new_cap.saturating_mul(self.num_aggs), AccSlot::default());
-        self.cap = new_cap;
+    /// Promotes compact `counts_u32` storage into full `(occupied, accs)` slots
+    /// if a single key's count would overflow `u32::MAX`.
+    ///
+    /// Admits BOTH the live `counts_u32` vector and the replacement
+    /// `(occupied, accs)` vectors simultaneously BEFORE allocating, and shrinks
+    /// the reservation only after dropping `counts_u32`.
+    fn promote_counts_to_accs(&mut self) -> bool {
+        let words = self.cap.div_ceil(64);
+        let old_bytes = self.counts_u32.capacity().saturating_mul(size_of::<u32>());
+        let new_bytes = words
+            .saturating_mul(size_of::<u64>())
+            .saturating_add(self.cap.saturating_mul(size_of::<AccSlot>()));
+        let peak_bytes = old_bytes.saturating_add(new_bytes);
+        if let Some(res) = self.reservation.as_mut() {
+            let delta = peak_bytes.saturating_sub(res.size());
+            if delta > 0 && res.try_grow(delta).is_err() {
+                return false;
+            }
+        }
+        let mut occupied = Vec::new();
+        if occupied.try_reserve_exact(words).is_err() {
+            if let Some(res) = self.reservation.as_mut() {
+                let excess = res.size().saturating_sub(old_bytes);
+                if excess > 0 {
+                    res.shrink(excess);
+                }
+            }
+            return false;
+        }
+        occupied.resize(words, 0);
+        let mut accs = Vec::new();
+        if accs.try_reserve_exact(self.cap).is_err() {
+            drop(occupied);
+            if let Some(res) = self.reservation.as_mut() {
+                let excess = res.size().saturating_sub(old_bytes);
+                if excess > 0 {
+                    res.shrink(excess);
+                }
+            }
+            return false;
+        }
+        accs.resize(self.cap, AccSlot::default());
+        for (i, &c) in self.counts_u32.iter().enumerate() {
+            if c != 0 {
+                occupied[i >> 6] |= 1u64 << (i & 63);
+                accs[i].lo = u64::from(c);
+            }
+        }
+        // Drop the old compact count vector BEFORE shrinking the reservation.
+        self.counts_u32 = Vec::new();
+        self.occupied = occupied;
+        self.accs = accs;
+        let live = self.allocated_bytes();
+        if let Some(res) = self.reservation.as_mut() {
+            let excess = res.size().saturating_sub(live);
+            if excess > 0 {
+                res.shrink(excess);
+            }
+        }
+        true
+    }
+
+    /// Grows dense storage to at least `needed` slots (`<= max_cap`) using exact
+    /// capacity reservation only when [`dense_pays`] still holds for the widened
+    /// span and total observed rows. Admits reallocation peak bytes BEFORE
+    /// growing any backing vector and reconciles afterward. Returns `false` if
+    /// growth would fail density eligibility, exceed `grant_bytes`, or fail
+    /// pool admission / exact allocation.
+    fn grow_to(&mut self, needed: usize, rows_in_batch: u64) -> bool {
+        if needed > self.max_cap {
+            return false;
+        }
+        let slot_bytes = self.num_aggs.saturating_mul(size_of::<AccSlot>());
+        let total_rows = self.rows_seen.saturating_add(rows_in_batch).max(1);
+        let candidate_cap = needed
+            .checked_next_power_of_two()
+            .filter(|&p| {
+                p <= self.max_cap
+                    && dense_storage_bytes(p, self.num_aggs) <= self.grant_bytes
+                    && dense_pays(
+                        p as u64,
+                        slot_bytes as u64,
+                        total_rows,
+                        self.grant_bytes as u64,
+                    )
+            })
+            .unwrap_or(needed);
+        if candidate_cap > self.max_cap
+            || dense_storage_bytes(candidate_cap, self.num_aggs) > self.grant_bytes
+            || !dense_pays(
+                candidate_cap as u64,
+                slot_bytes as u64,
+                total_rows,
+                self.grant_bytes as u64,
+            )
+        {
+            return false;
+        }
+        if !self.counts_u32.is_empty() {
+            let old_bytes = self.counts_u32.capacity().saturating_mul(size_of::<u32>());
+            let new_bytes = candidate_cap.saturating_mul(size_of::<u32>());
+            let peak_bytes = old_bytes.saturating_add(new_bytes);
+            if let Some(res) = self.reservation.as_mut() {
+                let delta = peak_bytes.saturating_sub(res.size());
+                if delta > 0 && res.try_grow(delta).is_err() {
+                    return false;
+                }
+            }
+            let add = candidate_cap.saturating_sub(self.counts_u32.len());
+            if self.counts_u32.try_reserve_exact(add).is_err() {
+                let live = self.allocated_bytes();
+                if let Some(res) = self.reservation.as_mut() {
+                    let excess = res.size().saturating_sub(live);
+                    if excess > 0 {
+                        res.shrink(excess);
+                    }
+                }
+                return false;
+            }
+            self.counts_u32.resize(candidate_cap, 0);
+            self.cap = candidate_cap;
+            let live = self.allocated_bytes();
+            if let Some(res) = self.reservation.as_mut() {
+                let excess = res.size().saturating_sub(live);
+                if excess > 0 {
+                    res.shrink(excess);
+                }
+            }
+            return true;
+        }
+        let new_words = candidate_cap.div_ceil(64);
+        let new_acc_len = candidate_cap.saturating_mul(self.num_aggs);
+        let old_occ = self.occupied.capacity().saturating_mul(size_of::<u64>());
+        let old_acc = self.accs.capacity().saturating_mul(size_of::<AccSlot>());
+        let new_occ = new_words.saturating_mul(size_of::<u64>());
+        let new_acc = new_acc_len.saturating_mul(size_of::<AccSlot>());
+        let peak_bytes = old_occ
+            .saturating_add(new_occ)
+            .saturating_add(old_acc)
+            .max(new_occ.saturating_add(old_acc).saturating_add(new_acc));
+        if let Some(res) = self.reservation.as_mut() {
+            let delta = peak_bytes.saturating_sub(res.size());
+            if delta > 0 && res.try_grow(delta).is_err() {
+                return false;
+            }
+        }
+        let add_words = new_words.saturating_sub(self.occupied.len());
+        let add_accs = new_acc_len.saturating_sub(self.accs.len());
+        if self.occupied.try_reserve_exact(add_words).is_err()
+            || self.accs.try_reserve_exact(add_accs).is_err()
+        {
+            let live = self.allocated_bytes();
+            if let Some(res) = self.reservation.as_mut() {
+                let excess = res.size().saturating_sub(live);
+                if excess > 0 {
+                    res.shrink(excess);
+                }
+            }
+            return false;
+        }
+        self.occupied.resize(new_words, 0);
+        self.accs.resize(new_acc_len, AccSlot::default());
+        self.cap = candidate_cap;
+        let live = self.allocated_bytes();
+        if let Some(res) = self.reservation.as_mut() {
+            let excess = res.size().saturating_sub(live);
+            if excess > 0 {
+                res.shrink(excess);
+            }
+        }
+        true
     }
 
     /// Single-pass direct accumulation for `COUNT(*)`-only plans
@@ -157,33 +505,58 @@ impl DenseU32Table {
     /// consecutive identical keys in registers before updating the dense slot.
     ///
     /// Returns the number of leading keys consumed (`keys.len()` on success, or
-    /// the first index `pos` whose key fell outside `[base_key, base_key + max_cap)`).
+    /// the first index `pos` whose key fell outside the grant-governed dense
+    /// domain).
     ///
     /// # Panics
     ///
-    /// Panics if `self.accs` has fewer than `self.cap` slots (i.e. called on a
-    /// table initialized with `num_aggs == 0`).
-    pub(crate) fn ingest_count_star(&mut self, keys: &[u32]) -> usize {
+    /// Panics if called on a table initialized with `num_aggs == 0`.
+    pub fn ingest_count_star(&mut self, keys: &[u32]) -> usize {
+        let batch_rows = keys.len() as u64;
         let mut pos = 0usize;
         while pos < keys.len() {
             let k = keys[pos];
             let off = k.wrapping_sub(self.base_key) as usize;
-            if off >= self.cap {
-                if off < self.max_cap {
-                    self.grow_to(off + 1);
-                } else {
-                    return pos;
-                }
+            if off >= self.cap && !self.grow_to(off + 1, batch_rows) {
+                self.rows_seen = self.rows_seen.saturating_add(pos as u64);
+                return pos;
             }
             let start = pos;
             pos += 1;
             while pos < keys.len() && keys[pos] == k {
                 pos += 1;
             }
+            let run = (pos - start) as u64;
+            if !self.counts_u32.is_empty() {
+                if let Some(next) = u32::try_from(run)
+                    .ok()
+                    .and_then(|r| self.counts_u32[off].checked_add(r))
+                {
+                    self.counts_u32[off] = next;
+                    continue;
+                }
+                if !self.promote_counts_to_accs() {
+                    self.rows_seen = self.rows_seen.saturating_add(start as u64);
+                    return start;
+                }
+            }
             self.occupied[off >> 6] |= 1u64 << (off & 63);
-            self.accs[off].lo = self.accs[off].lo.wrapping_add((pos - start) as u64);
+            self.accs[off].lo = self.accs[off].lo.wrapping_add(run);
         }
+        self.rows_seen = self.rows_seen.saturating_add(keys.len() as u64);
         keys.len()
+    }
+
+    /// Returns the total `COUNT(*)` sum accumulated across all occupied slots.
+    #[must_use]
+    pub fn count_star_total(&self) -> u64 {
+        if self.counts_u32.is_empty() {
+            self.occupied_keys()
+                .map(|(idx, _)| self.accs[idx * self.num_aggs].lo)
+                .sum()
+        } else {
+            self.counts_u32.iter().map(|&c| u64::from(c)).sum()
+        }
     }
 
     /// Maps leading in-range `keys` to dense slot indices in `slot_indices`,
@@ -192,7 +565,8 @@ impl DenseU32Table {
     /// identical keys.
     ///
     /// Returns the number of leading keys mapped (`keys.len()` on success, or
-    /// the first index `pos` whose key fell outside `[base_key, base_key + max_cap)`).
+    /// the first index `pos` whose key fell outside the grant-governed dense
+    /// domain).
     ///
     /// # Panics
     ///
@@ -204,6 +578,10 @@ impl DenseU32Table {
         aggs: &[AggKind],
         slot_indices: &mut Vec<u32>,
     ) -> usize {
+        if !self.counts_u32.is_empty() && !self.promote_counts_to_accs() {
+            return 0;
+        }
+        let batch_rows = keys.len() as u64;
         slot_indices.clear();
         slot_indices.reserve(keys.len());
         let mut prev: Option<(u32, u32)> = None;
@@ -216,18 +594,16 @@ impl DenseU32Table {
                     continue;
                 }
                 let off = k.wrapping_sub(self.base_key) as usize;
-                if off >= self.cap {
-                    if off < self.max_cap {
-                        self.grow_to(off + 1);
-                    } else {
-                        return pos;
-                    }
+                if off >= self.cap && !self.grow_to(off + 1, batch_rows) {
+                    self.rows_seen = self.rows_seen.saturating_add(pos as u64);
+                    return pos;
                 }
                 self.occupied[off >> 6] |= 1u64 << (off & 63);
                 let slot = u32::try_from(off).expect("dense slot fits in u32");
                 slot_indices.push(slot);
                 prev = Some((k, slot));
             }
+            self.rows_seen = self.rows_seen.saturating_add(keys.len() as u64);
             return keys.len();
         }
         for (pos, &k) in keys.iter().enumerate() {
@@ -238,12 +614,9 @@ impl DenseU32Table {
                 continue;
             }
             let off = k.wrapping_sub(self.base_key) as usize;
-            if off >= self.cap {
-                if off < self.max_cap {
-                    self.grow_to(off + 1);
-                } else {
-                    return pos;
-                }
+            if off >= self.cap && !self.grow_to(off + 1, batch_rows) {
+                self.rows_seen = self.rows_seen.saturating_add(pos as u64);
+                return pos;
             }
             let word = off >> 6;
             let bit = 1u64 << (off & 63);
@@ -260,6 +633,7 @@ impl DenseU32Table {
             slot_indices.push(slot);
             prev = Some((k, slot));
         }
+        self.rows_seen = self.rows_seen.saturating_add(keys.len() as u64);
         keys.len()
     }
 
@@ -348,6 +722,36 @@ impl DenseU32Table {
     /// Borrows the dense source until every destination has been admitted.
     pub(crate) fn flush_into_parts(&self, state: &mut WorkerKeyState<u32>) {
         let plan = state.partition_plan();
+        if !self.counts_u32.is_empty() {
+            let Some((_charge, mut by_part)) = state.flush_directory(
+                self.counts_u32
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &c)| c != 0)
+                    .map(|(idx, _)| {
+                        self.base_key
+                            .wrapping_add(u32::try_from(idx).expect("dense index fits in u32"))
+                            .hash_fixed()
+                    }),
+            ) else {
+                return;
+            };
+            for (idx, &c) in self.counts_u32.iter().enumerate() {
+                if c != 0 {
+                    let key = self
+                        .base_key
+                        .wrapping_add(u32::try_from(idx).expect("dense index fits in u32"));
+                    let part = &mut by_part[plan.partition_for_hash(key.hash_fixed())];
+                    part.keys.push(key);
+                    part.accs.push(AccSlot {
+                        lo: u64::from(c),
+                        hi: 0,
+                    });
+                }
+            }
+            state.push_flushed_parts(by_part);
+            return;
+        }
         let Some((_charge, mut by_part)) =
             state.flush_directory(self.occupied_keys().map(|(_, key)| key.hash_fixed()))
         else {
@@ -1693,5 +2097,25 @@ fn update_minmax_prim(
             }
             _ => false,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DenseU32Table;
+    use crate::oracle::vortex_engine::agg_state::AggKind;
+
+    #[test]
+    fn dense_u32_eligibility_uses_span_rows_and_grant() {
+        let aggs = [AggKind::CountStar];
+        let sparse = [0u32, 5_000_000];
+        assert!(
+            DenseU32Table::try_init_with_grant(&sparse, &aggs, 2 << 20).is_none(),
+            "sparse wide span must reject dense u32 table"
+        );
+        let dense: Vec<u32> = (100..2_148u32).collect();
+        let mut table = DenseU32Table::try_init_with_grant(&dense, &aggs, 2 << 20)
+            .expect("dense span within grant must be accepted");
+        assert_eq!(table.ingest_count_star(&dense), dense.len());
     }
 }

@@ -538,10 +538,10 @@ fn cost_contract_harness_counters_track_allocs_reallocs_and_noop_reservations() 
         res.try_grow_to(4096).expect("initial grow");
         // No-op attempt: already >= 4096.
         res.try_grow_to(2048).expect("noop grow");
-        // No-op shrink: below MEMORY_SYNC_GRANULARITY.
-        res.sync(2048).expect("noop sync");
-        // Exact shrink hits the pool reservation.
-        res.sync_exact(0).expect("exact shrink");
+        // No-op sync: target equals currently reserved 4096.
+        res.sync(4096).expect("noop sync");
+        // Immediate shrink hits the pool reservation.
+        res.sync(0).expect("immediate shrink");
     });
     assert_eq!(counts.reservation_attempts, 4);
     assert_eq!(counts.pool_growth_calls, 2);

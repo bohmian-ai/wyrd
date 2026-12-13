@@ -712,6 +712,7 @@ depends = ["check", "check:deps", "check:tenant-isolation", "test:bifrost"]
 description = "Deterministic Oracle executable cost contracts in release profile: layout ceilings, allocator/byte/reservation budgets, decode/scan reuse, composite carried-hash, bounded dict tables, and grouped distinct. Separate fail-on-empty gates per mandatory family."
 run = [
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(byte_governed_morsel_limit_and_dict_eval_contract)'",
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(byte_governed_memory_depot_and_engine_ingest_contract)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/cost_contracts::|oracle::fused::contract_tests::/)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/test_front_coded_direct_decode_and_scan_reuse_budget|test_native_fingerprint_collector_and_predicate_pushdown_contract/)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/test_wave_r2_compact_fixed64_carried_hash_zero_rehash_budget|test_wave_s4_fixed_plus_str_fp128_zero_byte_eq_and_zero_arena_copy|fixed_plus_str_compact_scatter/)'",

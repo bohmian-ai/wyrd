@@ -99,6 +99,7 @@ fn grouped_integer_distinct_uses_bounded_owner_storage_without_repartition_copie
         keys: rider_keys,
         riders: rider_states,
         num_riders: 1,
+        depot: None,
     };
     let mut prev_alloc = table.allocated_bytes();
     table

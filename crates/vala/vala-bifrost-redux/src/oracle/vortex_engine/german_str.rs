@@ -235,7 +235,7 @@ impl TokenDelimMeta {
 ///   `offset = payload & ARENA_OFFSET_MASK`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct GermanStr {
+pub struct GermanStr {
     /// Byte length, or [`NULL_LEN`] for SQL `NULL`.
     len: u32,
     /// First 4 bytes of the string (zero-padded when shorter than 4 bytes).
@@ -735,7 +735,7 @@ impl HashedGermanStr {
 
 /// Contiguous worker-local bump arena for non-dictionary strings longer than 12 bytes.
 #[derive(Default)]
-pub(crate) struct StrArena {
+pub struct StrArena {
     /// Payload addressed by worker-local string offsets.
     buf: Vec<u8>,
     /// Capacity already charged by fallible decoders, retained through handoff.
@@ -876,7 +876,7 @@ pub(crate) fn varbinview_allocated_bytes(values: &VarBinViewArray, validity: &Ma
 /// extraction (`PrefixDelimExtract`), lazy prefix-first `MIN`/`MAX`
 /// comparisons (`cmp_rows_lazy`), and lazy output decoding (`StrOutputDecoder`),
 /// and cached across hot queries in [`crate::storage::DecodedOnPairCache`].
-pub(crate) struct CompressedOnPairDict {
+pub struct CompressedOnPairDict {
     /// Dictionary bytes blob from `OnPairData::dict_bytes()`.
     dict_bytes: ByteBuffer,
     /// Zero-copy `u32` dictionary token byte boundaries (`num_tokens + 1` entries).
@@ -1436,7 +1436,7 @@ pub(super) fn prim_usize_at_checked(arr: &PrimitiveArray, idx: usize) -> DataFus
 /// One shared zero-copy borrowed string dictionary registered in
 /// [`SharedBorrowedDictRegistry`].
 #[derive(Clone)]
-pub(crate) enum BorrowedDict {
+pub enum BorrowedDict {
     /// Decoded `VarBinViewArray` dictionary holding raw UTF-8/binary bytes
     /// (carrying its own [`MetadataReservation`] when backed by
     /// [`crate::storage::DecodedOnPairCache`]).
@@ -1482,7 +1482,7 @@ pub(crate) use registry::{SharedBorrowedDictRegistry, SharedBorrowedDicts};
 /// Decodes surviving output rows directly from [`CompressedOnPairDict`]'s
 /// already-unpacked `(codes, codes_offsets, dict_bytes, dict_offsets)` using a
 /// single reusable `Vec<u8>` scratch buffer, with zero `OnPair` re-unpacking.
-pub(crate) struct StrOutputDecoder {
+pub struct StrOutputDecoder {
     /// First compressed dictionary slot encountered (fast-path lookup hint).
     first_compressed_slot: Option<usize>,
     /// Reusable output scratch buffer for single-entry decompression.
@@ -1593,7 +1593,7 @@ pub(crate) enum StrArenas<'a> {
 
 /// Read-only resolver for [`GermanStr`] values backed by borrowed dictionaries
 /// and one or more worker bump arenas.
-pub(crate) struct StrStore<'a> {
+pub struct StrStore<'a> {
     /// Frozen or snapshotted borrowed dictionaries indexed by `dict_slot`.
     dicts: &'a [BorrowedDict],
     /// Worker string arena(s) backing arena-allocated `> 12 B` [`GermanStr`]s.

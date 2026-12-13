@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex};
 use super::merge::MergeAdmission;
 use crate::oracle::hash_partition::PartitionPlan;
 pub(crate) use crate::oracle::hash_partition::SubSplitFilter;
-use crate::oracle::memory::{RegionDepot, oracle_region_depot};
+use crate::oracle::memory::RegionDepot;
 
-use super::agg_state::{AccSlot, ScatterSpec, TypedScatterCol};
+pub use super::agg_state::ScatterSpec;
+use super::agg_state::{AccSlot, TypedScatterCol};
 use super::german_str::{HashedGermanStr, SharedBorrowedDicts};
 use super::key_layout::{
     CompactFixed64StrKey, FixedKeySchema, FixedPlusStrSchema, GroupKey, KeyLayout,
@@ -26,14 +27,24 @@ pub(crate) const SWWC_MAX_BUCKETS: usize = 64;
 pub(crate) type PartitionSlot<K> = Mutex<Option<PartitionInput<K>>>;
 
 /// Pre-aggregated `(keys, accs)` chunk flushed from a worker's L2 table.
-pub(crate) struct FlushedPart<K: GroupKey> {
+pub struct FlushedPart<K: GroupKey> {
     /// Distinct group keys in this chunk.
-    pub(crate) keys: Vec<K>,
+    pub keys: Vec<K>,
     /// Flat row-major accumulator slots (`keys.len() * num_aggs`).
-    pub(crate) accs: Vec<AccSlot>,
+    pub accs: Vec<AccSlot>,
+    /// Optional pool-backed reclaiming [`RegionDepot`] that owns recycled
+    /// `keys` and `accs` buffers when this chunk drops.
+    pub(crate) depot: Option<Arc<RegionDepot>>,
 }
 
 impl<K: GroupKey> FlushedPart<K> {
+    /// Creates a new [`FlushedPart`] backed by an optional pool-governed
+    /// [`RegionDepot`].
+    #[must_use]
+    pub(crate) fn new(keys: Vec<K>, accs: Vec<AccSlot>, depot: Option<Arc<RegionDepot>>) -> Self {
+        Self { keys, accs, depot }
+    }
+
     /// Estimates heap bytes retained by this flushed chunk.
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.keys.capacity() * size_of::<K>() + self.accs.capacity() * size_of::<AccSlot>()
@@ -41,23 +52,27 @@ impl<K: GroupKey> FlushedPart<K> {
 }
 
 impl<K: GroupKey> Drop for FlushedPart<K> {
-    /// Returns resident `keys` and `accs` backing buffers to
-    /// [`oracle_region_depot`] for cross-query reuse.
+    /// Returns resident `keys` and `accs` backing buffers to the owning
+    /// pool-backed [`RegionDepot`] when present.
     fn drop(&mut self) {
-        let depot = oracle_region_depot();
-        depot.put_vec(std::mem::take(&mut self.keys));
-        depot.put_vec(std::mem::take(&mut self.accs));
+        if let Some(depot) = self.depot.take() {
+            depot.put_vec(std::mem::take(&mut self.keys));
+            depot.put_vec(std::mem::take(&mut self.accs));
+        }
     }
 }
 
 /// Raw scattered partition stream from one worker (NO 8 B hash — recomputed during merge).
-pub(crate) struct PartitionScatter<K: GroupKey> {
+pub struct PartitionScatter<K: GroupKey> {
     /// Scattered group keys.
-    pub(crate) keys: Vec<K>,
+    pub keys: Vec<K>,
     /// Optional RLE run lengths (used when `cols.is_empty()` and consecutive keys repeat).
     pub(crate) run_lens: Vec<u16>,
     /// Deduplicated native-width SoA input columns (`empty` for `COUNT(*)` / `DISTINCT`).
     pub(crate) cols: Vec<TypedScatterCol>,
+    /// Optional pool-backed reclaiming [`RegionDepot`] that owns recycled
+    /// `keys` and `run_lens` buffers when this block drops.
+    pub(crate) depot: Option<Arc<RegionDepot>>,
 }
 
 impl<K: GroupKey> PartitionScatter<K> {
@@ -67,6 +82,7 @@ impl<K: GroupKey> PartitionScatter<K> {
             keys: Vec::new(),
             run_lens: Vec::new(),
             cols: spec.new_empty_cols(),
+            depot: None,
         }
     }
 
@@ -97,13 +113,35 @@ impl<K: GroupKey> PartitionScatter<K> {
     /// `4 KiB` and matching payload-column capacity so `roll_scatter_block`
     /// pre-admits 100% of the checked-out block with zero gap.
     #[must_use]
+    #[cfg(test)]
     pub(crate) fn estimate_capacity_bytes(template: &Self, cap: usize, with_rle: bool) -> usize {
-        let key_bytes = RegionDepot::pooled_vec_capacity_bytes::<K>(cap);
+        Self::estimate_capacity_bytes_in(template, cap, with_rle, template.depot.is_some())
+    }
+
+    /// Estimates the exact heap capacity bytes that
+    /// [`Self::allocate_buffers_in`] will reserve for `cap` entries depending
+    /// on whether buffers are leased from a pool-governed [`RegionDepot`]
+    /// (`has_depot == true`) or allocated directly via `Vec::with_capacity`.
+    pub(crate) fn estimate_capacity_bytes_in(
+        template: &Self,
+        cap: usize,
+        with_rle: bool,
+        has_depot: bool,
+    ) -> usize {
+        let key_bytes = if has_depot {
+            RegionDepot::pooled_vec_capacity_bytes::<K>(cap)
+        } else {
+            cap.saturating_mul(size_of::<K>())
+        };
         let effective_cap = key_bytes
             .checked_div(size_of::<K>())
             .map_or(cap, |n| n.max(cap));
         let run_len_bytes = if with_rle && template.cols.is_empty() {
-            RegionDepot::pooled_vec_capacity_bytes::<u16>(effective_cap)
+            if has_depot {
+                RegionDepot::pooled_vec_capacity_bytes::<u16>(effective_cap)
+            } else {
+                effective_cap.saturating_mul(size_of::<u16>())
+            }
         } else {
             0
         };
@@ -118,13 +156,15 @@ impl<K: GroupKey> PartitionScatter<K> {
     }
 
     /// Creates a pre-allocated [`PartitionScatter`] with capacity at least `cap`
-    /// matching `template`'s column schema (zero doubling reallocations during
-    /// ingest), leasing large `keys` and `run_lens` buffers (`>= 4 KiB`) from
-    /// [`oracle_region_depot`] and sizing `cols` to match `keys.capacity()`.
-    ///
-    /// Allocates `run_lens` only when `with_rle && template.cols.is_empty()` so
-    /// inline-payload `u128` scatter blocks pay zero `run_lens` overhead.
-    pub(crate) fn with_capacity_like(template: &Self, cap: usize, with_rle: bool) -> Self {
+    /// matching `template`'s column schema, leasing large `keys` and `run_lens`
+    /// buffers (`>= 4 KiB`) from `depot` when present and sizing `cols` to match
+    /// `keys.capacity()`.
+    pub(crate) fn with_capacity_like_in(
+        template: &Self,
+        cap: usize,
+        with_rle: bool,
+        depot: Option<Arc<RegionDepot>>,
+    ) -> Self {
         let mut block = Self {
             keys: Vec::new(),
             run_lens: Vec::new(),
@@ -133,25 +173,48 @@ impl<K: GroupKey> PartitionScatter<K> {
                 .iter()
                 .map(TypedScatterCol::new_empty_like)
                 .collect(),
+            depot: None,
         };
-        block.allocate_buffers(cap, with_rle);
+        block.allocate_buffers_in(cap, with_rle, depot);
         block
     }
 
-    /// Populates an empty block in place so its directory-owned descriptors
-    /// remain the only copy until the first block is archived.
-    pub(super) fn allocate_buffers(&mut self, cap: usize, with_rle: bool) {
-        let depot = oracle_region_depot();
-        self.keys = depot.take_vec_bounded(cap, RegionDepot::pooled_vec_capacity_bytes::<K>(cap));
+    /// Creates a pre-allocated [`PartitionScatter`] reusing `template`'s
+    /// attached pool-governed [`RegionDepot`] when present.
+    #[cfg(test)]
+    pub(crate) fn with_capacity_like(template: &Self, cap: usize, with_rle: bool) -> Self {
+        Self::with_capacity_like_in(template, cap, with_rle, template.depot.clone())
+    }
+
+    /// Populates an empty block in place using `depot` when present (so
+    /// production partition buffers are governed by the query's pool-backed
+    /// reclaiming depot) or direct exact allocation when unpooled.
+    pub(super) fn allocate_buffers_in(
+        &mut self,
+        cap: usize,
+        with_rle: bool,
+        depot: Option<Arc<RegionDepot>>,
+    ) {
+        self.depot = depot;
+        if let Some(ref depot) = self.depot {
+            self.keys =
+                depot.take_vec_bounded(cap, RegionDepot::pooled_vec_capacity_bytes::<K>(cap));
+        } else {
+            self.keys = Vec::with_capacity(cap);
+        }
         let effective_cap = self.keys.capacity().max(cap);
         for col in &mut self.cols {
             col.reserve(effective_cap);
         }
         if with_rle && self.cols.is_empty() {
-            self.run_lens = depot.take_vec_bounded(
-                effective_cap,
-                RegionDepot::pooled_vec_capacity_bytes::<u16>(effective_cap),
-            );
+            if let Some(ref depot) = self.depot {
+                self.run_lens = depot.take_vec_bounded(
+                    effective_cap,
+                    RegionDepot::pooled_vec_capacity_bytes::<u16>(effective_cap),
+                );
+            } else {
+                self.run_lens = Vec::with_capacity(effective_cap);
+            }
         }
     }
 
@@ -176,12 +239,13 @@ impl<K: GroupKey> PartitionScatter<K> {
 }
 
 impl<K: GroupKey> Drop for PartitionScatter<K> {
-    /// Returns resident `keys` and `run_lens` backing buffers to
-    /// [`oracle_region_depot`] for cross-query reuse.
+    /// Returns resident `keys` and `run_lens` backing buffers to the owning
+    /// pool-backed [`RegionDepot`] when present.
     fn drop(&mut self) {
-        let depot = oracle_region_depot();
-        depot.put_vec(std::mem::take(&mut self.keys));
-        depot.put_vec(std::mem::take(&mut self.run_lens));
+        if let Some(depot) = self.depot.take() {
+            depot.put_vec(std::mem::take(&mut self.keys));
+            depot.put_vec(std::mem::take(&mut self.run_lens));
+        }
     }
 }
 
@@ -191,6 +255,9 @@ pub(crate) struct PartitionInput<K: GroupKey> {
     pub(crate) flushed: Vec<FlushedPart<K>>,
     /// Raw scattered chunks from workers that overflowed L2.
     pub(crate) scattered: Vec<PartitionScatter<K>>,
+    /// Sealed disk-backed spill runs containing frames for this partition,
+    /// streamed one record at a time during merge without materializing them in RAM.
+    pub(crate) spills: Vec<Arc<super::ingest::SealedSpillRun<K>>>,
     /// Optional 1-slot `NULL` side accumulator for single-column nullable fixed
     /// keys (`FixedU32`/`FixedU64`), populated only on partition `0`.
     pub(crate) null_acc: Option<Vec<AccSlot>>,
@@ -201,6 +268,7 @@ impl<K: GroupKey> Default for PartitionInput<K> {
         Self {
             flushed: Vec::new(),
             scattered: Vec::new(),
+            spills: Vec::new(),
             null_acc: None,
         }
     }
@@ -547,12 +615,20 @@ mod tests {
     /// A parked near fit must stay within the exact scatter reservation.
     #[test]
     fn recycled_scatter_respects_admission() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let raw_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let (depot, _pool) = RegionDepot::for_pool(raw_pool);
         let template = PartitionScatter::<u64>::new(&ScatterSpec::build(&[]));
-        let depot = oracle_region_depot();
         depot.put_vec(Vec::<u64>::with_capacity(36_864 / 8));
         let admission = PartitionScatter::estimate_capacity_bytes(&template, 4096, false);
         assert_eq!(admission, 32_768);
-        let block = PartitionScatter::with_capacity_like(&template, 4096, false);
+        let block = PartitionScatter::with_capacity_like_in(
+            &template,
+            4096,
+            false,
+            Some(Arc::clone(&depot)),
+        );
         assert_eq!(block.allocated_bytes(), admission);
     }
 }

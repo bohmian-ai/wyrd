@@ -829,8 +829,12 @@ impl<K: MergeGroupKey> WorkerGroupTable<K> {
         let mut handoff_res = TrackedReservation::new("FusedDistinct::rider_handoff", memory_pool);
         handoff_res.try_grow_to(est_dst_bytes)?;
 
+        let (rider_depot, _) =
+            crate::oracle::memory::RegionDepot::for_pool(Arc::clone(memory_pool));
         let mut parts: Vec<RiderChunk<K>> = (0..num_parts)
-            .map(|p| RiderChunk::with_capacity(counts[p], num_riders))
+            .map(|p| {
+                RiderChunk::with_capacity_in(counts[p], num_riders, Some(Arc::clone(&rider_depot)))
+            })
             .collect();
         let mut row_buf: Vec<RiderState> = Vec::with_capacity(num_riders);
         for (slot, (&key, &hash)) in self.keys.iter().zip(self.hashes.iter()).enumerate() {

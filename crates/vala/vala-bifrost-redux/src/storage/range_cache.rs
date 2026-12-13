@@ -1443,7 +1443,7 @@ fn compute_varbinview_entry_hashes(
 /// Owned, immutable canonical decoded dictionary paired with its full
 /// retained-memory byte size and optional [`DecodedOnPairCache`]
 /// [`MetadataReservation`] or borrower-pinned [`FlatDict`] reservation.
-pub(crate) struct CachedDecodedVarBinView {
+pub struct CachedDecodedVarBinView {
     /// Underlying decoded storage (`VarBinViewArray` or `FlatDict`).
     backing: DecodedDictBacking,
     /// Full retained backing-allocation bytes of this dictionary.

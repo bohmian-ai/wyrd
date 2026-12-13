@@ -35,7 +35,7 @@ pub(crate) use crate::oracle::hash_partition::{
 };
 pub(crate) use crate::oracle::memory::{
     IngestReservationPool, MergePhaseGrant, OwnerRegionShare, PooledVec, REGION_MIN, RegionDepot,
-    TrackedReservation, flat_tag_table_next_growth_peak, oracle_region_depot, vec_growth_bytes_for,
+    TrackedReservation, flat_tag_table_next_growth_peak, vec_growth_bytes_for,
 };
 
 use self::table::MergeTable;
@@ -117,6 +117,9 @@ pub(crate) struct ByteArena {
     /// Contiguous byte buffers (`len == 1` per worker during ingest, `len == W`
     /// after zero-copy [`Self::combine`]).
     buffers: Vec<Vec<u8>>,
+    /// Optional query-scoped pool-backed [`RegionDepot`] governing resident
+    /// byte buffer reuse.
+    depot: Option<Arc<RegionDepot>>,
 }
 
 impl Default for ByteArena {
@@ -137,10 +140,18 @@ impl ByteArena {
     /// in `O(W)` with zero byte copies.
     #[must_use]
     pub(crate) fn for_worker(worker_id: u32) -> Self {
+        Self::for_worker_in(worker_id, None)
+    }
+
+    /// Creates an empty worker-local [`ByteArena`] backed by `depot` when
+    /// provided.
+    #[must_use]
+    pub(crate) fn for_worker_in(worker_id: u32, depot: Option<Arc<RegionDepot>>) -> Self {
         Self {
             group_dicts: None,
             base_id: worker_id,
             buffers: vec![Vec::new()],
+            depot,
         }
     }
 
@@ -155,6 +166,7 @@ impl ByteArena {
         if arenas.is_empty() {
             return Self::new();
         }
+        let depot = arenas.iter().find_map(|a| a.depot.clone());
         let max_id = arenas
             .iter()
             .map(|a| usize::try_from(a.base_id).expect("arena base_id fits in usize"))
@@ -171,6 +183,7 @@ impl ByteArena {
             group_dicts: None,
             base_id: 0,
             buffers,
+            depot,
         }
     }
 
@@ -237,7 +250,12 @@ impl ByteArena {
         })?;
         if buf.capacity() == 0 && end > 0 {
             if end >= REGION_MIN {
-                *buf = oracle_region_depot().take(end);
+                let bound = RegionDepot::region_bytes(end);
+                if let Some(depot) = self.depot.as_ref() {
+                    *buf = depot.take_bounded(end, bound);
+                } else {
+                    buf.reserve_exact(bound);
+                }
             } else {
                 buf.reserve_exact(end.next_power_of_two().max(64));
             }
@@ -346,9 +364,10 @@ impl ByteArena {
 
 impl Drop for ByteArena {
     fn drop(&mut self) {
-        let depot = oracle_region_depot();
-        for buf in self.buffers.drain(..) {
-            depot.put(buf);
+        if let Some(depot) = self.depot.take() {
+            for buf in self.buffers.drain(..) {
+                depot.put(buf);
+            }
         }
     }
 }
@@ -870,6 +889,9 @@ pub(crate) struct RiderChunk<K: MergeGroupKey> {
     pub(crate) riders: Vec<RiderState>,
     /// Number of rider aggregates per row.
     pub(crate) num_riders: usize,
+    /// Optional query-scoped pool-backed [`RegionDepot`] governing resident
+    /// chunk buffer reuse.
+    pub(crate) depot: Option<Arc<RegionDepot>>,
 }
 
 impl<K: MergeGroupKey> RiderChunk<K> {
@@ -881,6 +903,7 @@ impl<K: MergeGroupKey> RiderChunk<K> {
             keys: Vec::new(),
             riders: Vec::new(),
             num_riders,
+            depot: None,
         }
     }
 
@@ -898,33 +921,60 @@ impl<K: MergeGroupKey> RiderChunk<K> {
 
     /// Creates an empty [`RiderChunk`] pre-sized for `cap` rows without
     /// exceeding `cap * (size_of::<K>() + num_riders * size_of::<RiderState>())`
-    /// bytes, reusing resident buffers from [`oracle_region_depot`] whenever
-    /// the class size fits within that exact byte bound.
+    /// bytes.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn with_capacity(cap: usize, num_riders: usize) -> Self {
-        let depot = oracle_region_depot();
+        Self::with_capacity_in(cap, num_riders, None)
+    }
+
+    /// Creates an empty [`RiderChunk`] pre-sized for `cap` rows using `depot`
+    /// when provided, without exceeding `cap * (size_of::<K>() + num_riders *
+    /// size_of::<RiderState>())` bytes.
+    #[must_use]
+    pub(crate) fn with_capacity_in(
+        cap: usize,
+        num_riders: usize,
+        depot: Option<Arc<RegionDepot>>,
+    ) -> Self {
         let rider_elems = cap.saturating_mul(num_riders);
+        let (keys, riders) = if let Some(ref d) = depot {
+            (
+                d.take_vec_bounded(cap, cap.saturating_mul(size_of::<K>())),
+                d.take_vec_bounded(
+                    rider_elems,
+                    rider_elems.saturating_mul(size_of::<RiderState>()),
+                ),
+            )
+        } else {
+            (Vec::with_capacity(cap), Vec::with_capacity(rider_elems))
+        };
         Self {
-            keys: depot.take_vec_bounded(cap, cap.saturating_mul(size_of::<K>())),
-            riders: depot.take_vec_bounded(
-                rider_elems,
-                rider_elems.saturating_mul(size_of::<RiderState>()),
-            ),
+            keys,
+            riders,
             num_riders,
+            depot,
         }
     }
 
     /// Creates an empty [`RiderChunk`] pre-sized for `cap` rows using
-    /// class-rounded resident buffers from [`oracle_region_depot`] for callers
-    /// that pre-admitted [`Self::estimate_pooled_capacity_bytes`].
+    /// class-rounded resident buffers for callers that pre-admitted
+    /// [`Self::estimate_pooled_capacity_bytes`].
     #[cfg(test)]
     #[must_use]
     pub(crate) fn with_pooled_capacity(cap: usize, num_riders: usize) -> Self {
-        let depot = oracle_region_depot();
+        let key_bytes = RegionDepot::pooled_vec_capacity_bytes::<K>(cap);
+        let rider_elems = cap.saturating_mul(num_riders);
+        let rider_bytes = RegionDepot::pooled_vec_capacity_bytes::<RiderState>(rider_elems);
+        let key_cap = key_bytes.div_ceil(size_of::<K>().max(1)).max(cap);
+        let rider_cap = rider_bytes
+            .div_ceil(size_of::<RiderState>().max(1))
+            .max(rider_elems);
         Self {
-            keys: depot.take_vec(cap),
-            riders: depot.take_vec(cap.saturating_mul(num_riders)),
+            keys: Vec::with_capacity(key_cap),
+            riders: Vec::with_capacity(rider_cap),
             num_riders,
+            depot: None,
         }
     }
 
@@ -968,9 +1018,10 @@ impl<K: MergeGroupKey> RiderChunk<K> {
 
 impl<K: MergeGroupKey> Drop for RiderChunk<K> {
     fn drop(&mut self) {
-        let depot = oracle_region_depot();
-        depot.put_vec(std::mem::take(&mut self.keys));
-        depot.put_vec(std::mem::take(&mut self.riders));
+        if let Some(depot) = self.depot.take() {
+            depot.put_vec(std::mem::take(&mut self.keys));
+            depot.put_vec(std::mem::take(&mut self.riders));
+        }
     }
 }
 
@@ -2443,11 +2494,12 @@ fn merge_partition_impl<K: MergeGroupKey>(
         }
 
         let total_groups: usize = completed.iter().flatten().map(|(g, _)| g.len()).sum();
+        let (merge_depot, merge_pool) = RegionDepot::for_pool(Arc::clone(ctx.memory_pool));
         let mut all_groups_pooled = PooledVec::<MergedGroup<K>>::try_take(
-            oracle_region_depot(),
+            &merge_depot,
             total_groups,
             "FusedDistinct::merge_groups_spine",
-            ctx.memory_pool,
+            &merge_pool,
         )?;
         let mut worker_reservations = GroupReservations::with_capacity(ctx.memory_pool, count + 1)?;
         for (groups, mut w_res) in completed.into_iter().flatten() {

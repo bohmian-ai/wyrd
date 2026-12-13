@@ -45,7 +45,7 @@ use super::vector::{
 
 /// Orthogonal group-key trait shared by ingest, merge, and `COUNT(DISTINCT)`
 /// engines.
-pub(crate) trait GroupKey: Copy + Send + Sync + 'static {
+pub trait GroupKey: Copy + Send + Sync + 'static {
     /// Whether `MergeTable<Self>` should store a side `hashes: Vec<u64>` array
     /// for hash-guarded key equality checks.
     ///
@@ -81,6 +81,7 @@ pub(crate) trait GroupKey: Copy + Send + Sync + 'static {
     fn eq_key(self, other: Self, store: &StrStore<'_>) -> bool;
 
     /// Tags any ingest local arena reference inside `self` with `worker_idx`.
+    #[must_use]
     fn tag_arena_id(self, worker_idx: u16) -> Self;
 
     /// Masks off any inline aggregate payload bits packed into the unused high
@@ -89,6 +90,7 @@ pub(crate) trait GroupKey: Copy + Send + Sync + 'static {
     /// Identity for all key types except `u128` when inline payload packing is
     /// active (`key_mask != u128::MAX`).
     #[inline]
+    #[must_use]
     fn mask_key(self, _key_mask: u128) -> Self {
         self
     }
@@ -99,6 +101,20 @@ pub(crate) trait GroupKey: Copy + Send + Sync + 'static {
     fn as_u128_raw(self) -> u128 {
         0
     }
+
+    /// Writes this key in fixed-width little-endian binary form to a spill run.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any I/O error returned by `out`.
+    fn write_spill_bytes(self, out: &mut impl std::io::Write) -> std::io::Result<()>;
+
+    /// Reads one key in fixed-width little-endian binary form from a spill run.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any I/O error returned by `inp`.
+    fn read_spill_bytes(inp: &mut impl std::io::Read) -> std::io::Result<Self>;
 
     /// Decodes any compressed `OnPair` [`GermanStr`] inside `self` to canonical
     /// UTF-8 in `arena` (tagged with `arena_id`) and recomputes its 64-bit hash.
@@ -162,6 +178,14 @@ impl GroupKey for () {
     }
     #[inline]
     fn tag_arena_id(self, _worker_idx: u16) -> Self {}
+    #[inline]
+    fn write_spill_bytes(self, _out: &mut impl std::io::Write) -> std::io::Result<()> {
+        Ok(())
+    }
+    #[inline]
+    fn read_spill_bytes(_inp: &mut impl std::io::Read) -> std::io::Result<Self> {
+        Ok(())
+    }
 }
 
 impl GroupKey for u32 {
@@ -179,6 +203,16 @@ impl GroupKey for u32 {
     fn tag_arena_id(self, _worker_idx: u16) -> Self {
         self
     }
+    #[inline]
+    fn write_spill_bytes(self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        out.write_all(&self.to_le_bytes())
+    }
+    #[inline]
+    fn read_spill_bytes(inp: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let mut buf = [0u8; 4];
+        inp.read_exact(&mut buf)?;
+        Ok(Self::from_le_bytes(buf))
+    }
 }
 
 impl GroupKey for u64 {
@@ -195,6 +229,16 @@ impl GroupKey for u64 {
     #[inline]
     fn tag_arena_id(self, _worker_idx: u16) -> Self {
         self
+    }
+    #[inline]
+    fn write_spill_bytes(self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        out.write_all(&self.to_le_bytes())
+    }
+    #[inline]
+    fn read_spill_bytes(inp: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let mut buf = [0u8; 8];
+        inp.read_exact(&mut buf)?;
+        Ok(Self::from_le_bytes(buf))
     }
 }
 
@@ -220,6 +264,16 @@ impl GroupKey for u128 {
     #[inline]
     fn as_u128_raw(self) -> u128 {
         self
+    }
+    #[inline]
+    fn write_spill_bytes(self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        out.write_all(&self.to_le_bytes())
+    }
+    #[inline]
+    fn read_spill_bytes(inp: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let mut buf = [0u8; 16];
+        inp.read_exact(&mut buf)?;
+        Ok(Self::from_le_bytes(buf))
     }
 }
 
@@ -260,6 +314,25 @@ impl GroupKey for HashedGermanStr {
         let (new_v, changed) =
             redecode_hashed_german_str(self, store, decoder, arena, arena_id, hasher)?;
         Ok((new_v, new_v.hash, changed))
+    }
+    #[inline]
+    fn write_spill_bytes(self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        let (lo, hi) = self.str.to_u64_pair();
+        out.write_all(&lo.to_le_bytes())?;
+        out.write_all(&hi.to_le_bytes())?;
+        out.write_all(&self.hash.to_le_bytes())
+    }
+    #[inline]
+    fn read_spill_bytes(inp: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let mut buf = [0u8; 24];
+        inp.read_exact(&mut buf)?;
+        let lo = u64::from_le_bytes(buf[0..8].try_into().expect("8 bytes"));
+        let hi = u64::from_le_bytes(buf[8..16].try_into().expect("8 bytes"));
+        let hash = u64::from_le_bytes(buf[16..24].try_into().expect("8 bytes"));
+        Ok(Self {
+            str: GermanStr::from_u64_pair(lo, hi),
+            hash,
+        })
     }
 }
 
@@ -362,6 +435,26 @@ impl GroupKey for CompactFixed64StrKey {
         let h = mix_u64(self.fixed) ^ new_str_hash.rotate_left(17);
         Ok((Self::new(self.fixed, new_gs, new_str_hash), h, true))
     }
+
+    #[inline]
+    fn write_spill_bytes(self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        let (lo, hi) = self.str.to_u64_pair();
+        out.write_all(&self.fixed.to_le_bytes())?;
+        out.write_all(&self.str_hash.to_le_bytes())?;
+        out.write_all(&lo.to_le_bytes())?;
+        out.write_all(&hi.to_le_bytes())
+    }
+
+    #[inline]
+    fn read_spill_bytes(inp: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let mut buf = [0u8; 32];
+        inp.read_exact(&mut buf)?;
+        let fixed = u64::from_le_bytes(buf[0..8].try_into().expect("8 bytes"));
+        let str_hash = u64::from_le_bytes(buf[8..16].try_into().expect("8 bytes"));
+        let lo = u64::from_le_bytes(buf[16..24].try_into().expect("8 bytes"));
+        let hi = u64::from_le_bytes(buf[24..32].try_into().expect("8 bytes"));
+        Ok(Self::new(fixed, GermanStr::from_u64_pair(lo, hi), str_hash))
+    }
 }
 
 impl GroupKey for (u128, HashedGermanStr) {
@@ -422,6 +515,21 @@ impl GroupKey for (u128, HashedGermanStr) {
             h,
             true,
         ))
+    }
+
+    #[inline]
+    fn write_spill_bytes(self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        out.write_all(&self.0.to_le_bytes())?;
+        self.1.write_spill_bytes(out)
+    }
+
+    #[inline]
+    fn read_spill_bytes(inp: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let mut buf = [0u8; 16];
+        inp.read_exact(&mut buf)?;
+        let lo128 = u128::from_le_bytes(buf);
+        let s = HashedGermanStr::read_spill_bytes(inp)?;
+        Ok((lo128, s))
     }
 }
 

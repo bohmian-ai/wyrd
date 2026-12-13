@@ -280,7 +280,7 @@ fn pending_dict_pre_agg_admits_large_compacted_sorted_flat_dict_with_exact_parit
             .expect("flush direct-compacted pre-agg");
     }
     drop(pending);
-    let finished = wks.finish(0, &aggs);
+    let finished = wks.finish(0, &aggs).expect("finish");
 
     let store = StrStore::single(&local_dicts, arena.as_slice());
     let mut actual: BTreeMap<String, (u64, f64, String)> = BTreeMap::new();
@@ -786,7 +786,7 @@ fn pending_dict_pre_agg_fallback_compacted_to_direct_compacted_exact_parity() {
             .expect("final flush");
     }
     drop(pending);
-    let finished = wks.finish(0, &aggs);
+    let finished = wks.finish(0, &aggs).expect("finish");
 
     let store = StrStore::single(&local_dicts, arena.as_slice());
     let mut actual: BTreeMap<Option<String>, RefAgg> = BTreeMap::new();
@@ -1858,14 +1858,17 @@ fn detect_native_kernel_checks_builtin_udf_identity_and_lossless_casts() {
 }
 
 /// Verifies `PartitionScatter<(u128, HashedGermanStr)>` recycles large
-/// (`>= 4 KiB`) key buffers through `oracle_region_depot()` on drop/checkout.
+/// (`>= 4 KiB`) key buffers through its pool-backed [`RegionDepot`] on drop/checkout.
 #[test]
 fn composite_scatter_buffers_recycle_through_region_depot() {
     use super::german_str::HashedGermanStr;
     use super::partitions::PartitionScatter;
     use crate::oracle::hash_partition::PartitionPlan;
+    use crate::oracle::memory::RegionDepot;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
-    let depot = crate::oracle::memory::oracle_region_depot();
+    let raw_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let (depot, _pool) = RegionDepot::for_pool(raw_pool);
     let spec = ScatterSpec::build(&[]);
     let template = PartitionScatter::<(u128, HashedGermanStr)>::new(&spec);
     let block_cap =
@@ -1873,15 +1876,25 @@ fn composite_scatter_buffers_recycle_through_region_depot() {
             PartitionScatter::<(u128, HashedGermanStr)>::row_width_bytes(&template, false),
         );
 
-    let first = PartitionScatter::with_capacity_like(&template, block_cap, false);
+    let first = PartitionScatter::with_capacity_like_in(
+        &template,
+        block_cap,
+        false,
+        Some(Arc::clone(&depot)),
+    );
     assert!(first.keys.capacity() >= block_cap);
     drop(first);
 
     let takes_before = depot.takes();
-    let second = PartitionScatter::with_capacity_like(&template, block_cap, false);
+    let second = PartitionScatter::with_capacity_like_in(
+        &template,
+        block_cap,
+        false,
+        Some(Arc::clone(&depot)),
+    );
     assert!(
         depot.takes() > takes_before,
-        "expected second composite PartitionScatter checkout to hit oracle_region_depot"
+        "expected second composite PartitionScatter checkout to hit pool-backed RegionDepot"
     );
     drop(second);
 }

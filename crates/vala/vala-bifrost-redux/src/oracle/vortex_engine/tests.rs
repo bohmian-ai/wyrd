@@ -40,7 +40,7 @@ use super::agg_state::{AccSlot, AggKind, ScatterColKind, ScatterSpec, TypedScatt
 use super::german_str::{
     BYTE_HASHER_SEED, GermanStr, SharedBorrowedDictRegistry, StrArena, StrStore,
 };
-use super::ingest::{INGEST_L2_MAX_ENTRIES, SegmentScratchBufs, WorkerState};
+use super::ingest::{SegmentScratchBufs, WorkerState};
 use super::key_layout::KeyLayout;
 use super::vector::{DictValuesCache, WorkerScratch, peel_scan_batch};
 use super::{VortexAggregateExec, fuse_vortex_plans};
@@ -651,7 +651,6 @@ async fn high_cardinality_l2_overflow_and_adaptive_merge_sub_buckets_parity() {
         ],
     )
     .expect("batch");
-    const { assert!(22_000 > INGEST_L2_MAX_ENTRIES) };
     let ctx = setup_vortex_table(&[batch], 2, None).await;
 
     // Narrow (0 scatter cols: COUNT(*))

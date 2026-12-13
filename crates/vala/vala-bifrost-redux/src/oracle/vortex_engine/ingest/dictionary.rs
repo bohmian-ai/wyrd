@@ -2355,6 +2355,7 @@ impl RedecodeCtx<'_, '_> {
                         .iter()
                         .map(TypedScatterCol::new_empty_like)
                         .collect(),
+                    depot: sp.depot.clone(),
                 });
                 tracked.reserve_list(&mut dest.keys, 1)?;
                 dest.keys.push(new_k);

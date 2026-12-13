@@ -169,7 +169,7 @@ pub(crate) enum AggregateOutputMode {
 
 /// Supported orthogonal aggregate operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum AggKind {
+pub enum AggKind {
     /// `COUNT(*)` or `COUNT(1)`.
     CountStar,
     /// `COUNT(col)` (counts non-null values of any column type).
@@ -873,11 +873,11 @@ impl PreResolvedDictAgg {
 /// - `Min` / `Max` (float): `lo = val.to_bits()`, `hi = has_val as u64`.
 /// - `MinBytes` / `MaxBytes`: `(lo, hi) = GermanStr::to_u64_pair()` (`GermanStr::NULL` when empty).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct AccSlot {
+pub struct AccSlot {
     /// First 64-bit state word.
-    pub(crate) lo: u64,
+    pub lo: u64,
     /// Second 64-bit state word.
-    pub(crate) hi: u64,
+    pub hi: u64,
 }
 
 impl AccSlot {
@@ -895,7 +895,7 @@ impl AccSlot {
 
     /// Updates a `CountStar` slot by `delta`.
     #[inline]
-    pub(crate) fn add_count(&mut self, delta: u64) {
+    pub fn add_count(&mut self, delta: u64) {
         self.lo = self.lo.wrapping_add(delta);
     }
 
@@ -1844,7 +1844,7 @@ impl AccSlot {
 
     /// Adds signed integer `v` into a `SUM` slot.
     #[inline]
-    pub(crate) fn update_sum_i64(&mut self, v: i64) {
+    pub fn update_sum_i64(&mut self, v: i64) {
         if self.hi == 0 {
             self.lo = v.cast_unsigned();
             self.hi = 1;
@@ -2726,7 +2726,7 @@ impl InlinePayloadSpec {
 
 /// Deduplicated SoA scatter column descriptor shared by Phase 1 and Phase 2.
 #[derive(Debug, Clone)]
-pub(crate) struct ScatterSpec {
+pub struct ScatterSpec {
     /// Unique `(proj_col, ScatterColKind)` columns to scatter (`empty` for
     /// `COUNT(*)` or when [`Self::inline_payload`] packs all inputs into `u128`).
     pub(crate) cols: Vec<(usize, ScatterColKind)>,
@@ -2745,7 +2745,7 @@ impl ScatterSpec {
     /// scatter column already present for the same `proj_col`, and is upgraded
     /// in place if a subsequent aggregate needs the typed values of `proj_col`.
     #[must_use]
-    pub(crate) fn build(aggs: &[AggKind]) -> Self {
+    pub fn build(aggs: &[AggKind]) -> Self {
         let mut cols: Vec<(usize, ScatterColKind)> = Vec::new();
         let mut agg_to_col = Vec::with_capacity(aggs.len());
         for agg in aggs {
@@ -2941,6 +2941,13 @@ impl<T: Copy + Default> NullableVec<T> {
         }
     }
 
+    /// Constructs a [`NullableVec`] from prebuilt values and optional null bitmap.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn from_parts(values: Vec<T>, nulls: Option<NullBufferBuilder>) -> Self {
+        Self { values, nulls }
+    }
+
     /// Counts the actual value and Arrow bitmap capacities, including alignment slack.
     fn allocated_bytes(&self) -> usize {
         self.values.capacity() * size_of::<T>()
@@ -3065,6 +3072,234 @@ impl TypedScatterCol {
             ScatterColKind::U64 => Self::U64(NullableVec::new()),
             ScatterColKind::F64 => Self::F64(NullableVec::new()),
             ScatterColKind::Str => Self::Str(Vec::new()),
+        }
+    }
+
+    /// Returns the number of rows stored in this column.
+    #[inline]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Bool(v) => v.len(),
+            Self::I16(v) => v.values.len(),
+            Self::I32(v) => v.values.len(),
+            Self::I64(v) => v.values.len(),
+            Self::U64(v) => v.values.len(),
+            Self::F64(v) => v.values.len(),
+            Self::Str(v) => v.len(),
+        }
+    }
+
+    /// Serializes this column into a spill run stream.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any I/O error from `out`.
+    pub(crate) fn write_spill(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        fn write_nullable<T: Copy + Default>(
+            nv: &NullableVec<T>,
+            out: &mut impl std::io::Write,
+            mut write_elem: impl FnMut(T, &mut dyn std::io::Write) -> std::io::Result<()>,
+        ) -> std::io::Result<()> {
+            let len = u32::try_from(nv.values.len())
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "col len"))?;
+            out.write_all(&len.to_le_bytes())?;
+            let null_bytes = nv.nulls.as_ref().and_then(NullBufferBuilder::as_slice);
+            let has_nulls = u8::from(null_bytes.is_some());
+            out.write_all(&[has_nulls])?;
+            for &v in &nv.values {
+                write_elem(v, out)?;
+            }
+            if let Some(bytes) = null_bytes {
+                let blen = u32::try_from(bytes.len()).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "bitmap len")
+                })?;
+                out.write_all(&blen.to_le_bytes())?;
+                out.write_all(bytes)?;
+            }
+            Ok(())
+        }
+        match self {
+            Self::Bool(v) => {
+                out.write_all(&[0u8])?;
+                let len = u32::try_from(v.len())
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "len"))?;
+                out.write_all(&len.to_le_bytes())?;
+                out.write_all(v)
+            }
+            Self::I16(nv) => {
+                out.write_all(&[1u8])?;
+                write_nullable(nv, out, |v, w| w.write_all(&v.to_le_bytes()))
+            }
+            Self::I32(nv) => {
+                out.write_all(&[2u8])?;
+                write_nullable(nv, out, |v, w| w.write_all(&v.to_le_bytes()))
+            }
+            Self::I64(nv) => {
+                out.write_all(&[3u8])?;
+                write_nullable(nv, out, |v, w| w.write_all(&v.to_le_bytes()))
+            }
+            Self::U64(nv) => {
+                out.write_all(&[4u8])?;
+                write_nullable(nv, out, |v, w| w.write_all(&v.to_le_bytes()))
+            }
+            Self::F64(nv) => {
+                out.write_all(&[5u8])?;
+                write_nullable(nv, out, |v, w| w.write_all(&v.to_bits().to_le_bytes()))
+            }
+            Self::Str(v) => {
+                out.write_all(&[6u8])?;
+                let len = u32::try_from(v.len())
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "len"))?;
+                out.write_all(&len.to_le_bytes())?;
+                for &gs in v {
+                    let (lo, hi) = gs.to_u64_pair();
+                    out.write_all(&lo.to_le_bytes())?;
+                    out.write_all(&hi.to_le_bytes())?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Deserializes one column from a spill run stream while enforcing frame
+    /// payload bounds (`remaining`) and pre-admitting every heap buffer through
+    /// `admit` before allocation.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any I/O error, truncated/invalid frame length or bitmap
+    /// length, invalid tag, or memory-admission error.
+    pub(crate) fn read_spill(
+        inp: &mut impl std::io::Read,
+        remaining: &mut usize,
+        admit: &mut dyn FnMut(usize) -> datafusion::error::Result<()>,
+    ) -> datafusion::error::Result<Self> {
+        use datafusion::error::DataFusionError;
+
+        fn io_err(e: std::io::Error) -> DataFusionError {
+            DataFusionError::Execution(format!("vortex ingest spill I/O failed: {e}"))
+        }
+        fn take_wire(remaining: &mut usize, n: usize) -> datafusion::error::Result<()> {
+            if n > *remaining {
+                return Err(DataFusionError::Execution(
+                    "spill typed scatter column length exceeds frame payload".to_owned(),
+                ));
+            }
+            *remaining -= n;
+            Ok(())
+        }
+        fn read_u32(
+            inp: &mut impl std::io::Read,
+            remaining: &mut usize,
+        ) -> datafusion::error::Result<u32> {
+            take_wire(remaining, 4)?;
+            let mut b = [0u8; 4];
+            inp.read_exact(&mut b).map_err(io_err)?;
+            Ok(u32::from_le_bytes(b))
+        }
+        fn read_nullable<T: Copy + Default>(
+            inp: &mut impl std::io::Read,
+            remaining: &mut usize,
+            admit: &mut dyn FnMut(usize) -> datafusion::error::Result<()>,
+            mut read_elem: impl FnMut(&mut dyn std::io::Read) -> std::io::Result<T>,
+        ) -> datafusion::error::Result<NullableVec<T>> {
+            let len = read_u32(inp, remaining)? as usize;
+            take_wire(remaining, 1)?;
+            let mut has_nulls = [0u8; 1];
+            inp.read_exact(&mut has_nulls).map_err(io_err)?;
+            let elem_bytes = len.checked_mul(size_of::<T>()).ok_or_else(|| {
+                DataFusionError::Execution("spill column byte size overflow".to_owned())
+            })?;
+            take_wire(remaining, elem_bytes)?;
+            admit(elem_bytes)?;
+            let mut values = Vec::with_capacity(len);
+            for _ in 0..len {
+                values.push(read_elem(inp).map_err(io_err)?);
+            }
+            let nulls = if has_nulls[0] != 0 {
+                let blen = read_u32(inp, remaining)? as usize;
+                let needed_bytes = len.div_ceil(8);
+                if blen < needed_bytes {
+                    return Err(DataFusionError::Execution(
+                        "spill nullable bitmap truncated for column length".to_owned(),
+                    ));
+                }
+                take_wire(remaining, blen)?;
+                admit(blen.saturating_add(needed_bytes))?;
+                let mut raw = vec![0u8; blen];
+                inp.read_exact(&mut raw).map_err(io_err)?;
+                let mut nb = NullBufferBuilder::new(len);
+                for i in 0..len {
+                    let valid = (raw[i >> 3] & (1u8 << (i & 7))) != 0;
+                    nb.append(valid);
+                }
+                Some(nb)
+            } else {
+                None
+            };
+            Ok(NullableVec { values, nulls })
+        }
+        take_wire(remaining, 1)?;
+        let mut tag = [0u8; 1];
+        inp.read_exact(&mut tag).map_err(io_err)?;
+        match tag[0] {
+            0 => {
+                let len = read_u32(inp, remaining)? as usize;
+                take_wire(remaining, len)?;
+                admit(len)?;
+                let mut v = vec![0u8; len];
+                inp.read_exact(&mut v).map_err(io_err)?;
+                Ok(Self::Bool(v))
+            }
+            1 => Ok(Self::I16(read_nullable(inp, remaining, admit, |r| {
+                let mut b = [0u8; 2];
+                r.read_exact(&mut b)?;
+                Ok(i16::from_le_bytes(b))
+            })?)),
+            2 => Ok(Self::I32(read_nullable(inp, remaining, admit, |r| {
+                let mut b = [0u8; 4];
+                r.read_exact(&mut b)?;
+                Ok(i32::from_le_bytes(b))
+            })?)),
+            3 => Ok(Self::I64(read_nullable(inp, remaining, admit, |r| {
+                let mut b = [0u8; 8];
+                r.read_exact(&mut b)?;
+                Ok(i64::from_le_bytes(b))
+            })?)),
+            4 => Ok(Self::U64(read_nullable(inp, remaining, admit, |r| {
+                let mut b = [0u8; 8];
+                r.read_exact(&mut b)?;
+                Ok(u64::from_le_bytes(b))
+            })?)),
+            5 => Ok(Self::F64(read_nullable(inp, remaining, admit, |r| {
+                let mut b = [0u8; 8];
+                r.read_exact(&mut b)?;
+                Ok(f64::from_bits(u64::from_le_bytes(b)))
+            })?)),
+            6 => {
+                let len = read_u32(inp, remaining)? as usize;
+                let wire_bytes = len.checked_mul(16).ok_or_else(|| {
+                    DataFusionError::Execution("spill string column byte size overflow".to_owned())
+                })?;
+                take_wire(remaining, wire_bytes)?;
+                let heap_bytes = len.checked_mul(size_of::<GermanStr>()).ok_or_else(|| {
+                    DataFusionError::Execution("spill string column heap size overflow".to_owned())
+                })?;
+                admit(heap_bytes)?;
+                let mut v = Vec::with_capacity(len);
+                for _ in 0..len {
+                    let mut b = [0u8; 16];
+                    inp.read_exact(&mut b).map_err(io_err)?;
+                    let lo = u64::from_le_bytes(b[0..8].try_into().expect("8 bytes"));
+                    let hi = u64::from_le_bytes(b[8..16].try_into().expect("8 bytes"));
+                    v.push(GermanStr::from_u64_pair(lo, hi));
+                }
+                Ok(Self::Str(v))
+            }
+            _ => Err(DataFusionError::Execution(
+                "invalid TypedScatterCol spill tag".to_owned(),
+            )),
         }
     }
 

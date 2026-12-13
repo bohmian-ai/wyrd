@@ -19,16 +19,28 @@
 //!   (sized by [`crate::oracle::hash_partition::PartitionPlan`]) with
 //!   stream-freeing and end-to-end `MemoryPool` accounting across both stages.
 
+#[cfg(feature = "test-support")]
+pub mod agg_state;
+#[cfg(not(feature = "test-support"))]
 pub(crate) mod agg_state;
 pub mod dict_eval;
 pub mod german_str;
 pub(crate) mod having;
+#[cfg(feature = "test-support")]
+pub mod ingest;
+#[cfg(not(feature = "test-support"))]
 pub(crate) mod ingest;
+#[cfg(feature = "test-support")]
+pub mod key_layout;
+#[cfg(not(feature = "test-support"))]
 pub(crate) mod key_layout;
 pub(crate) mod memory;
 pub(crate) mod merge;
 pub mod morsel;
 pub(crate) mod output;
+#[cfg(feature = "test-support")]
+pub mod partitions;
+#[cfg(not(feature = "test-support"))]
 pub(crate) mod partitions;
 pub(crate) mod planner;
 #[cfg(test)]
@@ -425,9 +437,11 @@ impl VortexAggregateExec {
         let shared_eval = Arc::new(shared_eval_reg);
         super::vortex_scan::bind_source_attempt_context(
             &spec.vortex_source,
-            attempt_cancel,
+            attempt_cancel.clone(),
             Some(Arc::clone(pool)),
         );
+        let disk_manager = Arc::clone(&context.runtime_env().disk_manager);
+        let worker_est_groups = estimated_records / (worker_count.max(1) as u64);
         let vx_session = spec.vortex_source.vortex_session().clone();
 
         // Optional adaptive semi-join pilot for unordered LIMIT K.
@@ -505,8 +519,11 @@ impl VortexAggregateExec {
             }));
         }
 
-        let mut worker_reservations = IngestReservationPool::with_capacity(pool, worker_count)
-            .map_err(IngestError::from_df)?;
+        let (query_depot, query_pool) =
+            crate::oracle::memory::RegionDepot::for_pool(Arc::clone(pool));
+        let mut worker_reservations =
+            IngestReservationPool::with_capacity(&query_pool, worker_count)
+                .map_err(IngestError::from_df)?;
         // Spawn exactly `W` work-stealing workers (NO 32-task MPMC channel!).
         let mut handles = Vec::with_capacity(worker_count);
         for worker_idx in 0..worker_count {
@@ -518,7 +535,10 @@ impl VortexAggregateExec {
             let sdicts = Arc::clone(&shared_dicts);
             let seval = Arc::clone(&shared_eval);
             let locked_c = locked_keys.clone();
-            let pool_c = Arc::clone(pool);
+            let pool_c = Arc::clone(&query_pool);
+            let depot_c = Arc::clone(&query_depot);
+            let dm_c = Arc::clone(&disk_manager);
+            let cancel_c = attempt_cancel.clone();
             let sess = vx_session.clone();
             let files_opened_w = files_opened_metric.clone();
             let scans_built_w = scans_built_metric.clone();
@@ -532,15 +552,17 @@ impl VortexAggregateExec {
                     format!("VortexAggregateExec[p1:{worker_idx}]"),
                     &pool_c,
                 );
-                let mut state = WorkerState::new_with_plan(
+                let mut state = WorkerState::new_with_plan_and_depot(
                     &spec_w.layout,
                     &spec_w.aggs,
                     &spec_w.scatter_spec,
                     locked_c.map(|locked| (locked, &mut tracked)),
                     Some(&pool_c),
+                    Some(depot_c),
                     partition_plan,
                 )
-                .map_err(IngestError::from_df)?;
+                .map_err(IngestError::from_df)?
+                .with_spill_context(dm_c, cancel_c, worker_est_groups);
                 let mut dict_cache = DictValuesCache::new(&pool_c);
                 let mut eval_cache = DictEvalCache::default();
                 let mut local_dicts = sdicts.snapshot();
@@ -940,14 +962,17 @@ fn finish_into_parts<K: GroupKey>(
     state.flush_l2_to_parts(false);
     state.take_oom_err()?;
     let _directories = state.take_directory_reservation();
-    let finished = state.finish(worker_idx, aggs);
-    for (slot, (flushed, scattered)) in parts
+    let finished = state.finish(worker_idx, aggs)?;
+    let spill = finished.spill;
+    for (p, (slot, (flushed, scattered))) in parts
         .iter_mut()
         .zip(finished.flushed.into_iter().zip(finished.scattered))
+        .enumerate()
     {
+        let has_spill = spill.as_ref().is_some_and(|s| s.has_partition(p));
         let backing = flushed.capacity() * size_of::<partitions::FlushedPart<K>>()
             + scattered.capacity() * size_of::<partitions::PartitionScatter<K>>();
-        if backing == 0 {
+        if backing == 0 && !has_spill {
             continue;
         }
         let dst = slot
@@ -955,12 +980,18 @@ fn finish_into_parts<K: GroupKey>(
             .expect("exclusive slot")
             .as_mut()
             .expect("assembled input");
-        charge.reserve_list(&mut dst.flushed, flushed.len())?;
-        charge.reserve_list(&mut dst.scattered, scattered.len())?;
-        dst.flushed.extend(flushed);
-        dst.scattered.extend(scattered);
-        // Replay and scatter can fund the same list. Both credits now live in ingest.
-        ingest.release(backing);
+        if backing > 0 {
+            charge.reserve_list(&mut dst.flushed, flushed.len())?;
+            charge.reserve_list(&mut dst.scattered, scattered.len())?;
+            dst.flushed.extend(flushed);
+            dst.scattered.extend(scattered);
+            // Replay and scatter can fund the same list. Both credits now live in ingest.
+            ingest.release(backing);
+        }
+        if has_spill && let Some(run) = spill.as_ref() {
+            charge.reserve_list(&mut dst.spills, 1)?;
+            dst.spills.push(Arc::clone(run));
+        }
     }
     if let Some(w_null_accs) = finished.null_acc {
         let part = parts[0]

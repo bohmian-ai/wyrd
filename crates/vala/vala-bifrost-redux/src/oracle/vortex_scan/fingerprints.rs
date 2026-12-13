@@ -355,7 +355,7 @@ impl Drop for PendingRestartBlockGuard<'_> {
 /// query-execution [`MemoryReservation`] kept alive until the last borrower
 /// drops.
 #[derive(Debug)]
-pub(crate) struct CachedFrontCodedFingerprintsEntry {
+pub struct CachedFrontCodedFingerprintsEntry {
     /// Compact 16-byte-per-code 128-bit fingerprint table shared zero-copy
     /// across warm cross-query hits.
     pub(crate) table: Arc<DictFingerprintTable>,

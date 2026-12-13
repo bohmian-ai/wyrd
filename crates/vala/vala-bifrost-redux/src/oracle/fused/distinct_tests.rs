@@ -5166,6 +5166,7 @@ async fn skew_heavy_partition_forced_hash_collision_exactness() {
                 },
             ],
             num_riders: 2,
+            depot: None,
         });
         part_riders[0].push(RiderChunk {
             keys: vec![Int64GroupKey(Some(229))],
@@ -5177,6 +5178,7 @@ async fn skew_heavy_partition_forced_hash_collision_exactness() {
                 },
             ],
             num_riders: 2,
+            depot: None,
         });
 
         // Partitions 1..=16 (small): 4 small groups per partition (64 small groups total).
@@ -5202,6 +5204,7 @@ async fn skew_heavy_partition_forced_hash_collision_exactness() {
                 keys,
                 riders,
                 num_riders: 2,
+                depot: None,
             });
         }
 
@@ -10779,7 +10782,7 @@ async fn runtime_partition_distinct_owner_fold_100m_rows() {
             .expect("bounded dictionary top one");
             assert_eq!(
                 diag.dict_grant_bytes.load(Ordering::Relaxed),
-                available & !7
+                available & !(crate::oracle::memory::REGION_MIN - 1)
             );
             assert!(diag.dict_top_k_leaves.load(Ordering::Relaxed) > 1);
             assert_eq!(result.0.len(), 1);

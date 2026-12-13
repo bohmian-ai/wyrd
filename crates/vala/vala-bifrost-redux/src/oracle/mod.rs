@@ -66,6 +66,7 @@ pub mod dispatcher;
 mod distinct_riders_tests;
 pub(crate) mod exec;
 pub(crate) mod fused;
+pub(crate) mod hash_partition;
 
 /// Test-only observation of the column closure each Iceberg physical scan is
 /// built with.

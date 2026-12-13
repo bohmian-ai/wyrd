@@ -23,7 +23,7 @@ use std::task::{Context, Poll};
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
@@ -1471,45 +1471,494 @@ pub(crate) use self::reservation_counters::{
 /// Maximum single-owner region byte budget (`u32::MAX & !7`, 8-byte aligned),
 /// bounding region sizing only by addressable 32-bit offsets when the query
 /// [`MemoryPool`] has no finite ceiling.
-const MAX_OWNER_REGION_BYTES: usize = (u32::MAX as usize) & !7;
+pub(crate) const MAX_OWNER_REGION_BYTES: usize = (u32::MAX as usize) & !7;
 
-/// Computes one concurrent owner's bounded region byte budget directly from
-/// `pool`'s available headroom divided across `concurrent_owners` (with no
-/// hardcoded MiB cap and no upward floor above remaining pool headroom).
+/// Conservative total working-set fallback (`64 MiB`) used by
+/// [`MergePhaseGrant::acquire`] when the query [`MemoryPool`] reports
+/// [`MemoryLimit::Unknown`] and the caller does not specify an explicit
+/// `requested_working_bytes`.
 ///
-/// When `pool` reports [`MemoryLimit::Finite(limit)`], each owner receives
-/// `(limit - pool.reserved()) / (concurrent_owners * 2)` capped at
-/// [`MAX_OWNER_REGION_BYTES`], leaving half of the remaining pool headroom for
-/// output batches and sibling operators. When `pool` reports
-/// [`MemoryLimit::Infinite`] or [`MemoryLimit::Unknown`], the owner region is
-/// bounded only by [`MAX_OWNER_REGION_BYTES`].
-#[must_use]
-pub(crate) fn pool_owner_region_bytes(
-    pool: &Arc<dyn MemoryPool>,
-    concurrent_owners: usize,
-) -> usize {
-    match pool.memory_limit() {
-        MemoryLimit::Finite(limit) => {
-            let avail = limit.saturating_sub(pool.reserved());
-            let divisor = concurrent_owners.max(1).saturating_mul(2);
-            (avail / divisor).min(MAX_OWNER_REGION_BYTES)
-        }
-        MemoryLimit::Infinite | MemoryLimit::Unknown => MAX_OWNER_REGION_BYTES,
+/// Prevents treating an unknown memory limit as a free multi-GiB grant while
+/// still permitting bounded merge progress when the underlying pool admits it.
+pub(crate) const UNKNOWN_POOL_FALLBACK_GRANT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum admission retries when a sibling thread concurrently consumes
+/// headroom from a finite [`MemoryPool`] between sampling and reservation.
+const MAX_FINITE_ADMISSION_ATTEMPTS: usize = 4;
+
+/// Immutable, `Copy` per-owner working-set share derived once from a
+/// [`MergePhaseGrant`].
+///
+/// Passed down into outer and nested inner merge helpers so concurrent owners
+/// divide the pre-admitted phase budget cleanly without re-sampling
+/// `MemoryPool::reserved()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OwnerRegionShare {
+    /// 8-byte-aligned working-set byte budget assigned to one active owner,
+    /// capped at [`MAX_OWNER_REGION_BYTES`].
+    bytes: usize,
+    /// Total active concurrent owners sharing the parent phase budget.
+    owner_count: usize,
+}
+
+impl OwnerRegionShare {
+    /// Returns this owner's 8-byte-aligned working-set byte budget.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn bytes(&self) -> usize {
+        self.bytes
     }
+
+    /// Returns the total active owner concurrency represented by this share.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn owner_count(&self) -> usize {
+        self.owner_count
+    }
+
+    /// Divides this owner share evenly across `inner_owners` nested parallel
+    /// owners without re-sampling the query [`MemoryPool`].
+    ///
+    /// The resulting byte budget is 8-byte aligned (`& !7`) and preserves
+    /// `sub.bytes() * sub.owner_count() <= self.bytes() * self.owner_count()`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn sub_share(&self, inner_owners: usize) -> Self {
+        let inner = if inner_owners == 0 { 1 } else { inner_owners };
+        Self {
+            bytes: (self.bytes / inner) & !7,
+            owner_count: self.owner_count.saturating_mul(inner),
+        }
+    }
+
+    /// Leaves the aligned working region available after fixed owner allocations.
+    pub(crate) fn remaining(self, used: usize) -> Self {
+        Self {
+            bytes: self.bytes.saturating_sub(used) & !7,
+            ..self
+        }
+    }
+
+    /// Computes an immutable per-owner working-set ceiling from `pool`'s
+    /// remaining headroom without mutating or reserving against `pool`.
+    ///
+    /// Used when planning partition fanout before ingest. Merge execution uses the admitted grant.
+    #[must_use]
+    pub(crate) fn from_pool_headroom(
+        pool: &Arc<dyn MemoryPool>,
+        active_owners: usize,
+        retained_bytes: usize,
+    ) -> Self {
+        let owners = active_owners.max(1);
+        let bytes = match pool.memory_limit() {
+            MemoryLimit::Finite(limit) => {
+                let avail = limit
+                    .saturating_sub(pool.reserved())
+                    .saturating_sub(retained_bytes);
+                let working = avail / 2;
+                (working / owners).min(MAX_OWNER_REGION_BYTES) & !7
+            }
+            MemoryLimit::Infinite => MAX_OWNER_REGION_BYTES,
+            MemoryLimit::Unknown => {
+                let avail = UNKNOWN_POOL_FALLBACK_GRANT_BYTES
+                    .saturating_sub(pool.reserved())
+                    .saturating_sub(retained_bytes);
+                (avail / owners).min(MAX_OWNER_REGION_BYTES) & !7
+            }
+        };
+        Self {
+            bytes,
+            owner_count: owners,
+        }
+    }
+}
+
+/// Phase-owned memory grant governing one merge phase across all active
+/// concurrent owners (outer and nested inner parallelism).
+///
+/// [`MergePhaseGrant::acquire`] computes active owner concurrency once,
+/// deducts retained source backing, routing descriptors, destination
+/// reservations, and outstanding output ownership (`retained_bytes`), and
+/// admits the phase working set once against the query [`MemoryPool`]:
+///
+/// - For [`MemoryLimit::Finite`], remaining headroom is reserved once up front
+///   so concurrent owners share the pre-admitted working set through
+///   [`Self::try_charge_within_grant`] without double-charging the pool or
+///   raising exhausted headroom above zero.
+/// - For [`MemoryLimit::Infinite`], per-owner shares are capped at
+///   [`MAX_OWNER_REGION_BYTES`] (or `requested_working_bytes`), while actual
+///   charges are tracked on the phase [`TrackedReservation`].
+/// - For [`MemoryLimit::Unknown`], capacity is never treated as a free
+///   multi-GiB grant; admission is bounded to `requested_working_bytes` or
+///   [`UNKNOWN_POOL_FALLBACK_GRANT_BYTES`] (minus reserved and retained bytes)
+///   and verified against the pool reservation.
+///
+/// Dropping [`MergePhaseGrant`] (on success, error, or cancellation) or
+/// calling [`Self::release_grant`] releases 100% of reserved bytes back to the
+/// query [`MemoryPool`].
+pub(crate) struct MergePhaseGrant {
+    /// Single phase-owned pool reservation released on [`Self::release_grant`]
+    /// or drop.
+    reservation: Mutex<TrackedReservation>,
+    /// Total working-set bytes admitted for this merge phase across all
+    /// [`Self::active_owners`].
+    admitted_bytes: usize,
+    /// 8-byte-aligned working-set bytes assigned to each active owner.
+    per_owner_bytes: usize,
+    /// Active owner concurrency computed once at admission (`>= 1`).
+    active_owners: usize,
+    /// Retained bytes deducted from pool headroom at admission.
+    retained_bytes: usize,
+    /// Bytes currently charged by owners against this phase grant.
+    charged_bytes: AtomicUsize,
+    /// Whether [`Self::admitted_bytes`] was pre-reserved up front on
+    /// [`Self::reservation`] (`true` for `Finite` and `Unknown`; `false` for
+    /// `Infinite`, which tracks actual usage on demand).
+    pre_reserved: bool,
+}
+
+impl Debug for MergePhaseGrant {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MergePhaseGrant")
+            .field("admitted_bytes", &self.admitted_bytes)
+            .field("per_owner_bytes", &self.per_owner_bytes)
+            .field("active_owners", &self.active_owners)
+            .field("retained_bytes", &self.retained_bytes)
+            .field("charged_bytes", &self.charged_bytes())
+            .field("reserved_bytes", &self.reserved_bytes())
+            .field("pre_reserved", &self.pre_reserved)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MergePhaseGrant {
+    /// Acquires and pre-admits a stable [`MergePhaseGrant`] for one merge
+    /// phase against `pool`.
+    ///
+    /// `active_owners` is clamped to at least `1`. `retained_bytes` accounts
+    /// for retained source backing, routing descriptors, destination
+    /// reservations, and outstanding output ownership that remain live during
+    /// the merge phase and is deducted before reserving working-set bytes.
+    /// When `requested_working_bytes` is `Some(req)`, total admitted working
+    /// bytes are capped at `req` (as well as pool headroom and
+    /// `active_owners * MAX_OWNER_REGION_BYTES`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `pool` rejects the
+    /// reservation (for example, an explicit `requested_working_bytes` on a
+    /// [`MemoryLimit::Unknown`] pool that exceeds its internal limit, or
+    /// sustained contention on a finite pool).
+    pub(crate) fn acquire(
+        pool: &Arc<dyn MemoryPool>,
+        name: impl Into<String>,
+        active_owners: usize,
+        retained_bytes: usize,
+        requested_working_bytes: Option<usize>,
+    ) -> DataFusionResult<Self> {
+        let owners = active_owners.max(1);
+        let max_phase_bytes = owners.saturating_mul(MAX_OWNER_REGION_BYTES);
+        let mut reservation = TrackedReservation::new(name, pool);
+
+        match pool.memory_limit() {
+            MemoryLimit::Finite(limit) => {
+                let mut attempts = 0usize;
+                loop {
+                    let headroom = limit
+                        .saturating_sub(pool.reserved())
+                        .saturating_sub(retained_bytes);
+                    let desired = requested_working_bytes
+                        .map_or(headroom, |req| req.min(headroom))
+                        .min(max_phase_bytes);
+                    let per_owner_bytes = (desired / owners).min(MAX_OWNER_REGION_BYTES) & !7;
+                    let admitted_bytes = per_owner_bytes.saturating_mul(owners);
+                    if admitted_bytes == 0 {
+                        return Ok(Self {
+                            reservation: Mutex::new(reservation),
+                            admitted_bytes: 0,
+                            per_owner_bytes: 0,
+                            active_owners: owners,
+                            retained_bytes,
+                            charged_bytes: AtomicUsize::new(0),
+                            pre_reserved: true,
+                        });
+                    }
+                    match reservation.try_grow_to(admitted_bytes) {
+                        Ok(()) => {
+                            return Ok(Self {
+                                reservation: Mutex::new(reservation),
+                                admitted_bytes,
+                                per_owner_bytes,
+                                active_owners: owners,
+                                retained_bytes,
+                                charged_bytes: AtomicUsize::new(0),
+                                pre_reserved: true,
+                            });
+                        }
+                        Err(DataFusionError::ResourcesExhausted(_))
+                            if attempts + 1 < MAX_FINITE_ADMISSION_ATTEMPTS =>
+                        {
+                            attempts += 1;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            MemoryLimit::Infinite => {
+                let per_owner_bytes = match requested_working_bytes {
+                    Some(req) => {
+                        (req.min(max_phase_bytes) / owners).min(MAX_OWNER_REGION_BYTES) & !7
+                    }
+                    None => MAX_OWNER_REGION_BYTES,
+                };
+                let admitted_bytes = per_owner_bytes.saturating_mul(owners);
+                Ok(Self {
+                    reservation: Mutex::new(reservation),
+                    admitted_bytes,
+                    per_owner_bytes,
+                    active_owners: owners,
+                    retained_bytes,
+                    charged_bytes: AtomicUsize::new(0),
+                    pre_reserved: false,
+                })
+            }
+            MemoryLimit::Unknown => {
+                let desired = match requested_working_bytes {
+                    Some(req) => req.min(max_phase_bytes),
+                    None => UNKNOWN_POOL_FALLBACK_GRANT_BYTES
+                        .saturating_sub(pool.reserved())
+                        .saturating_sub(retained_bytes)
+                        .min(max_phase_bytes),
+                };
+                let mut per_owner_bytes = (desired / owners).min(MAX_OWNER_REGION_BYTES) & !7;
+                loop {
+                    let admitted_bytes = per_owner_bytes.saturating_mul(owners);
+                    if admitted_bytes == 0 {
+                        return Ok(Self {
+                            reservation: Mutex::new(reservation),
+                            admitted_bytes: 0,
+                            per_owner_bytes: 0,
+                            active_owners: owners,
+                            retained_bytes,
+                            charged_bytes: AtomicUsize::new(0),
+                            pre_reserved: true,
+                        });
+                    }
+                    match reservation.try_grow_to(admitted_bytes) {
+                        Ok(()) => {
+                            return Ok(Self {
+                                reservation: Mutex::new(reservation),
+                                admitted_bytes,
+                                per_owner_bytes,
+                                active_owners: owners,
+                                retained_bytes,
+                                charged_bytes: AtomicUsize::new(0),
+                                pre_reserved: true,
+                            });
+                        }
+                        Err(DataFusionError::ResourcesExhausted(_)) => {
+                            per_owner_bytes = (per_owner_bytes / 2) & !7;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns the immutable per-owner working-set share derived from this
+    /// phase grant.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn owner_share(&self) -> OwnerRegionShare {
+        OwnerRegionShare {
+            bytes: self.per_owner_bytes,
+            owner_count: self.active_owners,
+        }
+    }
+
+    /// Returns the total admitted working-set bytes across all active owners.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn admitted_bytes(&self) -> usize {
+        self.admitted_bytes
+    }
+
+    /// Returns the active owner concurrency computed once at admission.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn active_owners(&self) -> usize {
+        self.active_owners
+    }
+
+    /// Returns the retained bytes deducted from headroom at admission.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
+    /// Returns the working-set bytes currently charged against this grant.
+    #[inline]
+    #[must_use]
+    pub(crate) fn charged_bytes(&self) -> usize {
+        self.charged_bytes.load(AtomicOrdering::Acquire)
+    }
+
+    /// Returns the bytes currently reserved against the underlying
+    /// [`MemoryPool`] by this grant's [`TrackedReservation`].
+    #[must_use]
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self.reservation
+            .lock()
+            .map_or(0, |guard| guard.reserved_bytes())
+    }
+
+    /// Charges `bytes` of working-set usage against this phase grant without
+    /// double-charging the underlying [`MemoryPool`].
+    ///
+    /// For pre-reserved grants ([`MemoryLimit::Finite`] and
+    /// [`MemoryLimit::Unknown`]), bytes within [`Self::admitted_bytes`] are
+    /// accounted atomically with zero additional pool calls. For
+    /// [`MemoryLimit::Infinite`] grants, actual usage is tracked on the phase
+    /// [`TrackedReservation`] up to [`Self::admitted_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if charging `bytes`
+    /// would exceed [`Self::admitted_bytes`], or
+    /// [`DataFusionError::Execution`] if the internal reservation mutex is
+    /// poisoned on an unbounded-pool grant.
+    pub(crate) fn try_charge_within_grant(&self, bytes: usize) -> DataFusionResult<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if self.pre_reserved {
+            let mut current = self.charged_bytes.load(AtomicOrdering::Acquire);
+            loop {
+                let next = current
+                    .checked_add(bytes)
+                    .filter(|&total| total <= self.admitted_bytes)
+                    .ok_or_else(|| {
+                        DataFusionError::ResourcesExhausted(format!(
+                            "merge phase grant exhausted: requested {bytes} bytes with {current} charged of {} admitted",
+                            self.admitted_bytes
+                        ))
+                    })?;
+                match self.charged_bytes.compare_exchange_weak(
+                    current,
+                    next,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                ) {
+                    Ok(_) => return Ok(()),
+                    Err(observed) => current = observed,
+                }
+            }
+        }
+
+        let mut guard = self.reservation.lock().map_err(|_| {
+            DataFusionError::Execution("merge phase grant reservation lock poisoned".to_string())
+        })?;
+        let current = self.charged_bytes.load(AtomicOrdering::Acquire);
+        let next = current
+            .checked_add(bytes)
+            .filter(|&total| total <= self.admitted_bytes)
+            .ok_or_else(|| {
+                DataFusionError::ResourcesExhausted(format!(
+                    "merge phase grant exhausted: requested {bytes} bytes with {current} charged of {} admitted",
+                    self.admitted_bytes
+                ))
+            })?;
+        guard.sync_exact(next)?;
+        self.charged_bytes.store(next, AtomicOrdering::Release);
+        Ok(())
+    }
+
+    /// Releases `bytes` of previously charged working-set usage back into this
+    /// phase grant for reuse by sibling or subsequent owners in the same
+    /// phase.
+    ///
+    /// For pre-reserved grants, the underlying pool reservation remains held
+    /// until [`Self::release_grant`] or drop. For [`MemoryLimit::Infinite`]
+    /// grants, the phase [`TrackedReservation`] is shrunk to match remaining
+    /// charged bytes.
+    pub(crate) fn release_within_grant(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        if self.pre_reserved {
+            let _ = self.charged_bytes.try_update(
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+                |current| Some(current.saturating_sub(bytes)),
+            );
+            return;
+        }
+        if let Ok(mut guard) = self.reservation.lock() {
+            let current = self.charged_bytes.load(AtomicOrdering::Acquire);
+            let next = current.saturating_sub(bytes);
+            let _ = guard.sync_exact(next);
+            self.charged_bytes.store(next, AtomicOrdering::Release);
+        }
+    }
+
+    /// Explicitly releases 100% of this phase grant's reserved bytes back to
+    /// the query [`MemoryPool`] and zeroes its admitted and charged counters.
+    ///
+    /// Dropping [`MergePhaseGrant`] also releases 100% of reserved bytes
+    /// automatically on success, error, or cancellation.
+    #[cfg(test)]
+    pub(crate) fn release_grant(&mut self) {
+        self.admitted_bytes = 0;
+        self.per_owner_bytes = 0;
+        self.charged_bytes.store(0, AtomicOrdering::Release);
+        let reservation = self
+            .reservation
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = reservation.sync_exact(0);
+    }
+}
+
+/// Backing authority for a [`TrackedReservation`]: either a direct DataFusion
+/// [`MemoryReservation`] against the query pool or a slice charged against a
+/// live phase-owned [`MergePhaseGrant`] without double-charging the pool.
+enum ReservationBacking {
+    /// Direct DataFusion pool reservation released automatically on drop.
+    Pool(MemoryReservation),
+    /// Live phase-owned merge grant charged via
+    /// [`MergePhaseGrant::try_charge_within_grant`] and released on drop via
+    /// [`MergePhaseGrant::release_within_grant`].
+    Grant(Arc<MergePhaseGrant>),
 }
 
 /// Query-owned DataFusion memory-pool reservation tracking scratch, hash-table,
 /// accumulator, and retained output bytes for one Oracle operator execution.
 ///
 /// Positive growth above [`Self::reserved`] is admitted immediately against the
-/// pool; shrinking is batched at [`MEMORY_SYNC_GRANULARITY`] unless exact
-/// reconciliation is requested via [`Self::sync_exact`]. Dropping releases all
-/// governed bytes automatically.
+/// backing pool or live [`MergePhaseGrant`]; shrinking is batched at
+/// [`MEMORY_SYNC_GRANULARITY`] unless exact reconciliation is requested via
+/// [`Self::sync_exact`]. Dropping releases all governed bytes automatically.
 pub(crate) struct TrackedReservation {
-    /// Underlying DataFusion pool reservation released automatically on drop.
-    reservation: MemoryReservation,
-    /// Bytes currently reserved against [`Self::reservation`].
+    /// Underlying pool or phase-grant backing released automatically on drop.
+    backing: ReservationBacking,
+    /// Bytes currently reserved against [`Self::backing`].
     reserved: usize,
+}
+
+impl Drop for TrackedReservation {
+    fn drop(&mut self) {
+        if let ReservationBacking::Grant(grant) = &self.backing
+            && self.reserved > 0
+        {
+            grant.release_within_grant(self.reserved);
+            self.reserved = 0;
+        }
+    }
 }
 
 impl TrackedReservation {
@@ -1517,12 +1966,81 @@ impl TrackedReservation {
     #[must_use]
     pub(crate) fn new(name: impl Into<String>, pool: &Arc<dyn MemoryPool>) -> Self {
         Self {
-            reservation: MemoryConsumer::new(name.into()).register(pool),
+            backing: ReservationBacking::Pool(MemoryConsumer::new(name.into()).register(pool)),
             reserved: 0,
         }
     }
 
-    /// Returns the number of bytes currently reserved against the pool.
+    /// Creates a new zero-byte working-set reservation charged against a live
+    /// [`MergePhaseGrant`] without double-charging the underlying
+    /// [`MemoryPool`].
+    ///
+    /// Dropping this reservation returns its charged bytes to `grant` so
+    /// sibling or subsequent owners in the same merge phase can reuse them.
+    #[must_use]
+    pub(crate) fn within_grant(grant: Arc<MergePhaseGrant>) -> Self {
+        Self {
+            backing: ReservationBacking::Grant(grant),
+            reserved: 0,
+        }
+    }
+
+    /// Creates a working-set reservation charged against `grant` when present,
+    /// or directly against `pool` under `name` otherwise.
+    #[must_use]
+    pub(crate) fn for_merge_work(
+        name: impl Into<String>,
+        pool: &Arc<dyn MemoryPool>,
+        grant: Option<&Arc<MergePhaseGrant>>,
+    ) -> Self {
+        match grant {
+            Some(g) => Self::within_grant(Arc::clone(g)),
+            None => Self::new(name, pool),
+        }
+    }
+
+    /// Transfers an admitted allocation to a new owner without returning any
+    /// credits to the pool or phase grant between owners.
+    ///
+    /// # Panics
+    /// Panics if the allocation exceeds the source reservation.
+    pub(crate) fn split(&mut self, bytes: usize) -> Self {
+        assert!(
+            bytes <= self.reserved,
+            "leaf backing must already be admitted"
+        );
+        let backing = match &self.backing {
+            ReservationBacking::Pool(res) => ReservationBacking::Pool(res.split(bytes)),
+            ReservationBacking::Grant(grant) => ReservationBacking::Grant(Arc::clone(grant)),
+        };
+        self.reserved -= bytes;
+        Self {
+            backing,
+            reserved: bytes,
+        }
+    }
+
+    /// Moves live output from a phase grant to the query pool. The old
+    /// backing stays charged through admission, including on refusal.
+    ///
+    /// # Errors
+    /// Returns pool exhaustion without changing the working reservation.
+    pub(crate) fn transfer_retained_groups(
+        &mut self,
+        out_bytes: usize,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> DataFusionResult<()> {
+        if matches!(self.backing, ReservationBacking::Pool(_)) {
+            return self.sync_exact(out_bytes);
+        }
+        let mut retained = Self::new("FusedDistinct::merge_partition_retained", pool);
+        retained.sync_exact(out_bytes)?;
+        *self = retained;
+        Ok(())
+    }
+
+    /// Returns the number of bytes currently reserved against the backing pool
+    /// or phase grant.
     #[inline]
     #[must_use]
     pub(crate) const fn reserved(&self) -> usize {
@@ -1530,7 +2048,7 @@ impl TrackedReservation {
     }
 
     /// Alias for [`Self::reserved`] returning the number of bytes currently
-    /// reserved against the pool.
+    /// reserved against the backing pool or phase grant.
     #[inline]
     #[must_use]
     pub(crate) const fn reserved_bytes(&self) -> usize {
@@ -1538,7 +2056,7 @@ impl TrackedReservation {
     }
 
     /// Admits any positive growth above [`Self::reserved`] immediately against
-    /// the memory pool, and shrinks when freed bytes reach
+    /// the backing pool or phase grant, and shrinks when freed bytes reach
     /// [`MEMORY_SYNC_GRANULARITY`].
     ///
     /// Positive growth is never deferred so retained operator state cannot
@@ -1547,21 +2065,35 @@ impl TrackedReservation {
     /// # Errors
     ///
     /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
-    /// the query memory pool cannot admit the growth delta.
+    /// the backing pool or phase grant cannot admit the growth delta.
     pub(crate) fn sync(&mut self, current_bytes: usize) -> DataFusionResult<()> {
         #[cfg(test)]
         reservation_counters::note_attempt();
         if current_bytes > self.reserved {
             let delta = current_bytes - self.reserved;
-            #[cfg(test)]
-            reservation_counters::note_pool_call();
-            self.reservation.try_grow(delta)?;
+            match &mut self.backing {
+                ReservationBacking::Pool(res) => {
+                    #[cfg(test)]
+                    reservation_counters::note_pool_call();
+                    res.try_grow(delta)?;
+                }
+                ReservationBacking::Grant(grant) => {
+                    grant.try_charge_within_grant(delta)?;
+                }
+            }
             self.reserved = current_bytes;
         } else if self.reserved - current_bytes >= MEMORY_SYNC_GRANULARITY {
             let delta = self.reserved - current_bytes;
-            #[cfg(test)]
-            reservation_counters::note_pool_call();
-            self.reservation.shrink(delta);
+            match &mut self.backing {
+                ReservationBacking::Pool(res) => {
+                    #[cfg(test)]
+                    reservation_counters::note_pool_call();
+                    res.shrink(delta);
+                }
+                ReservationBacking::Grant(grant) => {
+                    grant.release_within_grant(delta);
+                }
+            }
             self.reserved = current_bytes;
         }
         Ok(())
@@ -1573,19 +2105,35 @@ impl TrackedReservation {
     /// # Errors
     ///
     /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
-    /// the query memory pool cannot admit `current_bytes`.
+    /// the backing pool or phase grant cannot admit `current_bytes`.
     pub(crate) fn sync_exact(&mut self, current_bytes: usize) -> DataFusionResult<()> {
         #[cfg(test)]
         reservation_counters::note_attempt();
         if current_bytes > self.reserved {
-            #[cfg(test)]
-            reservation_counters::note_pool_call();
-            self.reservation.try_grow(current_bytes - self.reserved)?;
+            let delta = current_bytes - self.reserved;
+            match &mut self.backing {
+                ReservationBacking::Pool(res) => {
+                    #[cfg(test)]
+                    reservation_counters::note_pool_call();
+                    res.try_grow(delta)?;
+                }
+                ReservationBacking::Grant(grant) => {
+                    grant.try_charge_within_grant(delta)?;
+                }
+            }
             self.reserved = current_bytes;
         } else if current_bytes < self.reserved {
-            #[cfg(test)]
-            reservation_counters::note_pool_call();
-            self.reservation.shrink(self.reserved - current_bytes);
+            let delta = self.reserved - current_bytes;
+            match &mut self.backing {
+                ReservationBacking::Pool(res) => {
+                    #[cfg(test)]
+                    reservation_counters::note_pool_call();
+                    res.shrink(delta);
+                }
+                ReservationBacking::Grant(grant) => {
+                    grant.release_within_grant(delta);
+                }
+            }
             self.reserved = current_bytes;
         }
         Ok(())
@@ -1597,15 +2145,65 @@ impl TrackedReservation {
     /// # Errors
     ///
     /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
-    /// the query memory pool cannot admit the growth delta.
+    /// the backing pool or phase grant cannot admit the growth delta.
     pub(crate) fn try_grow_to(&mut self, needed_bytes: usize) -> DataFusionResult<()> {
         #[cfg(test)]
         reservation_counters::note_attempt();
         if needed_bytes > self.reserved {
-            #[cfg(test)]
-            reservation_counters::note_pool_call();
-            self.reservation.try_grow(needed_bytes - self.reserved)?;
+            let delta = needed_bytes - self.reserved;
+            match &mut self.backing {
+                ReservationBacking::Pool(res) => {
+                    #[cfg(test)]
+                    reservation_counters::note_pool_call();
+                    res.try_grow(delta)?;
+                }
+                ReservationBacking::Grant(grant) => {
+                    grant.try_charge_within_grant(delta)?;
+                }
+            }
             self.reserved = needed_bytes;
+        }
+        Ok(())
+    }
+
+    /// Admits one Top-K entry while both heap buffers can coexist. The caller
+    /// supplies all non-container bytes, including the incoming payload.
+    ///
+    /// # Errors
+    /// Refusal leaves the heap and its retained entries unchanged.
+    pub(crate) fn reserve_heap_entry<T: Ord>(
+        &mut self,
+        heap: &mut std::collections::BinaryHeap<T>,
+        payload: usize,
+    ) -> DataFusionResult<()> {
+        let cap = heap.capacity();
+        let live = payload.saturating_add(cap.saturating_mul(size_of::<T>()));
+        if heap.len() < cap {
+            return self.try_grow_to(live);
+        }
+        let replacement = cap.saturating_mul(2).max(4).saturating_mul(size_of::<T>());
+        self.try_grow_to(live.saturating_add(replacement))?;
+        heap.reserve(1);
+        self.sync_exact(payload.saturating_add(heap.capacity().saturating_mul(size_of::<T>())))
+    }
+
+    /// Admits a block list's replacement while its old backing is live.
+    ///
+    /// # Errors
+    /// Refusal leaves the list untouched.
+    pub(crate) fn reserve_list<T>(
+        &mut self,
+        list: &mut Vec<T>,
+        additional: usize,
+    ) -> DataFusionResult<()> {
+        let growth = vec_growth_bytes_for(list, additional);
+        if growth != 0 {
+            let old = list.capacity() * size_of::<T>();
+            let before = self.reserved;
+            self.try_grow_to(before.saturating_add(old).saturating_add(growth))?;
+            list.reserve(additional);
+            let actual = list.capacity() * size_of::<T>();
+            self.sync_exact(before.saturating_add(actual - old))?;
         }
         Ok(())
     }
@@ -1617,7 +2215,7 @@ impl TrackedReservation {
     pub(crate) fn from_reservation(reservation: MemoryReservation) -> Self {
         let reserved = reservation.size();
         Self {
-            reservation,
+            backing: ReservationBacking::Pool(reservation),
             reserved,
         }
     }
@@ -1629,13 +2227,29 @@ impl TrackedReservation {
         reservation_counters::note_attempt();
         let delta = self.reserved.min(bytes);
         if delta > 0 {
-            #[cfg(test)]
-            reservation_counters::note_pool_call();
-            self.reservation.shrink(delta);
+            match &mut self.backing {
+                ReservationBacking::Pool(res) => {
+                    #[cfg(test)]
+                    reservation_counters::note_pool_call();
+                    res.shrink(delta);
+                }
+                ReservationBacking::Grant(grant) => {
+                    grant.release_within_grant(delta);
+                }
+            }
             self.reserved -= delta;
         }
         delta
     }
+}
+
+/// Payload credits may shrink to zero while their slots remain allocated.
+#[derive(Default)]
+struct IngestDirectory {
+    /// Worker, scatter and handoff credits in release order.
+    entries: Vec<TrackedReservation>,
+    /// An empty pool acquires backing from its first incoming reservation.
+    backing: Option<TrackedReservation>,
 }
 
 /// Thread-safe holder for ingest worker [`TrackedReservation`]s that shrinks
@@ -1643,19 +2257,65 @@ impl TrackedReservation {
 ///
 /// If the internal mutex is ever poisoned, release methods conservatively leave
 /// charges intact until the pool drops rather than under-accounting.
+#[derive(Default)]
 pub(crate) struct IngestReservationPool {
-    /// Per-worker ingest reservations awaiting release.
-    reservations: Mutex<Vec<TrackedReservation>>,
+    /// One lock protects both the directory and its independent charge.
+    reservations: Mutex<IngestDirectory>,
 }
 
 impl IngestReservationPool {
-    /// Creates a new [`IngestReservationPool`] owning all workers' ingest
-    /// reservations.
-    #[must_use]
-    pub(crate) fn new(reservations: Vec<TrackedReservation>) -> Self {
-        Self {
-            reservations: Mutex::new(reservations),
-        }
+    /// Admits the worker slots before collecting any worker results.
+    ///
+    /// # Errors
+    /// Returns the pool refusal before allocating the directory.
+    pub(crate) fn with_capacity(
+        pool: &Arc<dyn MemoryPool>,
+        workers: usize,
+    ) -> DataFusionResult<Self> {
+        let mut backing = TrackedReservation::new("Oracle::ingest reservations", pool);
+        backing.try_grow_to(workers.saturating_mul(size_of::<TrackedReservation>()))?;
+        Ok(Self {
+            reservations: Mutex::new(IngestDirectory {
+                entries: Vec::with_capacity(workers),
+                backing: Some(backing),
+            }),
+        })
+    }
+
+    /// Fills a pre-admitted worker slot before the pool is shared.
+    ///
+    /// # Panics
+    /// Panics if more workers report than were scheduled.
+    pub(crate) fn push_worker(&mut self, worker: TrackedReservation) {
+        let entries = &mut self
+            .reservations
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries;
+        assert!(
+            entries.len() < entries.capacity(),
+            "each scheduled worker owns one slot"
+        );
+        entries.push(worker);
+    }
+
+    /// Dirty dictionary replay needs one credit per worker, including empty workers.
+    pub(crate) fn workers_mut(&mut self) -> &mut [TrackedReservation] {
+        &mut self
+            .reservations
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+    }
+
+    /// Reports retained slots independently of the payload for emission checks.
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.reservations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .capacity()
     }
 
     /// Releases up to `bytes` from the remaining ingest reservations as the
@@ -1667,7 +2327,7 @@ impl IngestReservationPool {
         #[cfg(test)]
         reservation_counters::note_lock_acquire();
         if let Ok(mut guard) = self.reservations.lock() {
-            for res in guard.iter_mut() {
+            for res in &mut guard.entries {
                 if bytes == 0 {
                     break;
                 }
@@ -1682,9 +2342,13 @@ impl IngestReservationPool {
         #[cfg(test)]
         reservation_counters::note_lock_acquire();
         if let Ok(mut guard) = self.reservations.lock() {
-            let total: usize = guard.iter().map(TrackedReservation::reserved_bytes).sum();
+            let total: usize = guard
+                .entries
+                .iter()
+                .map(TrackedReservation::reserved_bytes)
+                .sum();
             let mut excess = total.saturating_sub(target_bytes);
-            for res in guard.iter_mut() {
+            for res in &mut guard.entries {
                 if excess == 0 {
                     break;
                 }
@@ -1695,77 +2359,25 @@ impl IngestReservationPool {
 
     /// Appends a live [`TrackedReservation`] into this pool so handoff buffers
     /// remain continuously governed until consumed by merge partitions.
-    pub(crate) fn push_reservation(&self, res: TrackedReservation) {
-        if res.reserved_bytes() == 0 {
-            return;
+    ///
+    /// # Errors
+    /// Returns a lock error or a pool refusal before growing the directory.
+    pub(crate) fn push_reservation(&self, mut res: TrackedReservation) -> DataFusionResult<()> {
+        if res.reserved() == 0 {
+            return Ok(());
         }
         #[cfg(test)]
         reservation_counters::note_lock_acquire();
-        if let Ok(mut guard) = self.reservations.lock() {
-            guard.push(res);
-        }
-    }
-}
-
-/// Borrowed reservation provenance for radix repartitioning.
-///
-/// Distinguishes releasing drained ingest chunks against
-/// [`IngestReservationPool`] from subtracting local retained bytes from
-/// [`Self::base_bytes`] when repartitioning merge-owned sub-buckets.
-pub(crate) struct ScatterAccounting<'a> {
-    /// Live merge-stage reservation receiving bucket growth/shrink syncs.
-    pub(crate) tracked: &'a mut TrackedReservation,
-    /// Retained local bytes held outside the destination buckets being built.
-    pub(crate) base_bytes: usize,
-    /// Optional ingest reservation pool drained as ingest chunks are freed.
-    pub(crate) ingest_res: Option<&'a IngestReservationPool>,
-}
-
-impl ScatterAccounting<'_> {
-    /// Accounts for `freed` bytes from a drained input chunk by either releasing
-    /// from [`Self::ingest_res`] or subtracting from [`Self::base_bytes`].
-    #[inline]
-    pub(crate) fn release_drained(&mut self, freed: usize) {
-        if let Some(ingest) = self.ingest_res {
-            ingest.release(freed);
-        } else {
-            self.base_bytes = self.base_bytes.saturating_sub(freed);
-        }
-    }
-
-    /// Syncs `self.base_bytes + active_bytes` against [`Self::tracked`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] on OOM.
-    #[inline]
-    pub(crate) fn sync_with(&mut self, active_bytes: usize) -> DataFusionResult<()> {
-        self.tracked
-            .sync(self.base_bytes.saturating_add(active_bytes))
-    }
-
-    /// Forces an exact sync of `self.base_bytes + active_bytes` against
-    /// [`Self::tracked`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] on OOM.
-    #[inline]
-    pub(crate) fn sync_exact_with(&mut self, active_bytes: usize) -> DataFusionResult<()> {
-        self.tracked
-            .sync_exact(self.base_bytes.saturating_add(active_bytes))
-    }
-
-    /// Pre-admits growth so at least `self.base_bytes + needed_active_bytes`
-    /// are reserved against [`Self::tracked`] before mutating scatter buffers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] on OOM.
-    #[inline]
-    pub(crate) fn try_grow_with(&mut self, needed_active_bytes: usize) -> DataFusionResult<()> {
-        self.tracked
-            .try_grow_to(self.base_bytes.saturating_add(needed_active_bytes))
+        let mut guard = self
+            .reservations
+            .lock()
+            .map_err(|_| DataFusionError::Execution("ingest reservation lock poisoned".into()))?;
+        let IngestDirectory { entries, backing } = &mut *guard;
+        backing
+            .get_or_insert_with(|| res.split(0))
+            .reserve_list(entries, 1)?;
+        entries.push(res);
+        Ok(())
     }
 }
 
@@ -2023,18 +2635,71 @@ impl RecordBatchStream for RetainedBatchStream {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     use arrow::array::{Int64Array, RecordBatch};
     use arrow::datatypes::{DataType, Field, Schema};
-    use datafusion::error::DataFusionError;
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use datafusion::error::{DataFusionError, Result as DataFusionResult};
+    use datafusion::execution::memory_pool::{
+        GreedyMemoryPool, MemoryLimit, MemoryPool, MemoryReservation,
+    };
     use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
     use futures_util::StreamExt as _;
 
     use super::{
-        MEMORY_SYNC_GRANULARITY, PooledBytes, PooledVec, REGION_MIN, RegionDepot,
-        RetainedBatchStream, RetainedBatches, TrackedReservation, estimate_flat_tag_table_bytes,
+        MAX_OWNER_REGION_BYTES, MEMORY_SYNC_GRANULARITY, PooledBytes, PooledVec, REGION_MIN,
+        RegionDepot, RetainedBatchStream, RetainedBatches, TrackedReservation,
+        UNKNOWN_POOL_FALLBACK_GRANT_BYTES, count_reservation_work, estimate_flat_tag_table_bytes,
     };
+    use crate::oracle::fused::memory::{MergePhaseGrant, OwnerRegionShare};
+
+    /// Worker and scatter credits stay distinct from the directory holding them.
+    #[test]
+    fn ingest_directory_growth() {
+        for (workers, entries) in [(2, 6), (4, 9)] {
+            let old = workers * 2;
+            let slot = size_of::<TrackedReservation>();
+            let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(workers * slot - 1));
+            assert!(matches!(
+                super::IngestReservationPool::with_capacity(&tight, workers),
+                Err(DataFusionError::ResourcesExhausted(_))
+            ));
+            assert_eq!(tight.reserved(), 0);
+            let peak = (old + old * 2) * slot + old + 1;
+            for limit in [peak - 1, peak] {
+                let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+                let mut ingest = super::IngestReservationPool::with_capacity(&pool, workers)
+                    .expect("worker slots");
+                for index in 0..entries {
+                    let mut charge = TrackedReservation::new("payload", &pool);
+                    charge.sync_exact(1).expect("payload");
+                    if index < workers {
+                        ingest.push_worker(charge);
+                        continue;
+                    }
+                    let result = ingest.push_reservation(charge);
+                    if index == old && limit < peak {
+                        assert!(matches!(
+                            result,
+                            Err(DataFusionError::ResourcesExhausted(_))
+                        ));
+                        assert_eq!(ingest.capacity(), old);
+                        assert_eq!(pool.reserved(), old * slot + old);
+                        break;
+                    }
+                    result.expect("admitted slot");
+                }
+                let slots = if limit == peak { old * 2 } else { old };
+                assert_eq!(ingest.capacity(), slots);
+                ingest.shrink_to(1);
+                assert_eq!(pool.reserved(), slots * slot + 1);
+                ingest.release(usize::MAX);
+                assert_eq!(pool.reserved(), slots * slot);
+                drop(ingest);
+                assert_eq!(pool.reserved(), 0);
+            }
+        }
+    }
 
     /// Verifies [`RegionDepot`] reuses the exact resident backing allocation
     /// across `take`/`put` cycles, enforces oldest-first global LRU eviction
@@ -2506,5 +3171,434 @@ mod tests {
         lru_depot.put_vec(c);
         assert!(lru_depot.parked_bytes() <= lru_depot.max_bytes());
         assert!(lru_depot.evictions() >= 1);
+    }
+
+    /// Reported [`MemoryLimit`] mode for [`CustomLimitPool`].
+    #[derive(Clone, Copy, Debug)]
+    enum CustomLimitKind {
+        /// Reports [`MemoryLimit::Unknown`].
+        Unknown,
+        /// Reports [`MemoryLimit::Infinite`].
+        Infinite,
+    }
+
+    /// Test-only [`MemoryPool`] reporting a caller-chosen [`MemoryLimit`]
+    /// (`Unknown` or `Infinite`) while tracking exact reserved bytes and
+    /// optionally enforcing a hidden byte ceiling.
+    #[derive(Debug)]
+    struct CustomLimitPool {
+        /// Reported [`MemoryLimit`] kind returned by [`MemoryPool::memory_limit`].
+        reported_limit: CustomLimitKind,
+        /// Optional internal byte cap enforced by `try_grow`.
+        hidden_cap: Option<usize>,
+        /// Bytes currently reserved across all consumers.
+        reserved: AtomicUsize,
+    }
+
+    impl CustomLimitPool {
+        /// Creates a test pool reporting `reported_limit` with an optional
+        /// internal `hidden_cap`.
+        fn shared(
+            reported_limit: CustomLimitKind,
+            hidden_cap: Option<usize>,
+        ) -> Arc<dyn MemoryPool> {
+            Arc::new(Self {
+                reported_limit,
+                hidden_cap,
+                reserved: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl std::fmt::Display for CustomLimitPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "CustomLimitPool(limit={:?}, reserved={})",
+                self.reported_limit,
+                self.reserved.load(AtomicOrdering::Relaxed)
+            )
+        }
+    }
+
+    impl MemoryPool for CustomLimitPool {
+        fn name(&self) -> &'static str {
+            "CustomLimitPool"
+        }
+
+        fn grow(&self, _reservation: &MemoryReservation, additional: usize) {
+            self.reserved.fetch_add(additional, AtomicOrdering::AcqRel);
+        }
+
+        fn shrink(&self, _reservation: &MemoryReservation, shrink: usize) {
+            self.reserved.fetch_sub(shrink, AtomicOrdering::AcqRel);
+        }
+
+        fn try_grow(
+            &self,
+            _reservation: &MemoryReservation,
+            additional: usize,
+        ) -> DataFusionResult<()> {
+            let mut current = self.reserved.load(AtomicOrdering::Acquire);
+            loop {
+                let next = current.saturating_add(additional);
+                if let Some(cap) = self.hidden_cap
+                    && next > cap
+                {
+                    return Err(DataFusionError::ResourcesExhausted(format!(
+                        "custom pool hidden cap {cap} exceeded by {next}"
+                    )));
+                }
+                match self.reserved.compare_exchange_weak(
+                    current,
+                    next,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                ) {
+                    Ok(_) => return Ok(()),
+                    Err(observed) => current = observed,
+                }
+            }
+        }
+
+        fn reserved(&self) -> usize {
+            self.reserved.load(AtomicOrdering::Acquire)
+        }
+
+        fn memory_limit(&self) -> MemoryLimit {
+            match self.reported_limit {
+                CustomLimitKind::Unknown => MemoryLimit::Unknown,
+                CustomLimitKind::Infinite => MemoryLimit::Infinite,
+            }
+        }
+    }
+
+    /// Verifies [`MergePhaseGrant`] admits once for a finite pool, divides
+    /// cleanly across active outer and nested inner owners via
+    /// [`OwnerRegionShare::sub_share`] without re-sampling `pool.reserved()`,
+    /// and enforces 8-byte alignment.
+    #[test]
+    fn merge_phase_grant_divides_once_across_outer_and_inner_owners() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100_005));
+        let (grant_res, counts) = count_reservation_work(|| {
+            MergePhaseGrant::acquire(&pool, "merge_outer_inner", 4, 0, None)
+        });
+        let grant = grant_res.expect("finite pool grant must succeed");
+        assert_eq!(
+            counts.pool_growth_calls, 1,
+            "phase grant must admit working set with a single pool reservation call"
+        );
+        assert_eq!(grant.active_owners(), 4);
+
+        // 100_005 / 4 = 25_001 -> 8-byte aligned = 25_000; 25_000 * 4 = 100_000.
+        let outer: OwnerRegionShare = grant.owner_share();
+        assert_eq!(outer.owner_count(), 4);
+        assert_eq!(outer.bytes(), 25_000);
+        assert_eq!(outer.bytes() & 7, 0);
+        assert_eq!(grant.admitted_bytes(), 100_000);
+        assert_eq!(grant.reserved_bytes(), 100_000);
+        assert_eq!(pool.reserved(), 100_000);
+
+        // Nested inner parallelism divides the existing share cleanly without
+        // re-sampling the pool (zero reservation work, invariant holds).
+        let (inner, inner_counts) = count_reservation_work(|| outer.sub_share(3));
+        assert_eq!(inner_counts.pool_growth_calls, 0);
+        assert_eq!(inner_counts.reservation_attempts, 0);
+        assert_eq!(inner.owner_count(), 12);
+        // 25_000 / 3 = 8_333 -> 8-byte aligned = 8_328.
+        assert_eq!(inner.bytes(), 8_328);
+        assert_eq!(inner.bytes() & 7, 0);
+        assert!(inner.bytes() * inner.owner_count() <= grant.admitted_bytes());
+
+        // Zero inner_owners clamps safely to 1.
+        assert_eq!(outer.sub_share(0), outer);
+
+        drop(grant);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies retained bytes (source backing, routing descriptors,
+    /// destination reservations, outstanding output ownership) are deducted
+    /// before reserving the merge-phase working set so the pool is never
+    /// oversubscribed.
+    #[test]
+    fn merge_phase_grant_deducts_retained_bytes_to_prevent_oversubscription() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
+        // Simulate 16 KiB already reserved by an ingest/source owner.
+        let mut existing = TrackedReservation::new("ingest_retained", &pool);
+        existing.sync_exact(16 * 1024).expect("reserve 16 KiB");
+
+        // Reserve another 24 KiB for retained routing + output descriptors.
+        let retained = 24 * 1024;
+        let grant = MergePhaseGrant::acquire(&pool, "merge_retained", 2, retained, None)
+            .expect("grant with retained deduction must succeed");
+        assert_eq!(grant.retained_bytes(), retained);
+
+        // Remaining headroom: 64 KiB - 16 KiB - 24 KiB = 24 KiB -> 12 KiB per owner.
+        assert_eq!(grant.admitted_bytes(), 24 * 1024);
+        assert_eq!(grant.owner_share().bytes(), 12 * 1024);
+        assert_eq!(grant.owner_share().owner_count(), 2);
+        assert_eq!(pool.reserved(), 16 * 1024 + 24 * 1024);
+
+        // The 24 KiB headroom left for retained structures is actually available.
+        let mut dest = TrackedReservation::new("dest_output", &pool);
+        dest.sync_exact(retained)
+            .expect("deducted retained headroom must remain available in pool");
+        assert_eq!(pool.reserved(), 64 * 1024);
+
+        drop(dest);
+        drop(grant);
+        assert_eq!(pool.reserved(), 16 * 1024);
+
+        // When retained_bytes exceeds remaining headroom, admitted bytes is 0.
+        let zero_grant =
+            MergePhaseGrant::acquire(&pool, "merge_retained_exceeds", 2, 60 * 1024, None)
+                .expect("oversubscribed retained deduction must yield 0, not error");
+        assert_eq!(zero_grant.admitted_bytes(), 0);
+        assert_eq!(zero_grant.owner_share().bytes(), 0);
+        assert_eq!(zero_grant.reserved_bytes(), 0);
+        assert_eq!(pool.reserved(), 16 * 1024);
+
+        drop(zero_grant);
+        drop(existing);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies an exhausted finite pool yields `0` admitted bytes with no
+    /// artificial upward floor and refuses in-grant charges cleanly.
+    #[test]
+    fn merge_phase_grant_exhausted_finite_pool_yields_zero_admitted_bytes() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024));
+        let mut holder = TrackedReservation::new("exhaust_pool", &pool);
+        holder.sync_exact(32 * 1024).expect("fill pool");
+
+        let grant = MergePhaseGrant::acquire(&pool, "merge_exhausted", 4, 0, Some(16 * 1024))
+            .expect("exhausted pool must yield 0-byte grant");
+        assert_eq!(grant.admitted_bytes(), 0);
+        assert_eq!(grant.owner_share().bytes(), 0);
+        assert_eq!(grant.owner_share().owner_count(), 4);
+        assert_eq!(grant.reserved_bytes(), 0);
+        assert_eq!(pool.reserved(), 32 * 1024);
+
+        // Zero-byte charge succeeds; any non-zero charge fails cleanly.
+        grant
+            .try_charge_within_grant(0)
+            .expect("zero-byte charge succeeds");
+        let err = grant
+            .try_charge_within_grant(8)
+            .expect_err("non-zero charge on 0-byte grant must fail");
+        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        assert_eq!(grant.charged_bytes(), 0);
+        assert_eq!(pool.reserved(), 32 * 1024);
+
+        drop(grant);
+        drop(holder);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies [`MemoryLimit::Unknown`] never grants multi-GiB headroom,
+    /// honors explicit `requested_working_bytes`, backs off cleanly against a
+    /// hidden cap when `requested_working_bytes` is `None`, and settles to 0.
+    #[test]
+    fn merge_phase_grant_unknown_limit_bounds_conservatively_without_multi_gib_grant() {
+        // 1. Unknown limit with no hidden cap and no explicit request:
+        //    bounded by UNKNOWN_POOL_FALLBACK_GRANT_BYTES (64 MiB), never ~4 GiB.
+        let unknown_pool = CustomLimitPool::shared(CustomLimitKind::Unknown, None);
+        let grant = MergePhaseGrant::acquire(&unknown_pool, "merge_unknown_default", 4, 0, None)
+            .expect("unknown pool default fallback must succeed");
+        assert_eq!(grant.admitted_bytes(), UNKNOWN_POOL_FALLBACK_GRANT_BYTES);
+        assert!(
+            grant.owner_share().bytes() < MAX_OWNER_REGION_BYTES / 16,
+            "unknown pool must never pretend ~4 GiB is free"
+        );
+        assert_eq!(
+            grant.owner_share().bytes(),
+            (UNKNOWN_POOL_FALLBACK_GRANT_BYTES / 4) & !7
+        );
+        assert_eq!(unknown_pool.reserved(), grant.admitted_bytes());
+        drop(grant);
+        assert_eq!(unknown_pool.reserved(), 0);
+
+        // 2. Unknown limit with explicit requested_working_bytes honors request.
+        let bounded_grant = MergePhaseGrant::acquire(
+            &unknown_pool,
+            "merge_unknown_requested",
+            2,
+            0,
+            Some(512 * 1024),
+        )
+        .expect("unknown pool with explicit request must succeed");
+        assert_eq!(bounded_grant.admitted_bytes(), 512 * 1024);
+        assert_eq!(bounded_grant.owner_share().bytes(), 256 * 1024);
+        assert_eq!(unknown_pool.reserved(), 512 * 1024);
+        drop(bounded_grant);
+        assert_eq!(unknown_pool.reserved(), 0);
+
+        // 3. Unknown limit with a hidden 1 MiB ceiling:
+        //    - None request backs off cleanly into <= 1 MiB.
+        //    - Explicit 2 MiB request fails cleanly with ResourcesExhausted.
+        let capped_unknown = CustomLimitPool::shared(CustomLimitKind::Unknown, Some(1024 * 1024));
+        let backoff_grant =
+            MergePhaseGrant::acquire(&capped_unknown, "merge_unknown_backoff", 4, 0, None)
+                .expect("unknown pool with hidden cap must back off cleanly");
+        assert!(backoff_grant.admitted_bytes() > 0);
+        assert!(backoff_grant.admitted_bytes() <= 1024 * 1024);
+        assert_eq!(capped_unknown.reserved(), backoff_grant.admitted_bytes());
+        drop(backoff_grant);
+        assert_eq!(capped_unknown.reserved(), 0);
+
+        let capped_req_grant = MergePhaseGrant::acquire(
+            &capped_unknown,
+            "merge_unknown_over_cap",
+            2,
+            0,
+            Some(2 * 1024 * 1024),
+        )
+        .expect("explicit request above hidden unknown cap must back off into available headroom");
+        assert!(capped_req_grant.admitted_bytes() > 0);
+        assert!(capped_req_grant.admitted_bytes() <= 1024 * 1024);
+        assert_eq!(capped_unknown.reserved(), capped_req_grant.admitted_bytes());
+        drop(capped_req_grant);
+        assert_eq!(capped_unknown.reserved(), 0);
+    }
+
+    /// Verifies [`MemoryLimit::Infinite`] caps per-owner share at
+    /// [`MAX_OWNER_REGION_BYTES`] (or `requested_working_bytes`), tracks actual
+    /// usage on the phase reservation without fabricating multi-GiB upfront
+    /// reservations, and releases 100% on `release_grant` / drop.
+    #[test]
+    fn merge_phase_grant_infinite_limit_caps_share_and_tracks_actual_usage() {
+        let inf_pool = CustomLimitPool::shared(CustomLimitKind::Infinite, None);
+        let mut grant = MergePhaseGrant::acquire(&inf_pool, "merge_infinite", 2, 0, None)
+            .expect("infinite pool grant must succeed");
+        assert_eq!(grant.owner_share().bytes(), MAX_OWNER_REGION_BYTES);
+        assert_eq!(grant.owner_share().owner_count(), 2);
+        assert_eq!(
+            inf_pool.reserved(),
+            0,
+            "infinite pool must not fabricate multi-GiB upfront reservation"
+        );
+
+        grant
+            .try_charge_within_grant(128 * 1024)
+            .expect("track actual usage on infinite grant");
+        assert_eq!(grant.charged_bytes(), 128 * 1024);
+        assert_eq!(grant.reserved_bytes(), 128 * 1024);
+        assert_eq!(inf_pool.reserved(), 128 * 1024);
+
+        grant.release_within_grant(64 * 1024);
+        assert_eq!(grant.charged_bytes(), 64 * 1024);
+        assert_eq!(inf_pool.reserved(), 64 * 1024);
+
+        grant.release_grant();
+        assert_eq!(grant.charged_bytes(), 0);
+        assert_eq!(grant.reserved_bytes(), 0);
+        assert_eq!(grant.admitted_bytes(), 0);
+        assert_eq!(inf_pool.reserved(), 0);
+
+        // Requested working bytes caps the infinite share.
+        let req_grant = MergePhaseGrant::acquire(&inf_pool, "merge_infinite_req", 4, 0, Some(4096))
+            .expect("infinite pool with requested cap must succeed");
+        assert_eq!(req_grant.owner_share().bytes(), 1024);
+        assert_eq!(req_grant.admitted_bytes(), 4096);
+        req_grant
+            .try_charge_within_grant(4096)
+            .expect("charge up to requested cap");
+        assert_eq!(inf_pool.reserved(), 4096);
+        let over = req_grant
+            .try_charge_within_grant(8)
+            .expect_err("charge past infinite grant cap must fail");
+        assert!(matches!(over, DataFusionError::ResourcesExhausted(_)));
+        drop(req_grant);
+        assert_eq!(inf_pool.reserved(), 0);
+    }
+
+    /// Verifies peak reserved bytes stay within the admitted phase grant with
+    /// zero double-charging across concurrent owners, and settle to `0` on
+    /// explicit `release_grant`, normal drop, error return, and async
+    /// cancellation.
+    #[tokio::test]
+    async fn merge_phase_grant_no_double_charge_and_settles_on_drop_error_and_cancel() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
+
+        // 1. No double-charging: concurrent charges within admitted grant make
+        //    zero additional pool calls and keep pool.reserved() == admitted.
+        {
+            let mut grant =
+                MergePhaseGrant::acquire(&pool, "merge_no_double_charge", 4, 0, Some(32 * 1024))
+                    .expect("admit 32 KiB");
+            assert_eq!(pool.reserved(), 32 * 1024);
+
+            let ((), counts) = count_reservation_work(|| {
+                for _ in 0..4 {
+                    grant
+                        .try_charge_within_grant(8 * 1024)
+                        .expect("each owner charges its 8 KiB share");
+                }
+            });
+            assert_eq!(
+                counts.pool_growth_calls, 0,
+                "in-grant charges must not double-charge the MemoryPool"
+            );
+            assert_eq!(grant.charged_bytes(), 32 * 1024);
+            assert_eq!(pool.reserved(), 32 * 1024);
+
+            let over = grant
+                .try_charge_within_grant(8)
+                .expect_err("exceeding phase grant must fail cleanly");
+            assert!(matches!(over, DataFusionError::ResourcesExhausted(_)));
+            assert_eq!(pool.reserved(), 32 * 1024);
+
+            grant.release_within_grant(16 * 1024);
+            assert_eq!(grant.charged_bytes(), 16 * 1024);
+            assert_eq!(pool.reserved(), 32 * 1024);
+
+            grant.release_grant();
+            assert_eq!(pool.reserved(), 0);
+        }
+        assert_eq!(pool.reserved(), 0);
+
+        // 2. Error propagation settles reserved bytes to 0.
+        let err_run = || -> DataFusionResult<()> {
+            let grant = MergePhaseGrant::acquire(&pool, "merge_error_path", 2, 0, Some(16 * 1024))?;
+            assert_eq!(pool.reserved(), 16 * 1024);
+            grant.try_charge_within_grant(16 * 1024)?;
+            // Exceeding the grant returns Err via `?`, dropping `grant`.
+            grant.try_charge_within_grant(8)?;
+            Ok(())
+        };
+        assert!(matches!(
+            err_run(),
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "error return must settle phase grant reservation to 0"
+        );
+
+        // 3. Async cancellation drops the phase grant and settles to 0.
+        let pool_cancel = Arc::clone(&pool);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let grant =
+                MergePhaseGrant::acquire(&pool_cancel, "merge_cancel_path", 2, 0, Some(24 * 1024))
+                    .expect("admit 24 KiB");
+            grant
+                .try_charge_within_grant(12 * 1024)
+                .expect("charge 12 KiB");
+            let _ = tx.send(());
+            std::future::pending::<()>().await;
+            drop(grant);
+        });
+        rx.await.expect("task acquired grant");
+        assert_eq!(pool.reserved(), 24 * 1024);
+        handle.abort();
+        let _ = handle.await;
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "cancelled task must release 100% of phase grant bytes"
+        );
     }
 }

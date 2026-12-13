@@ -10,7 +10,6 @@ use vortex::dtype::PType;
 
 use super::super::agg_state::{AccSlot, AggKind, ResolvedSegment, RowSelection};
 use super::super::german_str::StrStore;
-use super::super::partitions::{FlushedPart, NUM_PARTITIONS};
 use super::super::vector::{DecodedSegment, VortexColumn, WorkerScratch, visit_dict_codes};
 use super::worker::{FixedIntKey, WorkerKeyState};
 
@@ -324,34 +323,42 @@ impl DenseU32Table {
         }
     }
 
-    /// Flushes all occupied slots in this dense table into `state`'s partitioned
-    /// `flushed_parts` chunks, iterating only set bits via `trailing_zeros()`.
-    pub(crate) fn flush_into_parts(self, state: &mut WorkerKeyState<u32>) {
-        let mut by_part: [FlushedPart<u32>; NUM_PARTITIONS] =
-            std::array::from_fn(|_| FlushedPart {
-                keys: Vec::new(),
-                accs: Vec::new(),
-            });
-        for (word_idx, &word) in self.occupied.iter().enumerate() {
-            let mut bits = word;
-            while bits != 0 {
-                let tz = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let idx = (word_idx << 6) | tz;
-                let key = self
-                    .base_key
-                    .wrapping_add(u32::try_from(idx).expect("dense index fits in u32"));
-                let h = key.hash_fixed();
-                let p = usize::try_from(h & ((NUM_PARTITIONS - 1) as u64))
-                    .expect("partition index fits in usize");
-                by_part[p].keys.push(key);
-                if self.num_aggs > 0 {
-                    let base = idx * self.num_aggs;
-                    by_part[p]
-                        .accs
-                        .extend_from_slice(&self.accs[base..base + self.num_aggs]);
-                }
-            }
+    /// Visits occupied slots in key order for both admission and publication.
+    fn occupied_keys(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.occupied
+            .iter()
+            .enumerate()
+            .flat_map(move |(word_idx, &word)| {
+                let mut bits = word;
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let idx = (word_idx << 6) | bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    Some((
+                        idx,
+                        self.base_key
+                            .wrapping_add(u32::try_from(idx).expect("dense index fits in u32")),
+                    ))
+                })
+            })
+    }
+
+    /// Borrows the dense source until every destination has been admitted.
+    pub(crate) fn flush_into_parts(&self, state: &mut WorkerKeyState<u32>) {
+        let plan = state.partition_plan();
+        let Some((_charge, mut by_part)) =
+            state.flush_directory(self.occupied_keys().map(|(_, key)| key.hash_fixed()))
+        else {
+            return;
+        };
+        for (idx, key) in self.occupied_keys() {
+            let part = &mut by_part[plan.partition_for_hash(key.hash_fixed())];
+            part.keys.push(key);
+            let base = idx * self.num_aggs;
+            part.accs
+                .extend_from_slice(&self.accs[base..base + self.num_aggs]);
         }
         state.push_flushed_parts(by_part);
     }

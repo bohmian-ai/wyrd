@@ -4,7 +4,7 @@
 //! - Maintains 1 L2-resident `FlatTagTable<u32>` (`<= INGEST_L2_MAX_ENTRIES`
 //!   entries) plus 1-register consecutive-key RLE.
 //! - On overflow, flushes the L2 table into pre-aggregated per-partition chunks
-//!   and transitions into scattering directly into `NUM_PARTITIONS`
+//!   and transitions into scattering directly into runtime `PartitionPlan` partitions
 //!   L1/TLB-resident partition streams (`keys: Vec<K>` with NO 8 B hash —
 //!   recomputed in ~3 cycles during merge — plus deduplicated native-width SoA
 //!   [`super::agg_state::TypedScatterCol`]s; `COUNT(*)` scatters `0 B/row`).
@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::Result as DataFusionResult;
-use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 
 use super::agg_state::{
     AccSlot, AggKind, ResolvedScatterCol, ResolvedSegment, RowSelection, ScatterSpec,
@@ -39,11 +39,12 @@ use super::key_layout::{
     CompactFixed64StrKey, FixedKeySchema, FixedPlusStrSchema, GroupKey, KeyLayout,
     RowBytesKeySchema, StrKeySchema,
 };
-use super::memory::TrackedReservation;
+use super::memory::{IngestReservationPool, TrackedReservation};
 use super::unordered_limit::LockedKeys;
 use super::vector::{
     DecodedSegment, DictCodes, VortexColumn, WorkerScratch, resolve_str_segment, visit_dict_codes,
 };
+use crate::oracle::hash_partition::PartitionPlan;
 use crate::oracle::memory::estimate_flat_tag_table_bytes;
 use crate::storage::file_cache::extract_retained_flat_dict_any;
 
@@ -62,7 +63,7 @@ pub(crate) use self::worker::IngestSwwcStage;
 pub(crate) use self::worker::WorkerKeyState;
 
 /// Maximum entries held in a worker's single L2-resident pre-aggregation table
-/// before switching to `NUM_PARTITIONS`-way L1/TLB-resident scatter.
+/// before switching to runtime-partitioned scatter.
 pub(crate) const INGEST_L2_MAX_ENTRIES: usize = 16_384;
 
 /// Mutable per-segment work buffers disjoint from `resolved_scatter`, allowing
@@ -80,10 +81,19 @@ pub(crate) struct SegmentWorkBufs {
     pub(crate) f64_buf: Vec<f64>,
     /// Reusable validity flag buffer (`0`/`1`).
     pub(crate) valid_buf: Vec<u8>,
-    /// Reusable partition index buffer (`0..NUM_PARTITIONS`) for column scatter.
+    /// Reusable partition index buffer (`0..256`) for column scatter.
     pub(crate) part_indices: Vec<u8>,
+    /// Reusable wide partition index buffer (`0..2,048`) when `num_partitions > 256`.
+    pub(crate) part_indices_u16: Vec<u16>,
+    /// Reusable per-partition row counts sized once to `num_partitions`.
+    pub(crate) part_counts: Vec<usize>,
+    /// Reusable per-bank row indices when scattering payload columns across `> 256` partitions.
+    pub(crate) bank_rows: Vec<u32>,
     /// Reusable probed L2 group slot indices for agg-outer, row-inner L2 updates.
     pub(crate) l2_slot_indices: Vec<u32>,
+    /// Both string lanes reuse the same key and routing buffers. Their credit
+    /// follows the buffers even when a different lane grows them next.
+    scratch_res: Option<MemoryReservation>,
 }
 
 impl SegmentWorkBufs {
@@ -96,6 +106,9 @@ impl SegmentWorkBufs {
             .saturating_add(self.f64_buf.capacity() * size_of::<f64>())
             .saturating_add(self.valid_buf.capacity())
             .saturating_add(self.part_indices.capacity())
+            .saturating_add(self.part_indices_u16.capacity() * size_of::<u16>())
+            .saturating_add(self.part_counts.capacity() * size_of::<usize>())
+            .saturating_add(self.bank_rows.capacity() * size_of::<u32>())
             .saturating_add(self.l2_slot_indices.capacity() * size_of::<u32>())
     }
 }
@@ -144,6 +157,16 @@ pub(crate) struct SegmentScratchBufs {
 }
 
 impl SegmentScratchBufs {
+    /// Excludes capacity already charged while growing key and routing buffers.
+    pub(super) fn unreserved_bytes(&self) -> usize {
+        self.allocated_bytes()
+            - self
+                .work
+                .scratch_res
+                .as_ref()
+                .map_or(0, MemoryReservation::size)
+    }
+
     /// Estimates heap bytes currently retained by all reusable scratch vectors.
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
@@ -238,24 +261,28 @@ pub(crate) enum FixedPlusStrLane {
 }
 
 impl FixedPlusStrLane {
-    /// Creates a narrow `U64` or wide `U128` lane matching `schema`.
+    /// Creates a narrow `U64` or wide `U128` lane matching `schema` and `partition_plan`.
+    ///
+    /// # Errors
+    /// Propagates partition directory refusal.
     fn new(
         schema: &FixedPlusStrSchema,
         aggs: &[AggKind],
         scatter_spec: &ScatterSpec,
         pool: Option<&Arc<dyn MemoryPool>>,
-    ) -> Self {
-        if schema.is_narrow_fixed() {
+        partition_plan: PartitionPlan,
+    ) -> DataFusionResult<Self> {
+        Ok(if schema.is_narrow_fixed() {
             Self::U64 {
-                main: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool),
+                main: WorkerKeyState::new_with_plan(aggs, scatter_spec, pool, partition_plan)?,
                 empty_str: None,
             }
         } else {
             Self::U128 {
-                main: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool),
+                main: WorkerKeyState::new_with_plan(aggs, scatter_spec, pool, partition_plan)?,
                 empty_str: None,
             }
-        }
+        })
     }
 
     /// Flushes the L2 pre-aggregation tables for both `main` and `empty_str`.
@@ -349,29 +376,33 @@ impl FixedPlusStrLane {
     }
 
     /// Extracts all non-empty scatter pre-admission reservations into `out`.
-    fn take_scatter_reservations(&mut self, out: &mut Vec<TrackedReservation>) {
+    ///
+    /// # Errors
+    /// Returns a pool refusal if the directory cannot grow.
+    fn take_scatter_reservations(&mut self, out: &IngestReservationPool) -> DataFusionResult<()> {
         match self {
             Self::U64 { main, empty_str } => {
                 if let Some(r) = main.take_scatter_reservation() {
-                    out.push(r);
+                    out.push_reservation(r)?;
                 }
                 if let Some(s) = empty_str
                     && let Some(r) = s.take_scatter_reservation()
                 {
-                    out.push(r);
+                    out.push_reservation(r)?;
                 }
             }
             Self::U128 { main, empty_str } => {
                 if let Some(r) = main.take_scatter_reservation() {
-                    out.push(r);
+                    out.push_reservation(r)?;
                 }
                 if let Some(s) = empty_str
                     && let Some(r) = s.take_scatter_reservation()
                 {
-                    out.push(r);
+                    out.push_reservation(r)?;
                 }
             }
         }
+        Ok(())
     }
 
     /// Propagates any deferred scatter OOM error from either side.
@@ -467,7 +498,7 @@ impl FixedPlusStrWorkerState {
                 let mut empty_khs = std::mem::take(&mut bufs.u64_khs);
                 empty_khs.clear();
                 let res = main
-                    .try_reserve_scratch_vec(&mut main_khs, seg.len)
+                    .try_reserve_scratch_vec(&mut bufs.work.scratch_res, &mut main_khs, seg.len)
                     .and_then(|()| {
                         for r in 0..seg.len {
                             let fixed = bufs.u64_keys[r];
@@ -502,7 +533,7 @@ impl FixedPlusStrWorkerState {
                 let mut empty_khs = std::mem::take(&mut bufs.u128_khs);
                 empty_khs.clear();
                 let res = main
-                    .try_reserve_scratch_vec(&mut main_khs, seg.len)
+                    .try_reserve_scratch_vec(&mut bufs.work.scratch_res, &mut main_khs, seg.len)
                     .and_then(|()| {
                         for r in 0..seg.len {
                             let fixed = bufs.fixed_keys[r];
@@ -632,8 +663,12 @@ impl WorkerState {
         match self {
             Self::Empty { .. } | Self::Locked(_) => {}
             Self::FixedU32 { state, dense, .. } => {
-                if let DenseU32Mode::Active(tbl) = std::mem::replace(dense, DenseU32Mode::Hash) {
+                if let DenseU32Mode::Active(tbl) = dense {
                     tbl.flush_into_parts(state);
+                    if state.has_oom_err() {
+                        return;
+                    }
+                    *dense = DenseU32Mode::Hash;
                 }
                 state.flush_l2_to_parts(false);
             }
@@ -705,9 +740,9 @@ impl WorkerState {
         Self::new_with_pool(layout, aggs, scatter_spec, locked_keys, None)
     }
 
-    /// Creates a new worker state with an optional [`MemoryPool`] so every
-    /// scatter block roll pre-admits its exact capacity before checking out
-    /// buffers from [`crate::oracle::memory::oracle_region_depot`].
+    /// Creates a new worker state with an optional [`MemoryPool`] using
+    /// [`PartitionPlan::default_plan`].
+    #[cfg(test)]
     pub(crate) fn new_with_pool(
         layout: &KeyLayout,
         aggs: &[AggKind],
@@ -715,30 +750,59 @@ impl WorkerState {
         locked_keys: Option<Arc<LockedKeys>>,
         pool: Option<&Arc<dyn MemoryPool>>,
     ) -> Self {
+        Self::new_with_plan(
+            layout,
+            aggs,
+            scatter_spec,
+            locked_keys,
+            pool,
+            PartitionPlan::default_plan(),
+        )
+        .expect("test worker directories fit")
+    }
+
+    /// Creates a new worker state with an optional [`MemoryPool`] and explicit
+    /// runtime [`PartitionPlan`] so every scatter block roll pre-admits its
+    /// exact capacity before checking out buffers from
+    /// [`crate::oracle::memory::oracle_region_depot`].
+    ///
+    /// # Errors
+    /// Propagates partition directory refusal.
+    pub(crate) fn new_with_plan(
+        layout: &KeyLayout,
+        aggs: &[AggKind],
+        scatter_spec: &ScatterSpec,
+        locked_keys: Option<Arc<LockedKeys>>,
+        pool: Option<&Arc<dyn MemoryPool>>,
+        partition_plan: PartitionPlan,
+    ) -> DataFusionResult<Self> {
         if let Some(locked) = locked_keys {
-            return Self::Locked(LockedAggState::new(locked, layout, aggs));
+            return Ok(Self::Locked(LockedAggState::new(locked, layout, aggs)));
         }
-        match layout {
+        Ok(match layout {
             KeyLayout::Empty => Self::Empty {
                 accs: aggs.iter().map(AccSlot::init).collect(),
             },
             KeyLayout::FixedU32(schema) => Self::FixedU32 {
                 schema: schema.clone(),
-                state: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool)
-                    .with_l2_max_entries(sparse_u32_l2_max_entries(aggs)),
+                state: WorkerKeyState::new_with_plan(aggs, scatter_spec, pool, partition_plan)?
+                    .with_l2_max_entries(sparse_u32_l2_max_entries(
+                        aggs,
+                        partition_plan.num_partitions(),
+                    )),
                 dense: DenseU32Mode::Pending,
             },
             KeyLayout::FixedU64(schema) => Self::FixedU64 {
                 schema: schema.clone(),
-                state: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool),
+                state: WorkerKeyState::new_with_plan(aggs, scatter_spec, pool, partition_plan)?,
             },
             KeyLayout::FixedU128(schema) => Self::FixedU128 {
                 schema: schema.clone(),
-                state: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool),
+                state: WorkerKeyState::new_with_plan(aggs, scatter_spec, pool, partition_plan)?,
             },
             KeyLayout::GermanStr(schema) => Self::GermanStr {
                 schema: schema.clone(),
-                state: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool),
+                state: WorkerKeyState::new_with_plan(aggs, scatter_spec, pool, partition_plan)?,
                 pending_dict: Box::new(PendingDictPreAgg::default()),
             },
             KeyLayout::RowBytes(schema) => Self::RowBytes {
@@ -749,14 +813,14 @@ impl WorkerState {
                     )
                 }),
                 schema: schema.clone(),
-                state: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool),
+                state: WorkerKeyState::new_with_plan(aggs, scatter_spec, pool, partition_plan)?,
             },
             KeyLayout::FixedPlusStr(schema) => Self::FixedPlusStr(FixedPlusStrWorkerState {
-                lane: FixedPlusStrLane::new(schema, aggs, scatter_spec, pool),
+                lane: FixedPlusStrLane::new(schema, aggs, scatter_spec, pool, partition_plan)?,
                 schema: schema.clone(),
                 pool: pool.cloned(),
             }),
-        }
+        })
     }
 
     /// Returns total transient scatter pre-admission bytes held across worker states.
@@ -819,33 +883,40 @@ impl WorkerState {
 
     /// Extracts all non-empty scatter pre-admission reservations from this
     /// worker into `out` before [`Self`] is consumed into Phase 2 partitions.
-    pub(crate) fn take_scatter_reservations(&mut self, out: &mut Vec<TrackedReservation>) {
+    ///
+    /// # Errors
+    /// Returns a pool refusal if the directory cannot grow.
+    pub(crate) fn take_scatter_reservations(
+        &mut self,
+        out: &IngestReservationPool,
+    ) -> DataFusionResult<()> {
         match self {
             Self::Empty { .. } | Self::Locked(_) => {}
             Self::FixedU32 { state, .. } => {
                 if let Some(r) = state.take_scatter_reservation() {
-                    out.push(r);
+                    out.push_reservation(r)?;
                 }
             }
             Self::FixedU64 { state, .. } => {
                 if let Some(r) = state.take_scatter_reservation() {
-                    out.push(r);
+                    out.push_reservation(r)?;
                 }
             }
             Self::FixedU128 { state, .. } => {
                 if let Some(r) = state.take_scatter_reservation() {
-                    out.push(r);
+                    out.push_reservation(r)?;
                 }
             }
             Self::GermanStr { state, .. } | Self::RowBytes { state, .. } => {
                 if let Some(r) = state.take_scatter_reservation() {
-                    out.push(r);
+                    out.push_reservation(r)?;
                 }
             }
             Self::FixedPlusStr(fps) => {
-                fps.lane.take_scatter_reservations(out);
+                fps.lane.take_scatter_reservations(out)?;
             }
         }
+        Ok(())
     }
 
     /// Propagates any deferred `ResourcesExhausted` error recorded during
@@ -855,7 +926,7 @@ impl WorkerState {
     ///
     /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
     /// scatter block pre-admission failed.
-    fn take_oom_err(&mut self) -> DataFusionResult<()> {
+    pub(super) fn take_oom_err(&mut self) -> DataFusionResult<()> {
         match self {
             Self::Empty { .. } | Self::Locked(_) => Ok(()),
             Self::FixedU32 { state, .. } => state.take_oom_err(),
@@ -1184,13 +1255,14 @@ impl WorkerState {
                         };
                         match &mut fps.lane {
                             FixedPlusStrLane::U64 { main, empty_str } => {
-                                let es = empty_str.get_or_insert_with(|| {
-                                    Box::new(WorkerKeyState::new_with_pool(
-                                        aggs,
-                                        scatter_spec,
-                                        fps.pool.as_ref(),
-                                    ))
-                                });
+                                let part_plan = main.partition_plan();
+                                let es = WorkerKeyState::empty_lane(
+                                    empty_str,
+                                    aggs,
+                                    scatter_spec,
+                                    fps.pool.as_ref(),
+                                    part_plan,
+                                )?;
                                 ingest_fixed_plus_str_dict_count_only(
                                     main,
                                     es,
@@ -1201,13 +1273,14 @@ impl WorkerState {
                                 )?;
                             }
                             FixedPlusStrLane::U128 { main, empty_str } => {
-                                let es = empty_str.get_or_insert_with(|| {
-                                    Box::new(WorkerKeyState::new_with_pool(
-                                        aggs,
-                                        scatter_spec,
-                                        fps.pool.as_ref(),
-                                    ))
-                                });
+                                let part_plan = main.partition_plan();
+                                let es = WorkerKeyState::empty_lane(
+                                    empty_str,
+                                    aggs,
+                                    scatter_spec,
+                                    fps.pool.as_ref(),
+                                    part_plan,
+                                )?;
                                 ingest_fixed_plus_str_dict_count_only(
                                     main,
                                     es,
@@ -1491,13 +1564,14 @@ impl WorkerState {
                 if count_only {
                     match &mut fps.lane {
                         FixedPlusStrLane::U64 { main, empty_str } => {
-                            let es = empty_str.get_or_insert_with(|| {
-                                Box::new(WorkerKeyState::new_with_pool(
-                                    aggs,
-                                    scatter_spec,
-                                    fps.pool.as_ref(),
-                                ))
-                            });
+                            let part_plan = main.partition_plan();
+                            let es = WorkerKeyState::empty_lane(
+                                empty_str,
+                                aggs,
+                                scatter_spec,
+                                fps.pool.as_ref(),
+                                part_plan,
+                            )?;
                             ingest_fixed_plus_str_resolved_count_only(
                                 main,
                                 es,
@@ -1508,13 +1582,14 @@ impl WorkerState {
                             );
                         }
                         FixedPlusStrLane::U128 { main, empty_str } => {
-                            let es = empty_str.get_or_insert_with(|| {
-                                Box::new(WorkerKeyState::new_with_pool(
-                                    aggs,
-                                    scatter_spec,
-                                    fps.pool.as_ref(),
-                                ))
-                            });
+                            let part_plan = main.partition_plan();
+                            let es = WorkerKeyState::empty_lane(
+                                empty_str,
+                                aggs,
+                                scatter_spec,
+                                fps.pool.as_ref(),
+                                part_plan,
+                            )?;
                             ingest_fixed_plus_str_resolved_count_only(
                                 main,
                                 es,
@@ -1685,7 +1760,7 @@ fn try_extract_u32_keys_direct(
 /// AND the overlapping L2→scatter flush copy (`keys` + `accs`) — fits within
 /// [`DENSE_U32_MAX_BYTES`] (8 MiB). Returns `0` if even 1 entry would exceed
 /// the budget so the worker starts directly in scatter mode.
-fn sparse_u32_l2_max_entries(aggs: &[AggKind]) -> usize {
+fn sparse_u32_l2_max_entries(aggs: &[AggKind], num_partitions: usize) -> usize {
     let mut cap = DENSE_U32_MAX_RANGE;
     while cap >= 1 {
         let acc_bytes = if aggs.is_empty() {
@@ -1705,7 +1780,7 @@ fn sparse_u32_l2_max_entries(aggs: &[AggKind]) -> usize {
                 size_of::<u32>().saturating_add(aggs.len().saturating_mul(size_of::<AccSlot>())),
             )
             .saturating_add(
-                super::partitions::NUM_PARTITIONS.saturating_mul(
+                num_partitions.saturating_mul(
                     4usize
                         .saturating_mul(size_of::<u32>())
                         .saturating_add(if aggs.is_empty() {
@@ -2383,11 +2458,9 @@ fn ingest_fixed_u32_segment(
             }
             if tail_start < u32_keys.len() {
                 // Out-of-range key arrived: flush dense table once and transition to Hash.
-                if let DenseU32Mode::Active(finished_tbl) =
-                    std::mem::replace(dense, DenseU32Mode::Hash)
-                {
-                    finished_tbl.flush_into_parts(state);
-                }
+                tbl.flush_into_parts(state);
+                state.take_oom_err()?;
+                *dense = DenseU32Mode::Hash;
             }
         } else {
             tail_start = 0;
@@ -2612,9 +2685,8 @@ fn ingest_fixed_plus_str_split<W: FixedPlusStrWord>(
     };
     main.ingest_segment_selection(main_khs, main_sel, resolved, aggs, scratch, work);
     if !empty_rows.is_empty() {
-        let es = es_opt.get_or_insert_with(|| {
-            Box::new(WorkerKeyState::new_with_pool(aggs, scatter_spec, pool))
-        });
+        let part_plan = main.partition_plan();
+        let es = WorkerKeyState::empty_lane(es_opt, aggs, scatter_spec, pool, part_plan)?;
         let empty_sel = if empty_rows.len() == seg.len {
             RowSelection::Dense
         } else {
@@ -2855,23 +2927,32 @@ struct ScatteredCountSink<'a, W: FixedPlusStrWord> {
 
 impl<'a, W: FixedPlusStrWord> ScatteredCountSink<'a, W> {
     /// Creates a new scattered count-only sink over `main` and `es`.
+    ///
+    /// Returns `None` if heap SWWC scratch admission fails on either state;
+    /// any previously borrowed `main` heap scratch is returned cleanly before
+    /// returning `None`.
     fn new(
         main: &'a mut WorkerKeyState<W::MainKey>,
         es: &'a mut WorkerKeyState<W>,
         local_dicts: &'a [BorrowedDict],
         arena: &'a StrArena,
-    ) -> Self {
-        Self {
+    ) -> Option<Self> {
+        let main_stage = IngestSwwcRunStage::from_state(main)?;
+        let Some(es_stage) = IngestSwwcRunStage::from_state(es) else {
+            main_stage.flush(main);
+            return None;
+        };
+        Some(Self {
             main,
             es,
             store: StrStore::single(local_dicts, arena.as_slice()),
-            main_stage: IngestSwwcRunStage::new(),
-            es_stage: IngestSwwcRunStage::new(),
+            main_stage,
+            es_stage,
             main_prev: None,
             main_run: 0,
             es_prev: None,
             es_run: 0,
-        }
+        })
     }
 
     /// Flushes any pending RLE runs and SWWC staging buffers into `main` and
@@ -3186,7 +3267,9 @@ fn ingest_fixed_plus_str_count_only<W: FixedPlusStrWord, Src: FixedPlusStrCountS
     source: Src,
 ) -> DataFusionResult<()> {
     if main.is_scattered() && es.is_scattered() {
-        let mut sink = ScatteredCountSink::new(main, es, local_dicts, arena);
+        let Some(mut sink) = ScatteredCountSink::new(main, es, local_dicts, arena) else {
+            return Ok(());
+        };
         source.feed(&mut sink)?;
         sink.finish();
     } else {
@@ -3983,6 +4066,7 @@ mod tests {
 
         use super::super::agg_state::{AggKind, ScatterSpec};
         use super::super::german_str::StrArena;
+        use super::super::partitions::FlushedPart;
         use super::worker::WorkerKeyState;
         use crate::oracle::memory::{REGION_MIN, RegionDepot};
 
@@ -4093,7 +4177,15 @@ mod tests {
             let aggs = [AggKind::CountStar];
             let arena = StrArena::new();
             let scatter_spec = ScatterSpec::build(&aggs);
-            let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+            let parts =
+                crate::oracle::hash_partition::PartitionPlan::default_plan().num_partitions();
+            let directories =
+                WorkerKeyState::<u64>::directory_bytes(parts, scatter_spec.cols.len());
+            // One temporary directory and one destination per populated partition.
+            let flush_peak = 2 * parts * size_of::<FlushedPart<u64>>()
+                + 32 * (size_of::<u64>() + size_of::<super::super::agg_state::AccSlot>());
+            let tiny_pool: Arc<dyn MemoryPool> =
+                Arc::new(GreedyMemoryPool::new(directories + flush_peak));
             let mut ws =
                 WorkerKeyState::<u64>::new_with_pool(&aggs, &scatter_spec, Some(&tiny_pool))
                     .with_l2_max_entries(32);
@@ -4112,7 +4204,7 @@ mod tests {
                 ws.is_scattered(),
                 "ingest_count_only_run must transition to scattered_mode at l2_max_entries"
             );
-            // Trigger deferred scatter block OOM against the 1 KiB pool.
+            // Trigger deferred scatter block OOM after the flush directory is released.
             ws.ingest_count_only_run(
                 999,
                 999_u64.wrapping_mul(0x9e37_79b9_7f4a_7c15),
@@ -4123,7 +4215,7 @@ mod tests {
             );
             let err = ws
                 .take_oom_err()
-                .expect_err("1 KiB scatter pool must record deferred ResourcesExhausted");
+                .expect_err("scatter pool must record deferred ResourcesExhausted");
             assert!(
                 matches!(err, DataFusionError::ResourcesExhausted(_)),
                 "expected ResourcesExhausted, got: {err}"
@@ -4414,8 +4506,15 @@ mod tests {
                 "count-only scatter_spec must have 0 aggregate payload columns"
             );
 
-            let mut ws =
-                WorkerState::new_with_pool(&layout, &aggs, &scatter_spec, None, Some(&pool));
+            let mut ws = WorkerState::new_with_plan(
+                &layout,
+                &aggs,
+                &scatter_spec,
+                None,
+                Some(&pool),
+                super::PartitionPlan::with_bits(8),
+            )
+            .expect("wide no-roll worker");
             let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
             let mut local_dicts = Vec::new();
             let mut arena = StrArena::new();
@@ -4458,16 +4557,12 @@ mod tests {
                     warm_scratch_bytes,
                     "warm same-sized count-only segment 2 must perform 0 scratch growth allocations"
                 );
-                // Warm scattered segment 3: active scatter blocks (cap 8192/part) are
-                // already leased and scratch is warm -> 0 allocator calls!
+                // Wide routing keeps this warm segment inside existing blocks.
                 let (seg3_res, seg3_alloc) = count_thread_allocation_stats(|| {
                     ws.ingest_segment(&seg3, &aggs, &scatter_spec, &mut scratch, &mut bufs)
                 });
                 seg3_res.expect("seg3 count-only ingest");
-                assert_eq!(
-                    seg3_alloc.alloc_calls, 0,
-                    "warm same-sized count-only segment must perform 0 alloc_calls (got {seg3_alloc:?})"
-                );
+                assert_eq!(seg3_alloc.alloc_calls, 0, "{seg3_alloc:?}");
                 assert_eq!(
                     seg3_alloc.realloc_calls, 0,
                     "warm same-sized count-only segment must perform 0 realloc_calls (got {seg3_alloc:?})"
@@ -4531,7 +4626,7 @@ mod tests {
                 Field::new("search_phrase", DataType::Utf8, true),
                 Field::new("c", DataType::Int64, false),
             ]));
-            let ingest_res = IngestReservationPool::new(Vec::new());
+            let ingest_res = IngestReservationPool::default();
             let merge_ctx = MergeContext {
                 aggs: &aggs,
                 scatter_spec: &scatter_spec,
@@ -4539,6 +4634,7 @@ mod tests {
                 having: &[],
                 top_k: None,
                 num_key_cols: 2,
+                arrow_rows: false,
                 store: &store,
                 hasher: &hasher,
                 output_schema: &output_schema,
@@ -4551,7 +4647,7 @@ mod tests {
             );
             let mut tracked = TrackedReservation::new("compact_fixed_str_merge_test", &pool);
             let mut prev_alloc = 0usize;
-            for p in 0..super::super::partitions::NUM_PARTITIONS {
+            for p in 0..finished_main.flushed.len() {
                 for fl in &finished_main.flushed[p] {
                     merge_table
                         .merge_flushed_chunk(fl, &merge_ctx, &mut tracked, 0, &mut prev_alloc)
@@ -4591,7 +4687,7 @@ mod tests {
                 unreachable!("verified FixedPlusStr above")
             };
             let mut merged_total_rows = 0u64;
-            for p in 0..super::super::partitions::NUM_PARTITIONS {
+            for p in 0..finished_main.flushed.len() {
                 let inp = PartitionInput::<CompactFixed64StrKey> {
                     flushed: std::mem::take(&mut finished_main.flushed[p]),
                     scattered: std::mem::take(&mut finished_main.scattered[p]),
@@ -4668,8 +4764,15 @@ mod tests {
                 },
             ];
             let scatter_spec = ScatterSpec::build(&aggs);
-            let mut ws =
-                WorkerState::new_with_pool(&layout, &aggs, &scatter_spec, None, Some(&pool));
+            let mut ws = WorkerState::new_with_plan(
+                &layout,
+                &aggs,
+                &scatter_spec,
+                None,
+                Some(&pool),
+                super::PartitionPlan::with_bits(8),
+            )
+            .expect("wide no-roll worker");
             let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
             let mut local_dicts = Vec::new();
             let mut arena = StrArena::new();
@@ -4704,25 +4807,19 @@ mod tests {
                     "warm same-sized L2 COUNT/SUM/AVG segment must perform 0 scratch growth allocations"
                 );
                 // seg2 overflows L2 mid-segment; seg3 warms full-segment scatter `work.part_indices`
-                // and all 32 active scatter blocks; seg4 is fully warm in scatter mode and must
-                // perform 0 allocator calls and 0 scratch growth bytes.
+                // and active scatter blocks; seg4 is fully warm in scatter mode and must
+                // perform zero allocations, including scatter block rollover.
                 ws.ingest_segment(&seg2, &aggs, &scatter_spec, &mut scratch, &mut bufs)
                     .expect("seg2 agg ingest");
                 ws.ingest_segment(&seg3, &aggs, &scatter_spec, &mut scratch, &mut bufs)
                     .expect("seg3 agg ingest");
                 let warm_scatter_scratch_bytes = bufs.allocated_bytes();
-                let (seg4_res, seg4_alloc) = count_thread_allocation_stats(|| {
+                let (result, stats) = count_thread_allocation_stats(|| {
                     ws.ingest_segment(&seg4, &aggs, &scatter_spec, &mut scratch, &mut bufs)
                 });
-                seg4_res.expect("seg4 agg ingest");
-                assert_eq!(
-                    seg4_alloc.alloc_calls, 0,
-                    "warm same-sized scattered COUNT/SUM/AVG segment must perform 0 alloc_calls (got {seg4_alloc:?})"
-                );
-                assert_eq!(
-                    seg4_alloc.realloc_calls, 0,
-                    "warm same-sized scattered COUNT/SUM/AVG segment must perform 0 realloc_calls (got {seg4_alloc:?})"
-                );
+                result.expect("seg4 agg ingest");
+                assert_eq!(stats.alloc_calls, 0, "{stats:?}");
+                assert_eq!(stats.realloc_calls, 0, "{stats:?}");
                 assert_eq!(
                     bufs.allocated_bytes(),
                     warm_scatter_scratch_bytes,
@@ -4730,6 +4827,7 @@ mod tests {
                 );
             }
             assert_eq!(bufs.composite_stats.probes, 0);
+            drop(bufs);
 
             let finished_main = match ws {
                 WorkerState::FixedPlusStr(fps) => match fps.lane {
@@ -4753,7 +4851,7 @@ mod tests {
                 Field::new("s", DataType::Int64, true),
                 Field::new("a", DataType::Float64, true),
             ]));
-            let ingest_res = IngestReservationPool::new(Vec::new());
+            let ingest_res = IngestReservationPool::default();
             let merge_ctx = MergeContext {
                 aggs: &aggs,
                 scatter_spec: &scatter_spec,
@@ -4761,6 +4859,7 @@ mod tests {
                 having: &[],
                 top_k: None,
                 num_key_cols: 2,
+                arrow_rows: false,
                 store: &store,
                 hasher: &hasher,
                 output_schema: &output_schema,
@@ -4769,7 +4868,7 @@ mod tests {
             let mut merge_table = MergeTable::<CompactFixed64StrKey>::new(&aggs);
             let mut tracked = TrackedReservation::new("compact_fixed_str_agg_merge_test", &pool);
             let mut prev_alloc = 0usize;
-            for p in 0..super::super::partitions::NUM_PARTITIONS {
+            for p in 0..finished_main.flushed.len() {
                 for fl in &finished_main.flushed[p] {
                     merge_table
                         .merge_flushed_chunk(fl, &merge_ctx, &mut tracked, 0, &mut prev_alloc)

@@ -1,0 +1,738 @@
+use super::{
+    AtomicUsize, ByteArena, CancellationToken, DataFusionError, DataFusionResult, DedupContext,
+    DistinctPair, DistinctValue, FlatTagTable, LocalByteHasher, MergeGroupKey, OWNER_CHILDREN,
+    Ordering, PairSource, SubSplitFilter, TrackedReservation,
+    collect_worker_results_prefer_root_cause, estimate_flat_tag_table_bytes,
+    flat_tag_table_insert_headroom, flat_tag_table_next_growth_peak,
+    owner_region_partial_leaf_retained_bytes_for_sizes, schedule_vec, table_hash,
+};
+#[cfg(test)]
+use super::{
+    OWNER_REGION_DISTINCT_FOLDS, OWNER_REGION_DISTINCT_SOURCE_VISITS,
+    OWNER_REGION_DISTINCT_SUBDIVISIONS, OWNER_TABLE_GROWTH_EVENTS, SCRATCH_BUILDS,
+    observe_source_run,
+};
+
+/// Outcome of attempting to insert one pair into a bounded
+/// [`DistinctDedupScratch`] without exceeding its owner-region pair cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BoundedPairInsert {
+    /// Pair was already present in the active dedup table.
+    Duplicate,
+    /// Pair was newly inserted within the bounded capacity.
+    Inserted,
+    /// Pair was not present and inserting it would exceed `max_pairs`.
+    Overflow,
+}
+
+/// Immutable configuration shared across recursive bounded owner-region
+/// distinct fold calls.
+pub(super) struct OwnerFoldConfig<'a> {
+    /// Shared byte arena backing string/binary keys and values.
+    pub(super) arena: &'a ByteArena,
+    /// Fixed-seed byte hasher used when filtering by group hash.
+    pub(super) hasher: &'a LocalByteHasher,
+    /// Optional cancellation token polled every 4,096 source pairs.
+    pub(super) cancel: Option<&'a CancellationToken>,
+    /// Maximum distinct pairs retained in the bounded pair table before
+    /// triggering 8-way split refinement.
+    pub(super) max_pair_slots: usize,
+    /// When `true`, filter source pairs by `entry.key.hash_key(...)`; when
+    /// `false`, filter by carried `entry.pair_hash`.
+    pub(super) filter_by_group_hash: bool,
+    /// Optional total byte ceiling for `Partial` leaves carrying variable-length
+    /// owned scalar payloads (e.g. `DistinctScalar::Bytes`), triggering 8-way
+    /// subdivision before pair storage + nested `Vec<DistinctScalar>` + payload
+    /// bytes exceed this bound.
+    pub(super) partial_region_bytes: Option<usize>,
+}
+
+/// Reusable deduplication scratch owning the open-addressed pair table and
+/// distinct-pair vector with carried 64-bit pair hashes.
+pub(super) struct DistinctDedupScratch<K: MergeGroupKey, V: DistinctValue> {
+    /// Open-addressed hash table mapping `table_hash(pair_hash)` to index in `seen`.
+    table: FlatTagTable<u32>,
+    /// Distinct [`DistinctPair<K, V>`] entries observed in the active bucket.
+    pub(super) seen: Vec<DistinctPair<K, V>>,
+    /// Inserts remaining before the table's next growth; `0` forces the
+    /// admission-checked slow path in `try_insert_pair`.
+    headroom: usize,
+}
+
+impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
+    /// Creates an empty [`DistinctDedupScratch`].
+    #[cfg(test)]
+    pub(super) fn new() -> Self {
+        Self {
+            table: FlatTagTable::new(),
+            seen: Vec::new(),
+            headroom: 0,
+        }
+    }
+
+    /// Estimates heap bytes required by [`Self::with_capacity`] so callers can
+    /// reserve memory against the query pool before allocating.
+    pub(super) fn estimate_capacity_bytes(init_cap: usize) -> usize {
+        let table_est = estimate_flat_tag_table_bytes(init_cap);
+        let seen_bytes = init_cap.saturating_mul(size_of::<DistinctPair<K, V>>());
+        table_est.saturating_add(seen_bytes)
+    }
+
+    /// Creates a [`DistinctDedupScratch`] pre-sized for `init_cap` distinct pairs.
+    pub(super) fn with_capacity(init_cap: usize) -> Self {
+        #[cfg(test)]
+        SCRATCH_BUILDS.with(|n| n.set(n.get() + 1));
+        let table = FlatTagTable::with_capacity(init_cap);
+        let headroom = flat_tag_table_insert_headroom(&table);
+        Self {
+            table,
+            seen: Vec::with_capacity(init_cap),
+            headroom,
+        }
+    }
+
+    /// Clears all buffered entries while retaining capacities.
+    fn reset(&mut self) {
+        self.table.clear();
+        self.seen.clear();
+        self.headroom = flat_tag_table_insert_headroom(&self.table);
+    }
+
+    /// Estimates heap bytes currently retained by this scratch owner.
+    #[inline]
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.table.allocation_size().saturating_add(
+            self.seen
+                .capacity()
+                .saturating_mul(size_of::<DistinctPair<K, V>>()),
+        )
+    }
+
+    /// Estimates `(table_peak, vec_next_bytes, next_vec_cap)` if inserting one
+    /// new pair triggers [`FlatTagTable::grow`] or `self.seen` reallocation.
+    ///
+    /// Both `table_peak` and `vec_next_bytes` represent the full incoming
+    /// replacement allocation held simultaneously alongside the existing live
+    /// allocation (`old + next` overlap peak) before the old buffer is freed.
+    #[inline]
+    fn next_insert_peak_growth_bytes(&self) -> (usize, usize, usize) {
+        let table_peak = flat_tag_table_next_growth_peak(&self.table);
+        let (vec_next_bytes, next_vec_cap) = if self.seen.len() == self.seen.capacity() {
+            let next_cap = self.seen.capacity().saturating_mul(2).max(4);
+            (
+                next_cap.saturating_mul(size_of::<DistinctPair<K, V>>()),
+                next_cap,
+            )
+        } else {
+            (0, self.seen.capacity())
+        };
+        (table_peak, vec_next_bytes, next_vec_cap)
+    }
+
+    /// Probes or inserts `pair` (using its carried canonical 64-bit
+    /// `pair.pair_hash`) into the pair table, strictly pre-admitting the full
+    /// simultaneous `old + next` reallocation overlap peak for both
+    /// [`FlatTagTable`] and `self.seen` against `tracked` BEFORE mutating
+    /// state, and settling back to exact post-reallocation bytes afterward.
+    ///
+    /// At capacity boundaries (`total_peak > 0`), probes first so duplicate
+    /// pairs never trigger false `ResourcesExhausted` errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if inserting a new pair
+    /// exceeds the query memory pool; `self` remains unchanged on refusal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of distinct pairs exceeds `u32::MAX`.
+    #[inline]
+    pub(super) fn try_insert_pair(
+        &mut self,
+        pair: DistinctPair<K, V>,
+        arena: &ByteArena,
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+    ) -> DataFusionResult<bool> {
+        let h = pair.pair_hash;
+        let th = table_hash(h);
+        if self.headroom > 0 && self.seen.len() < self.seen.capacity() {
+            let next_idx = u32::try_from(self.seen.len()).expect("distinct count fits in u32");
+            let seen_ref = &self.seen;
+            let (_, inserted) = self.table.get_or_insert_with(
+                th,
+                |&idx| {
+                    let existing = seen_ref[idx as usize];
+                    existing.pair_hash == h
+                        && existing.key.eq_key(pair.key, arena)
+                        && existing.val.eq_val(pair.val, arena)
+                },
+                |&idx| table_hash(seen_ref[idx as usize].pair_hash),
+                || next_idx,
+            );
+            if inserted {
+                self.seen.push(pair);
+                self.headroom -= 1;
+            }
+            return Ok(inserted);
+        }
+        let (table_peak, vec_next_bytes, next_vec_cap) = self.next_insert_peak_growth_bytes();
+        let total_peak = table_peak.saturating_add(vec_next_bytes);
+        let pre_alloc = self.allocated_bytes();
+        if total_peak > 0 {
+            let seen_ref: &[DistinctPair<K, V>] = &self.seen;
+            if self
+                .table
+                .find(th, |&idx| {
+                    let existing = seen_ref[idx as usize];
+                    existing.pair_hash == h
+                        && existing.key.eq_key(pair.key, arena)
+                        && existing.val.eq_val(pair.val, arena)
+                })
+                .is_some()
+            {
+                return Ok(false);
+            }
+            tracked.try_grow_to(
+                base_bytes
+                    .saturating_add(pre_alloc)
+                    .saturating_add(total_peak),
+            )?;
+            if vec_next_bytes > 0 {
+                let additional = next_vec_cap.saturating_sub(self.seen.len());
+                if self.seen.try_reserve_exact(additional).is_err() {
+                    let _ = tracked.sync_exact(base_bytes.saturating_add(self.allocated_bytes()));
+                    return Err(DataFusionError::ResourcesExhausted(
+                        "failed to allocate distinct pair storage".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        let next_idx = u32::try_from(self.seen.len()).expect("distinct count fits in u32");
+        let seen_ref: &[DistinctPair<K, V>] = &self.seen;
+        let (_, inserted) = self.table.get_or_insert_with(
+            th,
+            |&idx| {
+                let existing = seen_ref[idx as usize];
+                existing.pair_hash == h
+                    && existing.key.eq_key(pair.key, arena)
+                    && existing.val.eq_val(pair.val, arena)
+            },
+            |&idx| table_hash(seen_ref[idx as usize].pair_hash),
+            || next_idx,
+        );
+        if inserted {
+            self.seen.push(pair);
+            if total_peak > 0 {
+                tracked.sync_exact(base_bytes.saturating_add(self.allocated_bytes()))?;
+            }
+            self.headroom = flat_tag_table_insert_headroom(&self.table);
+        }
+        Ok(inserted)
+    }
+
+    /// Probes or inserts `pair` without exceeding `max_pairs` distinct entries,
+    /// returning [`BoundedPairInsert::Overflow`] before allocating or mutating
+    /// when a new distinct pair would exceed the bounded owner-region cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if admitting table or
+    /// vector growth (including simultaneous `old + next` reallocation overlap)
+    /// exceeds `tracked`; `self` remains unchanged on refusal.
+    ///
+    /// Returns `true` if `pair` is already present in this scratch table.
+    #[inline]
+    fn contains_pair(&self, pair: DistinctPair<K, V>, arena: &ByteArena) -> bool {
+        let h = pair.pair_hash;
+        let th = table_hash(h);
+        let seen_ref: &[DistinctPair<K, V>] = &self.seen;
+        self.table
+            .find(th, |&idx| {
+                let existing = seen_ref[idx as usize];
+                existing.pair_hash == h
+                    && existing.key.eq_key(pair.key, arena)
+                    && existing.val.eq_val(pair.val, arena)
+            })
+            .is_some()
+    }
+
+    /// # Panics
+    ///
+    /// Panics if the number of distinct pairs exceeds `u32::MAX`.
+    #[inline]
+    pub(super) fn try_insert_pair_bounded(
+        &mut self,
+        pair: DistinctPair<K, V>,
+        max_pairs: usize,
+        arena: &ByteArena,
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+    ) -> DataFusionResult<BoundedPairInsert> {
+        if self.seen.len() >= max_pairs {
+            let h = pair.pair_hash;
+            let th = table_hash(h);
+            let seen_ref: &[DistinctPair<K, V>] = &self.seen;
+            if self
+                .table
+                .find(th, |&idx| {
+                    let existing = seen_ref[idx as usize];
+                    existing.pair_hash == h
+                        && existing.key.eq_key(pair.key, arena)
+                        && existing.val.eq_val(pair.val, arena)
+                })
+                .is_some()
+            {
+                return Ok(BoundedPairInsert::Duplicate);
+            }
+            return Ok(BoundedPairInsert::Overflow);
+        }
+        if self.try_insert_pair(pair, arena, tracked, base_bytes)? {
+            Ok(BoundedPairInsert::Inserted)
+        } else {
+            Ok(BoundedPairInsert::Duplicate)
+        }
+    }
+}
+
+/// Hash-prefix filter for [`fold_owner_region_subsplit`], separating an
+/// optional fixed worker-ownership group-hash prefix from the refinable
+/// pair-hash split so a single high-cardinality group can still subdivide
+/// cleanly under bounded pair storage.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DistinctOwnerFilter {
+    /// Optional fixed group-hash prefix assigning disjoint groups to workers.
+    pub(super) group: Option<SubSplitFilter>,
+    /// Refinable pair-hash prefix subdivided on bounded pair overflow.
+    pub(super) pair: SubSplitFilter,
+}
+
+impl DistinctOwnerFilter {
+    /// Creates a root filter matching all groups and all pairs at `base_shift`.
+    #[inline]
+    pub(super) const fn root(base_shift: u32) -> Self {
+        Self {
+            group: None,
+            pair: SubSplitFilter::root(base_shift),
+        }
+    }
+
+    /// Creates a pair-hash-only filter starting at `pair`.
+    #[inline]
+    const fn with_pair(pair: SubSplitFilter) -> Self {
+        Self { group: None, pair }
+    }
+
+    /// Creates a filter combining a fixed worker-ownership `group` split with a
+    /// root `pair` split at `base_shift` so overflow refines by pair hash.
+    #[inline]
+    pub(super) const fn with_group_and_root_pair(group: SubSplitFilter, base_shift: u32) -> Self {
+        Self {
+            group: Some(group),
+            pair: SubSplitFilter::root(base_shift),
+        }
+    }
+
+    /// Returns `true` when the refinable pair-hash split has at least 3 bits
+    /// remaining for an 8-way child refinement.
+    #[inline]
+    pub(super) const fn can_refine(self) -> bool {
+        self.pair.can_refine()
+    }
+
+    /// Refines the pair-hash split to child `child` (`0..8`) while preserving
+    /// any fixed worker-ownership `group` prefix.
+    #[inline]
+    pub(super) const fn refine_pair_child(self, child: u64) -> Self {
+        Self {
+            group: self.group,
+            pair: self.pair.refine_child(child),
+        }
+    }
+}
+
+/// Folds source distinct `chunks` matching `filter` directly into bounded
+/// `dedup` storage and invokes `on_deduped_pairs` once per non-overflowing
+/// slice, recursively refining the pair-hash split into 8 finer sub-splits on
+/// overflow without allocating or copying destination repartition buckets.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if reserving bounded pair
+/// or accumulator storage exceeds `tracked`, or [`DataFusionError::Execution`]
+/// on cancellation.
+pub(super) fn fold_owner_region_subsplit<K, V>(
+    chunks: &[Vec<DistinctPair<K, V>>],
+    filter: DistinctOwnerFilter,
+    cfg: &OwnerFoldConfig<'_>,
+    dedup: &mut DistinctDedupScratch<K, V>,
+    tracked: &mut TrackedReservation,
+    acc_bytes: &mut usize,
+    on_deduped_pairs: &mut impl FnMut(
+        &[DistinctPair<K, V>],
+        &mut TrackedReservation,
+        usize,
+    ) -> DataFusionResult<usize>,
+) -> DataFusionResult<()>
+where
+    K: MergeGroupKey,
+    V: DistinctValue,
+{
+    let _ = fold_owner_region_subsplit_ctrl(
+        PairSource::native(chunks),
+        filter,
+        cfg,
+        dedup,
+        tracked,
+        acc_bytes,
+        &mut |pairs, tr, dedup_bytes| {
+            on_deduped_pairs(pairs, tr, dedup_bytes).map(std::ops::ControlFlow::Continue)
+        },
+    )?;
+    Ok(())
+}
+
+/// Scans one prefix, returning false only on refinable exhaustion. No
+/// consumer sees the tentative table until the entire prefix fits.
+///
+/// # Errors
+/// Returns cancellation, admission or unrefinable collision failures.
+pub(super) fn fill_owner_region<K: MergeGroupKey, V: DistinctValue>(
+    chunks: PairSource<'_, K, V>,
+    filter: DistinctOwnerFilter,
+    cfg: &OwnerFoldConfig<'_>,
+    dedup: &mut DistinctDedupScratch<K, V>,
+    tracked: &mut TrackedReservation,
+    acc_bytes: usize,
+) -> DataFusionResult<bool> {
+    if cfg.cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+    }
+    #[cfg(test)]
+    observe_source_run(chunks.native);
+    dedup.reset();
+    let mut overflow_pair_hash: Option<u64> = None;
+    let mut leaf_payload_bytes = 0usize;
+    let mut seen_checked = 0usize;
+    let projected = chunks.compact.into_iter().flat_map(|(blocks, resolve)| {
+        blocks.iter().flatten().map(move |pair| {
+            DistinctPair::new(
+                resolve(cfg.arena, pair.key, cfg.hasher),
+                pair.val,
+                pair.pair_hash,
+            )
+        })
+    });
+    'scan: for entry in chunks.native.iter().flatten().copied().chain(projected) {
+        if seen_checked.is_multiple_of(4_096)
+            && cfg.cancel.is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        seen_checked = seen_checked.wrapping_add(1);
+        if let Some(group_split) = filter.group
+            && !group_split.matches(entry.key.hash_key(cfg.arena, cfg.hasher))
+        {
+            continue;
+        }
+        if !filter.pair.matches(entry.pair_hash) {
+            continue;
+        }
+        let entry_payload = if cfg.partial_region_bytes.is_some() {
+            entry.val.scalar_extra_heap_bytes(cfg.arena)
+        } else {
+            0
+        };
+        if let Some(region_limit) = cfg.partial_region_bytes {
+            let next_retained = owner_region_partial_leaf_retained_bytes_for_sizes(
+                dedup.seen.len().saturating_add(1),
+                size_of::<DistinctPair<K, V>>(),
+                size_of::<K>(),
+                0,
+                dedup.allocated_bytes(),
+            )
+            .saturating_add(leaf_payload_bytes)
+            .saturating_add(entry_payload);
+            if next_retained > region_limit {
+                if dedup.seen.is_empty() {
+                    return Err(DataFusionError::ResourcesExhausted(
+                        "single distinct value exceeds bounded Partial owner-region byte limit"
+                            .to_owned(),
+                    ));
+                }
+                if dedup.contains_pair(entry, cfg.arena) {
+                    continue;
+                }
+                overflow_pair_hash = Some(entry.pair_hash);
+                break 'scan;
+            }
+        }
+        match dedup.try_insert_pair_bounded(
+            entry,
+            cfg.max_pair_slots,
+            cfg.arena,
+            tracked,
+            acc_bytes,
+        )? {
+            BoundedPairInsert::Duplicate => {}
+            BoundedPairInsert::Inserted => {
+                leaf_payload_bytes = leaf_payload_bytes.saturating_add(entry_payload);
+            }
+            BoundedPairInsert::Overflow => {
+                overflow_pair_hash = Some(entry.pair_hash);
+                break 'scan;
+            }
+        }
+    }
+    #[cfg(test)]
+    OWNER_REGION_DISTINCT_SOURCE_VISITS.fetch_add(seen_checked, Ordering::Relaxed);
+
+    if let Some(overflow_hash) = overflow_pair_hash {
+        let all_same_pair_hash = !dedup.seen.is_empty()
+            && dedup
+                .seen
+                .iter()
+                .all(|pair| pair.pair_hash == overflow_hash);
+        if !filter.can_refine() || all_same_pair_hash {
+            return Err(DataFusionError::ResourcesExhausted(
+                "distinct owner-region split exhausted hash bits within bounded pair capacity"
+                    .to_owned(),
+            ));
+        }
+        #[cfg(test)]
+        OWNER_REGION_DISTINCT_SUBDIVISIONS.fetch_add(1, Ordering::Relaxed);
+        return Ok(false);
+    }
+    #[cfg(test)]
+    if !dedup.seen.is_empty() {
+        OWNER_REGION_DISTINCT_FOLDS.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(true)
+}
+
+/// Core recursive owner-region fold driver supporting early termination via
+/// [`std::ops::ControlFlow::Break`] (used when a bounded outer [`MergeTable`]
+/// overflows its group capacity and needs to refine its group-hash split).
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if reserving bounded pair
+/// or accumulator storage exceeds `tracked`, or [`DataFusionError::Execution`]
+/// on cancellation.
+pub(super) fn fold_owner_region_subsplit_ctrl<K, V>(
+    chunks: PairSource<'_, K, V>,
+    filter: DistinctOwnerFilter,
+    cfg: &OwnerFoldConfig<'_>,
+    dedup: &mut DistinctDedupScratch<K, V>,
+    tracked: &mut TrackedReservation,
+    acc_bytes: &mut usize,
+    on_deduped_pairs: &mut impl FnMut(
+        &[DistinctPair<K, V>],
+        &mut TrackedReservation,
+        usize,
+    ) -> DataFusionResult<std::ops::ControlFlow<(), usize>>,
+) -> DataFusionResult<std::ops::ControlFlow<()>>
+where
+    K: MergeGroupKey,
+    V: DistinctValue,
+{
+    if !fill_owner_region(chunks, filter, cfg, dedup, tracked, *acc_bytes)? {
+        for sub in 0..8u64 {
+            if fold_owner_region_subsplit_ctrl(
+                chunks,
+                filter.refine_pair_child(sub),
+                cfg,
+                dedup,
+                tracked,
+                acc_bytes,
+                on_deduped_pairs,
+            )?
+            .is_break()
+            {
+                return Ok(std::ops::ControlFlow::Break(()));
+            }
+        }
+        return Ok(std::ops::ControlFlow::Continue(()));
+    }
+
+    if !dedup.seen.is_empty() {
+        let dedup_bytes = dedup.allocated_bytes();
+        match on_deduped_pairs(&dedup.seen, tracked, dedup_bytes)? {
+            std::ops::ControlFlow::Continue(next_acc) => {
+                *acc_bytes = next_acc;
+            }
+            std::ops::ControlFlow::Break(()) => {
+                return Ok(std::ops::ControlFlow::Break(()));
+            }
+        }
+    }
+    Ok(std::ops::ControlFlow::Continue(()))
+}
+
+/// Runs parallel bounded owner-region deduplication over read-only source
+/// `chunks` by distributing eight child prefixes across funded scoped
+/// threads with zero destination-bucket repartition copies, emitting each
+/// worker's accumulator per recursive leaf via `on_leaf` so worker memory stays
+/// strictly bounded by one leaf's pair and accumulator storage.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation or worker panic, and
+/// [`DataFusionError::ResourcesExhausted`] on OOM.
+pub(super) fn run_parallel_owner_region_dedup<K, V, Acc, InitAcc, OnPair, OnLeaf>(
+    chunks: &[Vec<DistinctPair<K, V>>],
+    cfg: &OwnerFoldConfig<'_>,
+    ctx: &DedupContext<'_>,
+    init_acc: InitAcc,
+    on_pair: OnPair,
+    on_leaf: OnLeaf,
+) -> DataFusionResult<()>
+where
+    K: MergeGroupKey,
+    V: DistinctValue,
+    Acc: Send,
+    InitAcc: Fn() -> Acc + Sync,
+    OnPair: Fn(&mut Acc, K, V, &mut TrackedReservation, usize) -> DataFusionResult<usize> + Sync,
+    OnLeaf: Fn(Acc, &mut TrackedReservation) -> DataFusionResult<()> + Sync,
+{
+    let memory_pool = ctx.memory_pool;
+    let cancel = ctx.cancel;
+    #[cfg(test)]
+    let workers_probe = ctx.workers_probe;
+
+    let base_shift = ctx.partition_plan.radix_shift();
+    let root = ctx.partition_plan.root_sub_split();
+    let active_workers = ctx.child_workers();
+    let total_pairs: usize = chunks.iter().map(Vec::len).sum();
+    let init_cap = total_pairs.min(cfg.max_pair_slots);
+    let next_slice = AtomicUsize::new(0);
+    let local_cancel = match cancel {
+        Some(parent) => parent.child_token(),
+        None => CancellationToken::new(),
+    };
+
+    std::thread::scope(|s| {
+        let mut schedule = TrackedReservation::for_merge_work(
+            "FusedDistinct::owner handles",
+            memory_pool,
+            ctx.phase_grant,
+        );
+        let mut handles = schedule_vec(&mut schedule, active_workers)?;
+        for w_idx in 0..active_workers {
+            let init_acc = &init_acc;
+            let on_pair = &on_pair;
+            let on_leaf = &on_leaf;
+            let local_cancel = &local_cancel;
+            let next_slice = &next_slice;
+            let phase_grant = ctx.phase_grant;
+            handles.push(s.spawn(move || -> DataFusionResult<()> {
+                let res = (|| -> DataFusionResult<()> {
+                    if local_cancel.is_cancelled() {
+                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                    }
+                    let mut cur_acc_bytes = 0usize;
+                    let mut w_tracked = TrackedReservation::for_merge_work(
+                        format!("FusedDistinct::owner_fold[{w_idx}]"),
+                        memory_pool,
+                        phase_grant,
+                    );
+                    w_tracked.sync_exact(DistinctDedupScratch::<K, V>::estimate_capacity_bytes(
+                        init_cap,
+                    ))?;
+                    let mut dedup = DistinctDedupScratch::with_capacity(init_cap);
+                    let alloc_after_init = dedup.allocated_bytes();
+                    w_tracked.sync_exact(alloc_after_init)?;
+                    let worker_cfg = OwnerFoldConfig {
+                        arena: cfg.arena,
+                        hasher: cfg.hasher,
+                        cancel: Some(local_cancel),
+                        max_pair_slots: init_cap,
+                        filter_by_group_hash: cfg.filter_by_group_hash,
+                        partial_region_bytes: cfg.partial_region_bytes,
+                    };
+                    #[cfg(test)]
+                    let mut did_work = false;
+                    loop {
+                        let slice_idx = next_slice.fetch_add(1, Ordering::Relaxed);
+                        if slice_idx >= OWNER_CHILDREN {
+                            break;
+                        }
+                        let root_split = root.refine_child(slice_idx as u64);
+                        let filter = if worker_cfg.filter_by_group_hash {
+                            DistinctOwnerFilter::with_group_and_root_pair(root_split, base_shift)
+                        } else {
+                            DistinctOwnerFilter::with_pair(root_split)
+                        };
+                        fold_owner_region_subsplit(
+                            chunks,
+                            filter,
+                            &worker_cfg,
+                            &mut dedup,
+                            &mut w_tracked,
+                            &mut cur_acc_bytes,
+                            &mut |pairs, tr, dedup_bytes| {
+                                #[cfg(test)]
+                                if !did_work {
+                                    did_work = true;
+                                    if let Some(probe) = workers_probe {
+                                        probe.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                }
+                                let mut leaf_acc = init_acc();
+                                for &entry in pairs {
+                                    let _ = on_pair(
+                                        &mut leaf_acc,
+                                        entry.key,
+                                        entry.val,
+                                        tr,
+                                        dedup_bytes,
+                                    )?;
+                                }
+                                on_leaf(leaf_acc, tr)?;
+                                tr.sync_exact(dedup_bytes)?;
+                                Ok(0)
+                            },
+                        )?;
+                    }
+                    #[cfg(test)]
+                    if dedup.allocated_bytes() > alloc_after_init {
+                        OWNER_TABLE_GROWTH_EVENTS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    drop(dedup);
+                    w_tracked.sync_exact(0)?;
+                    Ok(())
+                })();
+                if res.is_err() {
+                    local_cancel.cancel();
+                }
+                res
+            }));
+        }
+        collect_worker_results_prefer_root_cause(
+            handles.into_iter().map(|h| {
+                h.join().map_err(|_| {
+                    DataFusionError::Execution("distinct owner-fold worker panicked".to_owned())
+                })?
+            }),
+            |()| {},
+        )
+    })
+}
+
+/// Joins the producer once the receiver has drained every admitted leaf.
+///
+/// # Errors
+/// Returns a root failure from either side in preference to cancellation.
+pub(super) fn join_owner_producer(
+    producer: std::thread::ScopedJoinHandle<'_, DataFusionResult<()>>,
+    emit_err: Option<DataFusionError>,
+) -> DataFusionResult<()> {
+    let produced = producer.join().map_err(|_| {
+        DataFusionError::Execution("distinct owner-fold producer panicked".to_owned())
+    })?;
+    collect_worker_results_prefer_root_cause(
+        [emit_err.map_or(Ok(()), Err), produced].into_iter(),
+        |()| {},
+    )
+}

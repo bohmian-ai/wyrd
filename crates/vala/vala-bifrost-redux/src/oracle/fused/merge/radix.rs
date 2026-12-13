@@ -1,279 +1,5 @@
-//! Safe stack-staged software write-combining (SWWC) radix repartitioning and
-//! bucket ownership for high-cardinality `oracle/fused/` merge partitions.
-//!
-//! Co-routes both rider rows (`RiderChunk<K>`) and `COUNT(DISTINCT)` pair
-//! streams (`DistinctPartitionChunks<K>`) by the same group-hash bit slice so
-//! every `(group_key, distinct_val)` pair lands in the exact same L2-resident
-//! sub-bucket as its group's ordinary rider accumulators.
-
-use datafusion::common::hash_utils::LocalByteHasher;
-use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use tokio_util::sync::CancellationToken;
-
-use crate::oracle::fused::distinct::DistinctPartitionChunks;
-pub(crate) use crate::oracle::vortex_engine::partitions::SWWC_MAX_BUCKETS;
-use crate::oracle::vortex_engine::partitions::{
-    RadixSplitSpec as EngineRadixSplitSpec, SWWC_BURST_NARROW, SWWC_BURST_WIDE,
-    scatter_swwc_staged as canonical_scatter_swwc_staged,
-};
-
-use super::{
-    ByteArena, MergeGroupKey, RadixSplitSpec, RiderChunk, ScatterAccounting, vec_growth_bytes_for,
-};
-
-/// Per-bucket grouped `COUNT(DISTINCT)` chunks `(distinct_idx, chunks, total_pairs)`.
-pub(crate) type DistinctBucketList<K> = Vec<(usize, DistinctPartitionChunks<K>, usize)>;
-
-/// One L2-resident radix sub-bucket holding co-routed rider rows and
-/// `COUNT(DISTINCT)` pair chunks for a slice of `group_hash` bits.
-pub(crate) struct RadixBucket<K: MergeGroupKey> {
-    /// Ordinary rider rows routed to this sub-bucket.
-    pub(crate) riders: RiderChunk<K>,
-    /// Grouped `COUNT(DISTINCT)` pair chunks routed to this sub-bucket.
-    pub(crate) distinct: DistinctBucketList<K>,
-}
-
-impl<K: MergeGroupKey> RadixBucket<K> {
-    /// Returns `true` when this bucket holds neither rider rows nor distinct pairs.
-    #[inline]
-    #[must_use]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.riders.is_empty() && self.distinct.is_empty()
-    }
-
-    /// Estimates heap bytes retained by this bucket.
-    #[must_use]
-    pub(crate) fn allocated_bytes(&self) -> usize {
-        let dist_bytes: usize = self
-            .distinct
-            .iter()
-            .map(|(_, chunks, _)| chunks.allocated_bytes())
-            .sum();
-        self.riders.allocated_bytes().saturating_add(dist_bytes)
-    }
-}
-
-/// Estimates total heap bytes held across a slice of radix buckets.
-#[must_use]
-pub(crate) fn estimate_buckets_bytes<K: MergeGroupKey>(buckets: &[RadixBucket<K>]) -> usize {
-    buckets.iter().map(RadixBucket::allocated_bytes).sum()
-}
-
-/// Scatters one [`RiderChunk`] into `buckets` using stack-resident SWWC staging,
-/// pre-admitting any destination bucket growth through `accounting` BEFORE
-/// pushing and polling `cancel` every 4,096 rows.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::ResourcesExhausted`] if destination growth
-/// exceeds the query pool or [`DataFusionError::Execution`] on cancellation.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal rider scatter helper passing chunk, buckets, tracked byte total, spec, arena, hasher, accounting, and cancel token"
-)]
-fn scatter_rider_chunk<K: MergeGroupKey>(
-    chunk: &RiderChunk<K>,
-    buckets: &mut [RadixBucket<K>],
-    bucket_bytes: &mut usize,
-    spec: RadixSplitSpec,
-    arena: &ByteArena,
-    hasher: &LocalByteHasher,
-    accounting: &mut ScatterAccounting<'_>,
-    cancel: Option<&CancellationToken>,
-) -> DataFusionResult<()> {
-    if chunk.is_empty() {
-        return Ok(());
-    }
-    let num_riders = chunk.num_riders;
-    let flush = |sb: usize, ks: &[K], row_indices: &[usize]| -> DataFusionResult<()> {
-        let dst = &mut buckets[sb].riders;
-        let key_growth = vec_growth_bytes_for(&dst.keys, ks.len());
-        let rider_growth = vec_growth_bytes_for(&dst.riders, row_indices.len() * num_riders);
-        let growth = key_growth.saturating_add(rider_growth);
-        if growth > 0 {
-            accounting.try_grow_with(bucket_bytes.saturating_add(growth))?;
-        }
-        let before = dst.allocated_bytes();
-        dst.keys.extend_from_slice(ks);
-        if num_riders > 0 {
-            for &row_idx in row_indices {
-                let start = row_idx * num_riders;
-                dst.riders
-                    .extend_from_slice(&chunk.riders[start..start + num_riders]);
-            }
-        }
-        let after = dst.allocated_bytes();
-        *bucket_bytes = bucket_bytes.saturating_add(after.saturating_sub(before));
-        Ok(())
-    };
-    let engine_spec = EngineRadixSplitSpec {
-        num_buckets: spec.num_buckets,
-        shift: spec.shift,
-    };
-    let check_cancel = || -> DataFusionResult<()> {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            Err(DataFusionError::Execution("query cancelled".to_owned()))
-        } else {
-            Ok(())
-        }
-    };
-    if spec.num_buckets <= SWWC_MAX_BUCKETS {
-        if size_of::<K>() <= 16 {
-            canonical_scatter_swwc_staged::<
-                K,
-                usize,
-                DataFusionError,
-                SWWC_MAX_BUCKETS,
-                SWWC_BURST_NARROW,
-            >(
-                &chunk.keys,
-                engine_spec,
-                None,
-                |k| k.hash_key(arena, hasher),
-                |row_idx| row_idx,
-                check_cancel,
-                flush,
-            )?;
-        } else {
-            canonical_scatter_swwc_staged::<
-                K,
-                usize,
-                DataFusionError,
-                SWWC_MAX_BUCKETS,
-                SWWC_BURST_WIDE,
-            >(
-                &chunk.keys,
-                engine_spec,
-                None,
-                |k| k.hash_key(arena, hasher),
-                |row_idx| row_idx,
-                check_cancel,
-                flush,
-            )?;
-        }
-    } else {
-        for (row_idx, &k) in chunk.keys.iter().enumerate() {
-            if row_idx.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled)
-            {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            let h = k.hash_key(arena, hasher);
-            let sb = spec.bucket_for_hash(h);
-            let dst = &mut buckets[sb].riders;
-            let key_growth = vec_growth_bytes_for(&dst.keys, 1);
-            let rider_growth = vec_growth_bytes_for(&dst.riders, num_riders);
-            let growth = key_growth.saturating_add(rider_growth);
-            if growth > 0 {
-                accounting.try_grow_with(bucket_bytes.saturating_add(growth))?;
-            }
-            let before = dst.allocated_bytes();
-            let start = row_idx * num_riders;
-            dst.push_row(k, &chunk.riders[start..start + num_riders]);
-            let after = dst.allocated_bytes();
-            *bucket_bytes = bucket_bytes.saturating_add(after.saturating_sub(before));
-        }
-    }
-    Ok(())
-}
-
-/// Scatters a partition's rider chunks and co-routed `COUNT(DISTINCT)` pair
-/// chunks into `spec.num_buckets` power-of-two [`RadixBucket`]s, stream-freeing
-/// drained chunks and charging actual bucket capacities through `accounting`.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::ResourcesExhausted`] if any bucket allocation
-/// exceeds the query memory pool limit or [`DataFusionError::Execution`] on
-/// cancellation.
-///
-/// # Panics
-///
-/// Panics in debug builds if `spec.num_buckets` is not a power of two.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal radix partition scatter passing rider chunks, distinct chunks, rider count, split spec, arena, hasher, accounting, and cancel token"
-)]
-pub(crate) fn scatter_partition_into_buckets<K: MergeGroupKey>(
-    mut rider_chunks: Vec<RiderChunk<K>>,
-    distinct_chunks: Vec<(usize, DistinctPartitionChunks<K>)>,
-    num_riders: usize,
-    spec: RadixSplitSpec,
-    arena: &ByteArena,
-    hasher: &LocalByteHasher,
-    accounting: &mut ScatterAccounting<'_>,
-    cancel: Option<&CancellationToken>,
-) -> DataFusionResult<Vec<RadixBucket<K>>> {
-    debug_assert!(spec.num_buckets.is_power_of_two());
-    if cancel.is_some_and(CancellationToken::is_cancelled) {
-        return Err(DataFusionError::Execution("query cancelled".to_owned()));
-    }
-    let total_rows: usize = rider_chunks.iter().map(RiderChunk::len).sum();
-    let per_bucket_cap = if total_rows > 0 {
-        total_rows.div_ceil(spec.num_buckets)
-    } else {
-        0
-    };
-    let est_bucket_bytes =
-        spec.num_buckets
-            .saturating_mul(RiderChunk::<K>::estimate_pooled_capacity_bytes(
-                per_bucket_cap,
-                num_riders,
-            ));
-    accounting.sync_with(est_bucket_bytes)?;
-
-    let mut buckets: Vec<RadixBucket<K>> = (0..spec.num_buckets)
-        .map(|_| RadixBucket {
-            riders: RiderChunk::with_pooled_capacity(per_bucket_cap, num_riders),
-            distinct: Vec::new(),
-        })
-        .collect();
-
-    let mut rider_bucket_bytes = estimate_buckets_bytes(&buckets);
-    accounting.sync_with(rider_bucket_bytes)?;
-
-    for chunk in rider_chunks.drain(..) {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        let freed = chunk.allocated_bytes();
-        scatter_rider_chunk(
-            &chunk,
-            &mut buckets,
-            &mut rider_bucket_bytes,
-            spec,
-            arena,
-            hasher,
-            accounting,
-            cancel,
-        )?;
-        drop(chunk);
-        accounting.release_drained(freed);
-        accounting.sync_with(rider_bucket_bytes)?;
-    }
-
-    let saved_base = accounting.base_bytes;
-    accounting.base_bytes = saved_base.saturating_add(rider_bucket_bytes);
-    let mut dist_bucket_bytes = 0usize;
-
-    for (distinct_idx, dchunks) in distinct_chunks {
-        let (split_buckets, added_bytes) =
-            dchunks.scatter_by_group_bits(spec, arena, hasher, accounting, cancel)?;
-        for (sb, sub_chunks) in split_buckets.into_iter().enumerate() {
-            let pairs = sub_chunks.total_pairs();
-            if pairs > 0 {
-                buckets[sb].distinct.push((distinct_idx, sub_chunks, pairs));
-            }
-        }
-        dist_bucket_bytes = dist_bucket_bytes.saturating_add(added_bytes);
-        accounting.base_bytes = saved_base
-            .saturating_add(rider_bucket_bytes)
-            .saturating_add(dist_bucket_bytes);
-    }
-
-    accounting.base_bytes = saved_base;
-    accounting.sync_exact_with(estimate_buckets_bytes(&buckets))?;
-    Ok(buckets)
-}
+//! Unit tests verifying bounded source-run owner-fold grouped distinct + rider
+//! merging under forced refinement thresholds and constrained memory pools.
 
 #[cfg(test)]
 mod tests {
@@ -286,29 +12,31 @@ mod tests {
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
     use crate::oracle::fused::distinct::{
-        DISTINCT_PARTITIONS, DistinctPartitionChunks, DistinctSwwcStage, DistinctWorkerStream,
+        DistinctPartitionChunks, DistinctSwwcStage, DistinctWorkerStream,
     };
     use crate::oracle::fused::merge::{
         BYTE_HASHER_SEED, ByteArena, FusedGroupKey, MergeGroupKey, PartitionMergeContext,
-        RiderChunk, RiderKind, RiderState, merge_partition_with_threshold,
+        PartitionPlan, RiderChunk, RiderKind, RiderState, merge_partition_with_threshold,
     };
     use crate::oracle::fused::spec::AggregateOutputMode;
+    use crate::oracle::memory::MergePhaseGrant;
 
-    type PartitionedRiders = [Vec<RiderChunk<FusedGroupKey>>; DISTINCT_PARTITIONS];
-    type PartitionedDistincts =
-        [Vec<(usize, DistinctPartitionChunks<FusedGroupKey>)>; DISTINCT_PARTITIONS];
+    type PartitionedRiders = Vec<Vec<RiderChunk<FusedGroupKey>>>;
+    type PartitionedDistincts = Vec<Vec<(usize, DistinctPartitionChunks<FusedGroupKey>)>>;
 
     /// Helper building one partition's rider + distinct chunks from
     /// `(group, distinct_key_opt, value)` rows.
     fn build_partitioned_inputs(
+        plan: PartitionPlan,
         rows: &[(&str, Option<&str>, i64)],
         arena: &mut ByteArena,
         hasher: &LocalByteHasher,
     ) -> (PartitionedRiders, PartitionedDistincts) {
-        let mut rider_parts: [RiderChunk<FusedGroupKey>; DISTINCT_PARTITIONS] =
-            std::array::from_fn(|_| RiderChunk::new(3));
-        let mut dist_stream = DistinctWorkerStream::new(false);
-        let mut dist_stage = DistinctSwwcStage::new();
+        let num_parts = plan.num_partitions();
+        let mut rider_parts: Vec<RiderChunk<FusedGroupKey>> =
+            (0..num_parts).map(|_| RiderChunk::new(3)).collect();
+        let mut dist_stream = DistinctWorkerStream::new(plan, false);
+        let mut dist_stage = DistinctSwwcStage::new(plan);
 
         for &(group, dkey, val) in rows {
             let gk = FusedGroupKey::Str(Some(
@@ -317,10 +45,8 @@ mod tests {
                     .expect("group bytes fit"),
             ));
             let gh = gk.hash_key(arena, hasher);
-            let p =
-                usize::try_from(gh & ((DISTINCT_PARTITIONS - 1) as u64)).expect("partition fits");
+            let p = plan.partition_for_hash(gh);
 
-            // Riders: SUM(value), COUNT(*), AVG(value) — EVERY selected row updates riders!
             let row_riders = [
                 RiderState::SumI64 {
                     sum: val,
@@ -334,7 +60,6 @@ mod tests {
             ];
             rider_parts[p].push_row(gk, &row_riders);
 
-            // Distinct stream: only non-NULL distinct keys enter the dedup stream.
             if let Some(dk) = dkey {
                 let dv = arena
                     .push_bytes(dk.as_bytes(), hasher)
@@ -345,32 +70,35 @@ mod tests {
         dist_stage.flush(&mut dist_stream);
 
         let dist_blocks = dist_stream.finish();
-        let rider_out = std::array::from_fn(|p| {
-            let chunk = std::mem::replace(&mut rider_parts[p], RiderChunk::new(3));
-            if chunk.is_empty() {
-                Vec::new()
-            } else {
-                vec![chunk]
-            }
-        });
-        let dist_out = std::array::from_fn(|p| {
-            let blocks = dist_blocks[p].clone();
-            if blocks.is_empty() {
-                Vec::new()
-            } else {
-                vec![(0usize, DistinctPartitionChunks::Bytes(blocks))]
-            }
-        });
+        let rider_out: PartitionedRiders = rider_parts
+            .into_iter()
+            .map(|chunk| {
+                if chunk.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![chunk]
+                }
+            })
+            .collect();
+        let dist_out: PartitionedDistincts = dist_blocks
+            .into_iter()
+            .map(|blocks| {
+                if blocks.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![(0usize, DistinctPartitionChunks::Bytes(blocks))]
+                }
+            })
+            .collect();
         (rider_out, dist_out)
     }
 
     #[test]
-    fn radix_scatter_preserves_exact_distinct_counts_and_rider_multiplicity() {
+    fn owner_fold_preserves_exact_distinct_counts_and_rider_multiplicity() {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
         let mut arena = ByteArena::new();
 
-        // Acceptance 3.4 dataset + extra groups spanning multiple radix partitions.
         let mut rows: Vec<(&str, Option<&str>, i64)> = vec![
             ("a", Some("x"), 10),
             ("a", Some("x"), 20),
@@ -378,7 +106,6 @@ mod tests {
             ("a", None, 40),
             ("b", None, 5),
         ];
-        // Add repeated pairs across additional groups so multiple radix partitions are populated.
         let extra_groups = ["g0", "g1", "g2", "g3", "g4", "g5", "g6", "g7"];
         for g in extra_groups {
             rows.push((g, Some("k1"), 7));
@@ -387,7 +114,8 @@ mod tests {
             rows.push((g, None, 10));
         }
 
-        let (rider_parts, dist_parts) = build_partitioned_inputs(&rows, &mut arena, &hasher);
+        let plan = PartitionPlan::default_plan();
+        let (rider_parts, dist_parts) = build_partitioned_inputs(plan, &rows, &mut arena, &hasher);
         let rider_kinds = [
             RiderKind::Sum {
                 input_type: DataType::Int64,
@@ -398,6 +126,10 @@ mod tests {
                 input_type: DataType::Int64,
             },
         ];
+        let mut grant =
+            MergePhaseGrant::acquire(&pool, "test_owner_fold_merge", 1, 0, None).expect("grant");
+        let owner_share = grant.owner_share();
+        grant.release_grant();
         let ctx = PartitionMergeContext {
             rider_kinds: &rider_kinds,
             num_distincts: 1,
@@ -409,13 +141,16 @@ mod tests {
             max_dedup_threads: 1,
             cancel: None,
             top_k: None,
+            partition_plan: plan,
+            owner_share,
+            phase_grant: None,
         };
 
-        // Force radix sub-bucketing with threshold = 1 so EVERY non-empty partition exercises scatter.
+        // Force bounded 8-way SubSplitFilter owner folding with threshold = 1.
         let mut by_group: HashMap<String, (u64, i64, i64, f64)> = HashMap::new();
         for (rc, dc) in rider_parts.into_iter().zip(dist_parts) {
             let merged = merge_partition_with_threshold(rc, dc, &ctx, 1)
-                .expect("forced radix scatter merge succeeds");
+                .expect("forced bounded owner-fold merge succeeds");
             if !merged.groups.is_empty() {
                 assert!(
                     merged.reserved_bytes() > 0 && pool.reserved() >= merged.reserved_bytes(),
@@ -460,8 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn radix_scatter_oom_returns_error_and_releases_memory() {
-        // Tiny memory pool (64 bytes) guarantees OOM during radix scatter.
+    fn owner_fold_oom_returns_error_and_releases_memory() {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
         let mut arena = ByteArena::new();
@@ -473,7 +207,8 @@ mod tests {
             ("a", None, 40),
             ("b", None, 5),
         ];
-        let (rider_parts, dist_parts) = build_partitioned_inputs(&rows, &mut arena, &hasher);
+        let plan = PartitionPlan::default_plan();
+        let (rider_parts, dist_parts) = build_partitioned_inputs(plan, &rows, &mut arena, &hasher);
         let rider_kinds = [
             RiderKind::Sum {
                 input_type: DataType::Int64,
@@ -484,6 +219,10 @@ mod tests {
                 input_type: DataType::Int64,
             },
         ];
+        let mut grant =
+            MergePhaseGrant::acquire(&pool, "test_owner_fold_merge", 1, 0, None).expect("grant");
+        let owner_share = grant.owner_share();
+        grant.release_grant();
         let ctx = PartitionMergeContext {
             rider_kinds: &rider_kinds,
             num_distincts: 1,
@@ -495,6 +234,9 @@ mod tests {
             max_dedup_threads: 1,
             cancel: None,
             top_k: None,
+            partition_plan: plan,
+            owner_share,
+            phase_grant: None,
         };
 
         let mut saw_oom = false;
@@ -503,7 +245,7 @@ mod tests {
                 continue;
             }
             let err = merge_partition_with_threshold(rc, dc, &ctx, 1)
-                .expect_err("64-byte pool must trigger OOM on radix scatter");
+                .expect_err("64-byte pool must trigger OOM on bounded owner fold");
             assert!(
                 matches!(err, DataFusionError::ResourcesExhausted(_)),
                 "expected ResourcesExhausted, got {err:?}"

@@ -298,7 +298,10 @@ fn extract_top_k_spec_through_wrappers(
     if sort_cols.is_empty() {
         return None;
     }
-    Some(TopKSpec { limit, sort_cols })
+    Some(TopKSpec {
+        limit,
+        sort_cols: sort_cols.into(),
+    })
 }
 
 /// Returns `true` when `agg` has any unsupported clause (`GROUPING SETS`/multiple
@@ -1002,7 +1005,7 @@ fn try_fuse_aggregate(
     // aggregate output schema when redundant dependent keys were removed.
     let remapped_top_k = if has_trimmed_keys {
         top_k.and_then(|mut spec| {
-            for sc in &mut spec.sort_cols {
+            for sc in Arc::make_mut(&mut spec.sort_cols) {
                 if sc.output_col < orig_key_count {
                     sc.output_col = orig_to_kept[sc.output_col]?;
                 } else {

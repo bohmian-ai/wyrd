@@ -551,7 +551,8 @@ fn cost_contract_harness_counters_track_allocs_reallocs_and_noop_reservations() 
     );
 
     res.try_grow_to(8192).expect("grow before handoff");
-    let ingest_pool = IngestReservationPool::new(vec![res]);
+    let ingest_pool = IngestReservationPool::default();
+    ingest_pool.push_reservation(res).expect("worker slot");
     let ((), lock_counts) = count_reservation_work(|| {
         ingest_pool.release(4096);
         ingest_pool.shrink_to(0);

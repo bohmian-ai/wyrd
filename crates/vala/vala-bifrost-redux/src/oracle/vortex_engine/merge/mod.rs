@@ -1,7 +1,7 @@
 //! Output-partition merge stage of the bounded source-run fold aggregation engine.
 //!
-//! For each radix partition `p ∈ 0..NUM_PARTITIONS` (executed in parallel across
-//! output partitions):
+//! For each runtime radix partition `p ∈ 0..partition_plan.num_partitions()`
+//! (executed in parallel across output partitions):
 //! - Folds read-only ingest [`FlushedPart`] and [`PartitionScatter`] source runs
 //!   directly into one bounded L2-resident [`MergeTable`] via [`SubSplitFilter`]
 //!   without allocating or scattering destination key slabs.
@@ -22,7 +22,7 @@ use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use tokio_util::sync::CancellationToken;
 
 use self::table::MergeScratch;
@@ -32,28 +32,201 @@ use super::german_str::{BYTE_HASHER_SEED, GermanStr, StrStore, table_hash};
 use super::having::{HavingPredicate, matches_all_having};
 use super::key_layout::{FixedPlusStrOutputSlot, GroupKey};
 use super::memory::{IngestReservationPool, TrackedReservation};
-use super::output::build_output_batches;
+use super::output::{build_output_batches, emit_admitted};
 use super::partitions::{
-    FixedPlusStrPartitions, FlushedPart, IngestOutput, IngestPartitions, NUM_PARTITIONS,
-    PartitionInput, PartitionScatter, PartitionSlot, SubSplitFilter,
-    record_direct_source_fold_pass,
+    FixedPlusStrPartitions, FlushedPart, IngestOutput, IngestPartitions, PartitionInput,
+    PartitionScatter, PartitionSlot, SubSplitFilter, record_direct_source_fold_pass,
 };
 use super::top_k::{BorrowedSortVal, StreamingTopK, TopKSpec};
 use super::unordered_limit::emit_locked_results;
-use crate::oracle::memory::pool_owner_region_bytes;
+use crate::oracle::hash_partition::PartitionPlan;
+use crate::oracle::memory::{MergePhaseGrant, RetainedBatches};
 
-/// Bit shift past ingest's `NUM_PARTITIONS` radix bits (`log2(32) = 5`).
-const MERGE_RADIX_SHIFT: u32 = NUM_PARTITIONS.trailing_zeros();
+/// One phase grant retained until its last worker starts. Active workers then
+/// own its lifetime independently of the cached ingest result.
+pub(super) struct MergeAdmission {
+    /// Largest physical input across all leaves of any one selector.
+    selector_rows: usize,
+    /// Independent physical bound for the composite empty-string selector.
+    empty_selector_rows: usize,
+    /// Remaining output owners and their single shared grant.
+    pending: Mutex<Option<(usize, Arc<MergePhaseGrant>)>>,
+}
 
-/// Derives the exact largest group capacity whose [`MergeTable`] footprint
-/// (`FlatTagTable` + keys + optional hashes + packed accumulator words) fits
-/// within `region_bytes`, using [`MergeTable::estimate_capacity_bytes`].
+impl MergeAdmission {
+    /// Sizes one reusable table from the largest physical partition. Main and
+    /// empty-string lanes execute sequentially and reuse the same budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns a resource error if admission fails.
+    pub(super) fn acquire(
+        data: &mut IngestPartitions,
+        aggs: &[AggKind],
+        top: Option<&TopKSpec>,
+        pool: &Arc<dyn MemoryPool>,
+        owners: usize,
+    ) -> DataFusionResult<Self> {
+        // All routed outputs must start or be released, but only populated
+        // stripes compete for scratch. Both composite lanes share a stripe.
+        let owners = owners.max(1);
+        let mut populated = vec![false; owners];
+        let mut selector_rows = 0;
+        let mut empty_selector_rows = 0;
+        let bytes = match data {
+            IngestPartitions::Empty { .. } | IngestPartitions::Locked { .. } => 0,
+            IngestPartitions::FixedU32 { parts, .. } => {
+                lane_bytes(parts, &mut populated, aggs, top, &mut selector_rows)
+            }
+            IngestPartitions::FixedU64 { parts, .. } => {
+                lane_bytes(parts, &mut populated, aggs, top, &mut selector_rows)
+            }
+            IngestPartitions::FixedU128 { parts, .. } => {
+                lane_bytes(parts, &mut populated, aggs, top, &mut selector_rows)
+            }
+            IngestPartitions::GermanStr { parts, .. }
+            | IngestPartitions::RowBytes { parts, .. } => {
+                lane_bytes(parts, &mut populated, aggs, top, &mut selector_rows)
+            }
+            IngestPartitions::FixedPlusStr { lanes, .. } => match lanes {
+                FixedPlusStrPartitions::U64 { main, empty_str } => {
+                    lane_bytes(main, &mut populated, aggs, top, &mut selector_rows).max(lane_bytes(
+                        empty_str,
+                        &mut populated,
+                        aggs,
+                        top,
+                        &mut empty_selector_rows,
+                    ))
+                }
+                FixedPlusStrPartitions::U128 { main, empty_str } => {
+                    lane_bytes(main, &mut populated, aggs, top, &mut selector_rows).max(lane_bytes(
+                        empty_str,
+                        &mut populated,
+                        aggs,
+                        top,
+                        &mut empty_selector_rows,
+                    ))
+                }
+            },
+        };
+
+        let active = populated.into_iter().filter(|used| *used).count().max(1);
+        let requested = (bytes.saturating_add(7) & !7).saturating_mul(active);
+        let requested = match pool.memory_limit() {
+            datafusion::execution::memory_pool::MemoryLimit::Finite(limit) => {
+                requested.min(limit.saturating_sub(pool.reserved()) / 2)
+            }
+            _ => requested,
+        };
+        let grant = MergePhaseGrant::acquire(
+            pool,
+            "VortexAggregateExec::merge",
+            active,
+            0,
+            Some(requested),
+        )?;
+        Ok(Self {
+            selector_rows,
+            empty_selector_rows,
+            pending: Mutex::new(Some((owners, Arc::new(grant)))),
+        })
+    }
+
+    /// Hands a worker its share without keeping completed work charged on the plan.
+    ///
+    /// # Errors
+    ///
+    /// Rejects attempts to reuse drained or aborted ingest data.
+    fn worker(&self) -> DataFusionResult<Arc<MergePhaseGrant>> {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (remaining, grant) = pending
+            .as_mut()
+            .ok_or_else(|| DataFusionError::Execution("merge phase already drained".into()))?;
+        let worker = Arc::clone(grant);
+        *remaining -= 1;
+        if *remaining == 0 {
+            *pending = None;
+        }
+        Ok(worker)
+    }
+
+    /// Releases any unstarted phase grant ownership immediately (used when an
+    /// output stream is dropped or cancelled before all sibling partitions start).
+    pub(super) fn release_pending(&self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+}
+
+/// Includes the nullable side accumulator even when no ordinary keys exist.
+fn input_rows<K: GroupKey>(input: &PartitionInput<K>) -> usize {
+    input
+        .flushed
+        .iter()
+        .map(|f| f.keys.len())
+        .sum::<usize>()
+        .saturating_add(input.scattered.iter().map(|s| s.keys.len()).sum::<usize>())
+        .saturating_add(usize::from(input.null_acc.is_some()))
+}
+
+/// Counts physical keys without replaying source rows or locking unpublished slots.
+fn lane_bytes<K: GroupKey>(
+    parts: &mut [PartitionSlot<K>],
+    populated: &mut [bool],
+    aggs: &[AggKind],
+    top: Option<&TopKSpec>,
+    selector_rows: &mut usize,
+) -> usize {
+    let mut rows = 0;
+    for (index, slot) in parts.iter_mut().enumerate() {
+        let Some(input) = slot
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        else {
+            continue;
+        };
+        let count = input_rows(input);
+        populated[index % populated.len()] |= count > 0;
+        rows = rows.max(count);
+    }
+    *selector_rows = rows;
+    if rows == 0 {
+        return 0;
+    }
+    let bounded = top.map(|spec| spec.bounded(rows));
+    working_bytes::<K>(rows.max(64), aggs, bounded.as_deref())
+}
+
+/// Includes row scratch, table storage, and simultaneous emission/Top-K drain
+/// buffers (`heap` + `(top_keys, top_accs)` while the reusable table is live).
+fn working_bytes<K: GroupKey>(rows: usize, aggs: &[AggKind], top: Option<&TopKSpec>) -> usize {
+    let row = aggs.len().saturating_mul(size_of::<AccSlot>());
+    let key_and_row = size_of::<Option<K>>().saturating_add(row);
+    let emission = top.map_or_else(
+        || rows.saturating_mul(key_and_row),
+        |spec| StreamingTopK::<Option<K>>::working_bytes(spec, aggs.len()),
+    );
+    MergeTable::<K>::estimate_capacity_bytes(rows, aggs)
+        .saturating_add(row)
+        .saturating_add(emission)
+}
+
+/// Fits the table, reusable scratch, and emission work within the owner share.
 ///
 /// Returns `None` when even a single group cannot fit within `region_bytes`.
 #[inline]
 #[must_use]
-fn owner_region_max_groups<K: GroupKey>(aggs: &[AggKind], region_bytes: usize) -> Option<usize> {
-    if MergeTable::<K>::estimate_capacity_bytes(1, aggs) > region_bytes {
+fn owner_region_max_groups<K: GroupKey>(
+    aggs: &[AggKind],
+    region_bytes: usize,
+    top: Option<&TopKSpec>,
+) -> Option<usize> {
+    if working_bytes::<K>(1, aggs, top) > region_bytes {
         return None;
     }
     let mut lo = 1usize;
@@ -61,7 +234,7 @@ fn owner_region_max_groups<K: GroupKey>(aggs: &[AggKind], region_bytes: usize) -
     let mut hi = (region_bytes / min_entry_bytes).max(1);
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
-        if MergeTable::<K>::estimate_capacity_bytes(mid, aggs) <= region_bytes {
+        if working_bytes::<K>(mid, aggs, top) <= region_bytes {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -84,6 +257,8 @@ pub(crate) struct MergeContext<'a> {
     pub(crate) top_k: Option<&'a TopKSpec>,
     /// Number of GROUP BY output key columns.
     pub(crate) num_key_cols: usize,
+    /// The physical key is an Arrow row encoded into a single string handle.
+    pub(crate) arrow_rows: bool,
     /// Read-only string store over frozen dicts and worker arenas.
     pub(crate) store: &'a StrStore<'a>,
     /// Fixed-seed byte hasher.
@@ -129,7 +304,7 @@ pub(crate) struct MergeRunRequest<'a> {
 pub(crate) fn aggregate_output_partition(
     req: MergeRunRequest<'_>,
 ) -> DataFusionResult<Vec<RecordBatch>> {
-    aggregate_output_partition_with_cancel(req, None)
+    aggregate_output_partition_with_cancel(req, None).map(RetainedBatches::into_batches)
 }
 
 /// Executes the merge stage for one output partition `req.out_part` over its
@@ -143,6 +318,39 @@ pub(crate) fn aggregate_output_partition(
 pub(crate) fn aggregate_output_partition_with_cancel(
     req: MergeRunRequest<'_>,
     cancel: Option<&CancellationToken>,
+) -> DataFusionResult<RetainedBatches> {
+    if req.out_part >= req.ingest.partition_plan.num_partitions() {
+        return Ok(RetainedBatches::from_parts(Vec::new(), Vec::new()));
+    }
+    let admission = &req.ingest.merge_grant;
+    let grant = admission.worker()?;
+    let mut output = MemoryConsumer::new("VortexAggregateExec::output").register(req.memory_pool);
+    let result = merge_output(req, cancel, &grant, &mut output)
+        .map(|batches| RetainedBatches::from_parts(batches, Vec::new()));
+    if result.is_err() {
+        admission
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+    result
+}
+
+/// Charges only worker state to the phase. Emitted arrays outlive that phase.
+///
+/// # Errors
+///
+/// Propagates admission, cancellation, decoding and output failures.
+///
+/// # Panics
+///
+/// Panics if a non-null lane contains a null key.
+fn merge_output(
+    req: MergeRunRequest<'_>,
+    cancel: Option<&CancellationToken>,
+    grant: &Arc<MergePhaseGrant>,
+    output: &mut MemoryReservation,
 ) -> DataFusionResult<Vec<RecordBatch>> {
     let MergeRunRequest {
         out_part,
@@ -154,14 +362,11 @@ pub(crate) fn aggregate_output_partition_with_cancel(
         having,
         top_k,
         output_schema,
-        memory_pool,
+        memory_pool: _,
     } = req;
+
     let store = StrStore::new(ingest.borrowed_dicts.as_slice(), &ingest.worker_arenas);
     let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-    let mut tracked = TrackedReservation::new(
-        format!("VortexAggregateExec::merge[{out_part}]"),
-        memory_pool,
-    );
     let ctx = MergeContext {
         aggs,
         scatter_spec,
@@ -169,16 +374,31 @@ pub(crate) fn aggregate_output_partition_with_cancel(
         having,
         top_k,
         num_key_cols: ingest.data.num_key_cols(),
+        arrow_rows: matches!(&ingest.data, IngestPartitions::RowBytes { schema, .. } if schema.composite.is_none()),
         store: &store,
         hasher: &hasher,
         output_schema,
         ingest_res: &ingest.ingest_reservations,
     };
 
-    let owner_region_bytes = pool_owner_region_bytes(memory_pool, num_out_parts);
-    let part_indices: Vec<usize> = (0..NUM_PARTITIONS)
-        .filter(|p| p % num_out_parts == out_part)
-        .collect();
+    let plan = ingest.partition_plan;
+    let part_indices = || (out_part..plan.num_partitions()).step_by(num_out_parts);
+    let main_lane = || {
+        (
+            part_indices(),
+            grant,
+            plan,
+            ingest.merge_grant.selector_rows,
+        )
+    };
+    let empty = || {
+        (
+            part_indices(),
+            grant,
+            plan,
+            ingest.merge_grant.empty_selector_rows,
+        )
+    };
 
     match &ingest.data {
         IngestPartitions::Empty { accs } => {
@@ -191,7 +411,9 @@ pub(crate) fn aggregate_output_partition_with_cancel(
             if !matches_all_having(having, accs, aggs) {
                 return Ok(Vec::new());
             }
-            build_output_batches(output_schema, Vec::new(), aggs, mode, accs, 1, &store)
+            emit_admitted(Some(output), &ctx, 1, [], accs, || {
+                build_output_batches(output_schema, Vec::new(), aggs, mode, accs, 1, &store)
+            })
         }
         IngestPartitions::Locked {
             locked,
@@ -202,49 +424,49 @@ pub(crate) fn aggregate_output_partition_with_cancel(
             if out_part != 0 {
                 return Ok(Vec::new());
             }
-            emit_locked_results(locked, accs, seen, layout, &ctx)
+            emit_locked_results(locked, accs, seen, layout, &ctx, output)
         }
         IngestPartitions::FixedU32 { schema, parts } => run_merge_parts(
             parts,
-            (&part_indices, owner_region_bytes),
+            main_lane(),
             &ctx,
-            &mut tracked,
+            output,
             cancel,
             |k_opt, ci| match k_opt {
                 Some(k) => schema.borrowed_sort_val(u128::from(k), ci),
                 None => null_fixed_borrowed_sort_val(&schema.cols[ci].data_type),
             },
-            |ks| Ok(schema.decode_u32_keys_opt(ks)),
+            |ks| Ok(schema.decode_keys_opt(ks)),
         ),
         IngestPartitions::FixedU64 { schema, parts } => run_merge_parts(
             parts,
-            (&part_indices, owner_region_bytes),
+            main_lane(),
             &ctx,
-            &mut tracked,
+            output,
             cancel,
             |k_opt, ci| match k_opt {
                 Some(k) => schema.borrowed_sort_val(u128::from(k), ci),
                 None => null_fixed_borrowed_sort_val(&schema.cols[ci].data_type),
             },
-            |ks| Ok(schema.decode_u64_keys_opt(ks)),
+            |ks| Ok(schema.decode_keys_opt(ks)),
         ),
         IngestPartitions::FixedU128 { schema, parts } => run_merge_parts(
             parts,
-            (&part_indices, owner_region_bytes),
+            main_lane(),
             &ctx,
-            &mut tracked,
+            output,
             cancel,
             |k_opt, ci| match k_opt {
                 Some(k) => schema.borrowed_sort_val(k, ci),
                 None => null_fixed_borrowed_sort_val(&schema.cols[ci].data_type),
             },
-            |ks| Ok(schema.decode_u128_keys_opt(ks)),
+            |ks| Ok(schema.decode_keys_opt(ks)),
         ),
         IngestPartitions::GermanStr { schema, parts } => run_merge_parts(
             parts,
-            (&part_indices, owner_region_bytes),
+            main_lane(),
             &ctx,
-            &mut tracked,
+            output,
             cancel,
             |k_opt, _| BorrowedSortVal::German(k_opt.map_or(GermanStr::NULL, |k| k.str)),
             |ks| {
@@ -257,9 +479,9 @@ pub(crate) fn aggregate_output_partition_with_cancel(
         ),
         IngestPartitions::RowBytes { schema, parts } => run_merge_parts(
             parts,
-            (&part_indices, owner_region_bytes),
+            main_lane(),
             &ctx,
-            &mut tracked,
+            output,
             cancel,
             |k_opt, _| BorrowedSortVal::German(k_opt.map_or(GermanStr::NULL, |k| k.str)),
             |ks| {
@@ -274,9 +496,9 @@ pub(crate) fn aggregate_output_partition_with_cancel(
             FixedPlusStrPartitions::U64 { main, empty_str } => {
                 let mut all_batches = run_merge_parts(
                     main,
-                    (&part_indices, owner_region_bytes),
+                    main_lane(),
                     &ctx,
-                    &mut tracked,
+                    output,
                     cancel,
                     |k_opt, ci| {
                         let k = k_opt.expect("FixedPlusStr main never uses null side");
@@ -299,9 +521,9 @@ pub(crate) fn aggregate_output_partition_with_cancel(
                 )?;
                 let mut empty_batches = run_merge_parts(
                     empty_str,
-                    (&part_indices, owner_region_bytes),
+                    empty(),
                     &ctx,
-                    &mut tracked,
+                    output,
                     cancel,
                     |k_opt, ci| {
                         let fixed =
@@ -328,9 +550,9 @@ pub(crate) fn aggregate_output_partition_with_cancel(
             FixedPlusStrPartitions::U128 { main, empty_str } => {
                 let mut all_batches = run_merge_parts(
                     main,
-                    (&part_indices, owner_region_bytes),
+                    main_lane(),
                     &ctx,
-                    &mut tracked,
+                    output,
                     cancel,
                     |k_opt, ci| {
                         let (fixed, hgs) = k_opt.expect("FixedPlusStr main never uses null side");
@@ -350,9 +572,9 @@ pub(crate) fn aggregate_output_partition_with_cancel(
                 )?;
                 let mut empty_batches = run_merge_parts(
                     empty_str,
-                    (&part_indices, owner_region_bytes),
+                    empty(),
                     &ctx,
-                    &mut tracked,
+                    output,
                     cancel,
                     |k_opt, ci| {
                         let fixed = k_opt.expect("FixedPlusStr empty_str never uses null side");
@@ -373,6 +595,30 @@ pub(crate) fn aggregate_output_partition_with_cancel(
                 Ok(all_batches)
             }
         },
+    }
+}
+
+/// Owns a taken slot until the last source scan, including early exits.
+struct MergeInput<'a, K: GroupKey> {
+    /// Both block lists and their payloads transfer out of the slot together.
+    input: PartitionInput<K>,
+    /// Shared credits also cover other slots and the outer directory.
+    ingest: &'a IngestReservationPool,
+}
+
+impl<K: GroupKey> Drop for MergeInput<'_, K> {
+    /// Retires only the backing that disappears with this partition.
+    fn drop(&mut self) {
+        let input = std::mem::take(&mut self.input);
+        let mut bytes = input.flushed.capacity() * size_of::<FlushedPart<K>>()
+            + input.scattered.capacity() * size_of::<PartitionScatter<K>>();
+        for chunk in input.flushed {
+            bytes += chunk.allocated_bytes();
+        }
+        for block in input.scattered {
+            bytes += block.allocated_bytes() + size_of_val(block.cols.as_slice());
+        }
+        self.ingest.release(bytes);
     }
 }
 
@@ -399,44 +645,100 @@ fn null_fixed_borrowed_sort_val(dt: &arrow::datatypes::DataType) -> BorrowedSort
 /// Runs the bounded source-run fold merge stage across all `part_indices` owned
 /// by one output partition, reusing one [`MergeScratch`] and one [`MergeTable`]
 /// across partitions to eliminate allocator churn.
+///
+/// # Errors
+///
+/// Propagates cancellation, allocation, slot acquisition and output errors.
+///
+/// # Panics
+///
+/// Panics if the plan assigns a partition outside the ingest slots.
 fn run_merge_parts<K: GroupKey>(
-    parts: &[PartitionSlot<K>; NUM_PARTITIONS],
-    part_slice: (&[usize], usize),
+    parts: &[PartitionSlot<K>],
+    part_slice: (
+        impl Iterator<Item = usize>,
+        &Arc<MergePhaseGrant>,
+        PartitionPlan,
+        usize,
+    ),
     ctx: &MergeContext<'_>,
-    tracked: &mut TrackedReservation,
+    output: &mut MemoryReservation,
     cancel: Option<&CancellationToken>,
     key_sort_val: impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
     decode_keys: impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
 ) -> DataFusionResult<Vec<RecordBatch>> {
-    let (part_indices, owner_region_bytes) = part_slice;
+    let (part_indices, grant, plan, selector_rows) = part_slice;
+    let mut inputs = part_indices.filter_map(|p| {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Some(Err(DataFusionError::Execution(
+                "query cancelled".to_owned(),
+            )));
+        }
+        let input = match take_slot(&parts[p]).transpose()? {
+            Ok(input) => input,
+            Err(err) => return Some(Err(err)),
+        };
+        let source = MergeInput {
+            input,
+            ingest: ctx.ingest_res,
+        };
+        (selector_rows != 0 && input_rows(&source.input) > 0).then_some(Ok(source))
+    });
+    let Some(first) = inputs.next().transpose()? else {
+        return Ok(Vec::new());
+    };
+    let bounded = ctx.top_k.map(|spec| spec.bounded(selector_rows));
+    let ctx = &MergeContext {
+        top_k: bounded.as_deref(),
+        ..*ctx
+    };
+    let owner_region_bytes = grant.owner_share().bytes();
     let mut out = Vec::new();
+    let mut tracked = TrackedReservation::within_grant(Arc::clone(grant));
+    tracked.sync_exact(
+        ctx.aggs
+            .len()
+            .saturating_mul(size_of::<AccSlot>())
+            .saturating_add(MergeTable::<K>::estimate_capacity_bytes(0, ctx.aggs)),
+    )?;
     let mut scratch = MergeScratch::new(ctx.aggs.len());
     let mut reusable_table = MergeTable::<K>::new(ctx.aggs);
-    let max_groups = owner_region_max_groups::<K>(ctx.aggs, owner_region_bytes).ok_or_else(|| {
-        DataFusionError::ResourcesExhausted(format!(
-            "partition merge owner region ({owner_region_bytes} bytes) cannot fit a single group"
-        ))
-    })?;
-    tracked.sync_exact(scratch.allocated_bytes())?;
-    for &p in part_indices {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+    let max_groups =
+        owner_region_max_groups::<K>(ctx.aggs, owner_region_bytes, ctx.top_k).ok_or_else(|| {
+            DataFusionError::ResourcesExhausted(format!(
+                "partition merge owner region ({owner_region_bytes} bytes) cannot fit a single group"
+            ))
+        })?;
+    let root_split = plan.root_sub_split();
+    for input in std::iter::once(Ok(first)).chain(inputs) {
+        let inp = std::mem::take(&mut input?.input);
+        // Later partitions may be larger. Reserve the fitted table once so
+        // rehashing never needs a second table beside the admitted one.
+        if reusable_table.table.allocation_size() == 0
+            && (!inp.flushed.is_empty() || !inp.scattered.is_empty())
+        {
+            reusable_table.try_reserve_initial(
+                max_groups,
+                ctx.aggs,
+                &mut tracked,
+                scratch.allocated_bytes(),
+            );
         }
-        if let Some(inp) = take_slot(&parts[p])? {
-            let mut batches = execute_merge_partition_inner(
-                inp,
-                ctx,
-                tracked,
-                MergeWorkerState {
-                    scratch: &mut scratch,
-                    reusable_table: &mut reusable_table,
-                    max_groups,
-                    cancel,
-                },
-                (&key_sort_val, &decode_keys),
-            )?;
-            out.append(&mut batches);
-        }
+        let mut batches = execute_merge_partition_inner(
+            inp,
+            ctx,
+            &mut tracked,
+            MergeWorkerState {
+                output: Some(output),
+                scratch: &mut scratch,
+                reusable_table: &mut reusable_table,
+                max_groups,
+                radix_shift: root_split.base_shift,
+                cancel,
+            },
+            (&key_sort_val, &decode_keys),
+        )?;
+        out.append(&mut batches);
     }
     drop(reusable_table);
     drop(scratch);
@@ -453,8 +755,8 @@ struct LeafBucketExecutor<'a, 't, K: GroupKey> {
     topk_heap: Option<StreamingTopK<'a, Option<K>>>,
     /// Accumulated output batches when Top-K is inactive.
     out_batches: Vec<RecordBatch>,
-    /// Exact Arrow array memory bytes retained across `out_batches`.
-    out_batches_bytes: usize,
+    /// Independent output charge, absent for direct table tests.
+    output: Option<&'t mut MemoryReservation>,
 }
 
 impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
@@ -469,6 +771,8 @@ impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
     fn try_new(
         ctx: &MergeContext<'a>,
         table: &'t mut MergeTable<K>,
+        output: Option<&'t mut MemoryReservation>,
+        input_rows: usize,
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<Self> {
@@ -476,9 +780,10 @@ impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
             .top_k
             .map(|spec| {
                 StreamingTopK::<Option<K>>::try_new(
-                    spec,
+                    &spec.bounded(input_rows),
                     ctx.num_key_cols,
                     ctx.aggs,
+                    ctx.store,
                     tracked,
                     base_bytes,
                 )
@@ -488,18 +793,49 @@ impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
             table,
             topk_heap,
             out_batches: Vec::new(),
-            out_batches_bytes: 0,
+            output,
         })
     }
 
-    /// Returns heap bytes currently retained by [`Self::topk_heap`] plus
-    /// emitted non-Top-K output batches.
+    /// Admits the selected keys and accumulators before invoking the decoder.
+    ///
+    /// # Errors
+    /// Propagates admission, decoding and batch construction failures.
+    fn emit(
+        &mut self,
+        ctx: &MergeContext<'_>,
+        keys: &[Option<K>],
+        slots: &[AccSlot],
+        decode: &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
+    ) -> DataFusionResult<()> {
+        let batches = emit_admitted(
+            self.output.as_deref(),
+            ctx,
+            keys.len(),
+            keys.iter().flatten().filter_map(|k| k.output_string()),
+            slots,
+            || {
+                build_output_batches(
+                    ctx.output_schema,
+                    decode(keys)?,
+                    ctx.aggs,
+                    ctx.mode,
+                    slots,
+                    keys.len(),
+                    ctx.store,
+                )
+            },
+        )?;
+        self.out_batches.extend(batches);
+        Ok(())
+    }
+
+    /// Returns heap bytes currently retained by [`Self::topk_heap`].
     #[inline]
     fn topk_bytes(&self) -> usize {
         self.topk_heap
             .as_ref()
             .map_or(0, StreamingTopK::allocated_bytes)
-            .saturating_add(self.out_batches_bytes)
     }
 
     /// Emits all groups currently populated in [`Self::table`] into
@@ -525,17 +861,8 @@ impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
         ),
     ) -> DataFusionResult<()> {
         let (key_sort_val, decode_keys) = callbacks;
-        let MergeContext {
-            aggs,
-            mode,
-            having,
-            store,
-            output_schema,
-            ..
-        } = *ctx;
-        let merge_table_base = retained_bytes
-            .saturating_add(self.table.allocated_bytes())
-            .saturating_add(self.out_batches_bytes);
+        let MergeContext { aggs, having, .. } = *ctx;
+        let merge_table_base = retained_bytes.saturating_add(self.table.allocated_bytes());
         let stride = self.table.word_layout.stride;
         if let Some(heap) = self.topk_heap.as_mut() {
             let mut primary_gate = heap.primary_word_threshold();
@@ -561,7 +888,6 @@ impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
                     Some(k),
                     row_scratch,
                     |ci| key_sort_val(Some(k), ci),
-                    store,
                     tracked,
                     merge_table_base,
                 )?;
@@ -599,23 +925,10 @@ impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
             let unpacked_bytes = opt_keys.capacity() * size_of::<Option<K>>()
                 + unpacked.capacity() * size_of::<AccSlot>();
             tracked.sync(merge_table_base.saturating_add(unpacked_bytes))?;
-            let key_arrays = decode_keys(&opt_keys)?;
-            let mut batches = build_output_batches(
-                output_schema,
-                key_arrays,
-                aggs,
-                mode,
-                &unpacked,
-                num_groups,
-                store,
-            )?;
-            let added_batch_bytes: usize =
-                batches.iter().map(RecordBatch::get_array_memory_size).sum();
-            self.out_batches_bytes = self.out_batches_bytes.saturating_add(added_batch_bytes);
-            self.out_batches.append(&mut batches);
+            self.emit(ctx, &opt_keys, &unpacked, decode_keys)?;
             drop(opt_keys);
             drop(unpacked);
-            tracked.sync(merge_table_base.saturating_add(added_batch_bytes))?;
+            tracked.sync(merge_table_base)?;
         } else {
             let num_groups = self.table.keys.len();
             let worst_kept_bytes = num_groups
@@ -647,26 +960,12 @@ impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
             let kept_bytes = kept_keys.capacity() * size_of::<Option<K>>()
                 + kept_accs.capacity() * size_of::<AccSlot>();
             tracked.sync(merge_table_base.saturating_add(kept_bytes))?;
-            let mut added_batch_bytes = 0usize;
             if !kept_keys.is_empty() {
-                let kept_count = kept_keys.len();
-                let key_arrays = decode_keys(&kept_keys)?;
-                let mut batches = build_output_batches(
-                    output_schema,
-                    key_arrays,
-                    aggs,
-                    mode,
-                    &kept_accs,
-                    kept_count,
-                    store,
-                )?;
-                added_batch_bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();
-                self.out_batches_bytes = self.out_batches_bytes.saturating_add(added_batch_bytes);
-                self.out_batches.append(&mut batches);
+                self.emit(ctx, &kept_keys, &kept_accs, decode_keys)?;
             }
             drop(kept_keys);
             drop(kept_accs);
-            tracked.sync(merge_table_base.saturating_add(added_batch_bytes))?;
+            tracked.sync(merge_table_base)?;
         }
         Ok(())
     }
@@ -724,12 +1023,16 @@ fn try_probe_or_insert_bounded<K: GroupKey>(
 /// Reusable worker-owned scratch, bounded merge table, group cap, and
 /// cancellation token threaded across partition merges.
 struct MergeWorkerState<'a, K: GroupKey> {
+    /// Output reservation shared across all leaves and lanes of this worker.
+    output: Option<&'a mut MemoryReservation>,
     /// Reusable per-worker row-unpacking scratch.
     scratch: &'a mut MergeScratch,
     /// Reusable bounded merge hash table.
     reusable_table: &'a mut MergeTable<K>,
     /// Bounded group cap per fold pass before 8-way [`SubSplitFilter`] refinement.
     max_groups: usize,
+    /// Right-shift past ingest's runtime partition routing bits (`plan.radix_shift()`).
+    radix_shift: u32,
     /// Optional query cancellation token polled across source-run scans and
     /// recursive split subdivisions.
     cancel: Option<&'a CancellationToken>,
@@ -1084,9 +1387,11 @@ pub(crate) fn execute_merge_partition_with_max_groups<K: GroupKey>(
         ctx,
         tracked,
         MergeWorkerState {
+            output: None,
             scratch: &mut scratch,
             reusable_table: &mut reusable_table,
             max_groups,
+            radix_shift: PartitionPlan::default_plan().radix_shift(),
             cancel: None,
         },
         (key_sort_val, decode_keys),
@@ -1109,7 +1414,7 @@ pub(crate) fn execute_merge_partition_with_max_groups<K: GroupKey>(
 /// Returns a [`DataFusionError`] if cancellation fires, or if memory
 /// reservation, key decoding, or batch construction fails.
 fn execute_merge_partition_inner<K: GroupKey>(
-    mut inp: PartitionInput<K>,
+    input: PartitionInput<K>,
     ctx: &MergeContext<'_>,
     tracked: &mut TrackedReservation,
     state: MergeWorkerState<'_, K>,
@@ -1119,20 +1424,20 @@ fn execute_merge_partition_inner<K: GroupKey>(
     ),
 ) -> DataFusionResult<Vec<RecordBatch>> {
     let MergeWorkerState {
+        output,
         scratch,
         reusable_table,
         max_groups,
+        radix_shift,
         cancel,
     } = state;
+    let mut sources = MergeInput {
+        input,
+        ingest: ctx.ingest_res,
+    };
+    let inp = &mut sources.input;
     let (key_sort_val, decode_keys) = callbacks;
-    let MergeContext {
-        aggs,
-        mode,
-        having,
-        store,
-        output_schema,
-        ..
-    } = *ctx;
+    let MergeContext { aggs, having, .. } = *ctx;
     let total_rows: usize = inp.flushed.iter().map(|f| f.keys.len()).sum::<usize>()
         + inp.scattered.iter().map(|s| s.keys.len()).sum::<usize>();
     if total_rows == 0 && inp.null_acc.is_none() {
@@ -1149,8 +1454,14 @@ fn execute_merge_partition_inner<K: GroupKey>(
     let executor_base = scratch
         .allocated_bytes()
         .saturating_add(reusable_table.allocated_bytes());
-    let mut executor =
-        LeafBucketExecutor::<K>::try_new(ctx, reusable_table, tracked, executor_base)?;
+    let mut executor = LeafBucketExecutor::<K>::try_new(
+        ctx,
+        reusable_table,
+        output,
+        total_rows.saturating_add(usize::from(null_group.is_some())),
+        tracked,
+        executor_base,
+    )?;
 
     if let Some(null_accs) = null_group {
         if let Some(heap) = executor.topk_heap.as_mut() {
@@ -1158,17 +1469,13 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 None,
                 &null_accs,
                 |ci| key_sort_val(None, ci),
-                store,
                 tracked,
                 scratch
                     .allocated_bytes()
                     .saturating_add(executor.table.allocated_bytes()),
             )?;
         } else {
-            let key_arrays = decode_keys(&[None])?;
-            let mut batches =
-                build_output_batches(output_schema, key_arrays, aggs, mode, &null_accs, 1, store)?;
-            executor.out_batches.append(&mut batches);
+            executor.emit(ctx, &[None], &null_accs, decode_keys)?;
         }
     }
 
@@ -1176,47 +1483,150 @@ fn execute_merge_partition_inner<K: GroupKey>(
         let retained = scratch.allocated_bytes();
         fold_source_runs_subsplit(
             (&inp.flushed, &inp.scattered),
-            (SubSplitFilter::root(MERGE_RADIX_SHIFT), max_groups, cancel),
+            (SubSplitFilter::root(radix_shift), max_groups, cancel),
             &mut executor,
             &mut scratch.row_scratch,
             ctx,
             (tracked, retained),
             (key_sort_val, decode_keys),
         )?;
-        let mut freed = 0usize;
-        for chunk in inp.flushed.drain(..) {
-            freed = freed.saturating_add(chunk.allocated_bytes());
-            drop(chunk);
-        }
-        for sp in inp.scattered.drain(..) {
-            freed = freed.saturating_add(sp.allocated_bytes());
-            drop(sp);
-        }
-        ctx.ingest_res.release(freed);
     }
+    drop(sources);
 
     let worker_end_bytes = scratch
         .allocated_bytes()
         .saturating_add(executor.table.allocated_bytes());
-    if let Some(heap) = executor.topk_heap {
+    if let Some(heap) = executor.topk_heap.take() {
         tracked.sync_exact(heap.allocated_bytes().saturating_add(worker_end_bytes))?;
         let (top_keys, top_accs) = heap.finish(tracked, worker_end_bytes)?;
-        let num_groups = top_keys.len();
-        let key_arrays = decode_keys(&top_keys)?;
-        let batches = build_output_batches(
-            output_schema,
-            key_arrays,
-            aggs,
-            mode,
-            &top_accs,
-            num_groups,
-            store,
-        )?;
+        executor.emit(ctx, &top_keys, &top_accs, decode_keys)?;
         tracked.sync_exact(worker_end_bytes)?;
-        return Ok(batches);
+    } else {
+        tracked.sync_exact(worker_end_bytes)?;
     }
-    tracked.sync_exact(worker_end_bytes)?;
     Ok(executor.out_batches)
+}
+
+/// Exercises production admission and worker accounting at the decode boundary.
+///
+/// # Panics
+///
+/// Panics if working memory is uncharged, charged twice, or survives the worker.
+#[cfg(test)]
+pub(crate) fn assert_merge_grant_settlement() {
+    use super::key_layout::FixedKeySchema;
+    use arrow::array::Int64Array;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    let aggs = [AggKind::CountStar];
+    let scatter = ScatterSpec::build(&aggs);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("n", DataType::Int64, false),
+    ]));
+    let store = StrStore::new(&[], &[]);
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let ingest_res = IngestReservationPool::default();
+    let ctx = MergeContext {
+        aggs: &aggs,
+        scatter_spec: &scatter,
+        mode: AggregateOutputMode::Final,
+        having: &[],
+        top_k: None,
+        num_key_cols: 1,
+        arrow_rows: false,
+        store: &store,
+        hasher: &hasher,
+        output_schema: &schema,
+        ingest_res: &ingest_res,
+    };
+    for (owners, fail) in [(1, false), (1, true), (32, false)] {
+        let plan = PartitionPlan::with_bits(5);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8192));
+        let mut data = IngestPartitions::FixedU64 {
+            schema: FixedKeySchema::try_new(&[(0, DataType::Int64, false)], 64, false)
+                .expect("key"),
+            parts: (0..owners)
+                .map(|p| {
+                    Mutex::new((p == owners - 1).then(|| PartitionInput {
+                        flushed: vec![FlushedPart {
+                            keys: vec![7],
+                            accs: vec![AccSlot { lo: 1, hi: 0 }],
+                        }],
+                        ..Default::default()
+                    }))
+                })
+                .collect(),
+        };
+        let admission =
+            MergeAdmission::acquire(&mut data, &aggs, None, &pool, owners).expect("grant");
+        let IngestPartitions::FixedU64 { parts, .. } = data else {
+            unreachable!()
+        };
+        for p in 0..owners - 1 {
+            let grant = admission.worker().expect("empty worker");
+            let mut output = MemoryConsumer::new("empty").register(&pool);
+            let batches = run_merge_parts(
+                &parts,
+                (p..p + 1, &grant, plan, admission.selector_rows),
+                &ctx,
+                &mut output,
+                None,
+                |_, _| unreachable!(),
+                |_| unreachable!(),
+            )
+            .expect("empty stripe");
+            assert!(batches.is_empty());
+            assert_eq!(grant.charged_bytes(), 0);
+        }
+        let grant = admission.worker().expect("worker");
+        let admitted = grant.admitted_bytes();
+        assert!(admitted > 0 && admitted <= 4096);
+        assert_eq!(grant.owner_share().bytes(), admitted);
+        let mut output = MemoryConsumer::new("output").register(&pool);
+        let result = run_merge_parts(
+            &parts,
+            (owners - 1..owners, &grant, plan, admission.selector_rows),
+            &ctx,
+            &mut output,
+            None,
+            |_, _| BorrowedSortVal::I64(None),
+            |keys| {
+                assert!(grant.charged_bytes() > size_of::<AccSlot>());
+                assert!(pool.reserved() > admitted);
+                if fail {
+                    return Err(DataFusionError::Execution("decode refused".into()));
+                }
+                Ok(vec![Arc::new(Int64Array::from_iter(
+                    keys.iter().map(|k| k.map(u64::cast_signed)),
+                ))])
+            },
+        );
+        assert_eq!(grant.charged_bytes(), 0);
+        drop(grant);
+        if fail {
+            assert!(
+                result
+                    .expect_err("decode failure")
+                    .to_string()
+                    .contains("decode refused")
+            );
+        } else {
+            let mut retained = RetainedBatches::from_parts(result.expect("merge"), Vec::new());
+            let batch = retained.pop_next().expect("one group");
+            assert_eq!(batch.num_rows(), 1);
+            assert_eq!(
+                batch.column(1).as_ref(),
+                &Int64Array::from(vec![1]) as &dyn arrow::array::Array
+            );
+            assert_eq!(pool.reserved(), batch.get_array_memory_size());
+            assert!(retained.pop_next().is_none());
+            assert_eq!(pool.reserved(), batch.get_array_memory_size());
+            drop(batch);
+        }
+        assert_eq!(pool.reserved(), 0);
+    }
 }
 
 #[cfg(test)]
@@ -1230,9 +1640,210 @@ mod tests {
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, UnboundedMemoryPool};
 
     use super::*;
+    use crate::oracle::memory::OwnerRegionShare;
     use crate::oracle::vortex_engine::agg_state::{AggKind, AggregateOutputMode, ScatterSpec};
     use crate::oracle::vortex_engine::key_layout::{FixedKeySchema, KeyLayout};
     use crate::oracle::vortex_engine::top_k::{TopKSortCol, TopKSpec};
+
+    /// Consuming one output returns its lists and column layout immediately,
+    /// leaving space for the next output while outer slots stay live.
+    #[test]
+    fn successive_outputs_release_partition_backing() {
+        use super::super::agg_state::TypedScatterCol;
+        let limit = 1 << 20;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        {
+            let aggs = [AggKind::Sum {
+                proj_col: 1,
+                input_type: DataType::Int64,
+                output_type: DataType::Int64,
+                input_nullable: false,
+            }];
+            let scatter = ScatterSpec::build(&aggs);
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("k", DataType::Int64, false),
+                Field::new("s", DataType::Int64, true),
+            ]));
+            let mut parts = Vec::new();
+            let mut backing = Vec::new();
+            for key in [1_u64, 2, 0] {
+                let mut input = PartitionInput {
+                    flushed: Vec::with_capacity(4),
+                    scattered: Vec::with_capacity(4),
+                    null_acc: None,
+                };
+                let mut bytes =
+                    4 * (size_of::<FlushedPart<u64>>() + size_of::<PartitionScatter<u64>>());
+                if key != 0 {
+                    let mut block = PartitionScatter::new(&scatter);
+                    block.keys.push(key);
+                    let TypedScatterCol::I64(values) = &mut block.cols[0] else {
+                        unreachable!()
+                    };
+                    values.push_opt(Some(9));
+                    bytes += block.allocated_bytes() + size_of_val(block.cols.as_slice());
+                    input.scattered.push(block);
+                }
+                backing.push(bytes);
+                parts.push(Mutex::new(Some(input)));
+            }
+            let parts = parts.into_boxed_slice();
+            let mut ingest = IngestReservationPool::with_capacity(&pool, 1).expect("credits");
+            let slots = size_of_val(parts.as_ref());
+            let mut charge = TrackedReservation::new("assembled", &pool);
+            charge
+                .sync_exact(slots + backing.iter().sum::<usize>())
+                .expect("input");
+            ingest.push_worker(charge);
+            let grant = Arc::new(
+                MergePhaseGrant::acquire(&pool, "merge", 1, 0, Some(16384)).expect("grant"),
+            );
+            let base = slots + size_of::<TrackedReservation>() + grant.admitted_bytes();
+            let ctx = MergeContext {
+                aggs: &aggs,
+                scatter_spec: &scatter,
+                mode: AggregateOutputMode::Final,
+                having: &[],
+                top_k: None,
+                num_key_cols: 1,
+                arrow_rows: false,
+                store: &StrStore::new(&[], &[]),
+                hasher: &LocalByteHasher::with_seed(BYTE_HASHER_SEED),
+                output_schema: &schema,
+                ingest_res: &ingest,
+            };
+            let mut output = MemoryConsumer::new("output").register(&pool);
+            let mut pressure = TrackedReservation::new("sibling", &pool);
+            for p in 0..3 {
+                if p == 1 {
+                    // Two one-row Int64 arrays, including validity and headers.
+                    pressure
+                        .sync_exact(limit - base - backing[1] - backing[2] - 2 * (8 + 1 + 256))
+                        .expect("sibling");
+                }
+                let rows = usize::from(p < 2);
+                let batches = run_merge_parts(
+                    &parts,
+                    (p..p + 1, &grant, PartitionPlan::with_bits(3), rows),
+                    &ctx,
+                    &mut output,
+                    None,
+                    |_, _| BorrowedSortVal::I64(None),
+                    |keys| {
+                        Ok(vec![Arc::new(Int64Array::from_iter(
+                            keys.iter().map(|k| k.map(u64::cast_signed)),
+                        ))])
+                    },
+                )
+                .expect("output fits");
+                assert_eq!(batches.len(), rows);
+                drop(batches);
+                assert_eq!(
+                    pool.reserved(),
+                    base + pressure.reserved() + backing[p + 1..].iter().sum::<usize>()
+                );
+            }
+        }
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Sizing must not build a layout, even when the owner cannot fit one group.
+    #[test]
+    fn packed_layout_admission() {
+        use crate::oracle::fused::test_support::count_thread_allocations;
+        let avg = |proj_col| AggKind::Avg {
+            proj_col,
+            input_type: DataType::Int32,
+            input_nullable: false,
+        };
+        for aggs in [
+            vec![avg(0), avg(1)],
+            vec![avg(0), AggKind::CountStar, avg(1)],
+        ] {
+            let (fit, allocations) =
+                count_thread_allocations(|| owner_region_max_groups::<u64>(&aggs, 1, None));
+            assert_eq!(fit, None);
+            assert_eq!(allocations, 0);
+            let rows = 64;
+            let layout = aggs.len() * (size_of::<usize>() + size_of::<Option<usize>>());
+            let table_bytes = crate::oracle::memory::estimate_flat_tag_table_bytes(rows)
+                + rows * (size_of::<u64>() + 3 * size_of::<u64>())
+                + layout;
+            assert_eq!(
+                MergeTable::<u64>::estimate_capacity_bytes(rows, &aggs),
+                table_bytes
+            );
+            let row = aggs.len() * size_of::<AccSlot>();
+            let base = row + rows * (size_of::<Option<u64>>() + row);
+            let total = base + table_bytes;
+            assert_eq!(working_bytes::<u64>(rows, &aggs, None), total);
+            for limit in [total - 1, total] {
+                let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+                let mut tracked = TrackedReservation::new("table", &pool);
+                let result = MergeTable::<u64>::try_with_capacity(rows, &aggs, &mut tracked, base);
+                if limit == total {
+                    let table = result.expect("exact fit");
+                    assert_eq!(table.allocated_bytes(), table_bytes);
+                    assert_eq!(pool.reserved(), total);
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(DataFusionError::ResourcesExhausted(_))
+                    ));
+                }
+                drop(tracked);
+                assert_eq!(pool.reserved(), 0);
+            }
+        }
+    }
+
+    /// Every consumer shares the charge, including a slice held past EOF.
+    #[test]
+    fn sliced_output_retains_one_backing_charge() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(3 << 20));
+        let output = MemoryConsumer::new("sliced output").register(&pool);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let rows = 131_072;
+        let aggs = [AggKind::CountStar];
+        let ctx = MergeContext {
+            aggs: &aggs,
+            scatter_spec: &ScatterSpec::build(&aggs),
+            mode: AggregateOutputMode::Final,
+            having: &[],
+            top_k: None,
+            num_key_cols: 1,
+            arrow_rows: false,
+            store: &StrStore::new(&[], &[]),
+            hasher: &LocalByteHasher::with_seed(BYTE_HASHER_SEED),
+            output_schema: &schema,
+            ingest_res: &IngestReservationPool::default(),
+        };
+        let slots = vec![AccSlot::init(&AggKind::CountStar); rows];
+        let mut slices = emit_admitted(Some(&output), &ctx, rows, [], &slots, || {
+            let keys = Arc::new(Int64Array::from(vec![1; rows]));
+            build_output_batches(
+                &schema,
+                vec![keys],
+                &aggs,
+                ctx.mode,
+                &slots,
+                rows,
+                ctx.store,
+            )
+        })
+        .expect("output");
+        assert_eq!(slices.len(), 16);
+        let bytes = slices[0].get_array_memory_size();
+        assert_eq!(pool.reserved(), bytes);
+        let last = slices.remove(3);
+        drop(slices);
+        assert_eq!(pool.reserved(), bytes);
+        drop(last);
+        assert_eq!(pool.reserved(), 0);
+    }
 
     /// Reuses one [`MergeScratch`] and one [`MergeTable`] across `partitions`
     /// using the single bounded source-run fold merge engine.
@@ -1254,9 +1865,11 @@ mod tests {
                 ctx,
                 tracked,
                 MergeWorkerState {
+                    output: None,
                     scratch: &mut scratch,
                     reusable_table: &mut reusable_table,
                     max_groups,
+                    radix_shift: PartitionPlan::default_plan().radix_shift(),
                     cancel: None,
                 },
                 (key_sort_val, decode_keys),
@@ -1279,7 +1892,7 @@ mod tests {
         let store = StrStore::new(&[], &[]);
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
         let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-        let ingest_res = IngestReservationPool::new(Vec::new());
+        let ingest_res = IngestReservationPool::default();
         let key_field = Arc::new(Field::new("k", DataType::Int64, false));
         let key_cols = vec![(0usize, Arc::clone(&key_field))];
         let mut layout = KeyLayout::FixedU64(
@@ -1325,7 +1938,7 @@ mod tests {
         let key_sort = |k_opt: Option<u128>, ci: usize| {
             fixed_schema.borrowed_sort_val(k_opt.expect("non-null key"), ci)
         };
-        let decode_keys = |ks: &[Option<u128>]| Ok(fixed_schema.decode_u128_keys_opt(ks));
+        let decode_keys = |ks: &[Option<u128>]| Ok(fixed_schema.decode_keys_opt(ks));
 
         let make_partition = |seed: usize, rows: usize| -> PartitionInput<u128> {
             let mut sp = PartitionScatter::<u128>::new(&scatter_spec);
@@ -1390,6 +2003,7 @@ mod tests {
             having: &[],
             top_k: None,
             num_key_cols: 1,
+            arrow_rows: false,
             store: &store,
             hasher: &hasher,
             output_schema: &output_schema,
@@ -1410,9 +2024,11 @@ mod tests {
                 &ctx_full,
                 &mut tracked,
                 MergeWorkerState {
+                    output: None,
                     scratch: &mut scratch,
                     reusable_table: &mut reusable_table,
                     max_groups: 64,
+                    radix_shift: PartitionPlan::default_plan().radix_shift(),
                     cancel: None,
                 },
                 (&key_sort, &decode_keys),
@@ -1454,7 +2070,7 @@ mod tests {
         // 2. Top-K parity under forced 8-way subdivision.
         let top_k = TopKSpec {
             limit: 10,
-            sort_cols: vec![
+            sort_cols: Arc::from([
                 TopKSortCol {
                     output_col: 1,
                     descending: true,
@@ -1465,7 +2081,7 @@ mod tests {
                     descending: false,
                     nulls_first: false,
                 },
-            ],
+            ]),
         };
         let ctx_topk = MergeContext {
             top_k: Some(&top_k),
@@ -1497,6 +2113,59 @@ mod tests {
         assert_eq!(collect_map(&tk_split), collect_map(&tk_unsplit));
         assert_eq!(pool.reserved(), 0);
 
+        let huge = TopKSpec {
+            limit: 1_000_000,
+            sort_cols: top_k.sort_cols.clone(),
+        };
+        let small_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let mut single = TrackedReservation::new("one winner", &small_pool);
+        let one = execute_merge_partition_with_max_groups(
+            make_partition(0, 1),
+            &MergeContext {
+                top_k: Some(&huge),
+                ..ctx_full
+            },
+            &mut single,
+            64,
+            &key_sort,
+            &decode_keys,
+        )
+        .expect("a single row fits regardless of LIMIT");
+        assert_eq!(collect_map(&one).len(), 1);
+        drop(single);
+        assert_eq!(small_pool.reserved(), 0);
+
+        // More winners than a leaf can hold, with a single selector across all leaves.
+        let large = TopKSpec {
+            limit: 1025,
+            sort_cols: top_k.sort_cols.clone(),
+        };
+        let bytes = super::working_bytes::<u128>(64, &aggs, Some(&large));
+        let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(bytes));
+        let mut charge = TrackedReservation::new("recursive winners", &tight);
+        let mut input = make_partition(0, 4096);
+        for (id, key) in input.scattered[0].keys.iter_mut().enumerate() {
+            *key = (*key & !u128::from(u64::MAX)) | id as u128;
+        }
+        let winners = execute_merge_partition_with_max_groups(
+            input,
+            &MergeContext {
+                top_k: Some(&large),
+                ..ctx_full
+            },
+            &mut charge,
+            64,
+            &key_sort,
+            &decode_keys,
+        )
+        .expect("the fitted table and 1025 winners fit");
+        assert_eq!(
+            collect_map(&winners).into_keys().collect::<Vec<_>>(),
+            (0..1025).collect::<Vec<_>>()
+        );
+        drop(charge);
+        assert_eq!(tight.reserved(), 0);
+
         // 3. Tight MemoryPool OOM during bounded fold must return
         //    ResourcesExhausted and leave `tight_pool.reserved() == 0`.
         let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512));
@@ -1526,7 +2195,7 @@ mod tests {
         let store = StrStore::new(&[], &[]);
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
         let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-        let ingest_res = IngestReservationPool::new(Vec::new());
+        let ingest_res = IngestReservationPool::default();
         let key_field = Arc::new(Field::new("k", DataType::Int64, false));
         let key_cols = vec![(0usize, Arc::clone(&key_field))];
         let mut layout = KeyLayout::FixedU64(
@@ -1572,7 +2241,7 @@ mod tests {
         let key_sort = |k_opt: Option<u128>, ci: usize| {
             fixed_schema.borrowed_sort_val(k_opt.expect("non-null key"), ci)
         };
-        let decode_keys = |ks: &[Option<u128>]| Ok(fixed_schema.decode_u128_keys_opt(ks));
+        let decode_keys = |ks: &[Option<u128>]| Ok(fixed_schema.decode_keys_opt(ks));
 
         let ctx = MergeContext {
             aggs: &aggs,
@@ -1581,6 +2250,7 @@ mod tests {
             having: &[],
             top_k: None,
             num_key_cols: 1,
+            arrow_rows: false,
             store: &store,
             hasher: &hasher,
             output_schema: &output_schema,
@@ -1698,9 +2368,11 @@ mod tests {
             &ctx,
             &mut tracked_reuse,
             MergeWorkerState {
+                output: None,
                 scratch: &mut scratch,
                 reusable_table: &mut table,
                 max_groups: 128,
+                radix_shift: PartitionPlan::default_plan().radix_shift(),
                 cancel: None,
             },
             (&key_sort, &decode_keys),
@@ -1711,9 +2383,11 @@ mod tests {
             &ctx,
             &mut tracked_reuse,
             MergeWorkerState {
+                output: None,
                 scratch: &mut scratch,
                 reusable_table: &mut table,
                 max_groups: 128,
+                radix_shift: PartitionPlan::default_plan().radix_shift(),
                 cancel: None,
             },
             (&key_sort, &decode_keys),
@@ -1759,7 +2433,7 @@ mod tests {
         let store = StrStore::new(&[], &[]);
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
         let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-        let ingest_res = IngestReservationPool::new(Vec::new());
+        let ingest_res = IngestReservationPool::default();
         let aggs = vec![AggKind::CountStar];
         let scatter_spec = ScatterSpec::build(&aggs);
         let output_schema = Arc::new(Schema::new(vec![
@@ -1773,6 +2447,7 @@ mod tests {
             having: &[],
             top_k: None,
             num_key_cols: 1,
+            arrow_rows: false,
             store: &store,
             hasher: &hasher,
             output_schema: &output_schema,
@@ -1804,9 +2479,11 @@ mod tests {
             &ctx,
             &mut tracked_u128,
             MergeWorkerState {
+                output: None,
                 scratch: &mut scratch_u128,
                 reusable_table: &mut table_u128,
                 max_groups: 512,
+                radix_shift: PartitionPlan::default_plan().radix_shift(),
                 cancel: None,
             },
             (
@@ -1862,9 +2539,11 @@ mod tests {
             &ctx,
             &mut tracked_nc,
             MergeWorkerState {
+                output: None,
                 scratch: &mut scratch_nc,
                 reusable_table: &mut table_nc,
                 max_groups: 512,
+                radix_shift: PartitionPlan::default_plan().radix_shift(),
                 cancel: None,
             },
             (
@@ -2111,7 +2790,7 @@ mod tests {
             let frozen_dicts = shared_dicts.freeze().expect("freeze dicts");
             let worker_arenas = vec![arena.into_vec()];
             let store = StrStore::new(frozen_dicts.as_slice(), &worker_arenas);
-            let ingest_res = IngestReservationPool::new(Vec::new());
+            let ingest_res = IngestReservationPool::default();
             let ctx = MergeContext {
                 aggs: &aggs,
                 scatter_spec: &scatter_spec,
@@ -2119,12 +2798,14 @@ mod tests {
                 having: &[],
                 top_k: None,
                 num_key_cols: 2,
+                arrow_rows: false,
                 store: &store,
                 hasher: &hasher,
                 output_schema: &output_schema,
                 ingest_res: &ingest_res,
             };
-            let part_inputs: Vec<PartitionInput<CompactFixed64StrKey>> = (0..NUM_PARTITIONS)
+            let num_parts = finished.flushed.len();
+            let part_inputs: Vec<PartitionInput<CompactFixed64StrKey>> = (0..num_parts)
                 .map(|p| PartitionInput {
                     flushed: std::mem::take(&mut finished.flushed[p]),
                     scattered: std::mem::take(&mut finished.scattered[p]),
@@ -2140,7 +2821,8 @@ mod tests {
                 &mut tracked,
                 owner_region_max_groups::<CompactFixed64StrKey>(
                     ctx.aggs,
-                    pool_owner_region_bytes(&pool, 1),
+                    OwnerRegionShare::from_pool_headroom(&pool, 1, 0).bytes(),
+                    None,
                 )
                 .expect("pool fits"),
                 &|k_opt, ci| {
@@ -2231,7 +2913,7 @@ mod tests {
                 "cached-hash fast-reject must reject differing str_hash"
             );
 
-            let ingest_res = IngestReservationPool::new(Vec::new());
+            let ingest_res = IngestReservationPool::default();
             let ctx = MergeContext {
                 aggs: &aggs,
                 scatter_spec: &scatter_spec,
@@ -2239,6 +2921,7 @@ mod tests {
                 having: &[],
                 top_k: None,
                 num_key_cols: 2,
+                arrow_rows: false,
                 store: &store,
                 hasher: &hasher,
                 output_schema: &output_schema,
@@ -2503,10 +3186,9 @@ mod tests {
                         .collect()
                 });
 
-                let mut part_inputs: Vec<PartitionInput<CompactFixed64StrKey>> = (0
-                    ..NUM_PARTITIONS)
-                    .map(|_| PartitionInput::default())
-                    .collect();
+                let num_parts = worker_results[0].0.flushed.len();
+                let mut part_inputs: Vec<PartitionInput<CompactFixed64StrKey>> =
+                    (0..num_parts).map(|_| PartitionInput::default()).collect();
                 let mut worker_arenas = Vec::with_capacity(workers);
                 for (mut finished, arena_vec) in worker_results {
                     worker_arenas.push(arena_vec);
@@ -2517,13 +3199,13 @@ mod tests {
                 }
                 let frozen_dicts = shared_dicts.freeze().expect("freeze u64 dicts");
                 let store = StrStore::new(frozen_dicts.as_slice(), &worker_arenas);
-                let ingest_res = IngestReservationPool::new(Vec::new());
+                let ingest_res = IngestReservationPool::default();
                 let part_slots: Vec<Mutex<Option<PartitionInput<CompactFixed64StrKey>>>> =
                     part_inputs
                         .into_iter()
                         .map(|p| Mutex::new(Some(p)))
                         .collect();
-                let parts_per_worker = NUM_PARTITIONS / workers;
+                let parts_per_worker = num_parts / workers;
 
                 reset_merge_scatter_metrics();
                 let merged_rows: i64 = std::thread::scope(|scope| {
@@ -2545,6 +3227,7 @@ mod tests {
                                 having: &[],
                                 top_k: None,
                                 num_key_cols: 2,
+                                arrow_rows: false,
                                 store: store_ref,
                                 hasher: &merge_hasher,
                                 output_schema: output_schema_ref,
@@ -2558,7 +3241,8 @@ mod tests {
                             );
                             let max_groups = owner_region_max_groups::<CompactFixed64StrKey>(
                                 ctx.aggs,
-                                pool_owner_region_bytes(&pool, 1),
+                                OwnerRegionShare::from_pool_headroom(&pool, 1, 0).bytes(),
+                                None,
                             )
                             .expect("pool fits");
                             let mut local_rows = 0i64;
@@ -2574,9 +3258,11 @@ mod tests {
                                     &ctx,
                                     &mut tracked,
                                     MergeWorkerState {
+                                        output: None,
                                         scratch: &mut scratch,
                                         reusable_table: &mut table,
                                         max_groups,
+                                        radix_shift: PartitionPlan::default_plan().radix_shift(),
                                         cancel: None,
                                     },
                                     (
@@ -2778,10 +3464,9 @@ mod tests {
                         .collect()
                 });
 
-                let mut part_inputs: Vec<PartitionInput<(u128, HashedGermanStr)>> = (0
-                    ..NUM_PARTITIONS)
-                    .map(|_| PartitionInput::default())
-                    .collect();
+                let num_parts = worker_results[0].0.flushed.len();
+                let mut part_inputs: Vec<PartitionInput<(u128, HashedGermanStr)>> =
+                    (0..num_parts).map(|_| PartitionInput::default()).collect();
                 let mut worker_arenas = Vec::with_capacity(workers);
                 for (mut finished, arena_vec) in worker_results {
                     worker_arenas.push(arena_vec);
@@ -2792,12 +3477,12 @@ mod tests {
                 }
                 let frozen_dicts = shared_dicts.freeze().expect("freeze u128 dicts");
                 let store = StrStore::new(frozen_dicts.as_slice(), &worker_arenas);
-                let ingest_res = IngestReservationPool::new(Vec::new());
+                let ingest_res = IngestReservationPool::default();
                 let part_slots: Vec<PartitionSlot<(u128, HashedGermanStr)>> = part_inputs
                     .into_iter()
                     .map(|p| Mutex::new(Some(p)))
                     .collect();
-                let parts_per_worker = NUM_PARTITIONS / workers;
+                let parts_per_worker = num_parts / workers;
 
                 reset_merge_scatter_metrics();
                 let merged_rows: i64 = std::thread::scope(|scope| {
@@ -2819,6 +3504,7 @@ mod tests {
                                 having: &[],
                                 top_k: None,
                                 num_key_cols: 3,
+                                arrow_rows: false,
                                 store: store_ref,
                                 hasher: &merge_hasher,
                                 output_schema: output_schema_ref,
@@ -2832,7 +3518,8 @@ mod tests {
                             );
                             let max_groups = owner_region_max_groups::<(u128, HashedGermanStr)>(
                                 ctx.aggs,
-                                pool_owner_region_bytes(&pool, 1),
+                                OwnerRegionShare::from_pool_headroom(&pool, 1, 0).bytes(),
+                                None,
                             )
                             .expect("pool fits");
                             let mut local_rows = 0i64;
@@ -2848,9 +3535,11 @@ mod tests {
                                     &ctx,
                                     &mut tracked,
                                     MergeWorkerState {
+                                        output: None,
                                         scratch: &mut scratch,
                                         reusable_table: &mut table,
                                         max_groups,
+                                        radix_shift: PartitionPlan::default_plan().radix_shift(),
                                         cancel: None,
                                     },
                                     (
@@ -3060,7 +3749,7 @@ mod tests {
             Field::new("c", DataType::Int64, false),
         ]));
         let u64_top_k = TopKSpec {
-            sort_cols: vec![
+            sort_cols: Arc::from([
                 TopKSortCol {
                     output_col: 2,
                     descending: true,
@@ -3076,7 +3765,7 @@ mod tests {
                     descending: false,
                     nulls_first: false,
                 },
-            ],
+            ]),
             limit: TOP_K_LIMIT,
         };
 
@@ -3197,9 +3886,9 @@ mod tests {
                     .collect()
             });
 
-            let mut part_inputs: Vec<PartitionInput<CompactFixed64StrKey>> = (0..NUM_PARTITIONS)
-                .map(|_| PartitionInput::default())
-                .collect();
+            let num_parts = worker_results[0].0.flushed.len();
+            let mut part_inputs: Vec<PartitionInput<CompactFixed64StrKey>> =
+                (0..num_parts).map(|_| PartitionInput::default()).collect();
             let mut worker_arenas = Vec::with_capacity(workers);
             for (mut finished, arena_vec) in worker_results {
                 assert!(
@@ -3214,12 +3903,12 @@ mod tests {
             }
             let frozen_dicts = shared_dicts.freeze().expect("freeze s4 u64 dicts");
             let store = StrStore::new(frozen_dicts.as_slice(), &worker_arenas);
-            let ingest_res = IngestReservationPool::new(Vec::new());
+            let ingest_res = IngestReservationPool::default();
             let part_slots: Vec<PartitionSlot<CompactFixed64StrKey>> = part_inputs
                 .into_iter()
                 .map(|p| Mutex::new(Some(p)))
                 .collect();
-            let parts_per_worker = NUM_PARTITIONS / workers;
+            let parts_per_worker = num_parts / workers;
 
             let (total_groups, total_rows, mut top_k_candidates): (
                 usize,
@@ -3246,6 +3935,7 @@ mod tests {
                             having: &[],
                             top_k: None,
                             num_key_cols: 2,
+                            arrow_rows: false,
                             store: store_ref,
                             hasher: &merge_hasher,
                             output_schema: output_schema_ref,
@@ -3257,7 +3947,8 @@ mod tests {
                             TrackedReservation::new(format!("wave_s4_{label}_m{w}"), &pool);
                         let max_groups = owner_region_max_groups::<CompactFixed64StrKey>(
                             ctx.aggs,
-                            pool_owner_region_bytes(&pool, 1),
+                            OwnerRegionShare::from_pool_headroom(&pool, 1, 0).bytes(),
+                            None,
                         )
                         .expect("pool fits");
                         let mut local_groups = 0usize;
@@ -3275,9 +3966,11 @@ mod tests {
                                 &ctx,
                                 &mut tracked,
                                 MergeWorkerState {
+                                    output: None,
                                     scratch: &mut scratch,
                                     reusable_table: &mut table,
                                     max_groups,
+                                    radix_shift: PartitionPlan::default_plan().radix_shift(),
                                     cancel: None,
                                 },
                                 (
@@ -3571,9 +4264,9 @@ mod tests {
                     .collect()
             });
 
-            let mut part_inputs: Vec<PartitionInput<(u128, HashedGermanStr)>> = (0..NUM_PARTITIONS)
-                .map(|_| PartitionInput::default())
-                .collect();
+            let num_parts = worker_results[0].0.flushed.len();
+            let mut part_inputs: Vec<PartitionInput<(u128, HashedGermanStr)>> =
+                (0..num_parts).map(|_| PartitionInput::default()).collect();
             let mut worker_arenas = Vec::with_capacity(workers);
             for (mut finished, arena_vec) in worker_results {
                 assert!(
@@ -3588,12 +4281,12 @@ mod tests {
             }
             let frozen_dicts = shared_dicts.freeze().expect("freeze s4 u128 dicts");
             let store = StrStore::new(frozen_dicts.as_slice(), &worker_arenas);
-            let ingest_res = IngestReservationPool::new(Vec::new());
+            let ingest_res = IngestReservationPool::default();
             let part_slots: Vec<PartitionSlot<(u128, HashedGermanStr)>> = part_inputs
                 .into_iter()
                 .map(|p| Mutex::new(Some(p)))
                 .collect();
-            let parts_per_worker = NUM_PARTITIONS / workers;
+            let parts_per_worker = num_parts / workers;
 
             let (total_groups, total_rows): (usize, i64) = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
@@ -3615,6 +4308,7 @@ mod tests {
                             having: &[],
                             top_k: None,
                             num_key_cols: 3,
+                            arrow_rows: false,
                             store: store_ref,
                             hasher: &merge_hasher,
                             output_schema: output_schema_ref,
@@ -3626,7 +4320,8 @@ mod tests {
                             TrackedReservation::new(format!("wave_s4_{label}_m{w}"), &pool);
                         let max_groups = owner_region_max_groups::<(u128, HashedGermanStr)>(
                             ctx.aggs,
-                            pool_owner_region_bytes(&pool, 1),
+                            OwnerRegionShare::from_pool_headroom(&pool, 1, 0).bytes(),
+                            None,
                         )
                         .expect("pool fits");
                         let mut local_groups = 0usize;
@@ -3643,9 +4338,11 @@ mod tests {
                                 &ctx,
                                 &mut tracked,
                                 MergeWorkerState {
+                                    output: None,
                                     scratch: &mut scratch,
                                     reusable_table: &mut table,
                                     max_groups,
+                                    radix_shift: PartitionPlan::default_plan().radix_shift(),
                                     cancel: None,
                                 },
                                 (
@@ -3833,7 +4530,7 @@ mod tests {
             let frozen_dicts = shared_dicts.freeze().expect("freeze cross dicts");
             let worker_arenas = vec![arena.into_vec()];
             let store = StrStore::new(frozen_dicts.as_slice(), &worker_arenas);
-            let ingest_res = IngestReservationPool::new(Vec::new());
+            let ingest_res = IngestReservationPool::default();
             let ctx = MergeContext {
                 aggs: &aggs,
                 scatter_spec: &scatter_spec,
@@ -3841,6 +4538,7 @@ mod tests {
                 having: &[],
                 top_k: Some(&u64_top_k),
                 num_key_cols: 2,
+                arrow_rows: false,
                 store: &store,
                 hasher: &hasher,
                 output_schema: &u64_output_schema,
@@ -3849,7 +4547,7 @@ mod tests {
             // Combine all 64 keys into one partition so `StreamingTopK` trims
             // 64 -> 25 using `BorrowedSortVal::German` lexical tie-breaking.
             let mut single_part = PartitionInput::<CompactFixed64StrKey>::default();
-            for p in 0..NUM_PARTITIONS {
+            for p in 0..finished.flushed.len() {
                 single_part.flushed.append(&mut finished.flushed[p]);
                 single_part.scattered.append(&mut finished.scattered[p]);
             }
@@ -3861,7 +4559,8 @@ mod tests {
                 &mut tracked,
                 owner_region_max_groups::<CompactFixed64StrKey>(
                     ctx.aggs,
-                    pool_owner_region_bytes(&pool, 1),
+                    OwnerRegionShare::from_pool_headroom(&pool, 1, 0).bytes(),
+                    None,
                 )
                 .expect("pool fits"),
                 &|k_opt, ci| {
@@ -4167,7 +4866,7 @@ mod tests {
             let mix_frozen = mix_shared_dicts.freeze().expect("freeze mix dicts");
             let mix_arenas = vec![mix_arena.into_vec()];
             let mix_store = StrStore::new(mix_frozen.as_slice(), &mix_arenas);
-            let mix_ingest_res = IngestReservationPool::new(Vec::new());
+            let mix_ingest_res = IngestReservationPool::default();
             let mix_ctx = MergeContext {
                 aggs: &aggs,
                 scatter_spec: &scatter_spec,
@@ -4175,19 +4874,21 @@ mod tests {
                 having: &[],
                 top_k: None,
                 num_key_cols: 2,
+                arrow_rows: false,
                 store: &mix_store,
                 hasher: &mix_hasher,
                 output_schema: &u64_output_schema,
                 ingest_res: &mix_ingest_res,
             };
-            let main_inputs: Vec<PartitionInput<CompactFixed64StrKey>> = (0..NUM_PARTITIONS)
-                .map(|p| PartitionInput {
-                    flushed: std::mem::take(&mut fin_main.flushed[p]),
-                    scattered: std::mem::take(&mut fin_main.scattered[p]),
-                    ..Default::default()
-                })
-                .collect();
-            let empty_inputs: Vec<PartitionInput<u64>> = (0..NUM_PARTITIONS)
+            let main_inputs: Vec<PartitionInput<CompactFixed64StrKey>> =
+                (0..fin_main.flushed.len())
+                    .map(|p| PartitionInput {
+                        flushed: std::mem::take(&mut fin_main.flushed[p]),
+                        scattered: std::mem::take(&mut fin_main.scattered[p]),
+                        ..Default::default()
+                    })
+                    .collect();
+            let empty_inputs: Vec<PartitionInput<u64>> = (0..fin_empty.flushed.len())
                 .map(|p| PartitionInput {
                     flushed: std::mem::take(&mut fin_empty.flushed[p]),
                     scattered: std::mem::take(&mut fin_empty.scattered[p]),
@@ -4202,7 +4903,8 @@ mod tests {
                 &mut mix_tracked,
                 owner_region_max_groups::<CompactFixed64StrKey>(
                     mix_ctx.aggs,
-                    pool_owner_region_bytes(&mix_pool, 1),
+                    OwnerRegionShare::from_pool_headroom(&mix_pool, 1, 0).bytes(),
+                    None,
                 )
                 .expect("pool fits"),
                 &|k_opt, ci| {
@@ -4228,8 +4930,12 @@ mod tests {
                 empty_inputs,
                 &mix_ctx,
                 &mut mix_tracked,
-                owner_region_max_groups::<u64>(mix_ctx.aggs, pool_owner_region_bytes(&mix_pool, 1))
-                    .expect("pool fits"),
+                owner_region_max_groups::<u64>(
+                    mix_ctx.aggs,
+                    OwnerRegionShare::from_pool_headroom(&mix_pool, 1, 0).bytes(),
+                    None,
+                )
+                .expect("pool fits"),
                 &|k_opt, ci| {
                     let fixed = u128::from(k_opt.expect("non-null"));
                     match u64_fps_schema.output_order[ci] {
@@ -4302,6 +5008,10 @@ mod tests {
     /// allocating or scattering destination key slabs, while preserving exact
     /// counts, RLE multiplicities, non-zero-column `SUM`, cancellation polling,
     /// and zero residual memory reservations.
+    ///
+    /// # Panics
+    ///
+    /// Panics if setup fails or the result or memory contract is violated.
     #[test]
     fn partition_merge_folds_source_runs_without_destination_slabs() {
         use std::collections::HashMap;
@@ -4338,7 +5048,7 @@ mod tests {
         let store = StrStore::new(&[], &[]);
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
-        let ingest_res = IngestReservationPool::new(Vec::new());
+        let ingest_res = IngestReservationPool::default();
 
         let build_input = || -> (PartitionInput<u64>, HashMap<u64, i64>) {
             let mut expected: HashMap<u64, i64> = HashMap::new();
@@ -4382,6 +5092,7 @@ mod tests {
             having: &[],
             top_k: None,
             num_key_cols: 1,
+            arrow_rows: false,
             store: &store,
             hasher: &hasher,
             output_schema: &output_schema,
@@ -4435,9 +5146,11 @@ mod tests {
             &ctx,
             &mut tracked,
             MergeWorkerState {
+                output: None,
                 scratch: &mut scratch,
                 reusable_table: &mut reusable_table,
                 max_groups: 128,
+                radix_shift: PartitionPlan::default_plan().radix_shift(),
                 cancel: None,
             },
             (&key_sort, &decode_keys),
@@ -4519,6 +5232,7 @@ mod tests {
             having: &[],
             top_k: None,
             num_key_cols: 1,
+            arrow_rows: false,
             store: &store,
             hasher: &hasher,
             output_schema: &sum_schema,
@@ -4547,8 +5261,11 @@ mod tests {
         cancel_token.cancel();
         let (inp_cancel, _) = build_input();
         let mut opt_cancel = Some(inp_cancel);
-        let cancel_parts: [PartitionSlot<u64>; NUM_PARTITIONS] =
-            std::array::from_fn(|p| Mutex::new(if p == 0 { opt_cancel.take() } else { None }));
+        let cancel_plan = PartitionPlan::default_plan();
+        let cancel_parts: Box<[PartitionSlot<u64>]> = (0..cancel_plan.num_partitions())
+            .map(|p| Mutex::new(if p == 0 { opt_cancel.take() } else { None }))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         let dict_reg = super::super::german_str::SharedBorrowedDictRegistry::new(&pool, false);
         let frozen_dicts = dict_reg.freeze().expect("freeze empty dicts");
         let fixed_schema = super::super::key_layout::FixedKeySchema::try_new(
@@ -4557,15 +5274,19 @@ mod tests {
             false,
         )
         .expect("FixedU64 schema");
+        let mut data = super::super::partitions::IngestPartitions::FixedU64 {
+            schema: fixed_schema,
+            parts: cancel_parts,
+        };
         let cancel_ingest = super::super::partitions::IngestOutput {
             borrowed_dicts: frozen_dicts,
             worker_arenas: Vec::new(),
-            data: super::super::partitions::IngestPartitions::FixedU64 {
-                schema: fixed_schema,
-                parts: cancel_parts,
-            },
+            partition_plan: cancel_plan,
+            merge_grant: super::MergeAdmission::acquire(&mut data, &aggs, None, &pool, 1)
+                .expect("admission"),
+            data,
             total_rows: 1,
-            ingest_reservations: IngestReservationPool::new(Vec::new()),
+            ingest_reservations: IngestReservationPool::default(),
         };
         let cancel_err = super::aggregate_output_partition_with_cancel(
             super::MergeRunRequest {
@@ -4610,9 +5331,11 @@ mod tests {
             &ctx,
             &mut mid_tracked,
             MergeWorkerState {
+                output: None,
                 scratch: &mut mid_scratch,
                 reusable_table: &mut mid_table,
                 max_groups: 128,
+                radix_shift: PartitionPlan::default_plan().radix_shift(),
                 cancel: Some(&mid_cancel),
             },
             (&key_sort, &decode_keys_mid_cancel),
@@ -4623,5 +5346,575 @@ mod tests {
         drop(mid_scratch);
         drop(mid_tracked);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Regression for variable-width Top-K borrowed string admission on
+    /// both `Infinite` (`UnboundedMemoryPool`) and `Finite` (`GreedyMemoryPool`)
+    /// pools: long string sort keys must never exhaust an undersized phase grant
+    /// and must settle to 0 on completion.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either pool fails to return four groups or retains a charge.
+    #[test]
+    fn vortex_topk_long_string_payloads_admitted_on_infinite_and_finite_pools() {
+        use super::super::german_str::{GermanStr, HashedGermanStr, StrArena};
+        use super::super::key_layout::StrKeySchema;
+        use super::super::top_k::{TopKSortCol, TopKSpec};
+        use datafusion::execution::memory_pool::UnboundedMemoryPool;
+
+        let pools: Vec<(&str, Arc<dyn MemoryPool>)> = vec![
+            ("infinite", Arc::new(UnboundedMemoryPool::default())),
+            ("finite", Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024))),
+        ];
+        let aggs = vec![AggKind::CountStar];
+        let scatter_spec = ScatterSpec::build(&aggs);
+        let top_k = TopKSpec {
+            limit: 4,
+            sort_cols: Arc::from([TopKSortCol {
+                output_col: 0,
+                descending: true,
+                nulls_first: false,
+            }]),
+        };
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, false),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let plan = PartitionPlan::default_plan();
+
+        for (label, pool) in pools {
+            let mut arena = StrArena::new();
+            let mut keys = Vec::new();
+            let mut accs = Vec::new();
+            // 8 distinct 64 KiB string keys (512 KiB total owned payload).
+            for i in 0..8usize {
+                let payload = format!("k{i:02}_{}", "x".repeat(64 * 1024));
+                let gs = GermanStr::from_bytes_in_arena(payload.as_bytes(), &mut arena);
+                let h = hasher.hash_bytes(payload.as_bytes());
+                keys.push(HashedGermanStr { str: gs, hash: h });
+                let mut slot = AccSlot::init(&AggKind::CountStar);
+                slot.add_count(1);
+                accs.push(slot);
+            }
+            let arena_vec = arena.into_vec();
+            let mut parts_vec: Vec<Option<PartitionInput<HashedGermanStr>>> =
+                (0..plan.num_partitions()).map(|_| None).collect();
+            parts_vec[0] = Some(PartitionInput {
+                flushed: vec![FlushedPart { keys, accs }],
+                scattered: Vec::new(),
+                null_acc: None,
+            });
+            let parts: Box<[PartitionSlot<HashedGermanStr>]> =
+                parts_vec.into_iter().map(Mutex::new).collect();
+            let dict_reg = super::super::german_str::SharedBorrowedDictRegistry::new(&pool, false);
+            let frozen_dicts = dict_reg.freeze().expect("freeze");
+            let mut data = super::super::partitions::IngestPartitions::GermanStr {
+                schema: StrKeySchema {
+                    proj_col: 0,
+                    data_type: DataType::Utf8,
+                    nullable: false,
+                },
+                parts,
+            };
+            let merge_grant =
+                super::MergeAdmission::acquire(&mut data, &aggs, Some(&top_k), &pool, 1)
+                    .expect("long-string top-k admission must succeed");
+            let ingest = super::super::partitions::IngestOutput {
+                borrowed_dicts: frozen_dicts,
+                worker_arenas: vec![arena_vec],
+                partition_plan: plan,
+                data,
+                total_rows: 8,
+                ingest_reservations: IngestReservationPool::default(),
+                merge_grant,
+            };
+            let retained = super::aggregate_output_partition_with_cancel(
+                super::MergeRunRequest {
+                    out_part: 0,
+                    num_out_parts: 1,
+                    ingest: &ingest,
+                    aggs: &aggs,
+                    scatter_spec: &scatter_spec,
+                    mode: AggregateOutputMode::Final,
+                    having: &[],
+                    top_k: Some(&top_k),
+                    output_schema: &output_schema,
+                    memory_pool: &pool,
+                },
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{label} long-string top-k must succeed: {e}"));
+            assert_eq!(retained.total_rows(), 4, "{label}: top-4 rows");
+            drop(retained);
+            drop(ingest);
+            assert_eq!(
+                pool.reserved(),
+                0,
+                "{label}: all reservations must settle to 0"
+            );
+        }
+    }
+
+    /// Refusal must precede the decoder even when many keys borrow one payload.
+    #[test]
+    fn variable_width_output_refuses_before_decode() {
+        use super::super::german_str::{HashedGermanStr, StrArena};
+        for (dt, len, rows, limit) in [
+            (DataType::Utf8, 16 * 1024, 16, 256 * 1024 - 1),
+            (DataType::Utf8View, 13, 1, 1024),
+            (DataType::BinaryView, 13, 1, 1024),
+            (DataType::Utf8View, 9000, 2, 32 * 1024),
+        ] {
+            let mut arena = StrArena::new();
+            let string = GermanStr::from_bytes_in_arena(&vec![b'x'; len], &mut arena);
+            let arenas = [arena.into_vec()];
+            let keys = [Some(HashedGermanStr {
+                str: string,
+                hash: 1,
+            }); 16];
+            let aggs = [AggKind::CountStar];
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("s", dt, false),
+                Field::new("n", DataType::Int64, false),
+            ]));
+            let ctx = MergeContext {
+                aggs: &aggs,
+                scatter_spec: &ScatterSpec::build(&aggs),
+                mode: AggregateOutputMode::Final,
+                having: &[],
+                top_k: None,
+                num_key_cols: 1,
+                arrow_rows: false,
+                store: &StrStore::new(&[], &arenas),
+                hasher: &LocalByteHasher::with_seed(BYTE_HASHER_SEED),
+                output_schema: &schema,
+                ingest_res: &IngestReservationPool::default(),
+            };
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+            let mut output = MemoryConsumer::new("output").register(&pool);
+            let mut executor = LeafBucketExecutor {
+                table: &mut MergeTable::new(&aggs),
+                topk_heap: None,
+                out_batches: Vec::new(),
+                output: Some(&mut output),
+            };
+            let result = executor.emit(
+                &ctx,
+                &keys[..rows],
+                &[AccSlot::init(&aggs[0]); 16][..rows],
+                &|_| panic!("decoder ran before admission"),
+            );
+            assert!(matches!(
+                result,
+                Err(DataFusionError::ResourcesExhausted(_))
+            ));
+            assert!(executor.out_batches.is_empty());
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
+
+    /// The compact main selector must never inherit the empty-string lane's limit.
+    #[test]
+    fn composite_top_k_dominant_empty_lane() {
+        for rows in [0, 2] {
+            for pool in [
+                Arc::new(GreedyMemoryPool::new(2 << 20)) as Arc<dyn MemoryPool>,
+                Arc::new(UnboundedMemoryPool::default()),
+            ] {
+                assert_composite_top_k(1, rows, 128, pool);
+            }
+        }
+    }
+
+    /// Reuses one frozen dictionary entry across 128 distinct composite groups.
+    /// The selected strings alone exceed the entire merge grant if copied.
+    ///
+    /// # Panics
+    ///
+    /// Panics on admission failure, incorrect tie ordering or leaked reservations.
+    #[test]
+    fn vortex_topk_shared_dictionary_composite_groups_borrow_one_string() {
+        assert_composite_top_k(1, 128, 0, Arc::new(GreedyMemoryPool::new(2 << 20)));
+    }
+
+    /// Numeric ordering must leave the owner share available to the merge table
+    /// even when unrelated dictionary storage exceeds the remaining grant.
+    ///
+    /// # Panics
+    ///
+    /// Panics on admission failure, incorrect counts or leaked reservations.
+    #[test]
+    fn vortex_topk_numeric_sort_with_large_string_storage_on_finite_pool() {
+        assert_composite_top_k(2, 128, 0, Arc::new(GreedyMemoryPool::new(2 << 20)));
+    }
+
+    /// Runs the same composite groups ordered by string or count, then by id.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fixture cannot be built or the bounded merge returns
+    /// anything other than the sixteen largest ids in descending order.
+    fn assert_composite_top_k(
+        primary: usize,
+        main_rows: u64,
+        empty_rows: u64,
+        pool: Arc<dyn MemoryPool>,
+    ) {
+        use super::super::german_str::SharedBorrowedDictRegistry;
+        use super::super::key_layout::CompactFixed64StrKey;
+
+        let registry = SharedBorrowedDictRegistry::new(&pool, false);
+        let bytes = vec![b'x'; 16 * 1024];
+        let (handle, hash) = registry
+            .register_constant(&bytes)
+            .expect("shared dictionary");
+        let string = GermanStr::from_dict_entry(&bytes, handle.slot(), handle.code());
+        if primary == 2 {
+            registry
+                .register_constant(&vec![b'y'; 512 * 1024])
+                .expect("large dictionary");
+        }
+        let borrowed_dicts = registry.freeze().expect("freeze");
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, false),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let fields = output_schema.fields();
+        let KeyLayout::FixedPlusStr(schema) =
+            KeyLayout::choose(&[(0, Arc::clone(&fields[0])), (1, Arc::clone(&fields[1]))])
+        else {
+            panic!("expected composite layout");
+        };
+        let plan = PartitionPlan::with_bits(4);
+        let main: Box<[_]> = (0..plan.num_partitions())
+            .map(|_| Mutex::new(None))
+            .collect();
+        *main[0].lock().expect("partition") = Some(PartitionInput {
+            flushed: vec![FlushedPart {
+                keys: (0..main_rows)
+                    .map(|id| CompactFixed64StrKey::new(id, string, hash))
+                    .collect(),
+                accs: (1..=main_rows).map(|lo| AccSlot { lo, hi: 0 }).collect(),
+            }],
+            scattered: Vec::new(),
+            null_acc: None,
+        });
+        let empty_str: Box<[_]> = (0..plan.num_partitions())
+            .map(|_| Mutex::new(None))
+            .collect();
+        if empty_rows > 0 {
+            *empty_str[0].lock().expect("empty-string partition") = Some(PartitionInput {
+                flushed: vec![FlushedPart {
+                    keys: (0..empty_rows).collect(),
+                    accs: (1..=empty_rows).map(|lo| AccSlot { lo, hi: 0 }).collect(),
+                }],
+                scattered: Vec::new(),
+                null_acc: None,
+            });
+        }
+        let mut data = IngestPartitions::FixedPlusStr {
+            schema,
+            lanes: FixedPlusStrPartitions::U64 { main, empty_str },
+        };
+        let aggs = [AggKind::CountStar];
+        let top = TopKSpec {
+            limit: if empty_rows == 0 { 16 } else { 128 },
+            sort_cols: [primary, 0]
+                .into_iter()
+                .map(|output_col| TopKSortCol {
+                    output_col,
+                    descending: true,
+                    nulls_first: false,
+                })
+                .collect(),
+        };
+        let before = pool.reserved();
+        let merge_grant =
+            MergeAdmission::acquire(&mut data, &aggs, Some(&top), &pool, 1).expect("bounded grant");
+        assert!(pool.reserved() - before < top.limit * bytes.len());
+        let ingest = IngestOutput {
+            borrowed_dicts,
+            worker_arenas: Vec::new(),
+            partition_plan: plan,
+            data,
+            total_rows: main_rows + empty_rows,
+            ingest_reservations: IngestReservationPool::default(),
+            merge_grant,
+        };
+        let batches = aggregate_output_partition_with_cancel(
+            MergeRunRequest {
+                out_part: 0,
+                num_out_parts: 1,
+                ingest: &ingest,
+                aggs: &aggs,
+                scatter_spec: &ScatterSpec::build(&aggs),
+                mode: AggregateOutputMode::Final,
+                having: &[],
+                top_k: Some(&top),
+                output_schema: &output_schema,
+                memory_pool: &pool,
+            },
+            None,
+        )
+        .expect("bounded composite Top-K")
+        .into_batches();
+        let expected: Vec<_> = [main_rows, empty_rows]
+            .into_iter()
+            .filter(|&n| n > 0)
+            .collect();
+        assert_eq!(batches.len(), expected.len());
+        for (batch, rows) in batches.iter().zip(expected) {
+            let rows = rows.cast_signed();
+            let start = (rows - i64::try_from(top.limit).expect("small limit")).max(0);
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("ids");
+            let counts = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("counts");
+            assert_eq!(
+                ids.values().as_ref(),
+                (start..rows).rev().collect::<Vec<i64>>()
+            );
+            assert_eq!(
+                counts.values().as_ref(),
+                (start + 1..=rows).rev().collect::<Vec<i64>>()
+            );
+        }
+        drop(ingest);
+        assert_eq!(
+            pool.reserved(),
+            batches
+                .iter()
+                .map(RecordBatch::get_array_memory_size)
+                .sum::<usize>()
+        );
+        drop(batches);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Exercises real output streams over a published four-owner ingest.
+    ///
+    /// # Panics
+    ///
+    /// Panics if partition zero fails, the pending grant disappears early,
+    /// or unpolled siblings leave a charge on the retained plan.
+    #[tokio::test]
+    async fn vortex_multi_partition_drop_unpolled_streams_releases_grant_with_plan_alive() {
+        use super::super::{VortexAggregateExec, VortexAggregateSpec};
+        use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_plan::ExecutionPlan;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use futures_util::TryStreamExt as _;
+        use vortex_datafusion::VortexSource;
+
+        for (refuse_output, drain, early_drop) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
+            let aggs = vec![AggKind::CountStar];
+            let scatter_spec = ScatterSpec::build(&aggs);
+            let output_schema = Arc::new(Schema::new(vec![
+                Field::new("k", DataType::Int64, false),
+                Field::new("c", DataType::Int64, false),
+            ]));
+            let plan = PartitionPlan::with_bits(11);
+            let dict_reg = super::super::german_str::SharedBorrowedDictRegistry::new(&pool, false);
+            let frozen_dicts = dict_reg.freeze().expect("freeze");
+            let fixed_schema = super::super::key_layout::FixedKeySchema::try_new(
+                &[(0, DataType::Int64, false)],
+                64,
+                false,
+            )
+            .expect("schema");
+            let layout = KeyLayout::FixedU64(fixed_schema.clone());
+            let store = super::super::german_str::StrStore::new(frozen_dicts.as_slice(), &[]);
+            let ingest_reservations = IngestReservationPool::default();
+            let lane_bytes = plan.num_partitions() * size_of::<PartitionSlot<u64>>();
+            let pressure = super::MemoryConsumer::new("assembly pressure").register(&pool);
+            pressure
+                .try_grow((8 << 20) - pool.reserved() - lane_bytes + 1)
+                .expect("pressure");
+            assert!(matches!(
+                super::super::assemble_ingest_partitions(
+                    Vec::new(),
+                    &layout,
+                    &aggs,
+                    &store,
+                    plan.num_partitions(),
+                    &pool,
+                    &ingest_reservations
+                ),
+                Err(datafusion::error::DataFusionError::ResourcesExhausted(_))
+            ));
+            drop(pressure);
+            assert_eq!(pool.reserved(), 0);
+            let mut state = super::super::ingest::WorkerKeyState::new_with_plan(
+                &aggs,
+                &scatter_spec,
+                Some(&pool),
+                plan,
+            )
+            .expect("worker");
+            let mut slot = AccSlot::init(&AggKind::CountStar);
+            slot.add_count(5);
+            state.push_flushed_parts(vec![
+                FlushedPart {
+                    keys: vec![42],
+                    accs: vec![slot],
+                },
+                FlushedPart {
+                    keys: vec![43],
+                    accs: vec![slot],
+                },
+            ]);
+            let mut charge = TrackedReservation::new("worker payload", &pool);
+            charge
+                .sync_exact(state.allocated_bytes() - state.scatter_preadmit_bytes())
+                .expect("payload");
+            ingest_reservations
+                .push_reservation(charge)
+                .expect("worker slot");
+            let worker = super::super::ingest::WorkerState::FixedU64 {
+                schema: fixed_schema.clone(),
+                state,
+            };
+            let mut data = super::super::assemble_ingest_partitions(
+                vec![worker],
+                &layout,
+                &aggs,
+                &store,
+                plan.num_partitions(),
+                &pool,
+                &ingest_reservations,
+            )
+            .expect("assemble maximum fanout");
+            assert!(pool.reserved() >= lane_bytes);
+            let num_out = 4usize;
+            // Each output has just one physical row, even with a large LIMIT.
+            let top_k = TopKSpec {
+                limit: 1_000_000,
+                sort_cols: Arc::from([TopKSortCol {
+                    output_col: 1,
+                    descending: true,
+                    nulls_first: false,
+                }]),
+            };
+            let merge_grant =
+                super::MergeAdmission::acquire(&mut data, &aggs, Some(&top_k), &pool, num_out)
+                    .expect("admit 4 owners");
+            assert!(pool.reserved() > 0, "phase grant must be live");
+
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build_arc()
+                .expect("runtime");
+            let context =
+                SessionContext::new_with_config_rt(SessionConfig::new(), runtime).task_ctx();
+            let source =
+                Arc::new(VortexSource::new(
+                    datafusion_datasource::TableSchema::from(Arc::new(Schema::new(vec![
+                        Field::new("k", DataType::Int64, false),
+                    ]))),
+                    vortex::session::VortexSession::empty(),
+                ));
+            let exec = Arc::new(VortexAggregateExec::from_spec(VortexAggregateSpec {
+                file_scan_config: FileScanConfigBuilder::new(
+                    ObjectStoreUrl::local_filesystem(),
+                    source.clone(),
+                )
+                .build(),
+                vortex_source: source,
+                needed_scan_cols: vec![0],
+                computed_cols: Vec::new(),
+                layout: KeyLayout::FixedU64(fixed_schema),
+                aggs,
+                scatter_spec,
+                output_mode: AggregateOutputMode::Final,
+                having: Vec::new(),
+                top_k: Some(top_k),
+                unordered_limit: None,
+                output_partitions: num_out,
+                output_schema,
+            }));
+            let retained_ingest = Arc::new(IngestOutput {
+                borrowed_dicts: frozen_dicts,
+                worker_arenas: Vec::new(),
+                partition_plan: plan,
+                data,
+                total_rows: 2,
+                ingest_reservations,
+                merge_grant,
+            });
+
+            assert!(exec.ingest.set(Mutex::new(Ok(retained_ingest))).is_ok());
+            let mut streams: Vec<_> = (0..num_out)
+                .map(|part| exec.execute(part, Arc::clone(&context)).expect("execute"))
+                .collect();
+            if refuse_output {
+                let pressure = super::MemoryConsumer::new("remaining space").register(&pool);
+                pressure
+                    .try_grow((8 << 20) - pool.reserved())
+                    .expect("fill after ingest");
+                let result = streams.remove(0).try_collect::<Vec<_>>().await;
+                assert!(matches!(
+                    result,
+                    Err(datafusion::error::DataFusionError::ResourcesExhausted(_))
+                ));
+                drop(pressure);
+                assert_eq!(pool.reserved(), 0);
+                assert!(exec.ingest.get().is_some());
+                continue;
+            }
+            let row = |batch: &RecordBatch| {
+                assert_eq!(batch.num_rows(), 1);
+                let value = |idx| {
+                    batch
+                        .column(idx)
+                        .as_any()
+                        .downcast_ref::<arrow::array::Int64Array>()
+                        .expect("integer")
+                        .value(0)
+                };
+                (value(0), value(1))
+            };
+            let mut first = streams.remove(0);
+            let batch = first
+                .try_next()
+                .await
+                .expect("partition zero")
+                .expect("row");
+            assert_eq!(row(&batch), (42, 5));
+            if !early_drop {
+                assert!(first.try_next().await.expect("EOF").is_none());
+            }
+            drop((batch, first));
+            assert!(pool.reserved() > 0, "unstarted owners retain the grant");
+            if drain {
+                let mut rows = Vec::new();
+                for stream in streams {
+                    let batches = stream.try_collect::<Vec<_>>().await.expect("EOF");
+                    rows.extend(batches.iter().map(row));
+                }
+                assert_eq!(rows, [(43, 5)]);
+                assert!(!exec.aborted.load(std::sync::atomic::Ordering::Acquire));
+            } else {
+                drop(streams);
+            }
+            assert_eq!(pool.reserved(), 0);
+            assert!(exec.ingest.get().is_some());
+        }
     }
 }

@@ -3,6 +3,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::merge::MergeAdmission;
+use crate::oracle::hash_partition::PartitionPlan;
+pub(crate) use crate::oracle::hash_partition::SubSplitFilter;
 use crate::oracle::memory::{RegionDepot, oracle_region_depot};
 
 use super::agg_state::{AccSlot, ScatterSpec, TypedScatterCol};
@@ -14,200 +17,10 @@ use super::key_layout::{
 use super::memory::IngestReservationPool;
 use super::unordered_limit::LockedKeys;
 
-/// Number of ingest L1/TLB-resident radix partitions.
-pub(crate) const NUM_PARTITIONS: usize = 32;
-
-/// Fixed block capacity for zero-realloc ingest chunked scatter buffers.
-pub(crate) const SCATTER_BLOCK_CAP: usize = 8_192;
-
-/// SWWC stack-staging burst width for narrow keys (`size_of::<K>() <= 16 B`)
-/// at `<= 64` buckets: `64 × 8 × 16 B = 8 KiB` on stack.
-pub(crate) const SWWC_BURST_NARROW: usize = 8;
-
-/// SWWC stack-staging burst width for wide keys (`size_of::<K>() > 16 B`, e.g.
-/// `(u128, HashedGermanStr)`) at `<= 64` buckets: `64 × 4 × 32 B = 8 KiB` on stack.
-pub(crate) const SWWC_BURST_WIDE: usize = 4;
-
-/// Maximum 1-pass radix sub-bucket fanout, strictly within L1 DTLB capacity
-/// (64 entries) and supported by 8/4-burst stack-allocated SWWC staging.
+/// Stack-staging bucket threshold (`<= 64` buckets fits L1 DTLB and 8 KiB
+/// stack-allocated SWWC staging); higher fanout (`> 64`, up to `2,048`) uses
+/// pre-admitted heap staging or direct scatter.
 pub(crate) const SWWC_MAX_BUCKETS: usize = 64;
-
-/// Power-of-two radix bit-slice specification shared by merge sub-bucketing
-/// and `COUNT(DISTINCT)` repartitioning across `vortex_engine` and `fused`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RadixSplitSpec {
-    /// Number of destination buckets (must be a power of two).
-    pub(crate) num_buckets: usize,
-    /// Right-shift applied to the 64-bit group hash before masking.
-    pub(crate) shift: u32,
-}
-
-impl RadixSplitSpec {
-    /// Computes the destination bucket index `0..self.num_buckets` for `hash`.
-    ///
-    /// # Panics
-    ///
-    /// Panics in debug builds if `self.num_buckets` is not a power of two.
-    #[inline]
-    #[must_use]
-    pub(crate) fn bucket_for_hash(self, hash: u64) -> usize {
-        debug_assert!(self.num_buckets.is_power_of_two());
-        let mask = (self.num_buckets - 1) as u64;
-        usize::try_from((hash >> self.shift) & mask).expect("bucket index fits in usize")
-    }
-}
-
-/// Hash-prefix split filter selecting a disjoint subset of records directly
-/// from source partition runs without allocating or scattering destination key
-/// slabs.
-///
-/// Starts at `bits == 0` (matching every record in the partition) and refines
-/// 8-way (`+3` hash bits per level) whenever the bounded owner merge table
-/// reaches its group capacity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SubSplitFilter {
-    /// Right-shift past the ingest partition routing bits.
-    pub(crate) base_shift: u32,
-    /// Number of active sub-split bits (`0` at root matches all keys).
-    pub(crate) bits: u32,
-    /// Active bitmask `(1u64 << bits) - 1` (`0` when `bits == 0`).
-    pub(crate) mask: u64,
-    /// Target bit pattern `(hash >> base_shift) & mask == target`.
-    pub(crate) target: u64,
-}
-
-impl SubSplitFilter {
-    /// Constructs the root filter matching all keys in a partition.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn root(base_shift: u32) -> Self {
-        Self {
-            base_shift,
-            bits: 0,
-            mask: 0,
-            target: 0,
-        }
-    }
-
-    /// Returns `true` when `hash` belongs to this split slice.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn matches(self, hash: u64) -> bool {
-        self.mask == 0 || ((hash >> self.base_shift) & self.mask) == self.target
-    }
-
-    /// Returns `true` when at least 3 unconsumed hash bits remain for 8-way
-    /// subdivision on bounded merge-table overflow.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn can_refine(self) -> bool {
-        self.base_shift + self.bits + 3 <= 64
-    }
-
-    /// Returns child sub-split `sub ∈ 0..8` adding 3 finer hash bits.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn refine_child(self, sub: u64) -> Self {
-        let next_bits = self.bits + 3;
-        let next_mask = if next_bits >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << next_bits) - 1
-        };
-        Self {
-            base_shift: self.base_shift,
-            bits: next_bits,
-            mask: next_mask,
-            target: self.target | ((sub & 7) << self.bits),
-        }
-    }
-}
-
-/// Shared stack-staged software write-combining (SWWC) scatter loop over
-/// `keys` with concrete aligned payload `P` (e.g. `u16` for RLE run lengths,
-/// `usize` for row indices, or `()` for key-only scatter).
-///
-/// Optional `sb_indices` recording is dispatched strictly outside the row loop.
-/// `check_cancel` is polled every 4,096 rows; callers using infallible error
-/// type `std::convert::Infallible` with `|| Ok(())` incur zero branch overhead
-/// in the inner loop.
-///
-/// # Errors
-///
-/// Propagates any error returned by `check_cancel` or `flush_bucket`.
-///
-/// # Panics
-///
-/// Panics if `keys` is empty or `spec.num_buckets > MAX_BUCKETS`.
-#[inline]
-pub(crate) fn scatter_swwc_staged<
-    K: Copy,
-    P: Copy,
-    E,
-    const MAX_BUCKETS: usize,
-    const BURST: usize,
->(
-    keys: &[K],
-    spec: RadixSplitSpec,
-    sb_indices: Option<&mut Vec<u8>>,
-    hash_key: impl Fn(K) -> u64,
-    payload_at: impl Fn(usize) -> P,
-    mut check_cancel: impl FnMut() -> Result<(), E>,
-    mut flush_bucket: impl FnMut(usize, &[K], &[P]) -> Result<(), E>,
-) -> Result<(), E> {
-    debug_assert!(!keys.is_empty());
-    debug_assert!(spec.num_buckets <= MAX_BUCKETS);
-    let init_k = keys[0];
-    let init_p = payload_at(0);
-    let mut stage_k = [[init_k; BURST]; MAX_BUCKETS];
-    let mut stage_p = [[init_p; BURST]; MAX_BUCKETS];
-    let mut stage_len = [0u8; MAX_BUCKETS];
-    if let Some(indices) = sb_indices {
-        let mask = (spec.num_buckets - 1) as u64;
-        for (i, &k) in keys.iter().enumerate() {
-            if i.is_multiple_of(4_096) {
-                check_cancel()?;
-            }
-            let h = hash_key(k);
-            let sb_u8 = u8::try_from((h >> spec.shift) & mask).expect("bucket fits in u8");
-            indices.push(sb_u8);
-            let sb = usize::from(sb_u8);
-            let cur = usize::from(stage_len[sb]);
-            stage_k[sb][cur] = k;
-            stage_p[sb][cur] = payload_at(i);
-            if cur + 1 == BURST {
-                flush_bucket(sb, &stage_k[sb], &stage_p[sb])?;
-                stage_len[sb] = 0;
-            } else {
-                stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
-            }
-        }
-    } else {
-        for (i, &k) in keys.iter().enumerate() {
-            if i.is_multiple_of(4_096) {
-                check_cancel()?;
-            }
-            let h = hash_key(k);
-            let sb = spec.bucket_for_hash(h);
-            let cur = usize::from(stage_len[sb]);
-            stage_k[sb][cur] = k;
-            stage_p[sb][cur] = payload_at(i);
-            if cur + 1 == BURST {
-                flush_bucket(sb, &stage_k[sb], &stage_p[sb])?;
-                stage_len[sb] = 0;
-            } else {
-                stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
-            }
-        }
-    }
-    for (sb, &cnt) in stage_len.iter().enumerate().take(spec.num_buckets) {
-        let n = usize::from(cnt);
-        if n > 0 {
-            flush_bucket(sb, &stage_k[sb][..n], &stage_p[sb][..n])?;
-        }
-    }
-    Ok(())
-}
 
 /// Per-partition mutex slot for one key type `K` handed from ingest to merge.
 pub(crate) type PartitionSlot<K> = Mutex<Option<PartitionInput<K>>>;
@@ -257,6 +70,28 @@ impl<K: GroupKey> PartitionScatter<K> {
         }
     }
 
+    /// Estimates the logical per-row byte width of a scattered record matching
+    /// `template` (key bytes + optional `u16` RLE run length + payload column
+    /// element bytes), always returning at least `1`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn row_width_bytes(template: &Self, with_rle: bool) -> usize {
+        let rle_bytes = if with_rle && template.cols.is_empty() {
+            size_of::<u16>()
+        } else {
+            0
+        };
+        let col_bytes: usize = template
+            .cols
+            .iter()
+            .map(|c| c.estimated_reserve_bytes(1))
+            .sum();
+        size_of::<K>()
+            .saturating_add(rle_bytes)
+            .saturating_add(col_bytes)
+            .max(1)
+    }
+
     /// Estimates the exact heap bytes allocated by [`Self::with_capacity_like`]
     /// for `cap` rows, including [`RegionDepot`] size-class rounding at or above
     /// `4 KiB` and matching payload-column capacity so `roll_scatter_block`
@@ -290,23 +125,33 @@ impl<K: GroupKey> PartitionScatter<K> {
     /// Allocates `run_lens` only when `with_rle && template.cols.is_empty()` so
     /// inline-payload `u128` scatter blocks pay zero `run_lens` overhead.
     pub(crate) fn with_capacity_like(template: &Self, cap: usize, with_rle: bool) -> Self {
+        let mut block = Self {
+            keys: Vec::new(),
+            run_lens: Vec::new(),
+            cols: template
+                .cols
+                .iter()
+                .map(TypedScatterCol::new_empty_like)
+                .collect(),
+        };
+        block.allocate_buffers(cap, with_rle);
+        block
+    }
+
+    /// Populates an empty block in place so its directory-owned descriptors
+    /// remain the only copy until the first block is archived.
+    pub(super) fn allocate_buffers(&mut self, cap: usize, with_rle: bool) {
         let depot = oracle_region_depot();
-        let keys: Vec<K> = depot.take_vec(cap);
-        let effective_cap = keys.capacity().max(cap);
-        let mut cols = Vec::with_capacity(template.cols.len());
-        for col in &template.cols {
-            let mut c = col.new_empty_like();
-            c.reserve(effective_cap);
-            cols.push(c);
+        self.keys = depot.take_vec_bounded(cap, RegionDepot::pooled_vec_capacity_bytes::<K>(cap));
+        let effective_cap = self.keys.capacity().max(cap);
+        for col in &mut self.cols {
+            col.reserve(effective_cap);
         }
-        Self {
-            keys,
-            run_lens: if with_rle && template.cols.is_empty() {
-                depot.take_vec(effective_cap)
-            } else {
-                Vec::new()
-            },
-            cols,
+        if with_rle && self.cols.is_empty() {
+            self.run_lens = depot.take_vec_bounded(
+                effective_cap,
+                RegionDepot::pooled_vec_capacity_bytes::<u16>(effective_cap),
+            );
         }
     }
 
@@ -340,7 +185,7 @@ impl<K: GroupKey> Drop for PartitionScatter<K> {
     }
 }
 
-/// All ingest chunks belonging to one partition `p ∈ 0..NUM_PARTITIONS` for key type `K`.
+/// All ingest chunks belonging to one runtime partition `p ∈ 0..num_partitions` for key type `K`.
 pub(crate) struct PartitionInput<K: GroupKey> {
     /// Pre-aggregated chunks from workers' L2 tables.
     pub(crate) flushed: Vec<FlushedPart<K>>,
@@ -505,21 +350,21 @@ pub(crate) fn record_string_arena_bytes_copied(bytes: usize) {
 
 /// Narrow 64-bit (32-byte carried-hash [`CompactFixed64StrKey`] + 8-byte `u64`)
 /// or wide 128-bit (48-byte `(u128, HashedGermanStr)` + 16-byte `u128`) ingest
-/// partition slots for `FixedPlusStr`.
+/// partition slots for `FixedPlusStr`, sized at runtime by [`PartitionPlan`].
 pub(crate) enum FixedPlusStrPartitions {
     /// Compact 64-bit fixed-key lane (`total_bits <= 64`).
     U64 {
         /// Non-empty and `NULL` string key partitions (32 bytes per key, hash carried inline).
-        main: Box<[PartitionSlot<CompactFixed64StrKey>; NUM_PARTITIONS]>,
+        main: Box<[PartitionSlot<CompactFixed64StrKey>]>,
         /// Lazily populated non-null `""` side partitions (8 bytes per key).
-        empty_str: Box<[PartitionSlot<u64>; NUM_PARTITIONS]>,
+        empty_str: Box<[PartitionSlot<u64>]>,
     },
     /// Wide 128-bit fixed-key lane (`total_bits > 64`).
     U128 {
         /// Non-empty and `NULL` string key partitions (48 bytes per key).
-        main: Box<[PartitionSlot<(u128, HashedGermanStr)>; NUM_PARTITIONS]>,
+        main: Box<[PartitionSlot<(u128, HashedGermanStr)>]>,
         /// Lazily populated non-null `""` side partitions (16 bytes per key).
-        empty_str: Box<[PartitionSlot<u128>; NUM_PARTITIONS]>,
+        empty_str: Box<[PartitionSlot<u128>]>,
     },
 }
 
@@ -534,6 +379,8 @@ pub(crate) struct IngestOutput {
     pub(crate) borrowed_dicts: Arc<SharedBorrowedDicts>,
     /// Per-worker immutable string arenas indexed by `worker_idx`.
     pub(crate) worker_arenas: Vec<Vec<u8>>,
+    /// Runtime hash-partitioning plan used by ingest and consumed by merge.
+    pub(crate) partition_plan: PartitionPlan,
     /// Layout-specific partitioned ingest data (each partition wrapped in `Mutex<Option<...>>`
     /// so merge takes ownership and stream-frees chunks without cloning).
     pub(crate) data: IngestPartitions,
@@ -542,53 +389,55 @@ pub(crate) struct IngestOutput {
     /// Worker ingest memory reservations shrunk incrementally as merge drains
     /// chunks and released completely when `IngestOutput` drops.
     pub(crate) ingest_reservations: IngestReservationPool,
+    /// Shared admission handed off once to each active merge worker.
+    pub(super) merge_grant: MergeAdmission,
 }
 
 /// Layout-specific partitioned ingest handoff data, pairing each typed
-/// partition array with its owning key schema so merge dispatch cannot
-/// encounter a layout/data mismatch.
+/// runtime-sized partition slice with its owning key schema so merge dispatch
+/// cannot encounter a layout/data mismatch.
 pub(crate) enum IngestPartitions {
     /// Global aggregation (`Empty` key): merged accumulator slots.
     Empty {
         /// Merged accumulator slots across all workers.
         accs: Vec<AccSlot>,
     },
-    /// `NUM_PARTITIONS` partitions of `u32` keys.
+    /// Runtime-sized partitions of `u32` keys.
     FixedU32 {
         /// Packed fixed-width key schema.
         schema: FixedKeySchema,
         /// Per-partition ingest slots.
-        parts: [PartitionSlot<u32>; NUM_PARTITIONS],
+        parts: Box<[PartitionSlot<u32>]>,
     },
-    /// `NUM_PARTITIONS` partitions of `u64` keys.
+    /// Runtime-sized partitions of `u64` keys.
     FixedU64 {
         /// Packed fixed-width key schema.
         schema: FixedKeySchema,
         /// Per-partition ingest slots.
-        parts: [PartitionSlot<u64>; NUM_PARTITIONS],
+        parts: Box<[PartitionSlot<u64>]>,
     },
-    /// `NUM_PARTITIONS` partitions of `u128` keys.
+    /// Runtime-sized partitions of `u128` keys.
     FixedU128 {
         /// Packed fixed-width key schema.
         schema: FixedKeySchema,
         /// Per-partition ingest slots.
-        parts: [PartitionSlot<u128>; NUM_PARTITIONS],
+        parts: Box<[PartitionSlot<u128>]>,
     },
-    /// `NUM_PARTITIONS` partitions of single-column [`HashedGermanStr`] keys.
+    /// Runtime-sized partitions of single-column [`HashedGermanStr`] keys.
     GermanStr {
         /// String key schema.
         schema: StrKeySchema,
         /// Per-partition ingest slots.
-        parts: [PartitionSlot<HashedGermanStr>; NUM_PARTITIONS],
+        parts: Box<[PartitionSlot<HashedGermanStr>]>,
     },
-    /// `NUM_PARTITIONS` partitions of `RowBytes`-encoded [`HashedGermanStr`] keys.
+    /// Runtime-sized partitions of `RowBytes`-encoded [`HashedGermanStr`] keys.
     RowBytes {
         /// Multi-column `RowBytes` key schema.
         schema: RowBytesKeySchema,
         /// Per-partition ingest slots.
-        parts: [PartitionSlot<HashedGermanStr>; NUM_PARTITIONS],
+        parts: Box<[PartitionSlot<HashedGermanStr>]>,
     },
-    /// `NUM_PARTITIONS` partitions of `FixedPlusStr` on either the compact
+    /// Runtime-sized partitions of `FixedPlusStr` on either the compact
     /// 64-bit or wide 128-bit lane (`main` + lazy `empty_str`).
     FixedPlusStr {
         /// Combined fixed + string key schema.
@@ -623,5 +472,87 @@ impl IngestPartitions {
             Self::FixedPlusStr { schema, .. } => schema.output_order.len(),
             Self::Locked { layout, .. } => layout.num_key_cols(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tiny blocks must fit their admission even below amortized vector growth.
+    #[test]
+    fn two_record_payload_fits_exact_admission() {
+        let mut template = PartitionScatter::<u64>::new(&ScatterSpec::build(&[]));
+        template.cols.push(TypedScatterCol::new(
+            super::super::agg_state::ScatterColKind::I64,
+        ));
+        let admitted = PartitionScatter::estimate_capacity_bytes(&template, 2, false);
+        let block = PartitionScatter::with_capacity_like(&template, 2, false);
+        assert_eq!(admitted, 32);
+        assert!(block.allocated_bytes() <= admitted);
+    }
+
+    /// Small runtime blocks admit the exact payload or leave the worker unchanged.
+    #[test]
+    fn tiny_boolean_and_string_blocks_obey_admission() {
+        use super::super::{
+            agg_state::ScatterColKind, german_str::GermanStr, ingest::WorkerKeyState,
+        };
+        use crate::oracle::hash_partition::T1_DEFAULT_BYTES;
+        use datafusion::error::DataFusionError;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let mut spec = ScatterSpec::build(&[]);
+        spec.cols = vec![
+            (0, ScatterColKind::Bool),
+            (1, ScatterColKind::Str),
+            (2, ScatterColKind::Str),
+        ];
+        for (share, rows) in [(1536 << 10, 2), (3 << 20, 6)] {
+            let plan = PartitionPlan::for_estimate(100_000_000, 72, 1, share, T1_DEFAULT_BYTES);
+            let template = PartitionScatter::<HashedGermanStr>::new(&spec);
+            assert_eq!(
+                plan.block_records(PartitionScatter::row_width_bytes(&template, false)),
+                rows
+            );
+            let payload = PartitionScatter::estimate_capacity_bytes(&template, rows, false);
+            assert_eq!(payload, 57 * rows);
+            let base = WorkerKeyState::<HashedGermanStr>::new_with_plan(&[], &spec, None, plan)
+                .expect("directories")
+                .allocated_bytes();
+            let exact = base + 4 * size_of::<PartitionScatter<HashedGermanStr>>() + payload;
+            for limit in [exact - 1, exact] {
+                let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+                let mut worker =
+                    WorkerKeyState::<HashedGermanStr>::new_with_plan(&[], &spec, Some(&pool), plan)
+                        .expect("directories");
+                worker.push_scatter_keys_burst(0, &[HashedGermanStr::new(GermanStr::EMPTY, 0)]);
+                if limit == exact {
+                    worker.take_oom_err().expect("exact fit");
+                    assert_eq!(worker.allocated_bytes(), exact);
+                } else {
+                    assert!(matches!(
+                        worker.take_oom_err(),
+                        Err(DataFusionError::ResourcesExhausted(_))
+                    ));
+                    assert_eq!(worker.allocated_bytes(), base);
+                }
+                assert_eq!(pool.reserved(), worker.allocated_bytes());
+                drop(worker);
+                assert_eq!(pool.reserved(), 0);
+            }
+        }
+    }
+
+    /// A parked near fit must stay within the exact scatter reservation.
+    #[test]
+    fn recycled_scatter_respects_admission() {
+        let template = PartitionScatter::<u64>::new(&ScatterSpec::build(&[]));
+        let depot = oracle_region_depot();
+        depot.put_vec(Vec::<u64>::with_capacity(36_864 / 8));
+        let admission = PartitionScatter::estimate_capacity_bytes(&template, 4096, false);
+        assert_eq!(admission, 32_768);
+        let block = PartitionScatter::with_capacity_like(&template, 4096, false);
+        assert_eq!(block.allocated_bytes(), admission);
     }
 }

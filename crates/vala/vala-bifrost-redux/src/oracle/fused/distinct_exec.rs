@@ -1317,17 +1317,33 @@ async fn execute_distinct_riders_scan(
         drop(coalesce_res);
         drop(scheduler);
         drop(scheduler_res);
-        let empty_agg = FusedDistinctAggregator::new(
+        merge_workers_parallel(
             spec.distinct_spec.clone(),
+            Vec::new(),
+            merge_mode,
             Arc::clone(&pool),
-            diag_rider_rows,
-        );
-        if merge_mode.is_partial() {
-            empty_agg.finish_partial_batch_with_reservation()?
-        } else {
-            empty_agg.finish_final_with_reservation()?
-        }
+            target_partitions,
+            attempt_cancel.as_ref(),
+            effective_top_k,
+        )
+        .await?
     } else {
+        let estimated_records = spec
+            .file_scan_config
+            .statistics()
+            .num_rows
+            .get_value()
+            .map_or(0u64, |&n| u64::try_from(n).unwrap_or(u64::MAX));
+        let share_bytes = match pool.memory_limit() {
+            datafusion::execution::memory_pool::MemoryLimit::Finite(limit) => {
+                let avail = limit.saturating_sub(pool.reserved());
+                let divisor = worker_count.max(1).saturating_mul(2);
+                u64::try_from((avail / divisor).min(crate::oracle::memory::MAX_OWNER_REGION_BYTES))
+                    .unwrap_or(u64::MAX)
+            }
+            datafusion::execution::memory_pool::MemoryLimit::Infinite
+            | datafusion::execution::memory_pool::MemoryLimit::Unknown => 0,
+        };
         let whole_dict_queue = Arc::new(Mutex::new(whole_dict_files));
         let needed_cols: Arc<Vec<usize>> = Arc::new(collect_needed_columns(&spec.distinct_spec));
         let scratch_bytes = estimate_tile_scratch_bytes(&needed_cols, &spec.raw_schema);
@@ -1386,11 +1402,11 @@ async fn execute_distinct_riders_scan(
                         "worker index {worker_idx} exceeds u32::MAX"
                     ))
                 })?;
-                let mut aggregator = FusedDistinctAggregator::new_for_worker(
+                let mut aggregator = FusedDistinctAggregator::for_estimate(
                     spec_w.distinct_spec.clone(),
                     Arc::clone(&pool_w),
                     diag_w,
-                    worker_id,
+                    worker_id, estimated_records, worker_count.max(target_partitions), share_bytes,
                 );
                 if let Some(onpair_cache) =
                     crate::oracle::vortex_scan::session_decoded_onpair_cache(&sess_w)

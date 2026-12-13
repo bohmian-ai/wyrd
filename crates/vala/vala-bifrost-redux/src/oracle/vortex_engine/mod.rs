@@ -15,9 +15,9 @@
 //!   [`AggregateOutputMode::Final`] (local coordinator) and
 //!   [`AggregateOutputMode::Partial`] (distributed follower pods), plus SoA
 //!   native-width [`agg_state::TypedScatterCol`].
-//! - [`ingest`] & [`merge`]: 2-level cache-aware radix aggregation
-//!   (`32 -> 64/32` L2-resident sub-buckets) with stream-freeing and end-to-end
-//!   `MemoryPool` accounting across both stages.
+//! - [`ingest`] & [`merge`]: runtime-partitioned cache-aware radix aggregation
+//!   (sized by [`crate::oracle::hash_partition::PartitionPlan`]) with
+//!   stream-freeing and end-to-end `MemoryPool` accounting across both stages.
 
 pub(crate) mod agg_state;
 pub(crate) mod dict_eval;
@@ -38,6 +38,7 @@ pub(crate) mod unordered_limit;
 pub(crate) mod vector;
 
 use std::fmt::{self, Debug, Formatter};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -77,13 +78,13 @@ use self::memory::{IngestReservationPool, TrackedReservation};
 use self::merge::{MergeRunRequest, aggregate_output_partition_with_cancel};
 use self::morsel::{MorselScheduler, file_scanned_bytes};
 use self::partitions::{
-    FixedPlusStrPartitions, IngestOutput, IngestPartitions, NUM_PARTITIONS, PartitionInput,
-    PartitionSlot,
+    FixedPlusStrPartitions, IngestOutput, IngestPartitions, PartitionInput, PartitionSlot,
 };
 use self::top_k::TopKSpec;
 use self::unordered_limit::{PilotContext, run_unordered_limit_pilot};
 use self::vector::{DictValuesCache, WorkerScratch, peel_scan_batch};
 use super::fused::memory::FusedReservation;
+use crate::oracle::hash_partition::{PartitionPlan, T1_DEFAULT_BYTES};
 use crate::oracle::profile::{
     BYTES_READ_METRIC, DICT_SLICES_MATERIALIZED_METRIC, FILES_OPENED_METRIC,
     FULL_STRING_FALLBACK_ROWS_METRIC, GENERIC_DECODE_SPANS_METRIC, HASHES_COMPUTED_METRIC,
@@ -205,8 +206,54 @@ pub(crate) struct VortexAggregateExec {
     properties: Arc<PlanProperties>,
     /// Per-partition execution metrics set.
     metrics: ExecutionPlanMetricsSet,
+    /// Records cancellation even when ingest has yet to publish its grant.
+    aborted: Arc<AtomicBool>,
+    /// Output partitions yet to retire in this execution.
+    remaining: Arc<AtomicUsize>,
     /// Shared once-cell executing the ingest stage once across all output partitions.
-    ingest: Arc<OnceCell<Result<Arc<IngestOutput>, IngestError>>>,
+    ingest: SharedIngest,
+}
+
+/// A cancelled execution relinquishes the plan's reference while active folds
+/// retain their own input until they unwind.
+type SharedIngest = Arc<OnceCell<Mutex<Result<Arc<IngestOutput>, IngestError>>>>;
+
+/// Releases unstarted owners even when a stream is never polled.
+struct MergeStreamDropGuard {
+    /// Published ingest, shared with every sibling.
+    ingest: SharedIngest,
+    /// Cancellation visible to the ingest initializer.
+    aborted: Arc<AtomicBool>,
+    /// Output partitions yet to retire in this execution.
+    remaining: Arc<AtomicUsize>,
+}
+
+impl MergeStreamDropGuard {
+    /// Fail all siblings only on a real execution error.
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        self.release("query cancelled");
+    }
+
+    /// Release the plan's grant while active folds retain their own references.
+    fn release(&self, reason: &str) {
+        if let Some(cell) = self.ingest.get() {
+            *cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Err(IngestError::Execution(reason.to_owned()));
+        }
+    }
+}
+
+impl Drop for MergeStreamDropGuard {
+    /// EOF and early consumer drop both retire just this output.
+    fn drop(&mut self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.release("output already consumed");
+        }
+    }
 }
 
 impl VortexAggregateExec {
@@ -228,6 +275,8 @@ impl VortexAggregateExec {
             }),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
+            aborted: Arc::new(AtomicBool::new(false)),
+            remaining: Arc::new(AtomicUsize::new(output_partitions)),
             ingest: Arc::new(OnceCell::new()),
         }
     }
@@ -263,15 +312,28 @@ impl VortexAggregateExec {
             spec: Arc::new(spec),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            aborted: Arc::new(AtomicBool::new(false)),
+            remaining: Arc::new(AtomicUsize::new(self.spec.output_partitions)),
             ingest: Arc::new(OnceCell::new()),
         })
     }
 
     /// Executes the ingest stage once across `W = target_partitions` work-stealing workers.
+    /// Admits one shared merge grant after the physical runs are known and
+    /// releases pending owners if a sibling already abandoned the execution.
+    ///
+    /// # Errors
+    ///
+    /// Reports scan, worker, dictionary finalization or memory admission failures.
+    ///
+    /// # Panics
+    ///
+    /// Panics if worker identifiers exceed the ingest layout's representable range.
     async fn run_ingest(
         spec: Arc<VortexAggregateSpec>,
         context: Arc<TaskContext>,
         metrics: ExecutionPlanMetricsSet,
+        aborted: &AtomicBool,
     ) -> Result<Arc<IngestOutput>, IngestError> {
         let diag_timings = work_diagnostics_enabled();
         let ingest_start = diag_timings.then(Instant::now);
@@ -298,6 +360,27 @@ impl VortexAggregateExec {
             .object_store(&spec.file_scan_config.object_store_url)
             .map_err(IngestError::from_df)?;
         let worker_count = context.session_config().target_partitions().max(1);
+        let estimated_records = estimate_scan_rows(&spec.file_scan_config);
+        let record_width = estimate_record_width_bytes(&spec.layout, &spec.aggs);
+        let share_bytes = match pool.memory_limit() {
+            datafusion::execution::memory_pool::MemoryLimit::Finite(_) => {
+                let share = crate::oracle::memory::OwnerRegionShare::from_pool_headroom(
+                    pool,
+                    worker_count,
+                    0,
+                );
+                u64::try_from(share.bytes()).unwrap_or(u64::MAX)
+            }
+            datafusion::execution::memory_pool::MemoryLimit::Infinite
+            | datafusion::execution::memory_pool::MemoryLimit::Unknown => 0,
+        };
+        let partition_plan = PartitionPlan::for_estimate(
+            estimated_records,
+            record_width,
+            worker_count.max(spec.output_partitions),
+            share_bytes,
+            T1_DEFAULT_BYTES,
+        );
         let mut scheduler_res = FusedReservation::new("VortexAggregateExec[scheduler]", pool);
         let scheduler = Arc::new(
             MorselScheduler::try_new_reserved(
@@ -391,17 +474,31 @@ impl VortexAggregateExec {
                 )
             })?;
             let frozen_dicts = registry.freeze().map_err(IngestError::from_df)?;
+            let mut data = IngestPartitions::Locked {
+                locked: Arc::clone(locked),
+                layout: spec.layout.clone(),
+                accs: Vec::new(),
+                seen: Vec::new(),
+            };
+            let merge_grant = merge::MergeAdmission::acquire(
+                &mut data,
+                &spec.aggs,
+                spec.top_k.as_ref(),
+                context.memory_pool(),
+                spec.output_partitions.min(partition_plan.num_partitions()),
+            )
+            .map_err(IngestError::from_df)?;
+            if aborted.load(Ordering::Acquire) {
+                merge_grant.release_pending();
+            }
             return Ok(Arc::new(IngestOutput {
                 borrowed_dicts: frozen_dicts,
                 worker_arenas: Vec::new(),
-                data: IngestPartitions::Locked {
-                    locked: Arc::clone(locked),
-                    layout: spec.layout.clone(),
-                    accs: Vec::new(),
-                    seen: Vec::new(),
-                },
+                partition_plan,
+                data,
                 total_rows: 0,
-                ingest_reservations: IngestReservationPool::new(Vec::new()),
+                ingest_reservations: IngestReservationPool::default(),
+                merge_grant,
             }));
         }
 
@@ -412,6 +509,8 @@ impl VortexAggregateExec {
             pilot_per_worker[idx % worker_count].push(b);
         }
 
+        let mut worker_reservations = IngestReservationPool::with_capacity(pool, worker_count)
+            .map_err(IngestError::from_df)?;
         // Spawn exactly `W` work-stealing workers (NO 32-task MPMC channel!).
         let mut handles = Vec::with_capacity(worker_count);
         for (worker_idx, replayed) in pilot_per_worker.into_iter().enumerate() {
@@ -431,13 +530,15 @@ impl VortexAggregateExec {
             let dict_slices_w = dict_slices_metric.clone();
 
             handles.push(SpawnedTask::spawn(async move {
-                let mut state = WorkerState::new_with_pool(
+                let mut state = WorkerState::new_with_plan(
                     &spec_w.layout,
                     &spec_w.aggs,
                     &spec_w.scatter_spec,
                     locked_c,
                     Some(&pool_c),
-                );
+                    partition_plan,
+                )
+                .map_err(IngestError::from_df)?;
                 let mut dict_cache = DictValuesCache::default();
                 let mut eval_cache = DictEvalCache::default();
                 let mut local_dicts = sdicts.snapshot();
@@ -497,7 +598,7 @@ impl VortexAggregateExec {
                         .saturating_add(arena.allocated_bytes())
                         .saturating_add(dict_cache.allocated_bytes())
                         .saturating_add(eval_cache.allocated_bytes())
-                        .saturating_add(bufs.allocated_bytes());
+                        .saturating_add(bufs.unreserved_bytes());
                     state
                         .reconcile_scatter_preadmit(&mut tracked, bytes, false)
                         .map_err(IngestError::from_df)?;
@@ -564,7 +665,7 @@ impl VortexAggregateExec {
                             .saturating_add(arena.allocated_bytes())
                             .saturating_add(dict_cache.allocated_bytes())
                             .saturating_add(eval_cache.allocated_bytes())
-                            .saturating_add(bufs.allocated_bytes());
+                            .saturating_add(bufs.unreserved_bytes());
                         state
                             .reconcile_scatter_preadmit(&mut tracked, bytes, false)
                             .map_err(IngestError::from_df)?;
@@ -590,11 +691,13 @@ impl VortexAggregateExec {
                 dict_cache.clear();
                 eval_cache.clear();
                 state.flush_l2();
+                state.take_oom_err().map_err(IngestError::from_df)?;
                 files_opened_w.add(w_files_opened);
                 scans_built_w.add(w_scans_built);
                 segments_scanned_w.add(w_segments_scanned);
                 bytes_read_w.add(w_bytes_read);
                 hashes_computed_w.add(bufs.hashes_computed);
+                drop(bufs);
                 dict_slices_w.add(w_dict_slices);
                 let final_bytes = state
                     .allocated_bytes()
@@ -616,7 +719,6 @@ impl VortexAggregateExec {
         // whether each worker observed any compressed OnPair dictionary.
         let mut worker_states = Vec::with_capacity(worker_count);
         let mut worker_arenas = Vec::with_capacity(worker_count);
-        let mut worker_reservations = Vec::with_capacity(worker_count);
         let mut worker_saw_compressed = Vec::with_capacity(worker_count);
         let mut total_rows = 0u64;
         for handle in handles {
@@ -625,7 +727,7 @@ impl VortexAggregateExec {
                 .map_err(|e| IngestError::Execution(format!("worker task join error: {e}")))??;
             worker_states.push(st);
             worker_arenas.push(arena);
-            worker_reservations.push(res);
+            worker_reservations.push_worker(res);
             worker_saw_compressed.push(saw_comp);
             total_rows = total_rows.saturating_add(wrows);
         }
@@ -648,13 +750,13 @@ impl VortexAggregateExec {
         // ONLY the workers that actually saw a compressed dict (typically 1 worker
         // on v2 files instead of scanning all 16 workers / 100M rows serially),
         // offloaded to `spawn_blocking` so Tokio async worker threads never block.
-        let (worker_states, worker_arenas, worker_reservations, frozen_dicts) =
+        let (worker_states, worker_arenas, ingest_res, frozen_dicts) =
             if frozen_dicts.has_mixed_compressed() {
                 tokio::task::spawn_blocking(move || {
                     redecode_dirty_workers(
                         &mut worker_states,
                         &mut worker_arenas,
-                        &mut worker_reservations,
+                        worker_reservations.workers_mut(),
                         &worker_saw_compressed,
                         &frozen_dicts,
                     )?;
@@ -679,28 +781,53 @@ impl VortexAggregateExec {
 
         let arenas: Vec<Vec<u8>> = worker_arenas.into_iter().map(StrArena::into_vec).collect();
         let mut worker_states = worker_states;
-        let mut worker_reservations = worker_reservations;
         for st in &mut worker_states {
-            st.take_scatter_reservations(&mut worker_reservations);
+            st.take_scatter_reservations(&ingest_res)
+                .map_err(IngestError::from_df)?;
         }
-        let ingest_res = IngestReservationPool::new(worker_reservations);
         let store = StrStore::new(frozen_dicts.as_slice(), &arenas);
-        let data = if let Some(locked) = locked_keys {
+        let mut data = if let Some(locked) = locked_keys {
             assemble_locked_data(locked, &spec.layout, worker_states, &spec.aggs, &store)
         } else {
-            assemble_ingest_partitions(worker_states, &spec.layout, &spec.aggs, &store)
+            assemble_ingest_partitions(
+                worker_states,
+                &spec.layout,
+                &spec.aggs,
+                &store,
+                partition_plan.num_partitions(),
+                context.memory_pool(),
+                &ingest_res,
+            )
+            .map_err(IngestError::from_df)?
         };
 
         if let (Some(start), Some(counter)) = (ingest_start, ingest_ns_metric) {
             counter.add(usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX));
         }
 
+        let active_owners = spec
+            .output_partitions
+            .min(partition_plan.num_partitions())
+            .max(1);
+        let merge_grant = merge::MergeAdmission::acquire(
+            &mut data,
+            &spec.aggs,
+            spec.top_k.as_ref(),
+            context.memory_pool(),
+            active_owners,
+        )
+        .map_err(IngestError::from_df)?;
+        if aborted.load(Ordering::Acquire) {
+            merge_grant.release_pending();
+        }
         Ok(Arc::new(IngestOutput {
             borrowed_dicts: frozen_dicts,
             worker_arenas: arenas,
+            partition_plan,
             data,
             total_rows,
             ingest_reservations: ingest_res,
+            merge_grant,
         }))
     }
 }
@@ -746,58 +873,162 @@ fn assemble_locked_data(
     }
 }
 
-/// Finishes one worker's [`WorkerKeyState`] into the `NUM_PARTITIONS` accumulator array.
+/// Estimates total scan rows from `file_scan_config` file statistics, returning
+/// `0` when no row-count estimate is available.
+fn estimate_scan_rows(file_scan_config: &FileScanConfig) -> u64 {
+    let mut total = 0u64;
+    for group in &file_scan_config.file_groups {
+        for file in group.files() {
+            if let Some(stats) = &file.statistics
+                && let Some(&rows) = stats.num_rows.get_value()
+            {
+                total = total.saturating_add(u64::try_from(rows).unwrap_or(u64::MAX));
+            }
+        }
+    }
+    total
+}
+
+/// Estimates logical per-group record byte width from `layout` and `aggs` for
+/// runtime [`PartitionPlan`] sizing.
+fn estimate_record_width_bytes(layout: &KeyLayout, aggs: &[AggKind]) -> u64 {
+    let key_bytes = match layout {
+        KeyLayout::Empty => 0usize,
+        KeyLayout::FixedU32(_) => size_of::<u32>(),
+        KeyLayout::FixedU64(_) => size_of::<u64>(),
+        KeyLayout::FixedU128(_) => size_of::<u128>(),
+        KeyLayout::GermanStr(_) | KeyLayout::RowBytes(_) => {
+            size_of::<german_str::HashedGermanStr>()
+        }
+        KeyLayout::FixedPlusStr(s) => {
+            if s.is_narrow_fixed() {
+                size_of::<CompactFixed64StrKey>()
+            } else {
+                size_of::<(u128, german_str::HashedGermanStr)>()
+            }
+        }
+    };
+    let acc_bytes = aggs.len().saturating_mul(size_of::<AccSlot>());
+    u64::try_from(key_bytes.saturating_add(acc_bytes).max(8)).unwrap_or(u64::MAX)
+}
+
+/// Build directly in final slots so assembly never needs a second directory.
+///
+/// # Errors
+/// Returns a pool refusal before allocating the lane.
+fn partition_slots<K: GroupKey>(
+    n: usize,
+    charge: &mut TrackedReservation,
+) -> DataFusionResult<Box<[PartitionSlot<K>]>> {
+    charge.try_grow_to(charge.reserved() + n * size_of::<PartitionSlot<K>>())?;
+    Ok((0..n)
+        .map(|_| Mutex::new(Some(PartitionInput::default())))
+        .collect())
+}
+
+/// Finishes one worker's [`WorkerKeyState`] into the runtime-sized partition
+/// accumulator slice.
+///
+/// # Errors
+/// Propagates block list admission failures.
+///
+/// # Panics
+/// Newly constructed slots are exclusively owned and populated.
 fn finish_into_parts<K: GroupKey>(
-    state: WorkerKeyState<K>,
+    mut state: WorkerKeyState<K>,
     worker_idx: u16,
     aggs: &[AggKind],
     store: &StrStore<'_>,
-    parts: &mut [PartitionInput<K>; NUM_PARTITIONS],
-) {
+    parts: &mut [PartitionSlot<K>],
+    charge: &mut TrackedReservation,
+    ingest: &IngestReservationPool,
+) -> DataFusionResult<()> {
+    state.flush_l2_to_parts(false);
+    state.take_oom_err()?;
+    let _directories = state.take_directory_reservation();
     let finished = state.finish(worker_idx, aggs);
-    for (p, fl_vec) in finished.flushed.into_iter().enumerate() {
-        parts[p].flushed.extend(fl_vec);
-    }
-    for (p, sp_vec) in finished.scattered.into_iter().enumerate() {
-        parts[p].scattered.extend(sp_vec);
+    for (slot, (flushed, scattered)) in parts
+        .iter_mut()
+        .zip(finished.flushed.into_iter().zip(finished.scattered))
+    {
+        let backing = flushed.capacity() * size_of::<partitions::FlushedPart<K>>()
+            + scattered.capacity() * size_of::<partitions::PartitionScatter<K>>();
+        if backing == 0 {
+            continue;
+        }
+        let dst = slot
+            .get_mut()
+            .expect("exclusive slot")
+            .as_mut()
+            .expect("assembled input");
+        charge.reserve_list(&mut dst.flushed, flushed.len())?;
+        charge.reserve_list(&mut dst.scattered, scattered.len())?;
+        dst.flushed.extend(flushed);
+        dst.scattered.extend(scattered);
+        // Replay and scatter can fund the same list. Both credits now live in ingest.
+        ingest.release(backing);
     }
     if let Some(w_null_accs) = finished.null_acc {
-        if let Some(merged) = parts[0].null_acc.as_mut() {
+        let part = parts[0]
+            .get_mut()
+            .expect("exclusive slot")
+            .as_mut()
+            .expect("assembled input");
+        if let Some(merged) = part.null_acc.as_mut() {
             for (ai, kind) in aggs.iter().enumerate() {
                 merged[ai].merge(kind, w_null_accs[ai], store);
             }
         } else {
-            parts[0].null_acc = Some(w_null_accs);
+            part.null_acc = Some(w_null_accs);
         }
     }
+    Ok(())
 }
 
 /// Generic ingest partition assembly helper deduplicating all fixed/string layouts.
+///
+/// # Errors
+/// Propagates lane and block list admission failures.
+///
+/// # Panics
+/// Worker indices fit the arena identifier.
 fn assemble_parts<K: GroupKey>(
     worker_states: Vec<WorkerState>,
     aggs: &[AggKind],
     store: &StrStore<'_>,
+    num_partitions: usize,
+    charge: &mut TrackedReservation,
+    ingest: &IngestReservationPool,
     extract: impl Fn(WorkerState) -> Option<WorkerKeyState<K>>,
-) -> [PartitionSlot<K>; NUM_PARTITIONS] {
-    let mut parts: [PartitionInput<K>; NUM_PARTITIONS] =
-        std::array::from_fn(|_| PartitionInput::default());
+) -> DataFusionResult<Box<[PartitionSlot<K>]>> {
+    let mut parts = partition_slots(num_partitions, charge)?;
     for (w_idx, st) in worker_states.into_iter().enumerate() {
         if let Some(ks) = extract(st) {
             let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
-            finish_into_parts(ks, w16, aggs, store, &mut parts);
+            finish_into_parts(ks, w16, aggs, store, &mut parts, charge, ingest)?;
         }
     }
-    parts.map(|p| Mutex::new(Some(p)))
+    Ok(parts)
 }
 
-/// Collates all workers' ingest states into the `NUM_PARTITIONS`-way [`IngestPartitions`].
+/// Collates all workers' ingest states into the runtime-partitioned [`IngestPartitions`].
+///
+/// # Errors
+/// Refuses before constructing any directory that exceeds the query pool.
+///
+/// # Panics
+/// Worker layouts and arena identifiers must match the physical plan.
 fn assemble_ingest_partitions(
     worker_states: Vec<WorkerState>,
     layout: &KeyLayout,
     aggs: &[AggKind],
     store: &StrStore<'_>,
-) -> IngestPartitions {
-    match layout {
+    num_partitions: usize,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    ingest: &IngestReservationPool,
+) -> DataFusionResult<IngestPartitions> {
+    let mut charge = TrackedReservation::new("VortexAggregateExec[partition slots]", pool);
+    let data = match layout {
         KeyLayout::Empty => {
             let mut merged_accs: Vec<AccSlot> = aggs.iter().map(AccSlot::init).collect();
             for (w_idx, st) in worker_states.into_iter().enumerate() {
@@ -813,60 +1044,114 @@ fn assemble_ingest_partitions(
         }
         KeyLayout::FixedU32(schema) => IngestPartitions::FixedU32 {
             schema: schema.clone(),
-            parts: assemble_parts(worker_states, aggs, store, |st| match st {
-                WorkerState::FixedU32 {
-                    mut state, dense, ..
-                } => {
-                    if let ingest::DenseU32Mode::Active(tbl) = dense {
-                        tbl.flush_into_parts(&mut state);
+            parts: assemble_parts(
+                worker_states,
+                aggs,
+                store,
+                num_partitions,
+                &mut charge,
+                ingest,
+                |st| match st {
+                    WorkerState::FixedU32 {
+                        mut state, dense, ..
+                    } => {
+                        if let ingest::DenseU32Mode::Active(tbl) = dense {
+                            tbl.flush_into_parts(&mut state);
+                        }
+                        Some(state)
                     }
-                    Some(state)
-                }
-                _ => None,
-            }),
+                    _ => None,
+                },
+            )?,
         },
         KeyLayout::FixedU64(schema) => IngestPartitions::FixedU64 {
             schema: schema.clone(),
-            parts: assemble_parts(worker_states, aggs, store, |st| match st {
-                WorkerState::FixedU64 { state, .. } => Some(state),
-                _ => None,
-            }),
+            parts: assemble_parts(
+                worker_states,
+                aggs,
+                store,
+                num_partitions,
+                &mut charge,
+                ingest,
+                |st| match st {
+                    WorkerState::FixedU64 { state, .. } => Some(state),
+                    _ => None,
+                },
+            )?,
         },
         KeyLayout::FixedU128(schema) => IngestPartitions::FixedU128 {
             schema: schema.clone(),
-            parts: assemble_parts(worker_states, aggs, store, |st| match st {
-                WorkerState::FixedU128 { state, .. } => Some(state),
-                _ => None,
-            }),
+            parts: assemble_parts(
+                worker_states,
+                aggs,
+                store,
+                num_partitions,
+                &mut charge,
+                ingest,
+                |st| match st {
+                    WorkerState::FixedU128 { state, .. } => Some(state),
+                    _ => None,
+                },
+            )?,
         },
         KeyLayout::GermanStr(schema) => IngestPartitions::GermanStr {
             schema: schema.clone(),
-            parts: assemble_parts(worker_states, aggs, store, |st| match st {
-                WorkerState::GermanStr { state, .. } => Some(state),
-                _ => None,
-            }),
+            parts: assemble_parts(
+                worker_states,
+                aggs,
+                store,
+                num_partitions,
+                &mut charge,
+                ingest,
+                |st| match st {
+                    WorkerState::GermanStr { state, .. } => Some(state),
+                    _ => None,
+                },
+            )?,
         },
         KeyLayout::RowBytes(schema) => IngestPartitions::RowBytes {
             schema: schema.clone(),
-            parts: assemble_parts(worker_states, aggs, store, |st| match st {
-                WorkerState::RowBytes { state, .. } => Some(state),
-                _ => None,
-            }),
+            parts: assemble_parts(
+                worker_states,
+                aggs,
+                store,
+                num_partitions,
+                &mut charge,
+                ingest,
+                |st| match st {
+                    WorkerState::RowBytes { state, .. } => Some(state),
+                    _ => None,
+                },
+            )?,
         },
         KeyLayout::FixedPlusStr(schema) => {
             if schema.is_narrow_fixed() {
-                let mut main_parts: [PartitionInput<CompactFixed64StrKey>; NUM_PARTITIONS] =
-                    std::array::from_fn(|_| PartitionInput::default());
-                let mut empty_parts: [PartitionInput<u64>; NUM_PARTITIONS] =
-                    std::array::from_fn(|_| PartitionInput::default());
+                let mut main_parts = partition_slots(num_partitions, &mut charge)?;
+                let mut empty_parts = partition_slots(num_partitions, &mut charge)?;
                 for (w_idx, st) in worker_states.into_iter().enumerate() {
                     if let WorkerState::FixedPlusStr(fps) = st {
                         let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
                         match fps.lane {
                             FixedPlusStrLane::U64 { main, empty_str } => {
-                                finish_into_parts(main, w16, aggs, store, &mut main_parts);
+                                finish_into_parts(
+                                    main,
+                                    w16,
+                                    aggs,
+                                    store,
+                                    &mut main_parts,
+                                    &mut charge,
+                                    ingest,
+                                )?;
                                 if let Some(s) = empty_str {
-                                    finish_into_parts(*s, w16, aggs, store, &mut empty_parts);
+                                    finish_into_parts(
+                                        *s,
+                                        w16,
+                                        aggs,
+                                        store,
+                                        &mut empty_parts,
+                                        &mut charge,
+                                        ingest,
+                                    )?;
                                 }
                             }
                             FixedPlusStrLane::U128 { .. } => {
@@ -878,23 +1163,37 @@ fn assemble_ingest_partitions(
                 IngestPartitions::FixedPlusStr {
                     schema: schema.clone(),
                     lanes: FixedPlusStrPartitions::U64 {
-                        main: Box::new(main_parts.map(|p| Mutex::new(Some(p)))),
-                        empty_str: Box::new(empty_parts.map(|p| Mutex::new(Some(p)))),
+                        main: main_parts,
+                        empty_str: empty_parts,
                     },
                 }
             } else {
-                let mut main_parts: [PartitionInput<(u128, german_str::HashedGermanStr)>;
-                    NUM_PARTITIONS] = std::array::from_fn(|_| PartitionInput::default());
-                let mut empty_parts: [PartitionInput<u128>; NUM_PARTITIONS] =
-                    std::array::from_fn(|_| PartitionInput::default());
+                let mut main_parts = partition_slots(num_partitions, &mut charge)?;
+                let mut empty_parts = partition_slots(num_partitions, &mut charge)?;
                 for (w_idx, st) in worker_states.into_iter().enumerate() {
                     if let WorkerState::FixedPlusStr(fps) = st {
                         let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
                         match fps.lane {
                             FixedPlusStrLane::U128 { main, empty_str } => {
-                                finish_into_parts(main, w16, aggs, store, &mut main_parts);
+                                finish_into_parts(
+                                    main,
+                                    w16,
+                                    aggs,
+                                    store,
+                                    &mut main_parts,
+                                    &mut charge,
+                                    ingest,
+                                )?;
                                 if let Some(s) = empty_str {
-                                    finish_into_parts(*s, w16, aggs, store, &mut empty_parts);
+                                    finish_into_parts(
+                                        *s,
+                                        w16,
+                                        aggs,
+                                        store,
+                                        &mut empty_parts,
+                                        &mut charge,
+                                        ingest,
+                                    )?;
                                 }
                             }
                             FixedPlusStrLane::U64 { .. } => {
@@ -906,13 +1205,15 @@ fn assemble_ingest_partitions(
                 IngestPartitions::FixedPlusStr {
                     schema: schema.clone(),
                     lanes: FixedPlusStrPartitions::U128 {
-                        main: Box::new(main_parts.map(|p| Mutex::new(Some(p)))),
-                        empty_str: Box::new(empty_parts.map(|p| Mutex::new(Some(p)))),
+                        main: main_parts,
+                        empty_str: empty_parts,
                     },
                 }
             }
         }
-    }
+    };
+    ingest.push_reservation(charge)?;
+    Ok(data)
 }
 
 /// Re-decodes compressed `OnPair` [`GermanStr`] keys and distinct values ONLY
@@ -1061,6 +1362,8 @@ impl ExecutionPlan for VortexAggregateExec {
             spec: Arc::clone(&self.spec),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            aborted: Arc::new(AtomicBool::new(false)),
+            remaining: Arc::new(AtomicUsize::new(self.spec.output_partitions)),
             ingest: Arc::new(OnceCell::new()),
         }))
     }
@@ -1069,6 +1372,11 @@ impl ExecutionPlan for VortexAggregateExec {
         Some(self.metrics.clone_inner())
     }
 
+    /// Streams one output partition, retaining each batch charge through its next poll.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid partition indices. Ingest and merge failures surface on the stream.
     fn execute(
         &self,
         partition: usize,
@@ -1081,26 +1389,47 @@ impl ExecutionPlan for VortexAggregateExec {
             )));
         }
 
-        let ingest_cell = Arc::clone(&self.ingest);
         let spec = Arc::clone(&self.spec);
         let metrics = self.metrics.clone();
         let baseline = BaselineMetrics::new(&self.metrics, partition);
         let merge_ns_metric = work_diagnostics_enabled()
             .then(|| MetricBuilder::new(&self.metrics).counter(MERGE_NS_METRIC, partition));
 
-        let stream = futures_util::stream::once(async move {
-            let ingest = ingest_cell
-                .get_or_init(|| Self::run_ingest(Arc::clone(&spec), Arc::clone(&context), metrics))
+        let drop_guard = MergeStreamDropGuard {
+            ingest: Arc::clone(&self.ingest),
+            aborted: Arc::clone(&self.aborted),
+            remaining: Arc::clone(&self.remaining),
+        };
+        let stream = async_stream::try_stream! {
+            let guard = drop_guard;
+            let ingest = guard
+                .ingest
+                .get_or_init(|| async {
+                    let result = Self::run_ingest(
+                        Arc::clone(&spec),
+                        Arc::clone(&context),
+                        metrics,
+                        &guard.aborted,
+                    ).await;
+                    Mutex::new(result)
+                })
                 .await
-                .clone()
-                .map_err(IngestError::into_df)?;
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let ingest = ingest.inspect_err(|_| guard.abort()).map_err(IngestError::into_df)?;
+            // Close the gap between grant acquisition and OnceCell publication.
+            fence(Ordering::SeqCst);
+            if guard.aborted.load(Ordering::Acquire) {
+                Err(DataFusionError::Execution("query cancelled".to_owned()))?;
+            }
 
             let timer = baseline.elapsed_compute().timer();
             let merge_start = merge_ns_metric.as_ref().map(|_| Instant::now());
             let merge_cancel = super::bindings::bindings_for_task(&context)
                 .ok()
                 .and_then(|lock| lock.get().map(|b| b.grant().cancellation.clone()));
-            let batches = aggregate_output_partition_with_cancel(
+            let mut batches = aggregate_output_partition_with_cancel(
                 MergeRunRequest {
                     out_part: partition,
                     num_out_parts: spec.output_partitions,
@@ -1114,23 +1443,18 @@ impl ExecutionPlan for VortexAggregateExec {
                     memory_pool: context.memory_pool(),
                 },
                 merge_cancel.as_ref(),
-            )?;
+            ).inspect_err(|_| guard.abort())?;
             if let (Some(start), Some(counter)) = (merge_start, merge_ns_metric) {
                 counter.add(usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX));
             }
-            let total_rows: usize = batches
-                .iter()
-                .map(arrow::record_batch::RecordBatch::num_rows)
-                .sum();
-            baseline.output_rows().add(total_rows);
+            baseline.output_rows().add(batches.total_rows());
             timer.done();
-            Ok::<Vec<arrow::record_batch::RecordBatch>, DataFusionError>(batches)
-        })
-        .flat_map(|res| match res {
-            Ok(batches) => futures_util::stream::iter(batches.into_iter().map(Ok)).boxed(),
-            Err(err) => futures_util::stream::once(async move { Err(err) }).boxed(),
-        });
-
+            drop(ingest);
+            while let Some(batch) = batches.pop_next() {
+                yield batch;
+            }
+            drop(guard);
+        };
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             Arc::clone(&self.spec.output_schema),
             stream,

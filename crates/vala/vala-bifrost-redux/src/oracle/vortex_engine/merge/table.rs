@@ -561,7 +561,7 @@ impl<K: GroupKey> MergeTable<K> {
     /// can reserve memory against the query pool before allocating.
     #[must_use]
     pub(crate) fn estimate_capacity_bytes(cap: usize, aggs: &[AggKind]) -> usize {
-        let word_layout = AccWordLayout::new(aggs);
+        let stride = AccWordLayout::stride_for(aggs);
         let table_est = estimate_flat_tag_table_bytes(cap);
         let key_bytes = cap.saturating_mul(size_of::<K>());
         let hash_bytes = if K::CHEAP_REHASH {
@@ -569,10 +569,9 @@ impl<K: GroupKey> MergeTable<K> {
         } else {
             cap.saturating_mul(size_of::<u64>())
         };
-        let acc_bytes = cap
-            .saturating_mul(word_layout.stride)
-            .saturating_mul(size_of::<u64>());
+        let acc_bytes = cap.saturating_mul(stride).saturating_mul(size_of::<u64>());
         table_est
+            .saturating_add(AccWordLayout::backing_bytes(aggs.len()))
             .saturating_add(key_bytes)
             .saturating_add(hash_bytes)
             .saturating_add(acc_bytes)
@@ -671,6 +670,10 @@ impl<K: GroupKey> MergeTable<K> {
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.table
             .allocation_size()
+            .saturating_add(self.word_layout.offsets.capacity() * size_of::<usize>())
+            .saturating_add(
+                self.word_layout.shared_count_offsets.capacity() * size_of::<Option<usize>>(),
+            )
             .saturating_add(self.keys.capacity().saturating_mul(size_of::<K>()))
             .saturating_add(self.hashes.capacity().saturating_mul(size_of::<u64>()))
             .saturating_add(self.acc_words.capacity().saturating_mul(size_of::<u64>()))
@@ -1387,10 +1390,13 @@ mod tests {
         let mut table = MergeTable::<u64>::new(&aggs);
         assert_eq!(table.word_layout.stride, 5);
         let (table_peak, vec_growth) = table.next_insert_peak_growth_bytes();
-        let exact_budget = table_peak + vec_growth;
+        let layout_bytes = aggs.len() * (size_of::<usize>() + size_of::<Option<usize>>());
+        assert_eq!(table.allocated_bytes(), layout_bytes);
+        let exact_budget = layout_bytes + table_peak + vec_growth;
 
         let exact_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(exact_budget));
         let mut tracked = TrackedReservation::new("merge_table_stride5", &exact_pool);
+        tracked.sync_exact(layout_bytes).expect("live layout");
 
         let h = 42_u64.hash_key(&store, &hasher);
         let (slot, inserted) = table

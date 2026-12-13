@@ -19,6 +19,7 @@
 
 use std::sync::Arc;
 
+use arrow::array::ArrayRef;
 use arrow::record_batch::RecordBatch;
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::datasource::physical_plan::FileScanConfig;
@@ -38,11 +39,11 @@ use super::german_str::{
     BYTE_HASHER_SEED, GermanStr, SharedBorrowedDictRegistry, StrArena, StrStore, mix_u128,
     table_hash,
 };
-use super::key_layout::{GroupKey, KeyLayout};
+use super::key_layout::{FixedKeySchema, GroupKey, KeyLayout};
 use super::memory::TrackedReservation;
 use super::merge::MergeContext;
 use super::morsel::MorselScheduler;
-use super::output::build_output_batches;
+use super::output::{build_output_batches, emit_admitted};
 use super::vector::{DictValuesCache, WorkerScratch, peel_scan_batch, resolve_str_segment};
 
 /// Maximum rows scanned by the Morsel-0 pilot before falling back to full aggregation.
@@ -60,6 +61,25 @@ pub(crate) struct LockedFixedTable<K: GroupKey> {
 }
 
 impl<K: GroupKey> LockedFixedTable<K> {
+    /// Holds the native key gather alongside selection and Arrow output.
+    ///
+    /// # Errors
+    /// Returns pool exhaustion before allocating or reading any selected key.
+    fn decode_selected(
+        &self,
+        indices: &[usize],
+        schema: &FixedKeySchema,
+        output: &MemoryReservation,
+    ) -> DataFusionResult<Vec<ArrayRef>>
+    where
+        K: Into<u128>,
+    {
+        let gather = output.split(0);
+        gather.try_grow(indices.len().saturating_mul(size_of::<Option<K>>()))?;
+        let keys: Vec<_> = indices.iter().map(|&i| self.keys[i]).collect();
+        Ok(schema.decode_keys_opt(&keys))
+    }
+
     /// Looks up a non-null `key`, returning its slot index `0..K` if locked.
     #[inline]
     pub(crate) fn lookup(&self, key: K) -> Option<usize> {
@@ -676,13 +696,14 @@ fn estimate_scan_batch_bytes(batch: &VortexScanBatch) -> usize {
 ///
 /// # Errors
 ///
-/// Returns a [`DataFusionError`] if key decoding or `RecordBatch` creation fails.
+/// Propagates scratch and output admission, key decoding and batch construction failures.
 pub(crate) fn emit_locked_results(
     locked: &LockedKeys,
     accs: &[AccSlot],
     seen: &[bool],
     layout: &KeyLayout,
     ctx: &MergeContext<'_>,
+    output: &datafusion::execution::memory_pool::MemoryReservation,
 ) -> DataFusionResult<Vec<RecordBatch>> {
     if matches!(locked, LockedKeys::Empty) {
         return Ok(Vec::new());
@@ -695,53 +716,175 @@ pub(crate) fn emit_locked_results(
         ..
     } = *ctx;
     let num_aggs = aggs.len();
-    let active_indices: Vec<usize> = seen
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| **s)
-        .map(|(i, _)| i)
-        .collect();
-    if active_indices.is_empty() {
+    let active = seen.iter().filter(|&&s| s).count();
+    if active == 0 {
         return Ok(Vec::new());
     }
-    let mut active_accs = Vec::with_capacity(active_indices.len() * num_aggs);
-    for &idx in &active_indices {
+    let slots = active.saturating_mul(num_aggs);
+    let scratch = output.split(0);
+    scratch.try_grow(
+        active
+            .saturating_mul(size_of::<usize>())
+            .saturating_add(slots.saturating_mul(size_of::<AccSlot>())),
+    )?;
+    let mut active_indices = Vec::with_capacity(active);
+    let mut active_accs = Vec::with_capacity(slots);
+    for (idx, &present) in seen.iter().enumerate() {
+        if !present {
+            continue;
+        }
+        active_indices.push(idx);
         let base = idx * num_aggs;
         active_accs.extend_from_slice(&accs[base..base + num_aggs]);
     }
-    let key_arrays = match (locked, layout) {
-        (LockedKeys::U32(t), KeyLayout::FixedU32(s)) => {
-            let k: Vec<Option<u32>> = active_indices.iter().map(|&i| t.keys[i]).collect();
-            s.decode_u32_keys_opt(&k)
-        }
-        (LockedKeys::U64(t), KeyLayout::FixedU64(s)) => {
-            let k: Vec<Option<u64>> = active_indices.iter().map(|&i| t.keys[i]).collect();
-            s.decode_u64_keys_opt(&k)
-        }
-        (LockedKeys::U128(t), KeyLayout::FixedU128(s)) => {
-            let k: Vec<Option<u128>> = active_indices.iter().map(|&i| t.keys[i]).collect();
-            s.decode_u128_keys_opt(&k)
-        }
-        (LockedKeys::Str(t), KeyLayout::GermanStr(s)) => {
-            let k: Vec<GermanStr> = active_indices.iter().map(|&i| t.keys[i]).collect();
-            let locked_store = StrStore::single(&[], &t.arena);
-            vec![s.decode_keys(&k, &locked_store)?]
-        }
-        (LockedKeys::FixedPlusStr(t), KeyLayout::FixedPlusStr(s)) => {
-            let fk: Vec<u128> = active_indices.iter().map(|&i| t.keys[i].0).collect();
-            let sk: Vec<GermanStr> = active_indices.iter().map(|&i| t.keys[i].1).collect();
-            let locked_store = StrStore::single(&[], &t.arena);
-            s.decode_keys(&fk, &sk, &locked_store)?
-        }
-        _ => unreachable!("mismatched LockedKeys and KeyLayout"),
+    let keys = active_indices.iter().map_while(|&i| match locked {
+        LockedKeys::Str(t) => Some(t.keys[i]),
+        LockedKeys::FixedPlusStr(t) => Some(t.keys[i].1),
+        _ => None,
+    });
+    emit_admitted(Some(output), ctx, active, keys, &active_accs, || {
+        let key_arrays = match (locked, layout) {
+            (LockedKeys::U32(t), KeyLayout::FixedU32(s)) => {
+                t.decode_selected(&active_indices, s, output)?
+            }
+            (LockedKeys::U64(t), KeyLayout::FixedU64(s)) => {
+                t.decode_selected(&active_indices, s, output)?
+            }
+            (LockedKeys::U128(t), KeyLayout::FixedU128(s)) => {
+                t.decode_selected(&active_indices, s, output)?
+            }
+            (LockedKeys::Str(t), KeyLayout::GermanStr(s)) => {
+                let k: Vec<GermanStr> = active_indices.iter().map(|&i| t.keys[i]).collect();
+                let locked_store = StrStore::single(&[], &t.arena);
+                vec![s.decode_keys(&k, &locked_store)?]
+            }
+            (LockedKeys::FixedPlusStr(t), KeyLayout::FixedPlusStr(s)) => {
+                let fk: Vec<u128> = active_indices.iter().map(|&i| t.keys[i].0).collect();
+                let sk: Vec<GermanStr> = active_indices.iter().map(|&i| t.keys[i].1).collect();
+                let locked_store = StrStore::single(&[], &t.arena);
+                s.decode_keys(&fk, &sk, &locked_store)?
+            }
+            _ => unreachable!("mismatched LockedKeys and KeyLayout"),
+        };
+        build_output_batches(
+            output_schema,
+            key_arrays,
+            aggs,
+            mode,
+            &active_accs,
+            active_indices.len(),
+            store,
+        )
+    })
+}
+
+/// A one-byte scratch shortfall must stop selection before it reads any slot.
+#[test]
+fn locked_output_refuses_before_selection() {
+    use super::agg_state::{AggKind, AggregateOutputMode, ScatterSpec};
+    use super::memory::IngestReservationPool;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::error::DataFusionError;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    let locked = LockedKeys::U32(LockedFixedTable {
+        table: FlatTagTable::new(),
+        keys: vec![Some(1), Some(2), Some(3)],
+        null_slot: None,
+    });
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::UInt32, false),
+        Field::new("n", DataType::Int64, false),
+    ]));
+    let layout = KeyLayout::choose(&[(0, Arc::clone(&schema.fields()[0]))]);
+    let aggs = [AggKind::CountStar];
+    let ctx = MergeContext {
+        aggs: &aggs,
+        scatter_spec: &ScatterSpec::build(&aggs),
+        mode: AggregateOutputMode::Final,
+        having: &[],
+        top_k: None,
+        num_key_cols: 1,
+        arrow_rows: false,
+        store: &StrStore::new(&[], &[]),
+        hasher: &LocalByteHasher::with_seed(BYTE_HASHER_SEED),
+        output_schema: &schema,
+        ingest_res: &IngestReservationPool::default(),
     };
-    build_output_batches(
-        output_schema,
-        key_arrays,
-        aggs,
-        mode,
-        &active_accs,
-        active_indices.len(),
-        store,
-    )
+    let scratch = 2 * (size_of::<usize>() + size_of::<AccSlot>());
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(scratch - 1));
+    let output = MemoryConsumer::new("locked output").register(&pool);
+    // The empty source makes any attempt to gather before admission observable.
+    let result = emit_locked_results(&locked, &[], &[true, false, true], &layout, &ctx, &output);
+    assert!(matches!(
+        result,
+        Err(DataFusionError::ResourcesExhausted(_))
+    ));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Selection and output fit, but an unadmitted gather would index an empty table.
+#[test]
+fn locked_output_refuses_before_numeric_gather() {
+    use super::agg_state::{AggKind, AggregateOutputMode, ScatterSpec};
+    use super::memory::IngestReservationPool;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::error::DataFusionError;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    let locked = LockedKeys::U32(LockedFixedTable {
+        table: FlatTagTable::new(),
+        keys: Vec::new(),
+        null_slot: None,
+    });
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::UInt32, false),
+        Field::new("n", DataType::Int64, false),
+    ]));
+    let layout = KeyLayout::choose(&[(0, Arc::clone(&schema.fields()[0]))]);
+    let aggs = [AggKind::CountStar];
+    let ctx = MergeContext {
+        aggs: &aggs,
+        scatter_spec: &ScatterSpec::build(&aggs),
+        mode: AggregateOutputMode::Final,
+        having: &[],
+        top_k: None,
+        num_key_cols: 1,
+        arrow_rows: false,
+        store: &StrStore::new(&[], &[]),
+        hasher: &LocalByteHasher::with_seed(BYTE_HASHER_SEED),
+        output_schema: &schema,
+        ingest_res: &IngestReservationPool::default(),
+    };
+    let rows = 1024;
+    let slots = vec![AccSlot::init(&aggs[0]); rows];
+    let seen = vec![true; rows];
+    let selection = rows * (size_of::<usize>() + size_of::<AccSlot>());
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(selection + 16 * 1024));
+    let output = MemoryConsumer::new("locked output").register(&pool);
+    let result = emit_locked_results(&locked, &slots, &seen, &layout, &ctx, &output);
+    assert!(matches!(
+        result,
+        Err(DataFusionError::ResourcesExhausted(_))
+    ));
+    assert_eq!(pool.reserved(), 0);
+
+    // A native gather fits here, but a second widened vector would not.
+    let locked = LockedKeys::U32(LockedFixedTable {
+        table: FlatTagTable::new(),
+        keys: (0..1024_u32).map(Some).collect(),
+        null_slot: None,
+    });
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(selection + 24 * 1024));
+    let output = MemoryConsumer::new("locked output").register(&pool);
+    let batches = emit_locked_results(&locked, &slots, &seen, &layout, &ctx, &output)
+        .expect("native gather fits");
+    let values = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::UInt32Array>()
+        .expect("UInt32 keys");
+    assert!(values.iter().eq((0..1024_u32).map(Some)));
+    drop(batches);
+    assert_eq!(pool.reserved(), 0);
 }

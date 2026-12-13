@@ -10712,6 +10712,7 @@ version = "0.4.2"
 dependencies = [
  "arc-swap",
  "arrow",
+ "arrow-buffer",
  "arrow-schema",
  "async-channel",
  "async-stream",

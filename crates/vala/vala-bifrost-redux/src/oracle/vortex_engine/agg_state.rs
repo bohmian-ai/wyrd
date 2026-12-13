@@ -413,6 +413,35 @@ pub(crate) struct AccWordLayout {
 }
 
 impl AccWordLayout {
+    /// Non-null averages store one sum each and need one count only if
+    /// COUNT(*) does not already supply it, regardless of aggregate order.
+    pub(crate) fn stride_for(aggs: &[AggKind]) -> usize {
+        let mut words = 0;
+        let mut has_count = false;
+        let mut needs_count = false;
+        for kind in aggs {
+            if matches!(
+                kind,
+                AggKind::Avg {
+                    input_nullable: false,
+                    ..
+                }
+            ) {
+                needs_count = true;
+                words += 1;
+            } else {
+                has_count |= matches!(kind, AggKind::CountStar);
+                words += kind.word_count();
+            }
+        }
+        words + usize::from(needs_count && !has_count)
+    }
+
+    /// Both offset arrays remain live for the lifetime of a reusable table.
+    pub(crate) fn backing_bytes(len: usize) -> usize {
+        len.saturating_mul(size_of::<usize>() + size_of::<Option<usize>>())
+    }
+
     /// Builds a compact word-packed layout for `aggs`, deduplicating count
     /// words across `COUNT(*)` and non-null `AVG` aggregates.
     #[must_use]
@@ -2893,7 +2922,8 @@ impl ScatterSpec {
 
 /// Generic compact vector paired with a lazily allocated validity bitmap.
 ///
-/// When no `NULL` is observed, `nulls` stays `None` (zero extra memory or bitmap work).
+/// Non-null segments need no bitmap. A nullable segment funds one bitmap per
+/// touched block, while dictionary copies materialize it on the first null.
 pub(crate) struct NullableVec<T> {
     /// Packed values (`T::default()` at null positions).
     values: Vec<T>,
@@ -2911,16 +2941,19 @@ impl<T: Copy + Default> NullableVec<T> {
         }
     }
 
-    /// Returns estimated heap bytes retained by this vector and its null bitmap.
+    /// Counts the actual value and Arrow bitmap capacities, including alignment slack.
     fn allocated_bytes(&self) -> usize {
         self.values.capacity() * size_of::<T>()
-            + self.nulls.as_ref().map_or(0, |n| n.len().div_ceil(8))
+            + self
+                .nulls
+                .as_ref()
+                .map_or(0, NullBufferBuilder::allocated_size)
     }
 
     /// Reserves capacity for at least `additional` more elements.
     #[inline]
     fn reserve(&mut self, additional: usize) {
-        self.values.reserve(additional);
+        self.values.reserve_exact(additional);
     }
 
     /// Appends a known non-null value (zero null-bitmap overhead when no nulls exist).
@@ -2942,7 +2975,7 @@ impl<T: Copy + Default> NullableVec<T> {
             self.values.push(v);
         } else {
             let nb = self.nulls.get_or_insert_with(|| {
-                let mut b = NullBufferBuilder::new(self.values.len() + 64);
+                let mut b = NullBufferBuilder::new(self.values.len() + 1);
                 b.append_n_non_nulls(self.values.len());
                 b
             });
@@ -2963,16 +2996,43 @@ impl<T: Copy + Default> NullableVec<T> {
         self.is_valid(row).then(|| self.values[row])
     }
 
-    /// Copies row `src_row` from `src` into `self` with a fast zero-branch path
-    /// when `src` contains no nulls.
-    #[inline]
-    fn push_from(&mut self, src: &Self, src_row: usize) {
-        if let Some(sn) = &src.nulls {
-            self.push_opt(sn.is_valid(src_row).then(|| src.values[src_row]));
+    /// Copies one dictionary row after admitting the full incoming Arrow bitmap.
+    ///
+    /// # Errors
+    /// Refusal leaves both the row count and validity unchanged.
+    fn push_from(
+        &mut self,
+        src: &Self,
+        row: usize,
+        tracked: &mut super::memory::TrackedReservation,
+    ) -> DataFusionResult<()> {
+        let valid = src.is_valid(row);
+        let old = self
+            .nulls
+            .as_ref()
+            .map_or(0, NullBufferBuilder::allocated_size);
+        if (old != 0 || !valid) && self.values.len() >= old * 8 {
+            let replacement = validity_bytes(self.values.len() + 1).max(old.saturating_mul(2));
+            let before = tracked.reserved();
+            tracked.try_grow_to(before.saturating_add(replacement))?;
+            self.push_opt(valid.then(|| src.values[row]));
+            let actual = self
+                .nulls
+                .as_ref()
+                .map_or(0, NullBufferBuilder::allocated_size);
+            tracked.sync_exact(before.saturating_add(actual - old))?;
+        } else if valid {
+            self.push_non_null(src.values[row]);
         } else {
-            self.push_non_null(src.values[src_row]);
+            self.push_opt(None);
         }
+        Ok(())
     }
+}
+
+/// Arrow rounds validity backing up to whole 64-byte allocations.
+pub(super) const fn validity_bytes(rows: usize) -> usize {
+    rows.div_ceil(512) * 64
 }
 
 /// Structure-of-Arrays (SoA) native-width scatter buffer with lazy validity tracking.
@@ -3037,37 +3097,78 @@ impl TypedScatterCol {
         cap.saturating_mul(elem_bytes)
     }
 
+    /// Returns the numeric validity slot. Strings and flags encode nulls inline.
+    pub(super) fn validity_mut(&mut self) -> Option<&mut Option<NullBufferBuilder>> {
+        match self {
+            Self::I16(v) => Some(&mut v.nulls),
+            Self::I32(v) => Some(&mut v.nulls),
+            Self::I64(v) => Some(&mut v.nulls),
+            Self::U64(v) => Some(&mut v.nulls),
+            Self::F64(v) => Some(&mut v.nulls),
+            Self::Bool(_) | Self::Str(_) => None,
+        }
+    }
+
     /// Copies row `row` from `src` (constructed from the same [`ScatterSpec`]
     /// column variant) into `self`.
+    ///
+    /// # Errors
+    /// Returns a bitmap admission error before copying the row.
     ///
     /// # Panics
     ///
     /// Panics if `self` and `src` have different [`TypedScatterCol`] variants.
     #[inline]
-    pub(crate) fn push_row_from(&mut self, src: &Self, row: usize) {
+    pub(super) fn push_row_from(
+        &mut self,
+        src: &Self,
+        row: usize,
+        tracked: &mut super::memory::TrackedReservation,
+    ) -> DataFusionResult<()> {
         match (self, src) {
             (Self::Bool(dst), Self::Bool(s)) => dst.push(s[row]),
-            (Self::I16(dst), Self::I16(s)) => dst.push_from(s, row),
-            (Self::I32(dst), Self::I32(s)) => dst.push_from(s, row),
-            (Self::I64(dst), Self::I64(s)) => dst.push_from(s, row),
-            (Self::U64(dst), Self::U64(s)) => dst.push_from(s, row),
-            (Self::F64(dst), Self::F64(s)) => dst.push_from(s, row),
+            (Self::I16(dst), Self::I16(s)) => dst.push_from(s, row, tracked)?,
+            (Self::I32(dst), Self::I32(s)) => dst.push_from(s, row, tracked)?,
+            (Self::I64(dst), Self::I64(s)) => dst.push_from(s, row, tracked)?,
+            (Self::U64(dst), Self::U64(s)) => dst.push_from(s, row, tracked)?,
+            (Self::F64(dst), Self::F64(s)) => dst.push_from(s, row, tracked)?,
             (Self::Str(dst), Self::Str(s)) => dst.push(s[row]),
             _ => unreachable!("mismatched TypedScatterCol variants"),
         }
+        Ok(())
     }
 
-    /// Reserves capacity for at least `additional` more rows.
+    /// Admits a reconciliation buffer before copying rows from a source block.
+    ///
+    /// # Errors
+    /// Propagates a query pool refusal before the value vector grows.
+    pub(super) fn reserve_redecode(
+        &mut self,
+        rows: usize,
+        tracked: &mut super::memory::TrackedReservation,
+    ) -> DataFusionResult<()> {
+        match self {
+            Self::Bool(v) => tracked.reserve_list(v, rows),
+            Self::I16(v) => tracked.reserve_list(&mut v.values, rows),
+            Self::I32(v) => tracked.reserve_list(&mut v.values, rows),
+            Self::I64(v) => tracked.reserve_list(&mut v.values, rows),
+            Self::U64(v) => tracked.reserve_list(&mut v.values, rows),
+            Self::F64(v) => tracked.reserve_list(&mut v.values, rows),
+            Self::Str(v) => tracked.reserve_list(v, rows),
+        }
+    }
+
+    /// Reserves the admitted payload without amortized growth on tiny blocks.
     #[inline]
     pub(crate) fn reserve(&mut self, additional: usize) {
         match self {
-            Self::Bool(v) => v.reserve(additional),
+            Self::Bool(v) => v.reserve_exact(additional),
             Self::I16(v) => v.reserve(additional),
             Self::I32(v) => v.reserve(additional),
             Self::I64(v) => v.reserve(additional),
             Self::U64(v) => v.reserve(additional),
             Self::F64(v) => v.reserve(additional),
-            Self::Str(v) => v.reserve(additional),
+            Self::Str(v) => v.reserve_exact(additional),
         }
     }
 
@@ -3194,6 +3295,23 @@ pub(crate) enum ResolvedScatterCol {
 }
 
 impl ResolvedScatterCol {
+    /// Only nullable numeric input can materialize separate validity storage.
+    pub(super) fn needs_validity(&self) -> bool {
+        matches!(
+            self,
+            Self::I64 {
+                has_nulls: true,
+                ..
+            } | Self::U64 {
+                has_nulls: true,
+                ..
+            } | Self::F64 {
+                has_nulls: true,
+                ..
+            }
+        )
+    }
+
     /// Creates an empty reusable [`ResolvedScatterCol`] matching `kind`.
     #[must_use]
     pub(crate) fn new(kind: ScatterColKind) -> Self {

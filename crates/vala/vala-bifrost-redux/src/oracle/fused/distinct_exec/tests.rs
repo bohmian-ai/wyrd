@@ -148,7 +148,7 @@ fn prepared_tile_and_retained_flat_dict_consume_vortex_batch() {
     drop(prep_res);
 
     let spec = FusedDistinctSpec {
-        group_col: Some((0, DataType::Utf8)),
+        group_cols: vec![(0, DataType::Utf8)],
         distincts: vec![DistinctColSpec {
             col_idx: 1,
             data_type: DataType::Int64,
@@ -327,7 +327,7 @@ fn attach_scan_probe(
     }
 }
 
-/// Proves Class A admission/decline (`Q04`/`Q09` admitted, `Q11`/`Q22`
+/// Proves Class A admission/decline (`Q04`/`Q09`/`Q11` admitted, `Q22`
 /// declined), Class B genuine concurrent overlap (`peak_concurrent >= 2`)
 /// and exact worker bound (`W = min(target_partitions, morsels)`), width-
 /// invariance across `W = 1, 2, 4`, and real fused `Partial -> Final`
@@ -436,8 +436,8 @@ async fn plan_admission_and_live_parallel_morsel_scan_width_invariance() {
         (ctx, pool)
     };
 
-    // Class A: Positive admission (Q04 global & Q09 grouped+riders) AND
-    // negative rejection (Q11 2-group-cols & Q22 string MIN rider).
+    // Class A: Positive admission (Q04 global, Q09 grouped+riders, Q11 2-group-cols)
+    // AND negative rejection (Q22 string MIN rider).
     let (ctx_a, _) = make_ctx(4);
     let q04_plan = ctx_a
         .sql("SELECT COUNT(DISTINCT uid) FROM t")
@@ -471,8 +471,8 @@ async fn plan_admission_and_live_parallel_morsel_scan_width_invariance() {
         .await
         .expect("q11 plan");
     assert!(
-        !plan_contains_fused_distinct(&fuse_vortex_plans(q11_plan)),
-        "Q11 two-group-column distinct must be declined by FusedDistinctRidersExec"
+        plan_contains_fused_distinct(&fuse_vortex_plans(q11_plan)),
+        "two-column grouped distinct must use fused distinct"
     );
 
     let q22_plan = ctx_a
@@ -724,10 +724,10 @@ async fn plan_admission_and_live_parallel_morsel_scan_width_invariance() {
     )
     .await;
 
-    // Q11 declined shape fallback execution parity.
+    // Q11 two-column composite grouped distinct execution parity.
     let _ = run_parity(
         "SELECT region, uid, COUNT(DISTINCT phrase) AS d FROM t GROUP BY region, uid ORDER BY region ASC, uid ASC",
-        false,
+        true,
     )
     .await;
 
@@ -1389,7 +1389,7 @@ fn zero_per_tile_alloc_and_compressed_preparation_boundary_oom() {
         Field::new("uid", DataType::Int64, true),
     ]));
     let spec = FusedDistinctSpec {
-        group_col: Some((0, DataType::Int32)),
+        group_cols: vec![(0, DataType::Int32)],
         distincts: vec![DistinctColSpec {
             col_idx: 1,
             data_type: DataType::Int64,
@@ -1544,4 +1544,438 @@ fn zero_per_tile_alloc_and_compressed_preparation_boundary_oom() {
     );
 }
 
+/// Proves composite grouped DISTINCT (ClickBench Q11 shape) executes through
+/// `FusedDistinctRidersExec`, keeps dictionary-backed composite keys zero-copy,
+/// folds compactly with winner-only materialization (10 strings, 0 candidate
+/// allocations, 0 arena bytes), preserves width invariance across W=1/2/4,
+/// handles unordered 65-group output including NULLs, and resolves forced
+/// component hash collisions exactly.
+type Q11Row = (Option<i32>, Option<String>, i64);
+
+fn inspect_q11_plan(
+    plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    fused_count: &mut usize,
+    top_k_limit: &mut Option<usize>,
+    legacy_agg_count: &mut usize,
+) {
+    let plan_any = plan.as_ref() as &dyn std::any::Any;
+    if let Some(exec) = plan_any.downcast_ref::<FusedDistinctRidersExec>() {
+        *fused_count += 1;
+        *top_k_limit = exec.top_k.map(|tk| tk.limit);
+    }
+    if plan_any
+        .downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>()
+        .is_some()
+        || plan.name().contains("VortexGroupBy")
+    {
+        *legacy_agg_count += 1;
+    }
+    for child in plan.children() {
+        inspect_q11_plan(child, fused_count, top_k_limit, legacy_agg_count);
+    }
+}
+
+async fn write_q11_composite_fixture(
+    store: &Arc<dyn object_store::ObjectStore>,
+    session: &vortex::session::VortexSession,
+) {
+    use object_store::path::Path as ObjPath;
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::io::object_store::ObjectStoreWrite;
+
+    let base_dict_strings: Vec<String> = std::iter::once(String::new())
+        .chain((0..8).map(|m| format!("model-{m:02}-long-value")))
+        .chain(std::iter::once("unknown-model-long-value".to_owned()))
+        .collect();
+    let dict_len = base_dict_strings.len();
+
+    for file_idx in 0..4usize {
+        let reverse_codes = file_idx % 2 == 1;
+        let dict_vals: Vec<&str> = if reverse_codes {
+            base_dict_strings.iter().rev().map(String::as_str).collect()
+        } else {
+            base_dict_strings.iter().map(String::as_str).collect()
+        };
+        let code_for = |logical_idx: usize| -> u32 {
+            let idx = if reverse_codes {
+                dict_len - 1 - logical_idx
+            } else {
+                logical_idx
+            };
+            u32::try_from(idx).expect("dict code fits u32")
+        };
+
+        let total_rows = 64 * 256 + 3;
+        let mut phones: Vec<Option<i32>> = Vec::with_capacity(total_rows);
+        let mut model_codes: Vec<Option<u32>> = Vec::with_capacity(total_rows);
+        let mut user_ids: Vec<Option<i64>> = Vec::with_capacity(total_rows);
+
+        for g in 0..64usize {
+            let phone = i32::try_from(g / 8).expect("phone");
+            let model_code = code_for(1 + (g % 8));
+            for row in 0..256usize {
+                phones.push(Some(phone));
+                model_codes.push(Some(model_code));
+                user_ids.push(Some(i64::try_from(row % (g + 1)).expect("uid")));
+            }
+        }
+        phones.push(Some(0));
+        model_codes.push(Some(code_for(0)));
+        user_ids.push(Some(1));
+        phones.push(Some(0));
+        model_codes.push(None);
+        user_ids.push(Some(1));
+        phones.push(None);
+        model_codes.push(Some(code_for(9)));
+        user_ids.push(None);
+
+        let struct_arr = VortexStructArray::try_new(
+            FieldNames::from(["MobilePhone", "MobilePhoneModel", "UserID"]),
+            vec![
+                PrimitiveArray::from_option_iter(phones).into_array(),
+                DictArray::try_new(
+                    PrimitiveArray::from_option_iter(model_codes).into_array(),
+                    VarBinViewArray::from_iter_str(dict_vals).into_array(),
+                )
+                .expect("dict array")
+                .into_array(),
+                PrimitiveArray::from_option_iter(user_ids).into_array(),
+            ],
+            total_rows,
+            Validity::NonNullable,
+        )
+        .expect("struct array")
+        .into_array();
+
+        let path = ObjPath::from(format!("q11/part-{file_idx}.vortex"));
+        let mut writer = ObjectStoreWrite::new(Arc::clone(store), &path)
+            .await
+            .expect("open writer");
+        session
+            .write_options()
+            .write(&mut writer, struct_arr.to_array_stream())
+            .await
+            .expect("write vortex");
+        vortex::io::VortexWrite::shutdown(&mut writer)
+            .await
+            .expect("shutdown");
+    }
+}
+
+fn make_q11_context(
+    store: &Arc<dyn object_store::ObjectStore>,
+    session: &vortex::session::VortexSession,
+    schema: &Arc<Schema>,
+    width: usize,
+) -> (datafusion::prelude::SessionContext, Arc<dyn MemoryPool>) {
+    use datafusion::datasource::listing::{
+        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+    };
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use url::Url;
+    use vortex_datafusion::VortexFormat;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .build_arc()
+        .expect("runtime");
+    runtime.register_object_store(
+        &Url::parse("memory://q11-exec/").expect("url"),
+        Arc::clone(store),
+    );
+    let ctx = SessionContext::new_with_config_rt(
+        SessionConfig::new().with_target_partitions(width),
+        runtime,
+    );
+    let format = Arc::new(VortexFormat::new(session.clone()));
+    let opts = ListingOptions::new(format).with_file_extension(".vortex");
+    let table_url = ListingTableUrl::parse("memory://q11-exec/q11/").expect("url");
+    let table = Arc::new(
+        ListingTable::try_new(
+            ListingTableConfig::new(table_url)
+                .with_listing_options(opts)
+                .with_schema(Arc::clone(schema)),
+        )
+        .expect("table"),
+    );
+    ctx.register_table("hits", table).expect("register");
+    (ctx, pool)
+}
+
+fn collect_q11_rows(batches: Vec<RecordBatch>) -> Vec<Q11Row> {
+    use arrow::array::Int32Array;
+
+    let mut out = Vec::new();
+    for batch in batches {
+        let p_col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("phone");
+        let m_col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("model");
+        let u_col = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("u");
+        for r in 0..batch.num_rows() {
+            out.push((
+                (!p_col.is_null(r)).then(|| p_col.value(r)),
+                (!m_col.is_null(r)).then(|| m_col.value(r).to_owned()),
+                u_col.value(r),
+            ));
+        }
+    }
+    out
+}
+
+async fn assert_q11_top10_width_invariance(
+    store: &Arc<dyn object_store::ObjectStore>,
+    session: &vortex::session::VortexSession,
+    schema: &Arc<Schema>,
+    q11_sql: &str,
+    expected_top10: &[Q11Row],
+    unfused_top10: &[Q11Row],
+) {
+    use std::sync::atomic::Ordering;
+
+    use datafusion::physical_plan::collect;
+
+    use crate::oracle::fused::planner::fuse_vortex_plans;
+
+    for width in [1usize, 2, 4] {
+        let (ctx, pool) = make_q11_context(store, session, schema, width);
+        let plan = ctx
+            .sql(q11_sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = fuse_vortex_plans(plan);
+        let (mut fused_count, mut top_k_limit, mut legacy_agg_count) = (0, None, 0);
+        inspect_q11_plan(
+            &fused,
+            &mut fused_count,
+            &mut top_k_limit,
+            &mut legacy_agg_count,
+        );
+        assert_eq!(fused_count, 1, "expected one FusedDistinctRidersExec");
+        assert_eq!(top_k_limit, Some(10), "expected internal Top-K limit 10");
+        assert_eq!(legacy_agg_count, 0, "no legacy grouping/merge allowed");
+
+        let probe = Arc::new(ParallelScanProbe::default());
+        let probed = attach_scan_probe(fused, &probe);
+        let rows = collect_q11_rows(
+            collect(probed, ctx.task_ctx())
+                .await
+                .expect("collect fused"),
+        );
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "pool must settle to 0 for width={width}"
+        );
+        assert_eq!(rows, expected_top10, "width={width} output mismatch");
+        assert_eq!(rows, unfused_top10, "width={width} unfused parity mismatch");
+        assert_eq!(probe.composite_rows.load(Ordering::Relaxed), 65_540);
+        assert_eq!(
+            probe.composite_dictionary_rows.load(Ordering::Relaxed),
+            65_540
+        );
+        assert_eq!(probe.composite_unique_pairs.load(Ordering::Relaxed), 2_080);
+        assert_eq!(probe.composite_groups_folded.load(Ordering::Relaxed), 65);
+        assert_eq!(probe.composite_winner_strings.load(Ordering::Relaxed), 10);
+        assert_eq!(probe.composite_fallback_rows.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            probe
+                .composite_candidate_allocations
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(probe.arena_copied_bytes.load(Ordering::Relaxed), 0);
+        assert!(probe.scan_opens.load(Ordering::Relaxed) > 0);
+        let max_worker_heap = probe.composite_max_worker_heap_len.load(Ordering::Relaxed);
+        assert!(
+            (1..=10).contains(&max_worker_heap),
+            "max worker heap len {max_worker_heap} out of 1..=10"
+        );
+        assert_eq!(
+            probe.composite_max_final_heap_len.load(Ordering::Relaxed),
+            10
+        );
+    }
+}
+
+async fn assert_q11_unordered_and_concurrent_collision(
+    store: &Arc<dyn object_store::ObjectStore>,
+    session: &vortex::session::VortexSession,
+    schema: &Arc<Schema>,
+    unordered_sql: &str,
+) {
+    use datafusion::physical_plan::collect;
+
+    use crate::oracle::fused::planner::fuse_vortex_plans;
+
+    let mut expected_all: Vec<Q11Row> = (0..64_i32)
+        .map(|g| {
+            (
+                Some(g / 8),
+                Some(format!("model-{:02}-long-value", g % 8)),
+                i64::from(g + 1),
+            )
+        })
+        .collect();
+    expected_all.push((None, Some("unknown-model-long-value".to_owned()), 0));
+    expected_all.sort();
+
+    let (ctx, pool) = make_q11_context(store, session, schema, 2);
+    let fused = fuse_vortex_plans(
+        ctx.sql(unordered_sql)
+            .await
+            .expect("unordered sql")
+            .create_physical_plan()
+            .await
+            .expect("unordered plan"),
+    );
+    assert!(plan_contains_fused_distinct(&fused));
+    let mut rows = collect_q11_rows(
+        collect(fused, ctx.task_ctx())
+            .await
+            .expect("collect unordered"),
+    );
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(rows.len(), 65);
+    rows.sort();
+    assert_eq!(rows, expected_all);
+
+    let (collision_ctx, collision_pool) = make_q11_context(store, session, schema, 2);
+    let (ordinary_ctx, ordinary_pool) = make_q11_context(store, session, schema, 2);
+    let collision_plan = fuse_vortex_plans(
+        collision_ctx
+            .sql(unordered_sql)
+            .await
+            .expect("collision sql")
+            .create_physical_plan()
+            .await
+            .expect("collision plan"),
+    );
+    let ordinary_plan = fuse_vortex_plans(
+        ordinary_ctx
+            .sql(unordered_sql)
+            .await
+            .expect("ordinary sql")
+            .create_physical_plan()
+            .await
+            .expect("ordinary plan"),
+    );
+    let collision_probe = Arc::new(ParallelScanProbe {
+        forced_composite_hash: Some(0x55AA_55AA_1234_5678),
+        ..ParallelScanProbe::default()
+    });
+    let ordinary_probe = Arc::new(ParallelScanProbe::default());
+    let (collision_batches, ordinary_batches) = tokio::join!(
+        collect(
+            attach_scan_probe(collision_plan, &collision_probe),
+            collision_ctx.task_ctx(),
+        ),
+        collect(
+            attach_scan_probe(ordinary_plan, &ordinary_probe),
+            ordinary_ctx.task_ctx(),
+        ),
+    );
+    let mut collision_rows = collect_q11_rows(collision_batches.expect("collect collision"));
+    let mut ordinary_rows = collect_q11_rows(ordinary_batches.expect("collect ordinary"));
+    collision_rows.sort();
+    ordinary_rows.sort();
+    assert_eq!(collision_rows, expected_all);
+    assert_eq!(ordinary_rows, expected_all);
+    assert_eq!(collision_pool.reserved(), 0);
+    assert_eq!(ordinary_pool.reserved(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn composite_grouped_distinct_materializes_only_winners() {
+    use datafusion::physical_plan::collect;
+    use object_store::ObjectStore;
+    use object_store::memory::InMemory;
+
+    use crate::oracle::fused::test_support::count_thread_allocation_stats;
+
+    let (_, control) = count_thread_allocation_stats(|| std::hint::black_box(vec![0_u8; 4096]));
+    assert!(control.total_calls() >= 1);
+    assert!(control.allocated_bytes >= 4096);
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("MobilePhone", DataType::Int32, true),
+        Field::new("MobilePhoneModel", DataType::Utf8, true),
+        Field::new("UserID", DataType::Int64, true),
+    ]));
+    write_q11_composite_fixture(&store, &session).await;
+
+    let q11_sql = r#"
+        SELECT "MobilePhone", "MobilePhoneModel",
+               COUNT(DISTINCT "UserID") AS u
+        FROM hits
+        WHERE "MobilePhoneModel" <> ''
+        GROUP BY "MobilePhone", "MobilePhoneModel"
+        ORDER BY u DESC
+        LIMIT 10
+    "#;
+    let unordered_sql = r#"
+        SELECT "MobilePhone", "MobilePhoneModel",
+               COUNT(DISTINCT "UserID") AS u
+        FROM hits
+        WHERE "MobilePhoneModel" <> ''
+        GROUP BY "MobilePhone", "MobilePhoneModel"
+    "#;
+
+    let expected_top10: Vec<Q11Row> = (54..=63_i32)
+        .rev()
+        .map(|g| {
+            (
+                Some(g / 8),
+                Some(format!("model-{:02}-long-value", g % 8)),
+                i64::from(g + 1),
+            )
+        })
+        .collect();
+
+    let (ctx_base, _) = make_q11_context(&store, &session, &schema, 2);
+    let unfused_plan = ctx_base
+        .sql(q11_sql)
+        .await
+        .expect("unfused sql")
+        .create_physical_plan()
+        .await
+        .expect("unfused plan");
+    let unfused_top10 = collect_q11_rows(
+        collect(unfused_plan, ctx_base.task_ctx())
+            .await
+            .expect("collect unfused"),
+    );
+    assert_eq!(unfused_top10, expected_top10);
+
+    assert_q11_top10_width_invariance(
+        &store,
+        &session,
+        &schema,
+        q11_sql,
+        &expected_top10,
+        &unfused_top10,
+    )
+    .await;
+    assert_q11_unordered_and_concurrent_collision(&store, &session, &schema, unordered_sql).await;
+}
+
 include!("tests/projection_and_domains.rs");
+mod composite_distinct_contracts;

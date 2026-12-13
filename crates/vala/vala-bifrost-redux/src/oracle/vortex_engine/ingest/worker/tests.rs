@@ -2,6 +2,141 @@
 
 use super::*;
 
+/// Scatter cancellation polls only at physical block rollover boundaries,
+/// never on interior burst writes, and aborts before `finish` once cancelled.
+#[test]
+fn scatter_cancellation_polls_only_at_block_boundaries() {
+    use crate::oracle::fused::test_support::count_thread_allocation_stats;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use std::sync::Arc;
+
+    let (_, control) = count_thread_allocation_stats(|| std::hint::black_box(vec![0_u8; 4096]));
+    assert!(control.total_calls() >= 1);
+    assert!(control.allocated_bytes >= 4096);
+
+    // Non-RLE singleton bursts across four full blocks, then cancel.
+    {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+        let cancel = CancellationToken::new();
+        let mut worker = WorkerKeyState::<u64>::new_with_plan(
+            &[],
+            &ScatterSpec::build(&[]),
+            Some(&pool),
+            PartitionPlan::default_plan(),
+        )
+        .expect("worker")
+        .with_cancel(cancel.clone());
+
+        let block_len = worker.block_records[0];
+        assert_eq!(block_len, 4_088);
+
+        SCATTER_CANCEL_POLLS.set(0);
+        worker.push_scatter_keys_burst(0, &[0]);
+        assert_eq!(SCATTER_CANCEL_POLLS.get(), 1);
+
+        let ((), stats) = count_thread_allocation_stats(|| {
+            for k in 1..block_len as u64 {
+                worker.push_scatter_keys_burst(0, &[k]);
+            }
+        });
+        assert_eq!(stats.total_calls(), 0);
+        assert_eq!(stats.allocated_bytes + stats.reallocated_bytes, 0);
+        assert_eq!(SCATTER_CANCEL_POLLS.get(), 1);
+
+        for k in (block_len as u64)..(4 * block_len) as u64 {
+            worker.push_scatter_keys_burst(0, &[k]);
+        }
+        assert_eq!(SCATTER_CANCEL_POLLS.get(), 4);
+        assert_eq!(worker.completed_scatter_parts[0].len(), 3);
+        assert_eq!(worker.scatter_parts[0].keys.len(), block_len);
+        let retained_keys: usize = worker.completed_scatter_parts[0]
+            .iter()
+            .map(|part| part.keys.len())
+            .sum::<usize>()
+            + worker.scatter_parts[0].keys.len();
+        assert_eq!(retained_keys, 4 * block_len);
+
+        let bytes_before_cancel = worker.allocated_bytes();
+        let reserved_before_cancel = pool.reserved();
+        cancel.cancel();
+        worker.push_scatter_keys_burst(0, &[u64::MAX]);
+
+        assert_eq!(SCATTER_CANCEL_POLLS.get(), 5);
+        assert!(
+            matches!(
+                &worker.oom_err,
+                Some(DataFusionError::Execution(msg)) if msg == "query cancelled"
+            ),
+            "expected query cancelled error, got {:?}",
+            worker.oom_err
+        );
+        assert_eq!(worker.completed_scatter_parts[0].len(), 3);
+        assert_eq!(worker.scatter_parts[0].keys.len(), block_len);
+        assert_eq!(worker.allocated_bytes(), bytes_before_cancel);
+        assert_eq!(pool.reserved(), reserved_before_cancel);
+
+        drop(worker);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    // RLE singleton bursts across two full blocks with run length 3, then cancel.
+    {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+        let cancel = CancellationToken::new();
+        let mut worker = WorkerKeyState::<u64>::new_with_plan(
+            &[],
+            &ScatterSpec::build(&[]),
+            Some(&pool),
+            PartitionPlan::default_plan(),
+        )
+        .expect("worker")
+        .with_cancel(cancel.clone());
+
+        let block_len = worker.block_records[1];
+        SCATTER_CANCEL_POLLS.set(0);
+        worker.push_scatter_rle_burst(0, &[0], &[3]);
+        assert_eq!(SCATTER_CANCEL_POLLS.get(), 1);
+
+        let ((), stats) = count_thread_allocation_stats(|| {
+            for k in 1..block_len as u64 {
+                worker.push_scatter_rle_burst(0, &[k], &[3]);
+            }
+        });
+        assert_eq!(stats.total_calls(), 0);
+        assert_eq!(stats.allocated_bytes + stats.reallocated_bytes, 0);
+        assert_eq!(SCATTER_CANCEL_POLLS.get(), 1);
+
+        for k in (block_len as u64)..(2 * block_len) as u64 {
+            worker.push_scatter_rle_burst(0, &[k], &[3]);
+        }
+        assert_eq!(SCATTER_CANCEL_POLLS.get(), 2);
+        assert_eq!(worker.completed_scatter_parts[0].len(), 1);
+        assert_eq!(worker.scatter_parts[0].keys.len(), block_len);
+
+        let bytes_before_cancel = worker.allocated_bytes();
+        let reserved_before_cancel = pool.reserved();
+        cancel.cancel();
+        worker.push_scatter_rle_burst(0, &[u64::MAX], &[3]);
+
+        assert_eq!(SCATTER_CANCEL_POLLS.get(), 3);
+        assert!(
+            matches!(
+                &worker.oom_err,
+                Some(DataFusionError::Execution(msg)) if msg == "query cancelled"
+            ),
+            "expected query cancelled error, got {:?}",
+            worker.oom_err
+        );
+        assert_eq!(worker.completed_scatter_parts[0].len(), 1);
+        assert_eq!(worker.scatter_parts[0].keys.len(), block_len);
+        assert_eq!(worker.allocated_bytes(), bytes_before_cancel);
+        assert_eq!(pool.reserved(), reserved_before_cancel);
+
+        drop(worker);
+        assert_eq!(pool.reserved(), 0);
+    }
+}
+
 /// Pooled capacity rounding and oversized bursts must not enlarge logical blocks.
 #[test]
 fn successive_worker_scatter_blocks_preserve_aligned_payload() {

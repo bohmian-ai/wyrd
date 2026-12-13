@@ -1,11 +1,11 @@
 use super::{
     Arc, ArenaStr, BoundedPairInsert, ByteArena, CancellationToken, DISTINCT_SWWC_BURST,
-    DataFusionError, DataFusionResult, DedupContext, DictCodeRef, DictOwnerRuns, DictRegistry,
-    DistinctPair, DistinctPairBuckets, FlatTagTable, HashSet, IngestBudget, IngestReservationPool,
-    InlineOrHeap, LOCAL_DEDUP_BYPASS_MISS_STREAK, LOCAL_DEDUP_DIRECT_SLOTS,
-    LOCAL_DEDUP_REPROBE_INTERVAL, LOCAL_DEDUP_REPROBE_WINDOW, OWNER_RUN_PARTITIONS,
-    OWNER_RUN_SUB_BUCKETS, OwnerRunKey, PairScratch, PartitionPlan, SWWC_STACK_PARTITIONS,
-    SubSplitFilter, TrackedReservation, estimate_flat_tag_table_bytes,
+    DataFusionError, DataFusionResult, DedupContext, DictCodeRef, DictComparisonScratch,
+    DictOwnerRuns, DictRegistry, DistinctPair, DistinctPairBuckets, FlatTagTable, HashSet,
+    IngestBudget, IngestReservationPool, InlineOrHeap, LOCAL_DEDUP_BYPASS_MISS_STREAK,
+    LOCAL_DEDUP_DIRECT_SLOTS, LOCAL_DEDUP_REPROBE_INTERVAL, LOCAL_DEDUP_REPROBE_WINDOW,
+    OWNER_RUN_PARTITIONS, OWNER_RUN_SUB_BUCKETS, OwnerRunKey, PairScratch, PartitionPlan,
+    SWWC_STACK_PARTITIONS, SubSplitFilter, TrackedReservation, estimate_flat_tag_table_bytes,
     flat_tag_table_insert_headroom, max_fitting_owner_entries, table_hash, vec_growth_bytes_for,
     vec_realloc_peak_bytes_for,
 };
@@ -47,6 +47,8 @@ pub(super) struct GlobalDictDedupFront {
     miss_streak: u32,
     /// Remaining entries to skip probing while in adaptive bypass mode.
     bypass_remaining: u32,
+    /// Reusable left/right front-coded comparison scratch.
+    cmp_scratch: DictComparisonScratch,
     /// Duplicates absorbed before SWWC scatter.
     #[cfg(test)]
     pub(super) hits: usize,
@@ -70,6 +72,7 @@ impl GlobalDictDedupFront {
             slots: Vec::new(),
             miss_streak: 0,
             bypass_remaining: 0,
+            cmp_scratch: DictComparisonScratch::new(),
             #[cfg(test)]
             hits: 0,
             #[cfg(test)]
@@ -141,7 +144,9 @@ impl GlobalDictDedupFront {
         }
 
         let slot = &mut self.slots[slot_idx];
-        if slot.val_hash == nz_hash && dicts.eq_ref(slot.code_ref, entry.code_ref) {
+        if slot.val_hash == nz_hash
+            && dicts.try_eq_ref(slot.code_ref, entry.code_ref, &mut self.cmp_scratch)?
+        {
             self.miss_streak = 0;
             #[cfg(test)]
             {
@@ -277,15 +282,25 @@ pub(super) fn admit_blocks<T>(
     bytes: usize,
     budget: Option<&mut IngestBudget<'_>>,
 ) -> DataFusionResult<usize> {
-    let old = list.capacity() * size_of::<Vec<T>>();
+    let old = list
+        .capacity()
+        .checked_mul(size_of::<Vec<T>>())
+        .ok_or_else(|| {
+            DataFusionError::ResourcesExhausted("scatter descriptor capacity overflow".to_owned())
+        })?;
     let peak = vec_realloc_peak_bytes_for(list, count);
+    let total = bytes.checked_add(peak).ok_or_else(|| {
+        DataFusionError::ResourcesExhausted("scatter admission byte count overflow".to_owned())
+    })?;
     if let Some(budget) = budget {
-        budget.pre_admit(bytes + peak)?;
+        budget.pre_admit(total)?;
+        list.reserve(count);
         if peak != 0 {
             budget.release_transient(old);
         }
+    } else {
+        list.reserve(count);
     }
-    list.reserve(count);
     Ok(list.capacity() * size_of::<Vec<T>>() - old)
 }
 
@@ -293,10 +308,40 @@ pub(super) fn admit_blocks<T>(
 /// Physical writes to partition payloads across all ingest and merge threads.
 pub(super) static BLOCK_WRITES: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// Per-thread physical writes to partition payloads.
+    static THREAD_BLOCK_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Per-thread global allocator stats observed at scatter payload slab allocation sites.
+    static THREAD_SCATTER_PAYLOAD_ALLOCS: std::cell::Cell<crate::oracle::fused::test_support::AllocStats> =
+        const { std::cell::Cell::new(crate::oracle::fused::test_support::AllocStats::ZERO) };
+}
+
+/// Resets per-thread scatter payload allocation and write counters.
+#[cfg(test)]
+pub(super) fn reset_thread_scatter_metrics() {
+    THREAD_BLOCK_WRITES.with(|c| c.set(0));
+    THREAD_SCATTER_PAYLOAD_ALLOCS
+        .with(|c| c.set(crate::oracle::fused::test_support::AllocStats::ZERO));
+}
+
+/// Returns `(physical_writes, payload_alloc_stats)` recorded on the current thread.
+#[cfg(test)]
+pub(super) fn snapshot_thread_scatter_metrics()
+-> (usize, crate::oracle::fused::test_support::AllocStats) {
+    (
+        THREAD_BLOCK_WRITES.with(std::cell::Cell::get),
+        THREAD_SCATTER_PAYLOAD_ALLOCS.with(std::cell::Cell::get),
+    )
+}
+
 /// The only payload write for a partition block.
 pub(super) fn write_block<T: Copy>(block: &mut Vec<T>, entries: &[T]) {
     #[cfg(test)]
-    BLOCK_WRITES.fetch_add(entries.len(), Ordering::Relaxed);
+    {
+        BLOCK_WRITES.fetch_add(entries.len(), Ordering::Relaxed);
+        THREAD_BLOCK_WRITES.with(|c| c.set(c.get().saturating_add(entries.len())));
+    }
     block.extend_from_slice(entries);
 }
 
@@ -311,29 +356,92 @@ pub(super) fn append_scatter_burst<T: Copy>(
     completed: &mut Vec<Vec<T>>,
     records: usize,
     mut burst: &[T],
-    budget: Option<&mut IngestBudget<'_>>,
+    mut budget: Option<&mut IngestBudget<'_>>,
 ) -> DataFusionResult<usize> {
+    if burst.is_empty() {
+        return Ok(0);
+    }
     let available = active.capacity() - active.len();
     if burst.len() <= available {
         write_block(active, burst);
         return Ok(0);
     }
-    let blocks = (burst.len() - available).div_ceil(records);
+    let width = size_of::<T>();
+    let block_bytes = records.checked_mul(width).ok_or_else(|| {
+        DataFusionError::ResourcesExhausted("scatter block byte size overflow".to_owned())
+    })?;
+    let remaining = burst.len() - available;
+    let required_blocks = remaining.div_ceil(records);
+    let required_payload = required_blocks.checked_mul(block_bytes).ok_or_else(|| {
+        DataFusionError::ResourcesExhausted("scatter burst byte size overflow".to_owned())
+    })?;
+    let descriptor_slots = required_blocks
+        .checked_add(usize::from(active.capacity() != 0))
+        .ok_or_else(|| {
+            DataFusionError::ResourcesExhausted("scatter descriptor count overflow".to_owned())
+        })?;
     let mut archived = admit_blocks(
         completed,
-        blocks + usize::from(active.capacity() != 0),
-        blocks * records * size_of::<T>(),
-        budget,
+        descriptor_slots,
+        required_payload,
+        budget.as_deref_mut(),
     )?;
-    write_block(active, &burst[..available]);
-    burst = &burst[available..];
-    for chunk in burst.chunks(records) {
-        let prev = std::mem::replace(active, Vec::with_capacity(records));
+    if available > 0 {
+        write_block(active, &burst[..available]);
+        burst = &burst[available..];
+    }
+    while !burst.is_empty() {
+        let needed_blocks = burst.len().div_ceil(records);
+        let slab_blocks = if active.is_empty() {
+            1
+        } else {
+            let base = needed_blocks.min(8);
+            let max_extra = 8 - base;
+            let extra = if max_extra > 0 && block_bytes > 0 {
+                if let Some(b) = budget.as_deref_mut() {
+                    let headroom_blocks = (b.reservation.reserved().saturating_sub(b.accounted)
+                        / block_bytes)
+                        .min(max_extra);
+                    if headroom_blocks > 0 {
+                        let extra_bytes =
+                            headroom_blocks.checked_mul(block_bytes).ok_or_else(|| {
+                                DataFusionError::ResourcesExhausted(
+                                    "scatter headroom byte size overflow".to_owned(),
+                                )
+                            })?;
+                        b.pre_admit(extra_bytes)?;
+                    }
+                    headroom_blocks
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            base + extra
+        };
+        let slab_records = slab_blocks.checked_mul(records).ok_or_else(|| {
+            DataFusionError::ResourcesExhausted("scatter slab capacity overflow".to_owned())
+        })?;
+        #[cfg(test)]
+        let fresh = {
+            let (v, stats) =
+                crate::oracle::fused::test_support::count_thread_allocation_stats(|| {
+                    Vec::with_capacity(slab_records)
+                });
+            THREAD_SCATTER_PAYLOAD_ALLOCS.with(|c| c.set(c.get().saturating_add(stats)));
+            v
+        };
+        #[cfg(not(test))]
+        let fresh = Vec::with_capacity(slab_records);
+        let prev = std::mem::replace(active, fresh);
         if !prev.is_empty() {
-            archived += prev.capacity() * size_of::<T>();
+            archived = archived.saturating_add(prev.capacity().saturating_mul(width));
             completed.push(prev);
         }
-        write_block(active, chunk);
+        let take = burst.len().min(active.capacity());
+        write_block(active, &burst[..take]);
+        burst = &burst[take..];
     }
     Ok(archived)
 }
@@ -601,6 +709,8 @@ pub(super) struct GlobalDictDedupScratch {
     seen: Vec<GlobalDictEntry>,
     /// Remaining insertions guaranteed not to grow `table`.
     headroom: usize,
+    /// Reusable left/right front-coded comparison scratch.
+    cmp_scratch: DictComparisonScratch,
 }
 
 impl GlobalDictDedupScratch {
@@ -620,6 +730,7 @@ impl GlobalDictDedupScratch {
             table,
             seen: Vec::with_capacity(init_cap),
             headroom,
+            cmp_scratch: DictComparisonScratch::new(),
         }
     }
 
@@ -640,13 +751,53 @@ impl GlobalDictDedupScratch {
         )
     }
 
-    /// Probes or inserts `entry`, pre-admitting any table or vector growth via
-    /// `tracked` before mutating state, with an `O(1)` headroom fast path and
-    /// exact byte equality verification via `dicts.eq_ref`.
+    /// Probes `self.table` for `entry` using fallible dictionary equality,
+    /// returning any front-coded resolution error before mutation.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM.
+    /// Propagates front-coded resolution errors from [`DictRegistry::try_eq_ref`].
+    #[inline]
+    fn try_contains(
+        &mut self,
+        entry: GlobalDictEntry,
+        dicts: &DictRegistry,
+    ) -> DataFusionResult<bool> {
+        let h = entry.val_hash;
+        let th = table_hash(h);
+        let seen_ref = &self.seen;
+        let cmp_scratch = &mut self.cmp_scratch;
+        let mut eq_err: Option<DataFusionError> = None;
+        let found = self.table.find(th, |&idx| {
+            if eq_err.is_some() {
+                return false;
+            }
+            let existing = seen_ref[idx as usize];
+            if existing.val_hash != h {
+                return false;
+            }
+            match dicts.try_eq_ref(existing.code_ref, entry.code_ref, cmp_scratch) {
+                Ok(equal) => equal,
+                Err(err) => {
+                    eq_err = Some(err);
+                    false
+                }
+            }
+        });
+        if let Some(err) = eq_err {
+            return Err(err);
+        }
+        Ok(found.is_some())
+    }
+
+    /// Probes or inserts `entry`, pre-admitting any table or vector growth via
+    /// `tracked` before mutating state, with an `O(1)` headroom fast path and
+    /// exact byte equality verification via `dicts.try_eq_ref`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM or propagates
+    /// front-coded resolution errors.
     #[cfg(test)]
     #[inline]
     pub(super) fn try_insert(
@@ -656,42 +807,29 @@ impl GlobalDictDedupScratch {
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<bool> {
+        if self.try_contains(entry, dicts)? {
+            return Ok(false);
+        }
         let h = entry.val_hash;
         let th = table_hash(h);
         if self.headroom > 0 && self.seen.len() < self.seen.capacity() {
             let next_idx = u32::try_from(self.seen.len()).expect("distinct count fits in u32");
             let seen_ref = &self.seen;
-            let (_, inserted) = self.table.get_or_insert_with(
+            let _ = self.table.get_or_insert_with(
                 th,
-                |&idx| {
-                    let existing = seen_ref[idx as usize];
-                    existing.val_hash == h && dicts.eq_ref(existing.code_ref, entry.code_ref)
-                },
+                |_| false,
                 |&idx| table_hash(seen_ref[idx as usize].val_hash),
                 || next_idx,
             );
-            if inserted {
-                self.seen.push(entry);
-                self.headroom -= 1;
-            }
-            return Ok(inserted);
+            self.seen.push(entry);
+            self.headroom -= 1;
+            return Ok(true);
         }
         let table_peak = flat_tag_table_next_growth_peak(&self.table);
         let vec_growth = vec_growth_bytes_for(&self.seen, 1);
         let total_peak = table_peak.saturating_add(vec_growth);
         let mut old_table_bytes = 0usize;
         if total_peak > 0 {
-            let seen_ref = &self.seen;
-            if self
-                .table
-                .find(th, |&idx| {
-                    let existing = seen_ref[idx as usize];
-                    existing.val_hash == h && dicts.eq_ref(existing.code_ref, entry.code_ref)
-                })
-                .is_some()
-            {
-                return Ok(false);
-            }
             old_table_bytes = self.table.allocation_size();
             tracked.try_grow_to(
                 base_bytes
@@ -702,28 +840,28 @@ impl GlobalDictDedupScratch {
 
         let next_idx = u32::try_from(self.seen.len()).expect("distinct count fits in u32");
         let seen_ref = &self.seen;
-        let (_, inserted) = self.table.get_or_insert_with(
+        let _ = self.table.get_or_insert_with(
             th,
-            |&idx| {
-                let existing = seen_ref[idx as usize];
-                existing.val_hash == h && dicts.eq_ref(existing.code_ref, entry.code_ref)
-            },
+            |_| false,
             |&idx| table_hash(seen_ref[idx as usize].val_hash),
             || next_idx,
         );
-        if inserted {
-            self.seen.push(entry);
-            if table_peak > 0 && old_table_bytes > 0 {
-                tracked.sync(base_bytes.saturating_add(self.allocated_bytes()))?;
-            }
-            self.headroom = flat_tag_table_insert_headroom(&self.table);
+        self.seen.push(entry);
+        if table_peak > 0 && old_table_bytes > 0 {
+            tracked.sync(base_bytes.saturating_add(self.allocated_bytes()))?;
         }
-        Ok(inserted)
+        self.headroom = flat_tag_table_insert_headroom(&self.table);
+        Ok(true)
     }
+
     /// Probes or inserts `entry` without exceeding `max_entries`, returning
     /// [`BoundedPairInsert::Duplicate`] if already present (even at capacity)
     /// and [`BoundedPairInsert::Overflow`] before mutation if inserting a new
     /// entry would exceed `max_entries`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates front-coded resolution errors from [`DictRegistry::try_eq_ref`].
     ///
     /// # Panics
     ///
@@ -734,42 +872,26 @@ impl GlobalDictDedupScratch {
         entry: GlobalDictEntry,
         max_entries: usize,
         dicts: &DictRegistry,
-    ) -> BoundedPairInsert {
-        let h = entry.val_hash;
-        let th = table_hash(h);
+    ) -> DataFusionResult<BoundedPairInsert> {
+        if self.try_contains(entry, dicts)? {
+            return Ok(BoundedPairInsert::Duplicate);
+        }
         if self.seen.len() >= max_entries {
-            let seen_ref = &self.seen;
-            if self
-                .table
-                .find(th, |&idx| {
-                    let existing = seen_ref[idx as usize];
-                    existing.val_hash == h && dicts.eq_ref(existing.code_ref, entry.code_ref)
-                })
-                .is_some()
-            {
-                return BoundedPairInsert::Duplicate;
-            }
-            return BoundedPairInsert::Overflow;
+            return Ok(BoundedPairInsert::Overflow);
         }
         debug_assert!(self.headroom > 0 && self.seen.len() < self.seen.capacity());
+        let th = table_hash(entry.val_hash);
         let next_idx = u32::try_from(self.seen.len()).expect("distinct count fits in u32");
         let seen_ref = &self.seen;
-        let (_, inserted) = self.table.get_or_insert_with(
+        let _ = self.table.get_or_insert_with(
             th,
-            |&idx| {
-                let existing = seen_ref[idx as usize];
-                existing.val_hash == h && dicts.eq_ref(existing.code_ref, entry.code_ref)
-            },
+            |_| false,
             |&idx| table_hash(seen_ref[idx as usize].val_hash),
             || next_idx,
         );
-        if inserted {
-            self.seen.push(entry);
-            self.headroom = self.headroom.saturating_sub(1);
-            BoundedPairInsert::Inserted
-        } else {
-            BoundedPairInsert::Duplicate
-        }
+        self.seen.push(entry);
+        self.headroom = self.headroom.saturating_sub(1);
+        Ok(BoundedPairInsert::Inserted)
     }
 }
 
@@ -1053,7 +1175,7 @@ fn fold_global_dict_owner_region_subsplit(
             if !filter.matches(entry.val_hash) {
                 return Ok(std::ops::ControlFlow::Continue(()));
             }
-            match dedup.try_insert_bounded(entry, input.max_entries, input.dicts) {
+            match dedup.try_insert_bounded(entry, input.max_entries, input.dicts)? {
                 BoundedPairInsert::Duplicate | BoundedPairInsert::Inserted => {
                     Ok(std::ops::ControlFlow::Continue(()))
                 }
@@ -1081,7 +1203,7 @@ fn fold_global_dict_owner_region_subsplit(
                 if !filter.matches(entry.val_hash) {
                     continue;
                 }
-                match dedup.try_insert_bounded(entry, input.max_entries, input.dicts) {
+                match dedup.try_insert_bounded(entry, input.max_entries, input.dicts)? {
                     BoundedPairInsert::Duplicate | BoundedPairInsert::Inserted => {}
                     BoundedPairInsert::Overflow => {
                         overflow_hash = Some(entry.val_hash);

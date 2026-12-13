@@ -148,6 +148,7 @@ impl DenseU32Table {
 
     /// Attempts to initialize a [`DenseU32Table`] from `keys`, `aggs`, and an
     /// explicit admitted `grant_bytes` budget without a backing [`MemoryPool`].
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn try_init_with_grant(keys: &[u32], aggs: &[AggKind], grant_bytes: usize) -> Option<Self> {
         Self::try_init_with_grant_and_pool(keys, aggs, grant_bytes, None)
@@ -548,6 +549,7 @@ impl DenseU32Table {
     }
 
     /// Returns the total `COUNT(*)` sum accumulated across all occupied slots.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn count_star_total(&self) -> u64 {
         if self.counts_u32.is_empty() {

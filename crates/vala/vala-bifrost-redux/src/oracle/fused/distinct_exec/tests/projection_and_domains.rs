@@ -301,7 +301,7 @@ fn arrow_fallback_refuses_compressed_expansion_before_execute_arrow() {
         Field::new("v", DataType::Int64, false),
     ]));
     let spec = FusedDistinctSpec {
-        group_col: Some((0, DataType::Utf8)),
+        group_cols: vec![(0, DataType::Utf8)],
         distincts: vec![DistinctColSpec {
             col_idx: 1,
             data_type: DataType::Int64,
@@ -471,7 +471,7 @@ fn arrow_fallback_refuses_skewed_dictionary_expansion_before_execute_arrow() {
         Field::new("v", DataType::Int64, false),
     ]));
     let spec = FusedDistinctSpec {
-        group_col: Some((0, DataType::Utf8)),
+        group_cols: vec![(0, DataType::Utf8)],
         distincts: vec![DistinctColSpec {
             col_idx: 1,
             data_type: DataType::Int64,
@@ -583,7 +583,7 @@ fn q05_global_dict_distinct_exact_across_full_and_unreferenced_slices_with_nulls
         true,
     )]));
     let spec = FusedDistinctSpec {
-        group_col: None,
+        group_cols: Vec::new(),
         distincts: vec![DistinctColSpec {
             col_idx: 0,
             data_type: DataType::Utf8,
@@ -1202,7 +1202,7 @@ async fn section_b_full_dict_domain_cache_refusal_tight_budget_oom_settles_zero(
     let meta = store.head(&path).await.expect("head");
     let pf = PartitionedFile::from(meta);
     let spec = FusedDistinctSpec {
-        group_col: None,
+        group_cols: Vec::new(),
         distincts: vec![DistinctColSpec {
             col_idx: 0,
             data_type: DataType::Utf8,
@@ -1416,7 +1416,7 @@ async fn coalesced_contiguous_byte_ranges_admit_full_dict_domain_single_open() {
 
     let out_schema = Arc::new(Schema::new(vec![Field::new("cnt", DataType::Int64, false)]));
     let distinct_spec = FusedDistinctSpec {
-        group_col: None,
+        group_cols: Vec::new(),
         distincts: vec![DistinctColSpec {
             col_idx: 0,
             val_kind: DistinctValKind::Bytes,
@@ -1597,7 +1597,7 @@ async fn single_multi_morsel_file_consumes_all_seeded_morsels_without_dropping_r
     let vortex_source = Arc::new(VortexSource::new(Arc::clone(&raw_schema).into(), session));
     let out_schema = Arc::new(Schema::new(vec![Field::new("cnt", DataType::Int64, false)]));
     let distinct_spec = FusedDistinctSpec {
-        group_col: None,
+        group_cols: Vec::new(),
         distincts: vec![DistinctColSpec {
             col_idx: 0,
             val_kind: DistinctValKind::I64,
@@ -1794,11 +1794,14 @@ fn resolve_dict_values_backing_preserves_nulls_for_nullable_flat_dict() {
     let backing = resolve_dict_values_backing(
         &values_arr,
         &target_field,
-        0,
-        &mut prepared_aux,
-        &mut scratch_res,
+        &mut super::DictBackingBudget {
+            live_base_bytes: 0,
+            prepared_aux_total: &mut prepared_aux,
+            scratch_res: &mut scratch_res,
+        },
         &mut ctx,
         None,
+        false,
     )
     .expect("resolve nullable dict backing")
     .expect("utf8 dict values must resolve");
@@ -1812,8 +1815,8 @@ fn resolve_dict_values_backing_preserves_nulls_for_nullable_flat_dict() {
             assert_eq!(dict.bytes_at(1), b"alpha");
             assert_eq!(dict.bytes_at(2), b"beta");
         }
-        ResolvedDictBacking::Flat(_) => {
-            panic!("nullable RetainedFlatDict must not select all-valid Flat backing");
+        ResolvedDictBacking::Flat(_) | ResolvedDictBacking::FrontCoded(_) => {
+            panic!("nullable RetainedFlatDict must not select all-valid Flat or FrontCoded backing");
         }
     }
     drop(scratch_res);

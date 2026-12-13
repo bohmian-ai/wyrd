@@ -31,8 +31,8 @@ pub(crate) struct RiderColSpec {
 /// aggregation over Arrow [`RecordBatch`]es.
 #[derive(Debug, Clone)]
 pub(crate) struct FusedDistinctSpec {
-    /// Optional group key column index and logical Arrow data type (`None` = global).
-    pub(crate) group_col: Option<(usize, DataType)>,
+    /// Ordered group key column indices and logical Arrow data types (empty = global).
+    pub(crate) group_cols: Vec<(usize, DataType)>,
     /// Ordered `COUNT(DISTINCT)` column specifications.
     pub(crate) distincts: Vec<DistinctColSpec>,
     /// Ordered ordinary rider specifications.
@@ -49,18 +49,36 @@ pub(super) enum DistinctLayout {
     Integer,
     /// String or binary keys represented by dictionary codes.
     Dictionary,
+    /// Two-column composite group keys backed by compact registry handles.
+    Composite,
     /// Remaining group types stored as general keys.
     General,
 }
 
 impl FusedDistinctSpec {
-    /// Selects a physical layout from the logical group type, including encoded columns.
+    /// Returns the number of grouping columns (`0` for global, `1` for single-key,
+    /// `2` for composite).
+    #[inline]
+    #[must_use]
+    pub(crate) fn group_width(&self) -> usize {
+        self.group_cols.len()
+    }
+
+    /// Returns `true` when this specification is a global (zero-group-column) aggregate.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_global(&self) -> bool {
+        self.group_cols.is_empty()
+    }
+
+    /// Selects a physical layout from the logical group types, including encoded columns.
     pub(super) fn layout(&self) -> DistinctLayout {
-        match &self.group_col {
-            None => DistinctLayout::Global,
-            Some((_, ty)) if is_int64_group_type(ty) => DistinctLayout::Integer,
-            Some((_, ty)) if is_str_group_type(ty) => DistinctLayout::Dictionary,
-            Some(_) => DistinctLayout::General,
+        match self.group_cols.as_slice() {
+            [] => DistinctLayout::Global,
+            [(_, ty)] if is_int64_group_type(ty) => DistinctLayout::Integer,
+            [(_, ty)] if is_str_group_type(ty) => DistinctLayout::Dictionary,
+            [_, _] => DistinctLayout::Composite,
+            _ => DistinctLayout::General,
         }
     }
 
@@ -89,7 +107,7 @@ impl FusedDistinctSpec {
                 })
                 .max()
                 .unwrap_or(size_of::<GlobalDictEntry>()),
-            DistinctLayout::Dictionary => self
+            DistinctLayout::Dictionary | DistinctLayout::Composite => self
                 .distincts
                 .iter()
                 .map(|d| match d.val_kind {

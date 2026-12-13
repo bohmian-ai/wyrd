@@ -35,6 +35,7 @@ pub const REGION_CLASSES: usize = 40 - REGION_MIN_SHIFT as usize;
 /// Lower bound of the final saturating size class (`REGION_MIN << (REGION_CLASSES - 1)`,
 /// `512 GiB`). Class lookup saturates at this final class rather than rejecting
 /// larger sizes.
+#[cfg(any(test, feature = "test-support"))]
 pub const REGION_MAX: usize = REGION_MIN << (REGION_CLASSES - 1);
 
 /// Soft retention cap (`4 GiB`) when the owning memory pool has unset or
@@ -352,6 +353,7 @@ impl RegionDepot {
 
     /// Returns the peak governed pool `reserved()` bytes observed since
     /// construction or the last [`Self::reset_peak_reserved`].
+    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     #[must_use]
     pub fn peak_reserved(&self) -> usize {
@@ -359,6 +361,7 @@ impl RegionDepot {
     }
 
     /// Resets [`Self::peak_reserved`] to the pool's current `reserved()` bytes.
+    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     pub fn reset_peak_reserved(&self) {
         let cur = self.pool.as_ref().map_or(0, |p| p.reserved());
@@ -476,7 +479,7 @@ impl RegionDepot {
     /// [`Self::take`] (`min(ceil_log2(max(min_bytes, REGION_MIN)) - REGION_MIN_SHIFT, REGION_CLASSES - 1)`).
     #[inline]
     #[must_use]
-    pub const fn take_class_of(min_bytes: usize) -> Option<usize> {
+    pub const fn take_class_of(min_bytes: usize) -> usize {
         let needed = if min_bytes < REGION_MIN {
             REGION_MIN
         } else {
@@ -486,25 +489,25 @@ impl RegionDepot {
             Some(pow2) => (pow2.trailing_zeros() - REGION_MIN_SHIFT) as usize,
             None => REGION_CLASSES - 1,
         };
-        Some(if class < REGION_CLASSES {
+        if class < REGION_CLASSES {
             class
         } else {
             REGION_CLASSES - 1
-        })
+        }
     }
 
     /// Computes the saturating floor power-of-two size-class index for
     /// [`Self::put`] (`min(floor_log2(max(cap, REGION_MIN)) - REGION_MIN_SHIFT, REGION_CLASSES - 1)`).
     #[inline]
     #[must_use]
-    pub const fn park_class_of(cap: usize) -> Option<usize> {
+    pub const fn park_class_of(cap: usize) -> usize {
         let clamped = if cap < REGION_MIN { REGION_MIN } else { cap };
         let class = (clamped.ilog2() - REGION_MIN_SHIFT) as usize;
-        Some(if class < REGION_CLASSES {
+        if class < REGION_CLASSES {
             class
         } else {
             REGION_CLASSES - 1
-        })
+        }
     }
 
     /// Computes the floor power-of-two size-class index for [`Self::put_vec`]
@@ -515,7 +518,7 @@ impl RegionDepot {
         if size_of::<T>() == 0 || cap_bytes < REGION_MIN {
             return None;
         }
-        Self::park_class_of(cap_bytes)
+        Some(Self::park_class_of(cap_bytes))
     }
 
     /// Returns `true` when a parked buffer of `cap` bytes is a near-fit for
@@ -546,7 +549,7 @@ impl RegionDepot {
             return None;
         }
         let want = Self::region_bytes(min_bytes);
-        let c = Self::take_class_of(want)?;
+        let c = Self::take_class_of(want);
         let (lo, hi) = (c.saturating_sub(1), (c + 1).min(REGION_CLASSES - 1));
         #[cfg(test)]
         reservation_counters::note_lock_acquire();
@@ -622,6 +625,7 @@ impl RegionDepot {
     /// covering region (`<= 4x` ask) across `c.saturating_sub(1)..=(c + 1)`.
     ///
     /// Returns `None` on miss without allocating.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn take_parked(&self, min_bytes: usize) -> Option<Vec<u8>> {
         let (buf, _) = self.pop_parked_bytes_deferred(min_bytes, true)?;
@@ -633,6 +637,7 @@ impl RegionDepot {
     /// region (`<= 4x` ask) across `c.saturating_sub(1)..=(c + 1)`, or
     /// allocates a fresh page-rounded buffer of [`Self::region_bytes(min_bytes)`]
     /// on miss.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn take(&self, min_bytes: usize) -> Vec<u8> {
         if min_bytes == 0 {
@@ -685,6 +690,7 @@ impl RegionDepot {
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` cannot
     /// admit the backing capacity.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn try_take_admitting(
         &self,
         min_bytes: usize,
@@ -803,9 +809,7 @@ impl RegionDepot {
             self.evictions.fetch_add(1, AtomicOrdering::Relaxed);
             return;
         }
-        let Some(class) = Self::park_class_of(cap) else {
-            return;
-        };
+        let class = Self::park_class_of(cap);
         buf.clear();
         let mut evicted = EvictedBuffers::default();
         #[cfg(test)]
@@ -867,6 +871,7 @@ impl RegionDepot {
 
     /// Evicts every parked entry from this depot, releasing all governed
     /// charges and returning total freed bytes.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn trim(&self) -> usize {
         self.trim_to(0)
     }
@@ -875,6 +880,7 @@ impl RegionDepot {
     /// heap-allocating or incrementing [`Self::trims`] / [`Self::evictions`],
     /// freeing buffers immediately so peak live bytes stay bounded under
     /// concurrent load.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn clear(&self) {
         #[cfg(test)]
         reservation_counters::note_lock_acquire();
@@ -951,7 +957,7 @@ impl RegionDepot {
             return Some((vec, charged));
         }
         let want = Self::region_bytes(min_bytes);
-        let c = Self::take_class_of(want)?;
+        let c = Self::take_class_of(want);
         let (lo, hi) = (c.saturating_sub(1), (c + 1).min(REGION_CLASSES - 1));
         if ParkedAlignedBuf::supports_type::<T>()
             && let Some(ab) = ParkedAlignedBuf::align_bucket(align_of::<T>())
@@ -1290,9 +1296,7 @@ impl RegionDepot {
                 if cap < REGION_MIN {
                     continue;
                 }
-                let Some(class) = Self::park_class_of(cap) else {
-                    continue;
-                };
+                let class = Self::park_class_of(cap);
                 buf.clear();
                 staged.push((class, buf));
             }
@@ -1559,6 +1563,7 @@ impl<'a, T: Send + 'static> PooledVec<'a, T> {
     ///
     /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
     /// `grant` cannot admit the vector's byte capacity.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn try_take_in_grant(
         depot: &'a RegionDepot,
         min_elems: usize,
@@ -2165,6 +2170,7 @@ impl MergePhaseGrant {
 
     /// Returns unspent pre-reserved headroom still available inside this phase
     /// grant (`reserved_bytes.saturating_sub(charged_bytes)`).
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn unspent_bytes(&self) -> usize {
         self.reserved_bytes().saturating_sub(self.charged_bytes())

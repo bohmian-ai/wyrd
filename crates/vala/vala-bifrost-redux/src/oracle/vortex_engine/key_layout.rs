@@ -30,13 +30,14 @@ use arrow::datatypes::{
 use arrow::row::{RowConverter, SortField};
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 use vortex::array::IntoArray as _;
 use vortex::array::arrays::ConstantArray;
 use vortex::arrow::ExecuteArrowExt as _;
 
 use super::german_str::{
-    DictHandle, GermanStr, HashedGermanStr, StrArena, StrOutputDecoder, StrStore, fp128_opt_lo,
-    hash_opt_bytes, mix_u64, mix_u128,
+    DictHandle, GermanStr, HashedGermanStr, StrArena, StrComparisonScratch, StrOutputDecoder,
+    StrStore, fp128_opt_lo, hash_opt_bytes, mix_u64, mix_u128,
 };
 use super::top_k::BorrowedSortVal;
 use super::vector::{
@@ -77,8 +78,20 @@ pub trait GroupKey: Copy + Send + Sync + 'static {
     /// Computes the 64-bit hash of `self` using `store` and `hasher`.
     fn hash_key(self, store: &StrStore<'_>, hasher: &LocalByteHasher) -> u64;
 
-    /// Returns `true` when `self` and `other` represent the same SQL group key.
-    fn eq_key(self, other: Self, store: &StrStore<'_>) -> bool;
+    /// Fallibly returns `true` when `self` and `other` represent the same SQL
+    /// group key, reusing `scratch` across repeated comparisons.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if lazy front-coded
+    /// restart-block scratch reservation is refused, or
+    /// [`DataFusionError::External`] if decoding a front-coded block fails.
+    fn try_eq_key(
+        self,
+        other: Self,
+        store: &StrStore<'_>,
+        scratch: &mut StrComparisonScratch,
+    ) -> DataFusionResult<bool>;
 
     /// Tags any ingest local arena reference inside `self` with `worker_idx`.
     #[must_use]
@@ -137,6 +150,50 @@ pub trait GroupKey: Copy + Send + Sync + 'static {
     }
 }
 
+/// Fallibly probes `table` at `th` for `key` matching `hashes` (when provided)
+/// and [`GroupKey::try_eq_key`], reusing `scratch` across repeated probes and
+/// returning any front-coded resolution error before insertion.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if lazy front-coded
+/// restart-block scratch reservation is refused, or
+/// [`DataFusionError::External`] if decoding a front-coded block fails.
+#[inline]
+pub(crate) fn try_find_group_key<K: GroupKey>(
+    table: &FlatTagTable<u32>,
+    th: u64,
+    key: K,
+    keys: &[K],
+    hashes: Option<(&[u64], u64)>,
+    store: &StrStore<'_>,
+    scratch: &mut StrComparisonScratch,
+) -> DataFusionResult<Option<usize>> {
+    let mut eq_err: Option<DataFusionError> = None;
+    let found = table.find(th, |&slot| {
+        if eq_err.is_some() {
+            return false;
+        }
+        let s = slot as usize;
+        if let Some((hashes_ref, hash)) = hashes
+            && hashes_ref[s] != hash
+        {
+            return false;
+        }
+        match keys[s].try_eq_key(key, store, scratch) {
+            Ok(eq) => eq,
+            Err(err) => {
+                eq_err = Some(err);
+                false
+            }
+        }
+    });
+    if let Some(err) = eq_err {
+        return Err(err);
+    }
+    Ok(found.map(|&slot| slot as usize))
+}
+
 /// Decodes a single [`HashedGermanStr`] to canonical UTF-8 in `arena` when it
 /// references a compressed `OnPair` dictionary entry.
 ///
@@ -173,8 +230,13 @@ impl GroupKey for () {
         0
     }
     #[inline]
-    fn eq_key(self, _other: Self, _store: &StrStore<'_>) -> bool {
-        true
+    fn try_eq_key(
+        self,
+        _other: Self,
+        _store: &StrStore<'_>,
+        _scratch: &mut StrComparisonScratch,
+    ) -> DataFusionResult<bool> {
+        Ok(true)
     }
     #[inline]
     fn tag_arena_id(self, _worker_idx: u16) -> Self {}
@@ -196,8 +258,13 @@ impl GroupKey for u32 {
         mix_u64(u64::from(self))
     }
     #[inline]
-    fn eq_key(self, other: Self, _store: &StrStore<'_>) -> bool {
-        self == other
+    fn try_eq_key(
+        self,
+        other: Self,
+        _store: &StrStore<'_>,
+        _scratch: &mut StrComparisonScratch,
+    ) -> DataFusionResult<bool> {
+        Ok(self == other)
     }
     #[inline]
     fn tag_arena_id(self, _worker_idx: u16) -> Self {
@@ -223,8 +290,13 @@ impl GroupKey for u64 {
         mix_u64(self)
     }
     #[inline]
-    fn eq_key(self, other: Self, _store: &StrStore<'_>) -> bool {
-        self == other
+    fn try_eq_key(
+        self,
+        other: Self,
+        _store: &StrStore<'_>,
+        _scratch: &mut StrComparisonScratch,
+    ) -> DataFusionResult<bool> {
+        Ok(self == other)
     }
     #[inline]
     fn tag_arena_id(self, _worker_idx: u16) -> Self {
@@ -250,8 +322,13 @@ impl GroupKey for u128 {
         mix_u128(self)
     }
     #[inline]
-    fn eq_key(self, other: Self, _store: &StrStore<'_>) -> bool {
-        self == other
+    fn try_eq_key(
+        self,
+        other: Self,
+        _store: &StrStore<'_>,
+        _scratch: &mut StrComparisonScratch,
+    ) -> DataFusionResult<bool> {
+        Ok(self == other)
     }
     #[inline]
     fn tag_arena_id(self, _worker_idx: u16) -> Self {
@@ -295,8 +372,16 @@ impl GroupKey for HashedGermanStr {
         self.hash
     }
     #[inline]
-    fn eq_key(self, other: Self, store: &StrStore<'_>) -> bool {
-        self.hash == other.hash && store.eq(self.str, other.str)
+    fn try_eq_key(
+        self,
+        other: Self,
+        store: &StrStore<'_>,
+        scratch: &mut StrComparisonScratch,
+    ) -> DataFusionResult<bool> {
+        if self.hash != other.hash {
+            return Ok(false);
+        }
+        store.try_eq_with_scratch(self.str, other.str, &mut scratch.left, &mut scratch.right)
     }
     #[inline]
     fn tag_arena_id(self, worker_idx: u16) -> Self {
@@ -395,15 +480,20 @@ impl GroupKey for CompactFixed64StrKey {
     }
 
     #[inline]
-    fn eq_key(self, other: Self, store: &StrStore<'_>) -> bool {
+    fn try_eq_key(
+        self,
+        other: Self,
+        store: &StrStore<'_>,
+        scratch: &mut StrComparisonScratch,
+    ) -> DataFusionResult<bool> {
         if self.fixed != other.fixed || self.str_hash != other.str_hash {
-            return false;
+            return Ok(false);
         }
         if self.str.is_fp128() && other.str.is_fp128() {
-            return self.str.fp128_hi() == other.str.fp128_hi()
-                && self.str.is_fp128_null() == other.str.is_fp128_null();
+            return Ok(self.str.fp128_hi() == other.str.fp128_hi()
+                && self.str.is_fp128_null() == other.str.is_fp128_null());
         }
-        store.eq(self.str, other.str)
+        store.try_eq_with_scratch(self.str, other.str, &mut scratch.left, &mut scratch.right)
     }
 
     #[inline]
@@ -478,15 +568,25 @@ impl GroupKey for (u128, HashedGermanStr) {
         mix_u128(self.0) ^ self.1.hash.rotate_left(17)
     }
     #[inline]
-    fn eq_key(self, other: Self, store: &StrStore<'_>) -> bool {
+    fn try_eq_key(
+        self,
+        other: Self,
+        store: &StrStore<'_>,
+        scratch: &mut StrComparisonScratch,
+    ) -> DataFusionResult<bool> {
         if self.0 != other.0 || self.1.hash != other.1.hash {
-            return false;
+            return Ok(false);
         }
         if self.1.str.is_fp128() && other.1.str.is_fp128() {
-            return self.1.str.fp128_hi() == other.1.str.fp128_hi()
-                && self.1.str.is_fp128_null() == other.1.str.is_fp128_null();
+            return Ok(self.1.str.fp128_hi() == other.1.str.fp128_hi()
+                && self.1.str.is_fp128_null() == other.1.str.is_fp128_null());
         }
-        store.eq(self.1.str, other.1.str)
+        store.try_eq_with_scratch(
+            self.1.str,
+            other.1.str,
+            &mut scratch.left,
+            &mut scratch.right,
+        )
     }
     #[inline]
     fn tag_arena_id(self, worker_idx: u16) -> Self {
@@ -1600,9 +1700,10 @@ pub(crate) fn decode_german_str_array(
     let plain = !matches!(dt, DataType::Utf8View | DataType::BinaryView);
     let mut payload = 0usize;
     let mut scratch = 0usize;
+    let mut fp_scratch = store.resolution_scratch();
     for &key in keys {
         if plain || key.is_compressed_ref() {
-            let len = store.output_len(key)?;
+            let len = store.output_len(key, &mut fp_scratch)?;
             payload = payload.saturating_add(len);
             if key.is_compressed_ref() {
                 scratch = scratch.max(len);

@@ -255,7 +255,67 @@ pub(super) fn fold_partition_into_merge_table<K: MergeGroupKey, V: DistinctValue
     // populated the table. A hot group can still refine by pair hash.
     fold_cfg.filter_by_group_hash = true;
     if collect_values {
-        if table.len() > 0 {
+        if table.is_empty() {
+            // Empty `MergeTable` (no riders): root splits filter by group
+            // hash so every group belongs to strictly ONE worker with zero
+            // destination-bucket copies and per-leaf emission into `table`.
+            let shared_table = Mutex::new((&mut *table, &mut *table_tracked));
+            run_parallel_owner_region_dedup(
+                &chunks,
+                &fold_cfg,
+                &dedup_ctx,
+                LocalGroupValues::<K>::new,
+                |acc, k, v, tr, base_plus_dedup| {
+                    let payload = v.scalar_extra_heap_bytes(arena);
+                    acc.try_add_value(
+                        k,
+                        payload,
+                        || v.to_scalar(arena),
+                        arena,
+                        hasher,
+                        tr,
+                        base_plus_dedup,
+                    )?;
+                    Ok(acc.allocated_bytes())
+                },
+                |local_vals, w_tracked| {
+                    let mut guard = shared_table.lock().map_err(|_| {
+                        DataFusionError::Execution("merge table lock poisoned".to_owned())
+                    })?;
+                    let (tbl, tbl_tracked) = &mut *guard;
+                    for (k, scalars) in local_vals.keys.into_iter().zip(local_vals.values) {
+                        let h = k.hash_key(arena, hasher);
+                        let (slot, inserted) = tbl.try_probe_or_insert(
+                            k,
+                            h,
+                            ctx.rider_kinds,
+                            arena,
+                            hasher,
+                            tbl_tracked,
+                            base_bytes,
+                        )?;
+                        #[cfg(test)]
+                        tbl.record_post_dedup_probe(inserted);
+                        #[cfg(not(test))]
+                        let _ = inserted;
+                        for scalar in scalars {
+                            let payload = scalar.extra_heap_bytes();
+                            tbl.try_add_distinct_value(
+                                slot,
+                                distinct_idx,
+                                (payload, || scalar),
+                                tbl_tracked,
+                                base_bytes,
+                            )?;
+                            if payload > 0 {
+                                w_tracked.shrink_up_to(payload);
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+        } else {
             // Rider-populated `Partial` mode: stream each bounded leaf
             // directly into `MergeTable` (resolving existing rider slots via
             // `find_slot` with 0 post-dedup re-probes and dropping each leaf
@@ -321,68 +381,8 @@ pub(super) fn fold_partition_into_merge_table<K: MergeGroupKey, V: DistinctValue
                     Ok(())
                 },
             )?;
-        } else {
-            // Empty `MergeTable` (no riders): root splits filter by group
-            // hash so every group belongs to strictly ONE worker with zero
-            // destination-bucket copies and per-leaf emission into `table`.
-            let shared_table = Mutex::new((&mut *table, &mut *table_tracked));
-            run_parallel_owner_region_dedup(
-                &chunks,
-                &fold_cfg,
-                &dedup_ctx,
-                LocalGroupValues::<K>::new,
-                |acc, k, v, tr, base_plus_dedup| {
-                    let payload = v.scalar_extra_heap_bytes(arena);
-                    acc.try_add_value(
-                        k,
-                        payload,
-                        || v.to_scalar(arena),
-                        arena,
-                        hasher,
-                        tr,
-                        base_plus_dedup,
-                    )?;
-                    Ok(acc.allocated_bytes())
-                },
-                |local_vals, w_tracked| {
-                    let mut guard = shared_table.lock().map_err(|_| {
-                        DataFusionError::Execution("merge table lock poisoned".to_owned())
-                    })?;
-                    let (tbl, tbl_tracked) = &mut *guard;
-                    for (k, scalars) in local_vals.keys.into_iter().zip(local_vals.values) {
-                        let h = k.hash_key(arena, hasher);
-                        let (slot, inserted) = tbl.try_probe_or_insert(
-                            k,
-                            h,
-                            ctx.rider_kinds,
-                            arena,
-                            hasher,
-                            tbl_tracked,
-                            base_bytes,
-                        )?;
-                        #[cfg(test)]
-                        tbl.record_post_dedup_probe(inserted);
-                        #[cfg(not(test))]
-                        let _ = inserted;
-                        for scalar in scalars {
-                            let payload = scalar.extra_heap_bytes();
-                            tbl.try_add_distinct_value(
-                                slot,
-                                distinct_idx,
-                                (payload, || scalar),
-                                tbl_tracked,
-                                base_bytes,
-                            )?;
-                            if payload > 0 {
-                                w_tracked.shrink_up_to(payload);
-                            }
-                        }
-                    }
-                    Ok(())
-                },
-            )?;
         }
-    } else if table.len() > 0 {
+    } else if !table.is_empty() {
         // Rider-populated `MergeTable`: stream each bounded leaf directly
         // into `MergeTable` (resolving existing rider slots via `find_slot`
         // with 0 post-dedup re-probes and dropping each leaf immediately).

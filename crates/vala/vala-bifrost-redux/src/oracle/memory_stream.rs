@@ -15,11 +15,12 @@ use datafusion::physical_plan::RecordBatchStream;
 use futures_util::Stream;
 
 use datafusion::error::DataFusionError;
-use datafusion::execution::memory_pool::{
-    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
-};
+#[cfg(any(test, feature = "test-support"))]
+use datafusion::execution::memory_pool::MemoryLimit;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 use std::sync::Mutex;
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -979,6 +980,7 @@ pub(crate) mod reservation_counters {
 /// Exact byte-target reclaim step computing the next resident byte ceiling
 /// after shedding up to `step` bytes without falling below `floor` (zero
 /// deferred-shrink threshold, zero heap allocations).
+#[cfg(any(test, feature = "test-support"))]
 #[inline]
 #[must_use]
 pub const fn reclaim_target_bytes(current: usize, floor: usize, step: usize) -> usize {
@@ -991,6 +993,7 @@ pub const fn reclaim_target_bytes(current: usize, floor: usize, step: usize) -> 
 ///
 /// A ceiling of `0` represents an unbounded (`MemoryLimit::Infinite`) pool;
 /// any non-zero ceiling enforces `MemoryLimit::Finite(limit)` via atomic CAS.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default)]
 pub struct GovernedMemoryPool {
     /// Active finite byte ceiling (`0` means unbounded).
@@ -999,6 +1002,7 @@ pub struct GovernedMemoryPool {
     reserved: AtomicUsize,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl GovernedMemoryPool {
     /// Creates a new [`GovernedMemoryPool`] with `limit` (`0` = unbounded).
     #[must_use]
@@ -1053,6 +1057,7 @@ impl GovernedMemoryPool {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl fmt::Display for GovernedMemoryPool {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(
@@ -1064,6 +1069,7 @@ impl fmt::Display for GovernedMemoryPool {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl MemoryPool for GovernedMemoryPool {
     fn name(&self) -> &'static str {
         "GovernedMemoryPool"

@@ -6,9 +6,31 @@ use super::{
 #[cfg(test)]
 use super::{SCALAR_COPIES, mix_u64};
 
+/// Reusable left/right front-coded resolution scratch pair owned once per
+/// worker, owner-fold traversal, or Top-K ranking traversal.
+#[derive(Default)]
+pub(crate) struct DictComparisonScratch {
+    /// Left-hand front-coded entry resolution scratch.
+    pub(super) left: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    /// Right-hand front-coded entry resolution scratch.
+    pub(super) right: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+}
+
+impl DictComparisonScratch {
+    /// Creates an empty comparison scratch without upfront allocation.
+    #[inline]
+    #[must_use]
+    pub(super) const fn new() -> Self {
+        Self {
+            left: None,
+            right: None,
+        }
+    }
+}
+
 /// Compact native distinct value trait eliminating enum tag padding in ingest
 /// and merge buffers.
-pub(crate) trait DistinctValue: Copy + Send + Sync + 'static {
+pub trait DistinctValue: Copy + Send + Sync + 'static {
     /// Zero/placeholder value used to initialize stack SWWC staging slots
     /// using safe Rust.
     const ZERO: Self;
@@ -122,7 +144,7 @@ impl DistinctValue for ArenaStr {
 /// Owned distinct value used for `Partial -> Final` state handoff and Arrow
 /// `ListArray` partial emission.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum DistinctScalar {
+pub enum DistinctScalar {
     /// 32-bit signed integer value.
     I32(i32),
     /// 64-bit signed integer value.
@@ -237,6 +259,37 @@ impl DictCodeRef {
     }
 }
 
+/// One typed component of a two-column composite group key stored in a
+/// worker-local [`RetainedDict::Composite`] table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CompositePart {
+    /// SQL `NULL` in this grouping column.
+    Null,
+    /// Signed 64-bit integer key (`Int32`, `Int64`, etc.).
+    Signed(i64),
+    /// Unsigned 64-bit integer key (`UInt64`, etc.).
+    Unsigned(u64),
+    /// Dictionary- or owned-bytes-backed byte reference (never recursive composite).
+    Bytes(DictCodeRef),
+}
+
+/// Ordered two-component composite group identity paired with its canonical
+/// 64-bit group hash.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CompositeIdentity {
+    /// Ordered grouping column components.
+    pub(super) parts: [CompositePart; 2],
+    /// Canonical 64-bit composite group hash (`combine_pair_hash(h0, h1)`).
+    pub(super) hash: u64,
+}
+
+/// Combines two component hashes into one canonical 64-bit composite group hash.
+#[inline]
+#[must_use]
+pub(super) fn composite_group_hash(left: u64, right: u64) -> u64 {
+    super::combine_pair_hash(left, right)
+}
+
 /// Immutable dictionary handle retained in a query-scoped [`DictRegistry`]
 /// until merge and output batch emission complete.
 pub(super) enum RetainedDict {
@@ -244,6 +297,19 @@ pub(super) enum RetainedDict {
     Flat(RetainedFlatDict),
     /// Shared cached or uncached [`CachedDecodedVarBinView`].
     VarBinView(Arc<CachedDecodedVarBinView>),
+    /// Retained front-coded fingerprint dictionary resolved lazily on demand
+    /// through a caller-owned [`FrontCodedResolveScratch`].
+    FrontCoded(Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>),
+    /// Governed worker-local owned byte backing for non-dictionary fallback
+    /// string/binary composite components.
+    OwnedBytes {
+        /// Byte offsets into `payload` (`len == num_entries + 1` once populated).
+        offsets: Vec<usize>,
+        /// Contiguous owned byte payload for retained fallback groups.
+        payload: Vec<u8>,
+    },
+    /// Worker-local composite group identity table indexed by `DictCodeRef::code`.
+    Composite(Vec<CompositeIdentity>),
 }
 
 impl RetainedDict {
@@ -251,8 +317,9 @@ impl RetainedDict {
     ///
     /// # Panics
     ///
-    /// Panics if `code` is out of bounds for the underlying dictionary (all
-    /// codes are bounds-checked at ingest).
+    /// Panics if `code` is out of bounds, or if called on a composite or
+    /// front-coded dictionary entry (use [`DictRegistry::try_with_bytes`] for
+    /// front-coded entries).
     #[inline]
     fn get_bytes(&self, code: u32) -> &[u8] {
         match self {
@@ -261,28 +328,83 @@ impl RetainedDict {
                 .get_bytes(code)
                 .expect("registered FlatDict code validated at ingest"),
             Self::VarBinView(v) => v.bytes_at(code as usize),
+            Self::OwnedBytes { offsets, payload } => {
+                let idx = code as usize;
+                let start = offsets[idx];
+                let end = offsets[idx + 1];
+                &payload[start..end]
+            }
+            Self::FrontCoded(_) => {
+                panic!("get_bytes called on FrontCoded dict; use try_with_bytes")
+            }
+            Self::Composite(_) => panic!("get_bytes called on Composite identity table"),
         }
     }
 
-    /// Returns the canonical 64-bit hash for `code`, reusing precomputed
-    /// [`RetainedFlatDict::entry_hashes`] in `O(1)` when available.
+    /// Invokes `f` with the exact byte slice for `code`, resolving front-coded
+    /// entries lazily through caller-owned `scratch` without full-dictionary
+    /// expansion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if lazy front-coded resolution fails or
+    /// exceeds the query memory pool.
     #[inline]
-    fn hash_code(&self, code: u32, hasher: &LocalByteHasher) -> u64 {
+    fn try_with_bytes<R>(
+        &self,
+        code: u32,
+        scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> DataFusionResult<R> {
+        match self {
+            Self::FrontCoded(entry) => {
+                let s = scratch.get_or_insert_with(|| entry.resolution_scratch());
+                entry.with_resolved_entry_bytes(code, s, |opt| {
+                    f(opt.expect("registered FrontCoded code validated at ingest"))
+                })
+            }
+            other => Ok(f(other.get_bytes(code))),
+        }
+    }
+
+    /// Fallibly returns the canonical 64-bit hash for `code`, reusing
+    /// precomputed [`RetainedFlatDict::entry_hashes`] in `O(1)` when available
+    /// and resolving front-coded entries lazily through caller-owned `scratch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if lazy front-coded resolution fails or
+    /// exceeds the query memory pool.
+    #[inline]
+    fn try_hash_code(
+        &self,
+        code: u32,
+        hasher: &LocalByteHasher,
+        scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    ) -> DataFusionResult<u64> {
         match self {
             Self::Flat(f) => {
                 if let Some(h) = f
                     .entry_hashes()
                     .and_then(|hs| hs.get(code as usize).copied())
                 {
-                    return h;
+                    return Ok(h);
                 }
-                hasher.hash_bytes(
+                Ok(hasher.hash_bytes(
                     f.flat()
                         .get_bytes(code)
                         .expect("registered FlatDict code validated at ingest"),
-                )
+                ))
             }
-            Self::VarBinView(v) => hasher.hash_bytes(v.bytes_at(code as usize)),
+            Self::VarBinView(v) => Ok(hasher.hash_bytes(v.bytes_at(code as usize))),
+            Self::OwnedBytes { .. } => Ok(hasher.hash_bytes(self.get_bytes(code))),
+            Self::FrontCoded(entry) => {
+                let s = scratch.get_or_insert_with(|| entry.resolution_scratch());
+                entry.with_resolved_entry_bytes(code, s, |opt| {
+                    opt.map_or(NULL_KEY_HASH, |b| hasher.hash_bytes(b))
+                })
+            }
+            Self::Composite(entries) => Ok(entries[code as usize].hash),
         }
     }
 
@@ -306,6 +428,22 @@ impl RetainedDict {
                     v.retained_bytes()
                 }
             }
+            Self::FrontCoded(_) | Self::OwnedBytes { .. } | Self::Composite(_) => 0,
+        }
+    }
+
+    /// Returns dynamic capacity bytes owned directly by this entry.
+    #[inline]
+    fn owned_capacity_bytes(&self) -> usize {
+        match self {
+            Self::Composite(entries) => entries
+                .capacity()
+                .saturating_mul(size_of::<CompositeIdentity>()),
+            Self::OwnedBytes { offsets, payload } => offsets
+                .capacity()
+                .saturating_mul(size_of::<usize>())
+                .saturating_add(payload.capacity()),
+            Self::Flat(_) | Self::VarBinView(_) | Self::FrontCoded(_) => 0,
         }
     }
 
@@ -314,7 +452,7 @@ impl RetainedDict {
     pub(super) fn ptr_eq_flat(&self, flat: &FlatDict) -> bool {
         match self {
             Self::Flat(f) => std::ptr::eq(f.flat(), flat),
-            Self::VarBinView(_) => false,
+            _ => false,
         }
     }
 
@@ -324,7 +462,20 @@ impl RetainedDict {
     pub(super) fn ptr_eq_cached(&self, cached: &Arc<CachedDecodedVarBinView>) -> bool {
         match self {
             Self::VarBinView(v) => Arc::ptr_eq(v, cached),
-            Self::Flat(_) => false,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when this handle points to the exact same
+    /// [`CachedFrontCodedFingerprintsEntry`].
+    #[inline]
+    pub(super) fn ptr_eq_front_coded(
+        &self,
+        entry: &Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+    ) -> bool {
+        match self {
+            Self::FrontCoded(e) => Arc::ptr_eq(e, entry),
+            _ => false,
         }
     }
 }
@@ -554,6 +705,228 @@ impl DictRegistry {
         Ok((self.base_worker << DICT_LOCAL_BITS) | local_idx)
     }
 
+    /// Appends one `handle` into this worker's shard with pre-admitted growth
+    /// and returns its packed `dict_id`.
+    fn push_retained_dict(
+        &mut self,
+        handle: RetainedDict,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<u32> {
+        if self.base_worker > MAX_DICT_WORKER_ID {
+            return Err(DataFusionError::Internal(format!(
+                "worker_id {} exceeds DictRegistry limit {MAX_DICT_WORKER_ID}",
+                self.base_worker
+            )));
+        }
+        let local_len = self.shards.first().map_or(0, Vec::len);
+        let local_idx = u32::try_from(local_len).map_err(|_| {
+            DataFusionError::Internal("dictionary registry index overflow".to_owned())
+        })?;
+        if local_idx > DICT_LOCAL_MASK {
+            return Err(DataFusionError::Internal(format!(
+                "worker registered more than {} dictionaries",
+                DICT_LOCAL_MASK + 1
+            )));
+        }
+        let uncharged = handle.uncharged_bytes();
+        let outer_growth = if self.shards.is_empty() {
+            size_of::<Vec<RetainedDict>>()
+        } else {
+            0
+        };
+        let inner_growth = self
+            .shards
+            .first()
+            .map_or(4 * size_of::<RetainedDict>(), |s| {
+                vec_growth_bytes_for(s, 1)
+            });
+        budget.pre_admit(
+            outer_growth
+                .saturating_add(inner_growth)
+                .saturating_add(uncharged),
+        )?;
+        if self.shards.is_empty() {
+            self.shards.reserve_exact(1);
+            self.shards.push(Vec::with_capacity(4));
+        }
+        self.shards[0].push(handle);
+        self.uncharged_bytes = self.uncharged_bytes.saturating_add(uncharged);
+        Ok((self.base_worker << DICT_LOCAL_BITS) | local_idx)
+    }
+
+    /// Registers a lazily-created worker-local composite identity table and
+    /// returns its packed `dict_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
+    /// [`DataFusionError::Internal`] on registry overflow.
+    pub(super) fn register_composite(
+        &mut self,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<u32> {
+        self.push_retained_dict(RetainedDict::Composite(Vec::new()), budget)
+    }
+
+    /// Registers a lazily-created worker-local owned byte backing for
+    /// non-dictionary fallback composite string components.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
+    /// [`DataFusionError::Internal`] on registry overflow.
+    pub(super) fn register_owned_bytes_dict(
+        &mut self,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<u32> {
+        self.push_retained_dict(
+            RetainedDict::OwnedBytes {
+                offsets: Vec::new(),
+                payload: Vec::new(),
+            },
+            budget,
+        )
+    }
+
+    /// Registers a front-coded fingerprint dictionary in this worker's shard,
+    /// reusing the last handle when identical.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
+    /// [`DataFusionError::Internal`] on registry overflow.
+    pub(super) fn register_front_coded(
+        &mut self,
+        entry: &Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<u32> {
+        if let Some(shard) = self.shards.first()
+            && let Some(last) = shard.last()
+            && last.ptr_eq_front_coded(entry)
+        {
+            let local_idx = u32::try_from(shard.len() - 1).map_err(|_| {
+                DataFusionError::Internal("dictionary registry index overflow".to_owned())
+            })?;
+            return Ok((self.base_worker << DICT_LOCAL_BITS) | local_idx);
+        }
+        self.push_retained_dict(RetainedDict::FrontCoded(Arc::clone(entry)), budget)
+    }
+
+    /// Returns the retained [`CompositeIdentity`] referenced by `key`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key` is `NULL`, out of bounds, or does not reference a
+    /// [`RetainedDict::Composite`] entry.
+    #[inline]
+    #[must_use]
+    pub(super) fn composite(&self, key: DictCodeRef) -> &CompositeIdentity {
+        debug_assert!(!key.is_null(), "composite called on DictCodeRef::NULL");
+        let worker = key.dict_id >> DICT_LOCAL_BITS;
+        let local = (key.dict_id & DICT_LOCAL_MASK) as usize;
+        let shard_idx = worker.saturating_sub(self.base_worker) as usize;
+        match &self.shards[shard_idx][local] {
+            RetainedDict::Composite(entries) => &entries[key.code as usize],
+            _ => panic!("composite called on non-composite DictCodeRef"),
+        }
+    }
+
+    /// Returns `true` when `key` references a [`RetainedDict::Composite`] entry.
+    #[inline]
+    #[must_use]
+    pub(super) fn is_composite(&self, key: DictCodeRef) -> bool {
+        if key.is_null() {
+            return false;
+        }
+        let worker = key.dict_id >> DICT_LOCAL_BITS;
+        let local = (key.dict_id & DICT_LOCAL_MASK) as usize;
+        let shard_idx = worker.saturating_sub(self.base_worker) as usize;
+        matches!(self.shards[shard_idx][local], RetainedDict::Composite(_))
+    }
+
+    /// Estimates additional bytes required to push one [`CompositeIdentity`]
+    /// into `dict_id` without mutating it.
+    #[inline]
+    #[must_use]
+    pub(super) fn composite_growth_bytes_for_one(&self, dict_id: u32) -> usize {
+        let local = (dict_id & DICT_LOCAL_MASK) as usize;
+        match &self.shards[0][local] {
+            RetainedDict::Composite(entries) => vec_growth_bytes_for(entries, 1),
+            _ => 0,
+        }
+    }
+
+    /// Appends `identity` to the worker-local composite table `dict_id` and
+    /// returns its compact [`DictCodeRef`].
+    ///
+    /// The caller owns combined pre-admission of `identity` vector growth
+    /// before invoking this method.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] on code overflow or invalid
+    /// `dict_id`.
+    pub(super) fn try_push_composite(
+        &mut self,
+        dict_id: u32,
+        identity: CompositeIdentity,
+    ) -> DataFusionResult<DictCodeRef> {
+        let local = (dict_id & DICT_LOCAL_MASK) as usize;
+        let RetainedDict::Composite(entries) = &mut self.shards[0][local] else {
+            return Err(DataFusionError::Internal(
+                "expected composite dictionary".to_owned(),
+            ));
+        };
+        let code = u32::try_from(entries.len()).map_err(|_| {
+            DataFusionError::Internal("composite group identity count exceeds u32".to_owned())
+        })?;
+        entries.push(identity);
+        Ok(DictCodeRef::new(dict_id, code))
+    }
+
+    /// Copies fallback `bytes` into the worker-local owned byte backing
+    /// `dict_id`, pre-admitting offset and payload growth through `budget`,
+    /// and returns its compact [`DictCodeRef`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
+    /// [`DataFusionError::Internal`] on code overflow or invalid `dict_id`.
+    pub(super) fn try_register_owned_bytes(
+        &mut self,
+        dict_id: u32,
+        bytes: &[u8],
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<DictCodeRef> {
+        let local = (dict_id & DICT_LOCAL_MASK) as usize;
+        let RetainedDict::OwnedBytes { offsets, payload } = &mut self.shards[0][local] else {
+            return Err(DataFusionError::Internal(
+                "try_register_owned_bytes called on non-OwnedBytes dict_id".to_owned(),
+            ));
+        };
+        let extra_offsets = if offsets.is_empty() { 2 } else { 1 };
+        let code_usize = if offsets.is_empty() {
+            0
+        } else {
+            offsets.len() - 1
+        };
+        let code = u32::try_from(code_usize).map_err(|_| {
+            DataFusionError::Internal("owned fallback string count exceeds u32".to_owned())
+        })?;
+        let off_growth = vec_growth_bytes_for(offsets, extra_offsets);
+        let pay_growth = vec_growth_bytes_for(payload, bytes.len());
+        let total = off_growth.saturating_add(pay_growth);
+        if total > 0 {
+            budget.pre_admit(total)?;
+        }
+        if offsets.is_empty() {
+            offsets.push(0);
+        }
+        payload.extend_from_slice(bytes);
+        offsets.push(payload.len());
+        Ok(DictCodeRef::new(dict_id, code))
+    }
+
     /// Resolves the raw bytes for a non-null [`DictCodeRef`] without copying.
     ///
     /// # Panics
@@ -569,73 +942,221 @@ impl DictRegistry {
         self.shards[shard_idx][local].get_bytes(r.code)
     }
 
-    /// Returns the canonical 64-bit hash for `r` (`NULL_KEY_HASH` for `NULL`),
-    /// reusing precomputed dictionary entry hashes when available.
+    /// Invokes `f` with the exact byte slice for non-null scalar reference `r`,
+    /// resolving front-coded entries lazily through caller-owned `scratch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if lazy front-coded resolution fails or
+    /// exceeds the query memory pool.
     #[inline]
-    #[must_use]
-    pub(crate) fn hash_ref(&self, r: DictCodeRef, hasher: &LocalByteHasher) -> u64 {
+    pub(super) fn try_with_bytes<R>(
+        &self,
+        r: DictCodeRef,
+        scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> DataFusionResult<R> {
+        debug_assert!(!r.is_null(), "try_with_bytes called on DictCodeRef::NULL");
+        let worker = r.dict_id >> DICT_LOCAL_BITS;
+        let local = (r.dict_id & DICT_LOCAL_MASK) as usize;
+        let shard_idx = worker.saturating_sub(self.base_worker) as usize;
+        self.shards[shard_idx][local].try_with_bytes(r.code, scratch, f)
+    }
+
+    /// Fallibly returns the canonical 64-bit hash for `r` (`NULL_KEY_HASH` for
+    /// `NULL`), reusing precomputed dictionary entry hashes and stored
+    /// composite hashes when available and resolving front-coded scalars
+    /// through `scratch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if lazy front-coded resolution fails or
+    /// exceeds the query memory pool.
+    #[inline]
+    pub(crate) fn try_hash_ref(
+        &self,
+        r: DictCodeRef,
+        hasher: &LocalByteHasher,
+        scratch: &mut DictComparisonScratch,
+    ) -> DataFusionResult<u64> {
         if r.is_null() {
-            return NULL_KEY_HASH;
+            return Ok(NULL_KEY_HASH);
         }
         let worker = r.dict_id >> DICT_LOCAL_BITS;
         let local = (r.dict_id & DICT_LOCAL_MASK) as usize;
         let shard_idx = worker.saturating_sub(self.base_worker) as usize;
-        self.shards[shard_idx][local].hash_code(r.code, hasher)
+        self.shards[shard_idx][local].try_hash_code(r.code, hasher, &mut scratch.left)
     }
 
-    /// Returns `true` when `a` and `b` represent the same SQL value (treating
-    /// `NULL == NULL` for grouping), resolving bytes only on cross-dictionary
-    /// or distinct-code comparisons.
+    /// Fallibly compares two [`CompositePart`] values for exact SQL grouping
+    /// equality using reusable [`DictComparisonScratch`] buffers for any
+    /// front-coded byte references.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if lazy front-coded resolution fails or
+    /// exceeds the query memory pool.
     #[inline]
-    #[must_use]
-    pub(crate) fn eq_ref(&self, a: DictCodeRef, b: DictCodeRef) -> bool {
+    pub(super) fn try_composite_part_eq(
+        &self,
+        left: CompositePart,
+        right: CompositePart,
+        scratch: &mut DictComparisonScratch,
+    ) -> DataFusionResult<bool> {
+        match (left, right) {
+            (CompositePart::Null, CompositePart::Null) => Ok(true),
+            (CompositePart::Signed(a), CompositePart::Signed(b)) => Ok(a == b),
+            (CompositePart::Unsigned(a), CompositePart::Unsigned(b)) => Ok(a == b),
+            (CompositePart::Bytes(a), CompositePart::Bytes(b)) => self.try_eq_ref(a, b, scratch),
+            _ => Ok(false),
+        }
+    }
+
+    /// Fallibly compares two [`DictCodeRef`] values (scalar or composite) for
+    /// exact SQL grouping equality, resolving front-coded byte collisions via
+    /// caller-owned [`DictComparisonScratch`] buffers without full-dictionary
+    /// string conversion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if lazy front-coded resolution fails or
+    /// exceeds the query memory pool.
+    #[inline]
+    pub(super) fn try_eq_ref(
+        &self,
+        a: DictCodeRef,
+        b: DictCodeRef,
+        scratch: &mut DictComparisonScratch,
+    ) -> DataFusionResult<bool> {
         if a == b {
-            return true;
+            return Ok(true);
         }
         if a.is_null() || b.is_null() {
-            return false;
+            return Ok(false);
         }
-        self.get_bytes(a) == self.get_bytes(b)
+        if self.is_composite(a) {
+            let ca = self.composite(a);
+            let cb = self.composite(b);
+            if ca.hash != cb.hash {
+                return Ok(false);
+            }
+            if !self.try_composite_part_eq(ca.parts[0], cb.parts[0], scratch)? {
+                return Ok(false);
+            }
+            return self.try_composite_part_eq(ca.parts[1], cb.parts[1], scratch);
+        }
+        let DictComparisonScratch { left, right } = scratch;
+        self.try_with_bytes(a, left, |ab| self.try_with_bytes(b, right, |bb| ab == bb))?
     }
 
-    /// Orders `a` against `b` using SQL `(descending, nulls_first)` semantics.
+    /// Fallibly orders two [`CompositePart`] values according to
+    /// `(descending, nulls_first)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if lazy front-coded resolution fails or
+    /// exceeds the query memory pool.
     #[inline]
-    #[must_use]
-    pub(crate) fn cmp_ref(
+    fn try_cmp_composite_part(
+        &self,
+        a: CompositePart,
+        b: CompositePart,
+        descending: bool,
+        nulls_first: bool,
+        scratch: &mut DictComparisonScratch,
+    ) -> DataFusionResult<std::cmp::Ordering> {
+        match (a, b) {
+            (CompositePart::Null, CompositePart::Null) => Ok(std::cmp::Ordering::Equal),
+            (CompositePart::Null, _) => Ok(if nulls_first {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            }),
+            (_, CompositePart::Null) => Ok(if nulls_first {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            }),
+            (CompositePart::Signed(x), CompositePart::Signed(y)) => {
+                let ord = x.cmp(&y);
+                Ok(if descending { ord.reverse() } else { ord })
+            }
+            (CompositePart::Unsigned(x), CompositePart::Unsigned(y)) => {
+                let ord = x.cmp(&y);
+                Ok(if descending { ord.reverse() } else { ord })
+            }
+            (CompositePart::Bytes(x), CompositePart::Bytes(y)) => {
+                self.try_cmp_ref(x, y, descending, nulls_first, scratch)
+            }
+            _ => Ok(std::cmp::Ordering::Equal),
+        }
+    }
+
+    /// Fallibly orders `a` against `b` using SQL `(descending, nulls_first)`
+    /// semantics, resolving front-coded entries lazily through `scratch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if lazy front-coded resolution fails or
+    /// exceeds the query memory pool.
+    #[inline]
+    pub(super) fn try_cmp_ref(
         &self,
         a: DictCodeRef,
         b: DictCodeRef,
         descending: bool,
         nulls_first: bool,
-    ) -> std::cmp::Ordering {
+        scratch: &mut DictComparisonScratch,
+    ) -> DataFusionResult<std::cmp::Ordering> {
         match (a.is_null(), b.is_null()) {
-            (true, true) => std::cmp::Ordering::Equal,
-            (true, false) => {
-                if nulls_first {
-                    std::cmp::Ordering::Less
-                } else {
-                    std::cmp::Ordering::Greater
-                }
-            }
-            (false, true) => {
-                if nulls_first {
-                    std::cmp::Ordering::Greater
-                } else {
-                    std::cmp::Ordering::Less
-                }
-            }
+            (true, true) => Ok(std::cmp::Ordering::Equal),
+            (true, false) => Ok(if nulls_first {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            }),
+            (false, true) => Ok(if nulls_first {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            }),
             (false, false) => {
                 if a == b {
-                    return std::cmp::Ordering::Equal;
+                    return Ok(std::cmp::Ordering::Equal);
                 }
-                let ord = self.get_bytes(a).cmp(self.get_bytes(b));
-                if descending { ord.reverse() } else { ord }
+                if self.is_composite(a) {
+                    let ca = self.composite(a);
+                    let cb = self.composite(b);
+                    let first = self.try_cmp_composite_part(
+                        ca.parts[0],
+                        cb.parts[0],
+                        descending,
+                        nulls_first,
+                        scratch,
+                    )?;
+                    if first != std::cmp::Ordering::Equal {
+                        return Ok(first);
+                    }
+                    return self.try_cmp_composite_part(
+                        ca.parts[1],
+                        cb.parts[1],
+                        descending,
+                        nulls_first,
+                        scratch,
+                    );
+                }
+                let DictComparisonScratch { left, right } = scratch;
+                let ord = self.try_with_bytes(a, left, |ab| {
+                    self.try_with_bytes(b, right, |bb| ab.cmp(bb))
+                })??;
+                Ok(if descending { ord.reverse() } else { ord })
             }
         }
     }
 
     /// Estimates heap bytes governed by the query memory pool for this
-    /// registry (handle spines plus uncharged dictionary payload bytes).
+    /// registry (handle spines, composite/owned backing capacities, plus
+    /// uncharged dictionary payload bytes).
     #[inline]
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
@@ -646,7 +1167,15 @@ impl DictRegistry {
         let inner: usize = self
             .shards
             .iter()
-            .map(|s| s.capacity().saturating_mul(size_of::<RetainedDict>()))
+            .map(|s| {
+                s.capacity()
+                    .saturating_mul(size_of::<RetainedDict>())
+                    .saturating_add(
+                        s.iter()
+                            .map(RetainedDict::owned_capacity_bytes)
+                            .sum::<usize>(),
+                    )
+            })
             .sum();
         outer
             .saturating_add(inner)

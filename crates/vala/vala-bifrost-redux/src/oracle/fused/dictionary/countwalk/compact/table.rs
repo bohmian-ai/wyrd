@@ -12,10 +12,16 @@ use super::{
     record_front_coded_restart_metric,
 };
 
+impl Default for CompactHashBucketTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CompactHashBucketTable {
     /// Creates an empty hash-bucket table with zero initial allocation.
     #[must_use]
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             slots: Vec::new(),
             occupied: 0,
@@ -51,7 +57,7 @@ impl CompactHashBucketTable {
     /// for `expected_unique_keys`, returning `None` on `usize` overflow.
     #[inline]
     #[must_use]
-    pub(crate) fn bounded_capacity_for_keys(expected_unique_keys: usize) -> Option<usize> {
+    pub fn bounded_capacity_for_keys(expected_unique_keys: usize) -> Option<usize> {
         if expected_unique_keys == 0 {
             return Some(0);
         }
@@ -75,7 +81,7 @@ impl CompactHashBucketTable {
     /// Returns [`DataFusionError::ResourcesExhausted`] if capacity computation
     /// overflows `usize`, `reservation` rejects the requested bytes, or
     /// fallible allocation fails.
-    pub(crate) fn reserve_bounded(
+    pub fn reserve_bounded(
         &mut self,
         expected_unique_keys: usize,
         reservation: &mut FusedReservation,
@@ -428,7 +434,7 @@ impl CompactHashBucketTable {
     /// Returns exact heap bytes currently allocated by [`Self::slots`].
     #[inline]
     #[must_use]
-    pub(crate) fn allocated_bytes(&self) -> usize {
+    pub fn allocated_bytes(&self) -> usize {
         self.slots
             .capacity()
             .saturating_mul(size_of::<CompactHashBucket>())

@@ -1229,7 +1229,7 @@ async fn lazy_onpair_minmax_compacted_preagg_parity() {
     for part_flushed in finished.flushed {
         for chunk in part_flushed {
             for (gi, hk) in chunk.keys.iter().enumerate() {
-                let k_str = store.with_bytes(hk.str, |opt| {
+                let k_str = store.resolve_resident_bytes(hk.str, |opt| {
                     opt.map(|b| std::str::from_utf8(b).expect("utf8").to_owned())
                 });
                 let base = gi * aggs.len();
@@ -1242,10 +1242,10 @@ async fn lazy_onpair_minmax_compacted_preagg_parity() {
                     chunk.accs[base + 2].lo,
                     chunk.accs[base + 2].hi,
                 );
-                let min_s = store.with_bytes(min_gs, |opt| {
+                let min_s = store.resolve_resident_bytes(min_gs, |opt| {
                     opt.map(|b| std::str::from_utf8(b).expect("utf8").to_owned())
                 });
-                let max_s = store.with_bytes(max_gs, |opt| {
+                let max_s = store.resolve_resident_bytes(max_gs, |opt| {
                     opt.map(|b| std::str::from_utf8(b).expect("utf8").to_owned())
                 });
                 actual.insert(k_str, (cnt, min_s, max_s));
@@ -1527,10 +1527,10 @@ async fn fused_compaction_abort_and_non_preagg_compacted_consumers_parity() {
         } else {
             Some(format!("site-{:02}.example.org", (code as usize) % 8))
         };
-        let got_seg = store.with_bytes(resolved[r].0, |b| {
+        let got_seg = store.resolve_resident_bytes(resolved[r].0, |b| {
             b.map(|s| std::str::from_utf8(s).expect("utf8").to_owned())
         });
-        let got_row = store.with_bytes(row_strs[r].0, |b| {
+        let got_row = store.resolve_resident_bytes(row_strs[r].0, |b| {
             b.map(|s| std::str::from_utf8(s).expect("utf8").to_owned())
         });
         let got_arrow = (!arrow_utf8.is_null(r)).then(|| arrow_utf8.value(r).to_owned());
@@ -1946,7 +1946,7 @@ pub(super) fn mixed_dictionary_counts(
         for fp in part {
             for (i, k) in fp.keys.iter().enumerate() {
                 assert!(!k.str.is_compressed_ref(), "flushed key must be redecoded");
-                let s = final_store.with_bytes(k.str, |opt| {
+                let s = final_store.resolve_resident_bytes(k.str, |opt| {
                     std::str::from_utf8(opt.expect("non-null"))
                         .expect("utf8")
                         .to_owned()
@@ -1962,7 +1962,7 @@ pub(super) fn mixed_dictionary_counts(
                     !k.str.is_compressed_ref(),
                     "scattered key must be redecoded"
                 );
-                let s = final_store.with_bytes(k.str, |opt| {
+                let s = final_store.resolve_resident_bytes(k.str, |opt| {
                     std::str::from_utf8(opt.expect("non-null"))
                         .expect("utf8")
                         .to_owned()

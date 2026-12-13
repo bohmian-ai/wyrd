@@ -972,7 +972,7 @@ pub(super) enum DistinctStreamSet {
     /// compact 8-byte [`DictCodeRef`] with zero [`ByteArena`] group-key copies.
     GroupedDict {
         /// Compact per-worker group table keyed by [`DictCodeRef`].
-        groups: DictWorkerGroupTable,
+        groups: Box<DictWorkerGroupTable>,
         /// Isolated grouped distinct streams keyed by [`DictCodeRef`].
         streams: Vec<TypedDictDistinctStream>,
     },

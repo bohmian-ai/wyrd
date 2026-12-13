@@ -104,7 +104,8 @@ use vortex::session::VortexSession;
 use vortex_datafusion::{CachedVortexMetadata, VortexAccessPlan, VortexSource};
 
 use super::memory::{
-    CancelOnDropGuard, FusedReservation, RetainedBatchStream, abort_and_drain_join_set,
+    CancelOnDropGuard, FusedReservation, RetainedBatchStream, RetainedBatches,
+    abort_and_drain_join_set,
 };
 use super::work_diagnostics_enabled;
 use crate::oracle::profile::{
@@ -126,7 +127,7 @@ use crate::storage::file_cache::{
 use crate::storage::{CachedDecodedVarBinView, DecodedOnPairCache};
 
 /// Maximum `skip + fetch` eligible for 2-phase late-materialization [`VortexTopKScanExec`].
-pub(crate) const MAX_TOP_K_SCAN_FETCH: usize = 10_000;
+pub const MAX_TOP_K_SCAN_FETCH: usize = 10_000;
 
 /// Pinned DataFusion `MetricValue::Count` name for exact payload rows gathered
 /// in Phase 2 (`Selection::IncludeByIndex`) when work diagnostics are enabled.
@@ -786,7 +787,7 @@ impl VortexTopKScanExec {
         context: Arc<TaskContext>,
         metrics: ExecutionPlanMetricsSet,
         #[cfg(test)] phase2_started: Arc<AtomicBool>,
-    ) -> DataFusionResult<(RecordBatch, Option<FusedReservation>)> {
+    ) -> DataFusionResult<RetainedBatches> {
         let diag_enabled = work_diagnostics_enabled();
         let payload_rows_metric = diag_enabled
             .then(|| MetricBuilder::new(&metrics).counter(TOPK_PAYLOAD_ROWS_GATHERED_METRIC, 0));
@@ -812,10 +813,7 @@ impl VortexTopKScanExec {
 
         // `LIMIT 0`: zero files opened, zero payload rows gathered.
         if spec.fetch == 0 {
-            return Ok((
-                RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
-                None,
-            ));
+            return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
         }
 
         let pool = context.memory_pool();
@@ -857,10 +855,7 @@ impl VortexTopKScanExec {
         let (total_raw_files, raw_sched_bytes) =
             estimate_raw_schedule_bytes(&spec.file_scan_config);
         if total_raw_files == 0 {
-            return Ok((
-                RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
-                None,
-            ));
+            return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
         }
         let mut sched_res = FusedReservation::new("VortexTopKScanExec[morsel_schedule]", pool);
         sched_res.sync_exact(raw_sched_bytes)?;
@@ -906,10 +901,7 @@ impl VortexTopKScanExec {
         }
 
         if raw_morsels.is_empty() {
-            return Ok((
-                RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
-                None,
-            ));
+            return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
         }
 
         // Option-A ZoneWalk: when the leading sort column has a known Iceberg
@@ -1175,10 +1167,7 @@ impl VortexTopKScanExec {
         }
 
         if scheduled_morsels.is_empty() {
-            return Ok((
-                RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
-                None,
-            ));
+            return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
         }
 
         let enable_cross_worker = target_partitions > 1 && spec.phase1_source.predicate().is_some();
@@ -1281,13 +1270,9 @@ impl VortexTopKScanExec {
             .await?;
             total_granules_claimed = total_granules_claimed.saturating_add(1);
             merge_worker_entries_into_global_heap(
-                startup_entries,
-                startup_bytes,
-                startup_res,
+                (startup_entries, startup_bytes, startup_res),
                 heap_limit,
-                &mut global_heap,
-                &mut global_bytes,
-                &mut global_res,
+                (&mut global_heap, &mut global_bytes, &mut global_res),
                 &shared_bound,
             )?;
 
@@ -1403,13 +1388,9 @@ impl VortexTopKScanExec {
                             DataFusionError::Execution(format!("top-k worker join error: {e}"))
                         })??;
                     merge_worker_entries_into_global_heap(
-                        worker_entries,
-                        worker_heap_bytes,
-                        worker_res,
+                        (worker_entries, worker_heap_bytes, worker_res),
                         heap_limit,
-                        &mut global_heap,
-                        &mut global_bytes,
-                        &mut global_res,
+                        (&mut global_heap, &mut global_bytes, &mut global_res),
                         &shared_bound,
                     )?;
                 }
@@ -1458,17 +1439,11 @@ impl VortexTopKScanExec {
         global_res.sync_exact(winners_total)?;
 
         if all_winners.len() <= spec.skip {
-            return Ok((
-                RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
-                None,
-            ));
+            return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
         }
         let winners = &all_winners[spec.skip..];
         if winners.is_empty() {
-            return Ok((
-                RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
-                None,
-            ));
+            return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
         }
 
         // Skip Phase 2 when projected_cols ⊆ sort_cols!
@@ -1477,14 +1452,11 @@ impl VortexTopKScanExec {
             drop(opened_file_flags);
             drop(unique_files);
             drop(sched_res);
-            let mut emit_res = FusedReservation::new("VortexTopKScanExec[direct_emit]", pool);
-            let est_bytes = estimate_direct_emit_bytes(winners, direct_map, &spec.output_schema);
-            emit_res.sync_exact(est_bytes)?;
-            let batch = emit_direct_from_winners(winners, direct_map, &spec.output_schema)?;
-            emit_res.sync_exact(batch.get_array_memory_size())?;
+            let retained =
+                emit_direct_winners_in_batches(winners, direct_map, &spec.output_schema, pool)?;
             drop(all_winners);
             drop(global_res);
-            return Ok((batch, Some(emit_res)));
+            return Ok(retained);
         }
 
         // Phase 2: pre-admit and sort winning `(file_idx, row_idx, rank_pos)`
@@ -2005,8 +1977,10 @@ impl VortexTopKScanExec {
         }
 
         // Fast path: when all winners came from a single batch already in exact
-        // output rank order, avoid `interleave_record_batch` copy and 2x peak memory.
+        // output rank order within one drain batch, avoid `interleave_record_batch`
+        // copy and 2x peak memory.
         let single_identity = fetched_batches.len() == 1
+            && interleave_idx.len() <= TOP_K_DRAIN_BATCH_ROWS
             && interleave_idx
                 .iter()
                 .enumerate()
@@ -2029,45 +2003,25 @@ impl VortexTopKScanExec {
                 drop(worker_reservations);
                 drop(phase2_res);
                 out_res.sync_exact(result.get_array_memory_size())?;
-                return Ok((result, Some(out_res)));
+                return Ok(RetainedBatches::single(result, out_res));
             }
             phase2_res.sync_exact(result.get_array_memory_size())?;
-            return Ok((result, Some(phase2_res)));
+            return Ok(RetainedBatches::single(result, phase2_res));
         }
 
         // Pre-charge peak memory for `batch_refs` and interleaved output
         // alongside `fetched_batches` (whose bytes are held in `phase2_res`
         // for `gather_concurrency == 1` or in `worker_reservations` for
-        // `gather_concurrency > 1`).
-        let total_fetched_bytes: usize = fetched_batches
-            .iter()
-            .map(RecordBatch::get_array_memory_size)
-            .sum();
-        let batch_refs_bytes = fetched_batches
-            .len()
-            .saturating_mul(size_of::<&RecordBatch>());
-        phase2_res.sync_exact(
-            retained_bytes
-                .saturating_add(total_fetched_bytes)
-                .saturating_add(batch_refs_bytes),
-        )?;
-        let batch_refs: Vec<&RecordBatch> = fetched_batches.iter().collect();
-        let interleaved = interleave_record_batch(&batch_refs, &interleave_idx)?;
-        drop(fetched_batches);
-        drop(worker_reservations);
-        drop(interleave_idx);
-        let result = if let Some(remap) = &spec.phase2_col_remap {
-            let cols: Vec<ArrayRef> = remap
-                .iter()
-                .map(|&idx| Arc::clone(interleaved.column(idx)))
-                .collect();
-            RecordBatch::try_new(Arc::clone(&spec.output_schema), cols)
-                .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?
-        } else {
-            interleaved
-        };
-        phase2_res.sync_exact(result.get_array_memory_size())?;
-        Ok((result, Some(phase2_res)))
+        // `gather_concurrency > 1`), emitting `<= TOP_K_DRAIN_BATCH_ROWS` chunks.
+        interleave_phase2_in_batches(
+            fetched_batches,
+            worker_reservations,
+            interleave_idx,
+            spec.phase2_col_remap.as_deref(),
+            &spec.output_schema,
+            retained_bytes,
+            phase2_res,
+        )
     }
 }
 
@@ -2210,9 +2164,7 @@ impl ExecutionPlan for VortexTopKScanExec {
             )
             .await
         };
-        Ok(Box::pin(RetainedBatchStream::from_single_optional(
-            schema, fut,
-        )))
+        Ok(Box::pin(RetainedBatchStream::new(schema, fut)))
     }
 }
 

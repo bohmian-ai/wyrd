@@ -1,10 +1,480 @@
 use super::{
-    ArenaStr, BoundedStringInterner, ByteArena, DataFusionError, DataFusionResult, DictCodeCache,
-    DictCodeRef, DictDistinctSwwcStage, DictGroupCodeCache, DictRegistry, DictTileRef,
+    ArenaStr, BorrowedCompositePart, BoundedStringInterner, ByteArena, CompositeInternState,
+    CompositePart, DataFusionError, DataFusionResult, DataType, DictCodeCache, DictCodeRef,
+    DictComparisonScratch, DictDistinctSwwcStage, DictGroupCodeCache, DictRegistry, DictTileRef,
     DictWorkerGroupTable, DistinctSwwcStage, FusedDistinctSpec, FusedGroupKey, IngestBudget,
-    LocalByteHasher, NULL_KEY_HASH, TileColumn, TileValidity, TypedDictDistinctStream,
-    TypedDistinctStream, WorkerGroupTable, mix_u64, tile_validity_is_valid,
+    LocalByteHasher, NULL_KEY_HASH, PrimitiveTile, TileColumn, TileValidity,
+    TypedDictDistinctStream, TypedDistinctStream, WorkerGroupTable, composite_group_hash, mix_u64,
+    tile_validity_is_valid,
 };
+
+/// Pre-bound column extractor for one grouping column of a two-column
+/// composite key.
+enum BoundCompositeCol<'a> {
+    /// Signed integer column (`Int8`/`Int16`/`Int32`/`Int64`).
+    Signed(&'a TileColumn<'a>),
+    /// Unsigned integer column (`UInt8`/`UInt16`/`UInt32`/`UInt64`).
+    Unsigned(&'a TileColumn<'a>),
+    /// Dictionary-encoded byte column with `u32` codes.
+    DictU32 {
+        /// Registered dictionary id in `DictRegistry`.
+        dict_id: u32,
+        /// Borrowed dictionary reference for validity and hash lookup.
+        dict_ref: DictTileRef<'a>,
+        /// Code tile.
+        codes: &'a PrimitiveTile<'a, u32>,
+    },
+    /// Dictionary-encoded byte column with `u16` codes.
+    DictU16 {
+        /// Registered dictionary id in `DictRegistry`.
+        dict_id: u32,
+        /// Borrowed dictionary reference for validity and hash lookup.
+        dict_ref: DictTileRef<'a>,
+        /// Code tile.
+        codes: &'a PrimitiveTile<'a, u16>,
+    },
+    /// Dictionary-encoded byte column with `u8` codes.
+    DictU8 {
+        /// Registered dictionary id in `DictRegistry`.
+        dict_id: u32,
+        /// Borrowed dictionary reference for validity and hash lookup.
+        dict_ref: DictTileRef<'a>,
+        /// Code tile.
+        codes: &'a PrimitiveTile<'a, u8>,
+    },
+    /// Non-dictionary Arrow fallback byte column.
+    FallbackBytes(&'a TileColumn<'a>),
+}
+
+impl<'a> BoundCompositeCol<'a> {
+    /// Binds one grouping column once per tile before the row loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if registering the
+    /// column dictionary exceeds `budget`, or [`DataFusionError::Internal`] on
+    /// unsupported column layouts.
+    fn bind(
+        col: &'a TileColumn<'a>,
+        dt: &DataType,
+        cache: &mut DictGroupCodeCache,
+        registry: &mut DictRegistry,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<Self> {
+        let logical = match dt {
+            DataType::Dictionary(_, val_dt) => val_dt.as_ref(),
+            other => other,
+        };
+        match logical {
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
+                Ok(Self::Signed(col))
+            }
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+                Ok(Self::Unsigned(col))
+            }
+            _ => match col {
+                TileColumn::DictFlatU32 { dict, codes } => {
+                    let dict_ref = DictTileRef::Flat(dict);
+                    let dict_id = cache.try_bind_ref(dict_ref, registry, false, budget)?;
+                    Ok(Self::DictU32 {
+                        dict_id,
+                        dict_ref,
+                        codes,
+                    })
+                }
+                TileColumn::DictFlatU16 { dict, codes } => {
+                    let dict_ref = DictTileRef::Flat(dict);
+                    let dict_id = cache.try_bind_ref(dict_ref, registry, false, budget)?;
+                    Ok(Self::DictU16 {
+                        dict_id,
+                        dict_ref,
+                        codes,
+                    })
+                }
+                TileColumn::DictFlatU8 { dict, codes } => {
+                    let dict_ref = DictTileRef::Flat(dict);
+                    let dict_id = cache.try_bind_ref(dict_ref, registry, false, budget)?;
+                    Ok(Self::DictU8 {
+                        dict_id,
+                        dict_ref,
+                        codes,
+                    })
+                }
+                TileColumn::DictVarBinViewU32 {
+                    dict,
+                    validity,
+                    entry_hashes,
+                    codes,
+                } => {
+                    let dict_ref = DictTileRef::VarBinView {
+                        dict,
+                        validity,
+                        entry_hashes: *entry_hashes,
+                    };
+                    let dict_id = cache.try_bind_ref(dict_ref, registry, false, budget)?;
+                    Ok(Self::DictU32 {
+                        dict_id,
+                        dict_ref,
+                        codes,
+                    })
+                }
+                TileColumn::DictVarBinViewU16 {
+                    dict,
+                    validity,
+                    entry_hashes,
+                    codes,
+                } => {
+                    let dict_ref = DictTileRef::VarBinView {
+                        dict,
+                        validity,
+                        entry_hashes: *entry_hashes,
+                    };
+                    let dict_id = cache.try_bind_ref(dict_ref, registry, false, budget)?;
+                    Ok(Self::DictU16 {
+                        dict_id,
+                        dict_ref,
+                        codes,
+                    })
+                }
+                TileColumn::DictVarBinViewU8 {
+                    dict,
+                    validity,
+                    entry_hashes,
+                    codes,
+                } => {
+                    let dict_ref = DictTileRef::VarBinView {
+                        dict,
+                        validity,
+                        entry_hashes: *entry_hashes,
+                    };
+                    let dict_id = cache.try_bind_ref(dict_ref, registry, false, budget)?;
+                    Ok(Self::DictU8 {
+                        dict_id,
+                        dict_ref,
+                        codes,
+                    })
+                }
+                TileColumn::DictFrontCodedU32 { dict, codes } => {
+                    let dict_ref = DictTileRef::FrontCoded(dict);
+                    let dict_id = cache.try_bind_ref(dict_ref, registry, false, budget)?;
+                    Ok(Self::DictU32 {
+                        dict_id,
+                        dict_ref,
+                        codes,
+                    })
+                }
+                TileColumn::DictFrontCodedU16 { dict, codes } => {
+                    let dict_ref = DictTileRef::FrontCoded(dict);
+                    let dict_id = cache.try_bind_ref(dict_ref, registry, false, budget)?;
+                    Ok(Self::DictU16 {
+                        dict_id,
+                        dict_ref,
+                        codes,
+                    })
+                }
+                TileColumn::DictFrontCodedU8 { dict, codes } => {
+                    let dict_ref = DictTileRef::FrontCoded(dict);
+                    let dict_id = cache.try_bind_ref(dict_ref, registry, false, budget)?;
+                    Ok(Self::DictU8 {
+                        dict_id,
+                        dict_ref,
+                        codes,
+                    })
+                }
+                _ => Ok(Self::FallbackBytes(col)),
+            },
+        }
+    }
+
+    /// Returns `true` when this column is backed by lazy front-coded fingerprints.
+    #[cfg(test)]
+    #[inline]
+    fn is_front_coded(&self) -> bool {
+        matches!(
+            self,
+            Self::DictU32 {
+                dict_ref: DictTileRef::FrontCoded(_),
+                ..
+            } | Self::DictU16 {
+                dict_ref: DictTileRef::FrontCoded(_),
+                ..
+            } | Self::DictU8 {
+                dict_ref: DictTileRef::FrontCoded(_),
+                ..
+            }
+        )
+    }
+
+    /// Extracts one row's composite component, its canonical 64-bit hash, and
+    /// `(is_dict_row, is_fallback_row)` counters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if integer/byte extraction or lazy
+    /// dictionary hash resolution fails.
+    #[inline]
+    fn extract_row(
+        &self,
+        row: usize,
+        cache: &mut DictGroupCodeCache,
+        hasher: &LocalByteHasher,
+        #[cfg(test)] forced_composite_hash: Option<u64>,
+    ) -> DataFusionResult<(BorrowedCompositePart<'a>, u64, bool, bool)> {
+        match *self {
+            Self::Signed(col) => match col.extract_i64(row)? {
+                Some(v) => Ok((
+                    BorrowedCompositePart::Resolved(CompositePart::Signed(v)),
+                    mix_u64(v.cast_unsigned()),
+                    false,
+                    false,
+                )),
+                None => Ok((
+                    BorrowedCompositePart::Resolved(CompositePart::Null),
+                    NULL_KEY_HASH,
+                    false,
+                    false,
+                )),
+            },
+            Self::Unsigned(col) => match col.extract_u64(row)? {
+                Some(v) => Ok((
+                    BorrowedCompositePart::Resolved(CompositePart::Unsigned(v)),
+                    mix_u64(v),
+                    false,
+                    false,
+                )),
+                None => Ok((
+                    BorrowedCompositePart::Resolved(CompositePart::Null),
+                    NULL_KEY_HASH,
+                    false,
+                    false,
+                )),
+            },
+            Self::DictU32 {
+                dict_id,
+                dict_ref,
+                codes,
+            } => Self::extract_dict_code(
+                dict_id,
+                dict_ref,
+                tile_validity_is_valid(codes.validity, row).then(|| codes.values[row]),
+                cache,
+                hasher,
+                #[cfg(test)]
+                forced_composite_hash,
+            ),
+            Self::DictU16 {
+                dict_id,
+                dict_ref,
+                codes,
+            } => Self::extract_dict_code(
+                dict_id,
+                dict_ref,
+                tile_validity_is_valid(codes.validity, row).then(|| u32::from(codes.values[row])),
+                cache,
+                hasher,
+                #[cfg(test)]
+                forced_composite_hash,
+            ),
+            Self::DictU8 {
+                dict_id,
+                dict_ref,
+                codes,
+            } => Self::extract_dict_code(
+                dict_id,
+                dict_ref,
+                tile_validity_is_valid(codes.validity, row).then(|| u32::from(codes.values[row])),
+                cache,
+                hasher,
+                #[cfg(test)]
+                forced_composite_hash,
+            ),
+            Self::FallbackBytes(col) => match col.extract_bytes(row)? {
+                Some(bytes) => Ok((
+                    BorrowedCompositePart::BorrowedBytes(bytes),
+                    hasher.hash_bytes(bytes),
+                    false,
+                    true,
+                )),
+                None => Ok((
+                    BorrowedCompositePart::Resolved(CompositePart::Null),
+                    NULL_KEY_HASH,
+                    false,
+                    true,
+                )),
+            },
+        }
+    }
+
+    /// Resolves one dictionary code respecting both code validity and
+    /// referenced dictionary-value validity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if lazy front-coded hash resolution fails or
+    /// exceeds the query memory pool.
+    #[inline]
+    fn extract_dict_code(
+        dict_id: u32,
+        dict_ref: DictTileRef<'a>,
+        code_opt: Option<u32>,
+        cache: &mut DictGroupCodeCache,
+        hasher: &LocalByteHasher,
+        #[cfg(test)] forced_composite_hash: Option<u64>,
+    ) -> DataFusionResult<(BorrowedCompositePart<'a>, u64, bool, bool)> {
+        let Some(code) = code_opt else {
+            return Ok((
+                BorrowedCompositePart::Resolved(CompositePart::Null),
+                NULL_KEY_HASH,
+                true,
+                false,
+            ));
+        };
+        if !dict_ref.all_values_valid() && !dict_ref.is_value_valid(code as usize) {
+            return Ok((
+                BorrowedCompositePart::Resolved(CompositePart::Null),
+                NULL_KEY_HASH,
+                true,
+                false,
+            ));
+        }
+        let h = cache.resolve_hash_ref(dict_ref, code, hasher)?;
+        #[cfg(test)]
+        let h = forced_composite_hash.unwrap_or(h);
+        Ok((
+            BorrowedCompositePart::Resolved(CompositePart::Bytes(DictCodeRef::new(dict_id, code))),
+            h,
+            true,
+            false,
+        ))
+    }
+}
+
+/// Mutable worker state and output scratch lanes passed to
+/// [`extract_composite_group_keys`].
+pub(super) struct CompositeExtractState<'a> {
+    /// Per-column zero-copy dictionary caches.
+    pub(super) caches: &'a mut [DictGroupCodeCache; 2],
+    /// Query-scoped worker dictionary registry.
+    pub(super) registry: &'a mut DictRegistry,
+    /// Lazily initialized worker-local composite identity table id.
+    pub(super) composite_dict_id: &'a mut Option<u32>,
+    /// Lazily initialized worker-local owned fallback string backing id.
+    pub(super) owned_bytes_dict_id: &'a mut Option<u32>,
+    /// Worker-local group table.
+    pub(super) groups: &'a mut DictWorkerGroupTable,
+    /// Reusable left/right front-coded comparison scratch.
+    pub(super) cmp_scratch: &'a mut DictComparisonScratch,
+    /// Reusable output key lane.
+    pub(super) keys: &'a mut Vec<DictCodeRef>,
+    /// Reusable output hash lane.
+    pub(super) hashes: &'a mut Vec<u64>,
+    /// Reusable output group-slot lane.
+    pub(super) slots: &'a mut Vec<usize>,
+    /// Optional query-local hash override for collision tests.
+    #[cfg(test)]
+    pub(super) forced_composite_hash: Option<u64>,
+    /// Count of composite rows resolved from lazy front-coded fingerprints.
+    #[cfg(test)]
+    pub(super) front_coded_rows: &'a mut usize,
+    /// Count of dictionary component extractions whose hash was overridden.
+    #[cfg(test)]
+    pub(super) forced_hash_hits: &'a mut usize,
+}
+
+/// Extracts and interns `num_rows` ordered two-component composite group keys
+/// into `state.groups` and `state.registry`, populating the reusable `keys`,
+/// `hashes`, and `slots` lanes. Returns `(dict_rows, fallback_rows)` observed
+/// in this tile.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on missing columns, unsupported types, or OOM.
+pub(super) fn extract_composite_group_keys(
+    spec: &FusedDistinctSpec,
+    cols: &[Option<TileColumn<'_>>],
+    num_rows: usize,
+    state: &mut CompositeExtractState<'_>,
+    hasher: &LocalByteHasher,
+    budget: &mut IngestBudget<'_>,
+) -> DataFusionResult<(usize, usize)> {
+    state.keys.clear();
+    state.hashes.clear();
+    state.slots.clear();
+    if spec.group_cols.len() != 2 {
+        return Err(DataFusionError::Internal(format!(
+            "extract_composite_group_keys requires 2 group columns, got {}",
+            spec.group_cols.len()
+        )));
+    }
+    let (idx0, ref dt0) = spec.group_cols[0];
+    let (idx1, ref dt1) = spec.group_cols[1];
+    let col0 = cols.get(idx0).and_then(Option::as_ref).ok_or_else(|| {
+        DataFusionError::Internal(format!("missing composite group column {idx0} in tile"))
+    })?;
+    let col1 = cols.get(idx1).and_then(Option::as_ref).ok_or_else(|| {
+        DataFusionError::Internal(format!("missing composite group column {idx1} in tile"))
+    })?;
+    let bound0 = BoundCompositeCol::bind(col0, dt0, &mut state.caches[0], state.registry, budget)?;
+    let bound1 = BoundCompositeCol::bind(col1, dt1, &mut state.caches[1], state.registry, budget)?;
+
+    let comp_id = if let Some(id) = *state.composite_dict_id {
+        id
+    } else {
+        let id = state.registry.register_composite(budget)?;
+        *state.composite_dict_id = Some(id);
+        id
+    };
+
+    let mut dict_rows = 0usize;
+    let mut fallback_rows = 0usize;
+    #[cfg(test)]
+    let has_front_coded = bound0.is_front_coded() || bound1.is_front_coded();
+    let mut intern_state = CompositeInternState {
+        registry: state.registry,
+        composite_dict_id: comp_id,
+        owned_bytes_dict_id: state.owned_bytes_dict_id,
+        scratch: state.cmp_scratch,
+    };
+    for r in 0..num_rows {
+        let (p0, h0, d0, f0) = bound0.extract_row(
+            r,
+            &mut state.caches[0],
+            hasher,
+            #[cfg(test)]
+            state.forced_composite_hash,
+        )?;
+        let (p1, h1, d1, f1) = bound1.extract_row(
+            r,
+            &mut state.caches[1],
+            hasher,
+            #[cfg(test)]
+            state.forced_composite_hash,
+        )?;
+        if d0 || d1 {
+            dict_rows += 1;
+            #[cfg(test)]
+            if state.forced_composite_hash.is_some() {
+                *state.forced_hash_hits = state.forced_hash_hits.saturating_add(1);
+            }
+        }
+        #[cfg(test)]
+        if has_front_coded {
+            *state.front_coded_rows = state.front_coded_rows.saturating_add(1);
+        }
+        if f0 || f1 {
+            fallback_rows += 1;
+        }
+        let gh = composite_group_hash(h0, h1);
+        let (key, slot) =
+            state
+                .groups
+                .try_intern_composite([p0, p1], gh, &mut intern_state, budget)?;
+        state.keys.push(key);
+        state.hashes.push(gh);
+        state.slots.push(slot);
+    }
+    Ok((dict_rows, fallback_rows))
+}
 
 /// Extracts `num_rows` zero-copy [`DictCodeRef`] group keys and hashes from a
 /// dictionary-encoded tile column.
@@ -353,9 +823,9 @@ pub(super) fn ingest_dict_grouped_tile_for_keys(
         groups.update_riders_tile(&spec.riders, cols, &row_slots[..num_rows], num_rows)?;
     }
 
-    let track_presence = spec.riders.is_empty();
+    let needs_presence = spec.riders.is_empty() && !slots_prepopulated;
     let multi_distinct = spec.distincts.len() > 1;
-    if track_presence && multi_distinct {
+    if needs_presence && multi_distinct {
         row_any_distinct.clear();
         row_any_distinct.resize(num_rows, false);
     }
@@ -377,7 +847,7 @@ pub(super) fn ingest_dict_grouped_tile_for_keys(
                 let mut prev = None;
                 let mut last_pushed = None;
                 if let Some(vals) = col.$slice_fn(num_rows) {
-                    if track_presence && multi_distinct {
+                    if needs_presence && multi_distinct {
                         row_any_distinct.fill(true);
                     }
                     for r in 0..num_rows {
@@ -415,7 +885,7 @@ pub(super) fn ingest_dict_grouped_tile_for_keys(
                 } else {
                     for r in 0..num_rows {
                         if let Some(val) = col.$extract_fn(r)? {
-                            if track_presence && multi_distinct {
+                            if needs_presence && multi_distinct {
                                 row_any_distinct[r] = true;
                             }
                             let gk = row_keys[r];
@@ -433,7 +903,7 @@ pub(super) fn ingest_dict_grouped_tile_for_keys(
                                 $stream,
                                 budget,
                             )?;
-                        } else if track_presence && !multi_distinct {
+                        } else if needs_presence && !multi_distinct {
                             let _ = groups.try_probe_or_insert(
                                 row_keys[r],
                                 row_hashes[r],
@@ -472,7 +942,7 @@ pub(super) fn ingest_dict_grouped_tile_for_keys(
                         let mut prev_pair: Option<(DictCodeRef, u32)> = None;
                         for r in 0..num_rows {
                             if tile_validity_is_valid($codes.validity, r) {
-                                if track_presence && multi_distinct {
+                                if needs_presence && multi_distinct {
                                     row_any_distinct[r] = true;
                                 }
                                 let gk = row_keys[r];
@@ -497,7 +967,7 @@ pub(super) fn ingest_dict_grouped_tile_for_keys(
                                     stream,
                                     budget,
                                 )?;
-                            } else if track_presence && !multi_distinct {
+                            } else if needs_presence && !multi_distinct {
                                 let _ = groups.try_probe_or_insert(
                                     row_keys[r],
                                     row_hashes[r],
@@ -522,7 +992,7 @@ pub(super) fn ingest_dict_grouped_tile_for_keys(
                         let mut prev_pair: Option<(DictCodeRef, ArenaStr)> = None;
                         for r in 0..num_rows {
                             if let Some(bytes) = col.extract_bytes(r)? {
-                                if track_presence && multi_distinct {
+                                if needs_presence && multi_distinct {
                                     row_any_distinct[r] = true;
                                 }
                                 let gk = row_keys[r];
@@ -543,7 +1013,7 @@ pub(super) fn ingest_dict_grouped_tile_for_keys(
                                     stream,
                                     budget,
                                 )?;
-                            } else if track_presence && !multi_distinct {
+                            } else if needs_presence && !multi_distinct {
                                 let _ = groups.try_probe_or_insert(
                                     row_keys[r],
                                     row_hashes[r],
@@ -559,7 +1029,7 @@ pub(super) fn ingest_dict_grouped_tile_for_keys(
         }
     }
 
-    if track_presence && multi_distinct {
+    if needs_presence && multi_distinct {
         for r in 0..num_rows {
             if !row_any_distinct[r] {
                 let _ = groups.try_probe_or_insert(row_keys[r], row_hashes[r], dicts, budget)?;

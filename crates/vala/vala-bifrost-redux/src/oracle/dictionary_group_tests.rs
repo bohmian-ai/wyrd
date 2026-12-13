@@ -1094,26 +1094,50 @@ fn dictionary_group_value_identity_forced_hash_collision_stays_distinct() {
     let store = StrStore::single(&[], arena.as_slice());
 
     // All four keys report the identical forced 64-bit hash.
+    let mut cmp_scratch = crate::oracle::vortex_engine::german_str::StrComparisonScratch::default();
     for key in [inline_a, inline_b, long_a, long_b] {
         assert_eq!(key.hash_key(&store, &hasher), FORCED_HASH);
-        assert!(key.eq_key(key, &store), "key must equal itself");
+        assert!(
+            key.try_eq_key(key, &store, &mut cmp_scratch).expect("eq"),
+            "key must equal itself"
+        );
     }
 
     // Distinct byte strings MUST stay distinct under exact byte comparison
     // despite identical forced 64-bit hash.
-    assert!(!inline_a.eq_key(inline_b, &store));
-    assert!(!long_a.eq_key(long_b, &store));
-    assert!(!inline_a.eq_key(long_a, &store));
-    assert!(!inline_b.eq_key(long_b, &store));
+    assert!(
+        !inline_a
+            .try_eq_key(inline_b, &store, &mut cmp_scratch)
+            .expect("eq")
+    );
+    assert!(
+        !long_a
+            .try_eq_key(long_b, &store, &mut cmp_scratch)
+            .expect("eq")
+    );
+    assert!(
+        !inline_a
+            .try_eq_key(long_a, &store, &mut cmp_scratch)
+            .expect("eq")
+    );
+    assert!(
+        !inline_b
+            .try_eq_key(long_b, &store, &mut cmp_scratch)
+            .expect("eq")
+    );
 
-    // Hash-indexed group table probing by `(hash_key, eq_key)` must assign
+    // Hash-indexed group table probing by `(hash_key, try_eq_key)` must assign
     // four distinct slots and resolve re-probes back to their exact slot.
     let mut keys: Vec<HashedGermanStr> = Vec::new();
     let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut probe_or_insert = |key: HashedGermanStr| -> (usize, bool) {
         let h = key.hash_key(&store, &hasher);
         let entry = buckets.entry(h).or_default();
-        if let Some(&slot) = entry.iter().find(|&&slot| keys[slot].eq_key(key, &store)) {
+        if let Some(&slot) = entry.iter().find(|&&slot| {
+            keys[slot]
+                .try_eq_key(key, &store, &mut cmp_scratch)
+                .expect("eq")
+        }) {
             return (slot, false);
         }
         let slot = keys.len();

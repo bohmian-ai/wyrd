@@ -562,34 +562,152 @@ struct Phase2FetchedFile {
 /// their retained byte count and [`FusedReservation`].
 type Phase2WorkerOutput = (Vec<Phase2GatheredFile>, usize, FusedReservation);
 
-/// Transfers bounded Phase 1 candidate entries from one worker's reservation
-/// into `global_heap` without double-charging `MemoryPool`, tightening
-/// `shared_bound` (and any pushed dynamic bound filter) once `global_heap`
-/// reaches `heap_limit`.
+/// Production drain batch boundary (`8,192` rows) shared with
+/// [`crate::oracle::vortex_engine::output::OUTPUT_BATCH_ROWS`].
+pub(crate) const TOP_K_DRAIN_BATCH_ROWS: usize =
+    crate::oracle::vortex_engine::output::OUTPUT_BATCH_ROWS;
+
+/// Drains `sorted` in production [`TOP_K_DRAIN_BATCH_ROWS`] (`8,192`-row)
+/// slices without allocating, invoking fallible `on_batch` for each slice and
+/// returning the number of batches emitted.
+///
+/// # Errors
+///
+/// Propagates the first [`DataFusionError`] returned by `on_batch`.
+pub(crate) fn try_drain_sorted_in_batches<T>(
+    sorted: &[T],
+    mut on_batch: impl FnMut(&[T]) -> DataFusionResult<()>,
+) -> DataFusionResult<usize> {
+    let mut batches = 0usize;
+    for chunk in sorted.chunks(TOP_K_DRAIN_BATCH_ROWS) {
+        on_batch(chunk)?;
+        batches = batches.saturating_add(1);
+    }
+    Ok(batches)
+}
+
+/// Emits Phase 1 `winners` directly into `<=` [`TOP_K_DRAIN_BATCH_ROWS`]-row
+/// Arrow [`RecordBatch`]es through [`try_drain_sorted_in_batches`], pre-admitting
+/// per-chunk builder estimates against `pool` before allocating and retaining
+/// exact output bytes in [`RetainedBatches`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if reserving output memory or constructing any
+/// direct-emitted [`RecordBatch`] fails.
+fn emit_direct_winners_in_batches(
+    winners: &[HeapEntry],
+    direct_map: &[usize],
+    output_schema: &SchemaRef,
+    pool: &Arc<dyn MemoryPool>,
+) -> DataFusionResult<RetainedBatches> {
+    let mut emit_res = FusedReservation::new("VortexTopKScanExec[direct_emit]", pool);
+    let mut total_est_bytes = 0usize;
+    let batch_count = try_drain_sorted_in_batches(winners, |chunk| {
+        total_est_bytes = total_est_bytes.saturating_add(estimate_direct_emit_bytes(
+            chunk,
+            direct_map,
+            output_schema,
+        ));
+        Ok(())
+    })?;
+    let vec_bytes = batch_count.saturating_mul(size_of::<RecordBatch>());
+    emit_res.sync_exact(total_est_bytes.saturating_add(vec_bytes))?;
+    let mut batches = Vec::with_capacity(batch_count);
+    let mut actual_bytes = 0usize;
+    let _ = try_drain_sorted_in_batches(winners, |chunk| {
+        let batch = emit_direct_from_winners(chunk, direct_map, output_schema)?;
+        actual_bytes = actual_bytes.saturating_add(batch.get_array_memory_size());
+        batches.push(batch);
+        Ok(())
+    })?;
+    emit_res.sync_exact(actual_bytes)?;
+    Ok(RetainedBatches::from_parts(batches, vec![emit_res]))
+}
+
+/// Interleaves Phase 2 `fetched_batches` according to `interleave_idx` in
+/// `<=` [`TOP_K_DRAIN_BATCH_ROWS`]-row output chunks through
+/// [`try_drain_sorted_in_batches`], pre-admitting peak memory alongside
+/// `fetched_batches`, releasing Phase 2 input buffers, and returning
+/// [`RetainedBatches`] charged to exact output bytes.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if memory admission, Arrow batch interleaving,
+/// or column remapping fails.
+fn interleave_phase2_in_batches(
+    fetched_batches: Vec<RecordBatch>,
+    worker_reservations: Vec<FusedReservation>,
+    interleave_idx: Vec<(usize, usize)>,
+    phase2_col_remap: Option<&[usize]>,
+    output_schema: &SchemaRef,
+    retained_bytes: usize,
+    mut phase2_res: FusedReservation,
+) -> DataFusionResult<RetainedBatches> {
+    let total_fetched_bytes: usize = fetched_batches
+        .iter()
+        .map(RecordBatch::get_array_memory_size)
+        .sum();
+    let batch_refs_bytes = fetched_batches
+        .len()
+        .saturating_mul(size_of::<&RecordBatch>());
+    let out_batch_count = interleave_idx.len().div_ceil(TOP_K_DRAIN_BATCH_ROWS);
+    let out_vec_bytes = out_batch_count.saturating_mul(size_of::<RecordBatch>());
+    let peak_base = retained_bytes
+        .saturating_add(batch_refs_bytes)
+        .saturating_add(out_vec_bytes);
+    phase2_res.sync_exact(peak_base.saturating_add(total_fetched_bytes))?;
+    let batch_refs: Vec<&RecordBatch> = fetched_batches.iter().collect();
+    let mut out_batches = Vec::with_capacity(out_batch_count);
+    let mut total_out_bytes = 0usize;
+    let _ = try_drain_sorted_in_batches(&interleave_idx, |chunk| {
+        let interleaved = interleave_record_batch(&batch_refs, chunk)?;
+        let batch = if let Some(remap) = phase2_col_remap {
+            let cols: Vec<ArrayRef> = remap
+                .iter()
+                .map(|&idx| Arc::clone(interleaved.column(idx)))
+                .collect();
+            RecordBatch::try_new(Arc::clone(output_schema), cols)
+                .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?
+        } else {
+            interleaved
+        };
+        total_out_bytes = total_out_bytes.saturating_add(batch.get_array_memory_size());
+        if total_out_bytes > total_fetched_bytes {
+            phase2_res.sync_exact(peak_base.saturating_add(total_out_bytes))?;
+        }
+        out_batches.push(batch);
+        Ok(())
+    })?;
+    drop(fetched_batches);
+    drop(worker_reservations);
+    drop(interleave_idx);
+    phase2_res.sync_exact(total_out_bytes)?;
+    Ok(RetainedBatches::from_parts(out_batches, vec![phase2_res]))
+}
+
+/// Transfers bounded entries from one worker run iterator `(worker_entries,
+/// worker_backing_bytes, worker_heap_bytes, worker_res)` into `(global_heap,
+/// global_bytes, global_res)` without double-charging `MemoryPool`, returning
+/// the exact number of worker entries drained.
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError::ResourcesExhausted`] if `global_res` or
 /// `worker_res` fails to resize.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Shared Phase 1 worker-to-global heap merge helper"
-)]
-fn merge_worker_entries_into_global_heap(
-    worker_entries: Vec<HeapEntry>,
-    mut worker_heap_bytes: usize,
-    mut worker_res: FusedReservation,
+pub(crate) fn merge_worker_iter_into_global_heap<T: Ord, I: IntoIterator<Item = T>>(
+    worker_run: (I, usize, usize, FusedReservation),
     heap_limit: usize,
-    global_heap: &mut BinaryHeap<HeapEntry>,
-    global_bytes: &mut usize,
-    global_res: &mut FusedReservation,
-    shared_bound: &SharedTopKBound,
-) -> DataFusionResult<()> {
-    let worker_vec_backing = worker_entries
-        .capacity()
-        .saturating_mul(std::mem::size_of::<HeapEntry>());
+    global: (&mut BinaryHeap<T>, &mut usize, &mut FusedReservation),
+    entry_bytes_fn: impl Fn(&T) -> usize,
+    is_better_than_worst: impl Fn(&T, &T) -> bool,
+) -> DataFusionResult<usize> {
+    let (worker_entries, worker_vec_backing, mut worker_heap_bytes, mut worker_res) = worker_run;
+    let (global_heap, global_bytes, global_res) = global;
+    let mut drained = 0usize;
     for entry in worker_entries {
-        let entry_bytes = entry.heap_bytes();
+        drained = drained.saturating_add(1);
+        let entry_bytes = entry_bytes_fn(&entry);
         worker_heap_bytes = worker_heap_bytes.saturating_sub(entry_bytes);
         worker_res.sync_exact(worker_vec_backing.saturating_add(worker_heap_bytes))?;
         if global_heap.len() < heap_limit {
@@ -597,21 +715,21 @@ fn merge_worker_entries_into_global_heap(
             let next_total = next_bytes.saturating_add(
                 global_heap
                     .capacity()
-                    .saturating_mul(std::mem::size_of::<HeapEntry>()),
+                    .saturating_mul(std::mem::size_of::<T>()),
             );
             global_res.sync_exact(next_total)?;
             *global_bytes = next_bytes;
             global_heap.push(entry);
         } else if let Some(worst) = global_heap.peek()
-            && entry.cmp_order(worst) == Ordering::Less
+            && is_better_than_worst(&entry, worst)
         {
             let next_bytes = global_bytes
-                .saturating_sub(worst.heap_bytes())
+                .saturating_sub(entry_bytes_fn(worst))
                 .saturating_add(entry_bytes);
             let next_total = next_bytes.saturating_add(
                 global_heap
                     .capacity()
-                    .saturating_mul(std::mem::size_of::<HeapEntry>()),
+                    .saturating_mul(std::mem::size_of::<T>()),
             );
             global_res.sync_exact(next_total)?;
             let _ = global_heap.pop().expect("non-empty heap");
@@ -623,9 +741,71 @@ fn merge_worker_entries_into_global_heap(
     let global_total = global_bytes.saturating_add(
         global_heap
             .capacity()
-            .saturating_mul(std::mem::size_of::<HeapEntry>()),
+            .saturating_mul(std::mem::size_of::<T>()),
     );
     global_res.sync_exact(global_total)?;
+    Ok(drained)
+}
+
+/// Transfers bounded entries from one worker run `(worker_entries, worker_heap_bytes,
+/// worker_res)` into `(global_heap, global_bytes, global_res)` without
+/// double-charging `MemoryPool`, returning the exact number of worker entries
+/// drained.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `global_res` or
+/// `worker_res` fails to resize.
+pub(crate) fn merge_worker_run_into_global_heap<T: Ord>(
+    worker_run: (Vec<T>, usize, FusedReservation),
+    heap_limit: usize,
+    global: (&mut BinaryHeap<T>, &mut usize, &mut FusedReservation),
+    entry_bytes_fn: impl Fn(&T) -> usize,
+    is_better_than_worst: impl Fn(&T, &T) -> bool,
+) -> DataFusionResult<usize> {
+    let (worker_entries, worker_heap_bytes, worker_res) = worker_run;
+    let worker_vec_backing = worker_entries
+        .capacity()
+        .saturating_mul(std::mem::size_of::<T>());
+    merge_worker_iter_into_global_heap(
+        (
+            worker_entries,
+            worker_vec_backing,
+            worker_heap_bytes,
+            worker_res,
+        ),
+        heap_limit,
+        global,
+        entry_bytes_fn,
+        is_better_than_worst,
+    )
+}
+
+/// Transfers bounded Phase 1 candidate entries from one worker's reservation
+/// into `global_heap` without double-charging `MemoryPool`, tightening
+/// `shared_bound` (and any pushed dynamic bound filter) once `global_heap`
+/// reaches `heap_limit`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `global_res` or
+/// `worker_res` fails to resize.
+fn merge_worker_entries_into_global_heap(
+    worker_run: (Vec<HeapEntry>, usize, FusedReservation),
+    heap_limit: usize,
+    global: (&mut BinaryHeap<HeapEntry>, &mut usize, &mut FusedReservation),
+    shared_bound: &SharedTopKBound,
+) -> DataFusionResult<()> {
+    let global_heap = &mut *global.0;
+    let global_bytes = &mut *global.1;
+    let global_res = &mut *global.2;
+    let _ = merge_worker_run_into_global_heap(
+        worker_run,
+        heap_limit,
+        (global_heap, global_bytes, global_res),
+        HeapEntry::heap_bytes,
+        |entry, worst| entry.cmp_order(worst) == Ordering::Less,
+    )?;
     if global_heap.len() >= heap_limit
         && let Some(worst) = global_heap.peek()
     {

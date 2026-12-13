@@ -2212,7 +2212,7 @@ pub(crate) struct DictGroupAccumulator {
 }
 
 mod accumulator;
-mod compact;
+pub mod compact;
 mod ingest;
 mod merge;
 mod output;

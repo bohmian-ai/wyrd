@@ -50,7 +50,7 @@ fn small_nonneg_int_key<K: MergeGroupKey>(key: K) -> Option<usize> {
 
 /// Reusable merge hash table mapping group keys to dense per-group rider
 /// accumulators and `COUNT(DISTINCT)` states.
-pub(crate) struct MergeTable<K: MergeGroupKey> {
+pub struct MergeTable<K: MergeGroupKey> {
     /// Open-addressed 1-hop tag table mapping rotated key hashes to dense slots.
     table: FlatTagTable<u32>,
     /// Dense group keys indexed by group slot.
@@ -128,7 +128,7 @@ impl<K: MergeGroupKey> MergeTable<K> {
     /// Estimates heap bytes required by [`Self::with_capacity`] so callers can
     /// reserve memory against the query pool before allocating.
     #[must_use]
-    pub(crate) fn estimate_capacity_bytes(
+    pub fn estimate_capacity_bytes(
         cap: usize,
         num_riders: usize,
         num_distincts: usize,
@@ -161,9 +161,77 @@ impl<K: MergeGroupKey> MergeTable<K> {
             .saturating_add(distinct_val_bytes)
     }
 
+    /// Computes the largest group capacity whose total table and SoA column
+    /// backing ([`Self::estimate_capacity_bytes`]) fits within `budget_bytes`
+    /// using actual physical key, hash, rider, and distinct column widths.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn max_groups_for_bytes(
+        budget_bytes: usize,
+        num_riders: usize,
+        num_distincts: usize,
+        collect_distinct_values: bool,
+    ) -> usize {
+        let row_w = size_of::<K>()
+            .saturating_add(if K::STORES_HASH { size_of::<u64>() } else { 0 })
+            .saturating_add(num_riders.saturating_mul(size_of::<RiderState>()))
+            .saturating_add(num_distincts.saturating_mul(size_of::<u64>()))
+            .saturating_add(if collect_distinct_values {
+                num_distincts.saturating_mul(size_of::<Vec<DistinctScalar>>())
+            } else {
+                0
+            })
+            .max(1);
+        let mut lo = 0usize;
+        let mut hi = budget_bytes / row_w;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if Self::estimate_capacity_bytes(
+                mid,
+                num_riders,
+                num_distincts,
+                collect_distinct_values,
+            ) <= budget_bytes
+            {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    }
+
+    /// Returns a borrowed slice of all finalized group keys in dense slot order
+    /// without allocating per-group output vectors.
+    #[cfg(any(test, feature = "test-support"))]
+    #[inline]
+    #[must_use]
+    pub fn keys(&self) -> &[K] {
+        &self.keys
+    }
+
+    /// Returns the `COUNT(DISTINCT)` total for `(slot, distinct_idx)` directly
+    /// from the flat backing array without allocating.
+    #[cfg(any(test, feature = "test-support"))]
+    #[inline]
+    #[must_use]
+    pub fn distinct_count(&self, slot: usize, distinct_idx: usize) -> u64 {
+        self.distinct_counts[slot * self.num_distincts + distinct_idx]
+    }
+
+    /// Borrows the rider accumulator states for `slot` directly from the flat
+    /// backing array without allocating.
+    #[cfg(any(test, feature = "test-support"))]
+    #[inline]
+    #[must_use]
+    pub fn riders_for(&self, slot: usize) -> &[RiderState] {
+        let start = slot * self.num_riders;
+        &self.riders[start..start + self.num_riders]
+    }
+
     /// Creates a [`MergeTable`] pre-allocated for `cap` groups.
     #[must_use]
-    pub(crate) fn with_capacity(
+    pub fn with_capacity(
         cap: usize,
         rider_kinds: &[RiderKind],
         num_distincts: usize,
@@ -201,7 +269,7 @@ impl<K: MergeGroupKey> MergeTable<K> {
 
     /// Clears all entries while retaining heap allocations for reuse across
     /// radix sub-buckets.
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.table.clear();
         self.keys.clear();
         self.hashes.clear();
@@ -247,8 +315,15 @@ impl<K: MergeGroupKey> MergeTable<K> {
     /// Returns the number of groups currently in this table.
     #[inline]
     #[must_use]
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.keys.len()
+    }
+
+    /// Returns `true` when this table contains zero groups.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
     }
 
     /// Resolves an existing `key` to its dense group slot without mutating
@@ -302,7 +377,7 @@ impl<K: MergeGroupKey> MergeTable<K> {
     /// rider, and distinct storage vectors in `O(1)`.
     #[inline]
     #[must_use]
-    pub(crate) fn allocated_bytes(&self) -> usize {
+    pub fn allocated_bytes(&self) -> usize {
         self.table
             .allocation_size()
             .saturating_add(self.keys.capacity().saturating_mul(size_of::<K>()))
@@ -373,7 +448,7 @@ impl<K: MergeGroupKey> MergeTable<K> {
         clippy::too_many_arguments,
         reason = "internal merge-table probe/insert passing key, hash, rider kinds, arena, hasher, reservation, and base bytes"
     )]
-    pub(crate) fn try_probe_or_insert(
+    pub fn try_probe_or_insert(
         &mut self,
         key: K,
         hash: u64,
@@ -481,7 +556,7 @@ impl<K: MergeGroupKey> MergeTable<K> {
         clippy::too_many_arguments,
         reason = "direct owner fold passing key, distinct index, rider kinds, arena, hasher, reservation, and base bytes"
     )]
-    pub(crate) fn try_fold_distinct_one(
+    pub fn try_fold_distinct_one(
         &mut self,
         key: K,
         distinct_idx: usize,
@@ -752,7 +827,7 @@ impl<K: MergeGroupKey> MergeTable<K> {
     /// Adds `delta` unique distinct values for `(slot, distinct_idx)` in
     /// `Single` or `Final` mode.
     #[inline]
-    pub(crate) fn add_distinct_count(&mut self, slot: usize, distinct_idx: usize, delta: u64) {
+    pub fn add_distinct_count(&mut self, slot: usize, distinct_idx: usize, delta: u64) {
         let idx = slot * self.num_distincts + distinct_idx;
         self.distinct_counts[idx] = self.distinct_counts[idx].saturating_add(delta);
     }
@@ -804,7 +879,7 @@ impl<K: MergeGroupKey> MergeTable<K> {
     /// Returns [`DataFusionError::ResourcesExhausted`] if reserving the
     /// output groups exceeds the query memory pool or
     /// [`DataFusionError::Execution`] on cancellation.
-    pub(crate) fn try_drain_groups(
+    pub fn try_drain_groups(
         &mut self,
         tracked: &mut TrackedReservation,
         base_bytes: usize,

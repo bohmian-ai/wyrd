@@ -96,6 +96,8 @@ impl BorrowedSortVal<'_> {
         store: &StrStore<'_>,
         descending: bool,
         nulls_first: bool,
+        left_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+        right_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
     ) -> DataFusionResult<Ordering> {
         Ok(match (self, other) {
             (Self::I64(a), Self::I64(b)) => {
@@ -110,7 +112,8 @@ impl BorrowedSortVal<'_> {
                 })
             }
             (Self::German(a), Self::German(b)) if !a.is_null() && !b.is_null() => {
-                let order = store.try_cmp_non_null(a, *b)?;
+                let order =
+                    store.try_cmp_non_null_with_scratch(a, *b, left_scratch, right_scratch)?;
                 if descending { order.reverse() } else { order }
             }
             (Self::German(a), Self::German(b)) => cmp_opt(
@@ -122,10 +125,14 @@ impl BorrowedSortVal<'_> {
             ),
             (Self::Slice(a), Self::Slice(b)) => cmp_opt(a, *b, descending, nulls_first, Ord::cmp),
             (Self::German(a), Self::Slice(b)) => {
-                store.try_with_bytes(a, |a| cmp_opt(a, *b, descending, nulls_first, Ord::cmp))?
+                store.try_with_opt_bytes(a, left_scratch, |a| {
+                    cmp_opt(a, *b, descending, nulls_first, Ord::cmp)
+                })?
             }
             (Self::Slice(a), Self::German(b)) => {
-                store.try_with_bytes(*b, |b| cmp_opt(a, b, descending, nulls_first, Ord::cmp))?
+                store.try_with_opt_bytes(*b, right_scratch, |b| {
+                    cmp_opt(a, b, descending, nulls_first, Ord::cmp)
+                })?
             }
             _ => Ordering::Equal,
         })
@@ -184,14 +191,26 @@ impl<K> HeapEntry<'_, K> {
     ///
     /// # Errors
     /// Propagates lazy dictionary resolution failures.
-    fn cmp_order(&self, other: &Self) -> DataFusionResult<Ordering> {
+    fn cmp_order(
+        &self,
+        other: &Self,
+        left_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+        right_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    ) -> DataFusionResult<Ordering> {
         for ((a, b), spec) in self
             .sort_vals
             .iter()
             .zip(&other.sort_vals)
             .zip(self.sort_cols.iter())
         {
-            let ord = a.cmp_against(b, self.store, spec.descending, spec.nulls_first)?;
+            let ord = a.cmp_against(
+                b,
+                self.store,
+                spec.descending,
+                spec.nulls_first,
+                left_scratch,
+                right_scratch,
+            )?;
             if ord != Ordering::Equal {
                 return Ok(ord);
             }
@@ -208,14 +227,25 @@ impl<K> HeapEntry<'_, K> {
     ///
     /// # Errors
     /// Propagates lazy dictionary resolution failures.
-    fn sift_down(heap: &mut [Self]) -> DataFusionResult<()> {
+    fn sift_down(
+        heap: &mut [Self],
+        left_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+        right_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    ) -> DataFusionResult<()> {
         let mut i = 0;
         while i < heap.len() / 2 {
             let mut child = 2 * i + 1;
-            if child + 1 < heap.len() && heap[child + 1].cmp_order(&heap[child])?.is_gt() {
+            if child + 1 < heap.len()
+                && heap[child + 1]
+                    .cmp_order(&heap[child], left_scratch, right_scratch)?
+                    .is_gt()
+            {
                 child += 1;
             }
-            if !heap[child].cmp_order(&heap[i])?.is_gt() {
+            if !heap[child]
+                .cmp_order(&heap[i], left_scratch, right_scratch)?
+                .is_gt()
+            {
                 break;
             }
             heap.swap(i, child);
@@ -524,6 +554,10 @@ pub(crate) struct StreamingTopK<'a, K> {
     heap: Vec<HeapEntry<'a, K>>,
     /// Heap bytes owned by entries currently held in the heap.
     retained_bytes: usize,
+    /// Reusable left-hand front-coded resolution scratch for heap comparisons.
+    left_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    /// Reusable right-hand front-coded resolution scratch for heap comparisons.
+    right_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
 }
 
 impl<'a, K> StreamingTopK<'a, K> {
@@ -595,6 +629,8 @@ impl<'a, K> StreamingTopK<'a, K> {
             fast_gate: FastNumericGate::new(spec, num_key_cols, aggs),
             heap: Vec::with_capacity(cap),
             retained_bytes: 0,
+            left_scratch: None,
+            right_scratch: None,
         })
     }
 
@@ -683,7 +719,14 @@ impl<'a, K> StreamingTopK<'a, K> {
             for (sc, worst_val) in self.sort_cols.iter().zip(&worst.sort_vals) {
                 let cand =
                     eval_borrowed_sort_col(*sc, self.num_key_cols, self.aggs, &key_sort_val, slots);
-                ord = cand.cmp_against(worst_val, self.store, sc.descending, sc.nulls_first)?;
+                ord = cand.cmp_against(
+                    worst_val,
+                    self.store,
+                    sc.descending,
+                    sc.nulls_first,
+                    &mut self.left_scratch,
+                    &mut self.right_scratch,
+                )?;
                 if ord != Ordering::Equal {
                     break;
                 }
@@ -746,11 +789,22 @@ impl<'a, K> StreamingTopK<'a, K> {
         self.heap.push(entry);
         if replacing {
             self.heap.swap(0, i);
-            HeapEntry::sift_down(&mut self.heap)?;
+            HeapEntry::sift_down(
+                &mut self.heap,
+                &mut self.left_scratch,
+                &mut self.right_scratch,
+            )?;
         } else {
             while i > 0 {
                 let parent = (i - 1) / 2;
-                if !self.heap[i].cmp_order(&self.heap[parent])?.is_gt() {
+                if !self.heap[i]
+                    .cmp_order(
+                        &self.heap[parent],
+                        &mut self.left_scratch,
+                        &mut self.right_scratch,
+                    )?
+                    .is_gt()
+                {
                     break;
                 }
                 self.heap.swap(i, parent);
@@ -781,9 +835,11 @@ impl<'a, K> StreamingTopK<'a, K> {
     ) -> DataFusionResult<(Vec<K>, Vec<AccSlot>)> {
         let entries_bytes = self.allocated_bytes();
         let mut entries = self.heap;
+        let mut left_scratch = self.left_scratch;
+        let mut right_scratch = self.right_scratch;
         for end in (1..entries.len()).rev() {
             entries.swap(0, end);
-            HeapEntry::sift_down(&mut entries[..end])?;
+            HeapEntry::sift_down(&mut entries[..end], &mut left_scratch, &mut right_scratch)?;
         }
         let n = entries.len();
         let num_aggs = self.aggs.len();
@@ -891,12 +947,15 @@ mod tests {
                     GermanStr::from_fp128_dict_entry(0, code, id),
                     id,
                 );
-                assert_eq!(
-                    store
-                        .try_with_bytes(key.str, |v| v.map(<[u8]>::len))
-                        .expect("one decode"),
-                    Some(first.len())
-                );
+                {
+                    let mut one_scratch = store.resolution_scratch();
+                    assert_eq!(
+                        store
+                            .try_with_bytes(key.str, &mut one_scratch, |v| v.map(<[u8]>::len))
+                            .expect("one decode"),
+                        Some(first.len())
+                    );
+                }
                 let result = selector.push_candidate(
                     key,
                     &[AccSlot { lo: 1, hi: 0 }],

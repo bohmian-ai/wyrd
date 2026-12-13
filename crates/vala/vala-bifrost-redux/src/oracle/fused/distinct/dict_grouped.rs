@@ -1,10 +1,11 @@
 use super::{
-    Arc, BinaryHeap, CachedDecodedVarBinView, CancellationToken, DataFusionError, DataFusionResult,
-    DictCodeRef, DictRegistry, DistinctScalar, DistinctTopKOrderBy, DistinctTopKSpec, FlatTagTable,
-    FusedGroupKey, IngestBudget, IngestReservationPool, LocalByteHasher, Mask, MemoryPool,
-    MergedGroup, PartitionPlan, RetainedDict, RetainedFlatDict, RiderColSpec, RiderKind,
-    RiderState, TileColumn, TrackedReservation, WorkerRiderCol, flat_tag_table_next_growth_peak,
-    table_hash, vec_growth_bytes_for,
+    Arc, CachedDecodedVarBinView, CancellationToken, CompositeIdentity, CompositePart,
+    DataFusionError, DataFusionResult, DictCodeRef, DictComparisonScratch, DictRegistry,
+    DistinctScalar, DistinctTopKOrderBy, DistinctTopKSpec, FlatTagTable, FusedGroupKey,
+    IngestBudget, IngestReservationPool, LocalByteHasher, Mask, MemoryPool, MergedGroup,
+    PartitionPlan, RetainedDict, RetainedFlatDict, RiderColSpec, RiderKind, RiderState, TileColumn,
+    TrackedReservation, WorkerRiderCol, flat_tag_table_next_growth_peak, table_hash,
+    vec_growth_bytes_for,
 };
 
 /// Partitioned per-group rider chunk keyed by compact 8-byte [`DictCodeRef`].
@@ -58,11 +59,36 @@ impl DictRiderChunk {
     }
 }
 
+/// One candidate composite key component during tile ingestion, allowing
+/// non-dictionary fallback bytes to probe the worker table before copying into
+/// [`DictRegistry`].
+#[derive(Clone, Copy)]
+pub(super) enum BorrowedCompositePart<'a> {
+    /// Already-resolved fixed, null, or dictionary-backed component.
+    Resolved(CompositePart),
+    /// Borrowed tile-local fallback bytes copied only on a new group miss.
+    BorrowedBytes(&'a [u8]),
+}
+
 /// Worker-local group presence and columnar rider accumulator table keyed by
 /// compact 8-byte [`DictCodeRef`] with zero [`ByteArena`] copies.
+/// Borrowed state passed into [`DictWorkerGroupTable::try_intern_composite`]
+/// holding the worker dictionary registry, composite/owned dictionary handles,
+/// and reusable front-coded comparison scratch.
+pub(super) struct CompositeInternState<'a> {
+    /// Worker dictionary registry.
+    pub(super) registry: &'a mut DictRegistry,
+    /// Worker-local composite identity table dictionary id.
+    pub(super) composite_dict_id: u32,
+    /// Lazily initialized worker-local owned fallback string backing id.
+    pub(super) owned_bytes_dict_id: &'a mut Option<u32>,
+    /// Reusable left/right front-coded comparison scratch.
+    pub(super) scratch: &'a mut DictComparisonScratch,
+}
+
 pub(super) struct DictWorkerGroupTable {
     /// Open-addressed hash table mapping `group_hash -> dense group slot`.
-    table: FlatTagTable<u32>,
+    pub(super) table: FlatTagTable<u32>,
     /// Unique dictionary group keys observed by this worker.
     pub(super) keys: Vec<DictCodeRef>,
     /// Cached 64-bit group hashes parallel to `keys`.
@@ -71,6 +97,8 @@ pub(super) struct DictWorkerGroupTable {
     pub(super) rider_cols: Vec<WorkerRiderCol>,
     /// 1-slot MRU cache `(last_key, last_slot)`.
     last: Option<(DictCodeRef, usize)>,
+    /// Reusable left/right front-coded comparison scratch owned by this worker.
+    cmp_scratch: DictComparisonScratch,
 }
 
 impl DictWorkerGroupTable {
@@ -83,6 +111,7 @@ impl DictWorkerGroupTable {
             hashes: Vec::new(),
             rider_cols: rider_kinds.iter().map(WorkerRiderCol::for_kind).collect(),
             last: None,
+            cmp_scratch: DictComparisonScratch::new(),
         }
     }
 
@@ -106,7 +135,8 @@ impl DictWorkerGroupTable {
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM.
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM or propagates
+    /// front-coded resolution errors.
     #[inline]
     pub(super) fn try_probe_or_insert(
         &mut self,
@@ -116,17 +146,35 @@ impl DictWorkerGroupTable {
         budget: &mut IngestBudget<'_>,
     ) -> DataFusionResult<usize> {
         if let Some((last_k, last_slot)) = self.last
-            && dicts.eq_ref(last_k, key)
+            && dicts.try_eq_ref(last_k, key, &mut self.cmp_scratch)?
         {
             return Ok(last_slot);
         }
         let th = table_hash(hash);
         let keys_ref = &self.keys;
         let hashes_ref = &self.hashes;
-        if let Some(&existing) = self.table.find(th, |&slot| {
+        let cmp_scratch = &mut self.cmp_scratch;
+        let mut eq_err: Option<DataFusionError> = None;
+        let found = self.table.find(th, |&slot| {
+            if eq_err.is_some() {
+                return false;
+            }
             let s = slot as usize;
-            hashes_ref[s] == hash && dicts.eq_ref(keys_ref[s], key)
-        }) {
+            if hashes_ref[s] != hash {
+                return false;
+            }
+            match dicts.try_eq_ref(keys_ref[s], key, cmp_scratch) {
+                Ok(equal) => equal,
+                Err(err) => {
+                    eq_err = Some(err);
+                    false
+                }
+            }
+        });
+        if let Some(err) = eq_err {
+            return Err(err);
+        }
+        if let Some(&existing) = found {
             let slot = existing as usize;
             self.last = Some((key, slot));
             return Ok(slot);
@@ -147,30 +195,220 @@ impl DictWorkerGroupTable {
         };
         budget.pre_admit(table_peak.saturating_add(vec_growth))?;
         let next_idx = u32::try_from(self.keys.len()).expect("worker group count fits in u32");
-        let keys_ref = &self.keys;
         let hashes_ref = &self.hashes;
-        let (&mut idx, inserted) = self.table.get_or_insert_with(
+        let _ = self.table.get_or_insert_with(
             th,
-            |&slot| {
-                let s = slot as usize;
-                hashes_ref[s] == hash && dicts.eq_ref(keys_ref[s], key)
-            },
+            |_| false,
             |&slot| table_hash(hashes_ref[slot as usize]),
             || next_idx,
         );
-        let slot = idx as usize;
-        if inserted {
-            self.keys.push(key);
-            self.hashes.push(hash);
-            for col in &mut self.rider_cols {
-                col.push_empty();
-            }
-            if old_table_bytes > 0 {
-                budget.release_transient(old_table_bytes);
-            }
+        let slot = next_idx as usize;
+        self.keys.push(key);
+        self.hashes.push(hash);
+        for col in &mut self.rider_cols {
+            col.push_empty();
+        }
+        if old_table_bytes > 0 {
+            budget.release_transient(old_table_bytes);
         }
         self.last = Some((key, slot));
         Ok(slot)
+    }
+
+    /// Compares one stored [`CompositePart`] against a candidate
+    /// [`BorrowedCompositePart`] using reusable `scratch`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates lazy front-coded dictionary resolution errors.
+    fn composite_part_matches(
+        stored: CompositePart,
+        cand: BorrowedCompositePart<'_>,
+        dicts: &DictRegistry,
+        scratch: &mut DictComparisonScratch,
+    ) -> DataFusionResult<bool> {
+        match cand {
+            BorrowedCompositePart::Resolved(p) => dicts.try_composite_part_eq(stored, p, scratch),
+            BorrowedCompositePart::BorrowedBytes(bytes) => match stored {
+                CompositePart::Bytes(r) => {
+                    dicts.try_with_bytes(r, &mut scratch.left, |b| b == bytes)
+                }
+                _ => Ok(false),
+            },
+        }
+    }
+
+    /// Probes RLE cache and hash table for an existing composite key matching
+    /// `(parts, hash)` without copying borrowed bytes.
+    ///
+    /// # Errors
+    ///
+    /// Propagates lazy front-coded dictionary resolution errors.
+    fn probe_existing_composite(
+        &mut self,
+        parts: [BorrowedCompositePart<'_>; 2],
+        hash: u64,
+        dicts: &DictRegistry,
+        scratch: &mut DictComparisonScratch,
+    ) -> DataFusionResult<Option<(DictCodeRef, usize)>> {
+        if let Some((last_k, last_slot)) = self.last
+            && self.hashes[last_slot] == hash
+        {
+            let existing = dicts.composite(last_k);
+            if Self::composite_part_matches(existing.parts[0], parts[0], dicts, scratch)?
+                && Self::composite_part_matches(existing.parts[1], parts[1], dicts, scratch)?
+            {
+                return Ok(Some((last_k, last_slot)));
+            }
+        }
+        let th = table_hash(hash);
+        let mut eq_err: Option<DataFusionError> = None;
+        let keys_ref = &self.keys;
+        let hashes_ref = &self.hashes;
+        let found = self.table.find(th, |&slot| {
+            if eq_err.is_some() {
+                return false;
+            }
+            let s = slot as usize;
+            if hashes_ref[s] != hash {
+                return false;
+            }
+            let existing = dicts.composite(keys_ref[s]);
+            match Self::composite_part_matches(existing.parts[0], parts[0], dicts, scratch) {
+                Ok(false) => false,
+                Ok(true) => {
+                    match Self::composite_part_matches(existing.parts[1], parts[1], dicts, scratch)
+                    {
+                        Ok(equal) => equal,
+                        Err(e) => {
+                            eq_err = Some(e);
+                            false
+                        }
+                    }
+                }
+                Err(e) => {
+                    eq_err = Some(e);
+                    false
+                }
+            }
+        });
+        if let Some(err) = eq_err {
+            return Err(err);
+        }
+        if let Some(&existing) = found {
+            let slot = existing as usize;
+            let retained = self.keys[slot];
+            self.last = Some((retained, slot));
+            return Ok(Some((retained, slot)));
+        }
+        Ok(None)
+    }
+
+    /// Resolves borrowed fallback byte parts into owned dictionary entries on a
+    /// confirmed composite miss.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if owned-bytes storage
+    /// cannot be admitted against `budget`.
+    fn materialize_composite_parts(
+        parts: [BorrowedCompositePart<'_>; 2],
+        state: &mut CompositeInternState<'_>,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<[CompositePart; 2]> {
+        let mut resolved = [CompositePart::Null; 2];
+        for (idx, part) in parts.into_iter().enumerate() {
+            resolved[idx] = match part {
+                BorrowedCompositePart::Resolved(p) => p,
+                BorrowedCompositePart::BorrowedBytes(bytes) => {
+                    let owned_id = if let Some(id) = *state.owned_bytes_dict_id {
+                        id
+                    } else {
+                        let id = state.registry.register_owned_bytes_dict(budget)?;
+                        *state.owned_bytes_dict_id = Some(id);
+                        id
+                    };
+                    let code_ref = state
+                        .registry
+                        .try_register_owned_bytes(owned_id, bytes, budget)?;
+                    CompositePart::Bytes(code_ref)
+                }
+            };
+        }
+        Ok(resolved)
+    }
+
+    /// Probes or interns a two-component composite key (with either resolved
+    /// dictionary parts or borrowed fallback byte slices) in a single canonical
+    /// probe. Copies borrowed bytes only on a confirmed miss, then performs one
+    /// combined pre-admission for identity, table, key, hash, and rider growth.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM or propagates
+    /// front-coded collision resolution errors.
+    pub(super) fn try_intern_composite(
+        &mut self,
+        parts: [BorrowedCompositePart<'_>; 2],
+        hash: u64,
+        state: &mut CompositeInternState<'_>,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<(DictCodeRef, usize)> {
+        if let Some(hit) =
+            self.probe_existing_composite(parts, hash, state.registry, state.scratch)?
+        {
+            return Ok(hit);
+        }
+        let resolved = Self::materialize_composite_parts(parts, state, budget)?;
+        let identity = CompositeIdentity {
+            parts: resolved,
+            hash,
+        };
+        let identity_growth = state
+            .registry
+            .composite_growth_bytes_for_one(state.composite_dict_id);
+        let table_peak = flat_tag_table_next_growth_peak(&self.table);
+        let rider_growth: usize = self
+            .rider_cols
+            .iter()
+            .map(WorkerRiderCol::growth_bytes_for_one)
+            .sum();
+        let vec_growth = vec_growth_bytes_for(&self.keys, 1)
+            .saturating_add(vec_growth_bytes_for(&self.hashes, 1))
+            .saturating_add(rider_growth);
+        let old_table_bytes = if table_peak > 0 {
+            self.table.allocation_size()
+        } else {
+            0
+        };
+        budget.pre_admit(
+            identity_growth
+                .saturating_add(table_peak)
+                .saturating_add(vec_growth),
+        )?;
+
+        let retained_key = state
+            .registry
+            .try_push_composite(state.composite_dict_id, identity)?;
+        let next_idx = u32::try_from(self.keys.len()).expect("worker group count fits in u32");
+        let hashes_ref = &self.hashes;
+        let _ = self.table.get_or_insert_with(
+            table_hash(hash),
+            |_| false,
+            |&slot| table_hash(hashes_ref[slot as usize]),
+            || next_idx,
+        );
+        let slot = next_idx as usize;
+        self.keys.push(retained_key);
+        self.hashes.push(hash);
+        for col in &mut self.rider_cols {
+            col.push_empty();
+        }
+        if old_table_bytes > 0 {
+            budget.release_transient(old_table_bytes);
+        }
+        self.last = Some((retained_key, slot));
+        Ok((retained_key, slot))
     }
 
     /// Folds an entire `num_rows` tile across all rider columns using resolved
@@ -286,6 +524,8 @@ pub(super) enum DictTileRef<'a> {
         /// Optional precomputed per-entry 64-bit hashes.
         entry_hashes: Option<&'a [u64]>,
     },
+    /// Retained front-coded fingerprint dictionary resolved lazily on demand.
+    FrontCoded(&'a Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>),
 }
 
 impl<'a> DictTileRef<'a> {
@@ -295,6 +535,7 @@ impl<'a> DictTileRef<'a> {
         match *self {
             Self::Flat(d) => d.flat().len(),
             Self::VarBinView { dict, .. } => dict.len(),
+            Self::FrontCoded(e) => e.table.fingerprints.len(),
         }
     }
 
@@ -304,6 +545,7 @@ impl<'a> DictTileRef<'a> {
         match *self {
             Self::Flat(d) => d.entry_hashes(),
             Self::VarBinView { entry_hashes, .. } => entry_hashes,
+            Self::FrontCoded(_) => None,
         }
     }
 
@@ -313,6 +555,7 @@ impl<'a> DictTileRef<'a> {
         match *self {
             Self::Flat(_) => true,
             Self::VarBinView { validity, .. } => matches!(validity, Mask::AllTrue(_)),
+            Self::FrontCoded(e) => e.table.validity.is_none(),
         }
     }
 
@@ -322,6 +565,7 @@ impl<'a> DictTileRef<'a> {
         match *self {
             Self::Flat(_) => true,
             Self::VarBinView { validity, .. } => validity.value(idx),
+            Self::FrontCoded(e) => u32::try_from(idx).is_ok_and(|c| e.table.is_valid(c)),
         }
     }
 
@@ -334,6 +578,7 @@ impl<'a> DictTileRef<'a> {
                 let idx = usize::try_from(code).ok()?;
                 (idx < dict.len()).then(|| dict.bytes_at(idx))
             }
+            Self::FrontCoded(_) => None,
         }
     }
 
@@ -343,6 +588,7 @@ impl<'a> DictTileRef<'a> {
         match *self {
             Self::Flat(d) => retained.ptr_eq_flat(d.flat()),
             Self::VarBinView { dict, .. } => retained.ptr_eq_cached(dict),
+            Self::FrontCoded(e) => retained.ptr_eq_front_coded(e),
         }
     }
 
@@ -360,6 +606,7 @@ impl<'a> DictTileRef<'a> {
         match *self {
             Self::Flat(d) => registry.register_flat(d, budget),
             Self::VarBinView { dict, .. } => registry.register_cached_vbv(dict, budget),
+            Self::FrontCoded(e) => registry.register_front_coded(e, budget),
         }
     }
 
@@ -369,6 +616,7 @@ impl<'a> DictTileRef<'a> {
         match self {
             Self::Flat(d) => RetainedDict::Flat(d.clone()),
             Self::VarBinView { dict, .. } => RetainedDict::VarBinView(Arc::clone(dict)),
+            Self::FrontCoded(e) => RetainedDict::FrontCoded(Arc::clone(e)),
         }
     }
 }
@@ -390,6 +638,9 @@ pub(super) struct DictGroupCodeCache {
     cached_hash: Vec<u64>,
     /// Cached [`DictWorkerGroupTable`] slot per code (`UNRESOLVED_SLOT` = unresolved).
     cached_slot: Vec<u32>,
+    /// Lazily initialized front-coded dictionary resolution scratch reused
+    /// across unique codes in a tile.
+    fp_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
     /// Total dictionary slices bound by this cache.
     pub(super) dict_binds: usize,
     /// Total inline hashes computed on uncached dictionary entries.
@@ -510,6 +761,16 @@ impl DictGroupCodeCache {
         }
         let h = if let Some(h) = entry_hashes.and_then(|hs| hs.get(idx).copied()) {
             h
+        } else if let DictTileRef::FrontCoded(entry) = dict {
+            let scratch = self
+                .fp_scratch
+                .get_or_insert_with(|| entry.resolution_scratch());
+            let h = entry.with_resolved_entry_bytes(code, scratch, |opt| {
+                opt.map_or(super::NULL_KEY_HASH, |b| hasher.hash_bytes(b))
+            })?;
+            self.hashes_computed = self.hashes_computed.saturating_add(1);
+            self.cached_hash[idx] = h;
+            h
         } else {
             let bytes = dict.get_bytes(code).ok_or_else(|| {
                 DataFusionError::Internal(format!(
@@ -587,6 +848,16 @@ impl DictGroupCodeCache {
             return Ok((gk, h, slot));
         }
         let h = if let Some(h) = entry_hashes.and_then(|hs| hs.get(idx).copied()) {
+            h
+        } else if let DictTileRef::FrontCoded(entry) = dict {
+            let scratch = self
+                .fp_scratch
+                .get_or_insert_with(|| entry.resolution_scratch());
+            let h = entry.with_resolved_entry_bytes(code, scratch, |opt| {
+                opt.map_or(super::NULL_KEY_HASH, |b| hasher.hash_bytes(b))
+            })?;
+            self.hashes_computed = self.hashes_computed.saturating_add(1);
+            self.cached_hash[idx] = h;
             h
         } else {
             let bytes = dict.get_bytes(code).ok_or_else(|| {
@@ -898,14 +1169,21 @@ fn cmp_dict_rider_state_sql(
 
 /// Compares two [`DictMergedGroup`]s according to `spec` (`Less` means `a`
 /// ranks earlier / better in final SQL output), resolving dictionary bytes
-/// from `dicts` only on key tie-breaks.
+/// Fallibly compares two [`DictMergedGroup`]s in SQL output order, resolving
+/// from `dicts` through `scratch` only on key tie-breaks.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if lazy front-coded resolution fails or exceeds
+/// the query memory pool.
 #[inline]
-fn cmp_dict_merged_group(
+fn try_cmp_dict_merged_group(
     a: &DictMergedGroup,
     b: &DictMergedGroup,
     spec: DistinctTopKSpec,
     dicts: &DictRegistry,
-) -> std::cmp::Ordering {
+    scratch: &mut DictComparisonScratch,
+) -> DataFusionResult<std::cmp::Ordering> {
     let primary = match spec.order_by {
         DistinctTopKOrderBy::DistinctCount(idx) => {
             let ca = a.distinct_counts.get(idx).copied().unwrap_or(0);
@@ -921,63 +1199,32 @@ fn cmp_dict_merged_group(
         },
     };
     if primary != std::cmp::Ordering::Equal {
-        return primary;
+        return Ok(primary);
     }
     let (key_desc, key_nulls_first) = spec.key_tie_break.unwrap_or((false, false));
-    dicts.cmp_ref(a.key, b.key, key_desc, key_nulls_first)
-}
-
-/// Heap element wrapping [`DictMergedGroup`] so the worst current winner sits
-/// at the top of the max-[`BinaryHeap`].
-pub(super) struct DictTopKHeapEntry<'a> {
-    /// Candidate merged group.
-    group: DictMergedGroup,
-    /// Shared Top-K specification.
-    spec: DistinctTopKSpec,
-    /// Shared dictionary registry for key tie-breaks.
-    dicts: &'a DictRegistry,
-}
-
-impl PartialEq for DictTopKHeapEntry<'_> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == std::cmp::Ordering::Equal
-    }
-}
-
-impl Eq for DictTopKHeapEntry<'_> {}
-
-impl PartialOrd for DictTopKHeapEntry<'_> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for DictTopKHeapEntry<'_> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        cmp_dict_merged_group(&self.group, &other.group, self.spec, self.dicts)
-    }
+    dicts.try_cmp_ref(a.key, b.key, key_desc, key_nulls_first, scratch)
 }
 
 /// Bounded Top-K max-heap retaining at most `limit + offset` winning
-/// [`DictMergedGroup`]s while tracking exact heap bytes.
+/// [`DictMergedGroup`]s (worst retained winner at index `0`) while tracking
+/// exact heap bytes and propagating fallible front-coded key comparisons.
 pub(super) struct DictBoundedTopKHeap<'a> {
     /// Top-K ordering and retention spec.
     spec: DistinctTopKSpec,
     /// Shared dictionary registry.
     dicts: &'a DictRegistry,
-    /// Bounded max-heap of winning groups.
-    pub(super) heap: BinaryHeap<DictTopKHeapEntry<'a>>,
+    /// Bounded binary max-heap of winning groups (`heap[0]` is worst).
+    pub(super) heap: Vec<DictMergedGroup>,
     /// Running extra heap bytes across resident groups.
     retained_extra_bytes: usize,
+    /// Reusable left/right front-coded comparison scratch.
+    scratch: DictComparisonScratch,
 }
 
 impl<'a> DictBoundedTopKHeap<'a> {
     /// Bytes reserved per heap slot, excluding owned group payloads.
     pub(super) const fn entry_bytes() -> usize {
-        size_of::<DictTopKHeapEntry<'a>>()
+        size_of::<DictMergedGroup>()
     }
 
     /// Pre-admits only slots supported by the input and the available region.
@@ -998,8 +1245,9 @@ impl<'a> DictBoundedTopKHeap<'a> {
         Ok(Self {
             spec,
             dicts,
-            heap: BinaryHeap::with_capacity(capacity),
+            heap: Vec::with_capacity(capacity),
             retained_extra_bytes: 0,
+            scratch: DictComparisonScratch::default(),
         })
     }
 
@@ -1008,8 +1256,76 @@ impl<'a> DictBoundedTopKHeap<'a> {
     pub(super) fn allocated_bytes(&self) -> usize {
         self.heap
             .capacity()
-            .saturating_mul(size_of::<DictTopKHeapEntry<'a>>())
+            .saturating_mul(size_of::<DictMergedGroup>())
             .saturating_add(self.retained_extra_bytes)
+    }
+
+    /// Restores the max-heap invariant upward from `idx`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates lazy front-coded dictionary resolution errors from group
+    /// comparisons.
+    fn try_sift_up(&mut self, mut idx: usize) -> DataFusionResult<()> {
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if try_cmp_dict_merged_group(
+                &self.heap[idx],
+                &self.heap[parent],
+                self.spec,
+                self.dicts,
+                &mut self.scratch,
+            )? == std::cmp::Ordering::Greater
+            {
+                self.heap.swap(idx, parent);
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores the max-heap invariant downward from `idx` within `len`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates lazy front-coded dictionary resolution errors from group
+    /// comparisons.
+    fn try_sift_down(&mut self, mut idx: usize, len: usize) -> DataFusionResult<()> {
+        loop {
+            let left = 2 * idx + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let mut worst = left;
+            if right < len
+                && try_cmp_dict_merged_group(
+                    &self.heap[right],
+                    &self.heap[left],
+                    self.spec,
+                    self.dicts,
+                    &mut self.scratch,
+                )? == std::cmp::Ordering::Greater
+            {
+                worst = right;
+            }
+            if try_cmp_dict_merged_group(
+                &self.heap[worst],
+                &self.heap[idx],
+                self.spec,
+                self.dicts,
+                &mut self.scratch,
+            )? == std::cmp::Ordering::Greater
+            {
+                self.heap.swap(idx, worst);
+                idx = worst;
+            } else {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Offers all `groups` into the bounded heap, pre-admitting any growth.
@@ -1017,7 +1333,8 @@ impl<'a> DictBoundedTopKHeap<'a> {
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
-    /// [`DataFusionError::Execution`] on cancellation.
+    /// [`DataFusionError::Execution`] on cancellation, or propagates
+    /// front-coded comparison errors.
     pub(super) fn try_offer_all(
         &mut self,
         groups: Vec<DictMergedGroup>,
@@ -1033,34 +1350,66 @@ impl<'a> DictBoundedTopKHeap<'a> {
             if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
-            let entry = DictTopKHeapEntry {
-                group,
-                spec: self.spec,
-                dicts: self.dicts,
-            };
             if self.heap.len() < keep {
                 let payload = self
                     .retained_extra_bytes
-                    .saturating_add(entry.group.extra_heap_bytes());
-                tracked.reserve_heap_entry(&mut self.heap, base_bytes.saturating_add(payload))?;
+                    .saturating_add(group.extra_heap_bytes());
+                let vec_growth = vec_growth_bytes_for(&self.heap, 1);
+                tracked.try_grow_to(
+                    base_bytes
+                        .saturating_add(self.heap.capacity().saturating_mul(Self::entry_bytes()))
+                        .saturating_add(vec_growth)
+                        .saturating_add(payload),
+                )?;
                 self.retained_extra_bytes = payload;
-                self.heap.push(entry);
-            } else if let Some(worst) = self.heap.peek()
-                && entry < *worst
+                let idx = self.heap.len();
+                self.heap.push(group);
+                self.try_sift_up(idx)?;
+            } else if let Some(worst) = self.heap.first()
+                && try_cmp_dict_merged_group(
+                    &group,
+                    worst,
+                    self.spec,
+                    self.dicts,
+                    &mut self.scratch,
+                )? == std::cmp::Ordering::Less
             {
                 let payload = self
                     .retained_extra_bytes
-                    .saturating_sub(worst.group.extra_heap_bytes())
-                    .saturating_add(entry.group.extra_heap_bytes());
+                    .saturating_sub(worst.extra_heap_bytes())
+                    .saturating_add(group.extra_heap_bytes());
                 tracked.try_grow_to(
                     base_bytes
-                        .saturating_add(self.heap.capacity() * Self::entry_bytes())
+                        .saturating_add(self.heap.capacity().saturating_mul(Self::entry_bytes()))
                         .saturating_add(payload),
                 )?;
-                self.heap.pop();
                 self.retained_extra_bytes = payload;
-                self.heap.push(entry);
+                self.heap[0] = group;
+                let len = self.heap.len();
+                self.try_sift_down(0, len)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Sorts `self.heap` in-place into best-first SQL output order using a
+    /// fallible heap-sort traversal (zero extra allocation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` is triggered, or
+    /// propagates lazy front-coded dictionary resolution errors from sifting.
+    fn try_sort_in_place(&mut self, cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
+        let mut end = self.heap.len();
+        let mut steps = 0usize;
+        while end > 1 {
+            if steps.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            steps = steps.wrapping_add(1);
+            end -= 1;
+            self.heap.swap(0, end);
+            self.try_sift_down(0, end)?;
         }
         Ok(())
     }
@@ -1071,18 +1420,18 @@ impl<'a> DictBoundedTopKHeap<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::Execution`] on cancellation.
+    /// Returns [`DataFusionError::Execution`] on cancellation or propagates
+    /// front-coded comparison errors.
     pub(super) fn try_into_sorted_groups(
-        self,
+        mut self,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<Vec<DictMergedGroup>> {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
-        let sorted = self.heap.into_sorted_vec();
-        let mut out: Vec<DictMergedGroup> = sorted.into_iter().map(|e| e.group).collect();
-        out.shrink_to_fit();
-        Ok(out)
+        self.try_sort_in_place(cancel)?;
+        self.heap.shrink_to_fit();
+        Ok(self.heap)
     }
 
     /// Consumes the final query-wide heap and returns the winning groups in
@@ -1090,20 +1439,21 @@ impl<'a> DictBoundedTopKHeap<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::Execution`] on cancellation.
+    /// Returns [`DataFusionError::Execution`] on cancellation or propagates
+    /// front-coded comparison errors.
     pub(super) fn try_into_final_groups(
-        self,
+        mut self,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<Vec<DictMergedGroup>> {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
-        let sorted = self.heap.into_sorted_vec();
-        let mut out: Vec<DictMergedGroup> = sorted
+        self.try_sort_in_place(cancel)?;
+        let mut out: Vec<DictMergedGroup> = self
+            .heap
             .into_iter()
             .skip(self.spec.offset)
             .take(self.spec.limit)
-            .map(|e| e.group)
             .collect();
         out.shrink_to_fit();
         Ok(out)

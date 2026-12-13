@@ -1449,9 +1449,11 @@ async fn front_coded_consumers_materialize_only_required_dictionary_state() {
         streamed_entries_visited: std::sync::atomic::AtomicUsize::new(0),
     };
     drop(pinned_borrower);
+    let mut scratch = evicted_cached_entry.resolution_scratch();
     let decoded_after_evict = evicted_cached_entry
-        .with_resolved_entry_bytes(1, |opt| opt.map(<[u8]>::to_vec))
+        .with_resolved_entry_bytes(1, &mut scratch, |opt| opt.map(<[u8]>::to_vec))
         .expect("pinned borrower must decode exact entry bytes after cache eviction");
+    drop(scratch);
     assert_eq!(
         decoded_after_evict.as_deref(),
         Some(b"evict-survived".as_slice()),
@@ -1569,8 +1571,9 @@ async fn front_coded_consumers_materialize_only_required_dictionary_state() {
         crate::oracle::vortex_engine::german_str::GermanStr::from_fp128_dict_entry(slot, 1, 2),
         0xCAFE_BABE_u64,
     );
+    let mut cmp_scratch = crate::oracle::vortex_engine::german_str::StrComparisonScratch::default();
     assert!(
-        !<crate::oracle::vortex_engine::key_layout::CompactFixed64StrKey as crate::oracle::vortex_engine::key_layout::GroupKey>::eq_key(k0, k1, &store),
+        !<crate::oracle::vortex_engine::key_layout::CompactFixed64StrKey as crate::oracle::vortex_engine::key_layout::GroupKey>::try_eq_key(k0, k1, &store, &mut cmp_scratch).expect("eq"),
         "FixedPlusStr keys sharing fp_lo with distinct fp_hi must not coalesce"
     );
     // Aggregate colliding FixedPlusStr keys through WorkerKeyState and verify
@@ -1615,6 +1618,11 @@ async fn front_coded_consumers_materialize_only_required_dictionary_state() {
     drop(shared);
     drop(reg);
     drop(coll_entry);
+    assert!(
+        coll_pool.reserved() > 0,
+        "live decoder front-coded scratch must stay charged until dropped"
+    );
+    drop(decoder);
     assert_eq!(coll_pool.reserved(), 0);
 
     // Governed memory refusal before allocation on tight pool (lazy resolve + registration).
@@ -1630,10 +1638,14 @@ async fn front_coded_consumers_materialize_only_required_dictionary_state() {
         )
         .with_pool_for_test(Arc::clone(&zero_pool)),
     );
+    let mut tight_scratch = tight_entry.resolution_scratch();
     assert!(
-        tight_entry.with_resolved_entry_bytes(0, |_| ()).is_err(),
+        tight_entry
+            .with_resolved_entry_bytes(0, &mut tight_scratch, |_| ())
+            .is_err(),
         "8-byte pool must refuse lazy front-coded resolve before growing scratch"
     );
+    drop(tight_scratch);
     assert_eq!(zero_pool.reserved(), 0);
     let tight_reg = crate::oracle::vortex_engine::german_str::SharedBorrowedDictRegistry::new(
         &zero_pool, false,

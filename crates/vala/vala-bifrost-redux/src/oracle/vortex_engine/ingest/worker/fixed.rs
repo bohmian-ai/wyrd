@@ -381,3 +381,83 @@ impl WorkerKeyState<u128> {
         hashes
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+impl<K: super::GroupKey> WorkerKeyState<K> {
+    /// Returns total logical bytes written to the worker's temporary spill file.
+    #[inline]
+    #[must_use]
+    pub fn spilled_bytes(&self) -> u64 {
+        self.spill_store
+            .as_ref()
+            .map_or(0, super::SpillStore::bytes_written)
+    }
+
+    /// Returns total logical records written to the worker's temporary spill file.
+    #[inline]
+    #[must_use]
+    pub fn spilled_records(&self) -> u64 {
+        self.spill_store
+            .as_ref()
+            .map_or(0, super::SpillStore::records_spilled)
+    }
+
+    /// Probes or inserts `(key, hash)` in the worker's L2 table without
+    /// exceeding [`Self::l2_max_entries`], returning a mutable slice over the
+    /// group's [`AccSlot`]s on hit or admitted insert, or `None` when the L2
+    /// table is at capacity and `key` is not already resident (leaving all
+    /// existing entries intact).
+    pub fn try_l2_find_or_insert(
+        &mut self,
+        key: K,
+        hash: u64,
+        aggs: &[AggKind],
+        dicts: &[super::BorrowedDict],
+        arena: &super::StrArena,
+    ) -> Option<&mut [AccSlot]> {
+        if self.oom_err.is_some() {
+            return None;
+        }
+        let store = super::StrStore::single(dicts, arena.as_slice());
+        match self.probe_l2_or_record(key, hash, &store) {
+            super::L2Probe::Error => return None,
+            super::L2Probe::Hit(slot) => {
+                self.rle_last = Some((key, slot));
+                let base = slot.saturating_mul(self.num_aggs);
+                return Some(&mut self.l2_accs[base..base + self.num_aggs]);
+            }
+            super::L2Probe::Miss => {}
+        }
+        if self.l2_keys.len() >= self.l2_max_entries {
+            return None;
+        }
+        let slot = self.l2_get_or_insert(key, hash, aggs, dicts, arena)?;
+        let base = slot.saturating_mul(self.num_aggs);
+        Some(&mut self.l2_accs[base..base + self.num_aggs])
+    }
+
+    /// Returns the L2-resident distinct keys and their flat row-major accumulators.
+    #[must_use]
+    pub fn l2_keys_and_accs(&self) -> (&[K], &[AccSlot]) {
+        (&self.l2_keys, &self.l2_accs)
+    }
+}
+
+#[cfg(test)]
+impl<K: super::GroupKey> WorkerKeyState<K> {
+    /// Returns the total rows retained in raw scatter buffers and flushed parts
+    /// are not counted; only raw (unaggregated) scattered keys are returned.
+    pub(crate) fn scattered_key_count(&self) -> usize {
+        let done: usize = self
+            .completed_scatter_parts
+            .iter()
+            .flat_map(|v| v.iter())
+            .map(|p| p.keys.len())
+            .sum();
+        done + self
+            .scatter_parts
+            .iter()
+            .map(|p| p.keys.len())
+            .sum::<usize>()
+    }
+}

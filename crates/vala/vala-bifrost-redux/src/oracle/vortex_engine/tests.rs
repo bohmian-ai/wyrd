@@ -1940,7 +1940,7 @@ async fn compressed_onpair_shared_dict_zero_decompression_and_mixed_dict_parity(
     );
     let frozen_e = shared_dicts_evict.freeze().expect("freeze evict");
     let store_e = StrStore::new(frozen_e.as_slice(), &[]);
-    store_e.with_bytes(gstr_dec, |opt| {
+    store_e.resolve_resident_bytes(gstr_dec, |opt| {
         assert_eq!(
             opt.map(|b| std::str::from_utf8(b).expect("valid utf8")),
             chunk_a_strs[0].as_deref(),
@@ -1999,7 +1999,7 @@ async fn compressed_onpair_shared_dict_zero_decompression_and_mixed_dict_parity(
     let actual_v: Vec<String> = resolved_v
         .iter()
         .map(|&(gs, _)| {
-            store_v.with_bytes(gs, |opt| {
+            store_v.resolve_resident_bytes(gs, |opt| {
                 std::str::from_utf8(opt.expect("non-null"))
                     .expect("utf8")
                     .to_owned()

@@ -372,9 +372,18 @@ impl<K: GroupKey> IngestRleSwwcStage<K> {
             ),
         };
         let cur = usize::from(*len_slot);
-        if cur > 0 && buf_slot[cur - 1].eq_key(key, store) && rle_slot[cur - 1] < u16::MAX {
-            rle_slot[cur - 1] += 1;
-            return;
+        if cur > 0 && rle_slot[cur - 1] < u16::MAX {
+            match buf_slot[cur - 1].try_eq_key(key, store, &mut state.cmp_scratch) {
+                Ok(true) => {
+                    rle_slot[cur - 1] += 1;
+                    return;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    state.record_err(err);
+                    return;
+                }
+            }
         }
         buf_slot[cur] = key;
         rle_slot[cur] = 1;

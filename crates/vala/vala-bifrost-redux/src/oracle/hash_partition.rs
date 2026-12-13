@@ -471,6 +471,7 @@ impl PartitionPlan {
     /// Builds a [`PartitionPlan`] with an explicit partition bit width (clamped
     /// to `[PARTITION_MIN_BITS, PARTITION_MAX_BITS]`) and default
     /// [`SCATTER_PAYLOAD_BYTES`].
+    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     #[must_use]
     pub const fn with_bits(bits: u8) -> Self {
@@ -487,6 +488,7 @@ impl PartitionPlan {
 
     /// Returns the default [`PartitionPlan`] used when no estimate or width is
     /// supplied ([`PARTITION_DEFAULT_BITS`] = 16 partitions, `32 KiB` blocks).
+    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     #[must_use]
     pub const fn default_plan() -> Self {
@@ -508,7 +510,7 @@ impl PartitionPlan {
     /// `self.mask <= 2,047`).
     #[inline]
     #[must_use]
-    pub(crate) fn partition_for_hash(&self, hash: u64) -> usize {
+    pub fn partition_for_hash(&self, hash: u64) -> usize {
         usize::try_from(hash & self.mask).expect("partition index fits in usize")
     }
 
@@ -590,7 +592,7 @@ impl SubSplitFilter {
     /// Returns `true` when `hash` belongs to this split slice.
     #[inline]
     #[must_use]
-    pub(crate) const fn matches(self, hash: u64) -> bool {
+    pub const fn matches(self, hash: u64) -> bool {
         self.mask == 0 || ((hash >> self.base_shift) & self.mask) == self.target
     }
 

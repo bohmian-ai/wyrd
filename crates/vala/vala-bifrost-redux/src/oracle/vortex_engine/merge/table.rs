@@ -502,6 +502,8 @@ pub(crate) struct MergeTable<K: GroupKey> {
     /// (always `0` for admitted fixed-layout plans).
     #[cfg(test)]
     generic_replay_rows: usize,
+    /// Reusable left/right front-coded comparison scratch shared across probes.
+    pub(crate) cmp_scratch: super::super::german_str::StrComparisonScratch,
 }
 
 impl<K: GroupKey> MergeTable<K> {
@@ -521,6 +523,7 @@ impl<K: GroupKey> MergeTable<K> {
             fast_insert_limit: 0,
             #[cfg(test)]
             generic_replay_rows: 0,
+            cmp_scratch: super::super::german_str::StrComparisonScratch::default(),
         }
     }
 
@@ -610,6 +613,7 @@ impl<K: GroupKey> MergeTable<K> {
             fixed_plan,
             fast_insert_limit: 0,
             generic_replay_rows: 0,
+            cmp_scratch: super::super::german_str::StrComparisonScratch::default(),
         };
         table.fast_insert_limit = table.compute_fast_insert_limit();
         tracked.sync(base_bytes.saturating_add(table.allocated_bytes()))?;
@@ -727,6 +731,20 @@ impl<K: GroupKey> MergeTable<K> {
     ) -> DataFusionResult<(usize, bool)> {
         let (tracked, base_bytes) = accounting;
         let th = table_hash(hash);
+        let hashes_opt =
+            (!K::CHEAP_REHASH && K::STORES_HASH).then_some((self.hashes.as_slice(), hash));
+        if let Some(existing) = super::super::key_layout::try_find_group_key(
+            &self.table,
+            th,
+            key,
+            &self.keys,
+            hashes_opt,
+            store,
+            &mut self.cmp_scratch,
+        )? {
+            return Ok((existing, false));
+        }
+
         let at_growth_boundary = self.keys.len() >= self.fast_insert_limit;
         let mut table_peak = 0usize;
         let mut old_table_bytes = 0usize;
@@ -735,20 +753,6 @@ impl<K: GroupKey> MergeTable<K> {
             table_peak = tp;
             let total_peak = tp.saturating_add(vec_growth);
             if total_peak > 0 {
-                let keys_ref: &[K] = &self.keys;
-                let hashes_ref: &[u64] = &self.hashes;
-                let found = if !K::CHEAP_REHASH && K::STORES_HASH {
-                    self.table.find(th, |&slot| {
-                        let s = slot as usize;
-                        hashes_ref[s] == hash && keys_ref[s].eq_key(key, store)
-                    })
-                } else {
-                    self.table
-                        .find(th, |&slot| keys_ref[slot as usize].eq_key(key, store))
-                };
-                if let Some(&existing) = found {
-                    return Ok((existing as usize, false));
-                }
                 old_table_bytes = self.table.allocation_size();
                 tracked.try_grow_to(
                     base_bytes
@@ -761,48 +765,36 @@ impl<K: GroupKey> MergeTable<K> {
         let next_idx = u32::try_from(self.keys.len()).expect("partition groups fit in u32");
         let keys_ref: &[K] = &self.keys;
         let hashes_ref: &[u64] = &self.hashes;
-        let (&mut idx, inserted) = if K::CHEAP_REHASH {
+        let _ = if K::CHEAP_REHASH {
             self.table.get_or_insert_with(
                 th,
-                |&slot| keys_ref[slot as usize].eq_key(key, store),
+                |_| false,
                 |&slot| table_hash(keys_ref[slot as usize].hash_key(store, hasher)),
-                || next_idx,
-            )
-        } else if K::STORES_HASH {
-            self.table.get_or_insert_with(
-                th,
-                |&slot| {
-                    let s = slot as usize;
-                    hashes_ref[s] == hash && keys_ref[s].eq_key(key, store)
-                },
-                |&slot| table_hash(hashes_ref[slot as usize]),
                 || next_idx,
             )
         } else {
             self.table.get_or_insert_with(
                 th,
-                |&slot| keys_ref[slot as usize].eq_key(key, store),
+                |_| false,
                 |&slot| table_hash(hashes_ref[slot as usize]),
                 || next_idx,
             )
         };
-        if inserted {
-            self.keys.push(key);
-            if !K::CHEAP_REHASH {
-                self.hashes.push(hash);
-            }
-            if at_growth_boundary && self.word_layout.stride > 0 {
-                self.acc_words.reserve(self.word_layout.stride);
-            }
-            self.word_layout.init_group(&mut self.acc_words, aggs);
-            if at_growth_boundary {
-                self.fast_insert_limit = self.compute_fast_insert_limit();
-                if table_peak > 0 && old_table_bytes > 0 {
-                    tracked.sync(base_bytes.saturating_add(self.allocated_bytes()))?;
-                }
+        self.keys.push(key);
+        if !K::CHEAP_REHASH {
+            self.hashes.push(hash);
+        }
+        if at_growth_boundary && self.word_layout.stride > 0 {
+            self.acc_words.reserve(self.word_layout.stride);
+        }
+        self.word_layout.init_group(&mut self.acc_words, aggs);
+        if at_growth_boundary {
+            self.fast_insert_limit = self.compute_fast_insert_limit();
+            if table_peak > 0 && old_table_bytes > 0 {
+                tracked.sync(base_bytes.saturating_add(self.allocated_bytes()))?;
             }
         }
-        Ok((idx as usize, inserted))
+        Ok((next_idx as usize, true))
     }
 
     /// Shared prefetch-ring, probe/insert, and incremental memory-accounting
@@ -1427,8 +1419,13 @@ mod tests {
             crate::oracle::vortex_engine::german_str::mix_u64(self.0)
         }
 
-        fn eq_key(self, other: Self, _store: &StrStore<'_>) -> bool {
-            self.0 == other.0
+        fn try_eq_key(
+            self,
+            other: Self,
+            _store: &StrStore<'_>,
+            _scratch: &mut crate::oracle::vortex_engine::german_str::StrComparisonScratch,
+        ) -> DataFusionResult<bool> {
+            Ok(self.0 == other.0)
         }
 
         fn tag_arena_id(self, _worker_idx: u16) -> Self {

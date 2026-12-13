@@ -1,13 +1,13 @@
 use super::{
     Arc, BoundedPairInsert, ByteArena, CancellationToken, DICT_LOCAL_SLOT_CACHE_SLOTS,
-    DataFusionError, DataFusionResult, DedupContext, DictCodeRef, DictDistinctPair, DictRegistry,
-    DistinctDedupScratch, DistinctOwnerFilter, DistinctPair, DistinctScalar, DistinctValue,
-    FlatTagTable, LocalByteHasher, MemoryPool, MergeGroupKey, MergePhaseGrant, OwnerFoldConfig,
-    PairScratch, PairSource, TrackedReservation, estimate_flat_tag_table_bytes, fill_owner_region,
-    flat_tag_table_next_growth_peak, fold_owner_region_subsplit,
-    owner_region_partial_leaf_retained_bytes_for_sizes, split_dict_owner_region_pair_cap,
-    split_dict_owner_region_partial_pair_cap, split_owner_region_pair_cap,
-    split_owner_region_partial_pair_cap, table_hash,
+    DataFusionError, DataFusionResult, DedupContext, DictCodeRef, DictComparisonScratch,
+    DictDistinctPair, DictRegistry, DistinctDedupScratch, DistinctOwnerFilter, DistinctPair,
+    DistinctScalar, DistinctValue, FlatTagTable, LocalByteHasher, MemoryPool, MergeGroupKey,
+    MergePhaseGrant, OwnerFoldConfig, PairScratch, PairSource, TrackedReservation,
+    estimate_flat_tag_table_bytes, fill_owner_region, flat_tag_table_next_growth_peak,
+    fold_owner_region_subsplit, owner_region_partial_leaf_retained_bytes_for_sizes,
+    split_dict_owner_region_pair_cap, split_dict_owner_region_partial_pair_cap,
+    split_owner_region_pair_cap, split_owner_region_partial_pair_cap, table_hash,
 };
 #[cfg(test)]
 use super::{
@@ -68,6 +68,11 @@ pub(super) struct DictDedupScratch<V: DistinctValue> {
     /// Inserts remaining before the table's next growth; `0` forces the
     /// admission-checked slow path in `try_insert_pair`.
     headroom: usize,
+    /// Reusable left/right front-coded comparison scratch owned across leaves.
+    pub(super) cmp_scratch: DictComparisonScratch,
+    /// Successful pair insertions in the current leaf (tests only).
+    #[cfg(test)]
+    pub(super) inserted_pairs: usize,
 }
 
 impl<V: DistinctValue> DictDedupScratch<V> {
@@ -87,6 +92,9 @@ impl<V: DistinctValue> DictDedupScratch<V> {
             table,
             seen: Vec::with_capacity(init_cap),
             headroom,
+            cmp_scratch: DictComparisonScratch::default(),
+            #[cfg(test)]
+            inserted_pairs: 0,
         }
     }
 
@@ -95,6 +103,10 @@ impl<V: DistinctValue> DictDedupScratch<V> {
         self.table.clear();
         self.seen.clear();
         self.headroom = flat_tag_table_insert_headroom(&self.table);
+        #[cfg(test)]
+        {
+            self.inserted_pairs = 0;
+        }
     }
 
     /// Returns heap bytes currently retained by this scratch owner.
@@ -107,12 +119,53 @@ impl<V: DistinctValue> DictDedupScratch<V> {
         )
     }
 
+    /// Probes `self.table` for `pair` using fallible dictionary equality,
+    /// returning any front-coded resolution error before mutation.
+    ///
+    /// # Errors
+    ///
+    /// Propagates front-coded resolution errors from [`DictRegistry::try_eq_ref`].
+    #[inline]
+    fn try_contains_pair(
+        &mut self,
+        pair: DictDistinctPair<V>,
+        arena: &ByteArena,
+        dicts: &DictRegistry,
+    ) -> DataFusionResult<bool> {
+        let h = pair.pair_hash;
+        let th = table_hash(h);
+        let seen_ref = &self.seen;
+        let cmp_scratch = &mut self.cmp_scratch;
+        let mut eq_err: Option<DataFusionError> = None;
+        let found = self.table.find(th, |&idx| {
+            if eq_err.is_some() {
+                return false;
+            }
+            let existing = seen_ref[idx as usize];
+            if existing.pair_hash != h || !existing.val.eq_val(pair.val, arena) {
+                return false;
+            }
+            match dicts.try_eq_ref(existing.key, pair.key, cmp_scratch) {
+                Ok(equal) => equal,
+                Err(err) => {
+                    eq_err = Some(err);
+                    false
+                }
+            }
+        });
+        if let Some(err) = eq_err {
+            return Err(err);
+        }
+        Ok(found.is_some())
+    }
+
     /// Probes or inserts `pair`, pre-admitting any growth via `tracked` before
     /// mutating state.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM.
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM or propagates
+    /// front-coded resolution errors.
     ///
     /// # Panics
     ///
@@ -126,45 +179,32 @@ impl<V: DistinctValue> DictDedupScratch<V> {
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<bool> {
+        if self.try_contains_pair(pair, arena, dicts)? {
+            return Ok(false);
+        }
         let h = pair.pair_hash;
         let th = table_hash(h);
         if self.headroom > 0 && self.seen.len() < self.seen.capacity() {
             let next_idx = u32::try_from(self.seen.len()).expect("distinct count fits in u32");
             let seen_ref = &self.seen;
-            let (_, inserted) = self.table.get_or_insert_with(
+            let _ = self.table.get_or_insert_with(
                 th,
-                |&idx| {
-                    let existing = seen_ref[idx as usize];
-                    existing.pair_hash == h
-                        && dicts.eq_ref(existing.key, pair.key)
-                        && existing.val.eq_val(pair.val, arena)
-                },
+                |_| false,
                 |&idx| table_hash(seen_ref[idx as usize].pair_hash),
                 || next_idx,
             );
-            if inserted {
-                self.seen.push(pair);
-                self.headroom -= 1;
+            self.seen.push(pair);
+            #[cfg(test)]
+            {
+                self.inserted_pairs = self.inserted_pairs.saturating_add(1);
             }
-            return Ok(inserted);
+            self.headroom -= 1;
+            return Ok(true);
         }
         let table_peak = flat_tag_table_next_growth_peak(&self.table);
         let vec_peak = vec_realloc_peak_bytes_for(&self.seen, 1);
         let total_peak = table_peak.saturating_add(vec_peak);
         if total_peak > 0 {
-            let seen_ref = &self.seen;
-            if self
-                .table
-                .find(th, |&idx| {
-                    let existing = seen_ref[idx as usize];
-                    existing.pair_hash == h
-                        && dicts.eq_ref(existing.key, pair.key)
-                        && existing.val.eq_val(pair.val, arena)
-                })
-                .is_some()
-            {
-                return Ok(false);
-            }
             tracked.try_grow_to(
                 base_bytes
                     .saturating_add(self.allocated_bytes())
@@ -174,46 +214,22 @@ impl<V: DistinctValue> DictDedupScratch<V> {
 
         let next_idx = u32::try_from(self.seen.len()).expect("distinct count fits in u32");
         let seen_ref = &self.seen;
-        let (_, inserted) = self.table.get_or_insert_with(
+        let _ = self.table.get_or_insert_with(
             th,
-            |&idx| {
-                let existing = seen_ref[idx as usize];
-                existing.pair_hash == h
-                    && dicts.eq_ref(existing.key, pair.key)
-                    && existing.val.eq_val(pair.val, arena)
-            },
+            |_| false,
             |&idx| table_hash(seen_ref[idx as usize].pair_hash),
             || next_idx,
         );
-        if inserted {
-            self.seen.push(pair);
-            if total_peak > 0 {
-                tracked.sync_exact(base_bytes.saturating_add(self.allocated_bytes()))?;
-            }
-            self.headroom = flat_tag_table_insert_headroom(&self.table);
+        self.seen.push(pair);
+        #[cfg(test)]
+        {
+            self.inserted_pairs = self.inserted_pairs.saturating_add(1);
         }
-        Ok(inserted)
-    }
-
-    /// Returns `true` if `pair` is already present in this scratch table.
-    #[inline]
-    fn contains_pair(
-        &self,
-        pair: DictDistinctPair<V>,
-        arena: &ByteArena,
-        dicts: &DictRegistry,
-    ) -> bool {
-        let h = pair.pair_hash;
-        let th = table_hash(h);
-        let seen_ref = &self.seen;
-        self.table
-            .find(th, |&idx| {
-                let existing = seen_ref[idx as usize];
-                existing.pair_hash == h
-                    && dicts.eq_ref(existing.key, pair.key)
-                    && existing.val.eq_val(pair.val, arena)
-            })
-            .is_some()
+        if total_peak > 0 {
+            tracked.sync_exact(base_bytes.saturating_add(self.allocated_bytes()))?;
+        }
+        self.headroom = flat_tag_table_insert_headroom(&self.table);
+        Ok(true)
     }
 
     /// Probes or inserts `pair` into this bounded scratch table, returning
@@ -223,7 +239,8 @@ impl<V: DistinctValue> DictDedupScratch<V> {
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if reserving growth
-    /// within `max_pairs` exceeds `tracked`.
+    /// within `max_pairs` exceeds `tracked` or propagates front-coded
+    /// resolution errors.
     #[inline]
     fn try_insert_pair_bounded(
         &mut self,
@@ -235,19 +252,7 @@ impl<V: DistinctValue> DictDedupScratch<V> {
         base_bytes: usize,
     ) -> DataFusionResult<BoundedPairInsert> {
         if self.seen.len() >= max_pairs {
-            let h = pair.pair_hash;
-            let th = table_hash(h);
-            let seen_ref = &self.seen;
-            if self
-                .table
-                .find(th, |&idx| {
-                    let existing = seen_ref[idx as usize];
-                    existing.pair_hash == h
-                        && dicts.eq_ref(existing.key, pair.key)
-                        && existing.val.eq_val(pair.val, arena)
-                })
-                .is_some()
-            {
+            if self.try_contains_pair(pair, arena, dicts)? {
                 return Ok(BoundedPairInsert::Duplicate);
             }
             return Ok(BoundedPairInsert::Overflow);
@@ -378,6 +383,7 @@ impl DictLocalGroupCounts {
         key: DictCodeRef,
         dicts: &DictRegistry,
         hasher: &LocalByteHasher,
+        scratch: &mut DictComparisonScratch,
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<()> {
@@ -412,14 +418,31 @@ impl DictLocalGroupCounts {
                 return Ok(());
             }
         }
-        let h = dicts.hash_ref(key, hasher);
+        let h = dicts.try_hash_ref(key, hasher, scratch)?;
         let th = table_hash(h);
         let keys_ref = &self.keys;
         let hashes_ref = &self.hashes;
-        let slot = if let Some(&slot_u32) = self.table.find(th, |&idx| {
+        let mut eq_err: Option<DataFusionError> = None;
+        let found = self.table.find(th, |&idx| {
+            if eq_err.is_some() {
+                return false;
+            }
             let s = idx as usize;
-            hashes_ref[s] == h && dicts.eq_ref(keys_ref[s], key)
-        }) {
+            if hashes_ref[s] != h {
+                return false;
+            }
+            match dicts.try_eq_ref(keys_ref[s], key, scratch) {
+                Ok(equal) => equal,
+                Err(err) => {
+                    eq_err = Some(err);
+                    false
+                }
+            }
+        });
+        if let Some(err) = eq_err {
+            return Err(err);
+        }
+        let slot = if let Some(&slot_u32) = found {
             let s = slot_u32 as usize;
             self.counts[s] = self.counts[s].saturating_add(1);
             s
@@ -437,27 +460,19 @@ impl DictLocalGroupCounts {
                 )?;
             }
             let next_idx = u32::try_from(self.keys.len()).expect("local group count fits in u32");
-            let keys_ref = &self.keys;
             let hashes_ref = &self.hashes;
-            let (&mut idx, inserted) = self.table.get_or_insert_with(
+            let _ = self.table.get_or_insert_with(
                 th,
-                |&s| {
-                    let si = s as usize;
-                    hashes_ref[si] == h && dicts.eq_ref(keys_ref[si], key)
-                },
+                |_| false,
                 |&s| table_hash(hashes_ref[s as usize]),
                 || next_idx,
             );
-            let s = idx as usize;
-            if inserted {
-                self.keys.push(key);
-                self.hashes.push(h);
-                self.counts.push(1);
-                if total_peak > 0 {
-                    tracked.sync_exact(base_bytes.saturating_add(self.allocated_bytes()))?;
-                }
-            } else {
-                self.counts[s] = self.counts[s].saturating_add(1);
+            let s = next_idx as usize;
+            self.keys.push(key);
+            self.hashes.push(h);
+            self.counts.push(1);
+            if total_peak > 0 {
+                tracked.sync_exact(base_bytes.saturating_add(self.allocated_bytes()))?;
             }
             s
         };
@@ -625,6 +640,7 @@ impl DictLocalGroupValues {
         build_scalar: impl FnOnce() -> DistinctScalar,
         dicts: &DictRegistry,
         hasher: &LocalByteHasher,
+        scratch: &mut DictComparisonScratch,
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<()> {
@@ -648,14 +664,31 @@ impl DictLocalGroupValues {
             self.last = Some((key, s));
             s
         } else {
-            let h = dicts.hash_ref(key, hasher);
+            let h = dicts.try_hash_ref(key, hasher, scratch)?;
             let th = table_hash(h);
             let keys_ref = &self.keys;
             let hashes_ref = &self.hashes;
-            let resolved = if let Some(&slot_u32) = self.table.find(th, |&idx| {
+            let mut eq_err: Option<DataFusionError> = None;
+            let found = self.table.find(th, |&idx| {
+                if eq_err.is_some() {
+                    return false;
+                }
                 let s = idx as usize;
-                hashes_ref[s] == h && dicts.eq_ref(keys_ref[s], key)
-            }) {
+                if hashes_ref[s] != h {
+                    return false;
+                }
+                match dicts.try_eq_ref(keys_ref[s], key, scratch) {
+                    Ok(equal) => equal,
+                    Err(err) => {
+                        eq_err = Some(err);
+                        false
+                    }
+                }
+            });
+            if let Some(err) = eq_err {
+                return Err(err);
+            }
+            let resolved = if let Some(&slot_u32) = found {
                 slot_u32 as usize
             } else {
                 let table_peak = flat_tag_table_next_growth_peak(&self.table);
@@ -672,26 +705,20 @@ impl DictLocalGroupValues {
                 }
                 let next_idx =
                     u32::try_from(self.keys.len()).expect("local group count fits in u32");
-                let keys_ref = &self.keys;
                 let hashes_ref = &self.hashes;
-                let (&mut idx, inserted) = self.table.get_or_insert_with(
+                let _ = self.table.get_or_insert_with(
                     th,
-                    |&s| {
-                        let si = s as usize;
-                        hashes_ref[si] == h && dicts.eq_ref(keys_ref[si], key)
-                    },
+                    |_| false,
                     |&s| table_hash(hashes_ref[s as usize]),
                     || next_idx,
                 );
-                if inserted {
-                    self.keys.push(key);
-                    self.hashes.push(h);
-                    self.values.push(Vec::new());
-                    if total_peak > 0 {
-                        tracked.sync_exact(base_bytes.saturating_add(self.allocated_bytes()))?;
-                    }
+                self.keys.push(key);
+                self.hashes.push(h);
+                self.values.push(Vec::new());
+                if total_peak > 0 {
+                    tracked.sync_exact(base_bytes.saturating_add(self.allocated_bytes()))?;
                 }
-                idx as usize
+                next_idx as usize
             };
             let slot_u32 = u32::try_from(resolved).expect("local group slot fits in u32");
             if key.is_null() {
@@ -813,6 +840,7 @@ pub(super) fn fold_dict_owner_region_subsplit<V: DistinctValue>(
     acc_bytes: &mut usize,
     on_deduped_pairs: &mut impl FnMut(
         &[DictDistinctPair<V>],
+        &mut DictComparisonScratch,
         &mut TrackedReservation,
         usize,
     ) -> DataFusionResult<usize>,
@@ -838,10 +866,15 @@ pub(super) fn fold_dict_owner_region_subsplit<V: DistinctValue>(
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
             seen_checked = seen_checked.wrapping_add(1);
-            if !filter.pair.matches(entry.pair_hash)
-                || filter
-                    .group
-                    .is_some_and(|group| !group.matches(dicts.hash_ref(entry.key, cfg.hasher)))
+            if !filter.pair.matches(entry.pair_hash) {
+                continue;
+            }
+            if let Some(group) = filter.group
+                && !group.matches(dicts.try_hash_ref(
+                    entry.key,
+                    cfg.hasher,
+                    &mut dedup.cmp_scratch,
+                )?)
             {
                 continue;
             }
@@ -867,7 +900,7 @@ pub(super) fn fold_dict_owner_region_subsplit<V: DistinctValue>(
                                 .to_owned(),
                         ));
                     }
-                    if dedup.contains_pair(entry, cfg.arena, dicts) {
+                    if dedup.try_contains_pair(entry, cfg.arena, dicts)? {
                         continue;
                     }
                     overflow_pair_hash = Some(entry.pair_hash);
@@ -927,7 +960,7 @@ pub(super) fn fold_dict_owner_region_subsplit<V: DistinctValue>(
         #[cfg(test)]
         OWNER_REGION_DISTINCT_FOLDS.fetch_add(1, Ordering::Relaxed);
         let dedup_bytes = dedup.allocated_bytes();
-        *acc_bytes = on_deduped_pairs(&dedup.seen, tracked, dedup_bytes)?;
+        *acc_bytes = on_deduped_pairs(&dedup.seen, &mut dedup.cmp_scratch, tracked, dedup_bytes)?;
     }
     Ok(())
 }
@@ -1093,13 +1126,13 @@ pub(super) fn dedup_dict_partition_counts<V: DistinctValue>(
     dicts: &DictRegistry,
     ctx: &DedupContext<'_>,
     on_unique_count: impl FnMut(DictCodeRef, u64, u64) -> DataFusionResult<()>,
-) -> DataFusionResult<()> {
+) -> DataFusionResult<usize> {
     if ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
     }
     let total_pairs: usize = chunks.iter().map(Vec::len).sum();
     if total_pairs == 0 {
-        return Ok(());
+        return Ok(0);
     }
 
     let mut on_unique_count = on_unique_count;
@@ -1119,6 +1152,7 @@ pub(super) fn dedup_dict_partition_counts<V: DistinctValue>(
         dicts,
     };
     let mut acc_bytes = 0usize;
+    let mut completed_pairs = 0usize;
     let fold_res = fold_dict_owner_region_subsplit(
         chunks,
         filter,
@@ -1126,10 +1160,18 @@ pub(super) fn dedup_dict_partition_counts<V: DistinctValue>(
         dedup,
         tracked,
         &mut acc_bytes,
-        &mut |pairs, tr, dedup_bytes| {
+        &mut |pairs, cmp_scratch, tr, dedup_bytes| {
+            completed_pairs = completed_pairs.saturating_add(pairs.len());
             let mut leaf_counts = DictLocalGroupCounts::new();
             for &entry in pairs {
-                leaf_counts.try_add_one(entry.key, dicts, ctx.hasher, tr, dedup_bytes)?;
+                leaf_counts.try_add_one(
+                    entry.key,
+                    dicts,
+                    ctx.hasher,
+                    cmp_scratch,
+                    tr,
+                    dedup_bytes,
+                )?;
             }
             leaf_counts.release_cache();
             leaf_counts.emit_into(ctx.cancel, &mut on_unique_count)?;
@@ -1142,5 +1184,5 @@ pub(super) fn dedup_dict_partition_counts<V: DistinctValue>(
         OWNER_TABLE_GROWTH_EVENTS.fetch_add(1, Ordering::Relaxed);
     }
     fold_res?;
-    Ok(())
+    Ok(completed_pairs)
 }

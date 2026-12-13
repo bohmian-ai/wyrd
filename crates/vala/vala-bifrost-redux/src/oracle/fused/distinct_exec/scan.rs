@@ -651,7 +651,7 @@ async fn execute_distinct_riders_scan(
     partition_filter: Option<usize>,
     diag_rider_rows: Option<datafusion::physical_plan::metrics::Count>,
     substrate: DistinctSubstrateMetrics,
-    #[cfg(test)] scan_probe: Option<Arc<ParallelScanProbe>>,
+    #[cfg(any(test, feature = "test-support"))] scan_probe: Option<Arc<ParallelScanProbe>>,
 ) -> DataFusionResult<(RecordBatch, Option<FusedReservation>)> {
     let pool = Arc::clone(context.memory_pool());
     let attempt_cancel = crate::oracle::bindings::bindings_for_task(&context)
@@ -697,7 +697,7 @@ async fn execute_distinct_riders_scan(
     let total_files = coalesced_files.len();
 
     let full_dict_col_idx = (!spec.has_filter
-        && spec.distinct_spec.group_col.is_none()
+        && spec.distinct_spec.is_global()
         && spec.distinct_spec.riders.is_empty()
         && spec.distinct_spec.distincts.len() == 1
         && spec.distinct_spec.distincts[0].val_kind == DistinctValKind::Bytes)
@@ -795,8 +795,15 @@ async fn execute_distinct_riders_scan(
             .runtime_env()
             .object_store(&spec.file_scan_config.object_store_url)?;
         let vx_session = spec.vortex_source.vortex_session().clone();
+        let hash_only_cols = composite_front_coded_hash_only_col_ids(&spec);
+        let _hash_only_guard = (!hash_only_cols.is_empty()).then(|| {
+            crate::oracle::vortex_scan::scoped_bind_hash_only_cols(
+                &spec.vortex_source,
+                hash_only_cols,
+            )
+        });
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(ref probe) = scan_probe {
             probe
                 .workers_spawned
@@ -837,7 +844,7 @@ async fn execute_distinct_riders_scan(
             let row_code_visits_w = substrate.row_code_visits.clone();
             let arena_copied_bytes_w = substrate.arena_copied_bytes.clone();
             let fallback_hits_w = substrate.fallback_hits.clone();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             let probe_w = scan_probe.clone();
 
             join_set.spawn(async move {
@@ -871,8 +878,10 @@ async fn execute_distinct_riders_scan(
                 let mut w_segments_scanned = 0usize;
                 let mut w_bytes_read = 0usize;
 
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 if let Some(ref probe) = probe_w {
+                    #[cfg(test)]
+                    aggregator.set_forced_composite_hash(probe.forced_composite_hash);
                     probe.enter();
                     if let Some(ref barrier) = probe.overlap_barrier {
                         barrier.wait().await;
@@ -914,7 +923,7 @@ async fn execute_distinct_riders_scan(
                                     w_segments_scanned = w_segments_scanned.saturating_add(slices);
                                     w_bytes_read =
                                         w_bytes_read.saturating_add(file_scanned_bytes(&file));
-                                    #[cfg(test)]
+                                    #[cfg(any(test, feature = "test-support"))]
                                     if let Some(ref probe) = probe_w {
                                         probe
                                             .full_dict_files_admitted
@@ -939,7 +948,7 @@ async fn execute_distinct_riders_scan(
                         // a fully-referenced `DictLayout` and `open_scan_batches`
                         // supplies `CachedSegments` / `SegmentIdentity` so
                         // `ImmutableFileCache` and `DictOwnerRunCache` hit in O(1).
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-support"))]
                         if let Some(ref probe) = probe_w {
                             if proven_whole_file_all_values_referenced {
                                 probe
@@ -969,7 +978,7 @@ async fn execute_distinct_riders_scan(
                             },
                             None => open_fut.await?,
                         };
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-support"))]
                         if let Some(probe) = &probe_w {
                             probe.scan_opens.fetch_add(1, AtomicOrdering::SeqCst);
                         }
@@ -1023,7 +1032,7 @@ async fn execute_distinct_riders_scan(
                         {
                             return Err(DataFusionError::Execution("query cancelled".to_owned()));
                         }
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-support"))]
                         if let Some(ref probe) = probe_w {
                             probe.record_fallback(&morsel.file);
                         }
@@ -1051,7 +1060,7 @@ async fn execute_distinct_riders_scan(
                             },
                             None => open_fut.await?,
                         };
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-support"))]
                         if let Some(probe) = &probe_w {
                             probe.scan_opens.fetch_add(1, AtomicOrdering::SeqCst);
                         }
@@ -1103,7 +1112,7 @@ async fn execute_distinct_riders_scan(
                 }
                 .await;
 
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 if let Some(ref probe) = probe_w {
                     probe.leave();
                 }
@@ -1172,7 +1181,38 @@ async fn execute_distinct_riders_scan(
             .merge_ns
             .as_ref()
             .map(|_| std::time::Instant::now());
-        let merged = merge_workers_parallel(
+        #[cfg(any(test, feature = "test-support"))]
+        let merge_diag = scan_probe
+            .as_ref()
+            .map(|_| Arc::new(super::distinct::GroupedMergeDiagnostics::default()));
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(ref probe) = scan_probe {
+            use std::sync::atomic::Ordering;
+            for agg in &workers {
+                probe
+                    .composite_rows
+                    .fetch_add(agg.composite_rows, Ordering::Relaxed);
+                probe
+                    .composite_dictionary_rows
+                    .fetch_add(agg.composite_dictionary_rows, Ordering::Relaxed);
+                probe
+                    .composite_fallback_rows
+                    .fetch_add(agg.composite_fallback_rows, Ordering::Relaxed);
+                #[cfg(test)]
+                probe
+                    .composite_front_coded_rows
+                    .fetch_add(agg.composite_front_coded_rows, Ordering::Relaxed);
+                #[cfg(test)]
+                probe
+                    .forced_composite_hash_hits
+                    .fetch_add(agg.forced_composite_hash_hits, Ordering::Relaxed);
+                #[cfg(test)]
+                probe
+                    .arena_copied_bytes
+                    .fetch_add(agg.arena_allocated_bytes(), Ordering::Relaxed);
+            }
+        }
+        let merged = super::distinct::merge_workers_parallel_impl(
             spec.distinct_spec.clone(),
             workers,
             merge_mode,
@@ -1180,8 +1220,38 @@ async fn execute_distinct_riders_scan(
             target_partitions,
             Some(&invocation_cancel),
             effective_top_k,
+            #[cfg(any(test, feature = "test-support"))]
+            merge_diag.clone(),
         )
         .await?;
+        #[cfg(any(test, feature = "test-support"))]
+        if let (Some(probe), Some(diag)) = (scan_probe.as_ref(), merge_diag.as_ref()) {
+            use std::sync::atomic::Ordering;
+            probe.composite_groups_folded.fetch_add(
+                diag.composite_groups_folded.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            probe.composite_unique_pairs.fetch_add(
+                diag.composite_unique_pairs.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            probe.composite_candidate_allocations.fetch_add(
+                diag.composite_candidate_allocations.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            probe.composite_max_worker_heap_len.fetch_max(
+                diag.composite_max_worker_heap_len.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            probe.composite_max_final_heap_len.fetch_max(
+                diag.composite_max_final_heap_len.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            probe.composite_winner_strings.fetch_add(
+                diag.composite_winner_strings.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+        }
         if let (Some(start), Some(counter)) = (merge_start, substrate.merge_ns.as_ref()) {
             counter.add(usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX));
         }
@@ -1189,7 +1259,7 @@ async fn execute_distinct_riders_scan(
     };
 
     if raw_batch.num_rows() == 0
-        && spec.distinct_spec.group_col.is_none()
+        && spec.distinct_spec.is_global()
         && !spec.distinct_spec.output_mode.is_partial()
         && !effective_top_k.is_some_and(|tk| tk.limit == 0 || tk.offset >= 1)
     {

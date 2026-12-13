@@ -873,16 +873,11 @@ impl FrontCodedDictCache {
                     res.shrink(current - actual_staging);
                 }
             }
-            let buffers = vbv
-                .data_buffers()
-                .iter()
-                .map(|handle| handle.as_host().clone())
-                .collect();
             let arr = vbv.clone().into_array();
             (
                 arr,
                 staging_res,
-                Some(FrontCodedEncodedSource::VarBinView { vbv, buffers }),
+                Some(FrontCodedEncodedSource::VarBinView { vbv }),
             )
         };
 

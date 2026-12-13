@@ -1217,6 +1217,18 @@ impl CompressedOnPairDict {
         token_bytes: &[u8],
         out: &mut Vec<u8>,
     ) -> DataFusionResult<()> {
+        self.visit_tokens(token_bytes, |token| out.extend_from_slice(token))
+    }
+
+    /// Traverses validated inline tokens for both sizing and decoding.
+    ///
+    /// # Errors
+    /// Rejects incomplete codes or codes outside this dictionary.
+    fn visit_tokens(
+        &self,
+        token_bytes: &[u8],
+        mut visit: impl FnMut(&[u8]),
+    ) -> DataFusionResult<()> {
         if !token_bytes.len().is_multiple_of(2) {
             return Err(DataFusionError::Execution(
                 "inline compressed OnPair token bytes must have even length".to_owned(),
@@ -1230,7 +1242,7 @@ impl CompressedOnPairDict {
                     "inline compressed OnPair token code {code} >= dict entries {num_entries}"
                 )));
             }
-            out.extend_from_slice(self.dict_token(code));
+            visit(self.dict_token(code));
         }
         Ok(())
     }
@@ -2800,9 +2812,15 @@ pub(crate) struct StrOutputDecoder {
 impl StrOutputDecoder {
     /// Creates a new lazy single-row decoder.
     pub(crate) fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    /// Preallocates the largest decoded entry so token appends never grow
+    /// the output scratch beyond its admitted capacity.
+    pub(super) fn with_capacity(bytes: usize) -> Self {
         Self {
             first_compressed_slot: None,
-            scratch: Vec::new(),
+            scratch: Vec::with_capacity(bytes),
         }
     }
 
@@ -2919,6 +2937,72 @@ impl<'a> StrStore<'a> {
             dicts,
             arenas: StrArenas::Single(arena),
         }
+    }
+
+    /// Visits each non-null composite string in dictionary column order so
+    /// output admission can track independent builder capacities.
+    ///
+    /// # Panics
+    /// Composite records must contain the encoded validity mask and all handles.
+    pub(super) fn visit_composite_lengths(
+        &self,
+        key: GermanStr,
+        mut visit: impl FnMut(usize, usize),
+    ) {
+        let (fixed, columns, _) = key.composite_meta();
+        let record = self.resolve_out_of_line(key);
+        let mask_bytes = if columns <= 8 { 1 } else { 8 };
+        let (mask, handles) = record[fixed..].split_at(mask_bytes);
+        for (i, handle) in handles.as_chunks::<8>().0.iter().take(columns).enumerate() {
+            if mask[i / 8] & (1 << (i % 8)) != 0 {
+                visit(
+                    i,
+                    self.dict_handle_bytes(DictHandle::from_le_bytes(*handle))
+                        .len(),
+                );
+            }
+        }
+    }
+
+    /// Counts one scalar string's decoded bytes without expanding its payload.
+    ///
+    /// # Errors
+    /// Propagates dictionary resolution failures and malformed compressed references.
+    pub(super) fn output_len(&self, key: GermanStr) -> DataFusionResult<usize> {
+        if key.is_null() {
+            return Ok(0);
+        }
+        if key.is_compressed_ref() {
+            if key.is_compressed_inline() {
+                let (buf, len) = key.inline_bytes();
+                let dict = self
+                    .dicts
+                    .iter()
+                    .find_map(|d| match d {
+                        BorrowedDict::Compressed(dict) => Some(dict),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        DataFusionError::Execution("missing compressed dictionary".into())
+                    })?;
+                let mut bytes = 0usize;
+                dict.visit_tokens(&buf[..len], |token| {
+                    bytes = bytes.saturating_add(token.len());
+                })?;
+                return Ok(bytes);
+            }
+            let (slot, row) = key.dict_coords();
+            let BorrowedDict::Compressed(dict) = &self.dicts[slot] else {
+                return Err(DataFusionError::Execution(
+                    "missing compressed dictionary".into(),
+                ));
+            };
+            return Ok(dict.decoded_row_len(row));
+        }
+        if key.is_fp128() {
+            return self.try_with_bytes(key, |bytes| bytes.map_or(0, <[u8]>::len));
+        }
+        Ok(key.len as usize)
     }
 
     /// Resolves an out-of-line [`GermanStr`] (`len > 12`, keyed `Fp128` dict
@@ -3288,14 +3372,10 @@ pub(crate) const fn mix_u128(x: u128) -> u64 {
     mix_u64(lo ^ mix_u64(hi.wrapping_add(0x9e37_79b9_7f4a_7c15)))
 }
 
-/// Maps a 64-bit key hash into the `FlatTagTable` tag/slot hash space.
-#[inline]
-pub(crate) const fn table_hash(hash: u64) -> u64 {
-    hash.rotate_right(16)
-}
+pub(crate) use crate::oracle::hash_partition::table_hash;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use vortex::array::{IntoArray as _, VortexSessionExecute as _};
     use vortex::session::VortexSession;
 
@@ -3307,7 +3387,7 @@ mod tests {
     /// # Panics
     ///
     /// Panics if `OnPair` compression or [`CompressedOnPairDict::try_new`] fails.
-    fn make_onpair_dict(vals: &[Option<&str>]) -> CompressedOnPairDict {
+    pub(in super::super) fn make_onpair_dict(vals: &[Option<&str>]) -> CompressedOnPairDict {
         let session = VortexSession::empty();
         vortex_onpair::initialize(&session);
         let mut ctx = session.create_execution_ctx();

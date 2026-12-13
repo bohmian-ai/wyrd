@@ -69,6 +69,11 @@ pub(crate) trait GroupKey: Copy + Send + Sync + 'static {
     /// staging buffers without `unsafe`.
     const ZERO: Self;
 
+    /// Variable-width payload whose decoded size must be admitted before emission.
+    fn output_string(self) -> Option<GermanStr> {
+        None
+    }
+
     /// Computes the 64-bit hash of `self` using `store` and `hasher`.
     fn hash_key(self, store: &StrStore<'_>, hasher: &LocalByteHasher) -> u64;
 
@@ -219,6 +224,11 @@ impl GroupKey for u128 {
 }
 
 impl GroupKey for HashedGermanStr {
+    /// Exposes the borrowed string without constructing output keys.
+    fn output_string(self) -> Option<GermanStr> {
+        Some(self.str)
+    }
+
     const STORES_HASH: bool = false;
     const CHEAP_REHASH: bool = true;
     const ZERO: Self = Self {
@@ -293,6 +303,11 @@ impl CompactFixed64StrKey {
 }
 
 impl GroupKey for CompactFixed64StrKey {
+    /// Exposes the borrowed string without constructing output keys.
+    fn output_string(self) -> Option<GermanStr> {
+        Some(self.str)
+    }
+
     const STORES_HASH: bool = false;
     const CHEAP_REHASH: bool = true;
     const ZERO: Self = Self {
@@ -350,6 +365,11 @@ impl GroupKey for CompactFixed64StrKey {
 }
 
 impl GroupKey for (u128, HashedGermanStr) {
+    /// Exposes the borrowed string without constructing output keys.
+    fn output_string(self) -> Option<GermanStr> {
+        Some(self.1.str)
+    }
+
     const STORES_HASH: bool = false;
     const CHEAP_REHASH: bool = true;
     const ZERO: Self = (
@@ -569,30 +589,29 @@ impl FixedKeySchema {
     pub(crate) fn decode_u128_keys(&self, keys: &[u128]) -> Vec<ArrayRef> {
         self.cols
             .iter()
-            .map(|col| decode_fixed_col(col, keys))
+            .map(|col| decode_fixed_col(col, keys.len(), |i| Some(keys[i])))
             .collect()
     }
 
-    /// Decodes `Option<u128>` keys (`None` = single-column `NULL` side group)
-    /// into Arrow output arrays matching each column's type.
-    pub(crate) fn decode_u128_keys_opt(&self, keys: &[Option<u128>]) -> Vec<ArrayRef> {
-        if !self.single_col_null_side || keys.iter().all(Option::is_some) {
-            let dense: Vec<u128> = keys.iter().map(|k| k.unwrap_or(0)).collect();
-            return self.decode_u128_keys(&dense);
-        }
-        vec![decode_fixed_col_opt(&self.cols[0], keys)]
-    }
-
-    /// Decodes `Option<u64>` keys (`None` = single-column `NULL` side group).
-    pub(crate) fn decode_u64_keys_opt(&self, keys: &[Option<u64>]) -> Vec<ArrayRef> {
-        let widened: Vec<Option<u128>> = keys.iter().map(|&k| k.map(u128::from)).collect();
-        self.decode_u128_keys_opt(&widened)
-    }
-
-    /// Decodes `Option<u32>` keys (`None` = single-column `NULL` side group).
-    pub(crate) fn decode_u32_keys_opt(&self, keys: &[Option<u32>]) -> Vec<ArrayRef> {
-        let widened: Vec<Option<u128>> = keys.iter().map(|&k| k.map(u128::from)).collect();
-        self.decode_u128_keys_opt(&widened)
+    /// Widens each word in registers, preserving the separate single-column
+    /// null group and the embedded validity bits of packed columns.
+    pub(crate) fn decode_keys_opt<T: Copy + Into<u128>>(
+        &self,
+        keys: &[Option<T>],
+    ) -> Vec<ArrayRef> {
+        self.cols
+            .iter()
+            .map(|col| {
+                decode_fixed_col(col, keys.len(), |i| {
+                    let word = keys[i].map(Into::into);
+                    if self.single_col_null_side {
+                        word
+                    } else {
+                        Some(word.unwrap_or(0))
+                    }
+                })
+            })
+            .collect()
     }
 }
 
@@ -1005,6 +1024,12 @@ fn decode_composite_str_col(
         Some(store.dict_handle_bytes(handle))
     };
 
+    let payload = || {
+        keys.iter()
+            .filter_map(|&k| resolve_opt(k))
+            .map(<[u8]>::len)
+            .sum()
+    };
     macro_rules! build_utf8 {
         ($builder:expr) => {{
             let mut b = $builder;
@@ -1024,22 +1049,19 @@ fn decode_composite_str_col(
 
     match dt {
         DataType::Utf8View => build_utf8!(StringViewBuilder::with_capacity(keys.len())),
-        DataType::Utf8 => build_utf8!(StringBuilder::with_capacity(keys.len(), keys.len() * 16)),
+        DataType::Utf8 => build_utf8!(StringBuilder::with_capacity(keys.len(), payload())),
         DataType::LargeUtf8 => {
-            build_utf8!(LargeStringBuilder::with_capacity(
-                keys.len(),
-                keys.len() * 16
-            ))
+            build_utf8!(LargeStringBuilder::with_capacity(keys.len(), payload()))
         }
         DataType::Binary => {
-            let mut b = BinaryBuilder::with_capacity(keys.len(), keys.len() * 16);
+            let mut b = BinaryBuilder::with_capacity(keys.len(), payload());
             for &k in keys {
                 b.append_option(resolve_opt(k));
             }
             Ok(Arc::new(b.finish()))
         }
         DataType::LargeBinary => {
-            let mut b = LargeBinaryBuilder::with_capacity(keys.len(), keys.len() * 16);
+            let mut b = LargeBinaryBuilder::with_capacity(keys.len(), payload());
             for &k in keys {
                 b.append_option(resolve_opt(k));
             }
@@ -1132,16 +1154,24 @@ impl RowBytesKeySchema {
         }
         let converter = self.converter()?;
         let parser = converter.parser();
-        let mut owned_bytes: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
-        for &k in keys {
-            store.with_bytes(k, |opt| {
-                owned_bytes.push(opt.unwrap_or_default().to_vec());
-            });
+        // Arena bytes already outlive conversion. Only inline handles need
+        // stable backing while Arrow collects the parsed rows' byte slices.
+        let mut inline = Vec::with_capacity(keys.iter().filter(|k| k.is_inline_or_null()).count());
+        for &key in keys {
+            if key.is_inline_or_null() {
+                inline.push(key.inline_bytes());
+            }
         }
-        let rows: Vec<_> = owned_bytes
-            .iter()
-            .map(|b| parser.parse(b.as_slice()))
-            .collect();
+        let mut inline = inline.iter();
+        let rows = keys.iter().map(|&key| {
+            let bytes = if key.is_inline_or_null() {
+                let (buf, len) = inline.next().expect("one buffer per inline row");
+                &buf[..*len]
+            } else {
+                store.resolve_out_of_line(key)
+            };
+            parser.parse(bytes)
+        });
         converter
             .convert_rows(rows)
             .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
@@ -1351,33 +1381,24 @@ const fn fixed_bit_width(dt: &DataType) -> Option<u8> {
     }
 }
 
-/// Decodes one packed [`FixedKeyCol`] from a slice of `u128` words into an Arrow array.
-fn decode_fixed_col(col: &FixedKeyCol, keys: &[u128]) -> ArrayRef {
+/// Extracts a packed column directly from the caller's native key words.
+fn decode_fixed_col(
+    col: &FixedKeyCol,
+    len: usize,
+    word_at: impl Fn(usize) -> Option<u128>,
+) -> ArrayRef {
     let val_mask: u128 = if col.bit_width == 64 {
         u128::from(u64::MAX)
     } else {
         (1u128 << col.bit_width) - 1
     };
-    decode_fixed_col_with(col, keys.len(), |i| {
-        let word = keys[i];
+    decode_fixed_col_with(col, len, |i| {
+        let word = word_at(i)?;
         if let Some(nb) = col.null_bit
             && ((word >> nb) & 1) == 0
         {
             return None;
         }
-        Some(u64::try_from((word >> col.bit_offset) & val_mask).expect("masked value fits in u64"))
-    })
-}
-
-/// Decodes one single-column [`FixedKeyCol`] from `Option<u128>` words (`None` = SQL `NULL`).
-fn decode_fixed_col_opt(col: &FixedKeyCol, keys: &[Option<u128>]) -> ArrayRef {
-    let val_mask: u128 = if col.bit_width == 64 {
-        u128::from(u64::MAX)
-    } else {
-        (1u128 << col.bit_width) - 1
-    };
-    decode_fixed_col_with(col, keys.len(), |i| {
-        let word = keys[i]?;
         Some(u64::try_from((word >> col.bit_offset) & val_mask).expect("masked value fits in u64"))
     })
 }
@@ -1468,7 +1489,19 @@ pub(crate) fn decode_german_str_array(
     keys: &[GermanStr],
     store: &StrStore<'_>,
 ) -> DataFusionResult<ArrayRef> {
-    let mut decoder = StrOutputDecoder::new();
+    let plain = !matches!(dt, DataType::Utf8View | DataType::BinaryView);
+    let mut payload = 0usize;
+    let mut scratch = 0usize;
+    for &key in keys {
+        if plain || key.is_compressed_ref() {
+            let len = store.output_len(key)?;
+            payload = payload.saturating_add(len);
+            if key.is_compressed_ref() {
+                scratch = scratch.max(len);
+            }
+        }
+    }
+    let mut decoder = StrOutputDecoder::with_capacity(scratch);
     macro_rules! build_utf8 {
         ($builder:expr) => {{
             let mut b = $builder;
@@ -1490,22 +1523,19 @@ pub(crate) fn decode_german_str_array(
     }
     match dt {
         DataType::Utf8View => build_utf8!(StringViewBuilder::with_capacity(keys.len())),
-        DataType::Utf8 => build_utf8!(StringBuilder::with_capacity(keys.len(), keys.len() * 16)),
+        DataType::Utf8 => build_utf8!(StringBuilder::with_capacity(keys.len(), payload)),
         DataType::LargeUtf8 => {
-            build_utf8!(LargeStringBuilder::with_capacity(
-                keys.len(),
-                keys.len() * 16
-            ))
+            build_utf8!(LargeStringBuilder::with_capacity(keys.len(), payload))
         }
         DataType::Binary => {
-            let mut b = BinaryBuilder::with_capacity(keys.len(), keys.len() * 16);
+            let mut b = BinaryBuilder::with_capacity(keys.len(), payload);
             for &k in keys {
                 decoder.with_decoded_bytes(store, k, |opt| b.append_option(opt))?;
             }
             Ok(Arc::new(b.finish()))
         }
         DataType::LargeBinary => {
-            let mut b = LargeBinaryBuilder::with_capacity(keys.len(), keys.len() * 16);
+            let mut b = LargeBinaryBuilder::with_capacity(keys.len(), payload);
             for &k in keys {
                 decoder.with_decoded_bytes(store, k, |opt| b.append_option(opt))?;
             }

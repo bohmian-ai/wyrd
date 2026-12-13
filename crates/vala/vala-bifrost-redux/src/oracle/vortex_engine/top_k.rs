@@ -1,7 +1,6 @@
 //! Streaming Top-K candidate ordering and bounded selection.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
@@ -12,8 +11,7 @@ use super::german_str::{GermanStr, StrStore};
 use super::key_layout::KeyLayout;
 use super::memory::TrackedReservation;
 
-/// Maximum `LIMIT K` that uses the bounded streaming heap; larger limits use
-/// `select_nth_unstable_by`.
+/// Largest eagerly allocated heap and numeric fast-gate limit.
 pub(crate) const TOP_K_HEAP_LIMIT: usize = 1024;
 
 /// Sort specification for one column inside a pushed-down `SortExec(fetch = K)`.
@@ -34,10 +32,22 @@ pub(crate) struct TopKSpec {
     /// Maximum number of rows each output partition must emit.
     pub(crate) limit: usize,
     /// Ordered sort keys referencing output schema columns.
-    pub(crate) sort_cols: Vec<TopKSortCol>,
+    pub(crate) sort_cols: Arc<[TopKSortCol]>,
 }
 
 impl TopKSpec {
+    /// A selector spans every recursive leaf, including any null group.
+    pub(super) fn bounded(&self, rows: usize) -> std::borrow::Cow<'_, Self> {
+        if self.limit <= rows {
+            std::borrow::Cow::Borrowed(self)
+        } else {
+            std::borrow::Cow::Owned(Self {
+                limit: rows,
+                sort_cols: self.sort_cols.clone(),
+            })
+        }
+    }
+
     /// Returns `true` when any sort column references a variable-length string
     /// or binary group key column in `layout`.
     pub(crate) fn sorts_on_str_key(&self, layout: &KeyLayout) -> bool {
@@ -58,49 +68,8 @@ impl TopKSpec {
     }
 }
 
-/// One comparable sort value extracted from a group's key or final aggregate slot.
-#[derive(Clone, Debug)]
-pub(crate) enum SortKeyVal {
-    /// Signed 64-bit integer (or `COUNT`).
-    I64(Option<i64>),
-    /// Unsigned 64-bit integer (`UInt64`).
-    U64(Option<u64>),
-    /// 64-bit floating-point (or `AVG`).
-    F64(Option<f64>),
-    /// Owned UTF-8/binary bytes (only materialized when admitted into the Top-K heap).
-    Bytes(Option<Vec<u8>>),
-}
-
-impl SortKeyVal {
-    /// Compares two [`SortKeyVal`]s according to `descending` and `nulls_first`.
-    #[inline]
-    pub(crate) fn cmp_with(&self, other: &Self, descending: bool, nulls_first: bool) -> Ordering {
-        match (self, other) {
-            (Self::I64(a), Self::I64(b)) => {
-                cmp_opt(a.as_ref(), b.as_ref(), descending, nulls_first, Ord::cmp)
-            }
-            (Self::U64(a), Self::U64(b)) => {
-                cmp_opt(a.as_ref(), b.as_ref(), descending, nulls_first, Ord::cmp)
-            }
-            (Self::F64(a), Self::F64(b)) => {
-                cmp_opt(a.as_ref(), b.as_ref(), descending, nulls_first, |x, y| {
-                    f64::total_cmp(x, y)
-                })
-            }
-            (Self::Bytes(a), Self::Bytes(b)) => cmp_opt(
-                a.as_deref(),
-                b.as_deref(),
-                descending,
-                nulls_first,
-                Ord::cmp,
-            ),
-            _ => Ordering::Equal,
-        }
-    }
-}
-
-/// Borrowed view of a candidate sort column compared against an owned [`SortKeyVal`]
-/// without allocating owned byte buffers for rejected Top-K candidates.
+/// Fixed-width sort value retained for the merge lifetime. String data stays
+/// in the frozen store or in the caller's borrowed slice.
 #[derive(Clone, Copy)]
 pub(crate) enum BorrowedSortVal<'a> {
     /// Signed 64-bit integer.
@@ -116,60 +85,50 @@ pub(crate) enum BorrowedSortVal<'a> {
 }
 
 impl BorrowedSortVal<'_> {
-    /// Compares this borrowed value against an owned [`SortKeyVal`] from the heap.
+    /// Compares this borrowed value against a retained value using the same store.
+    ///
+    /// # Errors
+    /// Propagates lazy dictionary resolution failures.
     #[inline]
     fn cmp_against(
         self,
-        other: &SortKeyVal,
+        other: &Self,
         store: &StrStore<'_>,
         descending: bool,
         nulls_first: bool,
-    ) -> Ordering {
-        match (self, other) {
-            (Self::I64(a), SortKeyVal::I64(b)) => {
+    ) -> DataFusionResult<Ordering> {
+        Ok(match (self, other) {
+            (Self::I64(a), Self::I64(b)) => {
                 cmp_opt(a.as_ref(), b.as_ref(), descending, nulls_first, Ord::cmp)
             }
-            (Self::U64(a), SortKeyVal::U64(b)) => {
+            (Self::U64(a), Self::U64(b)) => {
                 cmp_opt(a.as_ref(), b.as_ref(), descending, nulls_first, Ord::cmp)
             }
-            (Self::F64(a), SortKeyVal::F64(b)) => {
+            (Self::F64(a), Self::F64(b)) => {
                 cmp_opt(a.as_ref(), b.as_ref(), descending, nulls_first, |x, y| {
                     f64::total_cmp(x, y)
                 })
             }
-            (Self::German(gs), SortKeyVal::Bytes(b)) => store.with_bytes(gs, |a| {
-                cmp_opt(a, b.as_deref(), descending, nulls_first, Ord::cmp)
-            }),
-            (Self::Slice(a), SortKeyVal::Bytes(b)) => {
-                cmp_opt(a, b.as_deref(), descending, nulls_first, Ord::cmp)
+            (Self::German(a), Self::German(b)) if !a.is_null() && !b.is_null() => {
+                let order = store.try_cmp_non_null(a, *b)?;
+                if descending { order.reverse() } else { order }
+            }
+            (Self::German(a), Self::German(b)) => cmp_opt(
+                (!a.is_null()).then_some(a),
+                (!b.is_null()).then_some(*b),
+                descending,
+                nulls_first,
+                |_, _| Ordering::Equal,
+            ),
+            (Self::Slice(a), Self::Slice(b)) => cmp_opt(a, *b, descending, nulls_first, Ord::cmp),
+            (Self::German(a), Self::Slice(b)) => {
+                store.try_with_bytes(a, |a| cmp_opt(a, *b, descending, nulls_first, Ord::cmp))?
+            }
+            (Self::Slice(a), Self::German(b)) => {
+                store.try_with_bytes(*b, |b| cmp_opt(a, b, descending, nulls_first, Ord::cmp))?
             }
             _ => Ordering::Equal,
-        }
-    }
-
-    /// Returns the owned byte payload length when materialized into a
-    /// [`SortKeyVal`].
-    #[inline]
-    fn owned_payload_bytes(self, store: &StrStore<'_>) -> usize {
-        match self {
-            Self::I64(_) | Self::U64(_) | Self::F64(_) => 0,
-            Self::German(gs) => store.with_bytes(gs, |opt| opt.map_or(0, <[u8]>::len)),
-            Self::Slice(opt) => opt.map_or(0, <[u8]>::len),
-        }
-    }
-
-    /// Materializes an owned [`SortKeyVal`] (called only when a candidate is admitted).
-    #[inline]
-    fn into_owned(self, store: &StrStore<'_>) -> SortKeyVal {
-        match self {
-            Self::I64(v) => SortKeyVal::I64(v),
-            Self::U64(v) => SortKeyVal::U64(v),
-            Self::F64(v) => SortKeyVal::F64(v),
-            Self::German(gs) => {
-                store.with_bytes(gs, |opt| SortKeyVal::Bytes(opt.map(<[u8]>::to_vec)))
-            }
-            Self::Slice(opt) => SortKeyVal::Bytes(opt.map(<[u8]>::to_vec)),
-        }
+        })
     }
 }
 
@@ -207,10 +166,12 @@ fn cmp_opt<T>(
 
 /// Entry stored inside [`StreamingTopK`], ordered so the **worst** kept entry
 /// sits at the top of the max-heap for O(1) rejection.
-struct HeapEntry<K> {
+struct HeapEntry<'a, K> {
+    /// Resolves string handles while heap ordering compares retained keys.
+    store: &'a StrStore<'a>,
     /// Materialized sort-column values in `sort_cols` order.
-    sort_vals: Vec<SortKeyVal>,
-    /// Shared sort-column ordering specification used by `Ord`.
+    sort_vals: Vec<BorrowedSortVal<'a>>,
+    /// Shared sort-column ordering specification used during comparisons.
     sort_cols: Arc<[TopKSortCol]>,
     /// Retained group key.
     key: K,
@@ -218,53 +179,49 @@ struct HeapEntry<K> {
     slots: Vec<AccSlot>,
 }
 
-impl<K> HeapEntry<K> {
+impl<K> HeapEntry<'_, K> {
     /// Compares two heap entries across all configured sort columns.
-    fn cmp_order(&self, other: &Self) -> Ordering {
+    ///
+    /// # Errors
+    /// Propagates lazy dictionary resolution failures.
+    fn cmp_order(&self, other: &Self) -> DataFusionResult<Ordering> {
         for ((a, b), spec) in self
             .sort_vals
             .iter()
             .zip(&other.sort_vals)
             .zip(self.sort_cols.iter())
         {
-            let ord = a.cmp_with(b, spec.descending, spec.nulls_first);
+            let ord = a.cmp_against(b, self.store, spec.descending, spec.nulls_first)?;
             if ord != Ordering::Equal {
-                return ord;
+                return Ok(ord);
             }
         }
-        Ordering::Equal
+        Ok(Ordering::Equal)
     }
 
-    /// Estimates heap bytes retained by this entry's owned `sort_vals` and `slots`.
+    /// Counts the two backing allocations. String payloads remain borrowed.
     fn owned_bytes(&self) -> usize {
-        let sort_bytes: usize = self
-            .sort_vals
-            .iter()
-            .map(|v| match v {
-                SortKeyVal::Bytes(Some(b)) => b.capacity(),
-                _ => 0,
-            })
-            .sum();
-        self.sort_vals.capacity() * size_of::<SortKeyVal>()
+        self.sort_vals.capacity() * size_of::<BorrowedSortVal<'_>>()
             + self.slots.capacity() * size_of::<AccSlot>()
-            + sort_bytes
     }
-}
-
-impl<K> PartialEq for HeapEntry<K> {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp_order(other) == Ordering::Equal
-    }
-}
-impl<K> Eq for HeapEntry<K> {}
-impl<K> PartialOrd for HeapEntry<K> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl<K> Ord for HeapEntry<K> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.cmp_order(other)
+    /// Restores the worst-first heap after root replacement or extraction.
+    ///
+    /// # Errors
+    /// Propagates lazy dictionary resolution failures.
+    fn sift_down(heap: &mut [Self]) -> DataFusionResult<()> {
+        let mut i = 0;
+        while i < heap.len() / 2 {
+            let mut child = 2 * i + 1;
+            if child + 1 < heap.len() && heap[child + 1].cmp_order(&heap[child])?.is_gt() {
+                child += 1;
+            }
+            if !heap[child].cmp_order(&heap[i])?.is_gt() {
+                break;
+            }
+            heap.swap(i, child);
+            i = child;
+        }
+        Ok(())
     }
 }
 
@@ -509,13 +466,13 @@ impl FastNumericGate {
 
     /// Refreshes the cached worst-entry threshold from `worst_primary`.
     #[inline]
-    fn update_from_worst(&mut self, worst_primary: &SortKeyVal) {
+    fn update_from_worst(&mut self, worst_primary: &BorrowedSortVal<'_>) {
         match (self, worst_primary) {
             (
                 Self::Count {
                     threshold, active, ..
                 },
-                SortKeyVal::I64(Some(v)),
+                BorrowedSortVal::I64(Some(v)),
             ) => {
                 *threshold = v.cast_unsigned();
                 *active = true;
@@ -524,7 +481,7 @@ impl FastNumericGate {
                 Self::SumI64 {
                     threshold, active, ..
                 },
-                SortKeyVal::I64(opt),
+                BorrowedSortVal::I64(opt),
             ) => {
                 *threshold = *opt;
                 *active = true;
@@ -533,7 +490,7 @@ impl FastNumericGate {
                 Self::AvgF64 {
                     threshold, active, ..
                 },
-                SortKeyVal::F64(opt),
+                BorrowedSortVal::F64(opt),
             ) => {
                 *threshold = *opt;
                 *active = true;
@@ -548,9 +505,11 @@ impl FastNumericGate {
 ///
 /// Rejected candidates perform zero heap allocations: they are rejected in a
 /// single register comparison via [`FastNumericGate`] when sorting on a numeric
-/// aggregate, or compared via borrowed [`BorrowedSortVal`] against `heap.peek()`
-/// before cloning `slots` or materializing owned [`SortKeyVal`]s.
+/// aggregate, or compared via borrowed [`BorrowedSortVal`] against `heap.first()`
+/// before cloning `slots` or retaining borrowed sort values.
 pub(crate) struct StreamingTopK<'a, K> {
+    /// Frozen string storage shared by candidates and retained entries.
+    store: &'a StrStore<'a>,
     /// Maximum number of groups retained by this selector.
     limit: usize,
     /// Number of leading key columns in the aggregate output schema.
@@ -561,15 +520,54 @@ pub(crate) struct StreamingTopK<'a, K> {
     sort_cols: Arc<[TopKSortCol]>,
     /// Zero-allocation primary-column threshold gate when sorting on a numeric aggregate.
     fast_gate: FastNumericGate,
-    /// Bounded max-heap (worst kept entry on top) used when `limit <= TOP_K_HEAP_LIMIT`.
-    heap: BinaryHeap<HeapEntry<K>>,
-    /// Unbounded staging buffer used when `limit > TOP_K_HEAP_LIMIT`.
-    overflow: Vec<HeapEntry<K>>,
-    /// Heap bytes owned by entries currently held in `heap` or `overflow`.
+    /// Bounded max-heap (worst kept entry on top).
+    heap: Vec<HeapEntry<'a, K>>,
+    /// Heap bytes owned by entries currently held in the heap.
     retained_bytes: usize,
 }
 
 impl<'a, K> StreamingTopK<'a, K> {
+    /// Computes the shared construction estimate and backing slot count.
+    fn initial_storage(spec: &TopKSpec) -> (usize, usize) {
+        let cap = if spec.limit == 0 {
+            0
+        } else if spec.limit <= TOP_K_HEAP_LIMIT {
+            spec.limit.saturating_add(1)
+        } else {
+            0
+        };
+        let bytes = cap
+            .saturating_mul(size_of::<HeapEntry<'_, K>>())
+            .saturating_add(
+                spec.sort_cols
+                    .len()
+                    .saturating_mul(size_of::<TopKSortCol>()),
+            );
+        (cap, bytes)
+    }
+
+    /// The same heap survives every leaf, including the final unpacking.
+    pub(super) fn working_bytes(spec: &TopKSpec, aggs: usize) -> usize {
+        let (cap, initial) = Self::initial_storage(spec);
+        let row = aggs.saturating_mul(size_of::<AccSlot>());
+        let entry = row.saturating_add(
+            spec.sort_cols
+                .len()
+                .saturating_mul(size_of::<BorrowedSortVal<'_>>()),
+        );
+        initial
+            .saturating_add(
+                spec.limit
+                    .saturating_sub(cap)
+                    .saturating_mul(size_of::<HeapEntry<'_, K>>()),
+            )
+            .saturating_add(entry.saturating_mul(spec.limit))
+            .saturating_add(
+                spec.limit
+                    .saturating_mul(size_of::<K>().saturating_add(row)),
+            )
+    }
+
     /// Creates a new [`StreamingTopK`] selector for `spec`, pre-admitting the
     /// initial bounded heap and sort-column metadata against `tracked` before
     /// allocating.
@@ -582,49 +580,32 @@ impl<'a, K> StreamingTopK<'a, K> {
         spec: &TopKSpec,
         num_key_cols: usize,
         aggs: &'a [AggKind],
+        store: &'a StrStore<'a>,
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<Self> {
-        let cap = if spec.limit == 0 {
-            0
-        } else if spec.limit <= TOP_K_HEAP_LIMIT {
-            spec.limit.saturating_add(1)
-        } else {
-            0
-        };
-        let init_bytes = cap
-            .saturating_mul(size_of::<HeapEntry<K>>())
-            .saturating_add(
-                spec.sort_cols
-                    .len()
-                    .saturating_mul(size_of::<TopKSortCol>()),
-            );
+        let (cap, init_bytes) = Self::initial_storage(spec);
         tracked.try_grow_to(base_bytes.saturating_add(init_bytes))?;
         Ok(Self {
+            store,
             limit: spec.limit,
             num_key_cols,
             aggs,
-            sort_cols: Arc::from(spec.sort_cols.as_slice()),
+            sort_cols: Arc::clone(&spec.sort_cols),
             fast_gate: FastNumericGate::new(spec, num_key_cols, aggs),
-            heap: BinaryHeap::with_capacity(cap),
-            overflow: Vec::new(),
+            heap: Vec::with_capacity(cap),
             retained_bytes: 0,
         })
     }
 
-    /// Estimates total heap bytes retained by this selector's heap/overflow storage.
+    /// Estimates total heap bytes retained by this selector's heap storage.
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.retained_bytes
             .saturating_add(
                 self.heap
                     .capacity()
-                    .saturating_mul(size_of::<HeapEntry<K>>()),
-            )
-            .saturating_add(
-                self.overflow
-                    .capacity()
-                    .saturating_mul(size_of::<HeapEntry<K>>()),
+                    .saturating_mul(size_of::<HeapEntry<'_, K>>()),
             )
             .saturating_add(
                 self.sort_cols
@@ -672,20 +653,20 @@ impl<'a, K> StreamingTopK<'a, K> {
     /// Considers one finalized group `(key, slots)` with zero heap allocations
     /// on rejection, charging newly admitted entries against `tracked`.
     ///
-    /// When the heap is already full (`limit <= TOP_K_HEAP_LIMIT`), compares
-    /// borrowed sort values against `heap.peek()` first and returns immediately
+    /// When the heap is already full, compares
+    /// borrowed sort values against `heap.first()` first and returns immediately
     /// if the candidate does not beat the worst kept entry.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if `tracked` hits the pool limit.
+    /// Propagates lazy dictionary resolution failures.
     #[inline]
-    pub(crate) fn push_candidate<'b>(
+    pub(crate) fn push_candidate(
         &mut self,
         key: K,
         slots: &[AccSlot],
-        key_sort_val: impl Fn(usize) -> BorrowedSortVal<'b>,
-        store: &StrStore<'_>,
+        key_sort_val: impl Fn(usize) -> BorrowedSortVal<'a>,
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<()> {
@@ -695,15 +676,14 @@ impl<'a, K> StreamingTopK<'a, K> {
         if self.fast_gate.fast_reject(slots) {
             return Ok(());
         }
-        if self.limit <= TOP_K_HEAP_LIMIT
-            && self.heap.len() >= self.limit
-            && let Some(worst) = self.heap.peek()
+        if self.heap.len() >= self.limit
+            && let Some(worst) = self.heap.first()
         {
             let mut ord = Ordering::Equal;
             for (sc, worst_val) in self.sort_cols.iter().zip(&worst.sort_vals) {
                 let cand =
                     eval_borrowed_sort_col(*sc, self.num_key_cols, self.aggs, &key_sort_val, slots);
-                ord = cand.cmp_against(worst_val, store, sc.descending, sc.nulls_first);
+                ord = cand.cmp_against(worst_val, self.store, sc.descending, sc.nulls_first)?;
                 if ord != Ordering::Equal {
                     break;
                 }
@@ -713,74 +693,74 @@ impl<'a, K> StreamingTopK<'a, K> {
             }
         }
 
-        // Pre-admit projected entry and heap/overflow backing growth BEFORE
+        // Pre-admit projected entry and heap backing growth BEFORE
         // evicting, allocating `sort_vals`/`slots`, or pushing into storage.
-        let payload_bytes: usize = self
-            .sort_cols
-            .iter()
-            .map(|sc| {
-                eval_borrowed_sort_col(*sc, self.num_key_cols, self.aggs, &key_sort_val, slots)
-                    .owned_payload_bytes(store)
-            })
-            .sum();
         let entry_est = self
             .sort_cols
             .len()
-            .saturating_mul(size_of::<SortKeyVal>())
-            .saturating_add(slots.len().saturating_mul(size_of::<AccSlot>()))
-            .saturating_add(payload_bytes);
-        let backing_peak_growth = if self.limit <= TOP_K_HEAP_LIMIT {
-            let heap_growing =
-                self.heap.len() < self.limit && self.heap.len() == self.heap.capacity();
-            if heap_growing {
-                let projected_cap = self.heap.capacity().saturating_mul(2).max(4);
-                projected_cap.saturating_mul(size_of::<HeapEntry<K>>())
-            } else {
-                0
-            }
-        } else if self.overflow.len() == self.overflow.capacity() {
-            let projected_cap = self.overflow.capacity().saturating_mul(2).max(4);
-            projected_cap.saturating_mul(size_of::<HeapEntry<K>>())
+            .saturating_mul(size_of::<BorrowedSortVal<'_>>())
+            .saturating_add(slots.len().saturating_mul(size_of::<AccSlot>()));
+        let backing = self.heap.capacity() == 0;
+        let backing_bytes = if backing {
+            self.limit.saturating_mul(size_of::<HeapEntry<'_, K>>())
         } else {
             0
         };
-        let projected_total = base_bytes
-            .saturating_add(self.allocated_bytes())
-            .saturating_add(entry_est)
-            .saturating_add(backing_peak_growth);
-        tracked.try_grow_to(projected_total)?;
-
-        if self.limit <= TOP_K_HEAP_LIMIT
-            && self.heap.len() >= self.limit
-            && let Some(evicted) = self.heap.pop()
-        {
+        // Replacement releases an equally sized entry before materializing its successor.
+        let additional = if self.heap.len() == self.limit {
+            0
+        } else {
+            entry_est
+        };
+        tracked.try_grow_to(
+            base_bytes
+                .saturating_add(self.allocated_bytes())
+                .saturating_add(additional)
+                .saturating_add(backing_bytes),
+        )?;
+        if backing {
+            self.heap.reserve_exact(self.limit);
+        }
+        let replacing = self.heap.len() == self.limit;
+        if replacing {
+            let evicted = self.heap.swap_remove(0);
             self.retained_bytes = self.retained_bytes.saturating_sub(evicted.owned_bytes());
         }
 
-        let sort_vals: Vec<SortKeyVal> = self
+        let sort_vals: Vec<BorrowedSortVal<'a>> = self
             .sort_cols
             .iter()
             .map(|sc| {
                 eval_borrowed_sort_col(*sc, self.num_key_cols, self.aggs, &key_sort_val, slots)
-                    .into_owned(store)
             })
             .collect();
         let entry = HeapEntry {
+            store: self.store,
             sort_vals,
             sort_cols: Arc::clone(&self.sort_cols),
             key,
             slots: slots.to_vec(),
         };
         self.retained_bytes = self.retained_bytes.saturating_add(entry.owned_bytes());
-        if self.limit <= TOP_K_HEAP_LIMIT {
-            self.heap.push(entry);
-            if self.heap.len() >= self.limit
-                && let Some(worst) = self.heap.peek()
-            {
-                self.fast_gate.update_from_worst(&worst.sort_vals[0]);
-            }
+        let mut i = self.heap.len();
+        self.heap.push(entry);
+        if replacing {
+            self.heap.swap(0, i);
+            HeapEntry::sift_down(&mut self.heap)?;
         } else {
-            self.overflow.push(entry);
+            while i > 0 {
+                let parent = (i - 1) / 2;
+                if !self.heap[i].cmp_order(&self.heap[parent])?.is_gt() {
+                    break;
+                }
+                self.heap.swap(i, parent);
+                i = parent;
+            }
+        }
+        if self.heap.len() == self.limit
+            && let Some(worst) = self.heap.first()
+        {
+            self.fast_gate.update_from_worst(&worst.sort_vals[0]);
         }
         tracked.sync(base_bytes.saturating_add(self.allocated_bytes()))
     }
@@ -793,31 +773,24 @@ impl<'a, K> StreamingTopK<'a, K> {
     ///
     /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
     /// `tracked` cannot admit the output key and slot vectors.
+    /// Propagates lazy dictionary resolution failures.
     pub(crate) fn finish(
-        mut self,
+        self,
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<(Vec<K>, Vec<AccSlot>)> {
-        let mut entries: Vec<HeapEntry<K>> = if self.limit <= TOP_K_HEAP_LIMIT {
-            self.heap.into_sorted_vec()
-        } else {
-            if self.overflow.len() > self.limit {
-                self.overflow
-                    .select_nth_unstable_by(self.limit, HeapEntry::cmp_order);
-                self.overflow.truncate(self.limit);
-            }
-            self.overflow.sort_unstable_by(HeapEntry::cmp_order);
-            self.overflow
-        };
+        let entries_bytes = self.allocated_bytes();
+        let mut entries = self.heap;
+        for end in (1..entries.len()).rev() {
+            entries.swap(0, end);
+            HeapEntry::sift_down(&mut entries[..end])?;
+        }
         let n = entries.len();
         let num_aggs = self.aggs.len();
         let out_bytes = n.saturating_mul(size_of::<K>()).saturating_add(
             n.saturating_mul(num_aggs)
                 .saturating_mul(size_of::<AccSlot>()),
         );
-        let entries_bytes = self
-            .retained_bytes
-            .saturating_add(entries.capacity().saturating_mul(size_of::<HeapEntry<K>>()));
         tracked.try_grow_to(
             base_bytes
                 .saturating_add(entries_bytes)
@@ -868,17 +841,158 @@ mod tests {
 
     use super::*;
 
+    /// Both fixed-plus-string keys resolve alone, but ordering needs two live decodes.
+    #[test]
+    fn lazy_fixed_plus_str_comparison_respects_scratch_limit() {
+        use super::super::german_str::BorrowedDict;
+        use super::super::key_layout::CompactFixed64StrKey;
+        use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
+        use crate::storage::file_cache::DictFingerprintTable;
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::VarBinArray;
+        use vortex::array::dtype::{DType, Nullability};
+
+        let first = b"dictionary-value-z";
+        let raw = VarBinArray::from_iter(
+            [Some(first.as_slice()), Some(b"\x11a".as_slice())],
+            DType::Utf8(Nullability::NonNullable),
+        )
+        .into_array();
+        let spec = TopKSpec {
+            limit: 2,
+            sort_cols: Arc::from([TopKSortCol {
+                output_col: 1,
+                descending: false,
+                nulls_first: false,
+            }]),
+        };
+        let aggs = [AggKind::CountStar];
+        for buffers in [1, 2] {
+            let scratch: Arc<dyn MemoryPool> =
+                Arc::new(GreedyMemoryPool::new(buffers * first.len()));
+            let entry = CachedFrontCodedFingerprintsEntry::new_for_test(
+                DictFingerprintTable {
+                    fingerprints: Box::new([[1, 1], [2, 2]]),
+                    validity: None,
+                },
+                raw.clone(),
+            )
+            .with_pool_for_test(Arc::clone(&scratch));
+            let dicts = [BorrowedDict::FrontCodedFingerprints(Arc::new(entry))];
+            let store = StrStore::new(&dicts, &[]);
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
+            let mut tracked = TrackedReservation::new("selector", &pool);
+            let mut selector =
+                StreamingTopK::try_new(&spec, 2, &aggs, &store, &mut tracked, 0).expect("selector");
+            for code in [0, 1] {
+                let id = u64::from(code) + 1;
+                let key = CompactFixed64StrKey::new(
+                    id,
+                    GermanStr::from_fp128_dict_entry(0, code, id),
+                    id,
+                );
+                assert_eq!(
+                    store
+                        .try_with_bytes(key.str, |v| v.map(<[u8]>::len))
+                        .expect("one decode"),
+                    Some(first.len())
+                );
+                let result = selector.push_candidate(
+                    key,
+                    &[AccSlot { lo: 1, hi: 0 }],
+                    |_| BorrowedSortVal::German(key.str),
+                    &mut tracked,
+                    0,
+                );
+                if code == 1 && buffers == 1 {
+                    assert!(matches!(
+                        result,
+                        Err(DataFusionError::ResourcesExhausted(_))
+                    ));
+                } else {
+                    result.expect("candidate");
+                }
+                assert_eq!(scratch.reserved(), 0);
+            }
+            if buffers == 2 {
+                let (keys, _) = selector.finish(&mut tracked, 0).expect("sorted");
+                assert_eq!([keys[0].fixed, keys[1].fixed], [2, 1]);
+            } else {
+                drop(selector);
+            }
+            drop(tracked);
+            assert_eq!(pool.reserved(), 0);
+            assert_eq!(scratch.reserved(), 0);
+        }
+    }
+
+    /// The clamped selector shares plan metadata and retains its full charge during extraction.
+    #[test]
+    fn single_row_oversized_limit_requires_simultaneous_output() {
+        let spec = TopKSpec {
+            limit: 100,
+            sort_cols: Arc::from([TopKSortCol {
+                output_col: 1,
+                descending: true,
+                nulls_first: false,
+            }]),
+        };
+        let bounded = spec.bounded(1);
+        assert!(Arc::ptr_eq(&spec.sort_cols, &bounded.sort_cols));
+        let store = StrStore::new(&[], &[]);
+        let aggs = [AggKind::CountStar];
+        let required = StreamingTopK::<usize>::working_bytes(&bounded, 1);
+        for limit in [required, required - 1] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+            let mut tracked = TrackedReservation::new("one row", &pool);
+            let mut selector = StreamingTopK::try_new(&bounded, 1, &aggs, &store, &mut tracked, 0)
+                .expect("selector");
+            selector
+                .push_candidate(
+                    7usize,
+                    &[AccSlot { lo: 5, hi: 0 }],
+                    |_| unreachable!(),
+                    &mut tracked,
+                    0,
+                )
+                .expect("candidate");
+            assert_eq!(
+                selector.allocated_bytes() + size_of::<usize>() + size_of::<AccSlot>(),
+                required
+            );
+            let result = selector.finish(&mut tracked, 0);
+            if limit == required {
+                let (keys, slots) = result.expect("exact fit");
+                assert_eq!(keys, [7]);
+                assert_eq!(slots[0].lo, 5);
+                assert_eq!(pool.reserved(), required);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(DataFusionError::ResourcesExhausted(_))
+                ));
+            }
+            drop(tracked);
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
+
     /// Verifies [`StreamingTopK::try_new`] rejects oversized heap construction
     /// under a tight [`GreedyMemoryPool`] BEFORE allocating, and
     /// [`StreamingTopK::push_candidate`] rejects candidate insertion (both in
-    /// bounded-heap mode and overflow mode) BEFORE mutating, settling
+    /// bounded-heap mode and lazy mode) BEFORE mutating, settling
     /// `pool.reserved()` to `0` on drop.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an oversized request mutates the selector or leaks a charge.
     #[test]
     fn streaming_top_k_rejects_oversized_construction_and_candidate_insertion_before_allocating() {
+        let store = StrStore::new(&[], &[]);
         let aggs = [AggKind::CountStar];
         let spec = TopKSpec {
             limit: 64,
-            sort_cols: vec![
+            sort_cols: Arc::from([
                 TopKSortCol {
                     output_col: 1,
                     descending: true,
@@ -889,13 +1003,13 @@ mod tests {
                     descending: false,
                     nulls_first: false,
                 },
-            ],
+            ]),
         };
 
         // 1. Oversized heap construction must fail BEFORE allocating.
         let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16));
         let mut tiny_res = TrackedReservation::new("vortex_topk_tiny", &tiny_pool);
-        let err = StreamingTopK::<usize>::try_new(&spec, 1, &aggs, &mut tiny_res, 0)
+        let err = StreamingTopK::<usize>::try_new(&spec, 1, &aggs, &store, &mut tiny_res, 0)
             .err()
             .expect("oversized TopK heap construction must fail pre-admission");
         assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
@@ -903,74 +1017,75 @@ mod tests {
         drop(tiny_res);
         assert_eq!(tiny_pool.reserved(), 0);
 
-        // 2. Bounded heap: candidate with oversized string payload must fail
+        // 2. Bounded heap: candidate exceeding the remaining grant must fail
         //    BEFORE mutating `heap` or evicting existing entries.
         let small_spec = TopKSpec {
             limit: 2,
             sort_cols: spec.sort_cols.clone(),
         };
-        let store = StrStore::new(&[], &[]);
-        let bounded_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2048));
+        let (_, initial) = StreamingTopK::<usize>::initial_storage(&small_spec);
+        let one_entry =
+            size_of::<AccSlot>() + small_spec.sort_cols.len() * size_of::<BorrowedSortVal<'_>>();
+        let bounded_pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(initial + one_entry));
         let mut bounded_res = TrackedReservation::new("vortex_topk_bounded", &bounded_pool);
-        let mut topk = StreamingTopK::<usize>::try_new(&small_spec, 1, &aggs, &mut bounded_res, 0)
-            .expect("small TopK fits 2048 B");
+        let mut topk =
+            StreamingTopK::<usize>::try_new(&small_spec, 1, &aggs, &store, &mut bounded_res, 0)
+                .expect("metadata and one entry fit");
 
+        let huge_payload = vec![b'x'; 4096];
         topk.push_candidate(
             0,
             &[AccSlot { lo: 10, hi: 0 }],
-            |_| BorrowedSortVal::Slice(Some(b"small")),
-            &store,
+            |_| BorrowedSortVal::Slice(Some(&huge_payload)),
             &mut bounded_res,
             0,
         )
-        .expect("first small candidate fits");
+        .expect("borrowed string requires only one fixed-width entry");
         assert_eq!(topk.heap.len(), 1);
 
-        let huge_payload = vec![b'x'; 4096];
         let insert_err = topk
             .push_candidate(
                 1,
                 &[AccSlot { lo: 20, hi: 0 }],
                 |_| BorrowedSortVal::Slice(Some(&huge_payload)),
-                &store,
                 &mut bounded_res,
                 0,
             )
-            .expect_err("oversized candidate payload must fail pre-admission");
+            .expect_err("oversized candidate working set must fail pre-admission");
         assert!(matches!(insert_err, DataFusionError::ResourcesExhausted(_)));
         assert_eq!(topk.heap.len(), 1);
         drop(topk);
         drop(bounded_res);
         assert_eq!(bounded_pool.reserved(), 0);
 
-        // 3. Overflow mode (`limit > TOP_K_HEAP_LIMIT`): candidate insertion
-        //    requiring overflow vector growth must fail BEFORE allocating.
+        // 3. Lazy mode (`limit > TOP_K_HEAP_LIMIT`): candidate insertion
+        //    requiring lazy heap allocation must fail BEFORE allocating.
         let overflow_spec = TopKSpec {
             limit: TOP_K_HEAP_LIMIT + 16,
-            sort_cols: vec![TopKSortCol {
+            sort_cols: Arc::from([TopKSortCol {
                 output_col: 1,
                 descending: true,
                 nulls_first: false,
-            }],
+            }]),
         };
         let overflow_init = size_of::<TopKSortCol>();
         let overflow_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(overflow_init));
         let mut overflow_res = TrackedReservation::new("vortex_topk_overflow", &overflow_pool);
         let mut overflow_topk =
-            StreamingTopK::<usize>::try_new(&overflow_spec, 1, &aggs, &mut overflow_res, 0)
+            StreamingTopK::<usize>::try_new(&overflow_spec, 1, &aggs, &store, &mut overflow_res, 0)
                 .expect("overflow TopK metadata fits");
         let ov_err = overflow_topk
             .push_candidate(
                 0,
                 &[AccSlot { lo: 5, hi: 0 }],
                 |_| BorrowedSortVal::I64(Some(0)),
-                &store,
                 &mut overflow_res,
                 0,
             )
-            .expect_err("overflow vector growth must fail pre-admission");
+            .expect_err("lazy heap allocation must fail pre-admission");
         assert!(matches!(ov_err, DataFusionError::ResourcesExhausted(_)));
-        assert!(overflow_topk.overflow.is_empty());
+        assert!(overflow_topk.heap.is_empty());
         drop(overflow_topk);
         drop(overflow_res);
         assert_eq!(overflow_pool.reserved(), 0);

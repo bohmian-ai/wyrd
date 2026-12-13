@@ -20,11 +20,12 @@ use super::super::german_str::{
     StrOutputDecoder, StrStore, hash_opt_bytes,
 };
 use super::super::key_layout::GroupKey;
-use super::super::partitions::{NUM_PARTITIONS, PartitionScatter};
+use super::super::partitions::PartitionScatter;
 use super::super::vector::{
     DecodedSegment, DictCodes, VortexColumn, WorkerScratch, visit_dict_codes,
 };
 use super::worker::WorkerKeyState;
+use crate::oracle::hash_partition::PartitionPlan;
 use crate::storage::file_cache::{
     RetainedFlatDict, extract_retained_flat_dict, extract_retained_flat_dict_any,
 };
@@ -1181,6 +1182,7 @@ impl PendingDictPreAgg {
         aggs: &[AggKind],
         scratch: &mut WorkerScratch<'_>,
     ) -> DataFusionResult<()> {
+        state.take_oom_err()?;
         let Some(target) = self.target.take() else {
             return Ok(());
         };
@@ -1374,6 +1376,7 @@ impl PendingDictPreAgg {
         if target.is_count_star_only {
             for &(hk, _, cnt) in &self.resolved_runs {
                 state.ingest_count_run(hk, hk.hash, cnt, aggs, scratch.local_dicts, scratch.arena);
+                state.take_oom_err()?;
             }
         } else {
             let add_outer = aggs
@@ -1415,6 +1418,7 @@ impl PendingDictPreAgg {
                     scratch.local_dicts,
                     scratch.arena,
                 );
+                state.take_oom_err()?;
             }
         }
         Ok(())
@@ -1537,6 +1541,7 @@ impl PendingDictPreAgg {
                         scratch.local_dicts,
                         scratch.arena,
                     );
+                    state.take_oom_err()?;
                 }
             }
             BorrowedDict::Compressed(comp) => {
@@ -1560,6 +1565,7 @@ impl PendingDictPreAgg {
                         scratch.local_dicts,
                         scratch.arena,
                     );
+                    state.take_oom_err()?;
                 }
             }
             BorrowedDict::FrontCodedFingerprints(_) => {
@@ -1579,6 +1585,7 @@ impl PendingDictPreAgg {
                 scratch.local_dicts,
                 scratch.arena,
             );
+            state.take_oom_err()?;
         }
         Ok(())
     }
@@ -1964,6 +1971,7 @@ impl PendingDictPreAgg {
                         scratch.local_dicts,
                         scratch.arena,
                     );
+                    state.take_oom_err()?;
                 }
             }
             BorrowedDict::Compressed(comp) => {
@@ -1987,6 +1995,7 @@ impl PendingDictPreAgg {
                         scratch.local_dicts,
                         scratch.arena,
                     );
+                    state.take_oom_err()?;
                 }
             }
             BorrowedDict::FrontCodedFingerprints(_) => {
@@ -2004,6 +2013,7 @@ impl PendingDictPreAgg {
                 scratch.local_dicts,
                 scratch.arena,
             );
+            state.take_oom_err()?;
         }
         self.active_codes.clear();
         self.active_cids.clear();
@@ -2278,32 +2288,19 @@ pub(crate) struct RedecodeCtx<'a, 'b> {
 
 impl RedecodeCtx<'_, '_> {
     /// Re-decodes compressed `OnPair` keys inside one [`PartitionScatter`] block
-    /// belonging to partition `p`, appending any moved rows into `moved_scattered`
-    /// and adding their heap bytes to `moved_scattered_bytes`.
+    /// belonging to partition `p`, staging only rows that change partition.
     ///
     /// # Errors
     ///
-    /// Returns a [`datafusion::error::DataFusionError`] if `OnPair` decompression fails.
-    pub(crate) fn redecode_scatter_block<K: GroupKey>(
+    /// Propagates decompression errors and destination backing refusals.
+    pub(super) fn redecode_scatter_block<K: GroupKey>(
         &mut self,
         p: usize,
+        plan: PartitionPlan,
         sp: &mut PartitionScatter<K>,
-        moved_scattered: &mut [Vec<PartitionScatter<K>>; NUM_PARTITIONS],
-        moved_scattered_bytes: &mut usize,
+        stage: &mut super::worker::RedecodeStage<PartitionScatter<K>>,
+        tracked: &mut super::super::memory::TrackedReservation,
     ) -> DataFusionResult<()> {
-        if sp.keys.is_empty() {
-            return Ok(());
-        }
-        let mut by_part: [PartitionScatter<K>; NUM_PARTITIONS] =
-            std::array::from_fn(|_| PartitionScatter {
-                keys: Vec::new(),
-                run_lens: Vec::new(),
-                cols: sp
-                    .cols
-                    .iter()
-                    .map(TypedScatterCol::new_empty_like)
-                    .collect(),
-            });
         let mut any_moved = false;
         let mut kept_keys = Vec::new();
         let mut kept_run_lens = Vec::new();
@@ -2319,13 +2316,15 @@ impl RedecodeCtx<'_, '_> {
                 self.hasher,
             )?;
             let dst_p = if changed {
-                usize::try_from(new_h & ((NUM_PARTITIONS - 1) as u64))
-                    .expect("partition index fits in usize")
+                plan.partition_for_hash(new_h)
             } else {
                 p
             };
             if dst_p != p {
                 if !any_moved {
+                    tracked.reserve_list(&mut kept_keys, sp.keys.len())?;
+                    tracked.reserve_list(&mut kept_run_lens, sp.run_lens.len())?;
+                    tracked.try_grow_to(tracked.reserved() + size_of_val(sp.cols.as_slice()))?;
                     kept_keys.extend_from_slice(&sp.keys[..i]);
                     if has_rle {
                         kept_run_lens.extend_from_slice(&sp.run_lens[..i]);
@@ -2335,19 +2334,37 @@ impl RedecodeCtx<'_, '_> {
                         .iter()
                         .map(TypedScatterCol::new_empty_like)
                         .collect();
+                    for col in &mut kept_cols {
+                        col.reserve_redecode(sp.keys.len(), tracked)?;
+                    }
                     for r in 0..i {
                         for (ci, col) in kept_cols.iter_mut().enumerate() {
-                            col.push_row_from(&sp.cols[ci], r);
+                            col.push_row_from(&sp.cols[ci], r, tracked)?;
                         }
                     }
                     any_moved = true;
                 }
-                by_part[dst_p].keys.push(new_k);
-                if has_rle {
-                    by_part[dst_p].run_lens.push(sp.run_lens[i]);
+                if stage.is_vacant(dst_p) {
+                    tracked.try_grow_to(tracked.reserved() + size_of_val(sp.cols.as_slice()))?;
                 }
-                for (ci, col) in by_part[dst_p].cols.iter_mut().enumerate() {
-                    col.push_row_from(&sp.cols[ci], i);
+                let dest = stage.destination(dst_p, || PartitionScatter {
+                    keys: Vec::new(),
+                    run_lens: Vec::new(),
+                    cols: sp
+                        .cols
+                        .iter()
+                        .map(TypedScatterCol::new_empty_like)
+                        .collect(),
+                });
+                tracked.reserve_list(&mut dest.keys, 1)?;
+                dest.keys.push(new_k);
+                if has_rle {
+                    tracked.reserve_list(&mut dest.run_lens, 1)?;
+                    dest.run_lens.push(sp.run_lens[i]);
+                }
+                for (ci, col) in dest.cols.iter_mut().enumerate() {
+                    col.reserve_redecode(1, tracked)?;
+                    col.push_row_from(&sp.cols[ci], i, tracked)?;
                 }
             } else if any_moved {
                 kept_keys.push(new_k);
@@ -2355,23 +2372,23 @@ impl RedecodeCtx<'_, '_> {
                     kept_run_lens.push(sp.run_lens[i]);
                 }
                 for (ci, col) in kept_cols.iter_mut().enumerate() {
-                    col.push_row_from(&sp.cols[ci], i);
+                    col.push_row_from(&sp.cols[ci], i, tracked)?;
                 }
             } else if changed {
                 sp.keys[i] = new_k;
             }
         }
-        if any_moved {
+        if any_moved && kept_keys.is_empty() {
+            // The directory still owns the column layout, but no row backing.
+            sp.keys = Vec::new();
+            sp.run_lens = Vec::new();
+            for col in &mut sp.cols {
+                *col = col.new_empty_like();
+            }
+        } else if any_moved {
             sp.keys = kept_keys;
             sp.run_lens = kept_run_lens;
             sp.cols = kept_cols;
-            for (dst_p, msp) in by_part.into_iter().enumerate() {
-                if !msp.keys.is_empty() {
-                    *moved_scattered_bytes =
-                        moved_scattered_bytes.saturating_add(msp.allocated_bytes());
-                    moved_scattered[dst_p].push(msp);
-                }
-            }
         }
         Ok(())
     }

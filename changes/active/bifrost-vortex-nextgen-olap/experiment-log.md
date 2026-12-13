@@ -566,5 +566,16 @@
 - **Learning:** Distributed worker fusion in `TenantWarehouseReads::rewrite_worker_plan` must preserve `AggregateOutputMode::Partial` partition count (`file_groups.len().max(1)`) AND retain the unexecuted original child subtree (`metric_topology_child`) so `datafusion-distributed`'s pre-order `MetricsCollector` aligns 1:1 with the leader's serialized stage plan without changing `vortex_stage_codec`.
 - **Next:** Parallel implementation of Journeys 3.3–3.6 modules (`dictionary/`, `distinct.rs`/`merge/`, `admission.rs`, `top_k*`/`unordered_limit.rs`/`sort_order_id` plumbing), landing and Gate-1-verifying each journey cleanly, then Phase 3 exit Gate 2A/2B (`--debug`) -> Codex diagnostician -> Gate 3 (`dist` 16c/32g + 32c/64g) -> `$wyrd-task-review`.
 
+---
+
+### Phase 3 / Track A1 — Runtime partition planning, stable merge-phase grants, and bounded DISTINCT owner folding (`TASK-003`)
+
+- **Status:** **IN PROGRESS** (baseline Wyrd `b65b4b28cc`, Vortex `f2a768d3d0`).
+- **Fixed workload & control:** 100M ClickBench (`99,997,497` rows, 100 partitions, `tuned = false`, 16 vCPU / 32 GiB), saved state `/tmp/cb_100m_state_v2`. Last full release baseline at `8528cff01d` (`5,633.46 ms` profiled hot total, `19.96 GiB` Peak RSS, `81.25 GiB` `alloc_space`); current HEAD 5-query diagnostic regression on `Q04`/`Q08`/`Q09`/`Q11`/`Q18` (`5,053.0 ms` hot total across 5 queries alone).
+- **Hypothesis:** Replacing compile-time `32`-way fixed partitioning (`NUM_PARTITIONS`/`DISTINCT_PARTITIONS`) with runtime partition planning (`3..=11` bits, wide floor `6` at width >= 8, byte-derived block capacities), establishing one admitted merge-phase memory grant divided across actual concurrent owners, pre-sizing and resetting reusable `DistinctDedupScratch` per admitted owner, and retiring physical 64-way scatter and duplicate serial merge paths will eliminate excessive partition working sets, repeated headroom re-sampling, and owner-table growth churn.
+- **Expected structural improvement:** Zero pair relocation after admitted owner initialization, zero physical subdivision scatter copies, peak charged bytes within the admitted merge-phase grant across concurrent owners, and recovery of the `Q04`/`Q08`/`Q09`/`Q11`/`Q18` regression on full 100M release runs.
+- **Falsifier:** Structural work-budget counters fail (any physical re-scatter, owner-table growth after fitting init, or reservation leak on cancel/refusal), `43/43 --verify` fails, or full 100M release timing/allocation regresses despite passing structural counters.
+- **Planned evidence:** `verify:bifrost:cost-contracts` (including `runtime_partition_distinct_owner_fold_100m_rows`), full `vala-bifrost-redux` oracle/storage unit + integration + journey tests, independent read-only review, supplemental 6-query probe (`4,8,9,11,18,28`), and full 100M release unprofiled (`--runs 3 --verify`) + profiled (`--runs 2 --profile both --diagnostics`) runs with triage and diagnosis.
+
 
 

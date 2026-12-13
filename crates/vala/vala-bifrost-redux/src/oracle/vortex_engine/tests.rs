@@ -1485,6 +1485,11 @@ async fn native_byte_length_zero_decompression_and_fallible_cast_over_dict() {
     assert_eq!(vals, vec![42, 100, 42, 100]);
 }
 
+/// Checks shared dictionary reuse and mixed dictionary merge results.
+///
+/// # Panics
+///
+/// Panics if setup fails or the result or memory contract is violated.
 #[tokio::test]
 async fn compressed_onpair_shared_dict_zero_decompression_and_mixed_dict_parity() {
     use arrow::array::Array as _;
@@ -1606,15 +1611,28 @@ async fn compressed_onpair_shared_dict_zero_decompression_and_mixed_dict_parity(
 
     let arenas = vec![arena.into_vec()];
     let store = StrStore::new(frozen_dicts.as_slice(), &arenas);
-    let p1_res = super::memory::IngestReservationPool::new(Vec::new());
-    let data = super::assemble_ingest_partitions(vec![state], &layout, &aggs, &store);
+    let p1_res = super::memory::IngestReservationPool::default();
+    let plan = crate::oracle::hash_partition::PartitionPlan::default_plan();
+    let mut data = super::assemble_ingest_partitions(
+        vec![state],
+        &layout,
+        &aggs,
+        &store,
+        plan.num_partitions(),
+        &pool,
+        &p1_res,
+    )
+    .expect("assemble");
     let out_schema = Arc::new(Schema::new(vec![
         Field::new("url", DataType::Utf8View, true),
         Field::new("c", DataType::Int64, false),
     ]));
     let ingest = Arc::new(super::partitions::IngestOutput {
+        merge_grant: super::merge::MergeAdmission::acquire(&mut data, &aggs, None, &pool, 1)
+            .expect("admit merge"),
         borrowed_dicts: Arc::clone(&frozen_dicts),
         worker_arenas: arenas,
+        partition_plan: plan,
         data,
         total_rows: 200,
         ingest_reservations: p1_res,
@@ -1802,14 +1820,27 @@ async fn compressed_onpair_shared_dict_zero_decompression_and_mixed_dict_parity(
         .into_iter()
         .map(StrArena::into_vec)
         .collect();
-    let p1_res_m = super::memory::IngestReservationPool::new(Vec::new());
-    let data_m = {
+    let p1_res_m = super::memory::IngestReservationPool::default();
+    let plan_m = crate::oracle::hash_partition::PartitionPlan::default_plan();
+    let mut data_m = {
         let store_m = StrStore::new(frozen_m.as_slice(), &arenas_m);
-        super::assemble_ingest_partitions(worker_states_m, &layout, &aggs, &store_m)
+        super::assemble_ingest_partitions(
+            worker_states_m,
+            &layout,
+            &aggs,
+            &store_m,
+            plan_m.num_partitions(),
+            &pool,
+            &p1_res_m,
+        )
+        .expect("assemble")
     };
     let ingest_m = Arc::new(super::partitions::IngestOutput {
+        merge_grant: super::merge::MergeAdmission::acquire(&mut data_m, &aggs, None, &pool, 1)
+            .expect("admit merge"),
         borrowed_dicts: frozen_m,
         worker_arenas: arenas_m,
+        partition_plan: plan_m,
         data: data_m,
         total_rows: (chunk_a_strs.len() + chunk_b_strs.len()) as u64,
         ingest_reservations: p1_res_m,
@@ -2778,7 +2809,7 @@ async fn fused_fixed_plus_str_count_only_parity() {
     .await;
 }
 
-/// Verifies `group_hash & (DISTINCT_PARTITIONS - 1)` grouped `COUNT(DISTINCT)` parity across
+/// Verifies runtime `PartitionPlan` (`group_hash & plan.mask`) grouped `COUNT(DISTINCT)` parity across
 /// both uniform high-cardinality groups (`Q13` shape) and heavily skewed groups
 /// (`Q09` shape), plus global `COUNT(DISTINCT)` without thread oversubscription.
 #[tokio::test]
@@ -3239,11 +3270,16 @@ fn sparse_dict_active_code_take_parity() {
     }
 }
 
-/// Verifies `NUM_PARTITIONS = 32` + `>> 5` merge radix shift parity
-/// across 16 output partitions with `COUNT(DISTINCT)`, `HAVING`, and `TopK`.
+/// Verifies runtime [`crate::oracle::hash_partition::PartitionPlan`] wide-width
+/// fanout (`>= 64` partitions for 16 output partitions) and dynamic merge radix
+/// shift parity with `COUNT(DISTINCT)`, `HAVING`, and `TopK`.
 #[tokio::test]
 async fn num_partitions_32_and_merge_shift5_parity() {
-    assert_eq!(super::partitions::NUM_PARTITIONS, 32);
+    use crate::oracle::hash_partition::{PartitionPlan, T1_DEFAULT_BYTES};
+
+    let plan = PartitionPlan::for_estimate(0, 32, 16, 0, T1_DEFAULT_BYTES);
+    assert_eq!(plan.num_partitions(), 64);
+    assert_eq!(plan.radix_shift(), 6);
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int32, false),
@@ -5708,16 +5744,10 @@ async fn decoded_onpair_cache_shared_across_borrowed_and_eval_registries() {
     }
 }
 
-/// Verifies the 4,096-slot direct-mapped L2 heavy-hitter filter on
-/// `WorkerKeyState<HashedGermanStr>`:
-/// Verifies high-cardinality `HashedGermanStr` count-only scatter:
-/// 1. Transitions cleanly from L2 pre-aggregation into direct partitioned scatter
-///    after L2 overflow and preserves exact counts across `redecode_compressed`.
-/// 2. Matches DataFusion SQL results exactly in both `Final` and `Partial`
-///    modes on multi-file Zipfian `GROUP BY url` `COUNT(*)` workloads that
-///    overflow L2 and mix multiple `OnPair` dictionaries.
-#[tokio::test]
-async fn hashed_german_str_scatter_redecode_and_sql_parity() {
+/// Returns the shared hot keys after checking every decoded group count.
+pub(super) fn mixed_dictionary_counts(
+    plan: crate::oracle::hash_partition::PartitionPlan,
+) -> Vec<String> {
     use std::collections::HashMap;
 
     use datafusion::common::hash_utils::LocalByteHasher;
@@ -5787,10 +5817,11 @@ async fn hashed_german_str_scatter_redecode_and_sql_parity() {
     let mut arena = StrArena::new();
     let aggs = vec![AggKind::CountStar];
     let scatter_spec = ScatterSpec::build(&aggs);
-    let mut state: WorkerKeyState<HashedGermanStr> = WorkerKeyState::new(&aggs, &scatter_spec);
+    let mut state: WorkerKeyState<HashedGermanStr> =
+        WorkerKeyState::new_with_plan(&aggs, &scatter_spec, None, plan).expect("worker");
     let mut expected_counts: HashMap<String, u64> = HashMap::new();
 
-    // 1a. Ingest all 9,032 entries from dict1 to overflow L2 into scattered_mode.
+    // 1a. Ingest all 17,032 entries from dict1 to overflow L2 into scattered_mode.
     for (i, s) in dict1_strs.iter().enumerate() {
         let tok = comp1.token_bytes_at(i);
         let gs = GermanStr::from_compressed_dict_entry(tok, slot1, u32::try_from(i).expect("u32"));
@@ -5862,6 +5893,10 @@ async fn hashed_german_str_scatter_redecode_and_sql_parity() {
     state
         .redecode_compressed(&mut rctx, &mut tracked, 0)
         .expect("redecode_compressed");
+    assert_eq!(
+        tracked.reserved(),
+        state.allocated_bytes() + arena.allocated_bytes()
+    );
     let finished = state.finish(0, &aggs);
     let arenas = vec![arena.into_vec()];
     let final_store = StrStore::new(frozen_dicts.as_slice(), &arenas);
@@ -5898,6 +5933,21 @@ async fn hashed_german_str_scatter_redecode_and_sql_parity() {
     }
     assert_eq!(actual_counts, expected_counts);
 
+    hot_urls
+}
+
+/// Verifies the 4,096-slot direct-mapped L2 heavy-hitter filter on
+/// `WorkerKeyState<HashedGermanStr>`:
+/// Verifies high-cardinality `HashedGermanStr` count-only scatter:
+/// 1. Transitions cleanly from L2 pre-aggregation into direct partitioned scatter
+///    after L2 overflow and preserves exact counts across `redecode_compressed`.
+/// 2. Matches DataFusion SQL results exactly in both `Final` and `Partial`
+///    modes on multi-file Zipfian `GROUP BY url` `COUNT(*)` workloads that
+///    overflow L2 and mix multiple `OnPair` dictionaries.
+#[tokio::test]
+async fn hashed_german_str_scatter_redecode_and_sql_parity() {
+    let hot_urls =
+        mixed_dictionary_counts(crate::oracle::hash_partition::PartitionPlan::default_plan());
     // --- Part 2: End-to-end Final + Partial SQL parity across 3 Vortex files ---
     let schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
     let mut file_batches = Vec::new();
@@ -6438,7 +6488,7 @@ fn source_fold_inline_payload_parity_and_memory_accounting() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
     let store = StrStore::new(&[], &[]);
     let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-    let ingest_res = IngestReservationPool::new(Vec::new());
+    let ingest_res = IngestReservationPool::default();
     let ctx = MergeContext {
         aggs: &aggs,
         scatter_spec: &scatter_spec,
@@ -6446,6 +6496,7 @@ fn source_fold_inline_payload_parity_and_memory_accounting() {
         having: &[],
         top_k: None,
         num_key_cols: 2,
+        arrow_rows: false,
         store: &store,
         hasher: &hasher,
         output_schema: &output_schema,
@@ -6462,7 +6513,7 @@ fn source_fold_inline_payload_parity_and_memory_accounting() {
             Some(k) => fixed_schema.borrowed_sort_val(k, ci),
             None => BorrowedSortVal::I64(None),
         },
-        &|ks| Ok(fixed_schema.decode_u128_keys_opt(ks)),
+        &|ks| Ok(fixed_schema.decode_keys_opt(ks)),
     )
     .expect("source-run fold merge succeeds");
     drop(tracked);
@@ -6529,7 +6580,7 @@ fn source_fold_inline_payload_parity_and_memory_accounting() {
             Some(k) => fixed_schema.borrowed_sort_val(k, ci),
             None => BorrowedSortVal::I64(None),
         },
-        &|ks| Ok(fixed_schema.decode_u128_keys_opt(ks)),
+        &|ks| Ok(fixed_schema.decode_keys_opt(ks)),
     )
     .expect_err("tiny pool must OOM on source-run fold merge");
     assert!(
@@ -6559,11 +6610,13 @@ fn ingest_swwc_stage_flush_completeness_with_partial_bursts() {
 
     let aggs = vec![AggKind::CountStar];
     let spec = ScatterSpec::build(&aggs);
+    let plan = crate::oracle::hash_partition::PartitionPlan::default_plan();
 
     // 1. Non-RLE IngestSwwcStage across tricky row counts (1, 2, 3, 5, 13, 127, 257).
     for total in [1usize, 2, 3, 5, 13, 127, 257] {
-        let mut state = WorkerKeyState::<u128>::new(&aggs, &spec);
-        let mut stage = IngestSwwcStage::<u128>::new();
+        let mut state = WorkerKeyState::<u128>::new_with_plan(&aggs, &spec, None, plan)
+            .expect("test directories fit");
+        let mut stage = IngestSwwcStage::<u128>::new(plan);
         let mut expected_keys = Vec::with_capacity(total);
         for i in 0..total {
             let k = u128::try_from(i + 1).expect("fits") * 0x1_0001_0001;
@@ -6593,8 +6646,9 @@ fn ingest_swwc_stage_flush_completeness_with_partial_bursts() {
 
     // 2. RLE IngestRleSwwcStage with consecutive duplicates + partial bursts.
     let store = StrStore::new(&[], &[]);
-    let mut state = WorkerKeyState::<u128>::new(&aggs, &spec);
-    let mut rle_stage = IngestRleSwwcStage::<u128>::new();
+    let mut state = WorkerKeyState::<u128>::new_with_plan(&aggs, &spec, None, plan)
+        .expect("test directories fit");
+    let mut rle_stage = IngestRleSwwcStage::<u128>::new(plan);
     let mut expected_counts: std::collections::HashMap<u128, u64> =
         std::collections::HashMap::new();
     for i in 0u128..193 {
@@ -6625,8 +6679,9 @@ fn ingest_swwc_stage_flush_completeness_with_partial_bursts() {
     );
 
     // 3. Pre-collapsed IngestSwwcRunStage with 1-register RLE + partial bursts.
-    let mut run_state = WorkerKeyState::<u128>::new(&aggs, &spec);
-    let mut run_stage = IngestSwwcRunStage::<u128>::new();
+    let mut run_state = WorkerKeyState::<u128>::new_with_plan(&aggs, &spec, None, plan)
+        .expect("test directories fit");
+    let mut run_stage = IngestSwwcRunStage::<u128>::new(plan);
     let mut prev_k: Option<(u128, u64)> = None;
     let mut run_len = 0u16;
     for i in 0u128..193 {
@@ -9567,21 +9622,212 @@ fn detect_native_kernel_checks_builtin_udf_identity_and_lossless_casts() {
 #[test]
 fn composite_scatter_buffers_recycle_through_region_depot() {
     use super::german_str::HashedGermanStr;
-    use super::partitions::{PartitionScatter, SCATTER_BLOCK_CAP};
+    use super::partitions::PartitionScatter;
+    use crate::oracle::hash_partition::PartitionPlan;
 
     let depot = crate::oracle::memory::oracle_region_depot();
     let spec = ScatterSpec::build(&[]);
     let template = PartitionScatter::<(u128, HashedGermanStr)>::new(&spec);
+    let block_cap =
+        PartitionPlan::default_plan().block_records(
+            PartitionScatter::<(u128, HashedGermanStr)>::row_width_bytes(&template, false),
+        );
 
-    let first = PartitionScatter::with_capacity_like(&template, SCATTER_BLOCK_CAP, false);
-    assert!(first.keys.capacity() >= SCATTER_BLOCK_CAP);
+    let first = PartitionScatter::with_capacity_like(&template, block_cap, false);
+    assert!(first.keys.capacity() >= block_cap);
     drop(first);
 
     let takes_before = depot.takes();
-    let second = PartitionScatter::with_capacity_like(&template, SCATTER_BLOCK_CAP, false);
+    let second = PartitionScatter::with_capacity_like(&template, block_cap, false);
     assert!(
         depot.takes() > takes_before,
         "expected second composite PartitionScatter checkout to hit oracle_region_depot"
     );
     drop(second);
+}
+
+/// Verifies runtime partition fanout above `64` (including `128`, `512`, and
+/// the `2,048`-partition format ceiling) through `WorkerKeyState` SWWC scatter,
+/// wide-bank payload column scatter, `assemble_ingest_partitions`, and
+/// `aggregate_output_partition` with exact row/sum conservation and zero
+/// residual memory reservations.
+///
+/// # Panics
+///
+/// Panics if setup fails or the result or memory contract is violated.
+#[test]
+fn runtime_partition_fanout_up_to_2048_conserves_counts_and_sums() {
+    use super::agg_state::{AggKind, AggregateOutputMode, ScatterSpec};
+    use super::german_str::SharedBorrowedDictRegistry;
+    use super::ingest::{SegmentScratchBufs, WorkerKeyState, WorkerState};
+    use super::key_layout::{FixedKeySchema, KeyLayout};
+    use super::vector::{DecodedSegment, DictValuesCache, VortexColumn, WorkerScratch};
+    use crate::oracle::hash_partition::{PARTITION_MAX_BITS, PartitionPlan};
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::mask::Mask;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+    let aggs = vec![
+        AggKind::CountStar,
+        AggKind::Sum {
+            proj_col: 1,
+            input_type: DataType::Int64,
+            output_type: DataType::Int64,
+            input_nullable: false,
+        },
+    ];
+    let scatter_spec = ScatterSpec::build(&aggs);
+    let fixed_schema =
+        FixedKeySchema::try_new(&[(0, DataType::Int64, false)], 64, false).expect("FixedU64");
+    let layout = KeyLayout::FixedU64(fixed_schema);
+    let out_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("c", DataType::Int64, false),
+        Field::new("s", DataType::Int64, true),
+    ]));
+
+    let n = 4_096usize;
+    let keys_i64: Vec<i64> = (0..n)
+        .map(|i| i64::try_from(i % 1_024).expect("fits"))
+        .collect();
+    let vals_i64: Vec<i64> = (0..n)
+        .map(|i| i64::try_from((i % 97) + 1).expect("fits"))
+        .collect();
+    let mut expected: std::collections::HashMap<i64, (i64, i64)> = std::collections::HashMap::new();
+    for (&k, &v) in keys_i64.iter().zip(vals_i64.iter()) {
+        let entry = expected.entry(k).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += v;
+    }
+
+    let key_prim = PrimitiveArray::from_iter(keys_i64.clone());
+    let val_prim = PrimitiveArray::from_iter(vals_i64.clone());
+    let seg = DecodedSegment {
+        len: n,
+        columns: vec![
+            VortexColumn::Primitive {
+                array: key_prim,
+                validity: Mask::new_true(n),
+                offset: 0,
+                len: n,
+            },
+            VortexColumn::Primitive {
+                array: val_prim,
+                validity: Mask::new_true(n),
+                offset: 0,
+                len: n,
+            },
+        ],
+    };
+
+    for bits in [7u8, 9u8, PARTITION_MAX_BITS] {
+        let plan = PartitionPlan::with_bits(bits);
+        assert_eq!(plan.num_partitions(), 1usize << bits);
+
+        // Force immediate scatter mode (l2_max_entries = 0) so every row flows
+        // through runtime-partitioned wide-bank scatter (up to 2,048 parts).
+        let mut ws = WorkerState::FixedU64 {
+            schema: match &layout {
+                KeyLayout::FixedU64(s) => s.clone(),
+                _ => unreachable!(),
+            },
+            state: WorkerKeyState::new_with_plan(&aggs, &scatter_spec, Some(&pool), plan)
+                .expect("test directories fit")
+                .with_l2_max_entries(0),
+        };
+        let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
+        let mut local_dicts = Vec::new();
+        let mut arena = super::german_str::StrArena::new();
+        let hasher = LocalByteHasher::with_seed(super::german_str::BYTE_HASHER_SEED);
+        let mut dict_cache = DictValuesCache::default();
+        let mut ctx = vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
+        let mut bufs = SegmentScratchBufs::default();
+        {
+            let mut scratch = WorkerScratch {
+                shared_dicts: &shared_dicts,
+                local_dicts: &mut local_dicts,
+                arena: &mut arena,
+                hasher: &hasher,
+                dict_cache: &mut dict_cache,
+                shared_eval: None,
+                ctx: &mut ctx,
+            };
+            ws.ingest_segment(&seg, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+                .expect("wide-fanout ingest");
+        }
+        drop(bufs);
+        let p1_wide = super::memory::IngestReservationPool::default();
+        ws.take_scatter_reservations(&p1_wide)
+            .expect("scatter slots");
+        let frozen_dicts = shared_dicts.freeze().expect("freeze");
+        let arenas = vec![arena.into_vec()];
+        let store = super::german_str::StrStore::new(frozen_dicts.as_slice(), &arenas);
+        let mut data = super::assemble_ingest_partitions(
+            vec![ws],
+            &layout,
+            &aggs,
+            &store,
+            plan.num_partitions(),
+            &pool,
+            &p1_wide,
+        )
+        .expect("assemble");
+        let num_out = 4usize;
+        let ingest = Arc::new(super::partitions::IngestOutput {
+            merge_grant: super::merge::MergeAdmission::acquire(
+                &mut data, &aggs, None, &pool, num_out,
+            )
+            .expect("admit merge"),
+            borrowed_dicts: frozen_dicts,
+            worker_arenas: arenas,
+            partition_plan: plan,
+            data,
+            total_rows: n as u64,
+            ingest_reservations: p1_wide,
+        });
+
+        let mut actual: std::collections::HashMap<i64, (i64, i64)> =
+            std::collections::HashMap::new();
+        for out_part in 0..num_out {
+            let batches = super::merge::aggregate_output_partition(super::merge::MergeRunRequest {
+                out_part,
+                num_out_parts: num_out,
+                ingest: &ingest,
+                aggs: &aggs,
+                scatter_spec: &scatter_spec,
+                mode: AggregateOutputMode::Final,
+                having: &[],
+                top_k: None,
+                output_schema: &out_schema,
+                memory_pool: &pool,
+            })
+            .expect("wide-fanout merge");
+            for rb in batches {
+                let ks = rb
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("k");
+                let cs = rb
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("c");
+                let ss = rb
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("s");
+                for r in 0..rb.num_rows() {
+                    let prev = actual.insert(ks.value(r), (cs.value(r), ss.value(r)));
+                    assert!(prev.is_none(), "duplicate key at bits={bits}");
+                }
+            }
+        }
+        assert_eq!(actual, expected, "exact parity failed at bits={bits}");
+        drop(ingest);
+        assert_eq!(pool.reserved(), 0, "residual pool bytes at bits={bits}");
+    }
 }

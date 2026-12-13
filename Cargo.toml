@@ -211,6 +211,7 @@ opentelemetry-otlp = { version = "0.31", features = ["grpc-tonic"] }
 opentelemetry-http = { version = "0.31", default-features = false }
 opentelemetry-proto = { version = "0.31", default-features = false, features = ["gen-tonic", "gen-tonic-messages", "trace", "metrics", "logs", "with-serde"] }
 arrow = "60.2"
+arrow-buffer = "60.2"
 arrow-array = "60.2"
 arrow-schema = "60.2"
 statrs = "0.18"

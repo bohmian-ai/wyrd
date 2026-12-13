@@ -10,12 +10,12 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::physical_expr_common::binary_view_map::{FlatTagTable, prefetch_slice_element};
 use tokio_util::sync::CancellationToken;
 
-use crate::oracle::fused::distinct::DistinctScalar;
+use crate::oracle::fused::distinct::{DistinctScalar, DistinctValue, push_admitted_vec_with};
 use crate::oracle::fused::memory::estimate_flat_tag_table_bytes;
 
 use super::{
     ByteArena, MergeGroupKey, MergedGroup, PartitionMergeContext, RiderChunk, RiderKind,
-    RiderState, TrackedReservation, flat_tag_table_next_growth_peak, table_hash,
+    RiderState, SubSplitFilter, TrackedReservation, flat_tag_table_next_growth_peak, table_hash,
     vec_growth_bytes_for,
 };
 
@@ -95,33 +95,34 @@ pub(crate) struct MergeTable<K: MergeGroupKey> {
     group_table_lookups: AtomicUsize,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Counts actual insertions requiring replacement of an owner allocation.
+    pub(super) static GROUP_GROWTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<K: MergeGroupKey> MergeTable<K> {
-    /// Creates an empty reusable [`MergeTable`].
-    #[must_use]
-    pub(crate) fn new(
-        rider_kinds: &[RiderKind],
-        num_distincts: usize,
-        collect_distinct_values: bool,
-    ) -> Self {
-        Self {
-            table: FlatTagTable::new(),
-            keys: Vec::new(),
-            hashes: Vec::new(),
-            riders: Vec::new(),
-            distinct_counts: Vec::new(),
-            distinct_values: Vec::new(),
-            num_riders: rider_kinds.len(),
-            num_distincts,
-            collect_distinct_values,
-            distinct_val_bytes: 0,
-            last_slot: None,
-            dense_int_slots: Vec::new(),
-            dense_int_failed: false,
-            #[cfg(test)]
-            post_dedup_group_reprobes: 0,
-            #[cfg(test)]
-            group_table_lookups: AtomicUsize::new(0),
-        }
+    /// Counts the per-group spine and copied vectors allocated when draining a leaf.
+    fn output_width(num_riders: usize, num_distincts: usize, partial: bool) -> usize {
+        size_of::<MergedGroup<K>>()
+            .saturating_add(num_riders.saturating_mul(size_of::<RiderState>()))
+            .saturating_add(num_distincts.saturating_mul(size_of::<u64>()))
+            .saturating_add(if partial {
+                num_distincts.saturating_mul(size_of::<Vec<DistinctScalar>>())
+            } else {
+                0
+            })
+    }
+
+    /// Returns the peak table and drain bytes for a proposed group count.
+    pub(in crate::oracle::fused) fn working_bytes(
+        n: usize,
+        riders: usize,
+        distincts: usize,
+        partial: bool,
+    ) -> usize {
+        Self::estimate_capacity_bytes(n, riders, distincts, partial)
+            .saturating_add(n.saturating_mul(Self::output_width(riders, distincts, partial)))
     }
 
     /// Estimates heap bytes required by [`Self::with_capacity`] so callers can
@@ -209,8 +210,7 @@ impl<K: MergeGroupKey> MergeTable<K> {
         self.distinct_values.clear();
         self.distinct_val_bytes = 0;
         self.last_slot = None;
-        self.dense_int_slots = Vec::new();
-        self.dense_int_failed = false;
+        self.dense_int_slots.fill(MERGE_DENSE_UNRESOLVED);
     }
 
     /// Returns the number of post-dedup group re-probes recorded on this table.
@@ -402,6 +402,8 @@ impl<K: MergeGroupKey> MergeTable<K> {
             if let Some(&existing) = found {
                 return Ok((existing as usize, false));
             }
+            #[cfg(test)]
+            GROUP_GROWTH.set(GROUP_GROWTH.get() + 1);
             old_table_bytes = self.table.allocation_size();
             tracked.try_grow_to(
                 base_bytes
@@ -565,7 +567,7 @@ impl<K: MergeGroupKey> MergeTable<K> {
         &mut self,
         key: K,
         distinct_idx: usize,
-        val: DistinctScalar,
+        val: impl DistinctValue,
         rider_kinds: &[RiderKind],
         arena: &ByteArena,
         hasher: &LocalByteHasher,
@@ -595,7 +597,13 @@ impl<K: MergeGroupKey> MergeTable<K> {
             self.last_slot = Some((key, s));
             s
         };
-        self.try_add_distinct_value(slot, distinct_idx, val, tracked, base_bytes)
+        self.try_add_distinct_value(
+            slot,
+            distinct_idx,
+            (val.scalar_extra_heap_bytes(arena), || val.to_scalar(arena)),
+            tracked,
+            base_bytes,
+        )
     }
 
     /// Merges one [`RiderChunk`] into `self` using a zero-allocation
@@ -674,6 +682,73 @@ impl<K: MergeGroupKey> MergeTable<K> {
         Ok(())
     }
 
+    /// Folds rows from `chunk` whose group hash matches `group_filter` into
+    /// this table without exceeding `max_groups`.
+    ///
+    /// Returns `Ok(true)` if all matching rows were folded, or `Ok(false)` if a
+    /// new distinct group key would exceed `max_groups` (signaling the caller to clear the
+    /// table and refine `group_filter` 8-way over the same read-only source
+    /// chunks without physical redistribution).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if memory reservation
+    /// hits the query pool or phase grant limit, or
+    /// [`DataFusionError::Execution`] on cancellation.
+    pub(crate) fn try_merge_rider_chunk_filtered(
+        &mut self,
+        chunk: &RiderChunk<K>,
+        (group_filter, max_groups): (SubSplitFilter, usize),
+        ctx: &PartitionMergeContext<'_>,
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+        prev_alloc: &mut usize,
+    ) -> DataFusionResult<bool> {
+        let rider_kinds = ctx.rider_kinds;
+        let arena = ctx.arena;
+        let hasher = ctx.hasher;
+        let keys = &chunk.keys;
+        let len = keys.len();
+        if len == 0 {
+            return Ok(true);
+        }
+        let num_riders = self.num_riders;
+        let filter_active = group_filter.bits > 0;
+        for (i, &key) in keys.iter().enumerate() {
+            if i.is_multiple_of(4_096) && ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            let h = key.hash_key(arena, hasher);
+            if filter_active && !group_filter.matches(h) {
+                continue;
+            }
+            let slot = if self.len() >= max_groups {
+                if let Some(existing) = self.find_slot(key, arena, hasher) {
+                    existing
+                } else {
+                    return Ok(false);
+                }
+            } else {
+                self.try_probe_or_insert(key, h, rider_kinds, arena, hasher, tracked, base_bytes)?
+                    .0
+            };
+            if num_riders > 0 {
+                let dst_base = slot * num_riders;
+                let src_base = i * num_riders;
+                for ri in 0..num_riders {
+                    self.riders[dst_base + ri].merge_from(&chunk.riders[src_base + ri]);
+                }
+            }
+        }
+
+        let cur_alloc = self.allocated_bytes();
+        if cur_alloc != *prev_alloc {
+            *prev_alloc = cur_alloc;
+            tracked.sync(base_bytes.saturating_add(cur_alloc))?;
+        }
+        Ok(true)
+    }
+
     /// Adds `delta` unique distinct values for `(slot, distinct_idx)` in
     /// `Single` or `Final` mode.
     #[inline]
@@ -690,35 +765,30 @@ impl<K: MergeGroupKey> MergeTable<K> {
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if reserving the value
     /// or its backing vector growth exceeds the query memory pool; `self`
-    /// remains unchanged on refusal.
+    /// remains unchanged on refusal. The materializer runs only after admission.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a slot or column outside the current partial table.
     #[inline]
     pub(crate) fn try_add_distinct_value(
         &mut self,
         slot: usize,
         distinct_idx: usize,
-        val: DistinctScalar,
+        (payload, materialize): (usize, impl FnOnce() -> DistinctScalar),
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<()> {
         let idx = slot * self.num_distincts + distinct_idx;
-        let payload = val.extra_heap_bytes();
-        let vec_growth = vec_growth_bytes_for(&self.distinct_values[idx], 1);
-        let needed_delta = vec_growth.saturating_add(payload);
-        if needed_delta > 0 {
-            tracked.try_grow_to(
-                base_bytes
-                    .saturating_add(self.allocated_bytes())
-                    .saturating_add(needed_delta),
-            )?;
-        }
-        let vals = &mut self.distinct_values[idx];
-        let cap_before = vals.capacity();
-        vals.push(val);
-        let cap_growth = vals.capacity().saturating_sub(cap_before);
-        self.distinct_val_bytes = self
-            .distinct_val_bytes
-            .saturating_add(cap_growth.saturating_mul(size_of::<DistinctScalar>()))
-            .saturating_add(payload);
+        let base = base_bytes.saturating_add(self.allocated_bytes() - self.distinct_val_bytes);
+        push_admitted_vec_with(
+            &mut self.distinct_values[idx],
+            payload,
+            &mut self.distinct_val_bytes,
+            base,
+            tracked,
+            materialize,
+        )?;
         self.distinct_counts[idx] = self.distinct_counts[idx].saturating_add(1);
         Ok(())
     }
@@ -740,20 +810,11 @@ impl<K: MergeGroupKey> MergeTable<K> {
         base_bytes: usize,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<Vec<MergedGroup<K>>> {
-        self.last_slot = None;
-        self.dense_int_slots = Vec::new();
-        self.dense_int_failed = false;
         let n = self.keys.len();
         let num_riders = self.num_riders;
         let num_distincts = self.num_distincts;
-        let per_group_copy = size_of::<MergedGroup<K>>()
-            .saturating_add(num_riders.saturating_mul(size_of::<RiderState>()))
-            .saturating_add(num_distincts.saturating_mul(size_of::<u64>()))
-            .saturating_add(if self.collect_distinct_values {
-                num_distincts.saturating_mul(size_of::<Vec<DistinctScalar>>())
-            } else {
-                0
-            });
+        let per_group_copy =
+            Self::output_width(num_riders, num_distincts, self.collect_distinct_values);
         let drain_peak = n.saturating_mul(per_group_copy);
         if drain_peak > 0 {
             tracked.try_grow_to(

@@ -1986,6 +1986,7 @@ mod tests {
             &mut tail,
             &mut stats,
         );
+        drop(work);
         assert!(worker.is_scattered(), "cap {cap} overflows into scatter");
         let (keys, _) = worker.l2_keys_and_accs();
         assert!(
@@ -2029,7 +2030,7 @@ mod tests {
         let store = StrStore::single(&dicts, arena.as_slice());
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
         let out_schema: SchemaRef = Arc::new(Schema::empty());
-        let ingest_res = IngestReservationPool::new(Vec::new());
+        let ingest_res = IngestReservationPool::default();
         let ctx = MergeContext {
             aggs: &aggs,
             scatter_spec: &spec,
@@ -2037,6 +2038,7 @@ mod tests {
             having: &[],
             top_k: None,
             num_key_cols: 3,
+            arrow_rows: false,
             store: &store,
             hasher: &hasher,
             output_schema: &out_schema,
@@ -2353,11 +2355,12 @@ mod tests {
             &mut tail,
             &mut stats,
         );
+        drop(work);
         let finished = worker.finish(0, &aggs);
         let store = StrStore::single(&dicts, arena.as_slice());
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
         let out_schema: SchemaRef = Arc::new(Schema::empty());
-        let ingest_res = IngestReservationPool::new(Vec::new());
+        let ingest_res = IngestReservationPool::default();
         let ctx = MergeContext {
             aggs: &aggs,
             scatter_spec: &spec,
@@ -2365,6 +2368,7 @@ mod tests {
             having: &[],
             top_k: None,
             num_key_cols: 3,
+            arrow_rows: false,
             store: &store,
             hasher: &hasher,
             output_schema: &out_schema,

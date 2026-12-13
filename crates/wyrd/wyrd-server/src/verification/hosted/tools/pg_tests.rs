@@ -592,11 +592,11 @@ fn extraction_settles_before_workspace_release() {
         let (started, on_start) = tokio::sync::oneshot::channel();
         let (release, gate) = std::sync::mpsc::channel::<()>();
         {
-            let work = Arc::clone(&held);
-            let call = interrupted.blocking(Some(held.writer().await), move || {
+            let writer = held.writer().await;
+            let call = interrupted.blocking(move || {
                 started.send(()).expect("the test awaits the start");
                 gate.recv().expect("the test releases the work");
-                work.extract("/inputs/notes.txt", "/work/notes.json")
+                writer.extract("/inputs/notes.txt", "/work/notes.json")
             });
             tokio::pin!(call);
             tokio::select! {
@@ -794,10 +794,13 @@ fn inspection_indexes_only_the_original_document() {
             None,
         )
         .expect("workspace opens");
+        let workspace = Arc::new(workspace);
         workspace
+            .writer()
+            .await
             .write("/work/copy.json", json)
             .expect("write scratch copy");
-        session.workspace = Some(Arc::new(workspace));
+        session.workspace = Some(workspace);
         let index = session.evidence.index();
         for (path, builds, hits) in [
             ("/inputs/policy.json", 1, 0),

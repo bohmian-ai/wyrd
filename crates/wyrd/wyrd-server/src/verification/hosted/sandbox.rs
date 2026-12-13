@@ -407,7 +407,7 @@ impl Sandbox {
     ///
     /// With `workspace`, each Python file write waits for
     /// [`Workspace::writer`] and is refused with `OSError` when
-    /// [`Workspace::admit_write`] refuses it; the caller must not hold
+    /// [`super::workspace::WorkspaceWriter::admit_write`] refuses it; the caller must not hold
     /// the writer itself. With `bridge`, the program can
     /// `await call_tool(name, arguments)`; its calls run while the program
     /// is suspended, and a stopped session ends it.
@@ -574,46 +574,47 @@ impl Sandbox {
                                                 &mut answered,
                                             )
                                             .await;
-                                            let admitted = {
-                                                let workspace = Arc::clone(workspace);
-                                                let bytes =
-                                                    u64::try_from(bytes).unwrap_or(u64::MAX);
-                                                drive(
-                                                    tokio::task::spawn_blocking(move || {
-                                                        workspace.admit_write(bytes)
-                                                    }),
-                                                    &mut calls,
-                                                    &mut answered,
-                                                )
-                                                .await
-                                                .map_err(|error| {
-                                                    PoolError::Protocol(error.to_string().into())
-                                                })?
-                                            };
-                                            if let Err(WriteRefusal::Scratch) = admitted {
-                                                stopped =
-                                                    Some(busy(WriteRefusal::Scratch.to_string()));
-                                                return Ok(None);
-                                            }
-                                            if let Err(refusal) = admitted {
-                                                event = run_turn(
-                                                    self.workloads.lanes(),
-                                                    context,
-                                                    envelopes,
-                                                    Box::pin(checkout.resume(
-                                                        ResumeValue::Error(MontyException::new(
-                                                            ExcType::OSError,
-                                                            Some(refusal.to_string()),
+                                            let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+                                            let admitted = drive(
+                                                tokio::task::spawn_blocking(move || {
+                                                    writer.admit_write(bytes)
+                                                }),
+                                                &mut calls,
+                                                &mut answered,
+                                            )
+                                            .await
+                                            .map_err(|error| {
+                                                PoolError::Protocol(error.to_string().into())
+                                            })?;
+                                            match admitted {
+                                                Ok(writer) => Some(writer),
+                                                Err(WriteRefusal::Scratch) => {
+                                                    stopped = Some(busy(
+                                                        WriteRefusal::Scratch.to_string(),
+                                                    ));
+                                                    return Ok(None);
+                                                }
+                                                Err(refusal) => {
+                                                    event = run_turn(
+                                                        self.workloads.lanes(),
+                                                        context,
+                                                        envelopes,
+                                                        Box::pin(checkout.resume(
+                                                            ResumeValue::Error(
+                                                                MontyException::new(
+                                                                    ExcType::OSError,
+                                                                    Some(refusal.to_string()),
+                                                                ),
+                                                            ),
+                                                            &mut on_print,
                                                         )),
-                                                        &mut on_print,
-                                                    )),
-                                                    &mut calls,
-                                                    &mut answered,
-                                                )
-                                                .await?;
-                                                continue;
+                                                        &mut calls,
+                                                        &mut answered,
+                                                    )
+                                                    .await?;
+                                                    continue;
+                                                }
                                             }
-                                            Some(writer)
                                         }
                                         None => None,
                                     };

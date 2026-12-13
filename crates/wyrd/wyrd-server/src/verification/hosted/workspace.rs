@@ -202,7 +202,7 @@ impl Workspaces {
                     workspace.reserve(file.size)?;
                     let staged = workspace.staged(pending.len());
                     evidence
-                        .stage(&file, sniff, &staged, workspace.staging(None))
+                        .stage(&file, sniff, &staged, workspace.staging())
                         .await?;
                     if let Some(format) = format.filter(|format| format.is_extractable()) {
                         workspace.mounts.record(file.sha256, format);
@@ -406,7 +406,7 @@ impl Workspaces {
             workspace.reserve(stored.size)?;
             let staged = workspace.staged(pending.len());
             evidence
-                .stage(&stored, None, &staged, workspace.staging(None))
+                .stage(&stored, None, &staged, workspace.staging())
                 .await?;
             pending.push(Pending {
                 path: if directory {
@@ -585,7 +585,7 @@ pub(super) struct Staging {
     /// Prevent reuse of the charge after an open file has been unlinked.
     _scratch: Option<ScratchCharge>,
     /// Prevent a subsequent writer from resizing a pending download's charge.
-    _writer: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
+    _writer: Option<Arc<WorkspaceWriter>>,
 }
 
 /// A workspace's scratch charge while its directory is being cleaned up.
@@ -867,10 +867,10 @@ impl Workspace {
     }
 
     /// Share existing custody with the staging worker without charging again.
-    pub(super) fn staging(&self, writer: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>) -> Staging {
+    fn staging(&self) -> Staging {
         Staging {
             _scratch: self.scratch.clone(),
-            _writer: writer,
+            _writer: None,
         }
     }
 
@@ -1147,11 +1147,18 @@ impl Workspace {
         self.root.join("work")
     }
 
-    /// Wait to be the only `/work` writer; dropping the guard lets the next
-    /// one in. Cancelling the wait gives up the turn. The guard is owned, so
-    /// blocking work moved to another thread keeps the turn until it ends.
-    pub async fn writer(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        Arc::clone(&self.writer).lock_owned().await
+    /// Wait to be the only `/work` writer, returning a [`WorkspaceWriter`]
+    /// bound to this workspace; dropping it lets the next writer in.
+    ///
+    /// Cancelling the wait gives up the turn. The returned writer owns both
+    /// the workspace handle and its exclusive guard, so blocking work moved
+    /// to another thread keeps the turn until it ends.
+    pub async fn writer(self: &Arc<Self>) -> WorkspaceWriter {
+        let guard = Arc::clone(&self.writer).lock_owned().await;
+        WorkspaceWriter {
+            workspace: Arc::clone(self),
+            _guard: guard,
+        }
     }
 
     /// Freeze `/work` file or directory `path` for publication, read while
@@ -1189,16 +1196,12 @@ impl Workspace {
             ));
         }
         let writer = self.writer().await;
-        let workspace = Arc::clone(self);
         let path = path.to_owned();
         // The blocking read owns the writer turn, so a cancelled caller
         // never lets a writer in while the read still runs.
-        work.spawn_blocking(move || {
-            let _writer = writer;
-            workspace.snapshot(&path)
-        })
-        .await
-        .map_err(|error| invocation(error.to_string()))?
+        work.spawn_blocking(move || writer.snapshot(&path))
+            .await
+            .map_err(|error| invocation(error.to_string()))?
     }
 
     /// [`Self::freeze`]'s read of `/work` path `path`; the caller holds
@@ -1314,7 +1317,7 @@ impl Workspace {
     /// limit and the scratch left after inputs, less what `/work` holds now,
     /// measured from disk. Call it while holding [`Self::writer`].
     #[must_use]
-    pub fn work_room(&self) -> u64 {
+    fn work_room(&self) -> u64 {
         self.room_beside(self.work_held())
     }
 
@@ -1328,7 +1331,7 @@ impl Workspace {
     ///
     /// # Errors
     /// Returns [`WriteRefusal`] naming the limit that refused the write.
-    pub fn admit_write(&self, bytes: u64) -> Result<(), WriteRefusal> {
+    fn admit_write(&self, bytes: u64) -> Result<(), WriteRefusal> {
         let held = self.work_held();
         if bytes > self.room_beside(held) {
             return Err(WriteRefusal::Limit);
@@ -2056,7 +2059,7 @@ impl Workspace {
     /// present, and `work_budget` for one over the `/work` budget. A local
     /// IO or serialization failure is an [`invocation`] failure. Insufficient
     /// process memory or scratch stops the call busy.
-    pub fn extract(&self, path: &str, output_path: &str) -> Result<Value, ToolError> {
+    fn extract(&self, path: &str, output_path: &str) -> Result<Value, ToolError> {
         let (host, sources) = self.file(path)?;
         let format = self
             .inputs
@@ -2218,7 +2221,7 @@ impl Workspace {
     /// Returns [`Self::new_target`]'s refusals, a `work_budget` [`invalid`]
     /// refusal past the `/work` budget, a busy host stop when process scratch
     /// cannot hold the file now, and an [`invocation`] failure for local IO.
-    pub fn begin_download(
+    fn begin_download(
         &self,
         destination: &str,
         size: u64,
@@ -2258,7 +2261,7 @@ impl Workspace {
     /// Returns an `output_exists` [`invalid`] refusal when `destination`
     /// appeared meanwhile and an [`invocation`] failure for local IO; either
     /// way the staged file is removed.
-    pub fn place_download(
+    fn place_download(
         &self,
         staged: tempfile::TempPath,
         target: &Path,
@@ -2306,7 +2309,7 @@ impl Workspace {
     /// local IO failure is an [`invocation`] failure. A write process scratch
     /// cannot hold now is a busy host stop, so the session stops rather than
     /// answering the model.
-    pub fn write(&self, path: &str, content: &str) -> Result<Value, ToolError> {
+    fn write(&self, path: &str, content: &str) -> Result<Value, ToolError> {
         let rest = relative(path, "/work/").ok_or_else(|| {
             invalid(
                 "write_path",
@@ -2550,6 +2553,129 @@ impl Workspace {
             ));
         }
         Ok((host, json!([])))
+    }
+}
+
+/// Exclusive `/work` writer turn bound to the [`Workspace`] it guards.
+///
+/// Acquired through [`Workspace::writer`]. Every operation that resizes
+/// shared scratch or mutates `/work` runs through this handle, so no caller
+/// can change the workspace's reservation without owning its matching writer
+/// turn. Dropping the handle releases the turn unless a staging worker still
+/// holds a shared guard until its file closes.
+pub struct WorkspaceWriter {
+    /// The workspace whose `/work` turn this handle owns.
+    workspace: Arc<Workspace>,
+    /// Release the turn only after the last worker has finished.
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl WorkspaceWriter {
+    /// Own the full writer turn while a publication reads its snapshot.
+    ///
+    /// # Errors
+    /// Propagates path, budget and IO failures from the workspace.
+    fn snapshot(self, path: &str) -> Result<(Frozen, Option<ByteCharge>), ToolError> {
+        self.workspace.snapshot(path)
+    }
+
+    /// A download shares its turn with the staged file until the file closes.
+    pub(super) fn staging(self: &Arc<Self>) -> Staging {
+        Staging {
+            _writer: Some(Arc::clone(self)),
+            ..self.workspace.staging()
+        }
+    }
+
+    /// Run blocking write admission `admit` while owning this writer turn,
+    /// returning the turn alongside a successful result.
+    ///
+    /// Moving `self` into the blocking worker ensures refusal, error, or
+    /// waiter cancellation releases the writer turn only after the worker
+    /// finishes.
+    ///
+    /// # Errors
+    /// Returns `admit`'s error after releasing this writer turn.
+    fn admit<T, E>(self, admit: impl FnOnce(&Workspace) -> Result<T, E>) -> Result<(T, Self), E> {
+        let output = admit(&self.workspace)?;
+        Ok((output, self))
+    }
+
+    /// The sandbox mounts measured under this writer turn: `/inputs` read-only
+    /// and `/work` writable up to the space `/work` may still grow by.
+    ///
+    /// # Errors
+    /// Returns [`BlockError::Retryable`] when a mount directory cannot open.
+    pub fn mounts(&self) -> Result<Vec<MountSpec>, BlockError> {
+        self.workspace.mounts()
+    }
+
+    /// Admit one `/work` write of `bytes` under this writer turn.
+    ///
+    /// # Errors
+    /// Returns [`WriteRefusal`] naming the limit that refused the write.
+    pub(super) fn admit_write(self, bytes: u64) -> Result<Self, WriteRefusal> {
+        self.admit(|workspace| workspace.admit_write(bytes))
+            .map(|((), writer)| writer)
+    }
+
+    /// `fs.extract`: run the shared extractor over workspace file `path` and
+    /// write its `ExtractOutput` JSON to the new `/work` file `output_path`
+    /// under this writer turn.
+    ///
+    /// # Errors
+    /// Returns validation refusals for an invalid, missing, unextractable, or
+    /// existing path or exceeded `/work` budget, a busy host stop when process
+    /// memory or scratch cannot hold the extraction, and an invocation failure
+    /// for local IO or serialization errors.
+    pub(super) fn extract(&self, path: &str, output_path: &str) -> Result<Value, ToolError> {
+        self.workspace.extract(path, output_path)
+    }
+
+    /// Begin `artifacts.download` of `size` bytes to new `/work` file
+    /// `destination` under this writer turn.
+    ///
+    /// # Errors
+    /// Returns validation refusals for an invalid or existing destination or
+    /// exceeded `/work` budget, a busy host stop when process scratch cannot
+    /// hold the file now, and an invocation failure for local IO errors.
+    pub(super) fn begin_download(
+        self,
+        destination: &str,
+        size: u64,
+    ) -> Result<((PathBuf, tempfile::TempPath), Self), ToolError> {
+        self.admit(|workspace| workspace.begin_download(destination, size))
+    }
+
+    /// Finish a download under this writer turn: rename the verified `staged`
+    /// file to `target` without replacing an existing file, and record
+    /// `original` for bytes with digest `sha256`.
+    ///
+    /// # Errors
+    /// Returns an `output_exists` validation refusal when `destination`
+    /// appeared meanwhile and an invocation failure for local IO errors.
+    pub(super) fn place_download(
+        &self,
+        staged: tempfile::TempPath,
+        target: &Path,
+        destination: &str,
+        sha256: Sha256Hex,
+        original: ArtifactFileRef,
+    ) -> Result<(), ToolError> {
+        self.workspace
+            .place_download(staged, target, destination, sha256, original)
+    }
+
+    /// `fs.write`: create or replace the regular `/work` file `path` with
+    /// UTF-8 `content` under this writer turn.
+    ///
+    /// # Errors
+    /// Returns validation refusals for an invalid path, non-directory parent,
+    /// non-regular target, or exceeded `/work` budget, a busy host stop when
+    /// process scratch cannot hold the write now, and an invocation failure
+    /// for local IO errors.
+    pub(super) fn write(&self, path: &str, content: &str) -> Result<Value, ToolError> {
+        self.workspace.write(path, content)
     }
 }
 

@@ -35,7 +35,6 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use skald_spec::{MediaFormat, MediaKind, MediaRef, MediaSource};
 use skald_tool::{AgentTool, ToolError, ToolOutput, ToolRegistry};
-use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
@@ -545,33 +544,34 @@ impl Invocation {
                 let mut search: Search = parse(args)?;
                 search.path = search.path.filter(|path| !path.is_empty());
                 let references = self.references.clone();
-                self.blocking(None, move || workspace.search(&search, &references))
+                self.blocking(move || workspace.search(&search, &references))
                     .await?
             }
-            BuiltinTool::FsList | BuiltinTool::FsRead | BuiltinTool::FsExtract => {
+            BuiltinTool::FsList | BuiltinTool::FsRead => {
                 let workspace = Arc::clone(self.workspace()?);
                 let args: FsArgs = parse(args)?;
-                let writer = match tool {
-                    BuiltinTool::FsExtract => Some(workspace.writer().await),
-                    _ => None,
-                };
                 let references = self.references.clone();
-                self.blocking(writer, move || match tool {
+                self.blocking(move || match tool {
                     BuiltinTool::FsList => workspace.list(&args.path),
-                    BuiltinTool::FsRead if args.view == View::Evidence => {
+                    _ if args.view == View::Evidence => {
                         workspace.read_evidence(&args.path, args.start, &references)
                     }
-                    BuiltinTool::FsRead => workspace.read(&args.path, args.start),
-                    _ => workspace.extract(&args.path, &args.output_path),
+                    _ => workspace.read(&args.path, args.start),
                 })
                 .await?
             }
+            BuiltinTool::FsExtract => {
+                let workspace = self.workspace()?;
+                let args: FsArgs = parse(args)?;
+                let writer = workspace.writer().await;
+                self.blocking(move || writer.extract(&args.path, &args.output_path))
+                    .await?
+            }
             BuiltinTool::FsWrite => {
-                let workspace = Arc::clone(self.workspace()?);
+                let workspace = self.workspace()?;
                 let WriteArgs { path, content } = parse(args)?;
                 let writer = workspace.writer().await;
-                self.blocking(Some(writer), move || workspace.write(&path, &content))
-                    .await?
+                self.blocking(move || writer.write(&path, &content)).await?
             }
             BuiltinTool::CodeRun => {
                 let CodeArgs { source } = parse(args)?;
@@ -661,22 +661,16 @@ impl Invocation {
     /// failures.
     async fn download(&self, request: DownloadArtifactRequest) -> Result<Value, ToolError> {
         let (original, stored) = self.original(&request.card, &request.path).await?;
-        let workspace = Arc::clone(self.workspace()?);
-        let writer = Arc::new(workspace.writer().await);
-        let (target, staged) = {
-            let (workspace, destination) = (Arc::clone(&workspace), request.destination.clone());
-            self.blocking(None, move || {
-                workspace.begin_download(&destination, stored.size)
-            })
-            .await??
+        let workspace = self.workspace()?;
+        let writer = workspace.writer().await;
+        let ((target, staged), writer) = {
+            let destination = request.destination.clone();
+            self.blocking(move || writer.begin_download(&destination, stored.size))
+                .await??
         };
+        let writer = Arc::new(writer);
         self.evidence
-            .stage(
-                &stored,
-                None,
-                &staged,
-                workspace.staging(Some(Arc::clone(&writer))),
-            )
+            .stage(&stored, None, &staged, writer.staging())
             .await
             .map_err(blocked)?;
         let placed = DownloadedArtifact {
@@ -686,9 +680,8 @@ impl Invocation {
             size_bytes: stored.size,
             sha256: stored.sha256,
         };
-        self.blocking(None, move || {
-            let _writer = writer;
-            workspace.place_download(
+        self.blocking(move || {
+            writer.place_download(
                 staged,
                 &target,
                 &request.destination,
@@ -751,8 +744,7 @@ impl Invocation {
                     slot,
                 } = {
                     let path = path.clone();
-                    self.blocking(None, move || workspace.opened(&path))
-                        .await??
+                    self.blocking(move || workspace.opened(&path)).await??
                 };
                 let sha256 = Sha256Hex::digest(&bytes);
                 let pinned = slot.is_some();
@@ -798,7 +790,7 @@ impl Invocation {
         // and scratch copies retain their attempt-local lifetime.
         let index = retained.then(|| self.evidence.index());
         let selected = self
-            .blocking(None, move || {
+            .blocking(move || {
                 Selection {
                     bytes: &loaded.bytes,
                     index: index.as_ref(),
@@ -991,7 +983,7 @@ impl Invocation {
         let (files, file_max_bytes) = (Arc::clone(&self.external), self.limits.file_max_bytes);
         let (mcp, tool) = (card.clone(), id.tool.clone());
         let delivered = Arc::clone(&self.delivered);
-        self.blocking(None, move || {
+        self.blocking(move || {
             remote_output(
                 result,
                 result_max_bytes,
@@ -1055,24 +1047,24 @@ impl Invocation {
         Ok(json!({"name": call.name, "kind": kind}))
     }
 
-    /// Run `work` on the blocking pool, holding `writer` and the calling
-    /// tool's concurrency permit until it ends.
+    /// Run `work` on the blocking pool, holding the calling tool's concurrency
+    /// permit until it ends.
     ///
     /// The work is tracked, so the session waits for it before releasing
     /// the workspace: dropping the call ends only this wait, never the work,
-    /// and the writer and permit stay taken until the work settles.
+    /// and any [`super::workspace::WorkspaceWriter`] or permit moved into
+    /// `work` stays held until the work settles.
     ///
     /// # Errors
     /// Returns [`ToolError::Invocation`] when the blocking task panicked.
     async fn blocking<T: Send + 'static>(
         &self,
-        writer: Option<OwnedMutexGuard<()>>,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, ToolError> {
         let permit = hold_permit();
         self.work
             .spawn_blocking(move || {
-                let _held = (writer, permit);
+                let _permit = permit;
                 work()
             })
             .await
@@ -1110,9 +1102,7 @@ impl Invocation {
             .min(reservation.started + reservation.reserved);
         let mounts = tokio::time::timeout_at(deadline, async {
             let writer = workspace.writer().await;
-            let workspace = Arc::clone(&workspace);
-            self.blocking(Some(writer), move || workspace.mounts())
-                .await
+            self.blocking(move || writer.mounts()).await
         })
         .await
         .map_err(|_| {

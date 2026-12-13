@@ -2216,3 +2216,112 @@ fn downloads_stage_outside_mounts_and_place_only_new_work_files() {
         invalid("output_exists")
     );
 }
+
+/// A cancelled blocking write admission keeps the `/work` writer turn until
+/// its worker completes, preventing an already waiting sibling writer from
+/// entering early and having its larger reservation shrunk.
+///
+/// # Panics
+/// Panics when a waiting writer acquires before the cancelled worker finishes,
+/// a cancelled admission leaves output, a larger write loses its scratch
+/// charge while outstanding, or cleanup fails to return scratch.
+#[tokio::test]
+async fn cancelled_write_admission_keeps_writer_turn_until_worker_finishes() {
+    use futures_util::FutureExt as _;
+
+    let scratch_dir = tempfile::tempdir().expect("scratch dir");
+    let ledger = ByteLedger::new(300);
+    let limits = HostedLimits {
+        work_write_max_bytes: 200,
+        scratch_max_bytes: 300,
+        ..HostedLimits::default()
+    };
+    let workspace = Arc::new(
+        Workspace::materialize(
+            vec![staged("/inputs/a.txt", vec![b'x'; 50], MediaFormat::Text)],
+            limits,
+            ScratchRoot {
+                dir: scratch_dir.path().to_path_buf(),
+                ledger: ledger.clone(),
+            },
+        )
+        .expect("workspace"),
+    );
+    assert_eq!(ledger.used(), 50, "inputs are charged on materialize");
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let first = workspace.writer().await;
+    let waiter = tokio::task::spawn_blocking(move || {
+        first.admit(|writer| {
+            entered_tx.send(()).expect("test awaits worker entry");
+            release_rx.recv().expect("test releases worker");
+            writer.begin_download("/work/cancelled.bin", 1)
+        })
+    });
+    entered_rx.await.expect("worker entered admission");
+
+    let mut waiting = Box::pin(workspace.writer());
+    assert!(
+        waiting.as_mut().now_or_never().is_none(),
+        "second writer queues"
+    );
+    drop(waiter);
+    assert!(
+        waiting.as_mut().now_or_never().is_none(),
+        "cancelled worker still owns admission"
+    );
+    assert_eq!(ledger.used(), 50);
+
+    release_tx.send(()).expect("release cancelled worker");
+    let second = waiting.await;
+    assert!(!workspace.work_dir().join("cancelled.bin").exists());
+    assert_eq!(ledger.used(), 51, "cancelled worker finished admission");
+
+    let ((target, staged_copy), second) = second
+        .begin_download("/work/large.bin", 120)
+        .expect("large admission succeeds");
+    assert_eq!(
+        ledger.used(),
+        170,
+        "outstanding bytes are charged before placement"
+    );
+    assert!(
+        workspace.writer().now_or_never().is_none(),
+        "placement retains the turn"
+    );
+    let payload = vec![b'b'; 120];
+    std::fs::write(&staged_copy, &payload).expect("write staged bytes");
+    let original: ArtifactFileRef = serde_json::from_value(json!({
+        "card": {"kind": "Artifact", "name": "outputs", "version": "1.0.0"},
+        "path": "large.bin",
+    }))
+    .expect("original");
+    second
+        .place_download(
+            staged_copy,
+            &target,
+            "/work/large.bin",
+            Sha256Hex::digest(&payload),
+            original,
+        )
+        .expect("placement succeeds");
+    drop(second);
+    assert_eq!(std::fs::read(target).expect("read placed file"), payload);
+    assert_eq!(ledger.used(), 170);
+
+    let python = workspace
+        .writer()
+        .await
+        .admit_write(10)
+        .expect("Python admission");
+    assert_eq!(ledger.used(), 180);
+    assert!(
+        workspace.writer().now_or_never().is_none(),
+        "mount handling retains the turn"
+    );
+    drop(python);
+    assert!(workspace.writer().now_or_never().is_some());
+    drop(workspace);
+    assert_eq!(ledger.used(), 0, "cleanup returns scratch");
+}

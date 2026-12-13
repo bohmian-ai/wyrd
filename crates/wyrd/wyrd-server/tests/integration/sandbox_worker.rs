@@ -317,9 +317,13 @@ async fn sandbox_reaches_only_its_mounts() {
 /// # Errors
 /// Returns the mount or sandbox [`BlockError`]; files written before a
 /// failure stay and keep counting.
-async fn write(sandbox: &Sandbox, workspace: &Workspace, source: &str) -> Result<(), BlockError> {
-    let _writer = workspace.writer().await;
-    let mounts = workspace.mounts()?;
+async fn write(
+    sandbox: &Sandbox,
+    workspace: &Arc<Workspace>,
+    source: &str,
+) -> Result<(), BlockError> {
+    let writer = workspace.writer().await;
+    let mounts = writer.mounts()?;
     sandbox
         .exec(
             DataTenantId::new_v7(),
@@ -351,17 +355,19 @@ async fn workspace_writes_share_one_budget() {
         ..HostedLimits::default()
     };
     let sandbox = start(limits).await;
-    let workspace = Workspace::materialize(
-        vec![Staged {
-            path: "/inputs/a.bin".to_owned(),
-            bytes: vec![0; 4],
-            format: None,
-            sources: std::collections::BTreeSet::new(),
-        }],
-        limits,
-        None,
-    )
-    .expect("workspace");
+    let workspace = Arc::new(
+        Workspace::materialize(
+            vec![Staged {
+                path: "/inputs/a.bin".to_owned(),
+                bytes: vec![0; 4],
+                format: None,
+                sources: std::collections::BTreeSet::new(),
+            }],
+            limits,
+            None,
+        )
+        .expect("workspace"),
+    );
     let put = |name: &str, size: usize, then: &str| {
         format!("from pathlib import Path\nPath('/work/{name}').write_text('x' * {size})\n{then}")
     };
@@ -382,9 +388,7 @@ async fn workspace_writes_share_one_budget() {
         write(&sandbox, &workspace, &d),
     );
     assert_eq!(usize::from(left.is_ok()) + usize::from(right.is_ok()), 1);
-    let work = workspace.mounts().expect("mounts")[1]
-        .host_path()
-        .to_owned();
+    let work = workspace.work_dir();
     let held: u64 = std::fs::read_dir(&work)
         .expect("work")
         .map(|entry| entry.expect("entry").metadata().expect("meta").len())
@@ -396,20 +400,22 @@ async fn workspace_writes_share_one_budget() {
     );
 
     // Inputs leave 20 bytes of scratch, so /work gets 12 of its 16.
-    let tight = Workspace::materialize(
-        vec![Staged {
-            path: "/inputs/a.bin".to_owned(),
-            bytes: vec![0; 12],
-            format: None,
-            sources: std::collections::BTreeSet::new(),
-        }],
-        HostedLimits {
-            scratch_max_bytes: 24,
-            ..limits
-        },
-        None,
-    )
-    .expect("workspace");
+    let tight = Arc::new(
+        Workspace::materialize(
+            vec![Staged {
+                path: "/inputs/a.bin".to_owned(),
+                bytes: vec![0; 12],
+                format: None,
+                sources: std::collections::BTreeSet::new(),
+            }],
+            HostedLimits {
+                scratch_max_bytes: 24,
+                ..limits
+            },
+            None,
+        )
+        .expect("workspace"),
+    );
     assert!(write(&sandbox, &tight, &put("a", 13, "")).await.is_err());
     write(&sandbox, &tight, &put("a", 12, ""))
         .await
@@ -417,7 +423,7 @@ async fn workspace_writes_share_one_budget() {
 
     // A writer cancelled mid-call frees the writer lock; whatever it wrote
     // still counts, and the next writer gets only what is left.
-    let fresh = Workspace::materialize(Vec::new(), limits, None).expect("workspace");
+    let fresh = Arc::new(Workspace::materialize(Vec::new(), limits, None).expect("workspace"));
     let cancelled = tokio::time::timeout(
         Duration::from_secs(3),
         Box::pin(write(

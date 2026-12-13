@@ -5,7 +5,7 @@ pub mod file_cache;
 mod footer_cache;
 mod policy;
 mod range_cache;
-pub(crate) mod single_flight;
+pub mod single_flight;
 
 use std::sync::Arc;
 

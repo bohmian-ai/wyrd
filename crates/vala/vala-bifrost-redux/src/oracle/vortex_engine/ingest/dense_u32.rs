@@ -1435,7 +1435,7 @@ fn update_avg_dict(
     let codes_all_valid = codes_validity.all_true();
     let vals_all_valid = vals_validity.all_true();
     if let Some(rows) = row_indices {
-        let super::super::vector::DictCodes::Primitive(code_prim) = codes else {
+        let super::super::vector::DictCodes::Primitive(code_prim) = codes.as_unwrapped() else {
             return Ok(false);
         };
         macro_rules! fold_selected {

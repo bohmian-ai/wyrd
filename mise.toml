@@ -711,13 +711,14 @@ depends = ["check", "check:deps", "check:tenant-isolation", "test:bifrost"]
 [tasks."verify:bifrost:cost-contracts"]
 description = "Deterministic Oracle executable cost contracts in release profile: layout ceilings, allocator/byte/reservation budgets, decode/scan reuse, composite carried-hash, bounded dict tables, and grouped distinct. Separate fail-on-empty gates per mandatory family."
 run = [
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(byte_governed_morsel_limit_and_dict_eval_contract)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/cost_contracts::|oracle::fused::contract_tests::/)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/test_wave_r1_front_coded_direct_decode_and_scan_reuse_budget|test_wave_s3_native_fingerprint_collector_and_predicate_pushdown_contract/)'",
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/test_front_coded_direct_decode_and_scan_reuse_budget|test_native_fingerprint_collector_and_predicate_pushdown_contract/)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/test_wave_r2_compact_fixed64_carried_hash_zero_rehash_budget|test_wave_s4_fixed_plus_str_fp128_zero_byte_eq_and_zero_arena_copy|fixed_plus_str_compact_scatter/)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/test_wave_r3_presized_compact_hash_table_zero_relocation_and_overflow|derived_countwalk_96m_rows|dictionary_topk_100m_rows/)'",
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/presized_compact_hash_table_zero_relocation_and_overflow|derived_countwalk_96m_rows|dictionary_topk_100m_rows/)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/grouped_distinct_single_hash_sparse_batch_fold_budget|distinct_owner_runs_100m_rows|persisted_compressed_vortex_global_distinct/)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(topk_immutable_sortedness_cache)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(test_wave_s5_cross_query_fp128_cache_and_budget_derived_recycler)'",
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(cross_query_fp128_cache_and_budget_derived_recycler)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::vortex_scan::tests::compressed_restart_resolution_physical_work_budget)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::exec::tests::prepared_index_shared_owner_budget)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=storage::range_cache::tests::segment_cache_adoption_copy_budget)'",

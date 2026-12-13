@@ -30,6 +30,7 @@ pub mod scribe;
 pub mod storage;
 pub mod tables;
 pub mod vortex;
+pub use crate::oracle::vortex_engine::{dict_eval, german_str, morsel};
 
 /// Exact-partition fixtures shared by unit, integration, and harness tests.
 ///

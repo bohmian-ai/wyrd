@@ -20,14 +20,14 @@
 //!   stream-freeing and end-to-end `MemoryPool` accounting across both stages.
 
 pub(crate) mod agg_state;
-pub(crate) mod dict_eval;
-pub(crate) mod german_str;
+pub mod dict_eval;
+pub mod german_str;
 pub(crate) mod having;
 pub(crate) mod ingest;
 pub(crate) mod key_layout;
 pub(crate) mod memory;
 pub(crate) mod merge;
-pub(crate) mod morsel;
+pub mod morsel;
 pub(crate) mod output;
 pub(crate) mod partitions;
 pub(crate) mod planner;
@@ -62,7 +62,7 @@ use datafusion::physical_plan::{
 use futures_util::StreamExt as _;
 use tokio::sync::OnceCell;
 use vortex::array::VortexSessionExecute as _;
-use vortex_datafusion::{VortexScanBatch, VortexSource};
+use vortex_datafusion::VortexSource;
 
 use self::agg_state::{AccSlot, AggKind, AggregateOutputMode, ScatterSpec};
 use self::dict_eval::{
@@ -430,8 +430,8 @@ impl VortexAggregateExec {
         );
         let vx_session = spec.vortex_source.vortex_session().clone();
 
-        // Optional Morsel-0 semi-join pilot for unordered LIMIT K.
-        let (locked_keys, pilot_batches, pilot_res) = if let Some(limit) = spec.unordered_limit {
+        // Optional adaptive semi-join pilot for unordered LIMIT K.
+        let (locked_keys, replay, mut remainder) = if let Some(limit) = spec.unordered_limit {
             let pilot = run_unordered_limit_pilot(PilotContext {
                 limit,
                 layout: &spec.layout,
@@ -454,11 +454,14 @@ impl VortexAggregateExec {
             dict_slices_metric.add(pilot.dict_slices_materialized);
             (
                 pilot.locked,
-                pilot.replayed_batches,
-                Some(pilot.replayed_reservation),
+                Some(Arc::new((
+                    Mutex::new(pilot.replayed_batches.into_iter()),
+                    pilot.replayed_reservation,
+                ))),
+                pilot.remainder,
             )
         } else {
-            (None, Vec::new(), None)
+            (None, None, None)
         };
 
         // Short-circuit `LIMIT 0` without spawning any scan workers.
@@ -467,7 +470,7 @@ impl VortexAggregateExec {
         {
             drop(scheduler);
             drop(scheduler_res);
-            drop(pilot_res);
+            drop(replay);
             let registry = Arc::try_unwrap(shared_dicts).map_err(|_| {
                 IngestError::Execution(
                     "SharedBorrowedDictRegistry still has active references".into(),
@@ -502,18 +505,13 @@ impl VortexAggregateExec {
             }));
         }
 
-        // Distribute any replayed pilot batches round-robin to workers.
-        let mut pilot_per_worker: Vec<Vec<VortexScanBatch>> =
-            (0..worker_count).map(|_| Vec::new()).collect();
-        for (idx, b) in pilot_batches.into_iter().enumerate() {
-            pilot_per_worker[idx % worker_count].push(b);
-        }
-
         let mut worker_reservations = IngestReservationPool::with_capacity(pool, worker_count)
             .map_err(IngestError::from_df)?;
         // Spawn exactly `W` work-stealing workers (NO 32-task MPMC channel!).
         let mut handles = Vec::with_capacity(worker_count);
-        for (worker_idx, replayed) in pilot_per_worker.into_iter().enumerate() {
+        for worker_idx in 0..worker_count {
+            let replay = replay.clone();
+            let tail = remainder.take();
             let sched = Arc::clone(&scheduler);
             let spec_w = Arc::clone(&spec);
             let store = Arc::clone(&object_store);
@@ -530,96 +528,73 @@ impl VortexAggregateExec {
             let dict_slices_w = dict_slices_metric.clone();
 
             handles.push(SpawnedTask::spawn(async move {
+                let mut tracked = TrackedReservation::new(
+                    format!("VortexAggregateExec[p1:{worker_idx}]"),
+                    &pool_c,
+                );
                 let mut state = WorkerState::new_with_plan(
                     &spec_w.layout,
                     &spec_w.aggs,
                     &spec_w.scatter_spec,
-                    locked_c,
+                    locked_c.map(|locked| (locked, &mut tracked)),
                     Some(&pool_c),
                     partition_plan,
                 )
                 .map_err(IngestError::from_df)?;
-                let mut dict_cache = DictValuesCache::default();
+                let mut dict_cache = DictValuesCache::new(&pool_c);
                 let mut eval_cache = DictEvalCache::default();
                 let mut local_dicts = sdicts.snapshot();
                 let mut arena = StrArena::new();
                 let mut bufs = SegmentScratchBufs::default();
                 let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
                 let mut ctx = sess.create_execution_ctx();
-                let mut tracked = TrackedReservation::new(
-                    format!("VortexAggregateExec[p1:{worker_idx}]"),
-                    &pool_c,
-                );
                 let mut worker_rows = 0u64;
                 let mut w_files_opened = 0usize;
                 let mut w_scans_built = 0usize;
                 let mut w_segments_scanned = 0usize;
                 let mut w_bytes_read = 0usize;
 
-                // 1. Replay any pilot batches assigned to this worker.
-                for batch in replayed {
-                    let segs = peel_scan_batch(batch, &spec_w.needed_scan_cols, &mut ctx)
-                        .map_err(IngestError::from_df)?;
-                    for mut seg in segs {
-                        w_segments_scanned = w_segments_scanned.saturating_add(1);
-                        let mut eval_ctx = DictEvalCtx {
-                            cache: &mut eval_cache,
-                            shared_eval: &seval,
-                            shared_dicts: Some(&sdicts),
-                            session: &sess,
-                            ctx: &mut ctx,
+                // Workers share the charged prefix. Only the first worker inherits
+                // the open stream, which starts immediately after the last replay batch.
+                let mut pending = replay.map(|prefix| {
+                    let batches = std::iter::from_fn(move || {
+                        prefix
+                            .0
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .next()
+                            .map(Ok)
+                    });
+                    futures_util::stream::iter(batches)
+                        .chain(futures_util::stream::iter(tail).flatten())
+                        .boxed()
+                });
+                loop {
+                    let (mut stream, morsel_units) = if let Some(stream) = pending.take() {
+                        (stream, 0)
+                    } else {
+                        let Some(morsel) = sched.next_for_worker(worker_idx) else {
+                            break;
                         };
-                        materialize_computed_cols(&mut seg, &spec_w.computed_cols, &mut eval_ctx)
-                            .map_err(IngestError::from_df)?;
-                        let mut scratch = WorkerScratch {
-                            dict_cache: &mut dict_cache,
-                            shared_dicts: &sdicts,
-                            shared_eval: Some(&seval),
-                            local_dicts: &mut local_dicts,
-                            arena: &mut arena,
-                            hasher: &hasher,
-                            ctx: &mut ctx,
-                        };
-                        worker_rows = worker_rows.saturating_add(seg.len as u64);
-                        state
-                            .ingest_segment(
-                                &seg,
-                                &spec_w.aggs,
-                                &spec_w.scatter_spec,
-                                &mut scratch,
-                                &mut bufs,
+                        let units = morsel.units;
+                        w_files_opened = w_files_opened.saturating_add(1);
+                        w_scans_built = w_scans_built.saturating_add(1);
+                        w_bytes_read =
+                            w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
+                        let open_fut = spec_w
+                            .vortex_source
+                            .open_scan_batches(
+                                Arc::clone(&store),
+                                &spec_w.file_scan_config,
+                                morsel.group_idx,
+                                morsel.file,
                             )
                             .map_err(IngestError::from_df)?;
-                        drop(seg);
-                        eval_cache.release_segment_reservations();
-                    }
-                    let bytes = state
-                        .allocated_bytes()
-                        .saturating_add(arena.allocated_bytes())
-                        .saturating_add(dict_cache.allocated_bytes())
-                        .saturating_add(eval_cache.allocated_bytes())
-                        .saturating_add(bufs.unreserved_bytes());
-                    state
-                        .reconcile_scatter_preadmit(&mut tracked, bytes, false)
-                        .map_err(IngestError::from_df)?;
-                }
-
-                // 2. Pull contiguous morsels from own deque, stealing on drain.
-                while let Some(morsel) = sched.next_for_worker(worker_idx) {
-                    w_files_opened = w_files_opened.saturating_add(1);
-                    w_scans_built = w_scans_built.saturating_add(1);
-                    w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
-                    let open_fut = spec_w
-                        .vortex_source
-                        .open_scan_batches(
-                            Arc::clone(&store),
-                            &spec_w.file_scan_config,
-                            morsel.group_idx,
-                            morsel.file,
-                        )
-                        .map_err(IngestError::from_df)?;
-                    let mut stream = open_fut.await.map_err(IngestError::from_df)?;
+                        (open_fut.await.map_err(IngestError::from_df)?, units)
+                    };
+                    let mut morsel_batches = 0usize;
                     while let Some(item) = stream.next().await {
+                        morsel_batches = morsel_batches.saturating_add(1);
                         let batch = item.map_err(IngestError::from_df)?;
                         let segs = peel_scan_batch(batch, &spec_w.needed_scan_cols, &mut ctx)
                             .map_err(IngestError::from_df)?;
@@ -662,13 +637,14 @@ impl VortexAggregateExec {
                         }
                         let bytes = state
                             .allocated_bytes()
-                            .saturating_add(arena.allocated_bytes())
-                            .saturating_add(dict_cache.allocated_bytes())
-                            .saturating_add(eval_cache.allocated_bytes())
+                            .saturating_add(arena.unreserved_bytes())
                             .saturating_add(bufs.unreserved_bytes());
                         state
                             .reconcile_scatter_preadmit(&mut tracked, bytes, false)
                             .map_err(IngestError::from_df)?;
+                    }
+                    if morsel_batches == 0 && morsel_units > 0 {
+                        sched.record_skipped_for_worker(worker_idx, morsel_units);
                     }
                 }
 
@@ -701,7 +677,7 @@ impl VortexAggregateExec {
                 dict_slices_w.add(w_dict_slices);
                 let final_bytes = state
                     .allocated_bytes()
-                    .saturating_add(arena.allocated_bytes());
+                    .saturating_add(arena.unreserved_bytes());
                 state
                     .reconcile_scatter_preadmit(&mut tracked, final_bytes, true)
                     .map_err(IngestError::from_df)?;
@@ -715,6 +691,7 @@ impl VortexAggregateExec {
             }));
         }
 
+        drop(replay);
         // Collect all workers' states, arenas, row counts, reservations, and
         // whether each worker observed any compressed OnPair dictionary.
         let mut worker_states = Vec::with_capacity(worker_count);
@@ -737,7 +714,6 @@ impl VortexAggregateExec {
         // pool immediately.
         drop(scheduler);
         drop(scheduler_res);
-        drop(pilot_res);
         drop(shared_eval);
 
         // Freeze shared borrowed dictionaries (single MemoryReservation for Phase 2).
@@ -750,7 +726,7 @@ impl VortexAggregateExec {
         // ONLY the workers that actually saw a compressed dict (typically 1 worker
         // on v2 files instead of scanning all 16 workers / 100M rows serially),
         // offloaded to `spawn_blocking` so Tokio async worker threads never block.
-        let (worker_states, worker_arenas, ingest_res, frozen_dicts) =
+        let (worker_states, worker_arenas, mut ingest_res, frozen_dicts) =
             if frozen_dicts.has_mixed_compressed() {
                 tokio::task::spawn_blocking(move || {
                     redecode_dirty_workers(
@@ -779,7 +755,11 @@ impl VortexAggregateExec {
                 )
             };
 
-        let arenas: Vec<Vec<u8>> = worker_arenas.into_iter().map(StrArena::into_vec).collect();
+        let arenas = worker_arenas
+            .into_iter()
+            .map(|arena| arena.into_ingest_vec(&ingest_res))
+            .collect::<DataFusionResult<Vec<_>>>()
+            .map_err(IngestError::from_df)?;
         let mut worker_states = worker_states;
         for st in &mut worker_states {
             st.take_scatter_reservations(&ingest_res)
@@ -787,7 +767,14 @@ impl VortexAggregateExec {
         }
         let store = StrStore::new(frozen_dicts.as_slice(), &arenas);
         let mut data = if let Some(locked) = locked_keys {
-            assemble_locked_data(locked, &spec.layout, worker_states, &spec.aggs, &store)
+            assemble_locked_data(
+                locked,
+                &spec.layout,
+                worker_states,
+                ingest_res.workers_mut(),
+                &spec.aggs,
+                &store,
+            )
         } else {
             assemble_ingest_partitions(
                 worker_states,
@@ -832,38 +819,45 @@ impl VortexAggregateExec {
     }
 }
 
-/// Merges per-worker locked-key accumulators into [`IngestPartitions::Locked`].
+/// Folds later workers into worker zero's already admitted buffers. Its
+/// strings already carry arena id zero. Other workers retain their arena
+/// credits after the fold because merged slots can still point into them.
+///
+/// # Panics
+/// Panics if worker states and reservations do not match the locked plan,
+/// or an arena id cannot represent the worker index.
 fn assemble_locked_data(
     locked: Arc<unordered_limit::LockedKeys>,
     layout: &KeyLayout,
     worker_states: Vec<WorkerState>,
+    reservations: &mut [TrackedReservation],
     aggs: &[AggKind],
     store: &StrStore<'_>,
 ) -> IngestPartitions {
-    let k = locked.len();
-    let num_aggs = aggs.len();
-    let mut merged_accs = Vec::with_capacity(k * num_aggs);
-    for _ in 0..k {
-        for kind in aggs {
-            merged_accs.push(AccSlot::init(kind));
-        }
-    }
-    let mut merged_seen = vec![false; k];
-    for (w_idx, st) in worker_states.into_iter().enumerate() {
-        if let WorkerState::Locked(locked_state) = st {
-            let (mut accs, seen) = locked_state.into_parts();
-            let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
-            for slot_idx in 0..k {
-                if seen[slot_idx] {
-                    merged_seen[slot_idx] = true;
-                    let base = slot_idx * num_aggs;
-                    for (ai, kind) in aggs.iter().enumerate() {
-                        accs[base + ai].tag_arena_id(kind, w16);
-                        merged_accs[base + ai].merge(kind, accs[base + ai], store);
-                    }
+    let mut workers = worker_states.into_iter().enumerate();
+    let Some((_, WorkerState::Locked(first))) = workers.next() else {
+        unreachable!("a locked plan starts at least one locked worker");
+    };
+    let (mut merged_accs, mut merged_seen) = first.into_parts();
+    for (w_idx, st) in workers {
+        let WorkerState::Locked(worker) = st else {
+            unreachable!("all workers share the locked plan");
+        };
+        let bytes = worker.allocated_bytes();
+        let (mut accs, seen) = worker.into_parts();
+        let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
+        for (slot_idx, &present) in seen.iter().enumerate() {
+            if present {
+                merged_seen[slot_idx] = true;
+                let base = slot_idx * aggs.len();
+                for (ai, kind) in aggs.iter().enumerate() {
+                    accs[base + ai].tag_arena_id(kind, w16);
+                    merged_accs[base + ai].merge(kind, accs[base + ai], store);
                 }
             }
         }
+        drop((accs, seen));
+        reservations[w_idx].shrink_up_to(bytes);
     }
     IngestPartitions::Locked {
         locked,

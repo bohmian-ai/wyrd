@@ -12,17 +12,18 @@ use arrow::datatypes::{
     UInt16Type, UInt32Type, UInt64Type,
 };
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
-use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _};
+use vortex::array::arrays::PrimitiveArray;
+use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
 use vortex::dtype::{DType, PType};
 use vortex::encodings::fastlanes::{FL_CHUNK_SIZE, unpack_primitive_chunks};
 use vortex::mask::Mask;
 use vortex::scalar::Scalar;
 
+mod sparse;
+
+use self::sparse::resolve_sparse_str_dict_segment;
 use super::super::dict_eval::COMPACT_NULL_ID;
-use super::super::german_str::{
-    GermanStr, hash_opt_bytes, varbinview_allocated_bytes, varbinview_bytes_at,
-};
+use super::super::german_str::{GermanStr, hash_opt_bytes};
 use super::dictionary::{CachedPrimDict, DictValuesCache};
 use super::{DictCodes, VortexColumn, WorkerScratch};
 use crate::storage::file_cache::{
@@ -121,7 +122,7 @@ pub(crate) fn visit_dict_codes(
     if len == 0 {
         return Ok(());
     }
-    match codes {
+    match codes.as_unwrapped() {
         DictCodes::Primitive(prim) => {
             visit_prim_codes(prim, offset, len, f);
             Ok(())
@@ -204,6 +205,7 @@ pub(crate) fn visit_dict_codes(
             }
             Ok(())
         }
+        DictCodes::Charged { .. } => unreachable!("as_unwrapped peels Charged"),
     }
 }
 
@@ -443,7 +445,11 @@ pub(crate) fn read_str_col_row(
                     scratch.shared_dicts.mark_non_compressed_seen();
                 }
                 Ok((
-                    GermanStr::from_bytes_in_arena(bytes, scratch.arena),
+                    GermanStr::try_from_opt_bytes_in_arena(
+                        Some(bytes),
+                        scratch.arena,
+                        scratch.shared_dicts.memory_pool(),
+                    )?,
                     hash_opt_bytes(scratch.hasher, Some(bytes)),
                 ))
             } else if let Some(b) = scalar.as_binary_opt().and_then(|b| b.value()) {
@@ -452,7 +458,11 @@ pub(crate) fn read_str_col_row(
                     scratch.shared_dicts.mark_non_compressed_seen();
                 }
                 Ok((
-                    GermanStr::from_bytes_in_arena(bytes, scratch.arena),
+                    GermanStr::try_from_opt_bytes_in_arena(
+                        Some(bytes),
+                        scratch.arena,
+                        scratch.shared_dicts.memory_pool(),
+                    )?,
                     hash_opt_bytes(scratch.hasher, Some(bytes)),
                 ))
             } else {
@@ -465,7 +475,11 @@ pub(crate) fn read_str_col_row(
                 scratch.shared_dicts.mark_non_compressed_seen();
             }
             Ok((
-                GermanStr::from_opt_bytes_in_arena(opt, scratch.arena),
+                GermanStr::try_from_opt_bytes_in_arena(
+                    opt,
+                    scratch.arena,
+                    scratch.shared_dicts.memory_pool(),
+                )?,
                 hash_opt_bytes(scratch.hasher, opt),
             ))
         }
@@ -608,13 +622,14 @@ pub(crate) fn resolve_str_segment(
             if len > 0
                 && len.saturating_mul(4) < values.len()
                 && would_full_decompress
+                && let Some(source) = sparse::gather_source(values)
                 && !scratch.dict_cache.contains_str(values)
                 && !scratch.shared_dicts.contains(values)?
             {
                 return resolve_sparse_str_dict_segment(
                     codes,
                     codes_validity,
-                    values,
+                    source,
                     off,
                     len,
                     scratch,
@@ -658,7 +673,11 @@ pub(crate) fn resolve_str_segment(
                     saw_non_empty = true;
                 }
                 out.push((
-                    GermanStr::from_opt_bytes_in_arena(opt, scratch.arena),
+                    GermanStr::try_from_opt_bytes_in_arena(
+                        opt,
+                        scratch.arena,
+                        scratch.shared_dicts.memory_pool(),
+                    )?,
                     hash_opt_bytes(scratch.hasher, opt),
                 ));
             }
@@ -737,128 +756,6 @@ fn resolve_retained_flat_dict_segment(
                 out.push((GermanStr::NULL, null_h));
             }
         })?;
-    }
-    Ok(())
-}
-
-/// Decompresses ONLY the unique active dictionary codes referenced by a sparse
-/// filtered `VortexColumn::Dict` segment (`len * 4 < values.len()`) via
-/// `values.take(unique_codes)`, copying the few decoded strings into
-/// `scratch.arena` instead of decompressing the entire dictionary.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] if FastLanes code unpacking, Vortex `take`,
-/// or `VarBinViewArray` execution fails.
-fn resolve_sparse_str_dict_segment(
-    codes: &DictCodes,
-    codes_validity: &Mask,
-    values: &VortexArrayRef,
-    offset: usize,
-    len: usize,
-    scratch: &mut WorkerScratch<'_>,
-    out: &mut Vec<(GermanStr, u64)>,
-) -> DataFusionResult<()> {
-    #[cfg(test)]
-    SPARSE_STR_DICT_TAKE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let null_h = hash_opt_bytes(scratch.hasher, None);
-    let mut row_to_unique: Vec<u32> = Vec::with_capacity(len);
-    let mut unique_codes: Vec<u32> = Vec::with_capacity(len.min(256));
-    let mut code_to_unique: std::collections::HashMap<u32, u32> =
-        std::collections::HashMap::with_capacity(len.min(256));
-
-    if codes_validity.all_true() {
-        visit_dict_codes(codes, offset, len, scratch.ctx, |_, code| {
-            let c32 = u32::try_from(code).expect("dict code fits in u32");
-            let uidx = *code_to_unique.entry(c32).or_insert_with(|| {
-                let next = u32::try_from(unique_codes.len()).expect("unique codes fit in u32");
-                unique_codes.push(c32);
-                next
-            });
-            row_to_unique.push(uidx);
-        })?;
-    } else {
-        visit_dict_codes(codes, offset, len, scratch.ctx, |r, code| {
-            if codes_validity.value(offset + r) {
-                let c32 = u32::try_from(code).expect("dict code fits in u32");
-                let uidx = *code_to_unique.entry(c32).or_insert_with(|| {
-                    let next = u32::try_from(unique_codes.len()).expect("unique codes fit in u32");
-                    unique_codes.push(c32);
-                    next
-                });
-                row_to_unique.push(uidx);
-            } else {
-                row_to_unique.push(u32::MAX);
-            }
-        })?;
-    }
-
-    let temp_res = datafusion::execution::memory_pool::MemoryConsumer::new(
-        "VortexAggregateExec::sparse_dict_take",
-    )
-    .register(scratch.shared_dicts.memory_pool());
-    let index_bytes = row_to_unique
-        .capacity()
-        .saturating_mul(size_of::<u32>())
-        .saturating_add(unique_codes.capacity().saturating_mul(size_of::<u32>()))
-        .saturating_add(
-            code_to_unique
-                .capacity()
-                .saturating_mul(size_of::<(u32, u32)>()),
-        );
-    temp_res.try_grow(index_bytes)?;
-
-    if unique_codes.is_empty() {
-        out.resize(len, (GermanStr::NULL, null_h));
-        return Ok(());
-    }
-
-    let indices = PrimitiveArray::new(
-        vortex::buffer::Buffer::from(unique_codes),
-        vortex::array::validity::Validity::NonNullable,
-    )
-    .into_array();
-    let taken = values
-        .take(indices)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?
-        .execute::<VarBinViewArray>(scratch.ctx)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let taken_validity = taken
-        .as_ref()
-        .validity()
-        .map_err(|e| DataFusionError::External(Box::new(e)))?
-        .execute_mask(taken.len(), scratch.ctx)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let taken_bytes = varbinview_allocated_bytes(&taken, &taken_validity)
-        .saturating_add(taken.len().saturating_mul(size_of::<(GermanStr, u64)>()));
-    temp_res.try_grow(taken_bytes)?;
-
-    let mut resolved_unique: Vec<(GermanStr, u64)> = Vec::with_capacity(taken.len());
-    let mut saw_non_empty = false;
-    for ui in 0..taken.len() {
-        if taken_validity.value(ui) {
-            let bytes = varbinview_bytes_at(&taken, ui);
-            if !bytes.is_empty() {
-                saw_non_empty = true;
-            }
-            resolved_unique.push((
-                GermanStr::from_bytes_in_arena(bytes, scratch.arena),
-                hash_opt_bytes(scratch.hasher, Some(bytes)),
-            ));
-        } else {
-            resolved_unique.push((GermanStr::NULL, null_h));
-        }
-    }
-    if saw_non_empty {
-        scratch.shared_dicts.mark_non_compressed_seen();
-    }
-
-    for &uidx in &row_to_unique {
-        if uidx == u32::MAX {
-            out.push((GermanStr::NULL, null_h));
-        } else {
-            out.push(resolved_unique[uidx as usize]);
-        }
     }
     Ok(())
 }
@@ -2292,193 +2189,4 @@ pub(crate) fn read_arrow_bytes(array: &dyn arrow::array::Array, idx: usize) -> O
 }
 
 #[cfg(test)]
-mod flat_dict_read_tests {
-    use std::sync::Arc;
-
-    use datafusion::common::hash_utils::LocalByteHasher;
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    use uuid::Uuid;
-    use vortex::VortexSessionDefault as _;
-    use vortex::array::VortexSessionExecute as _;
-    use vortex::array::arrays::PrimitiveArray;
-    use vortex::dtype::{DType, Nullability};
-    use vortex::mask::Mask;
-    use vortex::session::VortexSession;
-    use wyrd_spec::DataTenantId;
-
-    use super::{resolve_str_segment, sparse_str_dict_take_calls};
-    use crate::oracle::vortex_engine::german_str::{
-        BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena, StrStore, hash_opt_bytes,
-    };
-    use crate::oracle::vortex_engine::vector::{
-        DictCodes, DictValuesCache, VortexColumn, WorkerScratch,
-    };
-    use crate::storage::file_cache::{
-        CacheOutcome, FlatDict, FlatDictKey, ImmutableFileCache, ObjectIdentity, RetainedFlatDict,
-        varbin_array_from_retained_flat_dict,
-    };
-
-    /// Verifies that `resolve_str_segment` recognizes an already-decoded
-    /// `RetainedFlatDict` BEFORE sparse decompression (`would_full_decompress == false`),
-    /// never invokes `take(...).execute::<VarBinViewArray>()`, copies zero bytes
-    /// into `scratch.arena`, and reuses cached `FlatDict::entry_hashes()`.
-    #[test]
-    fn retained_flat_dict_skips_sparse_take_and_reuses_entry_hashes() {
-        let dict_len = 4_096usize;
-        let mut offsets = Vec::with_capacity(dict_len + 1);
-        let mut bytes = Vec::new();
-        offsets.push(0u32);
-        for i in 0..dict_len {
-            let s = format!("https://domain-{:03}.example.com/path/{i:06}", i % 64);
-            bytes.extend_from_slice(s.as_bytes());
-            offsets.push(u32::try_from(bytes.len()).expect("offset fits in u32"));
-        }
-        let flat = FlatDict {
-            offsets: vortex::buffer::Buffer::from(offsets),
-            bytes,
-            is_sorted: false,
-            empty_code: None,
-            is_binary: false,
-        };
-        let cache = ImmutableFileCache::new(64 * 1024 * 1024, None);
-        let key = FlatDictKey {
-            tenant_id: DataTenantId::new(Uuid::now_v7()).expect("valid tenant id"),
-            object: ObjectIdentity::from_path("test/flat_dict_read.vortex", None),
-            col_id: 0,
-            dict_slice_id: 1,
-        };
-        let est_bytes = flat.retained_bytes();
-        let CacheOutcome::Cached(entry) = cache
-            .get_or_insert_flat_dict(key, est_bytes, || Ok::<_, ()>(flat.clone()))
-            .expect("cache admits flat dict")
-        else {
-            panic!("expected cached FlatDict");
-        };
-        let expected_hashes = entry.entry_hashes();
-        let retained = RetainedFlatDict::Cached(Arc::clone(&entry));
-        let values =
-            varbin_array_from_retained_flat_dict(retained, DType::Utf8(Nullability::NonNullable));
-
-        // Sparse segment: 32 rows out of 4,096 dict entries (`len * 4 < values.len()`).
-        let codes_vec: Vec<u32> = (0..32u32).map(|r| (r * 97) % 4_096).collect();
-        let col = VortexColumn::Dict {
-            codes: DictCodes::Primitive(PrimitiveArray::from_iter(codes_vec.clone())),
-            codes_validity: Mask::new_true(codes_vec.len()),
-            values: values.clone(),
-            compacted: None,
-            offset: 0,
-            len: codes_vec.len(),
-        };
-
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-        let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
-        let mut dict_cache = DictValuesCache::default();
-        let mut local_dicts = Vec::new();
-        let mut arena = StrArena::default();
-        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-        let session = VortexSession::default();
-        let mut vx_ctx = session.create_execution_ctx();
-        let mut out = Vec::new();
-
-        let takes_before = sparse_str_dict_take_calls();
-        {
-            let mut scratch = WorkerScratch {
-                dict_cache: &mut dict_cache,
-                shared_dicts: &shared_dicts,
-                shared_eval: None,
-                local_dicts: &mut local_dicts,
-                arena: &mut arena,
-                hasher: &hasher,
-                ctx: &mut vx_ctx,
-            };
-            resolve_str_segment(&col, codes_vec.len(), &mut scratch, &mut out)
-                .expect("resolve retained flat dict segment");
-        }
-        let takes_after = sparse_str_dict_take_calls();
-
-        assert_eq!(
-            takes_after, takes_before,
-            "retained FlatDict must NOT invoke sparse take(...).execute::<VarBinViewArray>()"
-        );
-        assert_eq!(
-            arena.allocated_bytes(),
-            0,
-            "retained FlatDict must borrow strings zero-copy without copying into scratch.arena"
-        );
-        assert!(
-            shared_dicts.contains(&values).expect("registry lock"),
-            "retained FlatDict owner must be registered in shared_dicts"
-        );
-        assert_eq!(out.len(), codes_vec.len());
-
-        let store = StrStore::single(&local_dicts, arena.as_slice());
-        for (r, &(gs, h)) in out.iter().enumerate() {
-            let code = codes_vec[r];
-            let expected_bytes = flat.get_bytes(code).expect("valid code");
-            assert!(
-                gs.is_dict_ref(),
-                "long FlatDict string (> 12B) must remain a zero-copy dict ref"
-            );
-            store.with_bytes(gs, |opt| {
-                assert_eq!(opt, Some(expected_bytes));
-            });
-            assert_eq!(h, expected_hashes[code as usize]);
-            assert_eq!(h, hash_opt_bytes(&hasher, Some(expected_bytes)));
-        }
-    }
-
-    #[test]
-    fn resolve_arrow_dict_entry_covers_all_eight_integer_key_types_and_nulls() {
-        use arrow::array::{
-            Array, DictionaryArray, PrimitiveArray as ArrowPrimitiveArray, StringArray,
-        };
-        use arrow::datatypes::{
-            ArrowDictionaryKeyType, DataType, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type,
-            UInt16Type, UInt32Type, UInt64Type,
-        };
-
-        fn check_key_type<K: ArrowDictionaryKeyType>()
-        where
-            K::Native: TryFrom<usize>,
-            <K::Native as TryFrom<usize>>::Error: std::fmt::Debug,
-        {
-            let values: Arc<dyn Array> =
-                Arc::new(StringArray::from(vec!["alpha", "beta", "gamma"]));
-            let k0 = K::Native::try_from(0).expect("0 fits");
-            let k2 = K::Native::try_from(2).expect("2 fits");
-            let keys = ArrowPrimitiveArray::<K>::from_iter([Some(k2), None, Some(k0)]);
-            let dict = DictionaryArray::<K>::try_new(keys, values).expect("dict");
-
-            let (vals0, idx0) = super::resolve_arrow_dict_entry(&dict, 0).expect("row 0");
-            assert_eq!(idx0, Some(2));
-            assert_eq!(
-                vals0
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .expect("str")
-                    .value(2),
-                "gamma"
-            );
-
-            let (vals1, idx1) = super::resolve_arrow_dict_entry(&dict, 1).expect("row 1 null");
-            assert_eq!(idx1, None);
-            assert_eq!(vals1.data_type(), &DataType::Utf8);
-
-            let (_vals2, idx2) = super::resolve_arrow_dict_entry(&dict, 2).expect("row 2");
-            assert_eq!(idx2, Some(0));
-        }
-
-        check_key_type::<Int8Type>();
-        check_key_type::<Int16Type>();
-        check_key_type::<Int32Type>();
-        check_key_type::<Int64Type>();
-        check_key_type::<UInt8Type>();
-        check_key_type::<UInt16Type>();
-        check_key_type::<UInt32Type>();
-        check_key_type::<UInt64Type>();
-
-        // Non-dictionary array must return an execution error.
-        let plain = StringArray::from(vec!["plain"]);
-        assert!(super::resolve_arrow_dict_entry(&plain, 0).is_err());
-    }
-}
+mod flat_dict_read_tests;

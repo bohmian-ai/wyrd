@@ -579,3 +579,26 @@
 
 
 
+### Unit 2 — Scheduling, unordered LIMIT and dictionary evaluation
+
+The original run on the working tree at `50acb7410` passed 45 focused and 230 broader tests. The independent review found that those checks missed production dispatch, peak memory and repeated scan opens. The scheduling oracle had caught 49,078 odd-split mismatches. It compares startup and cut arithmetic only.
+
+#### Unit 2 remediation on the same uncommitted worktree
+
+The restored four-file fixture at width 16 reproduced 32 two-pass scans against a budget of eight. A blocked scalar scan left an idle peer without work. At width one, the first claim covered only 786,432 of 3,145,728 bytes. The worker dictionary cache held 37,408 bytes after clear. With 1,600 bytes available, a 100-value dictionary failed during optional hash growth. A sparse selection of short values charged an unselected 64 KiB outlier.
+
+- **F01, F03–F05.** Both grouped LIMIT executors share pilot progress and stream handoff. COUNT incorporates the delivered prefix directly. General aggregation replays the charged prefix once. One worker inherits the unread stream. The pilot admits replacement buffers before growth. Locked workers admit every accumulator and presence flag and fold into the first worker’s storage.
+- **F02, F09, F12.** Workers publish the unread part of their claims and advance on scan boundaries. Idle workers select a victim by estimated remaining time. Width one keeps each range together. Coalesced files stay whole. The scan fixture covers both four and sixteen files, and DISTINCT counts successful stream opens separately from unique paths.
+- **F07, F08, F10, F11.** Worker and shared dictionary indexes charge replacement capacity before growth. Span retirement and cache clear release backing storage. Optional compaction releases a refused attempt before plain evaluation. A successful compact result holds only its unique values and remap, with continuous reservation ownership.
+- **F06.** Sparse gathers resolve logical slice bounds, reject invalid active codes and admit selected descriptors, validity, compressed metadata and payload before decoding. Plain views borrow the source buffers. Long strings reserve arena capacity before copying. The pressure test checks allocator activity on refusal and successful reads that exclude the outlier.
+- **F13.** The registered contract exercises a stalled COUNT pilot over 70,000 rows, planned SUM completion, a parked scalar scan with a live peer, replay handoff, sparse scratch peaks, slot retirement and optional compaction and registry refusal. The broader work-budget checks also exposed repeated interning of shuffled equal hosts. Grouping cached images in the admitted chunk restored the existing bound. All 30 dictionary countwalk tests passed in the linked test binary.
+
+The original oracle directory rejected both policies when opening its read-only lock file. The unchanged writable copy ran against this checkout. Scheduling passed 200,204 comparisons and partition passed 1,124,505, both with zero mismatches (run IDs `1797125088399010991` and `1797125088986890362`). Live stealing and physical scan counts are covered separately in Rust.
+
+Test-first process compliance was incomplete. Concurrent module splits blocked some initial builds, and some queued tests ran after implementation. In particular the production LIMIT rewrite, handoff, scratch growth and locked-state tests have no verified pre-change behavioral failure.
+
+The front-coded output retained 750 bytes while an Arrow alias was live. The test now verifies that the last alias releases the charge. The overlap fixture sometimes saw one worker finish before a peer received its batch. The two parallel LIMIT fixtures now hold the first real batch until a peer delivers another, with a bounded wait. This coordination is test-only.
+
+Final verification passed formatting, all-feature and all-target Clippy with warnings denied, the requested 96 tests and all 504 engine, scan and fused tests. One earlier broad run observed a live object-store read after Pass 2 cancellation and one 4,937-byte backing allocation in the warm recycler. Both checks passed unchanged on the final broad run and three further runs alongside the LIMIT overlap check. The two intermittent observations remain unexplained.
+
+The scan changes move existing object-store scan opens to worker claim boundaries. A pilot continuation reuses its open stream. No PostgreSQL, Scribe or Vault waits were added. The largest changed Rust file by line count has 2,484 lines and the largest by size has 101,977 bytes. No suppression or unsafe block was added. The tracked-file name check returned zero matches after replacing external project names with descriptive citations in twelve documents. Those citations retain the inspected revisions and source file references.

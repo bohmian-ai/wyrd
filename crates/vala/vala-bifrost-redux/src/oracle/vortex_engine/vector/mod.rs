@@ -33,14 +33,14 @@ use vortex::mask::Mask;
 use vortex::scalar::Scalar;
 use vortex_datafusion::VortexScanBatch;
 
-use super::dict_eval::{CompactedDict, SharedDictEvalRegistry};
+use super::dict_eval::{ChargedDictResult, CompactedDict, SharedDictEvalRegistry};
 use super::german_str::{BorrowedDict, SharedBorrowedDictRegistry, StrArena};
 
 mod dictionary;
 mod packing;
 mod read;
 
-pub(crate) use self::dictionary::{CachedStrDict, DictValuesCache};
+pub(crate) use self::dictionary::{CachedStrDict, DecodedEntries, DictValuesCache};
 pub(crate) use self::packing::{PackColMode, pack_fixed_col_into_u128};
 pub(crate) use self::read::{
     col_is_valid_row, read_arrow_bytes, read_f64_col_row, read_i64_col_row, read_str_col_row,
@@ -71,9 +71,34 @@ pub(crate) enum DictCodes {
     },
     /// Materialized canonical [`PrimitiveArray`] codes.
     Primitive(PrimitiveArray),
+    /// Dictionary codes bound to a query-admitted [`ChargedDictResult`] so
+    /// evaluated dictionary values remain charged for the column's lifetime.
+    Charged {
+        /// Underlying dictionary codes.
+        codes: Box<Self>,
+        /// Shared charged result handle keeping dictionary values admitted.
+        _charged: Arc<ChargedDictResult>,
+    },
 }
 
 impl DictCodes {
+    /// Wraps `self` with a query-admitted [`ChargedDictResult`] handle so the
+    /// evaluated dictionary values remain charged until this column is dropped.
+    pub(crate) fn with_charged(&self, charged: Arc<ChargedDictResult>) -> Self {
+        Self::Charged {
+            codes: Box::new(self.as_unwrapped().clone()),
+            _charged: charged,
+        }
+    }
+
+    /// Peels any [`Self::Charged`] wrapper to access the underlying code storage.
+    #[inline]
+    pub(crate) fn as_unwrapped(&self) -> &Self {
+        match self {
+            Self::Charged { codes, .. } => codes.as_unwrapped(),
+            other => other,
+        }
+    }
     /// Returns `true` when `arr` (after peeling outer `Slice` wrappers) is a
     /// FastLanes `BitPacked` or `FoR` integer array eligible for zero-allocation
     /// streaming chunk unpack.
@@ -91,7 +116,7 @@ impl DictCodes {
     /// Returns `true` when `self` and `other` reference the exact same underlying
     /// dictionary code buffer (used by same-dict co-pre-aggregation).
     pub(crate) fn same_source(&self, other: &Self) -> bool {
-        match (self, other) {
+        match (self.as_unwrapped(), other.as_unwrapped()) {
             (Self::Packed(a), Self::Packed(b)) => VortexArrayRef::ptr_eq(a, b),
             (Self::RunEnd { source: a, .. }, Self::RunEnd { source: b, .. }) => {
                 VortexArrayRef::ptr_eq(a, b)
@@ -105,10 +130,11 @@ impl DictCodes {
 
     /// Converts these dictionary codes to a [`VortexArrayRef`] (zero-copy).
     pub(crate) fn to_array_ref(&self) -> VortexArrayRef {
-        match self {
+        match self.as_unwrapped() {
             Self::Packed(arr) => arr.clone(),
             Self::RunEnd { source, .. } => source.clone(),
             Self::Primitive(prim) => prim.clone().into_array(),
+            Self::Charged { .. } => unreachable!("as_unwrapped peels Charged"),
         }
     }
 
@@ -119,7 +145,7 @@ impl DictCodes {
     /// Returns a [`DataFusionError`] if executing a 1-element packed slice fails.
     #[inline]
     pub(crate) fn read_at(&self, idx: usize, ctx: &mut ExecutionCtx) -> DataFusionResult<usize> {
-        match self {
+        match self.as_unwrapped() {
             Self::Primitive(prim) => Ok(read_prim_code(prim, idx)),
             Self::RunEnd {
                 ends,
@@ -138,6 +164,7 @@ impl DictCodes {
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
                 Ok(read_prim_code(&one, 0))
             }
+            Self::Charged { .. } => unreachable!("as_unwrapped peels Charged"),
         }
     }
 }

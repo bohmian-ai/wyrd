@@ -18,12 +18,12 @@ use tokio_util::sync::CancellationToken;
 ///
 /// Bounds worst-case cancellation latency on blocking worker threads while
 /// still waking immediately when the leader completes.
-const SYNC_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(2);
+pub(crate) const SYNC_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// Error returned when a caller's [`CancellationToken`] fires before a
 /// [`SingleFlightGate`] settles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SingleFlightCancelled;
+pub struct SingleFlightCancelled;
 
 /// Lifecycle state of a [`SingleFlightGate`].
 enum GateState<T> {
@@ -46,7 +46,7 @@ enum GateState<T> {
 /// [`Self::wait_async`] enables its [`Notify`] registration **before**
 /// inspecting `self.state` so no leader wakeup can be lost between state check
 /// and await.
-pub(crate) struct SingleFlightGate<T = ()> {
+pub struct SingleFlightGate<T = ()> {
     /// Completion state protected by a mutex for both synchronous `Condvar`
     /// waits and race-free async `Notify` registration.
     state: Mutex<GateState<T>>,
@@ -65,7 +65,7 @@ impl<T> Default for SingleFlightGate<T> {
 impl<T> SingleFlightGate<T> {
     /// Creates a new pending single-flight gate.
     #[must_use]
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             state: Mutex::new(GateState::Pending),
             ready_condvar: Condvar::new(),
@@ -79,7 +79,7 @@ impl<T> SingleFlightGate<T> {
     /// Subsequent calls after the first resolution are no-ops, allowing RAII
     /// drop guards to unconditionally settle on scope exit without clobbering
     /// an earlier explicit resolution.
-    pub(crate) fn resolve(&self, value: T) {
+    pub fn resolve(&self, value: T) {
         let transitioned = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if matches!(*guard, GateState::Pending) {
@@ -105,10 +105,7 @@ impl<T> SingleFlightGate<T> {
     ///
     /// Returns [`SingleFlightCancelled`] if `cancel` is triggered before the
     /// gate settles.
-    pub(crate) fn wait(
-        &self,
-        cancel: Option<&CancellationToken>,
-    ) -> Result<T, SingleFlightCancelled>
+    pub fn wait(&self, cancel: Option<&CancellationToken>) -> Result<T, SingleFlightCancelled>
     where
         T: Clone,
     {

@@ -805,7 +805,7 @@ export function DriftView({ report, context, executionId }: { report: CardTypes.
   const option = useMemo<EChartsOption | undefined>(() => {
     if (!history || history.length < 2) return undefined;
     const palette = getChartPalette(themeMode);
-    const text = { color: palette.muted, fontSize: 10, fontFamily: 'JetBrains Mono, monospace' };
+    const text = { color: palette.muted, fontSize: 10, fontFamily: palette.mono };
     const shown = features.slice(0, TREND_FEATURES);
     const current = history.findIndex((point) => point.execution_id === executionId);
     const thresholds = new Set(shown.map((feature) => feature.threshold));
@@ -814,7 +814,7 @@ export function DriftView({ report, context, executionId }: { report: CardTypes.
       animationDuration: 150,
       grid: { top: 30, right: 16, bottom: 24, left: 44 },
       legend: { top: 0, left: 0, type: 'scroll', icon: 'roundRect', itemWidth: 10, itemHeight: 2, textStyle: text },
-      tooltip: { trigger: 'axis', confine: true, backgroundColor: palette.tooltipBg, borderColor: palette.tooltipBorder, textStyle: { color: palette.text, fontSize: 11, fontFamily: 'JetBrains Mono, monospace' } },
+      tooltip: { trigger: 'axis', confine: true, backgroundColor: palette.tooltipBg, borderColor: palette.tooltipBorder, textStyle: { color: palette.text, fontSize: 11, fontFamily: palette.sans } },
       xAxis: { type: 'category', data: history.map((point) => fmtInstant(parseInstant(point.ended_at))), axisLine: { lineStyle: { color: palette.grid } }, axisLabel: { ...text, hideOverlap: true }, axisTick: { show: false } },
       yAxis: { type: 'value', splitNumber: 3, splitLine: { lineStyle: { color: palette.grid } }, axisLabel: text },
       series: shown.map((feature, index) => {

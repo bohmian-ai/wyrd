@@ -250,13 +250,13 @@ export function TimePicker({
               </button>
             </div>
             {problem && (
-              <p className="m-0 font-mono text-[11px] text-[var(--danger)]" role="alert">
+              <p className="m-0 font-mono text-[11px] text-[var(--danger-text)]" role="alert">
                 {problem}
               </p>
             )}
             <button
               type="submit"
-              className="h-[34px] border-0 bg-[var(--declare)] text-[13px] font-semibold text-[var(--declare-ink)] cursor-pointer"
+              className="h-[34px] border-0 bg-[var(--declare-fill)] text-[13px] font-semibold text-[var(--declare-ink)] cursor-pointer"
             >
               Apply range
             </button>

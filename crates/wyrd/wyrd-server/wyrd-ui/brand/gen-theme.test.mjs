@@ -4,46 +4,53 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { contrastFailures, loadPalette, paletteErrors, renderTargets } from './gen-theme.mjs';
 
-// The semantic roles retain the current design, with the color values approved 2026-09-26.
+// The semantic roles keep the neutral light surfaces and the dark surfaces, with
+// the art bible accents: Blue, Lime, Violet, Red, Orange, Yellow, Ink, Robe.
 const ROLES = {
   '--bg': ['#f5f6f8', '#0b0c12'],
   '--surface': ['#ffffff', '#12141c'],
   '--surface-2': ['#eef0f4', '#1a1d28'],
   '--surface-hover': ['#e9ecf2', '#1f2230'],
-  '--text': ['#101014', '#edf0f7'],
-  '--muted': ['#62626d', '#8f92a5'],
+  '--text': ['#1d1830', '#edf0f7'],
+  '--muted': ['#5e5769', '#8f92a5'],
   '--border': ['#d9dde5', '#2b3044'],
   '--border-soft': ['#e8ebf0', '#212536'],
-  '--declare': ['#4d5ef0', '#7a8cff'],
-  '--declare-soft': ['#eceefe', '#1a2040'],
-  '--declare-ink': ['#ffffff', '#0b0c12'],
-  '--observe': ['#c5f23b', '#c5f23b'],
-  '--observe-soft': ['#f3fce0', '#394523'],
-  '--evidence': ['#c5f23b', '#c5f23b'],
-  '--evidence-ink': ['#0b0c12', '#0b0c12'],
+  '--declare': ['#2f5fc8', '#7c9cf0'],
+  '--declare-fill': ['#2f5fc8', '#2f5fc8'],
+  '--declare-soft': ['#e4e7f3', '#1a2040'],
+  '--declare-ink': ['#ffffff', '#ffffff'],
+  '--observe': ['#b4d335', '#b4d335'],
+  '--observe-soft': ['#eef0cf', '#394523'],
+  '--observe-text': ['#4a6b00', '#b4d335'],
+  '--evidence': ['#b4d335', '#b4d335'],
+  '--evidence-ink': ['#1d1830', '#1d1830'],
   '--ok': ['#3dbe5a', '#3dbe5a'],
-  '--warn': ['#f0a13c', '#f0a13c'],
-  '--danger': ['#e2484d', '#e2484d'],
+  '--warn': ['#f08a24', '#f08a24'],
+  '--danger': ['#e0402f', '#e0402f'],
   '--danger-soft': ['#fbe9ea', '#2b1a22'],
-  // Light code surfaces and finding severity, approved with the verification workflow UI specification (revision 11).
+  '--ok-soft': ['#e9f9ed', '#152b1d'],
+  '--warn-soft': ['#fef5e7', '#2e2313'],
+  '--ok-text': ['#1f6b35', '#3dbe5a'],
+  '--warn-text': ['#9a4d06', '#f08a24'],
+  '--danger-text': ['#b3291b', '#f0675a'],
   '--code-bg': ['#ffffff', '#12141c'],
-  '--code-text': ['#101014', '#edf0f7'],
-  '--code-muted': ['#62626d', '#8f92a5'],
-  '--code-keyword': ['#4452cf', '#7a8cff'],
-  '--code-string': ['#5c6f21', '#c5f23b'],
-  '--code-number': ['#a84b06', '#f0a13c'],
-  '--code-hit': ['#eceefe', '#21253c'],
+  '--code-text': ['#1d1830', '#edf0f7'],
+  '--code-muted': ['#5e5769', '#8f92a5'],
+  '--code-keyword': ['#2f5fc8', '#7c9cf0'],
+  '--code-string': ['#5c6f21', '#b4d335'],
+  '--code-number': ['#a84b06', '#f08a24'],
+  '--code-hit': ['#e4e7f3', '#21253c'],
   '--sev-critical': ['#b91c1c', '#f87171'],
   '--sev-high': ['#c2410c', '#fb923c'],
-  '--sev-medium': ['#a16207', '#facc15'],
+  '--sev-medium': ['#a16207', '#f2c230'],
   '--sev-low': ['#475569', '#94a3b8'],
-  // Observe canvas roles, approved with specification revision 19 (2026-11-02).
   '--nav-surface': ['#eef0f4', '#0e1017'],
-  '--selected-border': ['#4d5ef0', '#3a4170'],
-  '--level-info': ['#4d5ef0', '#3a4170'],
-  '--series-3': ['#7a8cff', '#4d5ef0'],
-  '--series-4': ['#4d5ef0', '#a9b4ff'],
-  '--series-5': ['#8fae2a', '#8fae2a']
+  '--selected-border': ['#2f5fc8', '#3a4170'],
+  '--level-info': ['#2f5fc8', '#3a4170'],
+  '--series-3': ['#7a55c7', '#7a55c7'],
+  '--series-4': ['#56399a', '#a58be6'],
+  '--series-5': ['#8fae2a', '#8fae2a'],
+  '--r': ['2px', '2px']
 };
 
 // The README Wyrd mark geometry (REQ-002). Renderings may recolor, never redraw.
@@ -95,8 +102,16 @@ test('projections emit no retired hard-shadow, arcade, or superseded font contra
       `${path} emits a superseded font`
     );
   }
-  assert.match(byName('brand/theme.css'), /--font-sans: "Inter"/);
+  assert.doesNotMatch(byName('brand/theme.css'), /Inter/);
+  assert.match(byName('brand/theme.css'), /--font-sans: "DM Sans"/);
   assert.match(byName('brand/theme.css'), /--font-mono: "JetBrains Mono"/);
+  assert.match(byName('brand/theme.css'), /--font-wordmark: "Caprasimo"/);
+});
+
+test('the workbench projection themes bare :root as light and the host .dark class as dark', () => {
+  const workbench = byName('brand/theme.css');
+  assert.equal(block(workbench, ':root,\n[data-mode="light"]')['--bg'], ROLES['--bg'][0]);
+  assert.equal(block(workbench, '.dark,\n[data-mode="dark"]')['--bg'], ROLES['--bg'][1]);
 });
 
 test('every Wyrd mark rendering keeps the exact README geometry', () => {

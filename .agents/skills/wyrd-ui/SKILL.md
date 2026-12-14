@@ -71,7 +71,8 @@ Authority is `brand/`: read `DESIGN.md` first, then `palette.json` and
   pair with a glyph or word; chart series carry a dash and marker, not color alone.
 - **Geometry.** 1px rules (`--border`, `--border-soft`), 2px radius (`rounded-[2px]`).
   No shadows, glow, gradients, scanlines, or lift/sink motion.
-- **Type.** Inter (`--font-sans`) for interface and reading; JetBrains Mono
+- **Type.** DM Sans (`--font-sans`) for interface and reading; Caprasimo
+  (`--font-wordmark`) for the Wyrd wordmark only; JetBrains Mono
   (`--font-mono`) only for machine-shaped values. Fonts ship via `@fontsource`; never
   import a font service.
 - **Primitives.** Compose pages, drawers and dialogs from

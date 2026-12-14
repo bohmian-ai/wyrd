@@ -278,6 +278,8 @@ impl AgentToolset for HostedTools {
             external: Arc::default(),
             delivered: Arc::default(),
         });
+        #[cfg(test)]
+        let invocation = pg_tests::pause_at_open(invocation).await;
         let registry = ToolRegistry::new();
         for &tool in tools {
             let (description, input_schema) = descriptor(tool);
@@ -1945,7 +1947,7 @@ pub(super) fn invocation(detail: String) -> ToolError {
 }
 
 #[cfg(test)]
-mod pg_tests;
+pub(super) mod pg_tests;
 
 /// Python time is reserved before a call and settled when it ends.
 #[cfg(test)]

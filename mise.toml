@@ -1487,7 +1487,7 @@ printf "\nMockServer ready on http://127.0.0.1:1080 with %s OpenAI expectations\
 """
 
 [tasks."dev:full"]
-description = "Boot MockServer, wyrd-server, the UI on :3000 and the canonical wyrd-example-py app on :8000, then send one workload batch"
+description = "Boot MockServer, wyrd-server, the UI on :3000 and local wyrd-example-py on :8000, then send one workload batch"
 usage = """
 flag "--requests <n>" default="500" help="Workload requests in the startup batch"
 flag "--concurrency <n>" default="8" help="Requests in flight at once"
@@ -1496,8 +1496,8 @@ flag "--real-github" help="Use configured WYRD_GITHUB_* credentials instead of t
 shell = "bash -c"
 run = """
 set -Eeuo pipefail
-cargo build -p wyrd-server -p wyrd-cli
 scripts/dev/example-app.sh prepare
+cargo build -p wyrd-server -p wyrd-cli
 # By default, a local loopback GitHub App serves the demo repository and pull request #1
 # with no external GitHub credentials; pass --real-github to use configured WYRD_GITHUB_* settings.
 # A separate build: one with the server would unify the test harness's features into the development server.
@@ -1612,7 +1612,7 @@ while alive "${pids[@]}" ${app:+"$app"}; do sleep 1; done
 """
 
 [tasks."dev:batch"]
-description = "Send one more workload batch to the running dev:full canonical app"
+description = "Send one more workload batch to the running dev:full local app"
 usage = """
 flag "--requests <n>" default="500" help="Workload requests in the batch"
 flag "--concurrency <n>" default="8" help="Requests in flight at once"

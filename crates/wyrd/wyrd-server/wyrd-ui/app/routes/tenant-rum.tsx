@@ -273,7 +273,7 @@ function Explorer({ data }: { data: ReturnType<typeof useLoaderData<typeof loade
                   <td className={NUM}>{duration(parseInstant(row.last_seen) - parseInstant(row.first_seen))}</td>
                   <td className={NUM}>{fmtNumber(row.views)}</td>
                   <td className={NUM}>{fmtNumber(row.events)}</td>
-                  <td className={cn(NUM, row.errors > 0 && 'text-[var(--danger)]')}>{fmtNumber(row.errors)}</td>
+                  <td className={cn(NUM, row.errors > 0 && 'text-[var(--danger-text)]')}>{fmtNumber(row.errors)}</td>
                   <td className={TD}>{row.release}</td>
                   <td className={TD}>{row.environment}</td>
                   <td className={NUM}>{rate(row.sample_rate)}</td>
@@ -467,7 +467,7 @@ function Explorer({ data }: { data: ReturnType<typeof useLoaderData<typeof loade
                     <span className="text-[var(--muted)]">{row.method}</span> {row.url}
                   </td>
                   <td className={NUM}>{fmtNumber(row.requests)}</td>
-                  <td className={cn(NUM, row.failures > 0 && 'text-[var(--danger)]')}>{fmtNumber(row.failures)}</td>
+                  <td className={cn(NUM, row.failures > 0 && 'text-[var(--danger-text)]')}>{fmtNumber(row.failures)}</td>
                   <td className={NUM}>{fmtNumber(row.failure_percent)}%</td>
                   <td className={NUM}>{row.p75_ms == null ? 'Unknown' : duration(row.p75_ms)}</td>
                 </tr>
@@ -570,7 +570,7 @@ function Explorer({ data }: { data: ReturnType<typeof useLoaderData<typeof loade
                 {timeline.value.events.map(({ event }) => (
                   <li key={event.event_id} data-kind={event.kind} className="grid grid-cols-[72px_80px_minmax(0,1fr)] gap-2 py-2">
                     <span className="text-[var(--muted)]">{instant(event.client_time).slice(11, 16)}</span>
-                    <span className={event.kind === 'error' ? 'text-[var(--danger)]' : 'text-[var(--muted)]'}>{event.kind.replace('_', ' ')}</span>
+                    <span className={event.kind === 'error' ? 'text-[var(--danger-text)]' : 'text-[var(--muted)]'}>{event.kind.replace('_', ' ')}</span>
                     <span className="[overflow-wrap:anywhere]">
                       {event.kind === 'view' ? (
                         <>

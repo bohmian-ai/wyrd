@@ -2176,10 +2176,52 @@ aggregation are unchanged.
 | Check | Judges |
 |---|---|
 | `assert` | A typed comparison operator over `path`, or every element of an `each` selector |
+| `policy` | A statically checked Boolean policy over one typed JSON input, compiled at registration |
 | `trace` | Span existence, order, and attributes over a `trace` slot |
 | `agent` | An Agent returning the closed Verdict schema `{outcome, reason, citations}` its Prompt declares, plus declared `data`; alternatively, an explicit `verdict_transform` converts a supported fixed native decision response to that Verdict. Tools and optional `workspace` remain subject to the selected provider contract |
 | `code` | Sandboxed Python returning the same Verdict schema; an optional `response_format` on the check declares its `data` |
 | `drift` | The existing PSI, SPC, or Custom decision over one `samples` slot, with full statistical detail |
+
+**Policy checks.** A requirement with `kind: policy`, `language: cel`,
+`on: inputs.transaction` and `source: "transaction.amount_cents <= transaction.limit_cents"`
+binds the whole declared JSON slot under its own name. The application
+authenticates its facts. Policy checks cannot read step outputs or another
+check's judgment. A Verifier can require both this comparison and a separate
+Agent's interpretation of a document. Existing skips, aggregation, direct
+eligibility, lineage and asynchronous recording apply.
+
+The typed language selects a compiler and evaluator inside vala-verify. CEL
+is the sole language. Before a registration transaction, the server invokes
+upstream parsing and macro expansion and Vala's static checks for the
+versioned typed-JSON profile. Require a typed schema, sound field and
+index access including presence guards on optional properties, compatible
+operators and macros, bounded work and a Boolean result. Reject unsupported
+constructs at registration. This proves no business rule true. Keep CEL out
+of wyrd-spec and the SDKs. Preserve the authored Card unchanged.
+
+Persist the verified typed program atomically with registration in
+`wyrd.verifier_policy_artifacts` under forced tenant RLS. Bind its digest to
+language, exact Card UID and requirement ID, input slot, source and canonical
+schema digests, compiler, format and verification-rule versions. No evidence
+values belong in that table. Load artifacts with the existing single
+`wyrd.verification_target` lookup, validate before caching and invalidate on
+update or deletion through target notifications. Missing, mismatched, corrupt
+or incompatible programs refuse direct execution and queued admission with
+`VerifierUnavailable`, even for a skipped check. Never recompile on recovery.
+Charge shared programs through their last live owner. Warm target hits with
+a connected listener cost zero SQL.
+
+Compile, prepare and evaluate synchronously without blocking-pool dispatch
+or CPU lanes. Execute the accepted program over borrowed JSON with isolated
+per-call state, bounded temporary allocations and no IO or upfront input
+conversion. Limit source to 64 KiB and expression depth to 64. Default to
+100,000 evaluated steps and 10,000 comprehension iterations per check.
+Meter collection work and observe interruption inside loops. True passes,
+false fails. An admitted omission, unresolved expression error or local work
+exhaustion is inconclusive. Evaluate schema-valid null as null. Ordinary CEL
+Boolean error recovery cannot mask exhaustion, cancellation or deadline.
+Execution interruption keeps its execution-level outcome. Report safe reasons
+without custom policy data.
 
 `verdict_transform` belongs only to Agent checks and is part of the versioned
 Verifier. It explicitly selects question keys and declares Choice outcome
@@ -2319,28 +2361,44 @@ cited location, or from the whole source when it has no locator. The server
 accepts it only when it is non-empty, at most 1,000 characters, and occurs
 exactly once in that text, with no trimming, case folding or normalization; a
 line range is its lines joined by a newline, and a container pointer or a
-region has no text to quote. An absent, over-long, missing or repeated quote
+region has no text to quote. An empty, over-long, unmatched or repeated supplied quote
 rejects the citation like an invalid location. The accepted quote is recorded
 on the citation under the evidence capture and access rules, so a reader can
 show the highlight in the source; no offsets are stored.
 
-Direct-Verdict Agent checks declare `citations_required: bool`, default false.
-With false, an otherwise valid authored judgment is preserved with any accepted
-and rejected references, including when none is accepted. With true, every
-judgment needs at least one citation and every supplied citation accepted: zero
-accepted references, or any rejected one, is an explicit check validation error
-on the existing inconclusive error path, with the rejected references still
-exposed. A required-citation judgment never stands beside a rejected one. Code
-checks use the optional-citation policy without an additional requiredness
-setting. Native verdict transforms retain their empty-citation behavior;
-true with such a transform is refused at declaration.
+Direct-Verdict Agent checks on Verifiers and steps declare
+`citations_required` (default false), `citation_precision` (default `source`)
+and `allow_uncited_inconclusive` (default false). Omit defaults on the wire.
+Reject unknown precision and require `citations_required: true` for stronger precision
+or the abstention option. Native verdict transforms retain empty citations and
+refuse required citations. Code checks retain optional citation handling.
+
+Optional checks preserve the judgment and classify accepted and rejected
+references separately. Required checks need at least one accepted reference
+and every supplied reference must validate at the requested precision.
+`source` permits the whole reachable original. `location` also requires a
+typed location finer than the whole source (a root JSON pointer is insufficient).
+`passage` also requires a unique exact highlight of 1–1,000 Unicode scalars
+at that location. Authenticity does not establish relevance. Independently
+judged claims have separate requirements and cannot borrow citations.
+
+Only the opt-in waives the count for a schema-valid Agent-authored
+`inconclusive` with an empty citation array. Under the opt-in, mark accepted
+authored inconclusives, cited or uncited, with server-owned
+`RequirementDetail::Abstention` at settlement. Preserve validated data,
+reason and citations in immediate and recorded results. This detail is
+neither drift nor a skip. The result stays in the pass-rate denominator
+without adding a pass. Never infer abstention from missing inputs, custom
+fields, execution failures or rejected evidence. Uncorrected required
+citation failures follow the existing inconclusive validation error path
+with rejection diagnostics and no accepted judgment.
 
 Malformed output and invalid declared data retain existing error behavior.
 Temporary inability to validate evidence retains existing retryable, busy or
 infrastructure handling; it is not a rejected reference. Existing per-invocation
 slot narrowing and structured-output correction remain. A direct-Verdict Agent
 check's schema-valid answer whose citations would be rejected, or which cites
-nothing when citations are required, is sent back inside the Agent's existing
+nothing when the minimum count applies, is sent back inside the Agent's existing
 iteration budget, exactly as a schema repair is: one correction turn lists every
 refused citation by its index and reason and never repeats a reference, a quote
 or evidence text. The last iteration's answer is never sent back; when the
@@ -2358,13 +2416,28 @@ model-facing citation items are `{reference: string, quote: string | null}` for
 references returned by its evidence-view tool calls, or the canonical slot,
 locator and quote form naming an original source bound into the check's own
 prompt, which no tool issues a reference for. A workspace file is cited only by
-reference. Resolve these IDs to canonical Citation values, keeping the quote,
+reference. Resolve these IDs to canonical Citation values using the selection rules below,
 while the attempt's ToolSession is alive, before existing engine validation,
 citations_required and aggregation. An unknown, foreign or expired ID is sent
 back in the citation correction turn; one still unknown when the budget ends
 is invalid model output on the existing check-error path even when citations
 are optional, not a structurally valid canonical reference to classify as
 rejected. Preserve custom data and the stored Card.
+For passage checks, explain selection in the invocation-local schema and
+include precision in its cache identity. Keep the exact displayed text with
+the attempt's reference. A null quote selects that text. An explicit quote
+must narrow it to a contiguous substring. Apply the same rule at correction
+and settlement and validate independently against the pinned source.
+Other levels retain the model's optional quote. Direct citations without IDs
+must supply their own passage. Evidence search shows a whole short unit or
+a contiguous match window with leading context. Reads split on UTF-8
+boundaries. Both obey tool budgets and the 1,000-scalar passage limit.
+Exact text from `artifacts.open` follows the same selection rules even
+without a workspace. Oversized opened text requires explicit narrowing.
+Never infer text from an image, container or projected cells. Reserve bytes
+before retaining text and issuing IDs, refund undelivered results, bound
+repeated selection before copying and release charges with the last owner.
+
 Reference state is bounded, attempt-local and expires at teardown. Existing
 interrupted/retry behavior gets fresh state, with no independently resumable
 registry. Recorded results contain canonical original-source citations, never
@@ -3045,6 +3118,17 @@ a partial build is persisted. A hit grants nothing: source, tool and
 selected-content authorization apply as on a miss, and equal bytes in another
 tenant select another entry. Index objects are internal, never Artifact files,
 inventory or an API.
+
+Authorized immutable mounts may borrow already resident verified bytes
+from staging, retaining exact object, size, digest and mount provenance.
+A resident query performs no workspace reread or full-source rehash.
+Otherwise keep the bounded staged read and hash without another download.
+Search, read and grouped validation borrow canonical PDF pages and physical
+source lines through wyrd-extract on the blocking worker. Preserve ordering,
+line endings, continuations and original locations. Do not copy untouched
+units or pin a document with a snippet. Retain charged owners through the
+last reader including cancellation. Add no index, retention budget or IO
+wait. Authorization and independent validation still apply on every use.
 
 Inside an Agent's `code.run`, and nowhere else, Python may
 `await call_tool(name, arguments)`: `name` is a declared dotted built-in

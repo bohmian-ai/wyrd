@@ -5,11 +5,6 @@
   stand in for Svelte's per-component scoping.
 */
 .wyrd-verify {
-  --code-muted: #62626d;
-  --code-keyword: #4452cf;
-  --code-string: #5c6f21;
-  --code-number: #a84b06;
-
   /* ── host page bar ── */
   & > .bar {
     display: flex;
@@ -179,13 +174,13 @@
     color: var(--declare);
   }
   .mark[data-tone='ok'] {
-    color: var(--ok);
+    color: var(--ok-text);
   }
   .mark[data-tone='warn'] {
-    color: var(--warn);
+    color: var(--warn-text);
   }
   .mark[data-tone='danger'] {
-    color: var(--danger);
+    color: var(--danger-text);
   }
 
   /* ── Code ── (after Panel: a code block inside a panel body keeps its own field) */
@@ -315,8 +310,8 @@
     background: var(--surface-hover);
   }
   .action > button.primary {
-    border-color: var(--declare);
-    background: var(--declare);
+    border-color: var(--declare-fill);
+    background: var(--declare-fill);
     color: var(--declare-ink);
     font-weight: 600;
   }
@@ -361,10 +356,10 @@
     overflow-wrap: anywhere;
   }
   span.note[data-state='denied'][role] {
-    color: var(--warn);
+    color: var(--warn-text);
   }
   span.note[data-state='error'][role] {
-    color: var(--danger);
+    color: var(--danger-text);
   }
 
   /* ── VerifierGraphNode ── */
@@ -470,7 +465,7 @@
   }
   .gn .chip.warn {
     border-color: var(--warn);
-    color: var(--warn);
+    color: var(--warn-text);
   }
   .gn .glyph {
     width: 12px;
@@ -813,7 +808,7 @@
       margin: 0;
     }
     &.failure {
-      color: var(--danger);
+      color: var(--danger-text);
     }
     &.field,
     &.judgment {
@@ -1144,8 +1139,8 @@
       cursor: pointer;
     }
     button.primary {
-      border-color: var(--declare);
-      background: var(--declare);
+      border-color: var(--declare-fill);
+      background: var(--declare-fill);
       color: var(--declare-ink);
     }
     button.link {
@@ -1162,19 +1157,12 @@
       opacity: 0.6;
     }
     .error {
-      color: var(--danger);
+      color: var(--danger-text);
     }
     .mono {
       overflow-wrap: anywhere;
     }
   }
-}
-
-.dark .wyrd-verify {
-  --code-muted: #8f92a5;
-  --code-keyword: #7a8cff;
-  --code-string: #c5f23b;
-  --code-number: #f0a13c;
 }
 
 /* ── Execution workbench ── added after the carried-over rules, so equal-specificity rules here win. */
@@ -1378,7 +1366,7 @@
     }
     &.kindbadge:is([data-kind='assert'], [data-kind='drift']) {
       border-color: var(--warn);
-      color: var(--warn);
+      color: var(--warn-text);
     }
     &.attempt {
       display: flex;
@@ -1549,10 +1537,10 @@
       white-space: nowrap;
     }
     &.glyph[data-change='added'] {
-      color: var(--ok);
+      color: var(--ok-text);
     }
     &.glyph:is([data-change='removed'], [data-change='deleted']) {
-      color: var(--danger);
+      color: var(--danger-text);
     }
     /* Code keeps its lines whole and scrolls sideways; wrapped diff lines are unreadable. */
     &:is(.fileview pre.code) {

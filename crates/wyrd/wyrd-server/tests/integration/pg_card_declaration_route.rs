@@ -8617,3 +8617,244 @@ async fn exact_pending_root_retry_and_activation_finish_in_either_order() {
     }
     server.shutdown().await.expect("test server shuts down");
 }
+
+/// Keep all reachable values string-typed to isolate presence in dynamic reads.
+fn policy_spec(source: &str) -> Value {
+    let schema = json!({
+        "type": "object", "required": ["key"],
+        "properties": {"key": {"type": "string"}, "note": {"type": "string"}},
+        "additionalProperties": {"type": "string"}
+    });
+    json!({
+        "inputs": {"m": {"type": "json", "schema": schema}},
+        "requirements": [{"id": "note", "statement": "The note is approved",
+            "check": {"kind": "policy", "language": "cel", "on": "inputs.m", "source": source}
+        }]
+    })
+}
+
+/// Compare the complete field and safe refusal category without exposing authored text.
+fn policy_refusal_matches(body: &Value, validation: Option<(&str, &str)>) -> bool {
+    !body.to_string().contains("private_cel_7831")
+        && match validation {
+            None => body["code"] == "WYRD_REGISTRY_400_INVALID_CARD_SPEC",
+            Some((path, rule)) => {
+                body["code"] == "WYRD_SPEC_400_VALIDATION"
+                    && body["details"]["path"] == path
+                    && body["details"]["rule"] == rule
+            }
+        }
+}
+
+/// Reject unsound rules before reserving a declaration or storing a Card.
+///
+/// # Panics
+/// Panics on missing diagnostics, leaked source or any write for a rejected rule.
+#[tokio::test(flavor = "current_thread")]
+async fn policy_registration_checks_the_declared_schema_before_writing() {
+    let source = "spec.requirements[0].check.source";
+    let binding = "requirements[0].check";
+    let schema = "spec.inputs.m.schema";
+    let mut control = json!({"code":"WYRD_SPEC_400_VALIDATION",
+        "details":{"path":source,"rule":"policy_type"}});
+    assert!(policy_refusal_matches(
+        &control,
+        Some((source, "policy_type"))
+    ));
+    assert!(!policy_refusal_matches(
+        &control,
+        Some((binding, "policy_type"))
+    ));
+    assert!(!policy_refusal_matches(
+        &control,
+        Some((source, "policy_syntax"))
+    ));
+    control["detail"] = json!("// private_cel_7831");
+    assert!(!policy_refusal_matches(
+        &control,
+        Some((source, "policy_type"))
+    ));
+
+    let marked = |expression: &str| format!("// private_cel_7831\n{expression}");
+    let valid = || policy_spec(&marked("true"));
+    let mut cases = Vec::new();
+    for (name, field, value) in [
+        ("language", "language", json!("rego")),
+        ("malformed", "alias", json!("value")),
+    ] {
+        let mut spec = valid();
+        spec["requirements"][0]["check"][field] = value;
+        cases.push((name, spec, None));
+    }
+    cases.push((
+        "blank",
+        policy_spec(" \t\n "),
+        Some((binding, "policy_source")),
+    ));
+    let mut reserved = valid();
+    reserved["inputs"] = json!({"null":reserved["inputs"]["m"]});
+    reserved["requirements"][0]["check"]["on"] = json!("inputs.null");
+    cases.push(("reserved", reserved, Some((binding, "policy_slot_name"))));
+    for (name, on, rule) in [
+        ("nested", "inputs.m.key", "policy_on"),
+        ("step", "steps.prep.output", "policy_on"),
+        ("unknown", "inputs.missing", "unknown_reference"),
+    ] {
+        let mut spec = valid();
+        spec["requirements"][0]["check"]["on"] = json!(on);
+        if name == "step" {
+            spec["steps"] = json!([{"id":"prep","action":{"kind":"code",
+                "source":{"inline":"def run(x): return x"},"entrypoint":"run",
+                "inputs":{"x":"inputs.m"}}}]);
+        }
+        cases.push((name, spec, Some((binding, rule))));
+    }
+    for (name, slot, rule) in [
+        (
+            "media",
+            json!({"type":"media","formats":["pdf"]}),
+            "policy_on",
+        ),
+        ("missing-schema", json!({"type":"json"}), "policy_schema"),
+    ] {
+        let mut spec = valid();
+        spec["inputs"]["m"] = slot;
+        cases.push((name, spec, Some((binding, rule))));
+    }
+
+    let mut oversized = marked("true");
+    oversized.push_str(&" ".repeat(65_537 - oversized.len()));
+    let deep = format!("{}true{}", "!(".repeat(65), ")".repeat(65));
+    cases.push((
+        "size",
+        policy_spec(&oversized),
+        Some((source, "policy_source_size")),
+    ));
+    for (name, expression, rule) in [
+        ("optional", "m.note == 'ok'", "policy_unguarded_optional"),
+        ("dynamic", "m[m.key] == 'ok'", "policy_unguarded_optional"),
+        ("type", "m.key > 5", "policy_type"),
+        ("result", "m.key", "policy_return_type"),
+        ("parse", "m.key ==", "policy_syntax"),
+        ("depth", deep.as_str(), "policy_nesting"),
+        ("alias", "input.key == 'ok'", "policy_unresolved_identifier"),
+        ("overload", "m.key.startsWith(1)", "policy_type"),
+    ] {
+        cases.push((name, policy_spec(&marked(expression)), Some((source, rule))));
+    }
+    let mut closed = policy_spec(&marked("m.missing == 'ok'"));
+    closed["inputs"]["m"]["schema"]["additionalProperties"] = json!(false);
+    cases.push(("field", closed, Some((source, "policy_unresolved_field"))));
+    let mut mixed = policy_spec(&marked("m[m.key] == 'ok'"));
+    mixed["inputs"]["m"]["schema"]["required"] = json!(["key", "note"]);
+    mixed["inputs"]["m"]["schema"]["properties"]["note"]["type"] = json!("integer");
+    cases.push(("mixed-index", mixed, Some((source, "policy_type"))));
+
+    for (name, shape, expression) in [
+        ("untyped", json!({}), "true"),
+        (
+            "open-map",
+            json!({"type":"object","additionalProperties":true}),
+            "true",
+        ),
+        (
+            "cycle",
+            json!({"$defs":{"node":{"type":"object","properties":{
+            "next":{"$ref":"#/$defs/node"}}}},"$ref":"#/$defs/node"}),
+            "true",
+        ),
+        (
+            "union",
+            json!({"anyOf":[{"type":"string"},{"type":"integer"}]}),
+            "true",
+        ),
+        (
+            "pattern",
+            json!({"type":"object","additionalProperties":{"type":"string"},
+            "patternProperties":{"^x":{"type":"integer"}}}),
+            "m['x'] == 'ok'",
+        ),
+        (
+            "positional",
+            json!({"type":"array","items":{"type":"string"},
+            "prefixItems":[{"type":"integer"}]}),
+            "m[0] == 'ok'",
+        ),
+    ] {
+        let mut spec = policy_spec(&marked(expression));
+        spec["inputs"]["m"]["schema"] = shape;
+        cases.push((name, spec, Some((schema, "policy_schema"))));
+    }
+
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("policy-writer", &["editor"])
+        .await
+        .expect("editor bootstraps")
+    else {
+        panic!("expected an editor");
+    };
+    let mut failures = Vec::new();
+    for (case, spec, expected) in cases {
+        let name = format!("policy-{case}");
+        let key = format!("{name}-operation");
+        let request = standalone_card_request("Verifier", &name, spec, &key);
+        let response = server
+            .oneshot_authenticated(&jwt, request)
+            .await
+            .expect("declaration responds");
+        let status = response.status();
+        let body = response_json(response).await;
+        assert_no_declaration_writes(&server, &key, &name).await;
+        if status != StatusCode::BAD_REQUEST || !policy_refusal_matches(&body, expected) {
+            failures.push(format!(
+                "{case}: expected 400 {expected:?}, received {status} {body}"
+            ));
+        }
+    }
+    server.shutdown().await.expect("server shuts down");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A guard permits reading an optional property of the declared object.
+///
+/// # Panics
+/// Panics when registration refuses a valid policy or the inclusive limits.
+#[tokio::test(flavor = "current_thread")]
+async fn guarded_policy_can_be_registered() {
+    register_valid_policy("policy-guarded", "has(m.note) && m.note == 'ok'").await;
+    let at_limit = format!("true{}", " ".repeat(65_536 - 4));
+    register_valid_policy("policy-size-ok", &at_limit).await;
+    let deep = format!("{}true{}", "!(".repeat(64), ")".repeat(64));
+    register_valid_policy("policy-depth-ok", &deep).await;
+}
+
+/// Send one typed rule through the authenticated declaration route.
+///
+/// # Panics
+/// Panics when the server refuses a valid policy.
+async fn register_valid_policy(name: &str, source: &str) {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("policy-writer", &["editor"])
+        .await
+        .expect("editor bootstraps")
+    else {
+        panic!("expected an editor");
+    };
+    let spec = policy_spec(source);
+    let key = format!("{name}-operation");
+    let request = standalone_card_request("Verifier", name, spec, &key);
+    let response = server
+        .oneshot_authenticated(&jwt, request)
+        .await
+        .expect("declaration responds");
+    let status = response.status();
+    let body = response_json(response).await;
+    assert_eq!(status, StatusCode::CREATED, "{name}: {body}");
+    server.shutdown().await.expect("server shuts down");
+}

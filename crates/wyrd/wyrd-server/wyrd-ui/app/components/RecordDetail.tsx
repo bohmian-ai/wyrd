@@ -83,7 +83,7 @@ export function JsonNode({ value, depth = 0 }: { value: unknown; depth?: number 
   const [open, setOpen] = useState(depth < 1);
   if (value === null) return <span className="text-[var(--muted)]">null</span>;
   if (typeof value === 'boolean') return <span className="text-[var(--declare)]">{String(value)}</span>;
-  if (typeof value === 'number') return <span className="text-[var(--warn)]">{String(value)}</span>;
+  if (typeof value === 'number') return <span className="text-[var(--warn-text)]">{String(value)}</span>;
   if (typeof value === 'string') return <span className="text-[var(--observe-text)] break-all">&quot;{value}&quot;</span>;
   if (Array.isArray(value)) {
     if (value.length === 0) return <span className="text-[var(--muted)]">[]</span>;
@@ -284,7 +284,7 @@ export function LiveRecordDetail({ record, ancestors = [], onSelectSpan, onFilte
   if (record.result.state === 'loading') return <Empty title={isLog ? 'Loading log record' : 'Loading span'} />;
   if (record.result.state === 'empty') return <Empty title={record.result.reason} />;
   if (record.result.state === 'error' || record.result.state === 'denied') {
-    return <p className="m-0 py-3 font-mono text-[12px] text-[var(--danger)]">{record.result.problem.title}</p>;
+    return <p className="m-0 py-3 font-mono text-[12px] text-[var(--danger-text)]">{record.result.problem.title}</p>;
   }
   if (!data || !row) return null;
 
@@ -312,7 +312,7 @@ export function LiveRecordDetail({ record, ancestors = [], onSelectSpan, onFilte
   const exceptionNote = headline ? (
     <p
       role="note"
-      className="m-0 border border-[color-mix(in_srgb,var(--danger)_40%,var(--border))] bg-[var(--danger-soft)] px-2.5 py-2 font-mono text-[12px] text-[var(--danger)] [overflow-wrap:anywhere]"
+      className="m-0 border border-[color-mix(in_srgb,var(--danger)_40%,var(--border))] bg-[var(--danger-soft)] px-2.5 py-2 font-mono text-[12px] text-[var(--danger-text)] [overflow-wrap:anywhere]"
     >
       {headline}
     </p>
@@ -350,7 +350,7 @@ export function LiveRecordDetail({ record, ancestors = [], onSelectSpan, onFilte
           <h3
             className={cn(
               'm-0 font-mono text-[13px] leading-[1.3] font-normal',
-              severity >= 17 ? 'text-[var(--danger)]' : severity >= 13 ? 'text-[var(--warn)]' : undefined
+              severity >= 17 ? 'text-[var(--danger-text)]' : severity >= 13 ? 'text-[var(--warn-text)]' : undefined
             )}
           >
             {cellText('severity_text', at('severity_text'))}
@@ -429,7 +429,7 @@ export function LiveRecordDetail({ record, ancestors = [], onSelectSpan, onFilte
           </nav>
         )}
         <div className="flex flex-wrap items-center gap-1.5">
-          <h3 className={cn('m-0 font-mono text-[13px] leading-[1.3] font-semibold [overflow-wrap:anywhere]', erring && 'text-[var(--danger)]')}>
+          <h3 className={cn('m-0 font-mono text-[13px] leading-[1.3] font-semibold [overflow-wrap:anywhere]', erring && 'text-[var(--danger-text)]')}>
             {String(at('name'))}
           </h3>
           {kind && <Badge tone="neutral">{kind}</Badge>}
@@ -448,7 +448,7 @@ export function LiveRecordDetail({ record, ancestors = [], onSelectSpan, onFilte
               }}
               className="inline-flex border-0 bg-transparent p-0 text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
             >
-              {copied ? <Check className="h-3 w-3 text-[var(--ok)]" /> : <Copy className="h-3 w-3" />}
+              {copied ? <Check className="h-3 w-3 text-[var(--ok-text)]" /> : <Copy className="h-3 w-3" />}
             </button>
           </p>
         )}

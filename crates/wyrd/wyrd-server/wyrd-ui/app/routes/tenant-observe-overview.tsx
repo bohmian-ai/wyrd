@@ -247,7 +247,7 @@ export default function TenantObserveOverview() {
             </td>
             <td className={TD}>{row.env ?? '—'}</td>
             <td className={NUM}>{fmtNumber(row.requests)}</td>
-            <td className={cn(NUM, row.errors > 0 && 'text-[var(--danger)]')}>{fmtNumber(row.errors)}</td>
+            <td className={cn(NUM, row.errors > 0 && 'text-[var(--danger-text)]')}>{fmtNumber(row.errors)}</td>
             <td className={NUM}>{row.rate === null ? '—' : pct(row.rate)}</td>
             <td className={NUM}>{row.p95 === undefined ? '—' : ms(row.p95)}</td>
             <td className={cn(TD, 'whitespace-nowrap')}>
@@ -384,7 +384,7 @@ export default function TenantObserveOverview() {
                           </div>
                           {!!failure.status_message && (
                             <div className="flex gap-1.5 [overflow-wrap:anywhere]">
-                              <span className="font-bold text-[var(--danger)]" aria-hidden="true">
+                              <span className="font-bold text-[var(--danger-text)]" aria-hidden="true">
                                 ✕
                               </span>
                               {String(failure.status_message)}

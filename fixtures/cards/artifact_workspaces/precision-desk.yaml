@@ -1,0 +1,6 @@
+apiVersion: wyrd/v1
+kind: Service
+metadata: {name: precision-desk, version: 1.0.0}
+spec:
+  verified_by:
+    - verifier: ./precision-check.yaml

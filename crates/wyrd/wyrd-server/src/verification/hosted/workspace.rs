@@ -54,7 +54,7 @@ use wyrd_spec::verification::execution::{
     Citation, CollectionEntry, InputDeclaration, Locator, Producer, PublicationContent,
 };
 
-use super::evidence::TenantEvidence;
+use super::evidence::{TenantEvidence, stage_failed};
 use super::index::{Documents, Indexed, Mounts, TenantIndex};
 use super::tools::{host_stop, invocation};
 use super::{HostedLimits, extract_refused};
@@ -1744,6 +1744,8 @@ impl Workspace {
         references: &EvidenceReferences,
     ) -> Result<Value, ToolError> {
         let units = self.evidence(path)?;
+        #[cfg(test)]
+        let _pressure = pg_tests::pressure_after_projection();
         let mut out = Collected::new(
             &json!({"path": path, "units": [], "next": usize::MAX}),
             self.limits.tool_result_max_bytes,
@@ -2546,11 +2548,16 @@ pub(super) struct StagedWrite {
     placement: Placement,
 }
 
-/// A new output never replaces an existing destination. Only fs.write may do so.
+/// A new output never replaces an existing destination. Only `fs.write` may do so.
 enum Placement {
-    /// Create-only publication, preserving the argument name for refusals.
+    /// Create-only publication, preserving the logical destination and argument name.
     Create {
+        /// Logical `/work/...` destination path reported in refusals and
+        /// recorded on publication, distinct from [`StagedWrite::target`]'s
+        /// resolved host path.
         destination: String,
+        /// Tool argument name reported in validation refusals (for example
+        /// `"output_path"` or `"destination"`).
         field: &'static str,
     },
     /// Replace a checked regular file, returning its previous bytes on success.
@@ -2561,13 +2568,15 @@ impl StagedWrite {
     /// Stage a new extraction or verified download under the same budget and confinement rules.
     ///
     /// # Errors
-    /// Refuses invalid parents, insufficient capacity or local IO failures.
+    /// Refuses invalid parents or insufficient capacity. Only errors opening
+    /// the private file use the caller’s `on_create_error` mapping.
     fn create(
         writer: WorkspaceWriter,
         target: PathBuf,
         destination: &str,
         field: &'static str,
         bytes: u64,
+        on_create_error: fn(std::io::Error) -> ToolError,
     ) -> Result<(Self, std::fs::File), ToolError> {
         Self::prepare(
             writer,
@@ -2579,6 +2588,7 @@ impl StagedWrite {
             bytes,
             destination,
             &[],
+            on_create_error,
         )
     }
 
@@ -2593,6 +2603,7 @@ impl StagedWrite {
         bytes: u64,
         path: &str,
         missing_parents: &[PathBuf],
+        on_create_error: fn(std::io::Error) -> ToolError,
     ) -> Result<(Self, std::fs::File), ToolError> {
         let replaced = match placement {
             Placement::Create { .. } => 0,
@@ -2648,7 +2659,7 @@ impl StagedWrite {
             .write(true)
             .create_new(true)
             .open(&temp_path)
-            .map_err(failed)?;
+            .map_err(on_create_error)?;
         Ok((
             Self {
                 cleanup: Some(StagedCleanup {
@@ -2895,7 +2906,7 @@ impl WorkspaceWriter {
         // Only the staged file holds the complete encoding.
         let written = crate::verification::encoded_len(&output, true);
         let (staged, file) =
-            StagedWrite::create(self, target, output_path, "output_path", written)?;
+            StagedWrite::create(self, target, output_path, "output_path", written, failed)?;
         let prepared = (|| -> Result<Option<ExtractedView>, ToolError> {
             let digest = {
                 let mut writer = Hashing {
@@ -2964,14 +2975,23 @@ impl WorkspaceWriter {
     /// # Errors
     /// Returns validation refusals for an invalid or existing destination or
     /// exceeded `/work` budget, a busy host stop when process scratch cannot
-    /// hold the file now, and an invocation failure for local IO errors.
+    /// hold the file now, a retryable host stop when measuring `/work` or
+    /// opening the private staging file fails, and an invocation failure for
+    /// other local IO errors.
     pub(super) fn begin_download(
         self,
         destination: &str,
         size: u64,
     ) -> Result<PreparedDownload, ToolError> {
         let target = self.workspace.new_target(destination, "destination")?;
-        let (staged, file) = StagedWrite::create(self, target, destination, "destination", size)?;
+        let (staged, file) = StagedWrite::create(
+            self,
+            target,
+            destination,
+            "destination",
+            size,
+            download_stage_failed,
+        )?;
         Ok(PreparedDownload {
             file,
             staged: Arc::new(staged),
@@ -3050,6 +3070,7 @@ impl WorkspaceWriter {
             bytes,
             path,
             &missing_parents,
+            failed,
         )?;
         let written = {
             let mut file = file;
@@ -3390,6 +3411,11 @@ fn io(error: std::io::Error) -> BlockError {
 /// A local IO failure during a tool call.
 fn failed(error: std::io::Error) -> ToolError {
     invocation(format!("workspace IO failed: {error}"))
+}
+
+/// A retryable host stop when opening a private download staging file fails.
+fn download_stage_failed(error: std::io::Error) -> ToolError {
+    host_stop(stage_failed(error))
 }
 
 /// A tool call the model can repair: Validation naming the violated `rule`,

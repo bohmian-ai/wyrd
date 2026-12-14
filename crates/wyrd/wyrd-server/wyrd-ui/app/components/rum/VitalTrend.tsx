@@ -12,7 +12,7 @@ export function VitalTrend({ label, x, values, format }: { label: string; x: rea
   const themeMode = useThemeMode();
   const option = useMemo<EChartsOption>(() => {
     const palette = getChartPalette(themeMode);
-    const axisLabel = { color: palette.muted, fontSize: 10, fontFamily: 'JetBrains Mono, monospace' };
+    const axisLabel = { color: palette.muted, fontSize: 10, fontFamily: palette.mono };
     return {
       animationDuration: 150,
       grid: { top: 14, right: 10, bottom: 22, left: 48 },
@@ -21,7 +21,7 @@ export function VitalTrend({ label, x, values, format }: { label: string; x: rea
         confine: true,
         backgroundColor: palette.tooltipBg,
         borderColor: palette.tooltipBorder,
-        textStyle: { color: palette.text, fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
+        textStyle: { color: palette.text, fontSize: 11, fontFamily: palette.sans },
         valueFormatter: (value) => format(typeof value === 'number' ? value : null),
       },
       xAxis: { type: 'time', min: x[0], max: x[x.length - 1], axisLine: { lineStyle: { color: palette.grid } }, axisTick: { show: false }, axisLabel },

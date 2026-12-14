@@ -19,10 +19,10 @@
 }
 .wyrd-record-detail-title.wyrd-record-detail-error,
 .wyrd-record-detail-title[data-tone='danger'] {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 .wyrd-record-detail-title[data-tone='warn'] {
-  color: var(--warn);
+  color: var(--warn-text);
 }
 .wyrd-record-detail-heading {
   margin: 4px 0 0;
@@ -43,7 +43,7 @@
 .wyrd-record-detail-warn {
   flex-basis: 100%;
   margin: 0;
-  color: var(--warn);
+  color: var(--warn-text);
   font: 12px var(--font-sans);
 }
 .wyrd-record-detail-exception {
@@ -51,7 +51,7 @@
   border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border));
   padding: 8px 10px;
   background: var(--danger-soft);
-  color: var(--danger);
+  color: var(--danger-text);
   font: 12px var(--font-mono);
   overflow-wrap: anywhere;
 }

@@ -9,20 +9,23 @@
 import type { CardRef, CardTypes } from 'wyrd-ai';
 import { wyrdProblem, type ExperimentRead, type Problem } from 'wyrd-ai-ui/loaders';
 
-/** The workspace's tabs, in display order; `runs` is the Experiment-wide default. */
-export const EXPERIMENT_TABS = ['runs', 'metrics', 'parameters', 'artifacts', 'plots', 'hardware', 'lineage'] as const;
-/** One workspace tab. */
+/** A single Run page's tabs, in display order; `overview` is the default. */
+export const EXPERIMENT_TABS = ['overview', 'metrics', 'parameters', 'artifacts', 'plots', 'hardware', 'lineage'] as const;
+/** One Run page tab. */
 export type ExperimentTab = (typeof EXPERIMENT_TABS)[number];
 /** The Run statuses a listing may filter by. */
-const STATUSES: readonly CardTypes.RunStatus[] = ['running', 'finished', 'failed', 'killed'];
-/** The most Runs compared with the selected one. */
-export const MAX_COMPARED = 2;
+export const RUN_STATUSES: readonly CardTypes.RunStatus[] = ['running', 'finished', 'failed', 'killed'];
+/** The fewest and most Runs one comparison shows. */
+export const MIN_COMPARED = 2;
+export const MAX_COMPARED = 3;
 
 /**
- * Everything a link or reload must reproduce. `cmp` holds up to two Runs
- * compared with `run`; `metric`, `x` and `mv` are the Metrics view; `path` and
- * `p` the selected file and its preview page; `q` the file path search;
- * `status`, `sort` and `cursor` the Run listing; `fcursor` the file listing.
+ * Everything a link or reload must reproduce. The page is the Experiment's
+ * Run table, one Run (`run`, on `tab`), or a comparison of the `cmp` Runs;
+ * `run` and `cmp` never coexist. `metric`, `x` and `mv` are the Metrics view;
+ * `path` and `p` the selected file and its preview page; `q` the file path
+ * search; `status`, `sort` and `cursor` the Run table; `fcursor` the file
+ * listing.
  */
 export interface ExperimentUrlState {
   readonly tab: ExperimentTab;
@@ -62,10 +65,16 @@ export function writeSort(sort: CardTypes.RunSort): string {
   return sort.by === 'metric' ? `${sort.direction}:metric:${sort.name}` : `${sort.direction}:${sort.by}`;
 }
 
+/** Which page `state` names: the Run table, one Run, or a comparison. */
+export function experimentPage(state: ExperimentUrlState): 'table' | 'run' | 'compare' {
+  return state.run ? 'run' : state.cmp.length ? 'compare' : 'table';
+}
+
 /**
- * The state a URL names. Unknown or malformed values read as their defaults,
- * compared Runs exclude the selected one and repeats, and at most two are
- * kept; every read built from the state is validated again by the server.
+ * The state a URL names. Unknown or malformed values read as their defaults;
+ * a named Run drops any comparison, and compared Runs drop repeats and keep
+ * at most three. Every read built from the state is validated again by the
+ * server.
  */
 export function readExperimentState(params: URLSearchParams): ExperimentUrlState {
   const get = (name: string) => params.get(name) || undefined;
@@ -74,16 +83,16 @@ export function readExperimentState(params: URLSearchParams): ExperimentUrlState
   const status = get('status');
   const page = Number(get('p'));
   return {
-    tab: (EXPERIMENT_TABS as readonly string[]).includes(tab ?? '') ? (tab as ExperimentTab) : 'runs',
+    tab: (EXPERIMENT_TABS as readonly string[]).includes(tab ?? '') ? (tab as ExperimentTab) : 'overview',
     run,
-    cmp: [...new Set(params.getAll('cmp').filter((id) => id && id !== run))].slice(0, MAX_COMPARED),
+    cmp: run ? [] : [...new Set(params.getAll('cmp').filter(Boolean))].slice(0, MAX_COMPARED),
     metric: get('metric'),
     x: get('x') === 'time' ? 'time' : 'step',
     mv: get('mv') === 'table' ? 'table' : 'chart',
     path: get('path'),
     p: Number.isSafeInteger(page) && page > 1 ? page : undefined,
     q: get('q'),
-    status: (STATUSES as readonly string[]).includes(status ?? '') ? (status as CardTypes.RunStatus) : undefined,
+    status: (RUN_STATUSES as readonly string[]).includes(status ?? '') ? (status as CardTypes.RunStatus) : undefined,
     sort: parseSort(get('sort')) ? get('sort') : undefined,
     cursor: get('cursor'),
     fcursor: get('fcursor')
@@ -98,7 +107,7 @@ export function readExperimentState(params: URLSearchParams): ExperimentUrlState
 export function writeExperimentState(state: ExperimentUrlState, base: URLSearchParams = new URLSearchParams()): string {
   const params = new URLSearchParams(base);
   for (const name of OWNED) params.delete(name);
-  if (state.tab !== 'runs') params.set('tab', state.tab);
+  if (state.tab !== 'overview') params.set('tab', state.tab);
   if (state.run) params.set('run', state.run);
   for (const id of state.cmp) params.append('cmp', id);
   if (state.metric) params.set('metric', state.metric);
@@ -119,7 +128,9 @@ export function writeExperimentState(state: ExperimentUrlState, base: URLSearchP
  * `state` with `patch` applied and every choice that depended on a changed
  * value reset: another Run starts at its first file page with no file
  * selected, a new path search at its first page, a new status or order at
- * the first Run page, and another file at its first preview page.
+ * the first Run page, and another file at its first preview page. Leaving a
+ * Run for the table or a comparison also leaves its tab, metric, view and
+ * file search, so the next Run opens on its overview.
  */
 export function nextExperimentState(state: ExperimentUrlState, patch: Partial<ExperimentUrlState>): ExperimentUrlState {
   const next: { -readonly [K in keyof ExperimentUrlState]: ExperimentUrlState[K] } = { ...state, ...patch };
@@ -127,6 +138,11 @@ export function nextExperimentState(state: ExperimentUrlState, patch: Partial<Ex
   if (changed('run')) {
     if (!('path' in patch)) next.path = undefined;
     if (!('fcursor' in patch)) next.fcursor = undefined;
+    if (!next.run) {
+      next.tab = 'overview';
+      for (const name of ['metric', 'q'] as const) if (!(name in patch)) next[name] = undefined;
+      next.mv = 'chart';
+    }
   }
   if (changed('q') && !('fcursor' in patch)) next.fcursor = undefined;
   if ((changed('status') || changed('sort')) && !('cursor' in patch)) next.cursor = undefined;
@@ -220,7 +236,8 @@ function isRecord(run: KnownRun): run is CardTypes.RunRecord {
 /**
  * The Runs the workspace has loaded, so switching tabs reuses a Run's identity
  * and recorded values instead of reading them again. A full record is read
- * only for tabs that need it (Hardware, Lineage) and kept beside its summary;
+ * only for pages that need it (a Run's overview, Hardware and Lineage, and a
+ * comparison's linked Cards) and kept beside its summary;
  * a refresh remembers the newer copy, and a newer summary updates the record. `retain` keeps only the Runs on screen.
  */
 export class RunCache {

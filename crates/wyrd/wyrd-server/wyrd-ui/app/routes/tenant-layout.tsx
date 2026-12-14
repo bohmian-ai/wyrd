@@ -17,7 +17,9 @@ import {
   ChevronRight,
   Search,
   X,
+  FlaskConical,
 } from 'lucide-react';
+import { writeInventory } from '$lib/cards-host';
 import { requireTenantSession } from '~/server/session';
 import { WyrdLogo, cn } from '~/components/ui/primitives';
 import { useThemeMode } from '~/lib/chartTheme';
@@ -91,10 +93,22 @@ export default function TenantLayout() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const navGroups: Array<Array<{ label: string; to?: string; icon: typeof Home; exact?: boolean; also?: string }>> = [
+  const isCurrent = (to?: string, exact?: boolean) =>
+    Boolean(to && (exact ? location.pathname === to : location.pathname.startsWith(to)));
+
+  /**
+   * Experiments are the Cards inventory filtered to the Experiment kind, so
+   * that inventory and an Experiment's detail page (its workspace) are
+   * Experiments; every other Cards page stays Cards.
+   */
+  const inExperiments = isCurrent(`${base}/cards`) && new URLSearchParams(location.search).get('kind') === 'Experiment';
+  const experiments = `${base}/cards${writeInventory({ kind: 'Experiment' })}`;
+
+  const navGroups: Array<Array<{ label: string; to?: string; icon: typeof Home; exact?: boolean; also?: string; current?: boolean }>> = [
     [
       { label: 'Home', to: base, icon: Home, exact: true },
-      { label: 'Cards', to: `${base}/cards`, icon: Layers },
+      { label: 'Cards', to: `${base}/cards`, icon: Layers, current: isCurrent(`${base}/cards`) && !inExperiments },
+      { label: 'Experiments', to: experiments, icon: FlaskConical, current: inExperiments },
       { label: 'Repositories', to: `${base}/repositories`, icon: GitBranch },
       { label: 'LLM Gateway', to: `${base}/settings/gateway`, icon: Cpu },
     ],
@@ -104,9 +118,6 @@ export default function TenantLayout() {
       { label: 'Query', to: `${base}/query`, icon: Database },
     ],
   ];
-
-  const isCurrent = (to?: string, exact?: boolean) =>
-    Boolean(to && (exact ? location.pathname === to : location.pathname.startsWith(to)));
 
   /** Settings is current on every section but the Gateway, which has its own destination. */
   const inSettings = isCurrent(`${base}/settings`) && !isCurrent(`${base}/settings/gateway`);
@@ -125,6 +136,7 @@ export default function TenantLayout() {
   const commands = [
     { id: 'home', label: 'Go to Home', hint: base, run: () => navigate(base) },
     { id: 'cards', label: 'Go to Cards', hint: `${base}/cards`, run: () => navigate(`${base}/cards`) },
+    { id: 'experiments', label: 'Go to Experiments', hint: experiments, run: () => navigate(experiments) },
     { id: 'observe', label: 'Go to Observe · Traces', hint: `${base}/observe`, run: () => navigate(`${base}/observe`) },
     { id: 'verify', label: 'Go to Verify · Executions', hint: `${base}/verify`, run: () => navigate(`${base}/verify`) },
     { id: 'query', label: 'Go to Query', hint: `${base}/query`, run: () => navigate(`${base}/query`) },
@@ -147,7 +159,7 @@ export default function TenantLayout() {
         <div className="flex items-center justify-between px-1.5 pb-3">
           <Link to={base} className="flex items-center gap-2 text-[15px] font-semibold text-[var(--text)] no-underline">
             <WyrdLogo size={22} />
-            {!collapsed && <span>Wyrd</span>}
+            {!collapsed && <span className="font-wordmark font-normal">Wyrd</span>}
           </Link>
           <button
             type="button"
@@ -165,7 +177,7 @@ export default function TenantLayout() {
               {gIdx > 0 && <div className="mx-1 my-2 h-px bg-[var(--border-soft)]" aria-hidden="true" />}
               {group.map((dest) => {
                 const Icon = dest.icon;
-                const active = isCurrent(dest.to, dest.exact) || isCurrent(dest.also);
+                const active = dest.current ?? (isCurrent(dest.to, dest.exact) || isCurrent(dest.also));
                 if (dest.to) {
                   return (
                     <Link

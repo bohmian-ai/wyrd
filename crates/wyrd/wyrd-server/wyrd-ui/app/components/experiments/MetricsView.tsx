@@ -14,6 +14,22 @@ import type { RunContext, ViewProps } from './types';
 /** History table rows one table page shows. */
 const TABLE_ROWS = 12;
 
+/** Display precision: four significant digits, or four fraction digits when that keeps more of the value. */
+const SHORT = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 4, maximumFractionDigits: 4, roundingPriority: 'morePrecision' });
+
+/** A recorded value at readable precision; the tooltip and screen readers get the value exactly as recorded. */
+function Value({ value }: { value: number }) {
+  const full = String(value);
+  const short = SHORT.format(value);
+  if (short === full) return <>{full}</>;
+  return (
+    <span title={full}>
+      <span aria-hidden="true">{short}</span>
+      <span className="sr-only">{full}</span>
+    </span>
+  );
+}
+
 export interface MetricsViewProps extends ViewProps {
   readonly context: RunContext;
   /** The workspace's loaded metric histories, shared with the Runs view. */
@@ -41,32 +57,37 @@ export function MetricsView(props: MetricsViewProps) {
           <span className="muted small">latest per name · {runName(run)}</span>
         </header>
         {names.length ? (
-          <table className="outs" data-testid="metric-list">
-            <thead>
-              <tr>
-                <th scope="col">Name</th>
-                <th scope="col" className="num">
-                  Latest
-                </th>
-                <th scope="col" className="num">
-                  Step
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {names.map((name) => (
-                <tr key={name} aria-selected={name === metric}>
-                  <td>
-                    <MoveLink nav={props} patch={{ metric: name }} aria-current={name === metric ? 'true' : undefined}>
-                      {name}
-                    </MoveLink>
-                  </td>
-                  <td className="num">{latest.get(name)?.value}</td>
-                  <td className="num">{latest.get(name)?.step}</td>
+          <div className="scroll" tabIndex={0} role="region" aria-label="Latest metric values">
+            <table className="outs" data-testid="metric-list">
+              <thead>
+                <tr>
+                  <th scope="col">Name</th>
+                  <th scope="col" className="num">
+                    Latest
+                  </th>
+                  <th scope="col" className="num">
+                    Step
+                  </th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {names.map((name) => {
+                  const point = latest.get(name);
+                  return (
+                    <tr key={name} aria-selected={name === metric}>
+                      <td>
+                        <MoveLink nav={props} patch={{ metric: name }} aria-current={name === metric ? 'true' : undefined} className="block max-w-[9rem] truncate" title={name}>
+                          {name}
+                        </MoveLink>
+                      </td>
+                      <td className="num">{point && <Value value={point.value} />}</td>
+                      <td className="num">{point?.step}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         ) : (
           <p className="note box pad-m" role="status" data-testid="metrics-empty">
             {runName(run)} has recorded no metric{run.status === 'running' ? ' yet' : ''}.
@@ -77,7 +98,7 @@ export function MetricsView(props: MetricsViewProps) {
 
       <section className="panel" aria-labelledby="mf-h">
         <header className="panel-bar">
-          <h2 id="mf-h" className="ph mono">
+          <h2 id="mf-h" className="ph mono min-w-0 truncate" title={metric}>
             {metric ?? 'No metric'}
           </h2>
           <div className="segs" role="group" aria-label="X axis">
@@ -182,7 +203,7 @@ function HistoryTable({ histories, metric }: { histories: readonly RunHistory[];
                 <td>{values[0].has(step) ? utc(values[0].get(step)!.timestamp) : 'not recorded'}</td>
                 {values.map((byStep, index) => (
                   <td key={index} className="num">
-                    {byStep.get(step)?.value ?? 'not recorded'}
+                    {byStep.has(step) ? <Value value={byStep.get(step)!.value} /> : 'not recorded'}
                   </td>
                 ))}
               </tr>

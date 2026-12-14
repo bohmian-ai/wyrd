@@ -68,7 +68,7 @@ export function PanelChart({
   else if (result.state === 'empty') plot = <p className={SAID}>{result.reason || 'No data in range'}</p>;
   else if (result.state !== 'populated')
     plot = (
-      <p className={cn(SAID, 'text-[var(--danger)]')} data-state={result.state} role="alert">
+      <p className={cn(SAID, 'text-[var(--danger-text)]')} data-state={result.state} role="alert">
         {result.state === 'denied' ? '⊘' : '✕'} {result.problem.title} · {result.problem.code}
       </p>
     );

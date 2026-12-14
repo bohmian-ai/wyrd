@@ -499,10 +499,18 @@ impl TenantEvidence {
         .await
     }
 
-    /// Shared implementation of [`Self::stage`] and [`Self::stage_download`].
+    /// Write one verified file to a workspace input or private download.
+    /// The source-cell initializer streams into the file and caches the
+    /// verified body only if memory permits. A hit writes the cached bytes
+    /// directly. Files outside the cache budget stream without retention.
+    ///
+    /// Each blocking write owns the descriptor and its staging guard.
+    /// Cancelling the waiter leaves cleanup with that worker until close.
+    /// A partial download stays private and charged until confirmed removal.
+    /// An interrupted initializer leaves the cell empty for retry.
     ///
     /// # Errors
-    /// Returns [`Self::stage`]'s errors.
+    /// Returns [`Self::stage`]'s size, verification, capacity and IO failures.
     async fn stage_into(
         &self,
         file: &StoredFile,
@@ -1471,7 +1479,7 @@ async fn write_chunk<W: Write + Send + 'static>(
 }
 
 /// Classify scratch IO errors consistently for streamed and cached files.
-fn stage_failed(error: std::io::Error) -> BlockError {
+pub(super) fn stage_failed(error: std::io::Error) -> BlockError {
     BlockError::Retryable {
         reason: format!("the evidence file cannot be staged: {error}"),
     }
@@ -1663,6 +1671,189 @@ mod pg_tests {
                 bytes
             );
             assert_eq!(process.scratch().used(), size);
+        });
+    }
+
+    /// Cancelling `PreparedDownload::transfer` mid-write on either a cold
+    /// stream or a verified cache hit keeps the workspace writer turn and
+    /// scratch charge held until the blocking write closes its descriptor and
+    /// unlinks the staged file, after which a retry succeeds with exact bytes.
+    ///
+    /// # Panics
+    /// Panics on unexpected cache state, premature writer entry, early scratch
+    /// release, leaked staging files, premature destination publication, or
+    /// mismatched retry bytes.
+    #[test]
+    fn cancelled_download_keeps_custody_through_write_and_cleanup() {
+        use futures_util::FutureExt as _;
+
+        wyrd_runtime::runtime().block_on(async {
+            let state = test_state().await;
+            let bytes = b"cancelled download evidence payload\n".repeat(16);
+            let size = bytes.len() as u64;
+            let digest = Sha256Hex::digest(&bytes);
+            let limits = HostedLimits::default();
+
+            for cached in [false, true] {
+                let process =
+                    ProcessResources::new(std::num::NonZeroUsize::MIN, size * 16, size * 2);
+                let root = tempfile::tempdir().expect("scratch root");
+                let pool = Workspaces::new(limits, &process, root.path().to_owned());
+                let mut evidence = TenantEvidence::new(
+                    state.clone(),
+                    test_caller([]),
+                    limits,
+                    process.memory().clone(),
+                    CitationIndex::unbounded(),
+                );
+                let object = tenant_path::evidence(evidence.tenant(), &digest, &UploadId::new());
+                evidence
+                    .state
+                    .storage
+                    .put_object(&object, bytes.clone(), ObjectDetail::default())
+                    .await
+                    .expect("store object");
+                let file = StoredFile {
+                    object: object.clone(),
+                    size,
+                    sha256: digest,
+                    format: Some(MediaFormat::Text),
+                    listed: Some(MediaFormat::Text),
+                };
+
+                let cell = evidence
+                    .source_cell(&file)
+                    .expect("extractable source fits retention");
+                if cached {
+                    let primed = evidence.source(&file).await.expect("prime cached source");
+                    assert_eq!(primed.bytes, bytes);
+                    assert_eq!(cell.get().expect("primed source is resident").bytes, bytes);
+                    evidence
+                        .state
+                        .storage
+                        .delete_object(&object)
+                        .await
+                        .expect("remove fixture object after priming");
+                } else {
+                    assert!(
+                        cell.get().is_none(),
+                        "cold source must not be resident before transfer"
+                    );
+                }
+
+                let workspace = Arc::new(
+                    pool.open(&BTreeMap::new(), &evidence)
+                        .await
+                        .expect("empty workspace"),
+                );
+                let target = workspace.work_dir().join("item.txt");
+                let staging_dir = workspace
+                    .work_dir()
+                    .parent()
+                    .expect("workspace root")
+                    .join("staging");
+
+                let (write_entered_tx, write_entered_rx) = tokio::sync::oneshot::channel::<()>();
+                let (write_release_tx, write_release_rx) = std::sync::mpsc::channel::<()>();
+                let write_gate = Mutex::new(Some((write_entered_tx, write_release_rx)));
+                evidence.before_write = Some(Arc::new(move || {
+                    let gate = lock(&write_gate).take();
+                    if let Some((entered, release)) = gate {
+                        entered.send(()).expect("test awaits first write");
+                        release.recv().expect("test releases first write");
+                    }
+                }));
+
+                let prepared = workspace
+                    .writer()
+                    .await
+                    .begin_download("/work/item.txt", size)
+                    .expect("admitted");
+                assert_eq!(process.scratch().used(), size);
+
+                let mut transfer = Box::pin(prepared.transfer(&evidence, &file));
+                tokio::select! {
+                    result = &mut transfer => {
+                        panic!(
+                            "transfer finished before write release (cached={cached}): {:?}",
+                            result.map(drop)
+                        );
+                    }
+                    entered = write_entered_rx => {
+                        entered.expect("first write reached before_write");
+                    }
+                }
+                drop(transfer);
+
+                let mut waiting = Box::pin(workspace.writer());
+                assert!(
+                    waiting.as_mut().now_or_never().is_none(),
+                    "queued writer cannot enter while worker holds descriptor (cached={cached})"
+                );
+                assert_eq!(process.scratch().used(), size);
+                assert!(!target.exists());
+
+                let (cleanup_entered_tx, cleanup_entered_rx) =
+                    tokio::sync::oneshot::channel::<()>();
+                let (cleanup_release_tx, cleanup_release_rx) = std::sync::mpsc::channel::<()>();
+                workspace.set_before_stage_cleanup(Box::new(move |_| {
+                    cleanup_entered_tx.send(()).expect("test awaits cleanup");
+                    cleanup_release_rx.recv().expect("test releases cleanup");
+                }));
+                write_release_tx.send(()).expect("release parked write");
+                cleanup_entered_rx
+                    .await
+                    .expect("cleanup paused before unlink");
+
+                assert!(
+                    waiting.as_mut().now_or_never().is_none(),
+                    "queued writer cannot enter while cleanup is parked (cached={cached})"
+                );
+                assert_eq!(process.scratch().used(), size);
+                assert!(!target.exists());
+
+                cleanup_release_tx.send(()).expect("release cleanup");
+                let smaller = waiting.await;
+                assert_eq!(
+                    std::fs::read_dir(&staging_dir)
+                        .expect("staging dir")
+                        .count(),
+                    0,
+                    "staging directory is empty after cleanup (cached={cached})"
+                );
+                assert_eq!(process.scratch().used(), 0);
+                if !cached {
+                    assert!(
+                        cell.get().is_none(),
+                        "cancelled cold download leaves source cell empty"
+                    );
+                }
+
+                smaller
+                    .write("/work/other.txt", "x")
+                    .expect("smaller writer proceeds");
+                assert_eq!(process.scratch().used(), 1);
+                let prepared = workspace
+                    .writer()
+                    .await
+                    .begin_download("/work/item.txt", size)
+                    .expect("retry admitted");
+                let staged = prepared
+                    .transfer(&evidence, &file)
+                    .await
+                    .expect("retry download succeeds");
+                let original: wyrd_spec::registry::ArtifactFileRef =
+                    serde_json::from_value(serde_json::json!({
+                        "card": {"kind": "Artifact", "name": "outputs", "version": "1.0.0"},
+                        "path": "item.txt",
+                    }))
+                    .expect("original");
+                staged
+                    .place_download(digest, original)
+                    .expect("retry places");
+                assert_eq!(std::fs::read(&target).expect("placed bytes"), bytes);
+                assert_eq!(process.scratch().used(), size + 1);
+            }
         });
     }
 }

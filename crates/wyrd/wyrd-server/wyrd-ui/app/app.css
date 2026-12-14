@@ -1,105 +1,14 @@
 @import "tailwindcss";
+/* Evidence Thread tokens, fonts, and both modes, generated from brand/palette.json. */
+@import "../brand/theme.css";
 
+/* Host-only tokens the palette does not carry. */
 :root {
-  color-scheme: light;
-  --bg: #f5f6f8;
-  --surface: #ffffff;
-  --surface-2: #eef0f4;
-  --surface-hover: #e9ecf2;
-  --nav-surface: #eef0f4;
-
-  --text: #101014;
-  --muted: #62626d;
-  --border: #d9dde5;
-  --border-soft: #e8ebf0;
-
-  --declare: #4d5ef0;
-  --declare-soft: #eceefe;
-  --declare-ink: #ffffff;
-  --selected: #eceefe;
-  --selected-border: #4d5ef0;
-
-  --observe: #c5f23b;
-  --observe-soft: #f3fce0;
-  --observe-text: #4a6b00;
-  --evidence: #c5f23b;
-  --evidence-ink: #0b0c12;
-
-  --ok: #3dbe5a;
-  --ok-soft: #e9f9ed;
-  --warn: #f0a13c;
-  --warn-soft: #fef5e7;
-  --danger: #e2484d;
-  --danger-soft: #fbe9ea;
-
-  --series-3: #0284c7;
-  --series-4: #7c3aed;
-  --series-5: #0d9488;
-  --level-info: #4d5ef0;
-
-  --sev-critical: #b91c1c;
-  --sev-high: #c2410c;
-  --sev-medium: #a16207;
-  --sev-low: #475569;
-
-  --code-bg: #ffffff;
-  --code-text: #101014;
-  --code-hit: #eceefe;
-
-  --weight-strong: 700;
-  --r: 2px;
+  --selected: var(--declare-soft);
   --card-shadow: 0 1px 2px rgba(16, 16, 20, 0.04);
-  --font-sans: "Inter", system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
 .dark {
-  color-scheme: dark;
-  --bg: #0b0c12;
-  --surface: #12141c;
-  --surface-2: #1a1d28;
-  --surface-hover: #1f2230;
-  --nav-surface: #0e1017;
-
-  --text: #edf0f7;
-  --muted: #8f92a5;
-  --border: #2b3044;
-  --border-soft: #212536;
-
-  --declare: #7a8cff;
-  --declare-soft: #1a2040;
-  --declare-ink: #0b0c12;
-  --selected: #1a2040;
-  --selected-border: #3a4170;
-
-  --observe: #c5f23b;
-  --observe-soft: #394523;
-  --observe-text: #c5f23b;
-  --evidence: #c5f23b;
-  --evidence-ink: #0b0c12;
-
-  --ok: #3dbe5a;
-  --ok-soft: #152b1d;
-  --warn: #f0a13c;
-  --warn-soft: #2e2313;
-  --danger: #e2484d;
-  --danger-soft: #2b1a22;
-
-  --series-3: #38bdf8;
-  --series-4: #a78bfa;
-  --series-5: #2dd4bf;
-  --level-info: #3a4170;
-
-  --sev-critical: #f87171;
-  --sev-high: #fb923c;
-  --sev-medium: #facc15;
-  --sev-low: #94a3b8;
-
-  --code-bg: #12141c;
-  --code-text: #edf0f7;
-  --code-hit: #21253c;
-
-  --weight-strong: 600;
   --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
 }
 

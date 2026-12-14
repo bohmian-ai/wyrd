@@ -295,7 +295,7 @@ export default function TenantSettingsSignIn() {
                         <span
                           className={cn(
                             'grid h-5 w-5 shrink-0 place-items-center rounded-full border font-mono text-[11px]',
-                            done ? 'border-[var(--ok)]/40 bg-[var(--ok-soft)] text-[var(--ok)]' : now ? 'border-transparent bg-[var(--declare)] text-[var(--declare-ink)]' : 'border-[var(--border)]'
+                            done ? 'border-[var(--ok)]/40 bg-[var(--ok-soft)] text-[var(--ok-text)]' : now ? 'border-transparent bg-[var(--declare-fill)] text-[var(--declare-ink)]' : 'border-[var(--border)]'
                           )}
                         >
                           {done ? '✓' : index + 1}

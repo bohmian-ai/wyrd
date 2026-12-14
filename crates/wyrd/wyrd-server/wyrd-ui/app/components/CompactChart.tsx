@@ -123,7 +123,7 @@ export function WyrdChart({
         axisPointer: { type: stacked ? 'shadow' : 'line' },
         backgroundColor: palette.tooltipBg,
         borderColor: palette.tooltipBorder,
-        textStyle: { color: palette.text, fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
+        textStyle: { color: palette.text, fontSize: 11, fontFamily: palette.sans },
       },
       xAxis: {
         type: 'time',
@@ -131,7 +131,7 @@ export function WyrdChart({
         max: xMax,
         show: full,
         axisLine: { lineStyle: { color: palette.grid } },
-        axisLabel: { color: palette.muted, fontSize: 10, fontFamily: 'JetBrains Mono, monospace' },
+        axisLabel: { color: palette.muted, fontSize: 10, fontFamily: palette.mono },
         axisTick: { show: false },
       },
       yAxis: {
@@ -139,7 +139,7 @@ export function WyrdChart({
         show: full,
         splitNumber: 2,
         splitLine: { lineStyle: { color: palette.grid } },
-        axisLabel: { color: palette.muted, fontSize: 10, fontFamily: 'JetBrains Mono, monospace' },
+        axisLabel: { color: palette.muted, fontSize: 10, fontFamily: palette.mono },
       },
       series,
     };
@@ -223,7 +223,7 @@ export function WyrdChart({
           No data in range
         </div>
       ) : chart.result.state === 'error' || chart.result.state === 'denied' ? (
-        <div className="flex h-[56px] items-center justify-center font-mono text-[11px] text-[var(--danger)]">
+        <div className="flex h-[56px] items-center justify-center font-mono text-[11px] text-[var(--danger-text)]">
           {chart.result.problem.title}
         </div>
       ) : (

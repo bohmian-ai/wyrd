@@ -88,6 +88,17 @@ export function MoveLink({ nav, patch, children, ...rest }: { nav: Navigation; p
   );
 }
 
+/** A recorded number at six significant digits, its exact value on hover; absent reads `—`. */
+export function Num({ value }: { value: number | undefined }) {
+  if (value === undefined) return <span className="muted">—</span>;
+  const shown = Number.isInteger(value) ? String(value) : String(Number(value.toPrecision(6)));
+  return (
+    <span className="num" title={shown === String(value) ? undefined : String(value)}>
+      {shown}
+    </span>
+  );
+}
+
 /** A UTC instant as `YYYY-MM-DD HH:MM:SS`. */
 export function utc(instant: string): string {
   const ms = Date.parse(instant);

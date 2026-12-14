@@ -25,7 +25,7 @@ type NavProps = ActionProps & { link?: IntentLink };
 /** A small table that fits a narrow column instead of scrolling at the dense table's width. */
 const NARROW = 'min-w-0';
 export const MUTED = 'text-[var(--muted)]';
-export const EYEBROW = 'm-0 font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]';
+export const EYEBROW = 'm-0 text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]';
 
 /** A value copied on a click; a refused clipboard changes nothing. */
 export function Copy({ text, label }: { text: string; label: string }) {
@@ -374,7 +374,7 @@ export function PromptMessages({ input, result }: PromptMessagesProps) {
         )}
         {schema && (
           <details aria-label="Response format" className="rounded-[2px] border border-[var(--border-soft)]">
-            <summary className="cursor-pointer px-3 py-2 font-mono text-[12px] text-[var(--muted)] hover:text-[var(--text)]">Response format · JSON schema{fields ? ` · ${fields}` : ''}</summary>
+            <summary className="cursor-pointer px-3 py-2 text-[12px] text-[var(--muted)] hover:text-[var(--text)]">Response format · JSON schema{fields ? ` · ${fields}` : ''}</summary>
             <div className="border-t border-[var(--border-soft)] p-3">
               <Source text={JSON.stringify(schema, null, 2)} language="json" />
             </div>
@@ -602,8 +602,8 @@ export function VersionDiff({ input, result, actions = {}, onaction, link }: Ver
               <details key={each.field} aria-label={each.field} open={each.added + each.removed <= OPEN_LINES} className="border-t border-[var(--border-soft)] first:border-t-0">
                 <summary className="flex cursor-pointer items-center gap-3 px-4 py-2 font-mono text-[12px] text-[var(--text)] hover:bg-[var(--surface-hover)]">
                   <span className="font-medium">{each.field}</span>
-                  {each.added > 0 && <span className="text-[var(--ok)]">+{each.added}</span>}
-                  {each.removed > 0 && <span className="text-[var(--danger)]">−{each.removed}</span>}
+                  {each.added > 0 && <span className="text-[var(--ok-text)]">+{each.added}</span>}
+                  {each.removed > 0 && <span className="text-[var(--danger-text)]">−{each.removed}</span>}
                 </summary>
                 <pre className="m-0 overflow-x-auto border-t border-[var(--border-soft)] bg-[var(--code-bg)] py-2 font-mono text-[12px] leading-[1.6] text-[var(--code-text)]">
                   {each.lines.map((line, index) => (

@@ -392,10 +392,8 @@ pub(crate) fn admit_accounts(
     state.auth.authority.install(tenant, generation, loaded);
 }
 
-/// The library test binary's allocator: the system allocator plus a count of
-/// the bytes each thread requests, so a test can observe whether a workflow
-/// allocates a payload-sized buffer.
-pub(crate) struct CountingAllocator;
+mod counting_allocator;
+pub(crate) use counting_allocator::CountingAllocator;
 
 thread_local! {
     /// Bytes this thread has requested from [`CountingAllocator`].
@@ -415,38 +413,6 @@ impl CountingAllocator {
     /// storage is gone.
     fn charge(bytes: usize) {
         let _ = ALLOCATED.try_with(|count| count.set(count.get() + bytes));
-    }
-}
-
-// SAFETY: every method forwards its arguments unchanged to `System` and
-// returns what `System` returned; counting touches only a const-initialized
-// thread-local `Cell` with no destructor.
-#[expect(
-    unsafe_code,
-    reason = "a global allocator is unsafe; the counting it adds is safe"
-)]
-unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        Self::charge(layout.size());
-        // SAFETY: `layout` comes from the caller and is forwarded unchanged.
-        unsafe { std::alloc::System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-        // SAFETY: `ptr` came from `System` with this same `layout`.
-        unsafe { std::alloc::System.dealloc(ptr, layout) };
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-        Self::charge(layout.size());
-        // SAFETY: `layout` comes from the caller and is forwarded unchanged.
-        unsafe { std::alloc::System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
-        Self::charge(new_size);
-        // SAFETY: the caller's `ptr`, `layout` and `new_size` are forwarded unchanged.
-        unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
     }
 }
 

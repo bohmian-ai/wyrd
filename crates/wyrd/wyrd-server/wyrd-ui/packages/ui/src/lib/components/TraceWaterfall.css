@@ -130,7 +130,7 @@
 }
 .wyrd-trace-waterfall-error .wyrd-trace-waterfall-select,
 .wyrd-trace-waterfall-error .wyrd-trace-waterfall-duration {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 .wyrd-trace-waterfall-service {
   color: var(--muted);

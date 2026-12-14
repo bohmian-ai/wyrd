@@ -52,8 +52,8 @@ export default function PlatformLayout() {
       <aside aria-label="Primary" className="sticky top-0 flex h-screen w-[212px] shrink-0 flex-col gap-0.5 border-r border-[var(--border)] bg-[var(--nav-surface)] px-2.5 py-3.5">
         <Link to="/platform/ui" className="flex items-center gap-2 px-1.5 pb-3 text-[15px] font-semibold text-[var(--text)] no-underline">
           <WyrdLogo size={22} />
-          <span>Wyrd</span>
-          <span className="ml-auto font-mono text-[10.5px] font-normal uppercase tracking-[0.06em] text-[var(--muted)]">Platform</span>
+          <span className="font-wordmark font-normal">Wyrd</span>
+          <span className="ml-auto text-[10.5px] font-normal uppercase tracking-[0.06em] text-[var(--muted)]">Platform</span>
         </Link>
         <nav aria-label="Destinations" className="flex flex-col gap-0.5">
           {VIEWS.map(({ label, to, icon: Icon, end, also }) => (

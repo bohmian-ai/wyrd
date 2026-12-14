@@ -23,8 +23,8 @@
   background: var(--surface-hover);
 }
 .wyrd-action-button-primary {
-  border-color: var(--declare);
-  background: var(--declare);
+  border-color: var(--declare-fill);
+  background: var(--declare-fill);
   color: var(--declare-ink);
   font-weight: 600;
 }

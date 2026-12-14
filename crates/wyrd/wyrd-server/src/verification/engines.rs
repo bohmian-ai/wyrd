@@ -169,6 +169,36 @@ mod tests {
         })
     }
 
+    /// An abstention neither supplies a drift report nor obscures a sibling's report.
+    ///
+    /// # Panics
+    /// Panics if the recorded detail cannot be decoded or changes Operator counts.
+    #[test]
+    fn abstention_preserves_the_single_drift_report() {
+        let detail = serde_json::from_value(serde_json::json!("abstention"))
+            .expect("recorded abstention detail");
+        let mut claim = requirement("claim", Some(detail));
+        claim.result.outcome = RequirementOutcome::Inconclusive;
+        let mut outcome = ExecutedOutcome {
+            verdict: VerificationVerdict::Inconclusive,
+            requirements: vec![claim],
+            steps: Vec::new(),
+            evidence: BTreeMap::new(),
+        };
+        assert_eq!(drift_counts(&outcome), None);
+        outcome
+            .requirements
+            .push(requirement("distribution", Some(drift())));
+        outcome.verdict = VerificationVerdict::Failed;
+        assert_eq!(
+            drift_counts(&outcome),
+            Some(DriftCounts {
+                drifted_features: 0,
+                total_features: 0,
+            })
+        );
+    }
+
     /// The summary counts failed requirements, and drift counts exist only
     /// for exactly one drift requirement.
     ///

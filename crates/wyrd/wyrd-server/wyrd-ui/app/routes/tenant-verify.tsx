@@ -251,7 +251,7 @@ export default function TenantVerify() {
         </div>
 
         {data.problem ? (
-          <div className="rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-4 font-mono text-[12px] text-[var(--danger)]">
+          <div className="rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-4 font-mono text-[12px] text-[var(--danger-text)]">
             {data.problem.title}: {data.problem.detail}
           </div>
         ) : (
@@ -283,7 +283,7 @@ export default function TenantVerify() {
               </p>
             )}
             {facetProblems.map((issue, i) => (
-              <p key={i} role="alert" className="m-0 rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-3 font-mono text-[12px] text-[var(--danger)]">
+              <p key={i} role="alert" className="m-0 rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-3 font-mono text-[12px] text-[var(--danger-text)]">
                 {issue.title}: {issue.detail}
               </p>
             ))}

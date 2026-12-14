@@ -6082,7 +6082,7 @@ dependencies = [
 [[package]]
 name = "monty"
 version = "1.6.0"
-source = "git+https://github.com/bohmian-ai/monty?rev=57ed76db99f3961c099a43568336a35362694250#57ed76db99f3961c099a43568336a35362694250"
+source = "git+https://github.com/bohmian-ai/monty?rev=d9ed13dc4e59f07ad36da416629cf844d6b1878f#d9ed13dc4e59f07ad36da416629cf844d6b1878f"
 dependencies = [
  "ahash",
  "chrono",
@@ -6123,7 +6123,7 @@ dependencies = [
 [[package]]
 name = "monty-fs"
 version = "1.6.0"
-source = "git+https://github.com/bohmian-ai/monty?rev=57ed76db99f3961c099a43568336a35362694250#57ed76db99f3961c099a43568336a35362694250"
+source = "git+https://github.com/bohmian-ai/monty?rev=d9ed13dc4e59f07ad36da416629cf844d6b1878f#d9ed13dc4e59f07ad36da416629cf844d6b1878f"
 dependencies = [
  "ahash",
  "cap-std",
@@ -6134,7 +6134,7 @@ dependencies = [
 [[package]]
 name = "monty-macros"
 version = "1.6.0"
-source = "git+https://github.com/bohmian-ai/monty?rev=57ed76db99f3961c099a43568336a35362694250#57ed76db99f3961c099a43568336a35362694250"
+source = "git+https://github.com/bohmian-ai/monty?rev=d9ed13dc4e59f07ad36da416629cf844d6b1878f#d9ed13dc4e59f07ad36da416629cf844d6b1878f"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6144,7 +6144,7 @@ dependencies = [
 [[package]]
 name = "monty-pool"
 version = "1.6.0"
-source = "git+https://github.com/bohmian-ai/monty?rev=57ed76db99f3961c099a43568336a35362694250#57ed76db99f3961c099a43568336a35362694250"
+source = "git+https://github.com/bohmian-ai/monty?rev=d9ed13dc4e59f07ad36da416629cf844d6b1878f#d9ed13dc4e59f07ad36da416629cf844d6b1878f"
 dependencies = [
  "bytes",
  "futures-util",
@@ -6167,7 +6167,7 @@ dependencies = [
 [[package]]
 name = "monty-proto"
 version = "1.6.0"
-source = "git+https://github.com/bohmian-ai/monty?rev=57ed76db99f3961c099a43568336a35362694250#57ed76db99f3961c099a43568336a35362694250"
+source = "git+https://github.com/bohmian-ai/monty?rev=d9ed13dc4e59f07ad36da416629cf844d6b1878f#d9ed13dc4e59f07ad36da416629cf844d6b1878f"
 dependencies = [
  "bytes",
  "monty",
@@ -6181,7 +6181,7 @@ dependencies = [
 [[package]]
 name = "monty-types"
 version = "1.6.0"
-source = "git+https://github.com/bohmian-ai/monty?rev=57ed76db99f3961c099a43568336a35362694250#57ed76db99f3961c099a43568336a35362694250"
+source = "git+https://github.com/bohmian-ai/monty?rev=d9ed13dc4e59f07ad36da416629cf844d6b1878f#d9ed13dc4e59f07ad36da416629cf844d6b1878f"
 dependencies = [
  "chrono",
  "jiff 0.2.38",

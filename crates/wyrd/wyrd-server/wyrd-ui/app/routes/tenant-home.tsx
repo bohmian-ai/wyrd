@@ -135,7 +135,7 @@ export default function TenantHome() {
           <h1 className="m-0 text-[24px] font-semibold tracking-[-0.02em] text-[var(--text)]">
             {failureRows.length > 0 ? (
               <>
-                <span className="text-[var(--danger)]">{failureRows.length}</span> failed verification
+                <span className="text-[var(--danger-text)]">{failureRows.length}</span> failed verification
                 {failureRows.length === 1 ? '' : 's'} in the last {data.last}
               </>
             ) : (
@@ -156,7 +156,7 @@ export default function TenantHome() {
           </Link>
           <Link
             to={`${base}/verify?${new URLSearchParams({ from: data.range.from, to: data.range.to, where: JSON.stringify([{ column: 'verdict', value: 'failed' }]) })}`}
-            className="inline-flex h-8 items-center rounded-[2px] bg-[var(--declare)] px-3 text-[12.5px] font-semibold text-[var(--declare-ink)] no-underline hover:opacity-90"
+            className="inline-flex h-8 items-center rounded-[2px] bg-[var(--declare-fill)] px-3 text-[12.5px] font-semibold text-[var(--declare-ink)] no-underline hover:opacity-90"
           >
             Investigate failures
           </Link>
@@ -252,7 +252,7 @@ export default function TenantHome() {
                           {fmtNumber(svc.operations)}
                         </td>
                         <td className="px-3 py-2.5 text-right font-mono text-[12px] tabular-nums">
-                          <span className={cn(svc.errors > 0 ? 'font-medium text-[var(--danger)]' : 'text-[var(--muted)]')}>
+                          <span className={cn(svc.errors > 0 ? 'font-medium text-[var(--danger-text)]' : 'text-[var(--muted)]')}>
                             {fmtNumber(svc.errors)} ({svc.error_percent.toFixed(1)}%)
                           </span>
                         </td>

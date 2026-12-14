@@ -81,10 +81,10 @@
   font-size: 11px;
 }
 .wyrd-facet-rail-error {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 .wyrd-facet-rail-warn {
-  color: var(--warn);
+  color: var(--warn-text);
 }
 .wyrd-facet-rail-unset {
   padding-right: 2px;

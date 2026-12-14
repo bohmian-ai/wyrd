@@ -9,7 +9,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { CardTypes } from 'wyrd-ai';
 import type { Problem } from 'wyrd-ai-ui/contract';
-import type { ExperimentRead } from 'wyrd-ai-ui/loaders';
+import { MAX_EXPERIMENT_READS, type ExperimentRead } from 'wyrd-ai-ui/loaders';
 import { latestRequest } from '~/lib/experiment-host';
 import type { ChartSeries } from './LineChart';
 import type { ExperimentExecutor, ReadState } from './types';
@@ -39,7 +39,8 @@ export interface LoadedHistory {
 
 /**
  * The metric histories the workspace has read, per Run and metric name, so
- * every view that charts the same Run and metric (Runs, Metrics) reuses the
+ * every view that charts the same Run and metric (a Run's overview, a
+ * comparison, Metrics) reuses the
  * loaded pages instead of reading them again. "Load more" extends an entry;
  * a refresh clears every entry, so the next read is fresh.
  */
@@ -174,6 +175,77 @@ export function useMetricHistories(executor: ExperimentExecutor, cache: MetricCa
         }
       : undefined;
   return { state, loadMore, loadingMore: moreState.loading, moreProblem: moreState.problem };
+}
+
+/** Training curves one batch reads: the first history page of each shown metric for each Run. */
+export interface MetricCurves {
+  /** The metrics charted, in the given order: as many as one workspace request can read for these Runs. */
+  readonly names: readonly string[];
+  /** Each charted metric's history per Run, in Run order. */
+  readonly state: ReadState<Readonly<Record<string, readonly RunHistory[]>>>;
+}
+
+/**
+ * The first history page of several metrics for each of `runs`, in one batch
+ * of at most `MAX_EXPERIMENT_READS` reads: the leading `names` that fit are
+ * charted and the rest are left to the Metrics tab, so a page's cost never
+ * grows with the number of recorded metrics. Pages already in `cache` are
+ * reused, and what this reads lands there for the Metrics tab. A refused
+ * history is that Run's problem; a request that answered nothing is the
+ * whole state's.
+ */
+export function useMetricCurves(executor: ExperimentExecutor, cache: MetricCache, runs: readonly CardTypes.RunSummary[], names: readonly string[], refresh: number): MetricCurves {
+  const shown = runs.length ? names.slice(0, Math.floor(MAX_EXPERIMENT_READS / runs.length)) : [];
+  const key = JSON.stringify([refresh, shown, runs.map((run) => run.run_id)]);
+  const guard = useMemo(() => latestRequest(), []);
+  /** Bumped whenever `cache` learns a page, so the render reads it. */
+  const [, setLearned] = useState(0);
+  const [refusals, setRefusals] = useState<Refusals>();
+  const refused = refusals?.key === key ? refusals : { key, problems: {} };
+  const pair = (runId: string, name: string) => JSON.stringify([runId, name]);
+  const missing = shown.flatMap((name) => runs.filter((run) => !cache.get(run.run_id, name) && !refused.problems[pair(run.run_id, name)]).map((run) => [run.run_id, name] as const));
+  const plan = refused.failure ? '' : JSON.stringify(missing);
+
+  useEffect(() => {
+    if (!missing.length || refused.failure) return;
+    const batch = missing;
+    const failed = (problems: Record<string, Problem>, failure?: Problem) =>
+      setRefusals((current) => ({ key, problems: { ...(current?.key === key ? current.problems : {}), ...problems }, ...(failure ? { failure } : {}) }));
+    guard.run((signal) => executor(batch.map(([id, name]) => metricRead(id, name)), signal)).then(
+      (result) => {
+        if (!result.current) return;
+        const problems: Record<string, Problem> = {};
+        batch.forEach(([id, name], index) => {
+          const answer = result.value[index];
+          if (answer?.ok) cache.append(id, name, answer.data as Page);
+          else problems[pair(id, name)] = answer?.problem ?? requestProblem(undefined);
+        });
+        if (Object.keys(problems).length) failed(problems);
+        setLearned((n) => n + 1);
+      },
+      (cause: unknown) => failed({}, requestProblem(cause)),
+    );
+    return () => guard.cancel();
+    // `key` and `plan` are the batch's identity: `missing` changes only with them.
+  }, [key, plan, executor, guard, cache]);
+
+  let state: MetricCurves['state'];
+  if (refused.failure) state = { state: 'error', problem: refused.failure };
+  else if (missing.length) state = { state: 'loading' };
+  else
+    state = {
+      state: 'ready',
+      data: Object.fromEntries(
+        shown.map((name) => [
+          name,
+          runs.map((run): RunHistory => {
+            const loaded = cache.get(run.run_id, name);
+            return loaded ? { run, ...loaded } : { run, points: [], problem: refused.problems[pair(run.run_id, name)] };
+          }),
+        ]),
+      ),
+    };
+  return { names: shown, state };
 }
 
 /** Minutes between a Run's start and an observation. */

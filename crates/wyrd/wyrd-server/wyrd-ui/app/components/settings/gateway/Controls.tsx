@@ -28,7 +28,7 @@ const LIMIT_FIELDS = [
 ] as const;
 const MUTED = 'text-[var(--muted)]';
 const SMALL_MUTED = 'text-[12.5px] text-[var(--muted)]';
-const BAD = 'text-[var(--danger)]';
+const BAD = 'text-[var(--danger-text)]';
 /** A numeric input in a table cell. */
 const SHORT = 'w-28 font-mono';
 const FIELDSET = 'm-0 grid min-w-0 gap-2 border-0 p-0';
@@ -206,7 +206,7 @@ export function Controls({ data, to }: { data: Data; to: (path: string, params?:
           'Unsaved changes.'
         ) : saved === k && form?.at ? (
           <>
-            <span className="text-[var(--ok)]">✓</span> Saved at {fmtClock(form.at)} UTC.
+            <span className="text-[var(--ok-text)]">✓</span> Saved at {fmtClock(form.at)} UTC.
           </>
         ) : (
           'No changes.'
@@ -255,7 +255,7 @@ export function Controls({ data, to }: { data: Data; to: (path: string, params?:
           </span>
         ) : (
           roles.problem && (
-            <span role="status" className="text-[12.5px] text-[var(--danger)]">
+            <span role="status" className="text-[12.5px] text-[var(--danger-text)]">
               <span aria-hidden="true">⊘</span> Roles: {roles.problem}
             </span>
           )

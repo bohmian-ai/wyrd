@@ -11,9 +11,9 @@ import { CONTROL } from '~/components/repositories/parts';
 import { Badge, Button, Input, Modal, Notice, cn } from '~/components/ui/primitives';
 
 /** A link drawn as the primary `Button`. */
-export const PRIMARY = cn(CONTROL, 'border-transparent bg-[var(--declare)] font-semibold text-[var(--declare-ink)] hover:bg-[var(--declare)] hover:opacity-90');
+export const PRIMARY = cn(CONTROL, 'border-transparent bg-[var(--declare-fill)] font-semibold text-[var(--declare-ink)] hover:bg-[var(--declare-fill)] hover:opacity-90');
 /** A link drawn as the danger `Button`. */
-export const DANGER = cn(CONTROL, 'border-[var(--danger)]/40 bg-[var(--danger-soft)] text-[var(--danger)] hover:border-[var(--danger)] hover:bg-[var(--danger-soft)]');
+export const DANGER = cn(CONTROL, 'border-[var(--danger)]/40 bg-[var(--danger-soft)] text-[var(--danger-text)] hover:border-[var(--danger)] hover:bg-[var(--danger-soft)]');
 /** The body of a `Section padded={false}` that holds `Row`s. */
 export const ROWS = 'divide-y divide-[var(--border-soft)]';
 /** `CONTROL`, `PRIMARY` or `DANGER` at table-row size. */
@@ -25,7 +25,7 @@ export const STATS = 'grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-3
 /** The table row the URL has open. */
 export const SELECTED = 'bg-[var(--selected)]';
 /** A refused field's message under a control that has no `Field`. */
-export const FIELD_ERROR = 'm-0 mt-1 text-[12px] text-[var(--danger)]';
+export const FIELD_ERROR = 'm-0 mt-1 text-[12px] text-[var(--danger-text)]';
 export const HINT = 'm-0 text-[12.5px] text-[var(--muted)]';
 
 /** Whether an API key still works: a revoked key stays revoked, and an unrevoked one expires at its deadline. */

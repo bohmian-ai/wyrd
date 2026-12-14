@@ -35,7 +35,7 @@ export function LiveFacetRail({ rail, labels = {}, onFilter }: LiveFacetRailProp
     return <p className="font-mono text-[11px] text-[var(--muted)]">Loading {input.facets.join(', ')}…</p>;
   }
   if (result.state === 'error' || result.state === 'denied') {
-    return <p className="font-mono text-[11px] text-[var(--danger)]">{result.problem.title}</p>;
+    return <p className="font-mono text-[11px] text-[var(--danger-text)]">{result.problem.title}</p>;
   }
 
   return (
@@ -95,9 +95,9 @@ export function LiveFacetRail({ rail, labels = {}, onFilter }: LiveFacetRailProp
                             className={cn(
                               'min-w-0 truncate',
                               isErr
-                                ? 'text-[var(--danger)]'
+                                ? 'text-[var(--danger-text)]'
                                 : isWarn
-                                  ? 'text-[var(--warn)]'
+                                  ? 'text-[var(--warn-text)]'
                                   : isUnset
                                     ? 'text-[var(--muted)]'
                                     : 'text-[var(--text)]'

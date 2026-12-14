@@ -164,6 +164,8 @@ struct Script {
     actions: HashMap<&'static str, Behavior>,
     /// Check result by requirement ID; unscripted checks error.
     checks: HashMap<&'static str, Result<CheckOutput, BlockError>>,
+    /// Judge the resolved candidate against its document instead of a fixed response.
+    judge_candidate: bool,
     /// Checks that wait for their signal before returning their result.
     held: HashMap<&'static str, Arc<Notify>>,
     /// `action:<id>` / `check:<id>` in call order.
@@ -338,6 +340,14 @@ impl CheckExecutor for Script {
         self.mount(call.id, &call.workspace);
         if let Some(signal) = self.held.get(call.id.as_str()) {
             signal.notified().await;
+        }
+        if self.judge_candidate {
+            let citations = if json(&call.inputs["answer"]) == json(&call.inputs["document"]) {
+                json!([{"slot":"document"}])
+            } else {
+                json!([])
+            };
+            return Ok(verdict(VerificationVerdict::Passed, citations));
         }
         self.checks
             .get(call.id.as_str())
@@ -1993,6 +2003,375 @@ fn citing_agent(required: bool) -> Value {
         check["citations_required"] = json!(true);
     }
     check
+}
+
+/// Settle claims, then recover their saved result with no executor answers.
+///
+/// # Panics
+/// Panics if a settled claim changes or needs another invocation on recovery.
+async fn recorded_claims(
+    script: &Arc<Script>,
+    spec: &Arc<VerifierSpec>,
+    inputs: Value,
+) -> Retained<ExecutedOutcome> {
+    let ledger = Arc::new(Ledger::default());
+    let hosted = engine(script, InMemoryTraceSource::new(), 2)
+        .with_evidence(Arc::new(Pointers::default()))
+        .with_checkpoints(
+            Arc::clone(&ledger) as Arc<dyn Checkpoints>,
+            &ExecutionState::default(),
+        );
+    let outcome = run(&hosted, spec, inputs.clone()).await.expect("claims");
+    let recovered = Arc::new(Script::default());
+    let resumed = engine(&recovered, InMemoryTraceSource::new(), 2)
+        .with_evidence(Arc::new(Pointers::default()))
+        .with_checkpoints(
+            Arc::clone(&ledger) as Arc<dyn Checkpoints>,
+            &ledger.recorded(),
+        );
+    let saved = run(&resumed, spec, inputs).await.expect("saved claims");
+    assert!(recovered.calls().is_empty());
+    assert_eq!(saved.verdict, outcome.verdict);
+    assert_eq!(saved.requirements, outcome.requirements);
+    outcome
+}
+
+/// Only the candidate named in the original evidence earns a citation,
+/// both across whole-Verifier claims and across invocations of one step.
+///
+/// # Panics
+/// Panics if candidate binding, evidence attribution, or aggregation differs.
+#[tokio::test(start_paused = true)]
+async fn mandatory_claims_keep_their_own_evidence() {
+    let claim = |id: &str, binding: &str| {
+        let mut check = citing_agent(true);
+        check["inputs"] = json!({"answer": binding, "document": "inputs.document"});
+        check["agent"]["prompt"]["messages"] =
+            json!([{"role":"user","content":"Judge ${answer} against ${document}"}]);
+        json!({"id":id, "statement":id, "check":check})
+    };
+    let inputs = json!({"candidates":{"type":"json"}, "document":{"type":"json"}});
+    let siblings = verifier(json!({
+        "inputs":inputs,
+        "requirements":[claim("first","inputs.candidates[0]"), claim("second","inputs.candidates[1]")]
+    }));
+    let fanout = verifier(json!({
+        "inputs":inputs,
+        "steps":[{"id":"review", "foreach":{"items":"inputs.candidates","max_items":2},
+            "action":code_action(json!({"candidate":"item"})),
+            "requirements":[claim("supported","steps.review.output.candidate")]}]
+    }));
+    let script = Arc::new(Script {
+        actions: HashMap::from([("review", echo(&[]))]),
+        judge_candidate: true,
+        ..Script::default()
+    });
+    for (spec, step, ids, indexes) in [
+        (&siblings, None, ["first", "second"], [None, None]),
+        (
+            &fanout,
+            Some("review"),
+            ["supported"; 2],
+            [Some(0), Some(1)],
+        ),
+    ] {
+        for supported in 0..2 {
+            let candidates = ["alpha", "beta"];
+            let outcome = recorded_claims(
+                &script,
+                spec,
+                json!({"candidates":candidates, "document":candidates[supported]}),
+            )
+            .await;
+            assert_eq!(outcome.verdict, VerificationVerdict::Inconclusive);
+            assert_eq!(outcome.requirements.len(), 2);
+            for (i, id) in ids.iter().enumerate() {
+                let result = outcome
+                    .requirements
+                    .iter()
+                    .map(|r| &r.result)
+                    .find(|r| r.id.as_str() == *id && r.item_index == indexes[i])
+                    .expect("distinct claim identity");
+                assert_eq!(result.step.as_ref().map(TaskId::as_str), step);
+                assert!(result.rejected_citations.is_empty());
+                assert!(result.detail.is_none());
+                if i == supported {
+                    assert_eq!(result.outcome, RequirementOutcome::Passed);
+                    assert_eq!(json!(result.citations), json!([{"slot":"document"}]));
+                } else {
+                    assert_eq!(result.outcome, RequirementOutcome::Inconclusive);
+                    assert!(result.reason.contains("no accepted citation"), "{result:?}");
+                    assert!(result.citations.is_empty());
+                }
+            }
+        }
+    }
+}
+
+/// Validate the actual custom Verdict shape before submitting it to settlement.
+///
+/// # Panics
+/// Panics if the authored named format is invalid.
+///
+/// # Errors
+/// Returns the same terminal error as the Agent for a malformed response.
+fn authored_answer(check: &Value, answer: Value) -> Result<CheckOutput, BlockError> {
+    let format = serde_json::from_value(check["agent"]["prompt"]["response_format"].clone())
+        .expect("named verdict");
+    let schema = skald_spec::SharedSchema::new(Value::Object(
+        Verdict::response_format(&format).expect("declared schema"),
+    ));
+    let verdict =
+        crate::blocks::verdict_from(&skald_spec::PreparedSchemas::default(), &schema, answer)?;
+    Ok(CheckOutput {
+        verdict,
+        actual: None,
+        detail: None,
+        provenance: None,
+        consumed: BTreeSet::new(),
+    })
+}
+
+/// Only an accepted, opted-in inconclusive counts as an authored abstention.
+/// Custom data cannot assign server detail, even when it names that detail.
+///
+/// # Panics
+/// Panics on incorrect schema acceptance, settlement, or pass-rate accounting.
+#[tokio::test(start_paused = true)]
+async fn authored_abstention_is_applicable_and_server_owned() {
+    let mut check = citing_agent(true);
+    check["agent"]["prompt"]["response_format"] = json!({"kind":"verdict", "data":{
+        "type":"object", "required":["detail"], "additionalProperties":false,
+        "properties":{"detail":{"type":"string"}}
+    }});
+    let data = json!({"detail":"abstention"});
+    let citation = json!({"slot":"answer", "locator":{"json_pointer":"/text"}, "quote":"valid"});
+    let bad = json!({"slot":"answer", "locator":{"json_pointer":"/absent"}, "quote":"valid"});
+    let answer = |outcome: &str, citations: Value| {
+        json!({
+            "outcome":outcome, "reason":"cannot establish scope","citations":citations,"data":data
+        })
+    };
+    let empty = answer("inconclusive", json!([]));
+    let mut spoof = empty.clone();
+    spoof["detail"] = json!("abstention");
+    let mut malformed = empty.clone();
+    malformed["data"]["detail"] = json!(false);
+    for invalid in [spoof, malformed] {
+        assert!(matches!(
+            authored_answer(&check, invalid),
+            Err(BlockError::Terminal { .. })
+        ));
+    }
+    let inputs = json!({"answer":{"text":"valid"}});
+    for enabled in [false, true] {
+        if enabled {
+            check["allow_uncited_inconclusive"] = json!(true);
+        }
+        for (response, accepted, marked) in [
+            (answer("passed", json!([citation])), true, false),
+            (answer("inconclusive", json!([citation])), true, enabled),
+            (empty.clone(), enabled, enabled),
+            (answer("passed", json!([])), false, false),
+            (answer("failed", json!([])), false, false),
+            (answer("inconclusive", json!([citation, bad])), false, false),
+            (answer("inconclusive", json!([bad])), false, false),
+        ] {
+            let output = authored_answer(&check, response.clone()).expect("schema valid");
+            let script = Arc::new(Script {
+                checks: HashMap::from([("claim", Ok(output))]),
+                ..Script::default()
+            });
+            for threshold in [0.5, 0.51] {
+                let spec = verifier(json!({
+                    "inputs":{"answer":{"type":"json"}},
+                    "requirements":[
+                        {"id":"present","statement":"present","check":{"kind":"assert","path":"inputs.answer","operator":"is_not_null"}},
+                        {"id":"claim","statement":"claim","check":check}
+                    ],
+                    "decide":{"pass_rate":{"threshold":threshold}}
+                }));
+                let outcome = recorded_claims(&script, &spec, inputs.clone()).await;
+                let result = requirement(&outcome, "claim");
+                let passed = accepted && response["outcome"] == "passed";
+                assert_eq!(
+                    result.outcome,
+                    if passed {
+                        RequirementOutcome::Passed
+                    } else {
+                        RequirementOutcome::Inconclusive
+                    }
+                );
+                assert_eq!(
+                    outcome.verdict,
+                    if passed || threshold <= 0.5 {
+                        VerificationVerdict::Passed
+                    } else {
+                        VerificationVerdict::Inconclusive
+                    }
+                );
+                assert_eq!(
+                    json!(result.detail),
+                    if marked {
+                        json!("abstention")
+                    } else {
+                        Value::Null
+                    }
+                );
+                if accepted {
+                    assert_eq!(result.reason, response["reason"]);
+                    assert_eq!(json!(result.data), data);
+                    assert_eq!(json!(result.citations), response["citations"]);
+                    assert!(result.rejected_citations.is_empty());
+                } else {
+                    assert!(result.data.is_none() && result.citations.is_empty());
+                    assert_ne!(result.reason, response["reason"]);
+                    if response["citations"] == json!([]) {
+                        assert!(result.rejected_citations.is_empty());
+                        assert!(result.reason.contains("no accepted citation"));
+                    } else {
+                        assert_eq!(result.rejected_citations.len(), 1);
+                        assert_eq!(json!(result.rejected_citations[0].citation), bad);
+                        assert!(
+                            result.rejected_citations[0]
+                                .reason
+                                .contains("no such location")
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Only settlement sees the retained pull request. Keep the cited pointer and
+/// quote fixed while changing the original, then require a quote in passage mode.
+///
+/// # Panics
+/// Panics if a mismatched or missing highlight supports a passage judgment.
+#[tokio::test(start_paused = true)]
+async fn pull_request_passages_are_checked_against_the_settled_extraction() {
+    let mut check = citing_agent(true);
+    check["inputs"] = json!({"answer":"steps.extract.output"});
+    for passage in [false, true] {
+        if passage {
+            check["citation_precision"] = json!("passage");
+        }
+        let spec = verifier(json!({
+            "steps":[{"id":"extract","action":{"kind":"extract","extractor":"pull_request"}}],
+            "requirements":[{"id":"claim","statement":"review the change","check":check}]
+        }));
+        for (original, quote, accepted) in [
+            ("limit 500", Some("500"), true),
+            ("limit 501", Some("500"), false),
+            ("limit 500", None, !passage),
+        ] {
+            let citation = json!({"slot":PULL_REQUEST_SOURCE,"locator":{"json_pointer":"/pr/title"},"quote":quote});
+            let output = verdict(VerificationVerdict::Passed, json!([citation]));
+            let canonical = output.verdict.citations[0].clone();
+            let script = Arc::new(Script {
+                actions: HashMap::from([(
+                    "extract",
+                    Behavior::Attempts(vec![], json!({"pr":{"title":original}})),
+                )]),
+                checks: HashMap::from([("claim", Ok(output))]),
+                ..Script::default()
+            });
+            let outcome = run(
+                &engine(&script, InMemoryTraceSource::new(), 1),
+                &spec,
+                json!({}),
+            )
+            .await
+            .expect("review");
+            let result = requirement(&outcome, "claim");
+            if accepted {
+                assert_eq!(outcome.verdict, VerificationVerdict::Passed);
+                assert_eq!(result.citations, [canonical]);
+                assert!(result.rejected_citations.is_empty());
+            } else {
+                assert_eq!(outcome.verdict, VerificationVerdict::Inconclusive);
+                assert!(result.citations.is_empty() && result.detail.is_none());
+                assert_eq!(result.rejected_citations.len(), 1);
+                assert_eq!(result.rejected_citations[0].citation, canonical);
+                assert!(!result.rejected_citations[0].reason.is_empty());
+            }
+        }
+    }
+}
+
+/// Unreadable originals, missing input and provider failures never become
+/// authored abstentions, even with the waiver enabled.
+///
+/// # Panics
+/// Panics on a lost failure classification, synthetic judgment, or spurious dispatch.
+#[tokio::test(start_paused = true)]
+async fn abstention_never_masks_operational_failures() {
+    let mut check = citing_agent(true);
+    check["inputs"] = json!({"answer":"inputs.flaky"});
+    let input = json!({"flaky":{"text":"evidence"}});
+    for enabled in [false, true] {
+        if enabled {
+            check["allow_uncited_inconclusive"] = json!(true);
+            check["citation_precision"] = json!("passage");
+        }
+        let spec = verifier(json!({
+            "inputs":{"flaky":{"type":"json"}},
+            "requirements":[{"id":"claim","statement":"claim","check":check}]
+        }));
+        let supplied = verdict(
+            VerificationVerdict::Inconclusive,
+            json!([
+                {"slot":"flaky","locator":{"json_pointer":"/text"},"quote":"evidence"}
+            ]),
+        );
+        let script = Arc::new(Script {
+            checks: HashMap::from([("claim", Ok(supplied))]),
+            ..Script::default()
+        });
+        let hosted = engine(&script, InMemoryTraceSource::new(), 1)
+            .with_evidence(Arc::new(Pointers::default()));
+        let missing = run(&hosted, &spec, json!({})).await.expect("missing input");
+        assert!(script.calls().is_empty());
+        let unavailable = run(&hosted, &spec, input.clone())
+            .await
+            .expect("storage failure");
+        let provider = Arc::new(Script {
+            checks: HashMap::from([(
+                "claim",
+                Err(BlockError::Retryable {
+                    reason: "provider unavailable".to_owned(),
+                }),
+            )]),
+            ..Script::default()
+        });
+        let failed = run(
+            &engine(&provider, InMemoryTraceSource::new(), 1),
+            &spec,
+            input.clone(),
+        )
+        .await
+        .expect("provider failure");
+        for (outcome, reason) in [
+            (missing, "was not supplied"),
+            (unavailable, "storage unavailable"),
+            (failed, "provider unavailable"),
+        ] {
+            let result = requirement(&outcome, "claim");
+            assert_eq!(outcome.verdict, VerificationVerdict::Inconclusive);
+            assert_eq!(result.outcome, RequirementOutcome::Inconclusive);
+            assert!(result.reason.contains(reason), "{result:?}");
+            assert!(result.detail.is_none() && result.data.is_none());
+            assert!(result.citations.is_empty() && result.rejected_citations.is_empty());
+        }
+        let busy =
+            engine(&script, InMemoryTraceSource::new(), 1).with_evidence(Arc::new(Pointers {
+                busy: true,
+                ..Pointers::default()
+            }));
+        assert!(matches!(run(&busy, &spec, input.clone()).await,
+            Err(EngineError::Busy(reason)) if reason == "storage unavailable"));
+    }
 }
 
 /// Each supplied citation is classified on its own: a reachable, located one

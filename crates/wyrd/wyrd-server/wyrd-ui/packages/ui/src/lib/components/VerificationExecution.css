@@ -215,7 +215,7 @@
   color: var(--muted);
 }
 .wyrd-verification-execution-failure {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 .wyrd-verification-execution-field,
 .wyrd-verification-execution-judgment {

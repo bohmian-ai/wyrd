@@ -175,7 +175,7 @@ export function Pricing({ data, here, to }: { data: Data; here: (change: Record<
                   return (
                     <td key={f} className={NUM} data-testid={`price-${f}`}>
                       {!e ? (
-                        <span className="text-[var(--warn)]">Unknown</span>
+                        <span className="text-[var(--warn-text)]">Unknown</span>
                       ) : value === null ? (
                         <span className={MUTED} title="Not billed for this model">
                           —

@@ -1455,3 +1455,138 @@ before + p.read_text()",
         .now_or_never()
         .expect("native writer proceeds");
 }
+
+/// A serviced mounted read charges its parent-held reply graph to process
+/// memory across the resume lane wait, frees workspace access before waiting,
+/// releases its charge on delivery or cancellation independently of worker PID
+/// telemetry, and stops busy without resuming Python when process memory
+/// refuses the reply.
+///
+/// # Panics
+/// Panics when workspace access stays blocked after mount I/O, reply memory is
+/// uncharged or leaked on delivery or cancellation, refusal resumes Python, or
+/// recovery fails after releasing holds.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn mounted_reply_memory_follows_resume_and_cancellation() {
+    use std::future::Future as _;
+    use std::task::Poll;
+
+    use futures_util::FutureExt as _;
+    use monty_types::{MontyObject, unstable};
+    use wyrd_runtime::resources::Workload;
+
+    let limits = HostedLimits {
+        monty_min_workers: 0,
+        ..HostedLimits::default()
+    };
+    let scratch_dir = tempfile::tempdir().expect("scratch dir");
+    let process = ProcessResources::new(NonZeroUsize::MIN, 16 << 30, 16 << 30);
+    let memory = process.memory().clone();
+    let lanes = process.workloads().lanes().clone();
+    let sandbox = Sandbox::start(worker(), limits, &process)
+        .await
+        .expect("pool starts");
+    assert_eq!(sandbox.runnable_turns(), 1);
+
+    let payload: Vec<u8> = (0u8..251).cycle().take(64 * 1024).collect();
+    let expected_value = MontyObject::bytes(payload.clone());
+    let expected_reply = u64::try_from(unstable::graph_parts(&expected_value).0.decoded_size())
+        .expect("reply footprint fits in u64");
+    let workspace = Arc::new(
+        Workspace::materialize(
+            vec![Staged {
+                path: "/inputs/blob.bin".to_owned(),
+                bytes: payload,
+                format: None,
+                sources: std::collections::BTreeSet::new(),
+            }],
+            limits,
+            ScratchRoot {
+                dir: scratch_dir.path().to_owned(),
+                ledger: process.scratch().clone(),
+            },
+        )
+        .expect("workspace"),
+    );
+
+    let non_worker_bytes = || loop {
+        let before = sandbox.worker_bytes();
+        let used = memory.used();
+        let after = sandbox.worker_bytes();
+        if before == after {
+            return used
+                .checked_sub(after)
+                .expect("process memory includes worker bytes");
+        }
+    };
+
+    let envelopes = Envelopes::default();
+    let read_code = "from pathlib import Path\nPath('/inputs/blob.bin').read_bytes()";
+    let retained = u64::try_from(read_code.len()).expect("code length fits in u64");
+    let blocker =
+        process
+            .workloads()
+            .begin(Workload::Verification, Some(DataTenantId::new_v7()), None);
+
+    let execute = |code: &str| {
+        Box::pin(sandbox.exec(
+            DataTenantId::new_v7(),
+            code.to_owned(),
+            Vec::new(),
+            workspace.mounts().expect("mounts"),
+            far(),
+            Some(&workspace),
+            None,
+            &envelopes,
+        ))
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        for cancel in [false, true] {
+            let (entered, release) = park_mount(&sandbox);
+            let mut exec = execute(read_code);
+            tokio::select! {
+                ended = &mut exec => panic!("read ended before mount entry: {ended:?}"),
+                ready = entered => ready.expect("mount worker entered"),
+            }
+            let lane = lanes.acquire(blocker.context()).now_or_never().expect("CPU free during mount IO");
+            release.send(()).expect("release mount worker");
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(ended) = exec.as_mut().poll(cx) {
+                    panic!("read ended while CPU lane held: {ended:?}");
+                }
+                if lanes.waiting() == 1 { Poll::Ready(()) } else { Poll::Pending }
+            }).await;
+            assert!(workspace.writer().now_or_never().is_some(), "mount access returned before resume");
+            assert_eq!(non_worker_bytes(), retained + expected_reply);
+            if cancel {
+                drop(exec);
+                assert_eq!(lanes.waiting(), 0);
+                drop(lane);
+            } else {
+                drop(lane);
+                assert_eq!(exec.await.expect("read succeeds").0, expected_value);
+            }
+            assert_eq!(non_worker_bytes(), 0, "input and reply charges released");
+        }
+
+        // Leave less than the reply after admission. Python must not be
+        // able to catch a process refusal or execute another statement.
+        let (entered, release) = park_mount(&sandbox);
+        let mut refused = execute("from pathlib import Path\ntry:\n    Path('/inputs/blob.bin').read_bytes()\nexcept Exception:\n    pass\nPath('/work/after_refusal.txt').write_text('continued')");
+        tokio::select! {
+            ended = &mut refused => panic!("read ended before mount entry: {ended:?}"),
+            ready = entered => ready.expect("mount worker entered"),
+        }
+        let hold = memory.try_charge(memory.available() - 1).expect("reserve remaining capacity");
+        release.send(()).expect("release mount worker");
+        let outcome = refused.await;
+        assert!(matches!(&outcome, Err(BlockError::Busy { reason }) if reason.contains("mounted Python result")), "{outcome:?}");
+        assert!(!workspace.work_dir().join("after_refusal.txt").exists());
+        assert_eq!(non_worker_bytes(), hold.bytes());
+        drop(hold);
+        assert_eq!(execute(read_code).await.expect("recovered read").0, expected_value);
+        assert_eq!(lanes.waiting(),0);
+        assert_eq!(non_worker_bytes(),0);
+    }).await.expect("mount service, cancellation and retry settle");
+}

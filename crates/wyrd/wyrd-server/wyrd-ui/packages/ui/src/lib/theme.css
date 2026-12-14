@@ -3,8 +3,9 @@
  * Regenerate with `node brand/gen-theme.mjs` from crates/wyrd/wyrd-server/wyrd-ui. */
 
 :root {
-  --font-sans: "Inter", system-ui, sans-serif;
+  --font-sans: "DM Sans", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --font-wordmark: "Caprasimo", "DM Sans", serif;
 }
 
 [data-mode="light"] {
@@ -15,38 +16,45 @@
   --surface-hover: #e9ecf2;
 
   /* ink */
-  --text: #101014;
-  --muted: #62626d;
+  --text: #1d1830;
+  --muted: #5e5769;
   --border: #d9dde5;
   --border-soft: #e8ebf0;
 
   /* declare */
-  --declare: #4d5ef0;
-  --declare-soft: #eceefe;
+  --declare: #2f5fc8;
+  --declare-fill: #2f5fc8;
+  --declare-soft: #e4e7f3;
   --declare-ink: #ffffff;
 
   /* observe */
-  --observe: #c5f23b;
-  --observe-soft: #f3fce0;
+  --observe: #b4d335;
+  --observe-soft: #eef0cf;
+  --observe-text: #4a6b00;
 
   /* evidence */
-  --evidence: #c5f23b;
-  --evidence-ink: #0b0c12;
+  --evidence: #b4d335;
+  --evidence-ink: #1d1830;
 
   /* status */
   --ok: #3dbe5a;
-  --warn: #f0a13c;
-  --danger: #e2484d;
+  --warn: #f08a24;
+  --danger: #e0402f;
   --danger-soft: #fbe9ea;
+  --ok-soft: #e9f9ed;
+  --warn-soft: #fef5e7;
+  --ok-text: #1f6b35;
+  --warn-text: #9a4d06;
+  --danger-text: #b3291b;
 
   /* code */
   --code-bg: #ffffff;
-  --code-text: #101014;
-  --code-muted: #62626d;
-  --code-keyword: #4452cf;
+  --code-text: #1d1830;
+  --code-muted: #5e5769;
+  --code-keyword: #2f5fc8;
   --code-string: #5c6f21;
   --code-number: #a84b06;
-  --code-hit: #eceefe;
+  --code-hit: #e4e7f3;
 
   /* severity */
   --sev-critical: #b91c1c;
@@ -56,17 +64,17 @@
 
   /* observe-canvas */
   --nav-surface: #eef0f4;
-  --selected-border: #4d5ef0;
-  --level-info: #4d5ef0;
-  --series-3: #7a8cff;
-  --series-4: #4d5ef0;
+  --selected-border: #2f5fc8;
+  --level-info: #2f5fc8;
+  --series-3: #7a55c7;
+  --series-4: #56399a;
   --series-5: #8fae2a;
 
   /* type */
   --weight-strong: 700;
 
   /* geometry */
-  --r: 4px;
+  --r: 2px;
 
   /* native controls */
   color-scheme: light;
@@ -86,52 +94,59 @@
   --border-soft: #212536;
 
   /* declare */
-  --declare: #7a8cff;
+  --declare: #7c9cf0;
+  --declare-fill: #2f5fc8;
   --declare-soft: #1a2040;
-  --declare-ink: #0b0c12;
+  --declare-ink: #ffffff;
 
   /* observe */
-  --observe: #c5f23b;
+  --observe: #b4d335;
   --observe-soft: #394523;
+  --observe-text: #b4d335;
 
   /* evidence */
-  --evidence: #c5f23b;
-  --evidence-ink: #0b0c12;
+  --evidence: #b4d335;
+  --evidence-ink: #1d1830;
 
   /* status */
   --ok: #3dbe5a;
-  --warn: #f0a13c;
-  --danger: #e2484d;
+  --warn: #f08a24;
+  --danger: #e0402f;
   --danger-soft: #2b1a22;
+  --ok-soft: #152b1d;
+  --warn-soft: #2e2313;
+  --ok-text: #3dbe5a;
+  --warn-text: #f08a24;
+  --danger-text: #f0675a;
 
   /* code */
   --code-bg: #12141c;
   --code-text: #edf0f7;
   --code-muted: #8f92a5;
-  --code-keyword: #7a8cff;
-  --code-string: #c5f23b;
-  --code-number: #f0a13c;
+  --code-keyword: #7c9cf0;
+  --code-string: #b4d335;
+  --code-number: #f08a24;
   --code-hit: #21253c;
 
   /* severity */
   --sev-critical: #f87171;
   --sev-high: #fb923c;
-  --sev-medium: #facc15;
+  --sev-medium: #f2c230;
   --sev-low: #94a3b8;
 
   /* observe-canvas */
   --nav-surface: #0e1017;
   --selected-border: #3a4170;
   --level-info: #3a4170;
-  --series-3: #4d5ef0;
-  --series-4: #a9b4ff;
+  --series-3: #7a55c7;
+  --series-4: #a58be6;
   --series-5: #8fae2a;
 
   /* type */
   --weight-strong: 600;
 
   /* geometry */
-  --r: 4px;
+  --r: 2px;
 
   /* native controls */
   color-scheme: dark;

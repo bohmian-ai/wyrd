@@ -71,8 +71,8 @@
   cursor: pointer;
 }
 .wyrd-finding-feedback-primary {
-  border-color: var(--declare);
-  background: var(--declare);
+  border-color: var(--declare-fill);
+  background: var(--declare-fill);
   color: var(--declare-ink);
 }
 .wyrd-finding-feedback-link {
@@ -89,7 +89,7 @@
   opacity: 0.6;
 }
 .wyrd-finding-feedback-error {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 .wyrd-finding-feedback-note,
 .wyrd-finding-feedback-prose {

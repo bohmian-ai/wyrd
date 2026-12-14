@@ -20,7 +20,7 @@ const TOKENS = ['input_tokens', 'output_tokens', 'cache_read_input_tokens'] as c
 const seconds = (value: number) => fmtSeconds(value);
 const compact = (value: number) => fmtCompact(value);
 /** A cost that is not known, which is never shown as zero. */
-const UNKNOWN = 'text-[var(--warn)]';
+const UNKNOWN = 'text-[var(--warn-text)]';
 
 /** One Overview read that was refused or failed: no figure is shown rather than a wrong one. */
 function Failed({ problem, what, testid }: { problem: { code: string; status?: number } | null; what: string; testid: string }) {
@@ -297,7 +297,7 @@ export function Overview({ data, here, to }: { data: Data; here: (change: Record
             {
               label: 'Rows lost',
               value: (
-                <span data-testid="recording-dropped" className={r.dropped > 0 ? 'text-[var(--danger)]' : undefined}>
+                <span data-testid="recording-dropped" className={r.dropped > 0 ? 'text-[var(--danger-text)]' : undefined}>
                   {fmtInt(r.dropped)} · last {at(r.last_dropped_at)}
                   {r.last_drop_reason && (
                     <>

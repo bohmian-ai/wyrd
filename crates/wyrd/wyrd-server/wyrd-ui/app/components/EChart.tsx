@@ -33,7 +33,8 @@ export function EChart({ option, height = 56, className = '', themeMode, onRange
     let ro: ResizeObserver | undefined;
     void import('echarts').then((echarts) => {
       if (disposed || !ref.current) return;
-      const chart = echarts.init(ref.current, undefined, { renderer: 'canvas' });
+      const fontFamily = getComputedStyle(ref.current).fontFamily;
+      const chart = echarts.init(ref.current, { textStyle: { fontFamily } }, { renderer: 'canvas' });
       instanceRef.current = chart;
       chart.on('brushEnd', (event) => {
         const range = (event as { areas?: { coordRange?: number[] }[] }).areas?.[0]?.coordRange;

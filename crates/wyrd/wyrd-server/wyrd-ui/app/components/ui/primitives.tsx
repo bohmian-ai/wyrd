@@ -13,7 +13,7 @@ export function cn(...inputs: (string | undefined | null | false)[]) {
 }
 
 const FOCUS = 'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--declare)]';
-const EYEBROW = 'm-0 font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]';
+const EYEBROW = 'm-0 text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]';
 
 type BadgeTone = 'neutral' | 'declare' | 'observe' | 'ok' | 'warn' | 'danger';
 export function Badge({
@@ -28,13 +28,13 @@ export function Badge({
   return (
     <span
       className={cn(
-        'inline-flex items-center gap-1 rounded-[2px] border px-1.5 py-0.5 font-mono text-[11px] font-medium whitespace-nowrap',
+        'inline-flex items-center gap-1 rounded-[2px] border px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap',
         tone === 'neutral' && 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--muted)]',
         tone === 'declare' && 'border-[var(--declare)]/40 bg-[var(--declare-soft)] text-[var(--declare)]',
         tone === 'observe' && 'border-[var(--observe)]/40 bg-[var(--observe-soft)] text-[var(--observe-text)]',
-        tone === 'ok' && 'border-[var(--ok)]/40 bg-[var(--ok-soft)] text-[var(--ok)]',
-        tone === 'warn' && 'border-[var(--warn)]/40 bg-[var(--warn-soft)] text-[var(--warn)]',
-        tone === 'danger' && 'border-[var(--danger)]/40 bg-[var(--danger-soft)] text-[var(--danger)]',
+        tone === 'ok' && 'border-[var(--ok)]/40 bg-[var(--ok-soft)] text-[var(--ok-text)]',
+        tone === 'warn' && 'border-[var(--warn)]/40 bg-[var(--warn-soft)] text-[var(--warn-text)]',
+        tone === 'danger' && 'border-[var(--danger)]/40 bg-[var(--danger-soft)] text-[var(--danger-text)]',
         className
       )}
     >
@@ -60,9 +60,9 @@ export function Button({
         size === 'sm' && 'h-8 px-3 text-[13px]',
         size === 'md' && 'h-9 px-3.5 text-[13.5px]',
         variant === 'default' && 'border-[var(--border)] bg-[var(--surface)] text-[var(--text)] hover:bg-[var(--surface-hover)]',
-        variant === 'primary' && 'border-transparent bg-[var(--declare)] text-[var(--declare-ink)] hover:opacity-90 font-semibold',
+        variant === 'primary' && 'border-transparent bg-[var(--declare-fill)] text-[var(--declare-ink)] hover:opacity-90 font-semibold',
         variant === 'ghost' && 'border-transparent bg-transparent text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]',
-        variant === 'danger' && 'border-[var(--danger)]/40 bg-[var(--danger-soft)] text-[var(--danger)] hover:border-[var(--danger)]',
+        variant === 'danger' && 'border-[var(--danger)]/40 bg-[var(--danger-soft)] text-[var(--danger-text)] hover:border-[var(--danger)]',
         className
       )}
     />
@@ -72,9 +72,9 @@ export function Button({
 export function WyrdLogo({ size = 22 }: { size?: number }) {
   return (
     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width={size} height={size} role="img" aria-label="Wyrd">
-      <path d="M42 92 L30 92 L6 8 L22 8 Z" fill="#7a8cff" stroke="#0b0c12" strokeWidth="2" />
-      <path d="M58 92 L70 92 L94 8 L78 8 Z" fill="#7a8cff" stroke="#0b0c12" strokeWidth="2" />
-      <path d="M44 8 h12 v84 h-12 z" fill="#c5f23b" stroke="#0b0c12" strokeWidth="2" />
+      <path d="M42 92 L30 92 L6 8 L22 8 Z" className="fill-[var(--declare-fill)] stroke-[var(--evidence-ink)]" strokeWidth="2" />
+      <path d="M58 92 L70 92 L94 8 L78 8 Z" className="fill-[var(--declare-fill)] stroke-[var(--evidence-ink)]" strokeWidth="2" />
+      <path d="M44 8 h12 v84 h-12 z" className="fill-[var(--evidence)] stroke-[var(--evidence-ink)]" strokeWidth="2" />
     </svg>
   );
 }
@@ -138,7 +138,7 @@ export function Section({
   );
 }
 
-/** Compact KPI tile: mono label, tabular headline value, optional detail line. */
+/** Compact KPI tile: eyebrow label, tabular headline value, optional detail line. */
 export function MetricCard({
   label,
   value,
@@ -158,14 +158,14 @@ export function MetricCard({
       <p
         className={cn(
           'm-0 mt-1 text-[22px] font-semibold tracking-[-0.02em] tabular-nums text-[var(--text)]',
-          tone === 'ok' && 'text-[var(--ok)]',
-          tone === 'warn' && 'text-[var(--warn)]',
-          tone === 'danger' && 'text-[var(--danger)]'
+          tone === 'ok' && 'text-[var(--ok-text)]',
+          tone === 'warn' && 'text-[var(--warn-text)]',
+          tone === 'danger' && 'text-[var(--danger-text)]'
         )}
       >
         {value}
       </p>
-      {detail && <p className="m-0 mt-0.5 font-mono text-[11.5px] text-[var(--muted)]">{detail}</p>}
+      {detail && <p className="m-0 mt-0.5 text-[11.5px] text-[var(--muted)]">{detail}</p>}
     </div>
   );
 }
@@ -232,9 +232,9 @@ export function EmptyState({
 
 const NOTICE = {
   info: { Icon: Info, box: 'border-[var(--declare)]/40 bg-[var(--declare-soft)]', ink: 'text-[var(--declare)]' },
-  ok: { Icon: CircleCheck, box: 'border-[var(--ok)]/40 bg-[var(--ok-soft)]', ink: 'text-[var(--ok)]' },
-  warn: { Icon: TriangleAlert, box: 'border-[var(--warn)]/40 bg-[var(--warn-soft)]', ink: 'text-[var(--warn)]' },
-  danger: { Icon: CircleX, box: 'border-[var(--danger)]/40 bg-[var(--danger-soft)]', ink: 'text-[var(--danger)]' },
+  ok: { Icon: CircleCheck, box: 'border-[var(--ok)]/40 bg-[var(--ok-soft)]', ink: 'text-[var(--ok-text)]' },
+  warn: { Icon: TriangleAlert, box: 'border-[var(--warn)]/40 bg-[var(--warn-soft)]', ink: 'text-[var(--warn-text)]' },
+  danger: { Icon: CircleX, box: 'border-[var(--danger)]/40 bg-[var(--danger-soft)]', ink: 'text-[var(--danger-text)]' },
 } as const;
 
 /**
@@ -321,7 +321,7 @@ export function Field({
       <label htmlFor={id} className="text-[12.5px] font-medium text-[var(--text)]">
         {label}
         {required && (
-          <span className="ml-0.5 text-[var(--danger)]" aria-hidden="true">
+          <span className="ml-0.5 text-[var(--danger-text)]" aria-hidden="true">
             *
           </span>
         )}
@@ -333,7 +333,7 @@ export function Field({
         </p>
       )}
       {error && (
-        <p id={errorId} role="alert" className="m-0 text-[12px] text-[var(--danger)]">
+        <p id={errorId} role="alert" className="m-0 text-[12px] text-[var(--danger-text)]">
           {error}
         </p>
       )}
@@ -452,7 +452,7 @@ function Overlay({ open, onOpenChange, title, subtitle, footer, className, child
             <div className="min-w-0">
               <Dialog.Title className="m-0 text-[15px] font-semibold text-[var(--text)]">{title}</Dialog.Title>
               {subtitle && (
-                <Dialog.Description className="m-0 mt-1 font-mono text-[12px] text-[var(--muted)] [overflow-wrap:anywhere]">
+                <Dialog.Description className="m-0 mt-1 text-[12px] text-[var(--muted)] [overflow-wrap:anywhere]">
                   {subtitle}
                 </Dialog.Description>
               )}

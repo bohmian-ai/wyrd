@@ -2,12 +2,12 @@
  * Every registered Card version, one row each in registration order, with the
  * filters cards.list takes. Filters and paging are host actions, so the host
  * owns the applied state (its URL) and a reload or Back restores it. A row's
- * name opens its exact version; where the host routes them, rows and the next
- * page are real links.
+ * name, or a click anywhere else on the row, opens its exact version; where
+ * the host routes them, names and the next page are real links.
  */
 import { useEffect, useRef } from 'react';
 import { inventoryFilter, type CardInventoryProps } from 'wyrd-ai-ui/cards';
-import type { ActionProps, ActionState, IntentLink } from 'wyrd-ai-ui/contract';
+import type { ActionIntent, ActionProps, ActionState, IntentLink } from 'wyrd-ai-ui/contract';
 import { fmtAgo, fmtCardRef, fmtInstant, fmtShortId, parseInstant } from 'wyrd-ai-ui/format';
 import { CARD_KINDS, CARD_STATUSES, type CardInventoryInput } from 'wyrd-ai-ui/schemas';
 import { ActionNotice, BODY, CONTROL, DataTable, IntentNav, LINK, MONO, TD } from '~/components/repositories/parts';
@@ -29,6 +29,8 @@ export function CardInventory({ input, result, actions = {}, onaction, link }: C
   const asked = [input.kind, input.status && capital(input.status), input.include_prerelease ? 'Prerelease' : undefined].filter(Boolean).join(' · ');
   const expression = inventoryFilter(input.query);
   const problem = result.state === 'denied' || result.state === 'error' ? result.problem : undefined;
+  /** The applied kind is the URL's, which the tenant rail also reads: the Experiment-filtered inventory is Experiments. */
+  const experiments = input.kind === 'Experiment';
 
   /** Apply `change` over the current filters; unset values leave the request. */
   function filter(change: Partial<Omit<CardInventoryInput, 'cursor'>>) {
@@ -51,7 +53,7 @@ export function CardInventory({ input, result, actions = {}, onaction, link }: C
 
   return (
     <>
-      <PageHeader title="Cards" description="Every registered Card version, one row per version in registration order." />
+      <PageHeader title={experiments ? 'Experiments' : 'Cards'} description={`Every registered ${experiments ? 'Experiment' : 'Card'} version, one row per version in registration order.`} />
       <div className={BODY}>
         <ActionNotice state={filterState ?? actions['card.open'] ?? actions['cards.more']} />
         <Section padded={false} aria-label="Cards">
@@ -108,7 +110,7 @@ export function CardInventory({ input, result, actions = {}, onaction, link }: C
               Prerelease
             </Button>
             {data && (
-              <span className="ml-auto font-mono text-[12px] text-[var(--muted)]" aria-live="polite">
+              <span className="ml-auto text-[12px] text-[var(--muted)]" aria-live="polite">
                 {data.items.length} shown
               </span>
             )}
@@ -119,20 +121,27 @@ export function CardInventory({ input, result, actions = {}, onaction, link }: C
               <DataTable label="Card versions" columns={['Kind', 'Name', 'Version', 'Status', 'UID', 'Updated']} right={['Updated']}>
                 {data.items.map((item) => {
                   const at = parseInstant(item.updated_at);
+                  const open: ActionIntent = { name: 'card.open', input: { card_ref: { kind: item.kind, name: item.name, version: item.version, uid: item.card_uid } } };
                   return (
-                    <tr key={item.card_uid} className="hover:bg-[var(--surface-hover)]">
+                    <tr
+                      key={item.card_uid}
+                      className={cn('hover:bg-[var(--surface-hover)]', onaction && 'cursor-pointer')}
+                      onClick={(event) => {
+                        // The name link is the keyboard and accessible way in; a click elsewhere on the row opens the same Card, but never steals a nested control's click or a text selection.
+                        if ((event.target as HTMLElement).closest('a, button, input, select, textarea, label') || window.getSelection()?.toString()) return;
+                        onaction?.(open);
+                      }}
+                    >
                       <td className={TD}>
                         <Badge>{item.kind}</Badge>
                       </td>
                       <td className={TD}>
-                        <IntentNav
-                          intent={{ name: 'card.open', input: { card_ref: { kind: item.kind, name: item.name, version: item.version, uid: item.card_uid } } }}
-                          link={link}
-                          onaction={onaction}
-                          className={cn(LINK, MONO)}
-                          title={`Open ${fmtCardRef(item)}`}
-                        >
+                        <IntentNav intent={open} link={link} onaction={onaction} className={LINK} title={`Open ${fmtCardRef(item)}`}>
                           {item.name}
+                          <span className="sr-only">
+                            {' '}
+                            {item.kind} version {item.version}
+                          </span>
                         </IntentNav>
                       </td>
                       <td className={cn(TD, MONO)}>{item.version}</td>
@@ -142,7 +151,7 @@ export function CardInventory({ input, result, actions = {}, onaction, link }: C
                       <td className={cn(TD, MONO, MUTED, 'whitespace-nowrap')} title={item.card_uid}>
                         {fmtShortId(item.card_uid)} <Copy text={item.card_uid} label={`Copy uid ${item.card_uid}`} />
                       </td>
-                      <td className={cn(TD, MONO, MUTED, 'text-right whitespace-nowrap')}>
+                      <td className={cn(TD, MUTED, 'text-right whitespace-nowrap')}>
                         <time dateTime={item.updated_at} title={fmtInstant(at)}>
                           {fmtAgo(at)}
                         </time>

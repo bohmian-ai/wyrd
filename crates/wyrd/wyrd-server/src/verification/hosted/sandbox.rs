@@ -430,8 +430,9 @@ impl Sandbox {
     /// # Errors
     /// Returns [`BlockError::Busy`] when the sandbox is shutting down, process
     /// pressure or stale telemetry outlasts the deadline, process memory
-    /// cannot hold the retained inputs, no worker starts in time, or pressure
-    /// cancels the operation, [`BlockError::Retryable`] when the pool fails,
+    /// cannot hold the retained inputs or a serviced mount reply, no worker
+    /// starts in time, or pressure cancels the operation,
+    /// [`BlockError::Retryable`] when the pool fails,
     /// and [`BlockError::Terminal`] for a Python error (including memory
     /// exhaustion), a crashed or killed worker, or a timeout while running.
     ///
@@ -634,11 +635,26 @@ impl Sandbox {
                                             return Ok(None);
                                         }
                                     };
+                                    let mut reply_charge = held.sibling();
+                                    if serviced_reply_bytes(&reply)
+                                        .and_then(|bytes| reply_charge.try_grow(bytes).ok())
+                                        .is_none()
+                                    {
+                                        drop(reply);
+                                        stopped = Some(busy(
+                                            "process memory cannot hold the mounted Python result now"
+                                                .to_owned(),
+                                        ));
+                                        return Ok(None);
+                                    }
                                     run_turn(
                                         self.workloads.lanes(),
                                         context,
                                         envelopes,
-                                        Box::pin(checkout.resume_serviced(reply, &mut on_print)),
+                                        Box::pin(async {
+                                            let _reply_charge = reply_charge;
+                                            checkout.resume_serviced(reply, &mut on_print).await
+                                        }),
                                         &mut calls,
                                         &mut answered,
                                     )
@@ -1091,6 +1107,20 @@ fn refused(reason: &'static str, waited: Instant, message: &str) -> BlockError {
             .record(waited.elapsed().as_secs_f64());
     }
     busy(message.to_owned())
+}
+
+/// Parent-held bytes of one serviced OS-call `reply` waiting for Python
+/// resumption, or `None` when its byte count cannot be represented in [`u64`].
+fn serviced_reply_bytes(reply: &ResumeValue) -> Option<u64> {
+    let bytes = match reply {
+        ResumeValue::Return(value) => unstable::graph_parts(value).0.decoded_size(),
+        ResumeValue::Error(error) => error.message().map_or(0, str::len),
+        ResumeValue::NotHandled
+        | ResumeValue::Future
+        | ResumeValue::NotFound
+        | ResumeValue::ModuleFile(_) => 0,
+    };
+    u64::try_from(bytes).ok()
 }
 
 /// Workspace access moved into one Monty blocking mount job until host

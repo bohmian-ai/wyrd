@@ -42,7 +42,7 @@
   padding: 2px 8px;
   background: var(--declare-soft);
   color: color-mix(in srgb, var(--declare) 45%, var(--text));
-  font: 11px var(--font-mono);
+  font-size: 11px;
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
@@ -125,7 +125,7 @@
 }
 .wyrd-card-header-problem {
   margin: 0;
-  color: var(--warn);
+  color: var(--warn-text);
 }
 .wyrd-card-header-icon {
   border: 0;

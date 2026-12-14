@@ -439,7 +439,7 @@ function Board({ mode, onopen }: { mode: 'light' | 'dark'; onopen: () => void })
               </span>
             ))}
           </p>
-          {checkpoint.note && <p className="m-0 text-[12px] text-[var(--warn)]">{checkpoint.note}</p>}
+          {checkpoint.note && <p className="m-0 text-[12px] text-[var(--warn-text)]">{checkpoint.note}</p>}
           <div className="grid items-start gap-4 [grid-template-columns:repeat(auto-fill,minmax(min(100%,260px),1fr))]">
             {checkpoint.cases.map((each) => (
               <figure

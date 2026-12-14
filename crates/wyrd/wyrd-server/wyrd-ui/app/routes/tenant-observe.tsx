@@ -554,7 +554,7 @@ export default function TenantObserve() {
         </div>
 
         {actionData?.problem && (
-          <p className="m-0 font-mono text-[12px] text-[var(--danger)]" role="alert">
+          <p className="m-0 font-mono text-[12px] text-[var(--danger-text)]" role="alert">
             Not applied: {actionData.problem.detail ?? actionData.problem.title} ({actionData.problem.code})
           </p>
         )}
@@ -586,12 +586,12 @@ export default function TenantObserve() {
           </p>
         )}
         {boardProblems.map((issue, i) => (
-          <p key={i} role="alert" className="m-0 rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-3 font-mono text-[12px] text-[var(--danger)]">
+          <p key={i} role="alert" className="m-0 rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-3 font-mono text-[12px] text-[var(--danger-text)]">
             {issue.title}: {issue.detail}
           </p>
         ))}
         {data.problem ? (
-          <div className="rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-4 font-mono text-[12px] text-[var(--danger)]">
+          <div className="rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-4 font-mono text-[12px] text-[var(--danger-text)]">
             {data.problem.title}: {data.problem.detail}
           </div>
         ) : current.signal === 'metrics' && data.range ? (
@@ -820,7 +820,7 @@ export default function TenantObserve() {
               {totals && (
                 <span className="text-[var(--muted)]">
                   ≈{fmtNumber(totals.traces)} traces ·{' '}
-                  <span className={totals.errorShare > 0 ? 'text-[var(--danger)]' : ''}>
+                  <span className={totals.errorShare > 0 ? 'text-[var(--danger-text)]' : ''}>
                     {fmtNumber(totals.errorShare)}% error
                   </span>{' '}
                   · p95 {fmtDuration(totals.p95)}
@@ -902,7 +902,7 @@ export default function TenantObserve() {
           </header>
           <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
             {'code' in data.record ? (
-              <p className="m-0 font-mono text-[12px] text-[var(--danger)]">{data.record.title}</p>
+              <p className="m-0 font-mono text-[12px] text-[var(--danger-text)]">{data.record.title}</p>
             ) : (
               <LiveRecordDetail record={data.record} onFilterAction={handleDetailAction} />
             )}
@@ -954,7 +954,7 @@ export default function TenantObserve() {
               onFilterAction={handleDetailAction}
             />
           ) : data.waterfall ? (
-            <p className="m-0 px-4 py-6 font-mono text-[12px] text-[var(--danger)]">{data.waterfall.title}</p>
+            <p className="m-0 px-4 py-6 font-mono text-[12px] text-[var(--danger-text)]">{data.waterfall.title}</p>
           ) : null}
         </section>
       )}

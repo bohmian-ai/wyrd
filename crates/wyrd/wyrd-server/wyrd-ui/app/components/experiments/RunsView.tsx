@@ -1,65 +1,85 @@
 /**
- * Experiment scope: one server page of the Experiment's Runs, in the owner's
- * order under its filter, the selected Run's summary, and the comparison of
- * up to two other Runs with it. A row click or Enter/Space on a focused row
- * selects it; the comparison checkbox and the row's links keep their own
- * actions. Nothing is sorted or filtered here: the status filter, sort and
- * page are URL state the Run owner applies.
+ * The Experiment's Run table: one server page of Runs in the owner's order
+ * under its status filter, full width. A row click, or Enter or Space on a
+ * focused row, opens that Run's own page; the row's checkbox only selects it
+ * for comparison, and two or three selected Runs open one comparison page.
+ * Status, sort and page are URL state the Run owner applies; the search box
+ * narrows only the Runs already on this page, and says so.
  */
-import type { KeyboardEvent, MouseEvent } from 'react';
+import { useState, type KeyboardEvent, type MouseEvent } from 'react';
 import type { CardTypes } from 'wyrd-ai';
 import type { TrackingPage } from 'wyrd-ai-ui/contract';
-import { cardLabel, parameterText } from 'wyrd-ai-ui/loaders';
-import { parameterRows } from '~/lib/experiment-host';
-import { LineChart } from './LineChart';
-import { historySeries, historySummary, runName, useMetricHistories, type MetricCache } from './metrics';
-import { duration, Loading, MoveLink, ProblemState, Ref, Status, utc } from './parts';
-import type { ReadState, RunContext, ViewProps } from './types';
+import { fmtShortId } from 'wyrd-ai-ui/format';
+import { parameterText } from 'wyrd-ai-ui/loaders';
+import { MAX_COMPARED, MIN_COMPARED, RUN_STATUSES, parseSort, writeSort } from '~/lib/experiment-host';
+import { runName } from './metrics';
+import { duration, Loading, MoveLink, Num, ProblemState, Status, utc } from './parts';
+import type { Navigation, ReadState, ExperimentUrlState } from './types';
 
-export interface RunsViewProps extends ViewProps {
+export interface RunsViewProps extends Navigation {
+  readonly state: ExperimentUrlState;
   readonly page: ReadState<TrackingPage<CardTypes.RunSummary>>;
-  /** The selected and compared Runs once their records are loaded. */
-  readonly context?: RunContext<CardTypes.RunRecord>;
-  readonly selectedId?: string;
-  /** The workspace's loaded metric histories, shared with the Metrics view. */
-  readonly metrics: MetricCache;
+  /** The Runs selected for comparison, on this page or another. */
+  readonly selected: readonly string[];
+  readonly onSelect: (ids: readonly string[]) => void;
+  readonly onRefresh: () => void;
 }
 
-const STATUSES: readonly CardTypes.RunStatus[] = ['running', 'finished', 'failed', 'killed'];
-const ORDERS = [
-  ['desc:started_at', 'Newest start first'],
-  ['asc:started_at', 'Oldest start first'],
-  ['desc:ended_at', 'Latest end first'],
-  ['asc:ended_at', 'Earliest end first'],
-] as const;
-
-/** The largest recorded step among a Run's latest metrics. */
-const lastStep = (metrics: readonly CardTypes.MetricPoint[]) => (metrics.length ? Math.max(...metrics.map((m) => m.step)) : undefined);
 const sorted = (values: Iterable<string>) => [...new Set(values)].sort();
 /** The metric names a set of Runs recorded, in name order. */
 export const metricNames = (runs: readonly { metrics: readonly CardTypes.MetricPoint[] }[]) => sorted(runs.flatMap((run) => run.metrics.map((m) => m.name)));
 
-function elapsed(run: CardTypes.RunSummary): string {
+/** A Run's wall time from server start to end, or `—` while it runs. */
+export function elapsed(run: CardTypes.RunSummary): string {
   return run.ended_at ? duration((Date.parse(run.ended_at) - Date.parse(run.started_at)) / 1000) : '—';
 }
 
+/** The largest recorded step among a Run's latest metrics. */
+export const lastStep = (run: CardTypes.RunSummary) => (run.metrics.length ? Math.max(...run.metrics.map((m) => m.step)) : undefined);
+
+/** A UTC instant as `MM-DD HH:MM:SS` for a table cell; the full instant is its tooltip. */
+function UtcCell({ instant }: { instant: string }) {
+  const full = utc(instant);
+  return (
+    <td className="mono" title={`${full} UTC`}>
+      {full === instant ? instant : full.slice(5)}
+    </td>
+  );
+}
+
+/** Optional column groups; the Run identity, status, start, duration and step always show. */
+type Column = { readonly id: string; readonly group: 'Metrics' | 'Parameters' | 'Run'; readonly label: string };
+
 export function RunsView(props: RunsViewProps) {
-  const { page, context, selectedId, state, executor, refresh, metrics } = props;
-  const set = context?.set ?? [];
-  const metric = state.metric ?? metricNames(context ? [context.run] : [])[0];
-  const histories = useMetricHistories(executor, metrics, set, metric, refresh);
+  const { page, state, selected, onSelect, onRefresh } = props;
+  const [find, setFind] = useState('');
+  /** Hidden optional columns; Ended, parameters and source start hidden so metrics stay in view. */
+  const [hidden, setHidden] = useState<ReadonlySet<string> | undefined>();
+  const sort = parseSort(state.sort);
 
   if (page.state === 'loading') return <Loading what="Runs" />;
   if (page.state === 'error') return <ProblemState problem={page.problem} />;
   const runs = page.data.items;
-  const keys = sorted(runs.flatMap((run) => Object.keys(run.parameters)));
-  const names = metricNames(runs);
+  const needle = find.trim().toLowerCase();
+  const shown = needle ? runs.filter((run) => runName(run).toLowerCase().includes(needle) || run.run_id.toLowerCase().includes(needle)) : runs;
+  const params = sorted(runs.flatMap((run) => Object.keys(run.parameters)));
+  const metrics = metricNames(runs);
+  const columns: Column[] = [
+    ...metrics.map((m): Column => ({ id: `m:${m}`, group: 'Metrics', label: m })),
+    ...params.map((p): Column => ({ id: `p:${p}`, group: 'Parameters', label: p })),
+    { id: 'ended', group: 'Run', label: 'Ended (UTC)' },
+    { id: 'source', group: 'Run', label: 'Source' },
+  ];
+  // An order by end time keeps its sortable Ended header in view until the reader hides it.
+  const off = hidden ?? new Set(columns.filter((c) => c.group !== 'Metrics' && !(c.id === 'ended' && sort?.by === 'ended_at')).map((c) => c.id));
+  const on = (id: string) => !off.has(id);
+  const live = runs.some((run) => run.status === 'running');
 
-  function toggle(id: string, on: boolean) {
-    props.go({ cmp: on ? [...state.cmp, id].slice(0, 2) : state.cmp.filter((c) => c !== id) });
+  function toggle(id: string, checked: boolean) {
+    onSelect(checked ? [...selected, id].slice(0, MAX_COMPARED) : selected.filter((s) => s !== id));
   }
-  function selectRow(event: MouseEvent<HTMLTableRowElement> | KeyboardEvent<HTMLTableRowElement>, id: string) {
-    if ((event.target as Element).closest('a, input, button, select, textarea')) return;
+  function open(event: MouseEvent<HTMLTableRowElement> | KeyboardEvent<HTMLTableRowElement>, id: string) {
+    if ((event.target as Element).closest('a, input, button, select, textarea, label, .pick')) return;
     if (event.type === 'keydown') {
       const key = (event as KeyboardEvent).key;
       if (event.target !== event.currentTarget || (key !== 'Enter' && key !== ' ')) return;
@@ -67,343 +87,211 @@ export function RunsView(props: RunsViewProps) {
     }
     props.go({ run: id });
   }
-
-  return (
-    <>
-      <div className="cols">
-        <section className="panel" aria-labelledby="runs-h">
-          <header className="panel-bar">
-            <h2 id="runs-h" className="ph">
-              Runs
-            </h2>
-            <span className="muted small" data-testid="runs-count">
-              {runs.length} on this page · server order
-            </span>
-            <span className="grow" />
-            <label className="small muted check">
-              Status
-              <select className="vsel" value={state.status ?? ''} data-testid="status-filter" onChange={(event) => props.go({ status: (event.currentTarget.value || undefined) as CardTypes.RunStatus | undefined })}>
-                <option value="">all</option>
-                {STATUSES.map((status) => (
-                  <option key={status} value={status}>
-                    {status}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="small muted check">
-              Sort
-              <select className="vsel" value={state.sort ?? ''} data-testid="sort" onChange={(event) => props.go({ sort: event.currentTarget.value || undefined })}>
-                <option value="">server default</option>
-                {ORDERS.map(([value, text]) => (
-                  <option key={value} value={value}>
-                    {text}
-                  </option>
-                ))}
-                {names.flatMap((name) => [
-                  <option key={`d${name}`} value={`desc:metric:${name}`}>
-                    {name}, highest first
-                  </option>,
-                  <option key={`a${name}`} value={`asc:metric:${name}`}>
-                    {name}, lowest first
-                  </option>,
-                ])}
-              </select>
-            </label>
-            <span className="muted small" data-testid="cmp-hint">
-              {state.cmp.length ? `Comparing ${state.cmp.length + 1} runs` : 'Tick up to two runs to compare with the selected run'}
-            </span>
-          </header>
-          {runs.length ? (
-            <div className="scroll" tabIndex={0} role="region" aria-label="Runs in this Experiment">
-              <table className="outs runs" data-testid="runs">
-                <thead>
-                  <tr>
-                    <th scope="col">Compare</th>
-                    <th scope="col">Run</th>
-                    <th scope="col">Status</th>
-                    <th scope="col">Started (UTC)</th>
-                    <th scope="col" className="num">
-                      Duration
-                    </th>
-                    <th scope="col" className="num">
-                      Step
-                    </th>
-                    {keys.map((key) => (
-                      <th key={`p${key}`} scope="col" className="num">
-                        {key}
-                      </th>
-                    ))}
-                    {names.map((name) => (
-                      <th key={`m${name}`} scope="col" className="num">
-                        {name}
-                      </th>
-                    ))}
-                    <th scope="col">Source</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {runs.map((run) => {
-                    const selected = run.run_id === selectedId;
-                    const compared = state.cmp.includes(run.run_id);
-                    const latest = new Map(run.metrics.map((m) => [m.name, m.value]));
-                    return (
-                      <tr key={run.run_id} tabIndex={0} aria-selected={selected} data-run={run.run_id} onClick={(event) => selectRow(event, run.run_id)} onKeyDown={(event) => selectRow(event, run.run_id)}>
-                        <td>
-                          {selected ? (
-                            <span className="tag">selected</span>
-                          ) : (
-                            <input type="checkbox" checked={compared} disabled={!compared && state.cmp.length >= 2} aria-label={`Compare ${runName(run)} with the selected run`} onChange={(event) => toggle(run.run_id, event.currentTarget.checked)} />
-                          )}
-                        </td>
-                        <td>
-                          <span className="cellbox">
-                            <MoveLink nav={props} patch={{ run: run.run_id }} aria-current={selected ? 'true' : undefined}>
-                              {runName(run)}
-                            </MoveLink>
-                            <span className="sub">{run.run_id}</span>
-                          </span>
-                        </td>
-                        <td>
-                          <Status status={run.status} />
-                        </td>
-                        <td>{utc(run.started_at).slice(5, 16)}</td>
-                        <td className="num">{elapsed(run)}</td>
-                        <td className="num">{lastStep(run.metrics) ?? '—'}</td>
-                        {keys.map((key) => (
-                          <td key={`p${key}`} className="num">
-                            {run.parameters[key] ? parameterText(run.parameters[key]) : '—'}
-                          </td>
-                        ))}
-                        {names.map((name) => (
-                          <td key={`m${name}`} className="num">
-                            {latest.has(name) ? latest.get(name) : '—'}
-                          </td>
-                        ))}
-                        <td>
-                          {run.source?.commit ? (
-                            <>
-                              <MoveLink nav={props} patch={{ tab: 'lineage', run: run.run_id }} title="Opens this run's source provenance">
-                                {run.source.commit.slice(0, 12)}
-                              </MoveLink>
-                              {run.source.dirty && <span className="tag">! dirty</span>}
-                            </>
-                          ) : (
-                            <span className="muted">not recorded</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <p className="note box pad-m" role="status" data-testid="runs-empty">
-              {state.status ? `No ${state.status} run is recorded under this Experiment.` : 'No run is recorded under this Experiment yet.'}
-            </p>
-          )}
-          <nav className="foot pager" aria-label="Run pages">
-            {state.cursor && (
-              <MoveLink nav={props} patch={{ cursor: undefined }} className="btn btn-sm" data-testid="runs-first">
-                First page
-              </MoveLink>
-            )}
-            {page.data.next_cursor ? (
-              <MoveLink nav={props} patch={{ cursor: page.data.next_cursor }} className="btn btn-sm" data-testid="runs-next">
-                Next page
-              </MoveLink>
-            ) : (
-              <span className="muted small">Last page</span>
-            )}
-            <span className="muted small">Metric columns show the latest recorded value per run. Sorting is a viewer’s lens; the Experiment declares no objective.</span>
-          </nav>
-        </section>
-        <SelectedRun {...props} metric={metric} histories={histories.state} />
-      </div>
-      {state.cmp.length > 0 && context && <Comparison {...props} context={context} metric={metric} histories={histories.state} />}
-    </>
-  );
-}
-
-type Histories = ReturnType<typeof useMetricHistories>['state'];
-
-function SelectedRun({ context, metric, histories, ...nav }: RunsViewProps & { metric?: string; histories: Histories }) {
-  if (!context) return <aside className="panel" aria-label="Selected run" data-testid="selected-run"><Loading what="the selected run" /></aside>;
-  const run = context.run;
-  const models = run.cards.filter(({ card }) => card.kind === 'Model');
-  return (
-    <aside className="panel" aria-labelledby="sel-h" data-testid="selected-run">
-      <header className="panel-bar">
-        <h2 id="sel-h" className="ph">
-          Selected run
-        </h2>
-        <span className="grow" />
-        <Status status={run.status} />
-      </header>
-      <div className="pad stack">
-        <div>
-          <b>{runName(run)}</b> <span className="sub">{run.run_id}</span>
-        </div>
-        {run.description && <p className="note">{run.description}</p>}
-        <dl className="dkv">
-          <dt>Started</dt>
-          <dd>{utc(run.started_at)} UTC</dd>
-          <dt>Ended</dt>
-          <dd>{run.ended_at ? `${utc(run.ended_at)} UTC` : 'still running'}</dd>
-          <dt>Output</dt>
-          <dd>{models.length ? models.map(({ card }) => <Ref key={cardLabel(card)} card={card} />) : 'no Model recorded'}</dd>
-          <dt>Hardware</dt>
-          <dd>{run.hardware.enabled ? 'recorded' : 'not enabled'}</dd>
-        </dl>
-        {metric && (
-          <figure className="fig small-fig">
-            {histories.state === 'ready' && histories.data[0] ? (
-              <LineChart series={historySeries([histories.data[0]], 'step')} xLabel="Step" yLabel={metric} label={historySummary([histories.data[0]], metric, 'step')} height={170} />
-            ) : histories.state === 'error' ? (
-              <ProblemState problem={histories.problem} />
-            ) : (
-              <Loading what={metric} />
-            )}
-          </figure>
-        )}
-        <div className="xactions">
-          <MoveLink nav={nav} patch={{ tab: 'metrics' }} className={run.status === 'running' ? 'btn btn-sm btn-primary' : 'btn btn-sm'}>
-            Metrics
-          </MoveLink>
-          <MoveLink nav={nav} patch={{ tab: 'artifacts' }} className="btn btn-sm">
-            Artifacts
-          </MoveLink>
-          <MoveLink nav={nav} patch={{ tab: 'lineage' }} className="btn btn-sm">
-            Lineage
-          </MoveLink>
-        </div>
-      </div>
-    </aside>
-  );
-}
-
-/** Identity rows of a comparison: each exact Card reference kind and name, and the source commit, per Run. */
-function identityRows(set: readonly CardTypes.RunRecord[]): [string, string[]][] {
-  const names = sorted(set.flatMap((run) => run.cards.map(({ card }) => `${card.kind} ${card.name}`)));
-  return [
-    ['Experiment', set.map((run) => cardLabel(run.experiment_ref))],
-    ...names.map((name): [string, string[]] => [name, set.map((run) => run.cards.filter(({ card }) => `${card.kind} ${card.name}` === name).map(({ card }) => card.version).join(', ') || 'not recorded')]),
-    ['Source commit', set.map((run) => (run.source?.commit ? `${run.source.commit.slice(0, 12)}${run.source.dirty ? ' (dirty)' : ''}` : 'not recorded'))],
-  ];
-}
-
-function Comparison({ context, metric, histories, ...nav }: RunsViewProps & { context: RunContext<CardTypes.RunRecord>; metric?: string; histories: Histories }) {
-  const { set } = context;
-  const differing = parameterRows(set, true);
-  const all = parameterRows(set, false);
-  return (
-    <section className="panel" aria-labelledby="cmp-h" data-testid="comparison">
-      <header className="panel-bar">
-        <h2 id="cmp-h" className="ph">
-          Comparison
-        </h2>
-        <span className="muted small">selected run + {set.length - 1} · aligned by recorded step; a shorter run ends where its recording ended</span>
-        <span className="grow" />
-        <MoveLink nav={nav} patch={{ cmp: [] }} className="btn btn-sm">
-          Clear comparison
+  /** A sortable header: the active order flips; another starts highest or newest first. */
+  function sortHead(by: CardTypes.RunSort, label: string, numeric = false, mono = false) {
+    const active = sort && writeSort({ ...sort, direction: by.direction }) === writeSort(by);
+    const next: CardTypes.RunSort = active ? { ...by, direction: sort.direction === 'desc' ? 'asc' : 'desc' } : by;
+    return (
+      <th key={writeSort(by)} scope="col" className={numeric ? 'num' : undefined} aria-sort={active ? (sort.direction === 'asc' ? 'ascending' : 'descending') : undefined}>
+        <MoveLink nav={props} patch={{ sort: writeSort(next) }} className={`sort${mono ? ' mono' : ''}`} data-sort={writeSort(by)} title={`Sort by ${label}, ${next.direction === 'desc' ? 'highest or latest' : 'lowest or earliest'} first`}>
+          {label}
+          {active && <span aria-hidden="true">{sort.direction === 'asc' ? ' ↑' : ' ↓'}</span>}
         </MoveLink>
-      </header>
-      <div className="cmp-grid">
-        <div>
-          <div className="toolbar pad-s">
-            <label className="small muted" htmlFor="cmp-metric">
-              Metric
-            </label>
-            <select id="cmp-metric" className="vsel" value={metric ?? ''} onChange={(event) => nav.go({ metric: event.currentTarget.value })}>
-              {metricNames(set).map((name) => (
-                <option key={name} value={name}>
-                  {name}
-                </option>
-              ))}
-            </select>
-            <MoveLink nav={nav} patch={{ tab: 'metrics' }} className="small">
-              Open in Metrics
-            </MoveLink>
-          </div>
-          <figure className="fig">
-            {!metric ? (
-              <p className="note box">These runs recorded no metric.</p>
-            ) : histories.state === 'ready' ? (
-              <LineChart series={historySeries(histories.data, 'step')} xLabel="Step" yLabel={metric} label={historySummary(histories.data, metric, 'step')} />
-            ) : histories.state === 'error' ? (
-              <ProblemState problem={histories.problem} />
-            ) : (
-              <Loading what={metric} />
-            )}
-          </figure>
-        </div>
-        <div className="stack pad">
-          <h3 className="h">
-            Parameter differences · {differing.length} of {all.length}
-          </h3>
-          {differing.length ? (
-            <div className="outs-wrap">
-              <table className="outs" data-testid="cmp-params">
-                <thead>
-                  <tr>
-                    <th scope="col">Key</th>
-                    {set.map((run) => (
-                      <th key={run.run_id} scope="col">
-                        {runName(run)}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {differing.map((row) => (
-                    <tr key={row.name}>
-                      <td>{row.name}</td>
-                      {row.values.map((value, index) => (
-                        <td key={index}>{parameterText(value)}</td>
+      </th>
+    );
+  }
+
+  return (
+    <section className="runs-page" aria-label="Runs">
+      <div className="toolbar">
+        <input className="search" type="search" value={find} placeholder="Search this page" aria-label="Search the Runs on this page by name or ID" data-testid="run-search" onChange={(event) => setFind(event.currentTarget.value)} />
+        <label className="field">
+          Status
+          <select className="vsel" value={state.status ?? ''} data-testid="status-filter" onChange={(event) => props.go({ status: (event.currentTarget.value || undefined) as CardTypes.RunStatus | undefined })}>
+            <option value="">All statuses</option>
+            {RUN_STATUSES.map((status) => (
+              <option key={status} value={status}>
+                {status[0].toUpperCase() + status.slice(1)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <span className="grow" />
+        {live && (
+          <button type="button" className="btn" data-testid="refresh-runs" onClick={onRefresh}>
+            Refresh
+          </button>
+        )}
+        {selected.length > 0 && (
+          <>
+            <span className="muted" data-testid="selected-count">
+              {selected.length} of {MAX_COMPARED} selected
+            </span>
+            <button type="button" className="btn quiet" onClick={() => onSelect([])}>
+              Clear
+            </button>
+          </>
+        )}
+        <button
+          type="button"
+          className="btn btn-primary"
+          data-testid="compare"
+          disabled={selected.length < MIN_COMPARED}
+          title={selected.length < MIN_COMPARED ? 'Select two or three Runs to compare' : undefined}
+          onClick={() => props.go({ cmp: selected })}
+        >
+          {selected.length >= MIN_COMPARED ? `Compare ${selected.length} Runs` : 'Compare'}
+        </button>
+        {columns.length > 0 && (
+          <details className="popover">
+            <summary className="btn">
+              Columns <span className="muted num">{columns.filter((c) => on(c.id)).length}</span>
+            </summary>
+            <div className="popover-panel">
+              {(['Metrics', 'Parameters', 'Run'] as const).map((group) => {
+                const members = columns.filter((c) => c.group === group);
+                return (
+                  members.length > 0 && (
+                    <fieldset key={group}>
+                      <legend>{group}</legend>
+                      {members.map((c) => (
+                        <label className="check" key={c.id}>
+                          <input
+                            type="checkbox"
+                            checked={on(c.id)}
+                            onChange={(event) => {
+                              const next = new Set(off);
+                              if (event.currentTarget.checked) next.delete(c.id);
+                              else next.add(c.id);
+                              setHidden(next);
+                            }}
+                          />
+                          <span className={group === 'Run' ? undefined : 'mono'}>{c.label}</span>
+                        </label>
                       ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+                    </fieldset>
+                  )
+                );
+              })}
             </div>
-          ) : (
-            <p className="note box">These runs recorded identical parameters.</p>
-          )}
-          <MoveLink nav={nav} patch={{ tab: 'parameters' }} className="small">
-            All parameters
-          </MoveLink>
-          <h3 className="h">Input and output identity</h3>
-          <div className="outs-wrap">
-            <table className="outs" data-testid="cmp-identity">
+          </details>
+        )}
+      </div>
+
+      <div className="panel">
+        {runs.length ? (
+          <div className="scroll" tabIndex={0} role="region" aria-label="Runs in this Experiment">
+            <table className="outs runs" data-testid="runs">
               <thead>
                 <tr>
-                  <th scope="col">Identity</th>
-                  {set.map((run) => (
-                    <th key={run.run_id} scope="col">
-                      {runName(run)}
+                  <th scope="col" className="pick">
+                    <span className="sr-only">Select to compare</span>
+                  </th>
+                  <th scope="col">Run</th>
+                  <th scope="col">Status</th>
+                  {sortHead({ by: 'started_at', direction: 'desc' }, 'Started (UTC)')}
+                  {on('ended') && sortHead({ by: 'ended_at', direction: 'desc' }, 'Ended (UTC)')}
+                  <th scope="col" className="num">
+                    Duration
+                  </th>
+                  <th scope="col" className="num">
+                    Step
+                  </th>
+                  {metrics.filter((m) => on(`m:${m}`)).map((m) => sortHead({ by: 'metric', name: m, direction: 'desc' }, m, true, true))}
+                  {params.filter((p) => on(`p:${p}`)).map((p) => (
+                    <th key={p} scope="col" className="num">
+                      <span className="mono">{p}</span>
                     </th>
                   ))}
-                  <th scope="col">Across runs</th>
+                  {on('source') && <th scope="col">Source</th>}
                 </tr>
               </thead>
               <tbody>
-                {identityRows(set).map(([name, values]) => (
-                  <tr key={name}>
-                    <td>{name}</td>
-                    {values.map((value, index) => (
-                      <td key={index}>{value}</td>
-                    ))}
-                    <td>
-                      <span className="tag">{new Set(values).size === 1 ? '= same' : '≠ differs'}</span>
+                {shown.map((run) => {
+                  const picked = selected.includes(run.run_id);
+                  const latest = new Map(run.metrics.map((m) => [m.name, m.value]));
+                  return (
+                    <tr key={run.run_id} tabIndex={0} data-run={run.run_id} aria-selected={picked} onClick={(event) => open(event, run.run_id)} onKeyDown={(event) => open(event, run.run_id)}>
+                      <td className="pick">
+                        <label className="hit" title={!picked && selected.length >= MAX_COMPARED ? `Compare up to ${MAX_COMPARED} Runs` : undefined}>
+                          <input type="checkbox" checked={picked} disabled={!picked && selected.length >= MAX_COMPARED} aria-label={`Select ${runName(run)} to compare`} onChange={(event) => toggle(run.run_id, event.currentTarget.checked)} />
+                        </label>
+                      </td>
+                      <td>
+                        <span className="cellbox">
+                          <MoveLink nav={props} patch={{ run: run.run_id }} className="row-title">
+                            {runName(run)}
+                          </MoveLink>
+                          <span className="sub mono" title={run.run_id}>
+                            {fmtShortId(run.run_id)}
+                          </span>
+                        </span>
+                      </td>
+                      <td>
+                        <Status status={run.status} />
+                      </td>
+                      <UtcCell instant={run.started_at} />
+                      {on('ended') && (run.ended_at ? <UtcCell instant={run.ended_at} /> : <td className="mono">—</td>)}
+                      <td className="num">{elapsed(run)}</td>
+                      <td className="num">{lastStep(run) ?? '—'}</td>
+                      {metrics.filter((m) => on(`m:${m}`)).map((m) => (
+                        <td key={m} className="num">
+                          <Num value={latest.get(m)} />
+                        </td>
+                      ))}
+                      {params.filter((p) => on(`p:${p}`)).map((p) => (
+                        <td key={p} className="num">
+                          {run.parameters[p] ? parameterText(run.parameters[p]) : '—'}
+                        </td>
+                      ))}
+                      {on('source') && (
+                        <td>
+                          {run.source?.commit ? (
+                            <span className="mono">
+                              {run.source.commit.slice(0, 12)}
+                              {run.source.dirty && <span className="tag">dirty</span>}
+                            </span>
+                          ) : (
+                            <span className="muted">Not recorded</span>
+                          )}
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
+                {!shown.length && (
+                  <tr>
+                    <td colSpan={99} className="empty-cell" data-testid="search-empty">
+                      No Run on this page matches “{find}”.
                     </td>
                   </tr>
-                ))}
+                )}
               </tbody>
             </table>
           </div>
-          <p className="note">Identical inputs make the metric curves comparable; they do not make one run’s evidence apply to another run’s Model.</p>
-        </div>
+        ) : (
+          <p className="note box pad-m" role="status" data-testid="runs-empty">
+            {state.status ? `No ${state.status} Run is recorded under this Experiment.` : 'No Run is recorded under this Experiment yet.'}
+          </p>
+        )}
+        <nav className="foot pager" aria-label="Run pages">
+          <span className="muted" data-testid="runs-count">
+            {needle ? `${shown.length} of ${runs.length} Runs on this page` : `${runs.length} ${runs.length === 1 ? 'Run' : 'Runs'} on this page`}
+          </span>
+          <span className="grow" />
+          {state.cursor && (
+            <MoveLink nav={props} patch={{ cursor: undefined }} className="btn" data-testid="runs-first">
+              First page
+            </MoveLink>
+          )}
+          {page.data.next_cursor ? (
+            <MoveLink nav={props} patch={{ cursor: page.data.next_cursor }} className="btn" data-testid="runs-next">
+              Next page
+            </MoveLink>
+          ) : (
+            <span className="muted">Last page</span>
+          )}
+        </nav>
       </div>
     </section>
   );

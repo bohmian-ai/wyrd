@@ -1,0 +1,22 @@
+apiVersion: wyrd/v1
+kind: Agent
+metadata:
+  name: passage-judge
+  version: 1.0.0
+spec:
+  execution_route: {kind: wyrd_gateway, deployment: openai}
+  tool_names: [fs.search, fs.read, code.run]
+  run_config: {max_iterations: 3}
+  prompt:
+    provider: openai
+    model: gpt-4o
+    messages:
+      - role: user
+        content: "FS JUDGE: {{judge}}"
+    response_format:
+      kind: verdict
+      data:
+        type: object
+        properties: {detail: {type: string}}
+        required: [detail]
+        additionalProperties: false

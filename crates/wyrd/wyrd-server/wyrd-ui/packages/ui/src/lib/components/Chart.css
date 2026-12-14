@@ -142,7 +142,7 @@
 }
 .wyrd-chart-partial {
   margin: 0;
-  color: var(--warn);
+  color: var(--warn-text);
   font: 11px var(--font-mono);
 }
 /* Fills the body's spare height, never less than the default plot. */

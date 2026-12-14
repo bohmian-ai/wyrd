@@ -219,7 +219,7 @@ export function LiveTraceWaterfall({
             className={cn(
               'mr-1.5 inline-flex h-[16px] flex-none items-center rounded-[2px] border px-1 font-mono text-[10px] leading-none cursor-pointer',
               erring.has(span.spanId)
-                ? 'border-[var(--danger)]/50 bg-[var(--danger-soft)] text-[var(--danger)]'
+                ? 'border-[var(--danger)]/50 bg-[var(--danger-soft)] text-[var(--danger-text)]'
                 : 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--text)]'
             )}
           >
@@ -298,7 +298,7 @@ export function LiveTraceWaterfall({
             TOOL,
             'disabled:cursor-default disabled:opacity-45',
             errorsOnly
-              ? 'border-[var(--danger)] bg-[var(--danger-soft)] text-[var(--danger)]'
+              ? 'border-[var(--danger)] bg-[var(--danger-soft)] text-[var(--danger-text)]'
               : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text)] hover:bg-[var(--surface-hover)]'
           )}
         >
@@ -348,7 +348,7 @@ export function LiveTraceWaterfall({
                   ))}
                   <span
                     ref={crossLabel}
-                    className="absolute top-1 hidden -translate-x-1/2 rounded-[2px] bg-[var(--declare)] px-1 text-[10px] text-[var(--declare-ink)]"
+                    className="absolute top-1 hidden -translate-x-1/2 rounded-[2px] bg-[var(--declare-fill)] px-1 text-[10px] text-[var(--declare-ink)]"
                   />
                 </span>
                 <span className="text-right">Duration</span>
@@ -380,7 +380,7 @@ export function LiveTraceWaterfall({
                         {lead(span, index)}
                         <span
                           title={span.name}
-                          className={cn('min-w-0 truncate', span.error && 'text-[var(--danger)]', selected && 'font-semibold')}
+                          className={cn('min-w-0 truncate', span.error && 'text-[var(--danger-text)]', selected && 'font-semibold')}
                         >
                           {span.name}
                         </span>
@@ -403,7 +403,7 @@ export function LiveTraceWaterfall({
                           />
                         )}
                       </span>
-                      <span className={cn('text-right text-[11px] tabular-nums', span.error ? 'text-[var(--danger)]' : 'text-[var(--muted)]')}>
+                      <span className={cn('text-right text-[11px] tabular-nums', span.error ? 'text-[var(--danger-text)]' : 'text-[var(--muted)]')}>
                         {fmtDuration(Math.round(span.durationMs))}
                       </span>
                     </li>
@@ -422,12 +422,12 @@ export function LiveTraceWaterfall({
                       <span className="flex min-w-0 items-center gap-2">
                         <span
                           title={span.name}
-                          className={cn('min-w-0 truncate font-mono text-[12.5px]', span.error && 'text-[var(--danger)]', selected && 'font-semibold')}
+                          className={cn('min-w-0 truncate font-mono text-[12.5px]', span.error && 'text-[var(--danger-text)]', selected && 'font-semibold')}
                         >
                           {span.name}
                         </span>
                         {span.error && (
-                          <span className="flex-none rounded-[2px] border border-[var(--danger)]/50 bg-[var(--danger-soft)] px-1 font-mono text-[10px] text-[var(--danger)]">
+                          <span className="flex-none rounded-[2px] border border-[var(--danger)]/50 bg-[var(--danger-soft)] px-1 font-mono text-[10px] text-[var(--danger-text)]">
                             ERROR
                           </span>
                         )}

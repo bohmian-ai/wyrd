@@ -23,11 +23,11 @@
 }
 .wyrd-version-diff-change [data-count='added'],
 .wyrd-version-diff-change [data-line='added'] {
-  color: var(--ok);
+  color: var(--ok-text);
 }
 .wyrd-version-diff-change [data-count='removed'],
 .wyrd-version-diff-change [data-line='removed'] {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 .wyrd-version-diff-change [data-line] {
   display: block;

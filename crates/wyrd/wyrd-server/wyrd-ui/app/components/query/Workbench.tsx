@@ -574,7 +574,7 @@ export function Workbench({ data, base }: { data: Opened & { state: QueryState; 
               ) : (
                 problem && (
                   <span className="ml-auto" role="status">
-                    <Badge tone="danger">✕ {problem.code}</Badge>
+                    <Badge tone="danger" className="font-mono">✕ {problem.code}</Badge>
                   </span>
                 )
               )}

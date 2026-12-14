@@ -815,7 +815,7 @@ fn cancelled_snapshot_keeps_writer_exclusion() {
 /// Whether `result` is a host stop carrying a busy refusal naming `what`,
 /// which the Agent session turns into a busy block rather than a tool
 /// result the model sees.
-fn busy_stop(result: &Result<Value, ToolError>, what: &str) -> bool {
+pub(super) fn busy_stop(result: &Result<Value, ToolError>, what: &str) -> bool {
     matches!(
         result,
         Err(ToolError::Invocation { cause: Some(cause), .. })
@@ -1389,7 +1389,7 @@ fn evidence_search(query: &str, path: &str) -> Search {
 ///
 /// # Panics
 /// Panics when `reference` is not an issued reference.
-fn following(reference: &str) -> String {
+pub(super) fn following(reference: &str) -> String {
     let (scope, number) = reference.rsplit_once('-').expect("an issued reference");
     let number: u64 = number.parse().expect("a reference number");
     format!("{scope}-{}", number + 1)
@@ -3069,4 +3069,174 @@ fn distinct_native_write_failure_seams_clean_up_staged_bytes() {
     );
 
     std::fs::set_permissions(&ro, unlocked).expect("unlock ro dir");
+}
+
+/// A private staging-file creation failure during `begin_download` propagates a
+/// retryable host stop carrying [`BlockError::Retryable`], releases its split
+/// scratch charge and writer turn without leaking files or publishing output,
+/// and recovers once staging is available again; direct `write` and `extract`
+/// keep ordinary invocation errors for the same failure.
+///
+/// # Panics
+/// Panics when `begin_download` drops its retryable cause, scratch or writer
+/// ownership leaks, `write` or `extract` changes error class, or recovery
+/// fails.
+#[test]
+fn download_create_failure_is_retryable_and_releases_scratch() {
+    let scratch_dir = tempfile::tempdir().expect("scratch dir");
+    let ledger = ByteLedger::new(1 << 20);
+    let workspace = Arc::new(
+        Workspace::materialize(
+            vec![staged(
+                "/inputs/a.txt",
+                b"hello world\n".to_vec(),
+                MediaFormat::Text,
+            )],
+            HostedLimits::default(),
+            ScratchRoot {
+                dir: scratch_dir.path().to_path_buf(),
+                ledger: ledger.clone(),
+            },
+        )
+        .expect("workspace"),
+    );
+    writer_of(&workspace)
+        .write("/work/existing.txt", "0123456789")
+        .expect("initial write");
+    let baseline = 12 + 10;
+    assert_eq!(ledger.used(), baseline);
+
+    // Move the unmounted staging directory aside while `/work` and the target
+    // remain valid, forcing `create_new` to fail even when running as root.
+    let staging_dir = workspace.root.join("staging");
+    let hidden = workspace.root.join("staging.hidden");
+    std::fs::rename(&staging_dir, &hidden).expect("hide staging dir");
+
+    assert!(
+        retryable_stop(
+            &writer_of(&workspace).begin_download("/work/dl.bin", 16),
+            "the evidence file cannot be staged",
+        ),
+        "begin_download private create failure must propagate a retryable host stop"
+    );
+    assert_eq!(
+        ledger.used(),
+        baseline,
+        "failed private create releases its split scratch charge"
+    );
+    assert!(
+        !workspace.work_dir().join("dl.bin").exists(),
+        "failed download create publishes no destination"
+    );
+    assert_eq!(
+        std::fs::read_dir(&hidden).expect("hidden staging").count(),
+        0,
+        "failed private create leaks no staged file"
+    );
+
+    // Direct write and extraction retain ordinary causeless invocation errors
+    // and release their writer turn and split scratch charge.
+    let failed_write = writer_of(&workspace).write("/work/new.txt", "abc");
+    assert!(
+        matches!(failed_write, Err(ToolError::Invocation { cause: None, .. })),
+        "direct write create failure remains an ordinary invocation error, got {failed_write:?}"
+    );
+    let failed_extract = writer_of(&workspace).extract("/inputs/a.txt", "/work/out.json");
+    assert!(
+        matches!(
+            failed_extract,
+            Err(ToolError::Invocation { cause: None, .. })
+        ),
+        "extract create failure remains an ordinary invocation error, got {failed_extract:?}"
+    );
+    assert_eq!(
+        ledger.used(),
+        baseline,
+        "prior input and work charges stay unchanged"
+    );
+    assert!(!workspace.work_dir().join("new.txt").exists());
+    assert!(!workspace.work_dir().join("out.json").exists());
+    assert_eq!(
+        std::fs::read_dir(&hidden).expect("hidden staging").count(),
+        0
+    );
+
+    // Restore staging and verify reacquisition, placement, and exact bytes.
+    std::fs::rename(&hidden, &staging_dir).expect("restore staging dir");
+    let payload = b"downloaded bytes";
+    let PreparedDownload { mut file, staged } = writer_of(&workspace)
+        .begin_download("/work/dl.bin", payload.len() as u64)
+        .expect("download succeeds once staging is restored");
+    file.write_all(payload).expect("stage bytes");
+    drop(file);
+    let original: ArtifactFileRef = serde_json::from_value(json!({
+        "card": {"kind": "Artifact", "name": "outputs", "version": "1.0.0"},
+        "path": "dl.bin",
+    }))
+    .expect("original");
+    staged
+        .place_download(Sha256Hex::digest(payload), original)
+        .expect("place download");
+    assert_eq!(
+        std::fs::read(workspace.work_dir().join("dl.bin")).expect("placed download"),
+        payload
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.work_dir().join("existing.txt"))
+            .expect("existing intact"),
+        "0123456789"
+    );
+    assert_eq!(ledger.used(), baseline + payload.len() as u64);
+    assert_eq!(std::fs::read_dir(&staging_dir).expect("staging").count(), 0);
+}
+
+/// The emitter only observes a reserved reference. Declining it refunds
+/// the reservation and leaves no usable ID.
+///
+/// # Panics
+/// Panics when refusal publishes an ID, leaks bytes or invokes the emitter
+/// before admission.
+#[test]
+fn reference_reservation_precedes_emission_and_rolls_back() {
+    let mut workspace = open(Vec::new()).expect("empty workspace");
+    let memory = ByteLedger::new(1 << 20);
+    workspace.memory = Some(memory.clone());
+    let references = EvidenceReferences::new();
+    let citation = evidence_at(Some(Locator::Lines { start: 1, end: 1 }));
+    let mut offered = String::new();
+    let mut reserved = 0;
+    assert!(
+        !workspace
+            .issue(&references, &citation, |id| {
+                offered = id.to_owned();
+                reserved = memory.used();
+                false
+            })
+            .expect("room for the offer")
+    );
+    assert!(reserved > 0 && !offered.is_empty());
+    assert_eq!(memory.used(), 0);
+    assert_eq!(references.resolve(&offered), None);
+    let filler = memory
+        .try_charge(memory.limit() - reserved + 1)
+        .expect("leave one byte too little");
+    let refused = workspace
+        .issue(&references, &citation, |_| panic!("unreserved ID"))
+        .map(Value::Bool);
+    assert!(busy_stop(&refused, "memory"));
+    assert_eq!(memory.used(), filler.bytes());
+    assert_eq!(references.resolve(&offered), None);
+    drop(filler);
+    let mut delivered = String::new();
+    assert!(
+        workspace
+            .issue(&references, &citation, |id| {
+                assert_eq!(memory.used(), reserved);
+                delivered = id.to_owned();
+                true
+            })
+            .expect("released room")
+    );
+    assert_eq!(references.resolve(&delivered), Some(citation));
+    assert_eq!(memory.used(), reserved);
 }

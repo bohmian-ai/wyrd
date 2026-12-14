@@ -68,7 +68,7 @@
   border-style: dashed;
 }
 .wyrd-verifier-graph-node-sub.wyrd-verifier-graph-node-warn {
-  color: var(--warn);
+  color: var(--warn-text);
 }
 .wyrd-verifier-graph-node.wyrd-verifier-graph-node-dim .wyrd-verifier-graph-node-main {
   color: var(--muted);

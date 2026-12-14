@@ -6,6 +6,7 @@ import {
   RunCache,
   alignMetrics,
   experimentExecutor,
+  experimentPage,
   fileTree,
   filesQuery,
   hardwareSeries,
@@ -50,13 +51,13 @@ function post(body: unknown, headers: Record<string, string> = { 'content-type':
   return action({ params: { tenantKey: 'acme' }, request } as never) as Promise<Response>;
 }
 
-const defaults: ExperimentUrlState = { tab: 'runs', cmp: [], x: 'step', mv: 'chart' };
+const defaults: ExperimentUrlState = { tab: 'overview', cmp: [], x: 'step', mv: 'chart' };
 
 test('every workspace choice round-trips through the URL beside the Card reference', () => {
   const state: ExperimentUrlState = {
     tab: 'artifacts',
     run: RUN,
-    cmp: ['run-2', 'run-3'],
+    cmp: [],
     metric: 'val/loss',
     x: 'time',
     mv: 'table',
@@ -76,11 +77,23 @@ test('every workspace choice round-trips through the URL beside the Card referen
   expect(readExperimentState(params)).toEqual(state);
   expect(writeExperimentState(defaults)).toBe('');
   expect(readExperimentState(new URLSearchParams())).toEqual(defaults);
+  // A comparison is its own shareable page, beside the table's filter and order.
+  const compare: ExperimentUrlState = { ...defaults, cmp: ['run-2', 'run-3', 'run-4'], x: 'time', status: 'finished', sort: 'asc:ended_at' };
+  expect(readExperimentState(new URLSearchParams(writeExperimentState(compare)))).toEqual(compare);
 });
 
-test('malformed URL values read as defaults and compared Runs exclude the selected Run, repeats and a third', () => {
-  const read = readExperimentState(new URLSearchParams('tab=yaml&run=a&cmp=a&cmp=b&cmp=b&cmp=c&cmp=d&x=bogus&mv=grid&p=-2&status=lost&sort=up:started_at'));
-  expect(read).toEqual({ ...defaults, run: 'a', cmp: ['b', 'c'] });
+test('the URL names one page: the Run table, one Run, or a comparison', () => {
+  expect(experimentPage(defaults)).toBe('table');
+  expect(experimentPage({ ...defaults, status: 'running', cursor: 'c' })).toBe('table');
+  expect(experimentPage({ ...defaults, run: 'a' })).toBe('run');
+  expect(experimentPage({ ...defaults, cmp: ['a', 'b'] })).toBe('compare');
+});
+
+test('malformed URL values read as defaults; a named Run drops a comparison, and a comparison drops repeats and a fourth Run', () => {
+  const read = readExperimentState(new URLSearchParams('tab=yaml&run=a&cmp=a&cmp=b&x=bogus&mv=grid&p=-2&status=lost&sort=up:started_at'));
+  expect(read).toEqual({ ...defaults, run: 'a' });
+  expect(readExperimentState(new URLSearchParams('tab=runs&cmp=a&cmp=&cmp=b&cmp=b&cmp=c&cmp=d')).cmp).toEqual(['a', 'b', 'c']);
+  expect(readExperimentState(new URLSearchParams('tab=runs')).tab).toBe('overview');
 });
 
 test('run orders parse from and write to their URL text, and malformed orders are no order', () => {
@@ -90,13 +103,18 @@ test('run orders parse from and write to their URL text, and malformed orders ar
 });
 
 test('changing a choice resets only what depended on it', () => {
-  const state: ExperimentUrlState = { ...defaults, tab: 'artifacts', run: 'a', cmp: ['b'], path: 'x.csv', p: 2, q: 'x', status: 'running', cursor: 'c', fcursor: 'f' };
-  expect(nextExperimentState(state, { run: 'b' })).toEqual({ ...defaults, tab: 'artifacts', run: 'b', cmp: [], q: 'x', status: 'running', cursor: 'c' });
+  const state: ExperimentUrlState = { ...defaults, tab: 'artifacts', run: 'a', metric: 'loss', mv: 'table', path: 'x.csv', p: 2, q: 'x', status: 'running', cursor: 'c', fcursor: 'f' };
+  // Switching Run keeps the tab and the table's filter and page.
+  expect(nextExperimentState(state, { run: 'b' })).toEqual({ ...defaults, tab: 'artifacts', run: 'b', metric: 'loss', mv: 'table', q: 'x', status: 'running', cursor: 'c' });
   expect(nextExperimentState(state, { q: 'roc' })).toEqual({ ...state, q: 'roc', fcursor: undefined });
   expect(nextExperimentState(state, { sort: 'asc:started_at' })).toEqual({ ...state, sort: 'asc:started_at', cursor: undefined });
   expect(nextExperimentState(state, { path: 'y.csv' })).toEqual({ ...state, path: 'y.csv', p: undefined });
   expect(nextExperimentState(state, { tab: 'plots' })).toEqual({ ...state, tab: 'plots' });
-  expect(nextExperimentState(state, { cmp: ['b', 'c', 'd'] }).cmp).toEqual(['b', 'c']);
+  // Back to the table returns to the same filter and page, and leaves every Run choice behind.
+  expect(nextExperimentState(state, { run: undefined })).toEqual({ ...defaults, status: 'running', cursor: 'c' });
+  const table: ExperimentUrlState = { ...defaults, status: 'running', cursor: 'c' };
+  expect(nextExperimentState(table, { cmp: ['b', 'c', 'd', 'e'] })).toEqual({ ...table, cmp: ['b', 'c', 'd'] });
+  expect(nextExperimentState({ ...table, cmp: ['b', 'c'] }, { cmp: [] })).toEqual(table);
 });
 
 test('the Run listing and file listing carry only the chosen filters, order and page', () => {

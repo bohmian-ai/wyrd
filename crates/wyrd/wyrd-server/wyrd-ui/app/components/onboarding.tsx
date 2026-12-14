@@ -37,7 +37,7 @@ export function EntryLink({ href, children }: { href: string; children: ReactNod
 export function Done({ children }: { children: ReactNode }) {
   return (
     <p role="status" className={NOTE}>
-      <span className="text-[var(--ok)]" aria-hidden="true">
+      <span className="text-[var(--ok-text)]" aria-hidden="true">
         ✓
       </span>{' '}
       {children}

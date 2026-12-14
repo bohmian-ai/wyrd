@@ -24,6 +24,7 @@ use wyrd_loader::{build_declaration_input, load};
 use wyrd_runtime::Permission;
 use wyrd_runtime::resources::{ByteLedger, ProcessResources};
 use wyrd_server::verification::hosted::HostedLimits;
+use wyrd_server::verification::hosted::blocks::HostedBlocks;
 use wyrd_server::verification::hosted::evidence::TenantEvidence;
 use wyrd_server::verification::hosted::index::{CitationIndex, IndexCounts};
 use wyrd_server::verification::hosted::workspace::{Search, View, Workspace, Workspaces};
@@ -277,7 +278,9 @@ impl Desk {
     ///
     /// # Panics
     /// Panics when the server, deployment, bootstrap, or a declaration fails.
-    async fn start_with(respond: fn(&Request) -> ResponseTemplate) -> Self {
+    async fn start_with(
+        respond: impl Fn(&Request) -> ResponseTemplate + Send + Sync + 'static,
+    ) -> Self {
         let model = MockServer::start().await;
         let observed: Arc<Mutex<Option<Arc<CitationIndex>>>> = Arc::default();
         let turns: Arc<Mutex<Vec<IndexCounts>>> = Arc::default();
@@ -1098,14 +1101,13 @@ struct Cost {
 /// # Panics
 /// Panics when Bifrost read decisions cannot be counted.
 async fn measured<T>(
-    files: &Files,
+    server: &WyrdTestServer,
     capture: &StatementCapture,
     metrics: &metrics_exporter_prometheus::PrometheusHandle,
     index: &CitationIndex,
     access: impl std::future::Future<Output = T>,
 ) -> (T, Cost) {
-    let reads = files
-        .server
+    let reads = server
         .bifrost_read_decision_count()
         .await
         .expect("read decisions count");
@@ -1114,18 +1116,18 @@ async fn measured<T>(
     let value = access.instrument(tracing::info_span!(BUDGET)).await;
     let statements = capture.take();
     let after = (index.counts(), metrics.render());
-    let bifrost_reads = files
-        .server
+    let bifrost_reads = server
         .bifrost_read_decision_count()
         .await
         .expect("read decisions count")
         - reads;
     let cost = Cost {
-        counts: counts(
-            after.0.extracted - before.0.extracted,
-            after.0.storage_hit - before.0.storage_hit,
-            after.0.memory_hit - before.0.memory_hit,
-        ),
+        counts: IndexCounts {
+            extracted: after.0.extracted - before.0.extracted,
+            storage_hit: after.0.storage_hit - before.0.storage_hit,
+            memory_hit: after.0.memory_hit - before.0.memory_hit,
+            waited: after.0.waited - before.0.waited,
+        },
         gets: operations(&after.1, "get") - operations(&before.1, "get"),
         puts: operations(&after.1, "put") - operations(&before.1, "put"),
         statements: statements.len(),
@@ -1196,7 +1198,7 @@ async fn index_work_is_per_document_at_one_and_fifty_citations() {
             .reader(tenant, HostedLimits::default(), &index, &slots)
             .await;
         let (read, source) = Box::pin(measured(
-            &files,
+            &files.server,
             capture,
             &metrics,
             &index,
@@ -1212,8 +1214,14 @@ async fn index_work_is_per_document_at_one_and_fifty_citations() {
             let evidence = files
                 .reader(tenant, HostedLimits::default(), &index, &slots)
                 .await;
-            let (reasons, cost) =
-                measured(&files, capture, &metrics, &index, evidence.validate(&cited)).await;
+            let (reasons, cost) = measured(
+                &files.server,
+                capture,
+                &metrics,
+                &index,
+                evidence.validate(&cited),
+            )
+            .await;
             assert_eq!(
                 reasons.expect("classified"),
                 vec![None; citations.len()],
@@ -1284,10 +1292,11 @@ async fn index_work_is_per_document_at_one_and_fifty_citations() {
     );
     drop(pressure);
     assert_eq!(memory.used(), 0, "refusal retained no bytes");
-    let ((first, second), staging) = Box::pin(measured(&files, capture, &metrics, &index, async {
-        tokio::join!(pool.open(&mounts, &evidence), pool.open(&mounts, &evidence))
-    }))
-    .await;
+    let ((first, second), staging) =
+        Box::pin(measured(&files.server, capture, &metrics, &index, async {
+            tokio::join!(pool.open(&mounts, &evidence), pool.open(&mounts, &evidence))
+        }))
+        .await;
     let workspace = Arc::new(first.expect("the workspace opens"));
     drop(second.expect("the concurrent workspace opens"));
     assert_eq!(
@@ -1301,10 +1310,11 @@ async fn index_work_is_per_document_at_one_and_fifty_citations() {
     let pressure = memory
         .try_charge(memory.available())
         .expect("leave only the cached bytes");
-    let ((left, right), reuse) = Box::pin(measured(&files, capture, &metrics, &index, async {
-        tokio::join!(pool.open(&mounts, &evidence), pool.open(&mounts, &evidence))
-    }))
-    .await;
+    let ((left, right), reuse) =
+        Box::pin(measured(&files.server, capture, &metrics, &index, async {
+            tokio::join!(pool.open(&mounts, &evidence), pool.open(&mounts, &evidence))
+        }))
+        .await;
     assert_eq!(reuse.gets, 0, "cached mounts need no download");
     for mounted in [left, right] {
         let mounted = mounted.expect("cached staging needs no new body buffer");
@@ -1318,7 +1328,7 @@ async fn index_work_is_per_document_at_one_and_fifty_citations() {
     let reader = workspace.reader().await;
     drop(workspace);
     let (found, cost) = measured(
-        &files,
+        &files.server,
         capture,
         &metrics,
         &index,
@@ -1360,7 +1370,7 @@ async fn index_work_is_per_document_at_one_and_fifty_citations() {
         Some("rule 1 of 50"),
     );
     let (classified, validation) = measured(
-        &files,
+        &files.server,
         capture,
         &metrics,
         &index,
@@ -1440,7 +1450,7 @@ async fn search_mount_costs(
         ] {
             let reader = workspace.reader().await;
             let ((result, references), cost) = measured(
-                files,
+                &files.server,
                 capture,
                 metrics,
                 &index,
@@ -1537,8 +1547,14 @@ async fn alias_costs(
             .await;
         let cited: Vec<_> = citations.iter().collect();
         for (expected, gets, puts) in [(counts(1, 0, 0), 2, 1), (counts(0, 1, 0), 1, 0)] {
-            let (reasons, cost) =
-                measured(files, capture, metrics, &index, evidence.validate(&cited)).await;
+            let (reasons, cost) = measured(
+                &files.server,
+                capture,
+                metrics,
+                &index,
+                evidence.validate(&cited),
+            )
+            .await;
             assert_eq!(reasons.expect("classified"), vec![None; cited.len()]);
             assert_eq!(
                 cost,
@@ -1569,8 +1585,14 @@ async fn alias_costs(
             &cite("pdf", pointer(), Some(&days)),
             &cite("unpinned", pointer(), Some(&days)),
         ];
-        let (reasons, cost) =
-            measured(files, capture, metrics, &index, evidence.validate(&mixed)).await;
+        let (reasons, cost) = measured(
+            &files.server,
+            capture,
+            metrics,
+            &index,
+            evidence.validate(&mixed),
+        )
+        .await;
         let reasons = reasons.expect("classified by each slot's own format");
         assert!(
             matches!(&reasons[..], [None, Some(text), None, Some(pdf), Some(unpinned)]
@@ -2468,4 +2490,856 @@ async fn reloaded_outputs_validate_the_locations_and_quotes_they_showed() {
         (0, documents.len() as u64),
         "the new process reloads every output from storage"
     );
+}
+
+/// The same required-citation policy in default and passage mode.
+///
+/// # Panics
+/// Panics when the selected precision cannot be declared.
+fn highlight_policy(passage: bool) -> Arc<wyrd_spec::card::verifier::VerifierSpec> {
+    use wyrd_spec::card::verifier::VerifierSpec;
+    let mut declaration = cited_policy(
+        json!({"policy": {"type": "media", "formats": ["pdf"]}, "claim": {"type": "json"}}),
+        json!("inputs.policy"),
+    );
+    // Keep a spare turn: Skald skips review on the final allowed reply.
+    declaration["requirements"][0]["check"]["agent"]["run_config"]["max_iterations"] = json!(5);
+    if passage {
+        declaration["requirements"][0]["check"]["citation_precision"] = json!("passage");
+    }
+    let spec: VerifierSpec = serde_json::from_value(declaration).expect("precision decodes");
+    spec.validate().expect("required precision is valid");
+    Arc::new(spec)
+}
+
+impl Desk {
+    /// Observe the real hosted blocks under this test's memory budget.
+    ///
+    /// # Panics
+    /// Panics if the pool fails to start or the observation lock is poisoned.
+    async fn highlight_blocks(&self, process: &ProcessResources) -> HostedBlocks {
+        let blocks = HostedBlocks::start(
+            crate::sandbox_worker::worker(),
+            HostedLimits {
+                monty_min_workers: 0,
+                ..HostedLimits::default()
+            },
+            process,
+            std::env::temp_dir(),
+        )
+        .await
+        .expect("hosted process");
+        *self.observed.lock().expect("observed index") = Some(Arc::clone(blocks.index()));
+        blocks
+    }
+
+    /// Bind a fresh execution to the uploaded File and the gateway deployment.
+    ///
+    /// # Panics
+    /// Panics if the fixture Verifier name is invalid.
+    fn highlight_engine(&self, blocks: &HostedBlocks) -> vala_verify::blocks::VerificationEngine {
+        use vala_verify::blocks::{BlockClock, DriftChecks};
+        use wyrd_server::components::gateway::GatewayCallContext;
+        use wyrd_server::verification::hosted::blocks::Execution;
+        use wyrd_server::verification::telemetry::{Envelopes, ExecutionMode};
+        use wyrd_spec::auth::CardPermissionScope;
+        use wyrd_spec::envelope::CardKind;
+        use wyrd_spec::ids::CardName;
+
+        let caller = user(
+            self.server.data_tenant_id(),
+            [
+                Permission::gateway_invoke_any(),
+                Permission::tool_invoke_any(),
+                Permission::card_read(),
+            ],
+        );
+        let scope = CardPermissionScope::Family {
+            kind: CardKind::Verifier,
+            name: CardName::new("ci-file-policy").expect("Verifier name"),
+        };
+        blocks.engine(
+            self.server.state(),
+            Execution {
+                caller: &caller,
+                verifier: &scope,
+                routes: &BTreeMap::new(),
+                subject: GatewayCallContext::default(),
+                defer_unlanded_traces: false,
+                drift: DriftChecks::new(None, BTreeMap::new(), BTreeMap::new()),
+                clock: BlockClock::default(),
+                envelopes: Envelopes::default(),
+                execution: None,
+                mode: ExecutionMode::Direct,
+                pull_request: None,
+            },
+        )
+    }
+}
+
+/// Submit a real read reference and a second invalid selection. Only repair
+/// the latter after the server identifies it. Keep the first quote unchanged.
+fn highlight_reply(request: &Request, automatic: bool) -> ResponseTemplate {
+    let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+    let results = tool_results(&body);
+    let [_, search, read] = results.as_slice() else {
+        return judge(request);
+    };
+    let hit = &search["matches"][0];
+    let unit = &read["units"][1];
+    let quote = if automatic {
+        &Value::Null
+    } else {
+        &unit["text"]
+    };
+    let mut citations = vec![json!({"reference": unit["reference"], "quote": quote})];
+    if !corrected(&body) {
+        citations.push(json!({"reference": hit["reference"], "quote": "UNSHOWN-POLICY"}));
+    }
+    let verdict =
+        json!({"outcome": "passed", "reason": "the clause permits it", "citations": citations});
+    completion(json!({"role": "assistant", "content": verdict.to_string()}))
+}
+
+/// Run the real hosted judge with a fresh index. The padded PDF has the
+/// identical visible clause but exceeds this process's source retention
+/// allowance. Its review and settlement must acquire the original again.
+///
+/// # Panics
+/// Panics on missing work samples, skipped review, leaked corrections or
+/// a verdict that does not cite the complete original sentence.
+async fn highlight_costs(
+    passage: bool,
+    automatic: bool,
+    capture: &StatementCapture,
+    metrics: &metrics_exporter_prometheus::PrometheusHandle,
+) -> Vec<Cost> {
+    let spec = highlight_policy(passage);
+    let boundaries = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&boundaries);
+    let recorder = metrics.clone();
+    let desk = Desk::start_with(move |request| {
+        let rendered = recorder.render();
+        observed
+            .lock()
+            .expect("storage observations")
+            .push(operations(&rendered, "get"));
+        highlight_reply(request, automatic)
+    })
+    .await;
+    let process = crate::sandbox_worker::process(8 << 20);
+    let blocks = desk.highlight_blocks(&process).await;
+    let clause = "Refund clause: refunds within 30 days of receipt.";
+    let policy = policy_pdf(&["Policy overview", clause]);
+    let mut padded = policy.clone();
+    let trailer = padded
+        .windows(7)
+        .position(|part| part == b"trailer")
+        .expect("PDF trailer");
+    padded.splice(trailer..trailer, std::iter::repeat_n(b' ', 1 << 20));
+    assert!(padded.len() as u64 > process.memory().limit() / 8);
+    let http_before = samples(&metrics.render(), "wyrd_http_requests_total", "");
+    desk.upload(&policy).await;
+    desk.upload(&padded).await;
+    assert!(samples(&metrics.render(), "wyrd_http_requests_total", "") > http_before);
+    capture.take();
+    sqlx::query("SELECT 1")
+        .execute(&desk.server.app_pool())
+        .instrument(tracing::info_span!(BUDGET))
+        .await
+        .expect("SQL calibration");
+    assert!(
+        capture
+            .take()
+            .iter()
+            .any(|(_, sql)| sql.contains("SELECT 1"))
+    );
+    let mut costs = Vec::new();
+    for (bytes, expected) in [
+        (&policy, counts(1, 0, 4)),
+        (&policy, counts(0, 0, 5)),
+        (&padded, counts(1, 0, 4)),
+    ] {
+        let engine = desk.highlight_engine(&blocks);
+        let inputs = serde_json::from_value(file_inputs(bytes)).expect("pinned File inputs");
+        let before = metrics.render();
+        let initial_gets = operations(&before, "get");
+        let (outcome, cost) = Box::pin(measured(
+            &desk.server,
+            capture,
+            metrics,
+            blocks.index(),
+            engine.run(
+                Arc::clone(&spec),
+                inputs,
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            ),
+        ))
+        .await;
+        let after = metrics.render();
+        let result = json!({"outcome": outcome.expect("judge runs").value});
+        let cited = cited_page(&result, "policy", clause);
+        assert_eq!(cited["quote"], clause);
+        let requests = desk.requests().await;
+        let turns = &requests[costs.len() * 4..];
+        assert_eq!(turns.len(), 4);
+        assert_eq!(evidence_turns(turns, "policy", clause), clause);
+        let correction = turns[3]["messages"]
+            .as_array()
+            .expect("messages")
+            .last()
+            .expect("repair")["content"]
+            .as_str()
+            .expect("repair text");
+        assert!(
+            correction.contains("citations[1]") && !correction.contains("citations[0]"),
+            "{correction}"
+        );
+        assert!(!correction.contains("UNSHOWN-POLICY") && !correction.contains(clause));
+        for source in [
+            &tool_results(&turns[3])[1]["matches"][0],
+            &tool_results(&turns[3])[2]["units"][1],
+        ] {
+            assert!(!correction.contains(source["reference"].as_str().expect("issued ID")));
+        }
+        assert_eq!(cost.counts, expected, "{cost:?}");
+        // Only the uploaded File inventory uses Bifrost. The direct engine
+        // has no SQL lookup after the caller and policy have been supplied.
+        assert_eq!((cost.statements, cost.bifrost_reads), (0, 1), "{cost:?}");
+        // Each stage has one original. The index GET waits for staging,
+        // and the repair and settlement each depend on the previous reply.
+        let mut ends = std::mem::take(&mut *boundaries.lock().expect("storage observations"));
+        ends.push(operations(&after, "get"));
+        let mut previous = initial_gets;
+        let waves: Vec<_> = ends
+            .into_iter()
+            .map(|end| {
+                let reads = end - previous;
+                previous = end;
+                reads
+            })
+            .collect();
+        let miss = u64::from(bytes == &padded);
+        assert_eq!(
+            waves,
+            [1, expected.extracted, 0, miss, 2 * miss],
+            "{cost:?}"
+        );
+        for operation in ["get", "put"] {
+            let completed = |rendered: &str| {
+                samples(
+                    rendered,
+                    "wyrd_storage_operation_duration_seconds_count",
+                    &format!("operation=\"{operation}\""),
+                )
+            };
+            assert_eq!(
+                completed(&after) - completed(&before),
+                operations(&after, operation) - operations(&before, operation),
+                "each storage operation completed"
+            );
+        }
+        assert_eq!((cost.http, cost.indexing_statements), (0, 0));
+        costs.push(cost);
+    }
+    assert_eq!(costs[0].gets, costs[1].gets + 1);
+    assert_eq!(costs[0].puts, costs[1].puts + 1);
+    assert_eq!(costs[2].gets, costs[0].gets + 3);
+    costs
+}
+
+/// Calibrate the access counters independently of passage declaration support.
+///
+/// # Panics
+/// Panics if any explicit baseline cannot complete or observe real IO.
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_highlights_measure_cold_warm_and_unretained_originals() {
+    let capture = StatementCapture::installed(&[BUDGET, "verification.citation_index"]);
+    let metrics = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .install_recorder()
+        .expect("recorder");
+    assert_eq!(
+        highlight_costs(false, false, capture, &metrics).await.len(),
+        3
+    );
+}
+
+/// Selecting the displayed text costs the same through repair and final
+/// classification as explicitly supplying it, even without source retention.
+///
+/// # Panics
+/// Panics when either arm loses a result or changes the operation budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn automatic_highlights_reuse_explicit_validation_work() {
+    let capture = StatementCapture::installed(&[BUDGET, "verification.citation_index"]);
+    let metrics = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .install_recorder()
+        .expect("recorder");
+    let explicit = highlight_costs(true, false, capture, &metrics).await;
+    let automatic = highlight_costs(true, true, capture, &metrics).await;
+    assert_eq!(automatic, explicit);
+}
+
+/// Search two original CSV rows, follow the real piece cursor and attempt
+/// to cite a unique suffix that the search reference never displayed.
+fn csv_highlights(request: &Request, persist: bool) -> ResponseTemplate {
+    let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+    let results = tool_results(&body);
+    let path = "/inputs/policy.csv";
+    let Some(search) = results.first() else {
+        return tool_calls(&[
+            invoke(
+                "fs.search",
+                &json!({"path": path, "view": "evidence", "query": CLAUSE}),
+            ),
+            invoke("fs.read", &json!({"path": path, "view": "evidence"})),
+        ]);
+    };
+    if let Some(next) = results.last().and_then(|read| read["next"].as_u64()) {
+        return tool_call(
+            "fs.read",
+            &json!({"path": path, "view": "evidence", "start": next}),
+        );
+    }
+    let short = &search["matches"][0]["reference"];
+    let long = &search["matches"][1]["reference"];
+    let citations = if persist {
+        vec![json!({"reference": long, "quote": "UNSEEN-SUFFIX"})]
+    } else {
+        let mut citations = vec![json!({"reference": short, "quote": null})];
+        if corrected(&body) {
+            citations.push(json!({"reference": long, "quote": "Refund clause 🦀"}));
+        } else {
+            for quote in ["UNSEEN-SUFFIX", "Refund clause 🐍", "éé"] {
+                citations.push(json!({"reference": long, "quote": quote}));
+            }
+        }
+        citations
+    };
+    let verdict = json!({"outcome": "passed", "reason": "refund terms apply", "citations": citations, "data": {"approved": true}});
+    completion(json!({"role": "assistant", "content": verdict.to_string()}))
+}
+
+/// A short CSV hit is a complete original row. Reading the long row by
+/// cursor recovers every scalar, while only the actual search window can
+/// be selected with that hit's ID, even after the model sees the suffix.
+///
+/// # Panics
+/// Panics on missing or reordered text, invalid selection, leaked evidence,
+/// failure to repair or loss of original physical line attribution.
+#[tokio::test(flavor = "multi_thread")]
+async fn passage_selection_is_confined_to_its_displayed_csv_window() {
+    csv_window(CsvSelection::Repair).await;
+    csv_window(CsvSelection::Exhaust).await;
+}
+
+/// The suffix is authentic at its original line. The default source policy
+/// accepts that explicit quote even though the search excerpt omits it.
+///
+/// # Panics
+/// Panics when the explicit quote fails validation or cannot be read back.
+#[tokio::test(flavor = "multi_thread")]
+async fn source_precision_accepts_the_unique_suffix_of_the_original_csv_line() {
+    csv_window(CsvSelection::Source).await;
+}
+
+/// What the judge submits for the long row and what precision governs it.
+enum CsvSelection {
+    /// The unique suffix under the default whole-location quote rules.
+    Source,
+    /// A displayed narrowing after one indexed correction.
+    Repair,
+    /// The unique but undisplayed suffix on every answer through exhaustion.
+    Exhaust,
+}
+
+/// Compare an exact narrowing with persistent selection outside the search
+/// window, including the final answer which bypasses the correction loop.
+///
+/// # Panics
+/// Panics when the recorded result, provider turns or evidence differ.
+async fn csv_window(selection: CsvSelection) {
+    let passage = !matches!(selection, CsvSelection::Source);
+    let persist = !matches!(selection, CsvSelection::Repair);
+    let desk = Desk::start_with(move |request| csv_highlights(request, persist)).await;
+    let mut declaration = cited_policy(
+        json!({"policy": {"type": "media", "formats": ["csv"]}, "claim": {"type": "json"}}),
+        json!("inputs.policy"),
+    );
+    let check = &mut declaration["requirements"][0]["check"];
+    check["workspace"] = json!({"/inputs/policy.csv": "inputs.policy"});
+    if passage {
+        check["citation_precision"] = json!("passage");
+    }
+    let budget = 8;
+    check["agent"]["run_config"]["max_iterations"] = json!(budget);
+    check["agent"]["prompt"]["response_format"] = json!({
+        "kind": "verdict",
+        "data": {"type": "object", "properties": {"approved": {"type": "boolean"}},
+                 "required": ["approved"], "additionalProperties": false},
+    });
+    let verifier = desk
+        .server
+        .verification_fixture()
+        .await
+        .expect("fixture")
+        .verifier("csv-window", &declaration)
+        .await
+        .expect("passage declaration");
+    let short = format!("short,{CLAUSE} applies through {} days.", "2".repeat(188));
+    let long = format!(
+        "long,{}{CLAUSE} 🦀{}{}UNSEEN-SUFFIX",
+        "é".repeat(100),
+        "é".repeat(1050),
+        "a".repeat(66000)
+    );
+    let csv = format!("code,terms\r\n{short}\r\n{long}");
+    desk.upload(csv.as_bytes()).await;
+    let mut inputs = file_inputs(csv.as_bytes());
+    inputs["policy"]["format"] = json!("csv");
+    let judged = desk.verify(&verifier, inputs).await;
+    let id = serde_json::from_value(judged["execution_id"].clone()).expect("execution ID");
+    let reader = client(desk.server.base_url().expect("server URL"), &desk.jwt);
+    let saved = wyrd_client::verify::Execution::connect_with(id, &reader)
+        .await
+        .expect("execution handle")
+        .wait(Duration::from_secs(30))
+        .await
+        .expect("recorded CSV outcome");
+    assert_eq!(json!(saved.outcome), judged["outcome"]);
+    let requirement = &judged["outcome"]["requirements"][0];
+    let source =
+        |line| json!({"slot": "policy", "locator": {"lines": {"start": line, "end": line}}});
+    let requests = desk.requests().await;
+    let last = requests.last().expect("final model request");
+    let tools = tool_results(last);
+    let (search, reads) = tools.split_first().expect("search");
+    assert_eq!(search["truncated"], false);
+    assert_eq!(search["matches"].as_array().expect("two rows").len(), 2);
+    assert_eq!(search["matches"][1]["source"], source(3));
+    let reference = search["matches"][1]["reference"]
+        .as_str()
+        .expect("long search ID");
+    assert_eq!(long.matches("UNSEEN-SUFFIX").count(), 1);
+    let window = search["matches"][1]["text"].as_str().expect("long hit");
+    assert!(!window.contains("UNSEEN-SUFFIX"));
+    let mut suffix = source(3);
+    suffix["quote"] = json!("UNSEEN-SUFFIX");
+    if !passage {
+        assert_eq!(requests.len(), reads.len() + 1);
+        assert_eq!(judged["outcome"]["verdict"], "passed");
+        assert_eq!(requirement["citations"], json!([suffix]));
+        assert_eq!(requirement["data"], json!({"approved": true}));
+        return;
+    }
+    assert_eq!(search["matches"][0]["text"], short);
+    assert_eq!(window, long.chars().skip(85).take(1000).collect::<String>());
+    assert!(reads.len() >= 2, "read must resume through next");
+    let mut seen = BTreeSet::new();
+    let mut rows = [String::new(), String::new(), String::new()];
+    for (page, read) in reads.iter().enumerate() {
+        for unit in read["units"].as_array().expect("read pieces") {
+            let at = unit["source"]["locator"]["lines"]["start"]
+                .as_u64()
+                .expect("line") as usize;
+            assert_eq!(unit["source"], source(at));
+            assert!(seen.insert(unit["reference"].as_str().expect("ID")));
+            let piece = unit["text"].as_str().expect("piece");
+            assert!((1..=1000).contains(&piece.chars().count()));
+            rows[at - 1].push_str(piece);
+        }
+        assert_eq!(
+            read["next"],
+            if page + 1 == reads.len() {
+                Value::Null
+            } else {
+                json!(seen.len())
+            }
+        );
+    }
+    assert_eq!(
+        rows.each_ref().map(String::as_str),
+        ["code,terms", &short, &long]
+    );
+    if persist {
+        assert_eq!(
+            requests.len(),
+            budget,
+            "the last answer must exhaust review"
+        );
+        let repairs = &requests[reads.len() + 1..];
+        assert!(!repairs.is_empty(), "the first answer must be reviewed");
+        for request in repairs {
+            let messages = request["messages"].as_array().expect("repair messages");
+            let correction = messages.last().expect("correction");
+            assert_eq!(correction["role"], "user");
+            let text = correction["content"].as_str().expect("correction text");
+            assert!(text.contains("citations[0]:"), "{text}");
+            assert!(!text.contains(reference) && !text.contains("UNSEEN-SUFFIX"));
+            let answer: Value = serde_json::from_str(
+                messages[messages.len() - 2]["content"]
+                    .as_str()
+                    .expect("previous answer"),
+            )
+            .expect("structured answer");
+            assert_eq!(
+                answer["citations"],
+                json!([{"reference": reference, "quote": "UNSEEN-SUFFIX"}])
+            );
+        }
+        assert_eq!(judged["outcome"]["verdict"], "inconclusive");
+        assert_eq!(requirement["outcome"], "inconclusive");
+        let classification = requirement["reason"].as_str().expect("classification");
+        assert!(classification.contains("invalid citation"));
+        for key in ["citations", "detail", "data"] {
+            assert!(requirement.get(key).is_none(), "{requirement}");
+        }
+        let [rejected] = requirement["rejected_citations"]
+            .as_array()
+            .expect("diagnostics")
+            .as_slice()
+        else {
+            panic!("one rejected selection: {requirement}");
+        };
+        assert_eq!(rejected["citation"], suffix);
+        let reason = rejected["reason"].as_str().expect("rejection reason");
+        assert!(!reason.trim().is_empty());
+        for secret in [reference, "UNSEEN-SUFFIX", CLAUSE] {
+            assert!(!reason.contains(secret) && !classification.contains(secret));
+        }
+        return;
+    }
+    assert_eq!(judged["outcome"]["verdict"], "passed", "{judged}");
+    assert_eq!(requirement["data"], json!({"approved": true}));
+    let citations = &requirement["citations"];
+    assert_eq!(citations.as_array().expect("citations").len(), 2);
+    for (i, text) in [short.as_str(), "Refund clause 🦀"].into_iter().enumerate() {
+        let mut expected = source(i + 2);
+        expected["quote"] = json!(text);
+        assert_eq!(citations[i], expected);
+    }
+    assert_eq!(requests.len(), reads.len() + 2);
+    let correction = last["messages"]
+        .as_array()
+        .expect("messages")
+        .last()
+        .expect("repair")["content"]
+        .as_str()
+        .expect("repair text");
+    for index in [1, 2, 3] {
+        assert!(
+            correction.contains(&format!("citations[{index}]")),
+            "{correction}"
+        );
+    }
+    for hidden in ["citations[0]", "UNSEEN-SUFFIX", "🐍", "éé", reference] {
+        assert!(!correction.contains(hidden), "{correction}");
+    }
+}
+
+// Reuse the server unit tests' allocator. Only a poll of the measured
+// engine on this thread observes the independently sized PDF line.
+#[path = "../../src/test_support/counting_allocator.rs"]
+mod counting_allocator;
+
+#[global_allocator]
+static ALLOCATOR: counting_allocator::CountingAllocator = counting_allocator::CountingAllocator;
+
+/// A prime length distinct from the serialized citation, page and tool envelope.
+const LINE_BYTES: usize = 997;
+
+/// Allocation observations after the provider has returned the compact IDs.
+#[derive(Default, Debug)]
+struct Copies {
+    /// Payload-sized allocations since the provider issued the compact answer.
+    count: usize,
+    /// Copies that outran the reservation before a capacity refusal.
+    unreserved: usize,
+}
+
+thread_local! {
+    /// The provider opens the observation interval only after the real read.
+    static WATCH: std::cell::RefCell<Option<(ByteLedger, Arc<std::sync::atomic::AtomicU64>, Copies)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl counting_allocator::CountingAllocator {
+    /// Sample the live ledger *before* System supplies the requested buffer.
+    /// No lock, allocation, logging or panic is safe in the allocator.
+    fn charge(bytes: usize) {
+        if bytes != LINE_BYTES {
+            return;
+        }
+        let _ = WATCH.try_with(|watch| {
+            let Ok(mut watch) = watch.try_borrow_mut() else {
+                return;
+            };
+            if let Some((ledger, start, copies)) = watch.as_mut() {
+                let available = start.load(std::sync::atomic::Ordering::Acquire);
+                if available != 0 {
+                    copies.count = copies.count.saturating_add(1);
+                    let required = copies.count.saturating_mul(LINE_BYTES) as u64;
+                    if available.saturating_sub(ledger.available()) < required {
+                        copies.unreserved = copies.unreserved.saturating_add(1);
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Run the same real three-turn hosted exchange with a short or long selection.
+/// In the three-turn configuration only final settlement can resolve the ID.
+/// A spare turn additionally runs the correction reviewer.
+///
+/// # Panics
+/// Panics on a skipped reply, an unobserved fitting copy or an over-limit copy.
+async fn repeated_selections(include_passage: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const ROOM: u64 = 64 << 10;
+    const MANY: usize = 128;
+    let process = crate::sandbox_worker::process(32 << 20);
+    let memory = process.memory().clone();
+    let short = "Refund clause: short.";
+    let line = format!("{CLAUSE} {}", "x".repeat(LINE_BYTES - CLAUSE.len() - 1));
+    let policy = policy_pdf(&[short, &line]);
+    let start = Arc::new(AtomicU64::new(0));
+    let signal = Arc::clone(&start);
+    let ledger = memory.clone();
+    let reply = Arc::new(Mutex::new((0_usize, 0_usize, 0_u64, None)));
+    let provider = Arc::clone(&reply);
+    let expected = line.clone();
+    let desk = Desk::start_with(move |request| {
+        let body: Value = serde_json::from_slice(&request.body).expect("model request");
+        let results = tool_results(&body);
+        let [_, _, read] = results.as_slice() else {
+            return judge(request);
+        };
+        assert_eq!(read["units"][0]["text"], short);
+        assert_eq!(read["units"][1]["text"], expected);
+        let mut current = provider.lock().expect("reply");
+        assert!(current.3.is_none(), "unexpected repair");
+        let id = read["units"][current.0]["reference"]
+            .as_str()
+            .expect("issued reference");
+        let citations = vec![json!({"reference": id, "quote": null}); current.1];
+        let verdict = json!({"outcome":"passed","reason":"within policy","citations":citations});
+        let wire = json!({"role":"assistant","content":verdict.to_string()});
+        assert!(serde_json::to_vec(&wire).expect("wire bytes").len() < ROOM as usize / 4);
+        let response = completion(wire);
+        current.3 = Some(
+            ledger
+                .try_charge(ledger.available() - current.2)
+                .expect("controlled output headroom"),
+        );
+        assert_eq!(ledger.available(), current.2);
+        signal.store(current.2, Ordering::Release);
+        response
+    })
+    .await;
+    let blocks = desk.highlight_blocks(&process).await;
+    desk.upload(&policy).await;
+    assert!(MANY * LINE_BYTES > ROOM as usize);
+    let mut settled = None;
+    let mut source_room = None;
+    // Compare the same read on a warm original before the model answers.
+    for (passage, turns) in [(false, 3), (false, 5), (true, 3), (true, 5)] {
+        if passage && !include_passage {
+            break;
+        }
+        let spec = highlight_policy(passage);
+        let mut declaration = serde_json::to_value(&spec).expect("declaration");
+        declaration["requirements"][0]["check"]["agent"]["run_config"]["max_iterations"] =
+            json!(turns);
+        let spec = Arc::new(serde_json::from_value(declaration).expect("turn budget"));
+        for (page, copies, room) in [
+            (0, MANY, ROOM),
+            (1, 1, ROOM),
+            (1, MANY, ROOM),
+            (1, MANY, 2 << 20),
+        ] {
+            *reply.lock().expect("reply") = (page, copies, room, None);
+            let engine = desk.highlight_engine(&blocks);
+            let inputs = serde_json::from_value(file_inputs(&policy)).expect("File inputs");
+            start.store(0, Ordering::Release);
+            WATCH.set(Some((
+                memory.clone(),
+                Arc::clone(&start),
+                Copies::default(),
+            )));
+            let outcome = Box::pin(engine.run(
+                Arc::clone(&spec),
+                inputs,
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            ))
+            .await;
+            let (_, _, observed) = WATCH.take().expect("observation armed");
+            let pressure = reply
+                .lock()
+                .expect("reply")
+                .3
+                .take()
+                .expect("provider reply");
+            assert_eq!(start.load(Ordering::Acquire), room);
+            let at_read = pressure.bytes() + room;
+            if passage {
+                assert!(
+                    at_read + LINE_BYTES as u64 <= source_room.expect("source control"),
+                    "displayed passage was not charged"
+                );
+            } else {
+                source_room = Some(at_read);
+            }
+            drop(pressure);
+            let calls = desk.take_turns();
+            assert_eq!(calls.len(), 3);
+            let denied = passage && page == 1 && copies == MANY && room == ROOM;
+            if denied {
+                assert!(
+                    matches!(outcome, Err(EngineError::Busy(_))),
+                    "over-limit output must be refused"
+                );
+                assert_eq!(
+                    blocks.index().counts(),
+                    calls[2],
+                    "no validation after refusal"
+                );
+                assert_eq!(observed.unreserved, 0, "{observed:?}");
+                assert!(observed.count * LINE_BYTES <= room as usize, "{observed:?}");
+            } else {
+                let judged = json!(outcome.expect("fitting selections").value);
+                let requirement = &judged["requirements"][0];
+                assert_eq!(requirement["outcome"], "passed");
+                let citations = requirement["citations"]
+                    .as_array()
+                    .expect("canonical citations");
+                assert_eq!(citations.len(), copies);
+                for citation in citations {
+                    let mut expected = json!({"slot":"policy","locator":{"page":page+1}});
+                    if passage {
+                        expected["quote"] = json!(if page == 0 { short } else { line.as_str() });
+                    }
+                    assert_eq!(citation, &expected);
+                }
+                assert!(blocks.index().counts().memory_hit > calls[2].memory_hit);
+                if passage && page == 1 {
+                    assert!(observed.count >= copies, "no payload signal: {observed:?}");
+                } else {
+                    assert_eq!(observed.count, 0, "non-payload noise: {observed:?}");
+                }
+            }
+            drop(engine);
+            let live = memory.used();
+            assert_eq!(*settled.get_or_insert(live), live, "residual charge");
+        }
+    }
+}
+
+/// Compact IDs fit the same budgets without automatic quote expansion.
+#[tokio::test(flavor = "multi_thread")]
+async fn compact_source_references_fit_before_passage_expansion() {
+    repeated_selections(false).await;
+}
+
+/// Calibrate a missed reservation and an admitted copy on this exact ledger.
+#[test]
+fn quote_allocations_distinguish_early_and_reserved_copies() {
+    let memory = ByteLedger::new(2 * LINE_BYTES as u64);
+    let line = "x".repeat(LINE_BYTES);
+    WATCH.set(Some((
+        memory.clone(),
+        Arc::new(std::sync::atomic::AtomicU64::new(memory.available())),
+        Copies::default(),
+    )));
+    let charge = memory.try_charge(LINE_BYTES as u64).expect("reservation");
+    let admitted = std::hint::black_box(line.clone());
+    // A second copy must not borrow the first one's reservation.
+    let early = std::hint::black_box(line.clone());
+    let (_, _, observed) = WATCH.take().expect("probe");
+    assert_eq!((observed.count, observed.unreserved), (2, 1));
+    drop((early, admitted, charge));
+    assert_eq!(memory.used(), 0);
+}
+
+/// Both review and final resolution must refuse oversized expansion before copying.
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_passage_selections_respect_remaining_attempt_memory() {
+    repeated_selections(true).await;
+}
+
+/// Observe the session's own ledger while the model holds an open result.
+/// The file, page, gateway and cached extraction stay fixed between policies.
+///
+/// # Panics
+/// Panics if workspace-free opening loses the selected page, fails to charge
+/// for the displayed bytes, or leaks the attempt reservation after settlement.
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_free_passage_owns_the_opened_text_until_settlement() {
+    use std::sync::OnceLock;
+    let process = crate::sandbox_worker::process(32 << 20);
+    let memory = process.memory().clone();
+    let original = Arc::new(OnceLock::<Value>::new());
+    let card = Arc::clone(&original);
+    let live = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&live);
+    let text = "z".repeat(LINE_BYTES);
+    let displayed = text.clone();
+    let desk = Desk::start_with(move |request| {
+        let body: Value = serde_json::from_slice(&request.body).expect("model request");
+        let tools = tool_results(&body);
+        let Some(open) = tools.last() else {
+            return tool_call("artifacts.open",&json!({
+                "source":{"artifact":{"card":card.get().expect("registered"),"path":"policy.pdf"}},
+                "selection":{"text":{"page":1}}
+            }));
+        };
+        let unit = &open["content"]["text"]["units"][0];
+        assert_eq!(unit["text"],displayed,"{open}");
+        let id = unit["reference"].as_str().expect("issued ID");
+        seen.lock().expect("ledger samples").push(memory.used());
+        let answer = json!({"outcome":"passed","reason":"verified","citations":[{"reference":id,"quote":null}]});
+        completion(json!({"role":"assistant","content":answer.to_string()}))
+    }).await;
+    original
+        .set(register_artifact(&desk, &policy_pdf(&[&text])).await)
+        .expect("one original");
+    let blocks = desk.highlight_blocks(&process).await;
+    let mut settled = None;
+    // Warm the extraction, then compare equal resident reads.
+    for passage in [false, false, true] {
+        let mut declaration = serde_json::to_value(highlight_policy(passage)).expect("Verifier");
+        declaration["inputs"]
+            .as_object_mut()
+            .expect("slots")
+            .remove("policy");
+        let check = &mut declaration["requirements"][0]["check"];
+        check.as_object_mut().expect("check").remove("workspace");
+        check["agent"]["tool_names"] = json!(["artifacts.open"]);
+        let spec = serde_json::from_value(declaration).expect("workspace-free check");
+        let inputs = serde_json::from_value(json!({"claim":{"kind":"json","value":"a refund"}}))
+            .expect("claim only");
+        let result = Box::pin(desk.highlight_engine(&blocks).run(
+            Arc::new(spec),
+            inputs,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        ))
+        .await
+        .expect("opened original");
+        assert_eq!(desk.take_turns().len(), 2);
+        let result = json!(result.value);
+        let requirement = &result["requirements"][0];
+        assert_eq!(requirement["outcome"], "passed", "{requirement}");
+        let citation = &requirement["citations"][0];
+        assert_eq!(citation["locator"], json!({"page":1}));
+        assert_eq!(citation["quote"].as_str(), passage.then_some(text.as_str()));
+        let after = process.memory().used();
+        assert_eq!(
+            *settled.get_or_insert(after),
+            after,
+            "settled attempt held bytes"
+        );
+    }
+    let samples = live.lock().expect("ledger samples");
+    assert_eq!(samples.len(), 3);
+    assert!(samples[2] >= samples[1] + text.len() as u64, "{samples:?}");
 }

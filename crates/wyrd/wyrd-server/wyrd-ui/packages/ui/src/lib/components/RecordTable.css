@@ -168,7 +168,7 @@
 }
 .wyrd-record-table-error .wyrd-record-table-name,
 .wyrd-record-table-error .wyrd-duration-bar-value {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 /* Ordinary, p95-or-slower and error durations, as in the Duration chart's key. */
 .wyrd-record-table-row .wyrd-duration-bar-bar {
@@ -246,10 +246,10 @@
 }
 .wyrd-record-table-errors,
 .wyrd-record-table-level-error {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 .wyrd-record-table-level-warn {
-  color: var(--warn);
+  color: var(--warn-text);
 }
 .wyrd-record-table-id {
   color: var(--declare);
@@ -325,7 +325,7 @@
   white-space: nowrap;
 }
 .wyrd-record-table-note {
-  color: var(--warn);
+  color: var(--warn-text);
 }
 .wyrd-record-table-resume:focus-visible,
 .wyrd-record-table-tool:focus-visible,

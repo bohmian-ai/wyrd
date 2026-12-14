@@ -182,11 +182,11 @@ export default function CardInventory({ input, result, actions = {}, onaction, l
                         <span role="cell" className="wyrd-card-inventory-name">
                           {item.name}
                         </span>
-                        <span role="cell">{item.version}</span>
+                        <span role="cell" className="wyrd-card-inventory-mono">{item.version}</span>
                         <span role="cell">
                           <span className={`wyrd-card-inventory-st wyrd-card-inventory-st-${item.status}`}>{item.status}</span>
                         </span>
-                        <span role="cell" className="wyrd-card-inventory-sub" title={item.card_uid}>
+                        <span role="cell" className="wyrd-card-inventory-sub wyrd-card-inventory-mono" title={item.card_uid}>
                           {fmtShortId(item.card_uid)}{' '}
                           <button type="button" className="wyrd-card-inventory-copy" aria-label={`Copy uid ${item.card_uid}`} onClick={() => copy(item.card_uid)}>
                             ⧉

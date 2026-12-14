@@ -151,7 +151,7 @@ export function RolePicker({ pick = 'select', exclude = [], initial }: { pick?: 
             Loading roles…
           </span>
         ) : pages.problem ? (
-          <span role="status" className="text-[12.5px] text-[var(--danger)]">
+          <span role="status" className="text-[12.5px] text-[var(--danger-text)]">
             <span aria-hidden="true">⊘</span> {pages.problem}
           </span>
         ) : (

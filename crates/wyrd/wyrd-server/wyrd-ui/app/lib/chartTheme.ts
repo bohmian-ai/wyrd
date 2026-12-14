@@ -14,30 +14,33 @@ export function useThemeMode(): 'dark' | 'light' {
   return mode;
 }
 
-function cssVar(name: string, fallback: string): string {
-  if (typeof window === 'undefined') return fallback;
-  const val = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-  return val || fallback;
-}
-
-/** Reads live theme tokens directly from CSS custom properties (single source of truth). */
-export function getChartPalette(themeMode: 'dark' | 'light') {
-  const dark = themeMode === 'dark';
+/**
+ * Reads live theme tokens from the CSS custom properties generated from
+ * brand/palette.json, resolving <html>'s computed style once. Values are empty
+ * during server render, where charts never draw. `themeMode` is a dependency
+ * key: callers recompute when the mode flips. `sans` is for labels and
+ * tooltips, `mono` for axis values.
+ */
+export function getChartPalette(_themeMode: 'dark' | 'light') {
+  const style = typeof window === 'undefined' ? null : getComputedStyle(document.documentElement);
+  const cssVar = (name: string) => style?.getPropertyValue(name).trim() ?? '';
   return {
-    text: cssVar('--text', dark ? '#edf0f7' : '#101014'),
-    muted: cssVar('--muted', dark ? '#8f92a5' : '#62626d'),
-    border: cssVar('--border', dark ? '#2b3044' : '#d9dde5'),
-    grid: cssVar('--border-soft', dark ? '#212536' : '#e8ebf0'),
-    tooltipBg: cssVar('--surface', dark ? '#12141c' : '#ffffff'),
-    tooltipBorder: cssVar('--border', dark ? '#2b3044' : '#d9dde5'),
-    declare: cssVar('--declare', dark ? '#7a8cff' : '#4d5ef0'),
-    observe: cssVar('--observe', '#c5f23b'),
-    series3: cssVar('--series-3', dark ? '#38bdf8' : '#0284c7'),
-    series4: cssVar('--series-4', dark ? '#a78bfa' : '#7c3aed'),
-    series5: cssVar('--series-5', dark ? '#2dd4bf' : '#0d9488'),
-    ok: cssVar('--ok', '#3dbe5a'),
-    warn: cssVar('--warn', '#f0a13c'),
-    danger: cssVar('--danger', '#e2484d'),
+    text: cssVar('--text'),
+    muted: cssVar('--muted'),
+    border: cssVar('--border'),
+    grid: cssVar('--border-soft'),
+    tooltipBg: cssVar('--surface'),
+    tooltipBorder: cssVar('--border'),
+    declare: cssVar('--declare'),
+    observe: cssVar('--observe'),
+    series3: cssVar('--series-3'),
+    series4: cssVar('--series-4'),
+    series5: cssVar('--series-5'),
+    ok: cssVar('--ok'),
+    warn: cssVar('--warn'),
+    danger: cssVar('--danger'),
+    sans: cssVar('--font-sans'),
+    mono: cssVar('--font-mono'),
   };
 }
 

@@ -3,14 +3,16 @@
  * production BFF (`node build/index.js`) behind a recording proxy to a real
  * bound Wyrd server (`pg_experiment_ui_e2e.rs::experiment_ui_journey`).
  *
- * Covers all four TASK-006 acceptance scenarios:
- * 1. Browse and compare recorded Runs (pointer/keyboard selection, independent
- *    comparison checkboxes/links, all 7 tabs, live active Run refresh).
+ * Covers four scenarios:
+ * 1. Browse and compare recorded Runs (the Run table opening a Run's own page
+ *    by pointer/keyboard, selection for comparison independent of opening, the
+ *    shareable comparison, all 7 Run tabs, live active Run refresh).
  * 2. Inspect actual files and native Bifrost tables (all viewers, HTML sandbox
  *    isolation + Source toggle, byte-exact downloads, populated + empty tables).
- * 3. Bounded loading and navigation (lazy tabs, Run metadata reuse, unselected
- *    file laziness, multipage Runs/files with tied sorts and beyond-page-1
- *    search, direct links/reload/Back/Forward, delayed obsolete responses).
+ * 3. Bounded loading and navigation (no per-row reads, page-local search,
+ *    bounded comparison reads, lazy tabs, Run metadata reuse, unselected file
+ *    laziness, multipage Runs/files with tied sorts and beyond-page-1 search,
+ *    direct links/reload/Back/Forward, delayed obsolete responses).
  * 4. Denied access and cross-tenant separation (scoped bare principal and
  *    second tenant isolation across BFF and API).
  */
@@ -388,18 +390,26 @@ function readKindsSince(session: Session, mark: number): string[] {
   return session.bffCalls.slice(mark).flatMap((call) => call.reads.map((read) => read.read));
 }
 
-/** Click one of the Experiment workspace tabs by its visible name. */
+/** Click one of a Run page's section tabs by its visible name. */
 async function openTab(session: Session, label: string): Promise<void> {
-  const tab = session.page
-    .getByRole('navigation', { name: /experiment/i })
+  await session.page
+    .getByRole('navigation', { name: 'Run sections' })
     .getByRole('link', { name: new RegExp(`^${label}$`, 'i') })
-    .or(session.page.getByRole('tab', { name: new RegExp(`^${label}$`, 'i') }))
-    .or(session.page.getByRole('button', { name: new RegExp(`^${label}$`, 'i') }));
-  await tab.first().click();
+    .click();
   await session.idle();
 }
 
-test('Scenario 1: browse and compare recorded Runs across all 7 tabs and refresh live updates', async () => {
+/** The page the Experiment workspace shows: the Run table, one Run, or a comparison. */
+const workspacePage = (page: Page) => page.getByTestId('experiment-workspace').getAttribute('data-page');
+
+/** Return from a Run or comparison page to the Run table. */
+async function backToRuns(session: Session): Promise<void> {
+  await session.page.getByTestId('back-to-runs').click();
+  await session.idle();
+  await eventually(() => workspacePage(session.page)).toBe('table');
+}
+
+test('Scenario 1: browse Runs, open one Run, compare selected Runs, every Run tab, and refresh live updates', async () => {
   const session = await signIn([{ key: A.key, apiKey: A.adminKey }]);
   const { page } = session;
   try {
@@ -407,55 +417,87 @@ test('Scenario 1: browse and compare recorded Runs across all 7 tabs and refresh
     await eventually(() => page.locator('main').innerText()).toContain(A.experiment.name);
     await eventually(() => page.locator('main').innerText()).toContain(A.trialAlpha.runName);
     await eventually(() => page.locator('main').innerText()).toContain(A.trialBeta.runName);
+    // The full-width table opens with no Run preselected; Card versions and YAML stay reachable, Experiment Files do not show.
+    expect(await workspacePage(page)).toBe('table');
+    expect(await page.locator('tr[aria-selected="true"]').count()).toBe(0);
+    const cardTabs = page.getByRole('navigation', { name: `${A.experiment.name} sections` });
+    expect((await cardTabs.getByRole('button').allInnerTexts()).map((text) => text.trim())).toEqual(['Runs', 'Versions', 'YAML']);
 
-    // Whole-row pointer click selects trial-beta.
-    const betaRow = page.locator(`tr[data-run="${A.trialBeta.runId}"]`).or(page.locator('tbody tr', { hasText: A.trialBeta.runName })).first();
-    const alphaRow = page.locator(`tr[data-run="${A.trialAlpha.runId}"]`).or(page.locator('tbody tr', { hasText: A.trialAlpha.runName })).first();
+    const betaRow = page.locator(`tr[data-run="${A.trialBeta.runId}"]`);
+    const alphaRow = page.locator(`tr[data-run="${A.trialAlpha.runId}"]`);
 
-    await betaRow.click({ position: { x: 220, y: 12 } });
+    // A pointer click on the row outside its controls opens trial-beta's own page.
+    await betaRow.locator('td').nth(2).click();
+    await session.idle();
     await eventually(() => new URL(page.url()).searchParams.get('run')).toBe(A.trialBeta.runId);
-    await eventually(() => betaRow.getAttribute('aria-selected')).toBe('true');
+    await eventually(() => page.getByTestId('run-page').getAttribute('data-run')).toBe(A.trialBeta.runId);
+    expect(await page.locator('main h1').first().innerText()).toContain(A.trialBeta.runName);
+    await backToRuns(session);
+    expect(new URL(page.url()).searchParams.get('run')).toBeNull();
 
-    // Keyboard Enter selects trial-alpha; Space selects trial-beta; Enter returns to trial-alpha.
+    // Keyboard Enter opens trial-alpha; Space opens trial-beta.
     await alphaRow.focus();
     await page.keyboard.press('Enter');
     await eventually(() => new URL(page.url()).searchParams.get('run')).toBe(A.trialAlpha.runId);
-    await eventually(() => alphaRow.getAttribute('aria-selected')).toBe('true');
-
+    await backToRuns(session);
     await betaRow.focus();
     await page.keyboard.press('Space');
     await eventually(() => new URL(page.url()).searchParams.get('run')).toBe(A.trialBeta.runId);
+    await backToRuns(session);
 
-    await alphaRow.focus();
-    await page.keyboard.press('Enter');
-    await eventually(() => new URL(page.url()).searchParams.get('run')).toBe(A.trialAlpha.runId);
+    // The Run name is a real link to its Run's address.
+    expect(await alphaRow.locator('a.row-title').getAttribute('href')).toContain(`run=${A.trialAlpha.runId}`);
 
-    // Comparison checkbox toggles comparison without replacing selected Run.
-    const betaCheckbox = betaRow.getByRole('checkbox');
-    await betaCheckbox.click();
-    await eventually(() => new URL(page.url()).searchParams.getAll('cmp').join(',')).toContain(A.trialBeta.runId);
-    await eventually(() => betaCheckbox.isChecked()).toBe(true);
-    expect(new URL(page.url()).searchParams.get('run')).toBe(A.trialAlpha.runId);
+    // Selecting for comparison starts empty, stays off the URL, and never opens a Run.
+    const compare = page.getByTestId('compare');
+    expect(await compare.isDisabled()).toBe(true);
+    await alphaRow.getByRole('checkbox').check();
+    await betaRow.getByRole('checkbox').check();
+    await eventually(() => betaRow.getAttribute('aria-selected')).toBe('true');
+    expect(await workspacePage(page)).toBe('table');
+    expect(new URL(page.url()).searchParams.get('run')).toBeNull();
+    expect(new URL(page.url()).searchParams.getAll('cmp')).toEqual([]);
+    expect(await page.getByTestId('selected-count').innerText()).toBe('2 of 3 selected');
 
-    // Embedded links inside rows retain their own hrefs.
-    const rowLinks = await alphaRow.locator('a').evaluateAll((links) => links.map((a) => a.getAttribute('href') ?? ''));
-    expect(rowLinks.some((href) => href.length > 0)).toBe(true);
+    // Compare opens one shareable comparison of exactly the selected Runs.
+    await compare.click();
+    await session.idle();
+    await eventually(() => workspacePage(page)).toBe('compare');
+    expect(new URL(page.url()).searchParams.getAll('cmp')).toEqual([A.trialAlpha.runId, A.trialBeta.runId]);
+    await eventually(() => page.getByTestId('compared').innerText()).toContain(A.trialBeta.runName);
+    expect(await page.getByTestId('compared').innerText()).toContain(A.trialAlpha.runName);
+    await eventually(() => page.locator('[data-testid="compare-curves"] [data-metric="val_auc"] [data-testid="chart-plot"]').count()).toBe(1);
+    // The two trials recorded different Model versions and parameter values.
+    expect(await page.getByTestId('cmp-identity').innerText()).toContain('≠ differs');
+    await page.getByTestId('params-all').click();
+    const paramText = await page.getByTestId('cmp-params').innerText();
+    for (const value of ['learning_rate', '0.025', 'adamw', '0.05', 'sgd', 'cosine']) expect(paramText).toContain(value);
+    expect(await page.getByTestId('cmp-metrics').innerText()).toContain('val_auc');
 
-    // Tab 2: Metrics — recorded histories and comparison overlay.
+    // A compared Run's chip opens that Run's page.
+    await page.locator(`[data-cmp="${A.trialAlpha.runId}"] a`).click();
+    await session.idle();
+    await eventually(() => page.getByTestId('run-page').getAttribute('data-run')).toBe(A.trialAlpha.runId);
+    expect(new URL(page.url()).searchParams.getAll('cmp')).toEqual([]);
+
+    // Tab 1: Overview — training curves, parameters, exact linked Cards.
+    await eventually(() => page.locator('[data-testid="overview-curves"] [data-metric="val_auc"] [data-testid="chart-plot"]').count()).toBe(1);
+    expect(await page.getByTestId('overview-params').innerText()).toContain('adamw');
+    expect(await page.getByTestId('overview-cards').innerText()).toContain(`${A.data.name}@${A.data.version}`);
+
+    // Tab 2: Metrics — recorded histories.
     await openTab(session, 'Metrics');
     await eventually(() => page.locator('main').innerText()).toContain('val_auc');
     await eventually(() => page.locator('main').innerText()).toContain('val_loss');
     await eventually(() => page.locator('[data-testid="chart-plot"], main svg').count()).toBeGreaterThan(0);
 
-    // Tab 3: Parameters — read-only typed values for both compared trials.
+    // Tab 3: Parameters — read-only typed values for trial-alpha.
     await openTab(session, 'Parameters');
     await eventually(() => page.locator('main').innerText()).toContain('learning_rate');
-    const paramText = await page.locator('main').innerText();
-    expect(paramText).toContain('0.025');
-    expect(paramText).toContain('adamw');
-    expect(paramText).toContain('0.05');
-    expect(paramText).toContain('sgd');
-    expect(paramText).toContain('cosine');
+    const alphaParams = await page.locator('main').innerText();
+    expect(alphaParams).toContain('0.025');
+    expect(alphaParams).toContain('adamw');
+    expect(alphaParams).not.toContain('sgd');
     // Parameters are read-only (no value editing inputs inside parameter table).
     expect(await page.locator('main table input[type="text"], main table input[type="number"]').count()).toBe(0);
 
@@ -501,20 +543,13 @@ test('Scenario 1: browse and compare recorded Runs across all 7 tabs and refresh
     await open(session, experimentUrl(A.key, A.experiment, { tab: 'metrics', run: A.trialLive.runId }));
     await eventually(() => page.locator('main').innerText()).toContain('val_auc');
     await appendLiveMetric(A.trialLive.runId, A.adminKey, 3, 0.945);
-    const refreshBtn = page.getByRole('button', { name: /refresh/i });
-    if ((await refreshBtn.count()) > 0) {
-      await refreshBtn.first().click();
-      await session.idle();
-    } else {
-      await page.reload({ waitUntil: 'load' });
-      await session.idle();
-    }
-    // Switch to Table view if available to verify exact numeric value 0.945.
-    const tableToggle = page.getByRole('button', { name: /^table$/i });
-    if ((await tableToggle.count()) > 0) {
-      await tableToggle.first().click();
-    }
-    await eventually(() => page.locator('main').innerText()).toContain('0.945');
+    // The running Run's page offers Refresh; it reads the history fresh with no reload.
+    await page.getByTestId('refresh-run').click();
+    await session.idle();
+    // The table view shows the exact recorded value 0.945.
+    await page.locator('.segs a[href*="mv=table"]').click();
+    await session.idle();
+    await eventually(() => page.getByTestId('metric-table').innerText()).toContain('0.945');
   } finally {
     await session.context.close();
   }
@@ -620,8 +655,10 @@ test('Scenario 3: bounded loading, lazy tabs, metadata reuse, multipage continua
     expect(initialReads).not.toContain('hardware');
     expect(initialReads).not.toContain('judgments');
     expect(initialReads).not.toContain('output');
-    // At most 1 get_run for the selected Run (never N+1 across 50 table rows).
-    expect(upstreamSince(initialUpstreamMark, isGetRunPath).length).toBeLessThanOrEqual(1);
+    // No Run is preselected, so the table issues no get_run at all (never N+1 across 50 table rows).
+    expect(upstreamSince(initialUpstreamMark, isGetRunPath).length).toBe(0);
+    expect(initialReads).not.toContain('run');
+    expect(initialReads).not.toContain('metric');
     expect(upstreamSince(initialUpstreamMark, isSearchRunsPath).length).toBeLessThanOrEqual(2);
 
     // Runs page 1 is bounded (<= 50 rows, fewer than total seeded runs).
@@ -638,7 +675,7 @@ test('Scenario 3: bounded loading, lazy tabs, metadata reuse, multipage continua
     await session.idle();
     await eventually(() => page.locator('main').innerText()).toContain(A.needleRun.runName);
     expect(upstreamSince(page2UpstreamMark, isSearchRunsPath).length).toBe(1);
-    expect(upstreamSince(page2UpstreamMark, isGetRunPath).length).toBeLessThanOrEqual(1);
+    expect(upstreamSince(page2UpstreamMark, isGetRunPath).length).toBe(0);
     const page2Ids = await page.locator('tbody tr[data-run]').evaluateAll((rows) => rows.map((r) => r.getAttribute('data-run') ?? ''));
     for (const id of page2Ids) {
       if (id) expect(page1Ids).not.toContain(id);
@@ -646,10 +683,12 @@ test('Scenario 3: bounded loading, lazy tabs, metadata reuse, multipage continua
 
     // Server-side sort and status filter operate at the owner (bringing tied val_auc runs and active trial-live onto page 1),
     // and sorted continuation from page 1 -> page 2 returns disjoint Run IDs with an O(1) upstream search request.
+    // The metric column header asks the server for that order, highest first.
     await open(session, experimentUrl(A.key, A.experiment));
-    const sortSelect = page.getByTestId('sort');
-    await sortSelect.selectOption('desc:metric:val_auc');
+    await page.locator('[data-testid="runs"] a[data-sort="desc:metric:val_auc"]').click();
     await session.idle();
+    await eventually(() => new URL(page.url()).searchParams.get('sort')).toBe('desc:metric:val_auc');
+    expect(await page.locator('[data-testid="runs"] th[aria-sort="descending"]').innerText()).toContain('val_auc');
     await eventually(() => page.locator('main').innerText()).toContain(A.tiedRuns[0].runName);
     expect(await page.locator('main').innerText()).toContain(A.tiedRuns[1].runName);
     const sortedPage1Ids = await page.locator('tbody tr[data-run]').evaluateAll((rows) => rows.map((r) => r.getAttribute('data-run') ?? ''));
@@ -663,7 +702,7 @@ test('Scenario 3: bounded loading, lazy tabs, metadata reuse, multipage continua
     await session.idle();
     expect(new URL(page.url()).searchParams.get('sort')).toBe('desc:metric:val_auc');
     expect(upstreamSince(sortedPage2UpstreamMark, isSearchRunsPath).length).toBe(1);
-    expect(upstreamSince(sortedPage2UpstreamMark, isGetRunPath).length).toBeLessThanOrEqual(1);
+    expect(upstreamSince(sortedPage2UpstreamMark, isGetRunPath).length).toBe(0);
     const sortedPage2Ids = await page.locator('tbody tr[data-run]').evaluateAll((rows) => rows.map((r) => r.getAttribute('data-run') ?? ''));
     expect(sortedPage2Ids.length).toBeGreaterThan(0);
     for (const id of sortedPage2Ids) {
@@ -675,14 +714,33 @@ test('Scenario 3: bounded loading, lazy tabs, metadata reuse, multipage continua
     await session.idle();
     await eventually(() => page.locator('main').innerText()).toContain(A.trialLive.runName);
     expect(await page.locator('main').innerText()).not.toContain(A.trialAlpha.runName);
-    await statusSelect.selectOption('');
-    await sortSelect.selectOption('');
-    await session.idle();
 
-    // Cross-tab metric sample & Run metadata reuse: switching from Runs (with trial-alpha selected and val_auc plotted)
+    // The search box narrows only the Runs on this page, with no server read.
+    await open(session, experimentUrl(A.key, A.experiment));
+    const searchMark = session.bffCalls.length;
+    await page.getByTestId('run-search').fill(A.trialBeta.runName);
+    await eventually(() => page.locator('[data-testid="runs"] tbody tr[data-run]').count()).toBe(1);
+    expect(await page.locator(`tr[data-run="${A.trialBeta.runId}"]`).count()).toBe(1);
+    await session.idle();
+    expect(session.bffCalls.length).toBe(searchMark);
+
+    // A shared comparison link reads exactly its Runs and one bounded metric batch, never the table page.
+    const compareMark = session.bffCalls.length;
+    const compareUpstreamMark = proxy.seen.length;
+    await open(session, experimentUrl(A.key, A.experiment, { cmp: [A.trialAlpha.runId, A.trialBeta.runId] }));
+    await eventually(() => page.locator('[data-testid="compare-curves"] [data-testid="chart-plot"]').count()).toBeGreaterThan(0);
+    const compareReads = readKindsSince(session, compareMark);
+    expect(compareReads).not.toContain('runs');
+    expect(compareReads.filter((kind) => kind === 'run').length).toBe(2);
+    expect(compareReads.filter((kind) => kind === 'metric').length).toBeLessThanOrEqual(12);
+    expect(upstreamSince(compareUpstreamMark, isGetRunPath).length).toBe(2);
+    expect(upstreamSince(compareUpstreamMark, isSearchRunsPath).length).toBe(0);
+
+    // Cross-tab metric sample & Run metadata reuse: switching from a Run's overview (val_auc plotted)
     // to Metrics issues 0 duplicate /metrics/val_auc requests and 0 get_run requests.
-    await open(session, experimentUrl(A.key, A.experiment, { tab: 'runs', run: A.trialAlpha.runId }));
-    await eventually(() => page.locator('[data-testid="selected-run"] [data-testid="chart-plot"]').count()).toBe(1);
+    await open(session, experimentUrl(A.key, A.experiment, { run: A.trialAlpha.runId }));
+    await eventually(() => page.locator('[data-testid="overview-curves"] [data-metric="val_auc"] [data-testid="chart-plot"]').count()).toBe(1);
+    await session.idle();
     const metricsSwitchMark = session.bffCalls.length;
     const metricsSwitchUpstreamMark = proxy.seen.length;
     await openTab(session, 'Metrics');

@@ -17,20 +17,42 @@ commands, and review expectations for this repository.
 
 ## Environment Setup
 
-Wyrd uses a Rust workspace, a React Router frontend, and a future Python package
-stub. Tooling is managed through `mise`.
+Wyrd uses a Rust workspace, a React Router frontend, and a Python SDK. Tooling is managed through `mise`.
 
 ```console
 mise install
 mise run check
-mise run dev:full
 ```
 
 If `mise install` fails, ensure mise itself is installed:
 <https://mise.jdx.dev>.
 
+### Local development stack
+
+Clone [wyrd-example-py](https://github.com/bohmian-ai/wyrd-example-py) beside
+Wyrd, then run `mise run dev:full`. The task looks beside the current worktree
+first, then beside the main Wyrd checkout. To select another checkout, set
+`WYRD_EXAMPLE_PATH` in the shell you use for both tasks.
+
+```console
+export WYRD_EXAMPLE_PATH=/path/to/wyrd-example-py
+mise run dev:full
+# In a second shell with the same setting
+mise run dev:batch -- --requests 20
+```
+
+The app runs directly from your working tree, including uncommitted edits.
+Setup builds this Wyrd checkout's production SDK and installs it with the
+example's `pyproject.toml` dependencies in a virtual environment under
+`target/dev`. It leaves the example's Git state, `.venv`, `vendor/` and
+`uv.lock` alone. Deployment refreshes the app's local `.wyrd-bundle`.
+When `scripts/experiments.py` is present, setup runs it once before starting
+the app. Open the Experiment Card in the UI to compare Runs. `dev:batch`
+only sends more workload requests.
+
 The local dev stack starts:
 
+- Example API: <http://127.0.0.1:8000/docs>
 - UI: <http://localhost:3000>
 - wyrd-server: <http://localhost:8080/healthz>
 
@@ -45,10 +67,11 @@ registers that repository through the Cards API, bound to the Verifier, so each
 non-draft pull request gets a `wyrd/code-review` Check and a `COMMENT` review.
 Model answers come from MockServer; everything else is the real integration.
 
-Without GitHub settings, `dev:full` starts a local GitHub App
+By default, `dev:full` starts a local GitHub App
 (`target/debug/dev-github`, from `wyrd-testing`) on `127.0.0.1:8090`. It
-serves the pinned demo commit as pull request #1 into its parent, read from
-the git checkout, and connects tenant `dev` through the App's install page.
+serves the local example's `HEAD` as pull request #1 against its first parent.
+The review uses committed files only and needs both commits in the checkout.
+The mock connects tenant `dev` through the App's install page.
 The harness then registers the repository, requests a review of #1 through the
 SDK and prints its pull request and report links:
 
@@ -95,7 +118,7 @@ To review real pull requests instead, connect your own App:
    export WYRD_GITHUB_OAUTH_CLIENT_SECRET_FILE="$HOME/.config/wyrd-dev-github/client-secret"
    export WYRD_GITHUB_WEBHOOK_SECRET_FILE="$HOME/.config/wyrd-dev-github/webhook-secret"
    export WYRD_GITHUB_APP_PRIVATE_KEY_FILE="$HOME/.config/wyrd-dev-github/app.pem"
-   mise run dev:full
+   mise run dev:full -- --real-github
    ```
 
 4. While it prints `review       waiting: GitHub connection is not_connected`,

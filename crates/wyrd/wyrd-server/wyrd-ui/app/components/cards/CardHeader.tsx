@@ -51,7 +51,7 @@ export function CardHeader({ input, result, actions = {}, onaction, primary, lin
         eyebrow={card.kind}
         title={
           <span className="flex flex-wrap items-center gap-2.5">
-            <span className="font-mono">{card.metadata.name}</span>
+            <span>{card.metadata.name}</span>
             <IntentNav
               {...nav}
               className={cn(CONTROL, 'font-mono')}
@@ -66,13 +66,13 @@ export function CardHeader({ input, result, actions = {}, onaction, primary, lin
         description={
           <>
             {description && <span className="mb-1.5 block max-w-[80ch] text-[var(--text)]">{description}</span>}
-            <span className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[12px]">
-              <span>
+            <span className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px]">
+              <span className="font-mono">
                 {ref.kind} / {ref.name}@{ref.version}
               </span>
               {card.metadata.uid && (
                 <span title={card.metadata.uid}>
-                  uid {fmtShortId(card.metadata.uid)} <Copy text={card.metadata.uid} label="Copy uid" />
+                  uid <span className="font-mono">{fmtShortId(card.metadata.uid)}</span> <Copy text={card.metadata.uid} label="Copy uid" />
                 </span>
               )}
               {registered && (

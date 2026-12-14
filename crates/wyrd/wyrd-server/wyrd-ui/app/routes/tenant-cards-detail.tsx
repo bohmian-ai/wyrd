@@ -44,7 +44,7 @@ import {
 } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { CARD_TABS, PROMPT_TABS, SERVICE_TABS, SUBJECT_TABS, VERIFIER_TABS, readDetail, writeDetail, type DetailState } from '$lib/cards-host';
-import { experimentExecutor, nextExperimentState, readExperimentState, writeExperimentState } from '$lib/experiment-host';
+import { experimentExecutor, experimentPage, nextExperimentState, readExperimentState, writeExperimentState } from '$lib/experiment-host';
 import { RANGES, type ChartDefinition } from '$lib/dashboards-host';
 import { call, id, settle } from '$lib/server/admin';
 import type { BrowserSession } from '$lib/server/auth/browser-sessions';
@@ -65,7 +65,7 @@ import { requireTenantSession, tenantAction } from '~/server/session';
 
 /** A link drawn as the primary `Button`: the header's one primary action. */
 const PRIMARY =
-  'inline-flex h-8 items-center gap-1.5 rounded-[2px] bg-[var(--declare)] px-3 text-[13px] font-semibold whitespace-nowrap text-[var(--declare-ink)] no-underline hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--declare)]';
+  'inline-flex h-8 items-center gap-1.5 rounded-[2px] bg-[var(--declare-fill)] px-3 text-[13px] font-semibold whitespace-nowrap text-[var(--declare-ink)] no-underline hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--declare)]';
 /** One stacked column of the Overview. */
 const COLUMN = 'flex min-w-0 flex-col gap-4';
 
@@ -110,7 +110,7 @@ const OTHER_INBOUND: Partial<Record<RegisteredCard['kind'], readonly RegisteredC
  * server-ordered page at a time, only for an open chooser or the Versions
  * tab; a Prompt's counterpart only once the reader chose one. Overview reads
  * no telemetry or results: those are links to Observe and Verify. An
- * Experiment has no view of its own and reads as every other Card does.
+ * Experiment's Runs tab is its workspace, which issues its own bounded reads.
  */
 export async function loader({ params, request }: LoaderFunctionArgs): Promise<DetailData> {
   const tenantKey = params.tenantKey ?? 'dev';
@@ -123,9 +123,20 @@ export async function loader({ params, request }: LoaderFunctionArgs): Promise<D
   }
   const cardRef = parsed.data;
   const kind = cardRef.kind;
-  // Every Card has Files: a Service, Model or Data page's own tabs gain it before YAML.
+  // A Service, Model or Data page's own tabs gain Files before YAML. An Experiment's Runs carry its files, so its page has Runs, Versions and YAML.
   const withFiles = (own: typeof SERVICE_TABS | typeof SUBJECT_TABS) => [...own.slice(0, -1), CARD_TABS[1], CARD_TABS[2]];
-  const tabs = kind === 'Prompt' ? PROMPT_TABS : kind === 'Verifier' ? VERIFIER_TABS : kind === 'Service' ? withFiles(SERVICE_TABS) : kind === 'Model' || kind === 'Data' ? withFiles(SUBJECT_TABS) : CARD_TABS;
+  const tabs =
+    kind === 'Prompt'
+      ? PROMPT_TABS
+      : kind === 'Verifier'
+        ? VERIFIER_TABS
+        : kind === 'Service'
+          ? withFiles(SERVICE_TABS)
+          : kind === 'Model' || kind === 'Data'
+            ? withFiles(SUBJECT_TABS)
+            : kind === 'Experiment'
+              ? [{ id: 'overview', label: 'Runs' }, SUBJECT_TABS[1], SUBJECT_TABS[2]]
+              : CARD_TABS;
   const state = readDetail(url.searchParams);
   const tab = tabs.find((each) => each.id === state.tab)?.id ?? 'overview';
   // Reads the SDK has no method for, such as a Card by UID, go through this session's own `/v1` GET.
@@ -487,6 +498,9 @@ export default function TenantCardsDetail() {
   ) : undefined;
 
   const prompts = data.prompts?.result;
+  /** The Experiment workspace's page; a single Run or a comparison is its own page, without the Card's header. */
+  const expState = data.experiment ? readExperimentState(new URLSearchParams(here.search)) : undefined;
+  const runPage = !!expState && experimentPage(expState) !== 'table';
   let body = null;
   if (data.problem) body = <ProblemNotice problem={data.problem} />;
   else if (switching) body = <EmptyState title={`Loading ${next?.get('name')}@${next?.get('version')}`} />;
@@ -495,20 +509,21 @@ export default function TenantCardsDetail() {
   else if (data.yaml) body = <CardFacts {...data.yaml} />;
   else if (data.diff) body = 'code' in data.diff ? <ProblemNotice problem={data.diff} /> : <VersionDiff {...data.diff} actions={actions} onaction={onaction('VersionDiff')} link={link('VersionDiff')} />;
   else if (data.versions && cardRef) body = <VersionList base={base} current={cardRef} cursor={state?.versions} versions={data.versions} />;
-  else if (data.experiment && cardRef && uid) {
+  else if (data.experiment && cardRef && uid && expState) {
     const search = new URLSearchParams(here.search);
-    const expState = readExperimentState(search);
     const expHref = (patch: Parameters<typeof nextExperimentState>[1]) => `${here.pathname}${writeExperimentState(nextExperimentState(expState, patch), search)}`;
     body = (
       <ExperimentWorkspace
         experiment={{ kind: 'Experiment', name: cardRef.name, version: cardRef.version, uid }}
-        description={(card?.spec as { description?: string } | undefined)?.description}
         state={expState}
         executor={expExecutor}
         href={expHref}
-        go={(patch) => void navigate(expHref(patch), { preventScrollReset: true })}
+        go={(patch) => {
+          const next = nextExperimentState(expState, patch);
+          // Opening another Run or page starts at its top; a filter, tab or page of the same view keeps the reader's place.
+          void navigate(expHref(patch), { preventScrollReset: experimentPage(next) === experimentPage(expState) && next.run === expState.run });
+        }}
         artifactHref={(artifactUid, path, inline) => `${base}/cards/artifact?${new URLSearchParams({ uid: artifactUid, path, ...(inline ? { inline: '1' } : {}) })}`}
-        title={false}
       />
     );
   } else if (data.facts && data.relationships && cardRef)
@@ -563,8 +578,15 @@ export default function TenantCardsDetail() {
 
   return (
     <>
-      <Crumbs items={[{ label: data.tenantKey }, { label: 'Cards', href: `${base}/cards` }, ...(cardRef ? [{ label: cardRef.kind }, { label: cardRef.name }] : [])]} />
-      {header && !data.problem && !switching ? (
+      <Crumbs
+        items={[
+          { label: data.tenantKey },
+          { label: 'Cards', href: `${base}/cards` },
+          ...(cardRef ? [{ label: cardRef.kind }, runPage && expState ? { label: `${cardRef.name}@${cardRef.version}`, href: `${here.pathname}${writeExperimentState(nextExperimentState(expState, { run: undefined, cmp: [] }), new URLSearchParams(here.search))}` } : { label: cardRef.name }] : []),
+          ...(runPage && expState ? [{ label: expState.run ? 'Run' : 'Compare' }] : []),
+        ]}
+      />
+      {runPage && !data.problem && !switching ? null : header && !data.problem && !switching ? (
         <CardHeader {...header} actions={actions} onaction={onaction('CardHeader')} link={link('CardHeader')} primary={primary} />
       ) : (
         <h1 className="sr-only">{cardRef ? `${cardRef.name} (${cardRef.kind})` : 'Card'}</h1>

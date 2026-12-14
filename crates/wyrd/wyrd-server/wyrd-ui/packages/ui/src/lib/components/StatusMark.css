@@ -21,11 +21,11 @@
   color: var(--declare);
 }
 .wyrd-status-mark[data-tone='ok'] {
-  color: var(--ok);
+  color: var(--ok-text);
 }
 .wyrd-status-mark[data-tone='warn'] {
-  color: var(--warn);
+  color: var(--warn-text);
 }
 .wyrd-status-mark[data-tone='danger'] {
-  color: var(--danger);
+  color: var(--danger-text);
 }

@@ -70,20 +70,19 @@ export function SeriesChart({
   }, [themeMode]);
   const option = useMemo<EChartsOption>(() => {
     const palette = getChartPalette(themeMode);
-    const mono = 'JetBrains Mono, monospace';
-    const axisLabel = { color: palette.muted, fontSize: 10, fontFamily: mono };
+    const axisLabel = { color: palette.muted, fontSize: 10, fontFamily: palette.mono };
     return {
       animationDuration: 150,
       color: colors,
       grid: { top: 26, right: 14, bottom: 48, left: 56 },
-      legend: { show: !onToggle, selected: hidden && Object.fromEntries(series.map((one) => [one.label, !hidden.has(one.label)])), bottom: 0, left: 0, icon: bars ? 'rect' : undefined, itemWidth: bars ? 10 : 26, itemHeight: 10, textStyle: { color: palette.text, fontSize: 12, fontFamily: 'Inter, sans-serif' } },
+      legend: { show: !onToggle, selected: hidden && Object.fromEntries(series.map((one) => [one.label, !hidden.has(one.label)])), bottom: 0, left: 0, icon: bars ? 'rect' : undefined, itemWidth: bars ? 10 : 26, itemHeight: 10, textStyle: { color: palette.text, fontSize: 12 } },
       tooltip: {
         trigger: 'axis',
         confine: true,
         axisPointer: { type: bars ? 'shadow' : 'line' },
         backgroundColor: palette.tooltipBg,
         borderColor: palette.tooltipBorder,
-        textStyle: { color: palette.text, fontSize: 11, fontFamily: mono },
+        textStyle: { color: palette.text, fontSize: 11, fontFamily: palette.sans },
         valueFormatter: (value) => (typeof value === 'number' ? `${yFormat(value)} ${unit}` : 'no sample'),
       },
       xAxis: { type: 'category', data: x.map(xFormat), boundaryGap: bars, axisLine: { lineStyle: { color: palette.grid } }, axisTick: { show: false }, axisLabel },
@@ -104,7 +103,7 @@ export function SeriesChart({
                 silent: true,
                 symbol: 'none',
                 lineStyle: { color: palette.warn, type: 'dashed' as const, width: 1 },
-                label: { formatter: threshold.label, position: 'insideEndTop' as const, color: palette.muted, fontSize: 10, fontFamily: mono },
+                label: { formatter: threshold.label, position: 'insideEndTop' as const, color: palette.muted, fontSize: 10, fontFamily: palette.sans },
                 data: [{ yAxis: threshold.value }],
               }
             : undefined;

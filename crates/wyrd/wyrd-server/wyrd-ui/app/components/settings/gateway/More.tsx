@@ -28,7 +28,7 @@ export function More<T>({ list, after, label, onpage }: { list: 'overview' | 'co
         {label}
       </Button>
       {problem && (
-        <span role="status" className="text-[12.5px] text-[var(--danger)]">
+        <span role="status" className="text-[12.5px] text-[var(--danger-text)]">
           <span aria-hidden="true">⊘</span> {problem}
         </span>
       )}

@@ -214,7 +214,7 @@ export function ReviewSets({ input, result, actions = {}, onaction, link }: Revi
                         </td>
                         <td className={TD}>{execution?.verdict ? <ExecutionMark value={execution.verdict} /> : <span className={MUTED}>none</span>}</td>
                         <td className={TD}>
-                          {failedIds.length ? <span className={cn(MONO, 'text-[var(--danger)]')}>{failedIds.join(', ')}</span> : <span className={cn(MONO, MUTED)}>—</span>}
+                          {failedIds.length ? <span className={cn(MONO, 'text-[var(--danger-text)]')}>{failedIds.join(', ')}</span> : <span className={cn(MONO, MUTED)}>—</span>}
                         </td>
                         <td className={TD}>
                           {!execution ? (

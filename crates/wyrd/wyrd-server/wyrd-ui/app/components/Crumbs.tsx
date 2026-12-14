@@ -11,7 +11,7 @@ export function Crumbs({ items }: { items: readonly CrumbItem[] }) {
   return (
     <nav
       aria-label="Breadcrumb"
-      className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-soft)] bg-[var(--bg)] px-6 py-2.5 font-mono text-[12px] text-[var(--muted)]"
+      className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-soft)] bg-[var(--bg)] px-6 py-2.5 text-[12px] text-[var(--muted)]"
     >
       {items.map((item, idx) => (
         <Fragment key={`${item.label}-${idx}`}>

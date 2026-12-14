@@ -4,8 +4,8 @@
   overflow-wrap: anywhere;
 }
 .wyrd-action-note[data-state='denied'] {
-  color: var(--warn);
+  color: var(--warn-text);
 }
 .wyrd-action-note[data-state='error'] {
-  color: var(--danger);
+  color: var(--danger-text);
 }

@@ -1,0 +1,20 @@
+apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: passage-desk-check
+  version: 1.0.0
+spec:
+  inputs:
+    judge: {type: json, schema: {type: object}}
+    policy: {type: media, formats: [pdf], max_bytes: 65536}
+  requirements:
+    - id: supported
+      statement: The policy supports the claim
+      check:
+        kind: agent
+        agent: ./passage-judge.yaml
+        inputs: {judge: inputs.judge}
+        workspace: {/inputs/policy.pdf: inputs.policy}
+        citations_required: true
+        citation_precision: passage
+        allow_uncited_inconclusive: true

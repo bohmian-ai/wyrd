@@ -108,8 +108,8 @@
   font-size: 12px;
 }
 .wyrd-repository-sheet .btn-primary {
-  border-color: var(--declare);
-  background: var(--declare);
+  border-color: var(--declare-fill);
+  background: var(--declare-fill);
   color: var(--declare-ink);
 }
 .wyrd-repository-sheet .btn-primary:hover:not(:disabled) {
@@ -118,7 +118,7 @@
 }
 .wyrd-repository-sheet .btn-danger {
   border-color: var(--danger);
-  color: var(--danger);
+  color: var(--danger-text);
 }
 .wyrd-repository-sheet .btn-copied,
 .wyrd-repository-sheet .btn-copied:hover:not(:disabled) {
@@ -193,13 +193,13 @@
   white-space: nowrap;
 }
 .wyrd-repository-sheet .c-ok {
-  color: var(--ok);
+  color: var(--ok-text);
 }
 .wyrd-repository-sheet .c-danger {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 .wyrd-repository-sheet .c-warn {
-  color: var(--warn);
+  color: var(--warn-text);
 }
 .wyrd-repository-sheet .c-muted {
   color: var(--muted);

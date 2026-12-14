@@ -32,7 +32,7 @@ export function BarPlot({ result, x, y, unit, height = PLOT_HEIGHT }: { result: 
   const option = useMemo<EChartsOption>(() => {
     const palette = getChartPalette(themeMode);
     const rows = barRows(result, x, y);
-    const axisLabel = { color: palette.muted, fontSize: 10, fontFamily: 'JetBrains Mono, monospace' };
+    const axisLabel = { color: palette.muted, fontSize: 10, fontFamily: palette.mono };
     return {
       animationDuration: 150,
       grid: { top: 14, right: 10, bottom: 28, left: 56 },
@@ -42,7 +42,7 @@ export function BarPlot({ result, x, y, unit, height = PLOT_HEIGHT }: { result: 
         axisPointer: { type: 'shadow' },
         backgroundColor: palette.tooltipBg,
         borderColor: palette.tooltipBorder,
-        textStyle: { color: palette.text, fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
+        textStyle: { color: palette.text, fontSize: 11, fontFamily: palette.sans },
         valueFormatter: (value) => `${typeof value === 'number' ? fmtNumber(value) : '—'}${unit ? ` ${unit}` : ''}`,
       },
       xAxis: { type: 'category', data: rows.map((row) => row.label), axisLine: { lineStyle: { color: palette.grid } }, axisTick: { show: false }, axisLabel },

@@ -264,7 +264,7 @@ export function LiveRecordTable({
   }
   if (result.state === 'error' || result.state === 'denied') {
     return (
-      <div className="rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-4 py-4 font-mono text-[12px] text-[var(--danger)]">
+      <div className="rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-4 py-4 font-mono text-[12px] text-[var(--danger-text)]">
         {result.problem.title}: {result.problem.detail}
       </div>
     );
@@ -319,7 +319,7 @@ export function LiveRecordTable({
             className={cn(
               cell,
               'text-right font-mono text-[12px] tabular-nums',
-              errCount && errCount > 0 ? 'font-medium text-[var(--danger)]' : 'text-[var(--text)]'
+              errCount && errCount > 0 ? 'font-medium text-[var(--danger-text)]' : 'text-[var(--text)]'
             )}
           >
             {tc ? fmtCount(tc[1]) : pendingCount}
@@ -388,9 +388,9 @@ export function LiveRecordTable({
       const label = mark?.[1] ?? str;
       const color =
         str === 'errored' || str === 'timed_out'
-          ? 'text-[var(--danger)]'
+          ? 'text-[var(--danger-text)]'
           : str === 'completed'
-            ? 'text-[var(--ok)]'
+            ? 'text-[var(--ok-text)]'
             : str === 'running' || str === 'pending'
               ? 'text-[var(--declare)]'
               : 'text-[var(--muted)]';

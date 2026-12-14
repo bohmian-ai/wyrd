@@ -1,0 +1,26 @@
+# The only tool opens a pinned original directly, with no file workspace.
+apiVersion: wyrd/v1
+kind: Verifier
+metadata: {name: passage-open-check, version: 1.0.0}
+spec:
+  inputs:
+    judge: {type: json, schema: {type: object}}
+  requirements:
+    - id: supported
+      statement: The opened report supports the claim
+      check:
+        kind: agent
+        agent:
+          execution_route: {kind: wyrd_gateway, deployment: openai}
+          tool_names: [artifacts.open]
+          run_config: {max_iterations: 3}
+          prompt:
+            provider: openai
+            model: gpt-4o
+            messages:
+              - role: user
+                content: "FS JUDGE: {{judge}}"
+            response_format: verdict
+        inputs: {judge: inputs.judge}
+        citations_required: true
+        citation_precision: passage

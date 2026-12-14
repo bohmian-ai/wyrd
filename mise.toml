@@ -1487,7 +1487,7 @@ printf "\nMockServer ready on http://127.0.0.1:1080 with %s OpenAI expectations\
 """
 
 [tasks."dev:full"]
-description = "Boot MockServer, wyrd-server, the UI on :3000 and local wyrd-example-py on :8000, then send one workload batch"
+description = "Clone or fast-forward the sibling wyrd-example-py when it is absent or clean main, boot MockServer, wyrd-server, the UI on :3000 and the app on :8000, then send one workload batch"
 usage = """
 flag "--requests <n>" default="500" help="Workload requests in the startup batch"
 flag "--concurrency <n>" default="8" help="Requests in flight at once"
@@ -1618,6 +1618,11 @@ flag "--requests <n>" default="500" help="Workload requests in the batch"
 flag "--concurrency <n>" default="8" help="Requests in flight at once"
 """
 run = 'scripts/dev/example-app.sh batch --requests "$usage_requests" --concurrency "$usage_concurrency"'
+
+[tasks."test:dev:example-app"]
+hide = true
+description = "Exercise dev:full's wyrd-example-py checkout handling against a throwaway Wyrd checkout and local upstream"
+run = "bash scripts/dev/test-example-app.sh"
 
 [tasks.check]
 description = "Whole-plan closeout gate: fmt check + all-feature Clippy"

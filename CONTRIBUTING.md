@@ -29,23 +29,34 @@ If `mise install` fails, ensure mise itself is installed:
 
 ### Local development stack
 
-Clone [wyrd-example-py](https://github.com/bohmian-ai/wyrd-example-py) beside
-Wyrd, then run `mise run dev:full`. The task looks beside the current worktree
-first, then beside the main Wyrd checkout. To select another checkout, set
-`WYRD_EXAMPLE_PATH` in the shell you use for both tasks.
+Run `mise run dev:full`. It runs the
+[wyrd-example-py](https://github.com/bohmian-ai/wyrd-example-py) checkout
+beside the current worktree, or beside the main Wyrd checkout when the current
+worktree has none. Only the start of `dev:full` touches that checkout's Git
+state:
+
+- Absent: it clones `main` there with full history.
+- On `main` with no staged, unstaged or untracked changes: it runs
+  `git pull --ff-only origin main` and stops with an error if that fails, for
+  example because `main` has diverged.
+- Any other state (local changes, another branch or a detached `HEAD`): it
+  says so and runs the checkout as-is, with no fetch or branch switch.
+
+The path must be the root of a Git checkout; a `.git` file, as in a linked
+worktree, works. A plain folder, even one inside another repository, is
+refused. `dev:batch` and the other steps never update the checkout.
 
 ```console
-export WYRD_EXAMPLE_PATH=/path/to/wyrd-example-py
 mise run dev:full
-# In a second shell with the same setting
+# In a second shell
 mise run dev:batch -- --requests 20
 ```
 
-The app runs directly from your working tree, including uncommitted edits.
+The app runs directly from that working tree, including uncommitted edits.
 Setup builds this Wyrd checkout's production SDK and installs it with the
 example's `pyproject.toml` dependencies in a virtual environment under
-`target/dev`. It leaves the example's Git state, `.venv`, `vendor/` and
-`uv.lock` alone. Deployment refreshes the app's local `.wyrd-bundle`.
+`target/dev`. It leaves the example's `.venv`, `vendor/` and `uv.lock`
+alone. Deployment refreshes the app's local `.wyrd-bundle`.
 When `scripts/experiments.py` is present, setup runs it once before starting
 the app. Open the Experiment Card in the UI to compare Runs. `dev:batch`
 only sends more workload requests.

@@ -73,9 +73,16 @@ impl DecodeBufferDepot {
 
     /// Resets monotonic allocation/hit/miss counters while preserving retained
     /// buffers (test-only helper).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn reset_stats(&self) {
         self.inner.recycler.reset_stats();
+    }
+
+    /// Adjusts the underlying recycler's retained-byte limit under `test-support`
+    /// to exercise memory-pressure shrinking without releasing live borrowers.
+    #[cfg(feature = "test-support")]
+    pub fn set_max_retained_bytes_for_test(&self, max_bytes: usize) {
+        self.inner.recycler.set_max_retained_bytes(max_bytes);
     }
 
     /// Returns the exact governed capacity currently reserved by this depot
@@ -126,6 +133,46 @@ impl OracleMetadataResources {
         self.governor.decode_depot()
     }
 
+    /// Constructs an Oracle metadata resource root for `test-support` harnesses
+    /// with a fixed `memory_limit_bytes` snapshot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `memory_limit_bytes` cannot satisfy the minimum pod resource
+    /// policy.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn for_test(memory_limit_bytes: usize) -> Self {
+        let snapshot = SystemResourceSnapshot {
+            memory_limit_bytes,
+            effective_cpu: 4,
+            scratch_capacity_bytes: 2 * 1024 * 1024 * 1024,
+            scratch_available_bytes: 2 * 1024 * 1024 * 1024,
+            memory_source: ResourceSource::Injected,
+            cpu_source: ResourceSource::Injected,
+        };
+        let policy = BifrostResourcePolicy {
+            roles: BTreeSet::from([BifrostRole::Oracle]),
+            process_memory_limit_bytes: Some(memory_limit_bytes),
+            server_memory_min_bytes: None,
+            bifrost_memory_limit_bytes: None,
+            scratch_limit_bytes: None,
+            effective_cpu: None,
+            scribe_workers: ScribeWorkerOverrides::default(),
+            oracle_query_slot_limit: None,
+            oracle_partition_scan_bytes: None,
+            scratch_root: None,
+            volume_roots: None,
+        };
+        BifrostRuntimeResources::from_snapshot(snapshot, policy)
+            .expect("valid test-support resource snapshot")
+            .compose_roles()
+            .expect("compose test-support roles")
+            .oracle()
+            .expect("oracle role present")
+            .metadata()
+    }
+
     /// Captures exact live ownership across every role sharing this root.
     ///
     /// # Errors
@@ -139,10 +186,18 @@ impl OracleMetadataResources {
 
     /// Returns the exact bytes currently charged to the process memory ledger
     /// (test-only helper).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub(crate) fn process_memory_used_bytes(&self) -> u64 {
+    pub fn process_memory_used_bytes(&self) -> u64 {
         self.governor.inner.process.memory().used()
+    }
+
+    /// Returns the lifetime high-water mark of bytes charged to the process
+    /// memory ledger (test-only helper).
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn process_memory_peak_bytes(&self) -> u64 {
+        self.governor.inner.process.memory().peak()
     }
 
     /// Reserves exact retained-metadata bytes against the same shared pool.
@@ -163,6 +218,78 @@ impl OracleMetadataResources {
     ) -> Result<MetadataReservation, BifrostResourceError> {
         let lease = self.governor.try_acquire_oracle_memory(bytes)?;
         Ok(MetadataReservation { lease })
+    }
+
+    /// Atomically transfers `reservation`'s exact bytes from a query
+    /// [`MemoryReservation`] on this same [`BifrostResourceGovernor`] into a
+    /// resident [`MetadataReservation`] without ever holding a transient `2x`
+    /// reservation or leaving the allocation momentarily uncharged.
+    ///
+    /// Returns `Ok(Some(meta_res))` when `reservation` belonged to a live
+    /// Oracle [`GovernedMemoryView`] attached to this governor (leaving
+    /// `reservation.size() == 0`), or `Ok(None)` when `reservation` belongs to
+    /// a different [`MemoryPool`] (such as an isolated unit-test pool).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BifrostResourceError`] if transferring infallible overshoot
+    /// exceeds the shared cap or if root accounting is poisoned; `reservation`
+    /// is left completely untouched on error.
+    pub(crate) fn try_transfer_query_reservation_to_metadata(
+        &self,
+        reservation: &mut MemoryReservation,
+    ) -> Result<Option<MetadataReservation>, BifrostResourceError> {
+        let bytes = reservation.size();
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let consumer_id = reservation.consumer().id();
+        let live_views: Vec<Arc<GovernedMemoryView>> = {
+            let mut views = self.governor.inner.query_views.lock().map_err(|_| {
+                BifrostResourceError::Poisoned {
+                    detail: "Oracle query-view registry lock poisoned".to_owned(),
+                }
+            })?;
+            views.retain(|w| w.strong_count() > 0);
+            views.iter().filter_map(Weak::upgrade).collect()
+        };
+        for view in live_views {
+            if view.holder != MemoryHolder::Oracle {
+                continue;
+            }
+            let lease_opt = {
+                let mut ledger =
+                    view.ledger
+                        .lock()
+                        .map_err(|_| BifrostResourceError::Poisoned {
+                            detail: "Oracle query memory ledger is poisoned".to_owned(),
+                        })?;
+                let Some(charge) = ledger.consumers.get(&consumer_id).copied() else {
+                    continue;
+                };
+                if charge.total() < bytes {
+                    continue;
+                }
+                let headroom = charge.headroom_bytes.min(bytes);
+                let governed = bytes - headroom;
+                let lease = self
+                    .governor
+                    .try_transfer_query_memory_to_oracle_lease(governed, headroom)?;
+                let _ = ledger.release(consumer_id, bytes);
+                ledger.total = ledger.total.saturating_sub(bytes);
+                let pending = ledger
+                    .transferred_to_metadata
+                    .entry(consumer_id)
+                    .or_insert(0);
+                *pending = pending.saturating_add(bytes);
+                Some(lease)
+            };
+            if let Some(lease) = lease_opt {
+                reservation.free();
+                return Ok(Some(MetadataReservation { lease }));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -268,13 +395,18 @@ impl GovernedMemoryRoot {
         ceiling_bytes: usize,
         peak_bytes: &Arc<AtomicUsize>,
     ) -> Arc<dyn MemoryPool> {
-        Arc::new(GovernedMemoryView {
+        let view = Arc::new(GovernedMemoryView {
             root: Arc::clone(self),
             holder,
             ceiling_bytes,
             ledger: Mutex::new(GovernedMemoryLedger::default()),
             peak_bytes: Arc::clone(peak_bytes),
-        })
+        });
+        if let Ok(mut views) = self.governor.inner.query_views.lock() {
+            views.retain(|w| w.strong_count() > 0);
+            views.push(Arc::downgrade(&view));
+        }
+        view
     }
 
     /// Grows one consumer fallibly through query, governor, and pool in order.
@@ -364,11 +496,16 @@ impl GovernedMemoryRoot {
             return;
         };
         self.pool.shrink(reservation, shrink);
-        let released = ledger.release(reservation.consumer().id(), shrink);
-        if let Err(error) = self.governor.release_pool_memory(view.holder, released) {
-            tracing::error!(%error, "Oracle memory release could not be reconciled");
+        let consumer_id = reservation.consumer().id();
+        let already_transferred = ledger.take_transferred(consumer_id, shrink);
+        let remaining_shrink = shrink.saturating_sub(already_transferred);
+        if remaining_shrink > 0 {
+            let released = ledger.release(consumer_id, remaining_shrink);
+            if let Err(error) = self.governor.release_pool_memory(view.holder, released) {
+                tracing::error!(%error, "Oracle memory release could not be reconciled");
+            }
+            ledger.total = ledger.total.saturating_sub(remaining_shrink);
         }
-        ledger.total = ledger.total.saturating_sub(shrink);
     }
 }
 
@@ -384,9 +521,26 @@ struct GovernedMemoryLedger {
     governed: usize,
     /// Governed/headroom split per process-unique `MemoryConsumer::id()`.
     consumers: BTreeMap<usize, GovernedMemoryCharge>,
+    /// Bytes per `MemoryConsumer::id()` already atomically transferred to a
+    /// resident [`MetadataReservation`] on the same governor, pending the
+    /// paired `MemoryReservation::free()` callback that shrinks `FairSpillPool`.
+    transferred_to_metadata: BTreeMap<usize, usize>,
 }
 
 impl GovernedMemoryLedger {
+    /// Consumes up to `bytes` of already-transferred metadata handoff credit
+    /// for `consumer` during the paired `MemoryReservation::free()` shrink.
+    fn take_transferred(&mut self, consumer: usize, bytes: usize) -> usize {
+        let Some(pending) = self.transferred_to_metadata.get_mut(&consumer) else {
+            return 0;
+        };
+        let taken = (*pending).min(bytes);
+        *pending -= taken;
+        if *pending == 0 {
+            self.transferred_to_metadata.remove(&consumer);
+        }
+        taken
+    }
     /// Adds one accepted charge to a consumer's retained split.
     fn charge(&mut self, consumer: usize, charge: GovernedMemoryCharge) {
         self.governed = self.governed.saturating_add(charge.governed_bytes);
@@ -1258,4 +1412,3 @@ fn host_memory() -> Result<usize, BifrostResourceError> {
             detail: "host memory total is unavailable".to_owned(),
         })
 }
-

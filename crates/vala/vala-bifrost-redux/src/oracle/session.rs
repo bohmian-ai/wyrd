@@ -258,19 +258,13 @@ mod tests {
     ///
     /// Panics if either optimizer rule is absent, does not simplify the
     /// logical plan, or produces wrong query output.
-    #[tokio::test]
-    async fn oracle_session_applies_fold_sum_constant_and_eliminate_group_by_constant() {
-        let state = OracleSessionTemplate::shared().session(SessionConfig::new());
-        let rule_names: Vec<&str> = state.optimizer().rules.iter().map(|r| r.name()).collect();
-        assert!(
-            rule_names.contains(&"fold_sum_constant"),
-            "OracleSessionTemplate must register fold_sum_constant; got {rule_names:?}"
-        );
-        assert!(
-            rule_names.contains(&"eliminate_group_by_constant"),
-            "OracleSessionTemplate must register eliminate_group_by_constant; got {rule_names:?}"
-        );
-
+    /// Builds an [`OracleSessionTemplate`]-backed `SessionContext` with a
+    /// four-row `hits(w, url)` in-memory table registered.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fixture batch or catalog registration fails.
+    fn hits_optimizer_test_context() -> SessionContext {
         let schema = Arc::new(Schema::new(vec![
             Field::new("w", DataType::Int32, true),
             Field::new("url", DataType::Utf8, false),
@@ -297,7 +291,23 @@ mod tests {
         catalog_list.register_catalog("datafusion".to_owned(), catalog);
         let state = OracleSessionTemplate::shared()
             .session_with_catalog(SessionConfig::new(), catalog_list);
-        let ctx = SessionContext::new_with_state(state);
+        SessionContext::new_with_state(state)
+    }
+
+    #[tokio::test]
+    async fn oracle_session_applies_fold_sum_constant_and_eliminate_group_by_constant() {
+        let state = OracleSessionTemplate::shared().session(SessionConfig::new());
+        let rule_names: Vec<&str> = state.optimizer().rules.iter().map(|r| r.name()).collect();
+        assert!(
+            rule_names.contains(&"fold_sum_constant"),
+            "OracleSessionTemplate must register fold_sum_constant; got {rule_names:?}"
+        );
+        assert!(
+            rule_names.contains(&"eliminate_group_by_constant"),
+            "OracleSessionTemplate must register eliminate_group_by_constant; got {rule_names:?}"
+        );
+
+        let ctx = hits_optimizer_test_context();
 
         // Q29-shape: SUM(w), SUM(w + 1), SUM(w + 2) folds to one SUM(w) + COUNT(w).
         let q29_sql = "SELECT SUM(w), SUM(w + 1), SUM(w + 2) FROM hits";
@@ -320,25 +330,15 @@ mod tests {
             .await
             .expect("collect q29");
         let q29_row = &q29_batches[0];
-        let s0 = q29_row
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::Int64Array>()
-            .expect("i64")
-            .value(0);
-        let s1 = q29_row
-            .column(1)
-            .as_any()
-            .downcast_ref::<arrow::array::Int64Array>()
-            .expect("i64")
-            .value(0);
-        let s2 = q29_row
-            .column(2)
-            .as_any()
-            .downcast_ref::<arrow::array::Int64Array>()
-            .expect("i64")
-            .value(0);
-        assert_eq!((s0, s1, s2), (60, 63, 66));
+        let val = |col: usize| {
+            q29_row
+                .column(col)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .expect("i64")
+                .value(0)
+        };
+        assert_eq!((val(0), val(1), val(2)), (60, 63, 66));
 
         // Q34-shape: GROUP BY 1, url eliminates the literal `1` from group_expr.
         let q34_sql = "SELECT 1, url, COUNT(*) AS c FROM hits GROUP BY 1, url ORDER BY c DESC";

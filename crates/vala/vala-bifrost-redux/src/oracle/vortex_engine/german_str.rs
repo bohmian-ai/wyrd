@@ -906,6 +906,54 @@ pub struct CompressedOnPairDict {
 }
 
 impl CompressedOnPairDict {
+    /// Normalizes decoded `OnPair` token codes into `u16` values plus a
+    /// little-endian byte buffer for direct token hashing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if any code exceeds `u16::MAX` or
+    /// cannot be converted from its primitive type.
+    fn decode_token_codes(
+        codes_prim: PrimitiveArray,
+        is_little_endian: bool,
+    ) -> DataFusionResult<(Buffer<u16>, ByteBuffer)> {
+        if codes_prim.ptype() == PType::U16 {
+            let codes_buf = codes_prim.into_buffer::<u16>();
+            let tok_bytes = if is_little_endian {
+                codes_buf.clone().into_byte_buffer()
+            } else {
+                let mut bytes = Vec::with_capacity(codes_buf.len().saturating_mul(2));
+                for &c in codes_buf.as_slice() {
+                    bytes.extend_from_slice(&c.to_le_bytes());
+                }
+                ByteBuffer::from(bytes)
+            };
+            return Ok((codes_buf, tok_bytes));
+        }
+        let mut codes_vec = Vec::with_capacity(codes_prim.len());
+        let mut bytes = if is_little_endian {
+            Vec::new()
+        } else {
+            Vec::with_capacity(codes_prim.len().saturating_mul(2))
+        };
+        for i in 0..codes_prim.len() {
+            let c = u16::try_from(prim_usize_at_checked(&codes_prim, i)?).map_err(|_| {
+                DataFusionError::Execution("OnPair token code exceeds u16::MAX".to_owned())
+            })?;
+            codes_vec.push(c);
+            if !is_little_endian {
+                bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let codes_buf = Buffer::from(codes_vec);
+        let tok_bytes = if is_little_endian {
+            codes_buf.clone().into_byte_buffer()
+        } else {
+            ByteBuffer::from(bytes)
+        };
+        Ok((codes_buf, tok_bytes))
+    }
+
     /// Attempts to build a zero-copy [`CompressedOnPairDict`] from `source` when
     /// `source` is an [`OnPair`] array, without decompressing any strings or
     /// copying token/offset buffers on the little-endian `U16`/`U32` fast path.
@@ -935,42 +983,7 @@ impl CompressedOnPairDict {
             .clone()
             .execute::<PrimitiveArray>(ctx)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let (codes, token_bytes) = if codes_prim.ptype() == PType::U16 {
-            let codes_buf = codes_prim.into_buffer::<u16>();
-            let tok_bytes = if is_little_endian {
-                codes_buf.clone().into_byte_buffer()
-            } else {
-                let mut bytes = Vec::with_capacity(codes_buf.len().saturating_mul(2));
-                for &c in codes_buf.as_slice() {
-                    bytes.extend_from_slice(&c.to_le_bytes());
-                }
-                ByteBuffer::from(bytes)
-            };
-            (codes_buf, tok_bytes)
-        } else {
-            let mut codes_vec = Vec::with_capacity(codes_prim.len());
-            let mut bytes = if is_little_endian {
-                Vec::new()
-            } else {
-                Vec::with_capacity(codes_prim.len().saturating_mul(2))
-            };
-            for i in 0..codes_prim.len() {
-                let c = u16::try_from(prim_usize_at_checked(&codes_prim, i)?).map_err(|_| {
-                    DataFusionError::Execution("OnPair token code exceeds u16::MAX".to_owned())
-                })?;
-                codes_vec.push(c);
-                if !is_little_endian {
-                    bytes.extend_from_slice(&c.to_le_bytes());
-                }
-            }
-            let codes_buf = Buffer::from(codes_vec);
-            let tok_bytes = if is_little_endian {
-                codes_buf.clone().into_byte_buffer()
-            } else {
-                ByteBuffer::from(bytes)
-            };
-            (codes_buf, tok_bytes)
-        };
+        let (codes, token_bytes) = Self::decode_token_codes(codes_prim, is_little_endian)?;
         let codes_offsets_prim = onpair_view
             .codes_offsets()
             .clone()
@@ -1450,6 +1463,18 @@ pub enum BorrowedDict {
 }
 
 impl BorrowedDict {
+    /// Returns a stable pointer identity for the underlying shared dictionary
+    /// backing this handle.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn identity_addr(&self) -> usize {
+        match self {
+            Self::Decoded(v) => Arc::as_ptr(v).addr(),
+            Self::Compressed(c) => Arc::as_ptr(c).addr(),
+            Self::FrontCodedFingerprints(fc) => Arc::as_ptr(&fc.table).addr(),
+        }
+    }
+
     /// Returns the raw comparison/hashing byte slice for entry `idx`
     /// (UTF-8/binary bytes for [`Self::Decoded`], compressed token bytes for
     /// [`Self::Compressed`]).
@@ -1474,7 +1499,17 @@ impl BorrowedDict {
 }
 
 mod registry;
-pub(crate) use registry::{SharedBorrowedDictRegistry, SharedBorrowedDicts};
+pub(crate) use registry::SharedBorrowedDictRegistry;
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) use registry::SharedBorrowedDicts;
+#[cfg(any(test, feature = "test-support"))]
+pub use registry::{DictLifecycleScope, DictLifecycleSnapshot, SharedBorrowedDicts};
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use registry::{
+    record_aggregate_render, record_execution_dict_acquired, record_execution_dict_destroyed,
+    record_part_borrower_acquired, record_part_borrower_released, record_resident_table_insert,
+    record_warm_resident_reuse,
+};
 
 /// Lazy single-row decoder for materializing compressed `OnPair` [`GermanStr`]
 /// keys at output time (or during mixed-dictionary reconciliation).
@@ -1505,6 +1540,19 @@ impl StrOutputDecoder {
             first_compressed_slot: None,
             scratch: Vec::with_capacity(bytes),
             front_coded: None,
+        }
+    }
+
+    /// Creates a decoder pre-seeded with an existing front-coded resolution
+    /// scratch so sizing and decoding share one scratch instance.
+    pub(super) fn with_capacity_and_scratch(
+        bytes: usize,
+        front_coded: crate::oracle::vortex_scan::FrontCodedResolveScratch,
+    ) -> Self {
+        Self {
+            first_compressed_slot: None,
+            scratch: Vec::with_capacity(bytes),
+            front_coded: Some(front_coded),
         }
     }
 
@@ -1617,6 +1665,14 @@ impl<'a> StrStore<'a> {
         }
     }
 
+    /// Returns `true` when this store references at least one borrowed dictionary.
+    #[cfg(any(test, feature = "test-support"))]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_dicts(&self) -> bool {
+        !self.dicts.is_empty()
+    }
+
     /// Creates a zero-allocation Phase 1 store referencing `dicts` and one worker's `arena`.
     #[inline]
     pub(crate) const fn single(dicts: &'a [BorrowedDict], arena: &'a [u8]) -> Self {
@@ -1669,7 +1725,7 @@ impl<'a> StrStore<'a> {
     ///
     /// # Errors
     /// Propagates dictionary resolution failures and malformed compressed references.
-    pub(super) fn output_len(
+    pub(crate) fn output_len(
         &self,
         key: GermanStr,
         scratch: &mut crate::oracle::vortex_scan::FrontCodedResolveScratch,
@@ -1705,6 +1761,31 @@ impl<'a> StrStore<'a> {
             return Ok(dict.decoded_row_len(row));
         }
         if key.is_fp128() {
+            if key.is_fp128_null() {
+                return Ok(0);
+            }
+            let (slot, code) = key.fp128_coords();
+            let dict = self.dicts.get(slot).ok_or_else(|| {
+                DataFusionError::Execution(format!("invalid fp128 dictionary slot {slot}"))
+            })?;
+            if let BorrowedDict::FrontCodedFingerprints(entry) = dict {
+                let code_u32 = u32::try_from(code).map_err(|_| {
+                    DataFusionError::Execution("fp128 dict code exceeds u32".to_owned())
+                })?;
+                if code >= entry.table.len() {
+                    return Err(DataFusionError::Execution(format!(
+                        "invalid fp128 dictionary code {code} for slot {slot}"
+                    )));
+                }
+                if !entry.table.is_valid(code_u32) {
+                    return Ok(0);
+                }
+                return entry.byte_len(code).ok_or_else(|| {
+                    DataFusionError::Execution(format!(
+                        "missing cached byte length for fp128 code {code} in slot {slot}"
+                    ))
+                });
+            }
             return self.try_with_bytes(key, scratch, |bytes| bytes.map_or(0, <[u8]>::len));
         }
         Ok(key.len as usize)
@@ -2104,323 +2185,4 @@ pub(crate) const fn mix_u128(x: u128) -> u64 {
 pub(crate) use crate::oracle::hash_partition::table_hash;
 
 #[cfg(test)]
-pub(super) mod tests {
-    use vortex::array::{IntoArray as _, VortexSessionExecute as _};
-    use vortex::session::VortexSession;
-
-    use super::*;
-
-    /// Compresses `vals` into an `OnPair` array and unpacks it as a
-    /// [`CompressedOnPairDict`] fixture for unit tests.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `OnPair` compression or [`CompressedOnPairDict::try_new`] fails.
-    pub(in super::super) fn make_onpair_dict(vals: &[Option<&str>]) -> CompressedOnPairDict {
-        let session = VortexSession::empty();
-        vortex_onpair::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
-        let vbv = VarBinViewArray::from_iter_nullable_str(vals.iter().copied()).into_array();
-        let onpair =
-            vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), &mut ctx)
-                .expect("onpair compress");
-        CompressedOnPairDict::try_new(&onpair, &mut ctx)
-            .expect("try_new succeeds")
-            .expect("array is OnPair")
-    }
-
-    /// Verifies [`CompressedOnPairDict::decode_row_into_arena`] matches
-    /// [`CompressedOnPairDict::decode_row_into`] across empty, inline (`<= 12 B`),
-    /// and out-of-line (`> 12 B`) strings without reallocating a pre-reserved arena.
-    ///
-    /// # Panics
-    ///
-    /// Panics if any decoded byte slice or arena capacity invariant fails.
-    #[test]
-    fn decode_row_into_arena_matches_decode_row_into_without_realloc() {
-        let mut owned: Vec<String> = vec![
-            String::new(),
-            "a".to_owned(),
-            "short-12byte".to_owned(),
-            "thirteen-byte".to_owned(),
-            "https://www.example.org/articles/2026/04/deep-path?query=1&lang=en".to_owned(),
-        ];
-        for i in 0..64 {
-            owned.push(format!(
-                "https://www.domain-{:02}.example.org/items/{i:04}/detail?src=home",
-                i % 7
-            ));
-        }
-        let refs: Vec<Option<&str>> = owned.iter().map(|s| Some(s.as_str())).collect();
-        let dict = make_onpair_dict(&refs);
-
-        let mut reserve_bytes = 0usize;
-        let mut has_inline = false;
-        for (row, expected) in owned.iter().enumerate() {
-            let len = dict.decoded_row_len(row);
-            assert_eq!(len, expected.len(), "decoded_row_len mismatch at row {row}");
-            if len > INLINE_STR_MAX {
-                reserve_bytes = reserve_bytes.saturating_add(len);
-            } else if len > 0 {
-                has_inline = true;
-            }
-        }
-        if has_inline {
-            reserve_bytes = reserve_bytes.saturating_add(INLINE_STR_MAX);
-        }
-
-        let mut arena = StrArena::new();
-        arena.reserve(reserve_bytes);
-        let initial_cap = arena.allocated_bytes();
-        let mut handles = Vec::with_capacity(dict.len());
-
-        for (row, expected) in owned.iter().enumerate() {
-            let before_len = arena.len();
-            let gs = dict.decode_row_into_arena(row, &mut arena);
-            if expected.is_empty() {
-                assert!(gs.is_empty_non_null());
-                assert_eq!(arena.len(), before_len);
-            } else if expected.len() <= INLINE_STR_MAX {
-                assert!(gs.is_inline_or_null());
-                assert_eq!(arena.len(), before_len);
-            } else {
-                assert!(!gs.is_inline_or_null());
-                assert_eq!(arena.len(), before_len + expected.len());
-            }
-            handles.push(gs);
-        }
-        assert_eq!(
-            arena.allocated_bytes(),
-            initial_cap,
-            "pre-reserved arena must not reallocate during decode_row_into_arena"
-        );
-
-        let store = StrStore::single(&[], arena.as_slice());
-        let mut scratch = Vec::new();
-        for (row, &gs) in handles.iter().enumerate() {
-            scratch.clear();
-            dict.decode_row_into(row, &mut scratch);
-            store.resolve_resident_bytes(gs, |resolved| {
-                assert_eq!(
-                    resolved,
-                    Some(scratch.as_slice()),
-                    "arena-decoded string must match decode_row_into at row {row}"
-                );
-            });
-        }
-    }
-
-    /// Verifies that heterogeneous local `OnPair` dictionaries sharing equal
-    /// strings merge accurately, skip speculative compressed registration
-    /// (zero `redecode_dirty_workers`) on hot queries once canonical decoded
-    /// [`CachedDecodedVarBinView`] entries are cached in [`crate::storage::DecodedOnPairCache`],
-    /// and do not double-charge the query [`MemoryPool`] when cache-charged.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `OnPair` compression, dictionary registration, pool charge
-    /// checks, or string equality checks fail.
-    #[test]
-    fn shared_borrowed_dict_registry_cached_decoded_skips_redecode_on_heterogeneous_onpair() {
-        use datafusion::execution::memory_pool::GreedyMemoryPool;
-        use vortex::array::buffer::BufferHandle;
-        use vortex::array::validity::Validity;
-        use vortex_onpair::OnPairArraySlotsExt as _;
-
-        let session = VortexSession::empty();
-        vortex_onpair::initialize(&session);
-        let mut ctx = session.create_execution_ctx();
-
-        let tag_onpair = |source: &VortexArrayRef,
-                          path_hash: [u8; 32],
-                          base_offset: u64,
-                          ctx: &mut ExecutionCtx| {
-            let view = source.as_opt::<OnPair>().expect("onpair");
-            let mut cursor = base_offset;
-            let mut next_tagged = |bytes: &[u8]| -> ByteBuffer {
-                let owned = ByteBuffer::copy_from(bytes);
-                let alignment = owned.alignment();
-                let off = cursor;
-                cursor = cursor.saturating_add(bytes.len() as u64 + 64);
-                let origin = crate::storage::StorageOrigin {
-                    path_hash,
-                    file_offset: off,
-                    base_ptr: owned.as_ptr().addr(),
-                    base_len: owned.len(),
-                };
-                ByteBuffer::from_external_owner(
-                    crate::storage::SegmentExternalOwner::from_byte_buffer(owned, origin),
-                    alignment,
-                )
-            };
-            let dict_bytes = BufferHandle::new_host(next_tagged(view.dict_bytes().as_slice()));
-            let mut tag_prim = |child: &VortexArrayRef| -> VortexArrayRef {
-                let prim = child
-                    .clone()
-                    .execute::<PrimitiveArray>(ctx)
-                    .expect("prim child");
-                let tagged = next_tagged(prim.buffer_handle().as_host().as_slice());
-                PrimitiveArray::from_byte_buffer(tagged, prim.ptype(), Validity::NonNullable)
-                    .into_array()
-            };
-            OnPair::try_new(
-                view.dtype().clone(),
-                dict_bytes,
-                tag_prim(view.dict_offsets()),
-                tag_prim(view.codes()),
-                tag_prim(view.codes_offsets()),
-                tag_prim(view.uncompressed_lengths()),
-                Validity::NonNullable,
-            )
-            .expect("rebuild tagged onpair")
-            .into_array()
-        };
-
-        let shared_url = "https://common.wyrd.example.com/shared/analytics/path?id=42";
-        let mut rows_a: Vec<String> = (0..64)
-            .map(|i| format!("https://alpha-corpus-{i:02}.example.org/segment/alpha/{i}"))
-            .collect();
-        rows_a.push(shared_url.to_owned());
-
-        let mut rows_b: Vec<String> = (0..64)
-            .map(|i| format!("https://omega-corpus-{i:02}.different.net/bucket/omega/{i}"))
-            .collect();
-        rows_b.push(shared_url.to_owned());
-
-        let vbv_a = VarBinViewArray::from_iter_str(rows_a.iter().map(String::as_str)).into_array();
-        let vbv_b = VarBinViewArray::from_iter_str(rows_b.iter().map(String::as_str)).into_array();
-        let raw_a =
-            vortex_onpair::onpair_compress(&vbv_a, vortex_onpair::Config::default(), &mut ctx)
-                .expect("compress onpair_a");
-        let raw_b =
-            vortex_onpair::onpair_compress(&vbv_b, vortex_onpair::Config::default(), &mut ctx)
-                .expect("compress onpair_b");
-
-        let tenant = *blake3::hash(b"tenants/t1/hits/00001.vortex").as_bytes();
-        let onpair_a = tag_onpair(&raw_a, tenant, 4096, &mut ctx);
-        let onpair_b = tag_onpair(&raw_b, tenant, 1_048_576, &mut ctx);
-
-        let oracle = crate::resources::OracleResources::for_test();
-        let cache = Arc::new(DecodedOnPairCache::new(
-            16 * 1024 * 1024,
-            Some(oracle.metadata()),
-        ));
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-
-        // Cold query: onpair_a registers compressed, onpair_b forces Mixed and
-        // populates Decoded entries in DecodedOnPairCache.
-        let reg_cold =
-            SharedBorrowedDictRegistry::with_onpair_cache(&pool, true, Some(Arc::clone(&cache)));
-        assert!(
-            reg_cold
-                .get_or_try_build_compressed(&onpair_a, &mut ctx)
-                .expect("cold comp a")
-                .is_some()
-        );
-        assert!(
-            reg_cold
-                .get_or_try_build_compressed(&onpair_b, &mut ctx)
-                .expect("cold comp b")
-                .is_none(),
-            "heterogeneous onpair_b must reject compressed mode"
-        );
-        let (_, dec_b_cold) = reg_cold
-            .get_or_decode_varbinview(&onpair_b, &mut ctx)
-            .expect("cold decode b");
-        let (_, dec_a_cold) = reg_cold
-            .get_or_decode_varbinview(&onpair_a, &mut ctx)
-            .expect("cold decode a");
-        assert!(dec_a_cold.is_cache_charged());
-        assert!(dec_b_cold.is_cache_charged());
-        assert_eq!(
-            pool.reserved(),
-            0,
-            "cache-charged decoded dicts must not double-charge query MemoryPool"
-        );
-        let frozen_cold = reg_cold.freeze().expect("freeze cold registry");
-        assert!(
-            frozen_cold.has_mixed_compressed(),
-            "cold query had dirty compressed slot"
-        );
-        assert!(cache.peek_decoded(&onpair_a));
-        assert!(cache.peek_decoded(&onpair_b));
-
-        // Hot query: fresh registry with allow_compressed_onpair = true sees
-        // peek_decoded == true on first access, skips compressed mode entirely,
-        // hits cached Arc<CachedDecodedVarBinView>s, and requires zero redecode_dirty_workers.
-        let reg_hot =
-            SharedBorrowedDictRegistry::with_onpair_cache(&pool, true, Some(Arc::clone(&cache)));
-        assert!(
-            reg_hot
-                .get_or_try_build_compressed(&onpair_a, &mut ctx)
-                .expect("hot comp a")
-                .is_none(),
-            "cached decoded entry must fast-skip compressed registration"
-        );
-        assert!(
-            !reg_hot.allow_compressed(),
-            "registry must immediately disable compressed mode"
-        );
-        let (slot_a, dec_a_hot) = reg_hot
-            .get_or_decode_varbinview(&onpair_a, &mut ctx)
-            .expect("hot decode a");
-        let (slot_b, dec_b_hot) = reg_hot
-            .get_or_decode_varbinview(&onpair_b, &mut ctx)
-            .expect("hot decode b");
-        assert!(
-            Arc::ptr_eq(&dec_a_cold, &dec_a_hot),
-            "onpair_a must hit Decoded cache"
-        );
-        assert!(
-            Arc::ptr_eq(&dec_b_cold, &dec_b_hot),
-            "onpair_b must hit Decoded cache"
-        );
-        assert_eq!(
-            pool.reserved(),
-            0,
-            "hot query borrowing cache-charged decoded dicts must not double-charge query MemoryPool"
-        );
-
-        let frozen = reg_hot.freeze().expect("freeze hot registry");
-        assert!(
-            !frozen.has_mixed_compressed(),
-            "hot query must require zero redecode_dirty_workers"
-        );
-        assert!(
-            !frozen.has_any_compressed(),
-            "hot query must register zero compressed slots"
-        );
-        let store = StrStore::single(frozen.as_slice(), &[]);
-        let shared_idx = rows_a.len() - 1;
-        let gs_a = GermanStr::from_dict_entry(
-            varbinview_bytes_at(&dec_a_hot, shared_idx),
-            slot_a,
-            u32::try_from(shared_idx).expect("fits u32"),
-        );
-        let gs_b = GermanStr::from_dict_entry(
-            varbinview_bytes_at(&dec_b_hot, shared_idx),
-            slot_b,
-            u32::try_from(shared_idx).expect("fits u32"),
-        );
-        let mut cmp_scratch = StrComparisonScratch::default();
-        assert!(
-            store
-                .try_eq_with_scratch(gs_a, gs_b, &mut cmp_scratch.left, &mut cmp_scratch.right)
-                .expect("eq"),
-            "equal strings across heterogeneous OnPair dicts must compare equal"
-        );
-
-        // Uncached origin-free dictionary MUST charge the query MemoryPool.
-        let reg_uncached =
-            SharedBorrowedDictRegistry::with_onpair_cache(&pool, false, Some(Arc::clone(&cache)));
-        let (_, dec_uncached) = reg_uncached
-            .get_or_decode_varbinview(&raw_a, &mut ctx)
-            .expect("uncached decode");
-        assert!(!dec_uncached.is_cache_charged());
-        assert_eq!(
-            pool.reserved(),
-            dec_uncached.retained_bytes(),
-            "uncached decoded dict must charge query MemoryPool"
-        );
-    }
-}
+pub(super) mod tests;

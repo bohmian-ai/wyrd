@@ -60,9 +60,9 @@ impl<K: MergeGroupKey> LocalGroupValues<K> {
             .saturating_add(self.inner_bytes)
     }
 
-    /// Appends one deduplicated `(key, scalar)` into its worker-local group
+    /// Appends one deduplicated `(key, val)` into its worker-local group
     /// bucket, pre-admitting table, vector, and scalar payload growth via
-    /// `tracked` before mutating state.
+    /// `tracked` before materializing the scalar or mutating state.
     ///
     /// # Errors
     ///
@@ -71,15 +71,10 @@ impl<K: MergeGroupKey> LocalGroupValues<K> {
     /// # Panics
     ///
     /// Panics if the number of distinct groups in one worker exceeds `u32::MAX`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "worker-local partial group-value append passing key, payload size, builder, arena, hasher, reservation, and base bytes"
-    )]
-    pub(super) fn try_add_value(
+    pub(super) fn try_add_value<V: DistinctValue>(
         &mut self,
         key: K,
-        payload_bytes: usize,
-        build_scalar: impl FnOnce() -> DistinctScalar,
+        val: V,
         arena: &ByteArena,
         hasher: &LocalByteHasher,
         tracked: &mut TrackedReservation,
@@ -138,6 +133,7 @@ impl<K: MergeGroupKey> LocalGroupValues<K> {
             self.last = Some((key, resolved));
             resolved
         };
+        let payload_bytes = val.scalar_extra_heap_bytes(arena);
         let cur_alloc = self.allocated_bytes();
         let dst = &mut self.values[slot];
         let cap_before = dst.capacity();
@@ -146,7 +142,7 @@ impl<K: MergeGroupKey> LocalGroupValues<K> {
         if need > 0 {
             tracked.try_grow_to(base_bytes.saturating_add(cur_alloc).saturating_add(need))?;
         }
-        let scalar = build_scalar();
+        let scalar = val.to_scalar(arena);
         dst.push(scalar);
         let cap_delta = dst.capacity().saturating_sub(cap_before);
         self.inner_bytes = self
@@ -158,6 +154,172 @@ impl<K: MergeGroupKey> LocalGroupValues<K> {
         }
         Ok(())
     }
+}
+
+/// Folds overflowed `Partial` distinct pairs across parallel owner-region
+/// workers, emitting each completed leaf's grouped scalar lists into `table`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
+/// [`DataFusionError::Execution`] on cancellation or lock poisoning.
+fn fold_parallel_partition_values<K: MergeGroupKey, V: DistinctValue>(
+    chunks: &DistinctPairBuckets<K, V>,
+    fold_cfg: &OwnerFoldConfig<'_>,
+    dedup_ctx: &DedupContext<'_>,
+    distinct_idx: usize,
+    table: &mut MergeTable<K>,
+    ctx: &PartitionMergeContext<'_>,
+    (table_tracked, base_bytes): (&mut TrackedReservation, usize),
+) -> DataFusionResult<super::metrics::OwnerFoldTelemetry> {
+    let arena = ctx.arena;
+    let hasher = ctx.hasher;
+    let has_existing_groups = !table.is_empty();
+    let shared_table = Mutex::new((&mut *table, &mut *table_tracked));
+    run_parallel_owner_region_dedup(
+        chunks,
+        fold_cfg,
+        dedup_ctx,
+        LocalGroupValues::<K>::new,
+        |acc, k, v, tr, base_plus_dedup| {
+            acc.try_add_value(k, v, arena, hasher, tr, base_plus_dedup)?;
+            Ok(acc.allocated_bytes())
+        },
+        |local_vals, w_tracked| {
+            let mut guard = shared_table
+                .lock()
+                .map_err(|_| DataFusionError::Execution("merge table lock poisoned".to_owned()))?;
+            let (tbl, tbl_tracked) = &mut *guard;
+            for (k, scalars) in local_vals.keys.into_iter().zip(local_vals.values) {
+                let slot = if has_existing_groups
+                    && let Some(existing) = tbl.find_slot(k, arena, hasher)
+                {
+                    existing
+                } else {
+                    let h = k.hash_key(arena, hasher);
+                    let (slot, inserted) =
+                        tbl.try_probe_or_insert(k, h, ctx, tbl_tracked, base_bytes)?;
+                    #[cfg(test)]
+                    tbl.record_post_dedup_probe(inserted);
+                    #[cfg(not(test))]
+                    let _ = inserted;
+                    slot
+                };
+                for scalar in scalars {
+                    let payload = scalar.extra_heap_bytes();
+                    tbl.try_add_distinct_value(
+                        slot,
+                        distinct_idx,
+                        (payload, || scalar),
+                        tbl_tracked,
+                        base_bytes,
+                    )?;
+                    if payload > 0 {
+                        w_tracked.shrink_up_to(payload);
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Folds overflowed count-only distinct pairs across parallel owner-region
+/// workers, emitting each completed leaf's per-group count deltas into `table`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
+/// [`DataFusionError::Execution`] on cancellation or lock poisoning.
+fn fold_parallel_partition_counts<K: MergeGroupKey, V: DistinctValue>(
+    chunks: &DistinctPairBuckets<K, V>,
+    fold_cfg: &OwnerFoldConfig<'_>,
+    dedup_ctx: &DedupContext<'_>,
+    distinct_idx: usize,
+    table: &mut MergeTable<K>,
+    ctx: &PartitionMergeContext<'_>,
+    (table_tracked, base_bytes): (&mut TrackedReservation, usize),
+) -> DataFusionResult<super::metrics::OwnerFoldTelemetry> {
+    let arena = ctx.arena;
+    let hasher = ctx.hasher;
+    let cancel = ctx.cancel;
+    let has_existing_groups = !table.is_empty();
+    let shared_table = Mutex::new((&mut *table, &mut *table_tracked));
+    run_parallel_owner_region_dedup(
+        chunks,
+        fold_cfg,
+        dedup_ctx,
+        LocalGroupCounts::<K>::new,
+        |acc, k, _v, tr, base_plus_dedup| {
+            acc.try_add_one(k, arena, hasher, tr, base_plus_dedup)?;
+            Ok(acc.allocated_bytes())
+        },
+        |local_counts, _w_tracked| {
+            let mut guard = shared_table
+                .lock()
+                .map_err(|_| DataFusionError::Execution("merge table lock poisoned".to_owned()))?;
+            let (tbl, tbl_tracked) = &mut *guard;
+            #[cfg(test)]
+            let mut merged_sparse_entries = 0usize;
+            local_counts.emit_into(cancel, |group_key, delta| {
+                if has_existing_groups && let Some(slot) = tbl.find_slot(group_key, arena, hasher) {
+                    tbl.add_distinct_count(slot, distinct_idx, delta);
+                    #[cfg(test)]
+                    {
+                        merged_sparse_entries += 1;
+                    }
+                    return Ok(());
+                }
+                let h = group_key.hash_key(arena, hasher);
+                let (slot, inserted) =
+                    tbl.try_probe_or_insert(group_key, h, ctx, tbl_tracked, base_bytes)?;
+                #[cfg(test)]
+                tbl.record_post_dedup_probe(inserted);
+                #[cfg(not(test))]
+                let _ = inserted;
+                tbl.add_distinct_count(slot, distinct_idx, delta);
+                Ok(())
+            })?;
+            #[cfg(test)]
+            if has_existing_groups {
+                SPARSE_SLOT_DELTA_MERGED_ENTRIES
+                    .fetch_add(merged_sparse_entries, Ordering::Relaxed);
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Folds one slice of deduplicated `(key, val)` pairs directly into `table`
+/// according to `ctx.mode` (`Partial` values vs `Single`/`Final` counts).
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] on OOM.
+fn fold_deduped_pairs_into_table<K: MergeGroupKey, V: DistinctValue>(
+    pairs: &[DistinctPair<K, V>],
+    distinct_idx: usize,
+    table: &mut MergeTable<K>,
+    ctx: &PartitionMergeContext<'_>,
+    table_tracked: &mut TrackedReservation,
+    base_bytes: usize,
+) -> DataFusionResult<()> {
+    let collect_values = ctx.mode.is_partial();
+    for &entry in pairs {
+        if collect_values {
+            table.try_fold_distinct_value(
+                entry.key,
+                distinct_idx,
+                entry.val,
+                ctx,
+                table_tracked,
+                base_bytes,
+            )?;
+        } else {
+            table.try_fold_distinct_one(entry.key, distinct_idx, ctx, table_tracked, base_bytes)?;
+        }
+    }
+    Ok(())
 }
 
 /// Folds a fitting partition directly into group state. On exhaustion,
@@ -176,15 +338,8 @@ pub(super) fn fold_partition_into_merge_table<K: MergeGroupKey, V: DistinctValue
     scratch: &mut PairScratch<DistinctDedupScratch<K, V>>,
     #[cfg(test)] (parallel_threshold, workers_probe): (usize, Option<&AtomicUsize>),
 ) -> DataFusionResult<()> {
-    let arena = ctx.arena;
-    let hasher = ctx.hasher;
-    let memory_pool = ctx.memory_pool;
-    let ingest_res = ctx.ingest_res;
-    let max_dedup_threads = ctx.max_dedup_threads;
-    let cancel = ctx.cancel;
     let collect_values = ctx.mode.is_partial();
-
-    if cancel.is_some_and(CancellationToken::is_cancelled) {
+    if ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
     }
     let total_pairs: usize = chunks.iter().map(Vec::len).sum();
@@ -196,15 +351,17 @@ pub(super) fn fold_partition_into_merge_table<K: MergeGroupKey, V: DistinctValue
     let max_dedup_threads = if total_pairs < parallel_threshold {
         1
     } else {
-        max_dedup_threads
+        ctx.max_dedup_threads
     };
+    #[cfg(not(test))]
+    let max_dedup_threads = ctx.max_dedup_threads;
     let dedup_ctx = DedupContext {
-        arena,
-        hasher,
-        memory_pool,
-        ingest_res,
+        arena: ctx.arena,
+        hasher: ctx.hasher,
+        memory_pool: ctx.memory_pool,
+        ingest_res: ctx.ingest_res,
         max_dedup_threads,
-        cancel,
+        cancel: ctx.cancel,
         partition_plan: ctx.partition_plan,
         owner_share: ctx.owner_share,
         phase_grant: ctx.phase_grant,
@@ -217,265 +374,50 @@ pub(super) fn fold_partition_into_merge_table<K: MergeGroupKey, V: DistinctValue
         total_pairs,
         collect_values,
         |pairs, _, _| {
-            for &entry in pairs {
-                if collect_values {
-                    table.try_fold_distinct_value(
-                        entry.key,
-                        distinct_idx,
-                        entry.val,
-                        ctx.rider_kinds,
-                        arena,
-                        hasher,
-                        table_tracked,
-                        base_bytes,
-                    )?;
-                } else {
-                    table.try_fold_distinct_one(
-                        entry.key,
-                        distinct_idx,
-                        ctx.rider_kinds,
-                        arena,
-                        hasher,
-                        table_tracked,
-                        base_bytes,
-                    )?;
-                }
-            }
+            fold_deduped_pairs_into_table(
+                pairs,
+                distinct_idx,
+                table,
+                ctx,
+                table_tracked,
+                base_bytes,
+            )?;
             Ok(0)
         },
     );
     let mut fold_cfg = match result {
         Ok(Some(cfg)) => cfg,
         other => {
-            release_blocks(chunks, ingest_res);
+            release_blocks(chunks, ctx.ingest_res);
             return other.map(|_| ());
         }
     };
     // Keep each group's updates on one owner even when riders already
     // populated the table. A hot group can still refine by pair hash.
     fold_cfg.filter_by_group_hash = true;
-    if collect_values {
-        if table.is_empty() {
-            // Empty `MergeTable` (no riders): root splits filter by group
-            // hash so every group belongs to strictly ONE worker with zero
-            // destination-bucket copies and per-leaf emission into `table`.
-            let shared_table = Mutex::new((&mut *table, &mut *table_tracked));
-            run_parallel_owner_region_dedup(
-                &chunks,
-                &fold_cfg,
-                &dedup_ctx,
-                LocalGroupValues::<K>::new,
-                |acc, k, v, tr, base_plus_dedup| {
-                    let payload = v.scalar_extra_heap_bytes(arena);
-                    acc.try_add_value(
-                        k,
-                        payload,
-                        || v.to_scalar(arena),
-                        arena,
-                        hasher,
-                        tr,
-                        base_plus_dedup,
-                    )?;
-                    Ok(acc.allocated_bytes())
-                },
-                |local_vals, w_tracked| {
-                    let mut guard = shared_table.lock().map_err(|_| {
-                        DataFusionError::Execution("merge table lock poisoned".to_owned())
-                    })?;
-                    let (tbl, tbl_tracked) = &mut *guard;
-                    for (k, scalars) in local_vals.keys.into_iter().zip(local_vals.values) {
-                        let h = k.hash_key(arena, hasher);
-                        let (slot, inserted) = tbl.try_probe_or_insert(
-                            k,
-                            h,
-                            ctx.rider_kinds,
-                            arena,
-                            hasher,
-                            tbl_tracked,
-                            base_bytes,
-                        )?;
-                        #[cfg(test)]
-                        tbl.record_post_dedup_probe(inserted);
-                        #[cfg(not(test))]
-                        let _ = inserted;
-                        for scalar in scalars {
-                            let payload = scalar.extra_heap_bytes();
-                            tbl.try_add_distinct_value(
-                                slot,
-                                distinct_idx,
-                                (payload, || scalar),
-                                tbl_tracked,
-                                base_bytes,
-                            )?;
-                            if payload > 0 {
-                                w_tracked.shrink_up_to(payload);
-                            }
-                        }
-                    }
-                    Ok(())
-                },
-            )?;
-        } else {
-            // Rider-populated `Partial` mode: stream each bounded leaf
-            // directly into `MergeTable` (resolving existing rider slots via
-            // `find_slot` with 0 post-dedup re-probes and dropping each leaf
-            // immediately without accumulating across leaves).
-            let shared_table = Mutex::new((&mut *table, &mut *table_tracked));
-            run_parallel_owner_region_dedup(
-                &chunks,
-                &fold_cfg,
-                &dedup_ctx,
-                LocalGroupValues::<K>::new,
-                |acc, k, v, tr, base_plus_dedup| {
-                    let payload = v.scalar_extra_heap_bytes(arena);
-                    acc.try_add_value(
-                        k,
-                        payload,
-                        || v.to_scalar(arena),
-                        arena,
-                        hasher,
-                        tr,
-                        base_plus_dedup,
-                    )?;
-                    Ok(acc.allocated_bytes())
-                },
-                |local_vals, w_tracked| {
-                    let mut guard = shared_table.lock().map_err(|_| {
-                        DataFusionError::Execution("merge table lock poisoned".to_owned())
-                    })?;
-                    let (tbl, tbl_tracked) = &mut *guard;
-                    for (k, scalars) in local_vals.keys.into_iter().zip(local_vals.values) {
-                        let slot = if let Some(existing) = tbl.find_slot(k, arena, hasher) {
-                            existing
-                        } else {
-                            let h = k.hash_key(arena, hasher);
-                            let (slot, inserted) = tbl.try_probe_or_insert(
-                                k,
-                                h,
-                                ctx.rider_kinds,
-                                arena,
-                                hasher,
-                                tbl_tracked,
-                                base_bytes,
-                            )?;
-                            #[cfg(test)]
-                            tbl.record_post_dedup_probe(inserted);
-                            #[cfg(not(test))]
-                            let _ = inserted;
-                            slot
-                        };
-                        for scalar in scalars {
-                            let payload = scalar.extra_heap_bytes();
-                            tbl.try_add_distinct_value(
-                                slot,
-                                distinct_idx,
-                                (payload, || scalar),
-                                tbl_tracked,
-                                base_bytes,
-                            )?;
-                            if payload > 0 {
-                                w_tracked.shrink_up_to(payload);
-                            }
-                        }
-                    }
-                    Ok(())
-                },
-            )?;
-        }
-    } else if !table.is_empty() {
-        // Rider-populated `MergeTable`: stream each bounded leaf directly
-        // into `MergeTable` (resolving existing rider slots via `find_slot`
-        // with 0 post-dedup re-probes and dropping each leaf immediately).
-        let shared_table = Mutex::new((&mut *table, &mut *table_tracked));
-        run_parallel_owner_region_dedup(
+    let child_telemetry = if collect_values {
+        fold_parallel_partition_values(
             &chunks,
             &fold_cfg,
             &dedup_ctx,
-            LocalGroupCounts::<K>::new,
-            |acc, k, _v, tr, base_plus_dedup| {
-                acc.try_add_one(k, arena, hasher, tr, base_plus_dedup)?;
-                Ok(acc.allocated_bytes())
-            },
-            |local_counts, _w_tracked| {
-                let mut guard = shared_table.lock().map_err(|_| {
-                    DataFusionError::Execution("merge table lock poisoned".to_owned())
-                })?;
-                let (tbl, tbl_tracked) = &mut *guard;
-                #[cfg(test)]
-                let mut merged_sparse_entries = 0usize;
-                local_counts.emit_into(cancel, |group_key, delta| {
-                    if let Some(slot) = tbl.find_slot(group_key, arena, hasher) {
-                        tbl.add_distinct_count(slot, distinct_idx, delta);
-                        #[cfg(test)]
-                        {
-                            merged_sparse_entries += 1;
-                        }
-                        return Ok(());
-                    }
-                    let h = group_key.hash_key(arena, hasher);
-                    let (slot, inserted) = tbl.try_probe_or_insert(
-                        group_key,
-                        h,
-                        ctx.rider_kinds,
-                        arena,
-                        hasher,
-                        tbl_tracked,
-                        base_bytes,
-                    )?;
-                    #[cfg(test)]
-                    tbl.record_post_dedup_probe(inserted);
-                    #[cfg(not(test))]
-                    let _ = inserted;
-                    tbl.add_distinct_count(slot, distinct_idx, delta);
-                    Ok(())
-                })?;
-                #[cfg(test)]
-                SPARSE_SLOT_DELTA_MERGED_ENTRIES
-                    .fetch_add(merged_sparse_entries, Ordering::Relaxed);
-                Ok(())
-            },
-        )?;
+            distinct_idx,
+            table,
+            ctx,
+            (table_tracked, base_bytes),
+        )?
     } else {
-        // Empty `MergeTable` (no riders): root splits filter by group hash
-        // so every group belongs to strictly ONE worker thread and inserts
-        // into `MergeTable` per leaf (`inserted == true`, 0 re-probes).
-        let shared_table = Mutex::new((&mut *table, &mut *table_tracked));
-        run_parallel_owner_region_dedup(
+        fold_parallel_partition_counts(
             &chunks,
             &fold_cfg,
             &dedup_ctx,
-            LocalGroupCounts::<K>::new,
-            |acc, k, _v, tr, base_plus_dedup| {
-                acc.try_add_one(k, arena, hasher, tr, base_plus_dedup)?;
-                Ok(acc.allocated_bytes())
-            },
-            |local_counts, _w_tracked| {
-                let mut guard = shared_table.lock().map_err(|_| {
-                    DataFusionError::Execution("merge table lock poisoned".to_owned())
-                })?;
-                let (tbl, tbl_tracked) = &mut *guard;
-                local_counts.emit_into(cancel, |group_key, delta| {
-                    let h = group_key.hash_key(arena, hasher);
-                    let (slot, inserted) = tbl.try_probe_or_insert(
-                        group_key,
-                        h,
-                        ctx.rider_kinds,
-                        arena,
-                        hasher,
-                        tbl_tracked,
-                        base_bytes,
-                    )?;
-                    #[cfg(test)]
-                    tbl.record_post_dedup_probe(inserted);
-                    #[cfg(not(test))]
-                    let _ = inserted;
-                    tbl.add_distinct_count(slot, distinct_idx, delta);
-                    Ok(())
-                })
-            },
-        )?;
-    }
-    release_blocks(chunks, ingest_res);
+            distinct_idx,
+            table,
+            ctx,
+            (table_tracked, base_bytes),
+        )?
+    };
+    scratch.absorb_child_telemetry(child_telemetry);
+    release_blocks(chunks, ctx.ingest_res);
     Ok(())
 }
 
@@ -528,24 +470,26 @@ pub(super) fn dedup_partition_counts<K: MergeGroupKey, V: DistinctValue>(
     let (tx, rx) = std::sync::mpsc::sync_channel::<(LocalGroupCounts<K>, TrackedReservation)>(0);
     let scope_res = std::thread::scope(|s| {
         let producer = s.spawn(|| {
-            let res = run_parallel_owner_region_dedup(
-                &chunks,
-                &fold_cfg,
-                ctx,
-                LocalGroupCounts::<K>::new,
-                |acc, k, _v, tr, base_plus_dedup| {
-                    acc.try_add_one(k, arena, hasher, tr, base_plus_dedup)?;
-                    Ok(acc.allocated_bytes())
-                },
-                |mut local_counts, w_tracked| {
-                    let mut leaf_res = w_tracked.split(local_counts.allocated_bytes());
-                    local_counts.release_caches();
-                    leaf_res.sync_exact(local_counts.allocated_bytes())?;
-                    tx.send((local_counts, leaf_res)).map_err(|_| {
-                        DataFusionError::Execution("count emit channel closed".to_owned())
-                    })
-                },
-            );
+            let res = super::global_dict::MergeRescatterScope::run_telemetry(|| {
+                run_parallel_owner_region_dedup(
+                    &chunks,
+                    &fold_cfg,
+                    ctx,
+                    LocalGroupCounts::<K>::new,
+                    |acc, k, _v, tr, base_plus_dedup| {
+                        acc.try_add_one(k, arena, hasher, tr, base_plus_dedup)?;
+                        Ok(acc.allocated_bytes())
+                    },
+                    |mut local_counts, w_tracked| {
+                        let mut leaf_res = w_tracked.split(local_counts.allocated_bytes());
+                        local_counts.release_caches();
+                        leaf_res.sync_exact(local_counts.allocated_bytes())?;
+                        tx.send((local_counts, leaf_res)).map_err(|_| {
+                            DataFusionError::Execution("count emit channel closed".to_owned())
+                        })
+                    },
+                )
+            });
             drop(tx);
             res
         });
@@ -560,7 +504,9 @@ pub(super) fn dedup_partition_counts<K: MergeGroupKey, V: DistinctValue>(
         join_owner_producer(producer, emit_err)
     });
     release_blocks(chunks, ingest_res);
-    scope_res
+    let child_telemetry = scope_res?;
+    scratch.absorb_child_telemetry(child_telemetry);
+    Ok(())
 }
 
 /// Pre-admits full `old + next` `Vec<T>` reallocation overlap peak plus
@@ -651,30 +597,32 @@ pub(super) fn dedup_partition_values<K: MergeGroupKey, V: DistinctValue>(
         std::sync::mpsc::sync_channel::<(Vec<(K, DistinctScalar)>, TrackedReservation)>(0);
     let scope_res = std::thread::scope(|s| {
         let producer = s.spawn(|| {
-            let res = run_parallel_owner_region_dedup(
-                &chunks,
-                &fold_cfg,
-                ctx,
-                || (Vec::<(K, DistinctScalar)>::new(), 0usize),
-                |acc, k, v, tr, base_plus_dedup| {
-                    let payload = v.scalar_extra_heap_bytes(arena);
-                    push_admitted_vec_with(
-                        &mut acc.0,
-                        payload,
-                        &mut acc.1,
-                        base_plus_dedup,
-                        tr,
-                        || (k, v.to_scalar(arena)),
-                    )?;
-                    Ok(acc.1)
-                },
-                |(vals, bytes), w_tracked| {
-                    let leaf_res = w_tracked.split(bytes);
-                    tx.send((vals, leaf_res)).map_err(|_| {
-                        DataFusionError::Execution("value emit channel closed".to_owned())
-                    })
-                },
-            );
+            let res = super::global_dict::MergeRescatterScope::run_telemetry(|| {
+                run_parallel_owner_region_dedup(
+                    &chunks,
+                    &fold_cfg,
+                    ctx,
+                    || (Vec::<(K, DistinctScalar)>::new(), 0usize),
+                    |acc, k, v, tr, base_plus_dedup| {
+                        let payload = v.scalar_extra_heap_bytes(arena);
+                        push_admitted_vec_with(
+                            &mut acc.0,
+                            payload,
+                            &mut acc.1,
+                            base_plus_dedup,
+                            tr,
+                            || (k, v.to_scalar(arena)),
+                        )?;
+                        Ok(acc.1)
+                    },
+                    |(vals, bytes), w_tracked| {
+                        let leaf_res = w_tracked.split(bytes);
+                        tx.send((vals, leaf_res)).map_err(|_| {
+                            DataFusionError::Execution("value emit channel closed".to_owned())
+                        })
+                    },
+                )
+            });
             drop(tx);
             res
         });
@@ -704,7 +652,9 @@ pub(super) fn dedup_partition_values<K: MergeGroupKey, V: DistinctValue>(
         join_owner_producer(producer, emit_err)
     });
     release_blocks(chunks, ingest_res);
-    scope_res
+    let child_telemetry = scope_res?;
+    scratch.absorb_child_telemetry(child_telemetry);
+    Ok(())
 }
 
 /// Computes the combined 64-bit hash of `(group_key, distinct_val)`.
@@ -800,9 +750,7 @@ pub(super) fn fold_filtered_pairs_into_merge_table<K: MergeGroupKey, V: Distinct
                         entry.key,
                         distinct_idx,
                         entry.val,
-                        ctx.rider_kinds,
-                        ctx.arena,
-                        ctx.hasher,
+                        ctx,
                         table_tracked,
                         base_bytes,
                     )?;
@@ -810,9 +758,7 @@ pub(super) fn fold_filtered_pairs_into_merge_table<K: MergeGroupKey, V: Distinct
                     table.try_fold_distinct_one(
                         entry.key,
                         distinct_idx,
-                        ctx.rider_kinds,
-                        ctx.arena,
-                        ctx.hasher,
+                        ctx,
                         table_tracked,
                         base_bytes,
                     )?;

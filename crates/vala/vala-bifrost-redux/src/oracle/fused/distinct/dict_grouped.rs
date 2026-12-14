@@ -795,23 +795,19 @@ impl DictGroupCodeCache {
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::Internal`] if `code` is out of bounds or
+    /// Returns [`DataFusionError::Internal`] if `gk.code` is out of bounds or
     /// [`DataFusionError::ResourcesExhausted`] on group table OOM.
     #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal per-code memoization helper passing dict ref, id, code, group table, registry, hasher, and budget"
-    )]
     pub(super) fn resolve_with_slot_ref(
         &mut self,
         dict: DictTileRef<'_>,
-        dict_id: u32,
-        code: u32,
+        gk: DictCodeRef,
         groups: &mut DictWorkerGroupTable,
         dicts: &DictRegistry,
         hasher: &LocalByteHasher,
         budget: &mut IngestBudget<'_>,
     ) -> DataFusionResult<(DictCodeRef, u64, usize)> {
+        let code = gk.code;
         let len = dict.len();
         let idx = usize::try_from(code).map_err(|_| {
             DataFusionError::Internal(format!(
@@ -824,7 +820,6 @@ impl DictGroupCodeCache {
             )));
         }
         let entry_hashes = dict.entry_hashes();
-        let gk = DictCodeRef::new(dict_id, code);
         if self.seen_gen[idx] == self.cur_gen {
             let h = if let Some(h) = entry_hashes.and_then(|hs| hs.get(idx).copied()) {
                 h
@@ -1014,6 +1009,56 @@ fn cmp_option_sql_local<T>(
     }
 }
 
+/// Finalized scalar value extracted from a [`RiderState`] for SQL Top-K ordering.
+enum FinalizedRiderScalar {
+    /// Non-null signed count (`COUNT`).
+    Count(i64),
+    /// Nullable signed 64-bit value (`SUM`/`MIN`/`MAX`).
+    I64(Option<i64>),
+    /// Nullable unsigned 64-bit value (`SUM`/`MIN`/`MAX`).
+    U64(Option<u64>),
+    /// Nullable 64-bit float (`SUM`/`AVG`/`MIN`/`MAX`).
+    F64(Option<f64>),
+}
+
+/// Projects a [`RiderState`] into its finalized SQL scalar value.
+#[inline]
+fn finalized_rider_scalar(state: &RiderState) -> FinalizedRiderScalar {
+    match state {
+        RiderState::Count(v) => FinalizedRiderScalar::Count(*v),
+        RiderState::SumI64 { sum: v, has_value }
+        | RiderState::MinI64 {
+            value: v,
+            has_value,
+        }
+        | RiderState::MaxI64 {
+            value: v,
+            has_value,
+        } => FinalizedRiderScalar::I64(has_value.then_some(*v)),
+        RiderState::SumU64 { sum: v, has_value }
+        | RiderState::MinU64 {
+            value: v,
+            has_value,
+        }
+        | RiderState::MaxU64 {
+            value: v,
+            has_value,
+        } => FinalizedRiderScalar::U64(has_value.then_some(*v)),
+        RiderState::SumF64 { sum: v, has_value }
+        | RiderState::MinF64 {
+            value: v,
+            has_value,
+        }
+        | RiderState::MaxF64 {
+            value: v,
+            has_value,
+        } => FinalizedRiderScalar::F64(has_value.then_some(*v)),
+        RiderState::Avg { sum, count } => {
+            FinalizedRiderScalar::F64((*count > 0).then(|| *sum / (*count as f64)))
+        }
+    }
+}
+
 /// Compares two [`RiderState`] values using finalized SQL semantics with
 /// `(descending, nulls_first)` ordering.
 #[inline]
@@ -1023,146 +1068,20 @@ fn cmp_dict_rider_state_sql(
     descending: bool,
     nulls_first: bool,
 ) -> std::cmp::Ordering {
-    match (a, b) {
-        (RiderState::Count(va), RiderState::Count(vb)) => {
-            let ord = va.cmp(vb);
+    match (finalized_rider_scalar(a), finalized_rider_scalar(b)) {
+        (FinalizedRiderScalar::Count(va), FinalizedRiderScalar::Count(vb)) => {
+            let ord = va.cmp(&vb);
             if descending { ord.reverse() } else { ord }
         }
-        (
-            RiderState::SumI64 {
-                sum: sa,
-                has_value: ha,
-            },
-            RiderState::SumI64 {
-                sum: sb,
-                has_value: hb,
-            },
-        ) => cmp_option_sql_local(
-            ha.then_some(*sa),
-            hb.then_some(*sb),
-            descending,
-            nulls_first,
-            |x, y| x.cmp(&y),
-        ),
-        (
-            RiderState::SumU64 {
-                sum: sa,
-                has_value: ha,
-            },
-            RiderState::SumU64 {
-                sum: sb,
-                has_value: hb,
-            },
-        ) => cmp_option_sql_local(
-            ha.then_some(*sa),
-            hb.then_some(*sb),
-            descending,
-            nulls_first,
-            |x, y| x.cmp(&y),
-        ),
-        (
-            RiderState::SumF64 {
-                sum: sa,
-                has_value: ha,
-            },
-            RiderState::SumF64 {
-                sum: sb,
-                has_value: hb,
-            },
-        ) => cmp_option_sql_local(
-            ha.then_some(*sa),
-            hb.then_some(*sb),
-            descending,
-            nulls_first,
-            |x, y| x.total_cmp(&y),
-        ),
-        (RiderState::Avg { sum: sa, count: ca }, RiderState::Avg { sum: sb, count: cb }) => {
-            cmp_option_sql_local(
-                (*ca > 0).then(|| *sa / (*ca as f64)),
-                (*cb > 0).then(|| *sb / (*cb as f64)),
-                descending,
-                nulls_first,
-                |x, y| x.total_cmp(&y),
-            )
+        (FinalizedRiderScalar::I64(va), FinalizedRiderScalar::I64(vb)) => {
+            cmp_option_sql_local(va, vb, descending, nulls_first, |x, y| x.cmp(&y))
         }
-        (
-            RiderState::MinI64 {
-                value: va,
-                has_value: ha,
-            },
-            RiderState::MinI64 {
-                value: vb,
-                has_value: hb,
-            },
-        )
-        | (
-            RiderState::MaxI64 {
-                value: va,
-                has_value: ha,
-            },
-            RiderState::MaxI64 {
-                value: vb,
-                has_value: hb,
-            },
-        ) => cmp_option_sql_local(
-            ha.then_some(*va),
-            hb.then_some(*vb),
-            descending,
-            nulls_first,
-            |x, y| x.cmp(&y),
-        ),
-        (
-            RiderState::MinU64 {
-                value: va,
-                has_value: ha,
-            },
-            RiderState::MinU64 {
-                value: vb,
-                has_value: hb,
-            },
-        )
-        | (
-            RiderState::MaxU64 {
-                value: va,
-                has_value: ha,
-            },
-            RiderState::MaxU64 {
-                value: vb,
-                has_value: hb,
-            },
-        ) => cmp_option_sql_local(
-            ha.then_some(*va),
-            hb.then_some(*vb),
-            descending,
-            nulls_first,
-            |x, y| x.cmp(&y),
-        ),
-        (
-            RiderState::MinF64 {
-                value: va,
-                has_value: ha,
-            },
-            RiderState::MinF64 {
-                value: vb,
-                has_value: hb,
-            },
-        )
-        | (
-            RiderState::MaxF64 {
-                value: va,
-                has_value: ha,
-            },
-            RiderState::MaxF64 {
-                value: vb,
-                has_value: hb,
-            },
-        ) => cmp_option_sql_local(
-            ha.then_some(*va),
-            hb.then_some(*vb),
-            descending,
-            nulls_first,
-            |x, y| x.total_cmp(&y),
-        ),
+        (FinalizedRiderScalar::U64(va), FinalizedRiderScalar::U64(vb)) => {
+            cmp_option_sql_local(va, vb, descending, nulls_first, |x, y| x.cmp(&y))
+        }
+        (FinalizedRiderScalar::F64(va), FinalizedRiderScalar::F64(vb)) => {
+            cmp_option_sql_local(va, vb, descending, nulls_first, |x, y| x.total_cmp(&y))
+        }
         _ => std::cmp::Ordering::Equal,
     }
 }
@@ -1354,16 +1273,19 @@ impl<'a> DictBoundedTopKHeap<'a> {
                 let payload = self
                     .retained_extra_bytes
                     .saturating_add(group.extra_heap_bytes());
-                let vec_growth = vec_growth_bytes_for(&self.heap, 1);
+                let vec_peak = super::dict_fold::vec_realloc_peak_bytes_for(&self.heap, 1);
                 tracked.try_grow_to(
                     base_bytes
                         .saturating_add(self.heap.capacity().saturating_mul(Self::entry_bytes()))
-                        .saturating_add(vec_growth)
+                        .saturating_add(vec_peak)
                         .saturating_add(payload),
                 )?;
                 self.retained_extra_bytes = payload;
                 let idx = self.heap.len();
                 self.heap.push(group);
+                if vec_peak > 0 {
+                    tracked.sync_exact(base_bytes.saturating_add(self.allocated_bytes()))?;
+                }
                 self.try_sift_up(idx)?;
             } else if let Some(worst) = self.heap.first()
                 && try_cmp_dict_merged_group(

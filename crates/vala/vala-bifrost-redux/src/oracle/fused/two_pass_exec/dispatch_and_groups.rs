@@ -1,3 +1,59 @@
+/// Dispatches one signed integer type `T` through [`PreparedPrimitive`] into
+/// `span_ctx.scratch` and the Pass-1 `I64` scatter.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation, decode error, or memory
+/// exhaustion.
+fn dispatch_pass1_prepared_signed<T: TileScratchSlot + SignedTileInt>(
+    sliced: &VortexArrayRef,
+    ancestor: &Validity,
+    span_ctx: &mut Pass1SpanCtx<'_>,
+) -> DataFusionResult<bool> {
+    let Pass1WorkerState::I64(scatter) = &mut *span_ctx.state else {
+        return Ok(false);
+    };
+    let buf = span_ctx
+        .scratch
+        .get_or_alloc_for::<T>(span_ctx.scratch_res)?;
+    try_pass1_prepared_signed::<T>(
+        sliced,
+        ancestor,
+        scatter,
+        buf,
+        span_ctx.ctx,
+        (span_ctx.cancel, span_ctx.diag),
+    )
+}
+
+/// Dispatches one unsigned integer type `T` through [`PreparedPrimitive`] into
+/// `span_ctx.scratch` and the Pass-1 `U64` scatter.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation, decode error, or memory
+/// exhaustion.
+fn dispatch_pass1_prepared_unsigned<T: TileScratchSlot + UnsignedTileInt>(
+    sliced: &VortexArrayRef,
+    ancestor: &Validity,
+    span_ctx: &mut Pass1SpanCtx<'_>,
+) -> DataFusionResult<bool> {
+    let Pass1WorkerState::U64(scatter) = &mut *span_ctx.state else {
+        return Ok(false);
+    };
+    let buf = span_ctx
+        .scratch
+        .get_or_alloc_for::<T>(span_ctx.scratch_res)?;
+    try_pass1_prepared_unsigned::<T>(
+        sliced,
+        ancestor,
+        scatter,
+        buf,
+        span_ctx.ctx,
+        (span_ctx.cancel, span_ctx.diag),
+    )
+}
+
 /// Dispatches a `DType::Primitive` array through [`PreparedPrimitive`] into
 /// `span_ctx.scratch`, returning `Ok(true)` if consumed.
 ///
@@ -13,130 +69,68 @@ fn try_pass1_prepared_primitive_dispatch(
 ) -> DataFusionResult<bool> {
     let prep_aux_bytes = prepared_primitive_aux_bytes::<i64>(sliced.len());
     let _ = reserve_temp_decode(span_ctx.scratch_res, prep_aux_bytes)?;
-    let cur_scratch_bytes = span_ctx.scratch.allocated_bytes();
-    match (ptype, &mut *span_ctx.state) {
-        (PType::I8, Pass1WorkerState::I64(scatter)) => {
-            let buf = ScalarTileScratch::get_or_alloc(
-                &mut span_ctx.scratch.i8,
-                cur_scratch_bytes,
-                span_ctx.scratch_res,
-            )?;
-            try_pass1_prepared_signed::<i8>(
-                sliced,
-                ancestor,
-                scatter,
-                buf,
-                span_ctx.ctx,
-                (span_ctx.cancel, span_ctx.diag),
-            )
-        }
-        (PType::I16, Pass1WorkerState::I64(scatter)) => {
-            let buf = ScalarTileScratch::get_or_alloc(
-                &mut span_ctx.scratch.i16,
-                cur_scratch_bytes,
-                span_ctx.scratch_res,
-            )?;
-            try_pass1_prepared_signed::<i16>(
-                sliced,
-                ancestor,
-                scatter,
-                buf,
-                span_ctx.ctx,
-                (span_ctx.cancel, span_ctx.diag),
-            )
-        }
-        (PType::I32, Pass1WorkerState::I64(scatter)) => {
-            let buf = ScalarTileScratch::get_or_alloc(
-                &mut span_ctx.scratch.i32,
-                cur_scratch_bytes,
-                span_ctx.scratch_res,
-            )?;
-            try_pass1_prepared_signed::<i32>(
-                sliced,
-                ancestor,
-                scatter,
-                buf,
-                span_ctx.ctx,
-                (span_ctx.cancel, span_ctx.diag),
-            )
-        }
-        (PType::I64, Pass1WorkerState::I64(scatter)) => {
-            let buf = ScalarTileScratch::get_or_alloc(
-                &mut span_ctx.scratch.i64,
-                cur_scratch_bytes,
-                span_ctx.scratch_res,
-            )?;
-            try_pass1_prepared_signed::<i64>(
-                sliced,
-                ancestor,
-                scatter,
-                buf,
-                span_ctx.ctx,
-                (span_ctx.cancel, span_ctx.diag),
-            )
-        }
-        (PType::U8, Pass1WorkerState::U64(scatter)) => {
-            let buf = ScalarTileScratch::get_or_alloc(
-                &mut span_ctx.scratch.u8,
-                cur_scratch_bytes,
-                span_ctx.scratch_res,
-            )?;
-            try_pass1_prepared_unsigned::<u8>(
-                sliced,
-                ancestor,
-                scatter,
-                buf,
-                span_ctx.ctx,
-                (span_ctx.cancel, span_ctx.diag),
-            )
-        }
-        (PType::U16, Pass1WorkerState::U64(scatter)) => {
-            let buf = ScalarTileScratch::get_or_alloc(
-                &mut span_ctx.scratch.u16,
-                cur_scratch_bytes,
-                span_ctx.scratch_res,
-            )?;
-            try_pass1_prepared_unsigned::<u16>(
-                sliced,
-                ancestor,
-                scatter,
-                buf,
-                span_ctx.ctx,
-                (span_ctx.cancel, span_ctx.diag),
-            )
-        }
-        (PType::U32, Pass1WorkerState::U64(scatter)) => {
-            let buf = ScalarTileScratch::get_or_alloc(
-                &mut span_ctx.scratch.u32,
-                cur_scratch_bytes,
-                span_ctx.scratch_res,
-            )?;
-            try_pass1_prepared_unsigned::<u32>(
-                sliced,
-                ancestor,
-                scatter,
-                buf,
-                span_ctx.ctx,
-                (span_ctx.cancel, span_ctx.diag),
-            )
-        }
-        (PType::U64, Pass1WorkerState::U64(scatter)) => {
-            let buf = ScalarTileScratch::get_or_alloc(
-                &mut span_ctx.scratch.u64,
-                cur_scratch_bytes,
-                span_ctx.scratch_res,
-            )?;
-            try_pass1_prepared_unsigned::<u64>(
-                sliced,
-                ancestor,
-                scatter,
-                buf,
-                span_ctx.ctx,
-                (span_ctx.cancel, span_ctx.diag),
-            )
-        }
+    match ptype {
+        PType::I8 => dispatch_pass1_prepared_signed::<i8>(sliced, ancestor, span_ctx),
+        PType::I16 => dispatch_pass1_prepared_signed::<i16>(sliced, ancestor, span_ctx),
+        PType::I32 => dispatch_pass1_prepared_signed::<i32>(sliced, ancestor, span_ctx),
+        PType::I64 => dispatch_pass1_prepared_signed::<i64>(sliced, ancestor, span_ctx),
+        PType::U8 => dispatch_pass1_prepared_unsigned::<u8>(sliced, ancestor, span_ctx),
+        PType::U16 => dispatch_pass1_prepared_unsigned::<u16>(sliced, ancestor, span_ctx),
+        PType::U32 => dispatch_pass1_prepared_unsigned::<u32>(sliced, ancestor, span_ctx),
+        PType::U64 => dispatch_pass1_prepared_unsigned::<u64>(sliced, ancestor, span_ctx),
         _ => Ok(false),
     }
+}
+
+/// Attempts all native Vortex Pass-1 consumption paths (`PreparedPrimitive`,
+/// `Dict`, `RunEnd`, canonical `PrimitiveArray`, `VarBinViewArray`, and `Bool`)
+/// before falling back to Arrow conversion.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation, decode error, or memory
+/// exhaustion.
+fn try_consume_pass1_native_span(
+    sliced: &VortexArrayRef,
+    ancestor: &Validity,
+    span_ctx: &mut Pass1SpanCtx<'_>,
+) -> DataFusionResult<bool> {
+    if let DType::Primitive(ptype, _) = *sliced.dtype() {
+        if try_pass1_prepared_primitive_dispatch(sliced, ptype, ancestor, span_ctx)?
+            || try_pass1_dict_primitive(sliced, ancestor, span_ctx)?
+            || try_pass1_run_end_primitive(sliced, ancestor, span_ctx)?
+        {
+            return Ok(true);
+        }
+        // Other Vortex primitive encodings (Filter, Masked, ALP, Pco, Delta,
+        // ZigZag, Sequence, Sparse): pre-admit canonical buffer bytes, execute
+        // directly to Vortex `PrimitiveArray`, and stream through
+        // `PreparedPrimitive` tiles into `ScalarTileScratch` without crossing
+        // into Arrow conversion.
+        let est_bytes = sliced
+            .len()
+            .saturating_mul(ptype.byte_width())
+            .saturating_add(sliced.len().div_ceil(8));
+        let _ = reserve_temp_decode(span_ctx.scratch_res, est_bytes)?;
+        let prim = sliced
+            .clone()
+            .execute::<PrimitiveArray>(span_ctx.ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        return try_pass1_prepared_primitive_dispatch(
+            &prim.into_array(),
+            ptype,
+            ancestor,
+            span_ctx,
+        );
+    }
+    if matches!(*span_ctx.state, Pass1WorkerState::Bytes { .. }) {
+        return Ok(try_pass1_dict_bytes(sliced, ancestor, span_ctx)?
+            || try_pass1_varbinview_bytes(sliced, ancestor, span_ctx)?);
+    }
+    if matches!(*span_ctx.state, Pass1WorkerState::Bool { .. }) {
+        return try_pass1_bool(sliced, ancestor, span_ctx);
+    }
+    Ok(false)
 }
 
 /// Consumes one peeled Vortex column span in Pass 1, preferring
@@ -166,88 +160,16 @@ fn consume_pass1_column_span(
             .map_err(|e| DataFusionError::External(Box::new(e)))?
     };
 
-    if let DType::Primitive(ptype, _) = *sliced.dtype() {
-        if try_pass1_prepared_primitive_dispatch(&sliced, ptype, &ancestor, span_ctx)? {
-            release_temp_decode(
-                span_ctx.scratch_res,
-                span_prev_reserved,
-                span_scratch_before,
-                span_ctx.scratch.allocated_bytes(),
-            );
-            return Ok(());
-        }
-        if try_pass1_dict_primitive(&sliced, &ancestor, span_ctx)? {
-            release_temp_decode(
-                span_ctx.scratch_res,
-                span_prev_reserved,
-                span_scratch_before,
-                span_ctx.scratch.allocated_bytes(),
-            );
-            return Ok(());
-        }
-        if try_pass1_run_end_primitive(&sliced, &ancestor, span_ctx)? {
-            release_temp_decode(
-                span_ctx.scratch_res,
-                span_prev_reserved,
-                span_scratch_before,
-                span_ctx.scratch.allocated_bytes(),
-            );
-            return Ok(());
-        }
-        // Other Vortex primitive encodings (Filter, Masked, ALP, Pco, Delta,
-        // ZigZag, Sequence, Sparse): pre-admit canonical buffer bytes, execute
-        // directly to Vortex `PrimitiveArray`, and stream through
-        // `PreparedPrimitive` tiles into `ScalarTileScratch` without crossing
-        // into Arrow conversion.
-        let est_bytes = sliced
-            .len()
-            .saturating_mul(ptype.byte_width())
-            .saturating_add(sliced.len().div_ceil(8));
-        let _ = reserve_temp_decode(span_ctx.scratch_res, est_bytes)?;
-        let prim = sliced
-            .clone()
-            .execute::<PrimitiveArray>(span_ctx.ctx)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let consumed =
-            try_pass1_prepared_primitive_dispatch(&prim.into_array(), ptype, &ancestor, span_ctx)?;
-        release_temp_decode(
-            span_ctx.scratch_res,
-            span_prev_reserved,
-            span_scratch_before,
-            span_ctx.scratch.allocated_bytes(),
-        );
-        if consumed {
-            return Ok(());
-        }
-    } else if matches!(*span_ctx.state, Pass1WorkerState::Bytes { .. }) {
-        if try_pass1_dict_bytes(&sliced, &ancestor, span_ctx)?
-            || try_pass1_varbinview_bytes(&sliced, &ancestor, span_ctx)?
-        {
-            release_temp_decode(
-                span_ctx.scratch_res,
-                span_prev_reserved,
-                span_scratch_before,
-                span_ctx.scratch.allocated_bytes(),
-            );
-            return Ok(());
-        }
-    } else if matches!(*span_ctx.state, Pass1WorkerState::Bool { .. })
-        && try_pass1_bool(&sliced, &ancestor, span_ctx)?
-    {
-        release_temp_decode(
-            span_ctx.scratch_res,
-            span_prev_reserved,
-            span_scratch_before,
-            span_ctx.scratch.allocated_bytes(),
-        );
-        return Ok(());
-    }
+    let consumed = try_consume_pass1_native_span(&sliced, &ancestor, span_ctx)?;
     release_temp_decode(
         span_ctx.scratch_res,
         span_prev_reserved,
         span_scratch_before,
         span_ctx.scratch.allocated_bytes(),
     );
+    if consumed {
+        return Ok(());
+    }
 
     // Single-column Arrow fallback (only reachable for unsupported dtypes).
     if let Some(d) = span_ctx.diag {
@@ -452,6 +374,217 @@ fn try_pass1_prepared_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
     Ok(true)
 }
 
+/// Ingests one signed-integer Arrow scalar column into a Pass-1 `i64` scatter.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on type mismatch, cancellation, or memory
+/// exhaustion.
+fn ingest_pass1_arrow_i64(
+    array: &dyn Array,
+    ancestor_mask: Option<&vortex::mask::Mask>,
+    scatter: &mut Pass1PrimScatter<i64>,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<()> {
+    let mut prev: Option<i64> = None;
+    let mut run_dup = false;
+    for row in 0..array.len() {
+        if (row & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
+        if !ancestor_is_valid(ancestor_mask, row) {
+            if let Some(p) = prev.take() {
+                scatter.record_run(p, p.cast_unsigned(), run_dup)?;
+                run_dup = false;
+            }
+            scatter.record_null();
+            continue;
+        }
+        match extract_borrowed_val(array, row)? {
+            BorrowedKeyVal::Null => {
+                if let Some(p) = prev.take() {
+                    scatter.record_run(p, p.cast_unsigned(), run_dup)?;
+                    run_dup = false;
+                }
+                scatter.record_null();
+            }
+            BorrowedKeyVal::Int64(v) => {
+                if prev == Some(v) {
+                    run_dup = true;
+                } else {
+                    if let Some(p) = prev {
+                        scatter.record_run(p, p.cast_unsigned(), run_dup)?;
+                    }
+                    prev = Some(v);
+                    run_dup = false;
+                }
+            }
+            other => {
+                return Err(DataFusionError::Internal(format!(
+                    "Pass-1 I64 state received {other:?}"
+                )));
+            }
+        }
+    }
+    if let Some(p) = prev {
+        scatter.record_run(p, p.cast_unsigned(), run_dup)?;
+    }
+    Ok(())
+}
+
+/// Ingests one unsigned-integer Arrow scalar column into a Pass-1 `u64` scatter.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on type mismatch, cancellation, or memory
+/// exhaustion.
+fn ingest_pass1_arrow_u64(
+    array: &dyn Array,
+    ancestor_mask: Option<&vortex::mask::Mask>,
+    scatter: &mut Pass1PrimScatter<u64>,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<()> {
+    let mut prev: Option<u64> = None;
+    let mut run_dup = false;
+    for row in 0..array.len() {
+        if (row & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
+        if !ancestor_is_valid(ancestor_mask, row) {
+            if let Some(p) = prev.take() {
+                scatter.record_run(p, p, run_dup)?;
+                run_dup = false;
+            }
+            scatter.record_null();
+            continue;
+        }
+        match extract_borrowed_val(array, row)? {
+            BorrowedKeyVal::Null => {
+                if let Some(p) = prev.take() {
+                    scatter.record_run(p, p, run_dup)?;
+                    run_dup = false;
+                }
+                scatter.record_null();
+            }
+            BorrowedKeyVal::UInt64(v) => {
+                if prev == Some(v) {
+                    run_dup = true;
+                } else {
+                    if let Some(p) = prev {
+                        scatter.record_run(p, p, run_dup)?;
+                    }
+                    prev = Some(v);
+                    run_dup = false;
+                }
+            }
+            other => {
+                return Err(DataFusionError::Internal(format!(
+                    "Pass-1 U64 state received {other:?}"
+                )));
+            }
+        }
+    }
+    if let Some(p) = prev {
+        scatter.record_run(p, p, run_dup)?;
+    }
+    Ok(())
+}
+
+/// Ingests one boolean Arrow scalar column into Pass-1 boolean occurrence counts.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on type mismatch or cancellation.
+fn ingest_pass1_arrow_bool(
+    array: &dyn Array,
+    ancestor_mask: Option<&vortex::mask::Mask>,
+    false_state: &mut u8,
+    true_state: &mut u8,
+    has_null: &mut bool,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<()> {
+    for row in 0..array.len() {
+        if (row & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
+        if !ancestor_is_valid(ancestor_mask, row) {
+            *has_null = true;
+            continue;
+        }
+        match extract_borrowed_val(array, row)? {
+            BorrowedKeyVal::Null => *has_null = true,
+            BorrowedKeyVal::Bool(b) => {
+                if b {
+                    *true_state = true_state.saturating_add(1).min(2);
+                } else {
+                    *false_state = false_state.saturating_add(1).min(2);
+                }
+            }
+            other => {
+                return Err(DataFusionError::Internal(format!(
+                    "Pass-1 Bool state received {other:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ingests one string/binary Arrow scalar column into Pass-1 byte shards.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on type mismatch, cancellation, or memory
+/// exhaustion.
+fn ingest_pass1_arrow_bytes(
+    array: &dyn Array,
+    ancestor_mask: Option<&vortex::mask::Mask>,
+    shards: &mut [Pass1BytesBare],
+    part_mask: usize,
+    hasher: &LocalByteHasher,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<()> {
+    let mut last_slot: Option<(usize, usize)> = None;
+    let mut last_bytes: Option<&[u8]> = None;
+    for row in 0..array.len() {
+        if (row & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
+        if !ancestor_is_valid(ancestor_mask, row) {
+            last_slot = None;
+            last_bytes = None;
+            shards[0].record_null();
+            continue;
+        }
+        match extract_borrowed_val(array, row)? {
+            BorrowedKeyVal::Null => {
+                last_slot = None;
+                last_bytes = None;
+                shards[0].record_null();
+            }
+            BorrowedKeyVal::Bytes(b) => {
+                if let (Some((part, slot)), Some(prev_b)) = (last_slot, last_bytes)
+                    && prev_b == b
+                {
+                    shards[part].mark_slot_dup(slot);
+                    continue;
+                }
+                let h = HashedStringKey::hash_bytes(b, hasher);
+                let part = partition_for_hash(h, part_mask);
+                let slot = shards[part].record_bytes_with_hash(b, h)?;
+                last_slot = Some((part, slot));
+                last_bytes = Some(b);
+            }
+            other => {
+                return Err(DataFusionError::Internal(format!(
+                    "Pass-1 Bytes state received {other:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Ingests one Arrow scalar column into bare Pass 1 with borrowed probes,
 /// consecutive-run collapsing, and periodic cancellation polling.
 ///
@@ -465,178 +598,31 @@ fn ingest_pass1_arrow_array(
     state: &mut Pass1WorkerState,
     cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<()> {
-    let len = array.len();
     match state {
         Pass1WorkerState::I64(scatter) => {
-            let mut prev: Option<i64> = None;
-            let mut run_dup = false;
-            for row in 0..len {
-                if (row & CANCEL_POLL_MASK) == 0 {
-                    check_cancelled(cancel)?;
-                }
-                if !ancestor_is_valid(ancestor_mask, row) {
-                    if let Some(p) = prev.take() {
-                        scatter.record_run(p, p.cast_unsigned(), run_dup)?;
-                        run_dup = false;
-                    }
-                    scatter.record_null();
-                    continue;
-                }
-                match extract_borrowed_val(array, row)? {
-                    BorrowedKeyVal::Null => {
-                        if let Some(p) = prev.take() {
-                            scatter.record_run(p, p.cast_unsigned(), run_dup)?;
-                            run_dup = false;
-                        }
-                        scatter.record_null();
-                    }
-                    BorrowedKeyVal::Int64(v) => {
-                        if prev == Some(v) {
-                            run_dup = true;
-                        } else {
-                            if let Some(p) = prev {
-                                scatter.record_run(p, p.cast_unsigned(), run_dup)?;
-                            }
-                            prev = Some(v);
-                            run_dup = false;
-                        }
-                    }
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "Pass-1 I64 state received {other:?}"
-                        )));
-                    }
-                }
-            }
-            if let Some(p) = prev {
-                scatter.record_run(p, p.cast_unsigned(), run_dup)?;
-            }
-            Ok(())
+            ingest_pass1_arrow_i64(array, ancestor_mask, scatter, cancel)
         }
         Pass1WorkerState::U64(scatter) => {
-            let mut prev: Option<u64> = None;
-            let mut run_dup = false;
-            for row in 0..len {
-                if (row & CANCEL_POLL_MASK) == 0 {
-                    check_cancelled(cancel)?;
-                }
-                if !ancestor_is_valid(ancestor_mask, row) {
-                    if let Some(p) = prev.take() {
-                        scatter.record_run(p, p, run_dup)?;
-                        run_dup = false;
-                    }
-                    scatter.record_null();
-                    continue;
-                }
-                match extract_borrowed_val(array, row)? {
-                    BorrowedKeyVal::Null => {
-                        if let Some(p) = prev.take() {
-                            scatter.record_run(p, p, run_dup)?;
-                            run_dup = false;
-                        }
-                        scatter.record_null();
-                    }
-                    BorrowedKeyVal::UInt64(v) => {
-                        if prev == Some(v) {
-                            run_dup = true;
-                        } else {
-                            if let Some(p) = prev {
-                                scatter.record_run(p, p, run_dup)?;
-                            }
-                            prev = Some(v);
-                            run_dup = false;
-                        }
-                    }
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "Pass-1 U64 state received {other:?}"
-                        )));
-                    }
-                }
-            }
-            if let Some(p) = prev {
-                scatter.record_run(p, p, run_dup)?;
-            }
-            Ok(())
+            ingest_pass1_arrow_u64(array, ancestor_mask, scatter, cancel)
         }
         Pass1WorkerState::Bool {
             false_state,
             true_state,
             has_null,
             ..
-        } => {
-            for row in 0..len {
-                if (row & CANCEL_POLL_MASK) == 0 {
-                    check_cancelled(cancel)?;
-                }
-                if !ancestor_is_valid(ancestor_mask, row) {
-                    *has_null = true;
-                    continue;
-                }
-                match extract_borrowed_val(array, row)? {
-                    BorrowedKeyVal::Null => *has_null = true,
-                    BorrowedKeyVal::Bool(b) => {
-                        if b {
-                            *true_state = true_state.saturating_add(1).min(2);
-                        } else {
-                            *false_state = false_state.saturating_add(1).min(2);
-                        }
-                    }
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "Pass-1 Bool state received {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(())
-        }
+        } => ingest_pass1_arrow_bool(
+            array,
+            ancestor_mask,
+            false_state,
+            true_state,
+            has_null,
+            cancel,
+        ),
         Pass1WorkerState::Bytes {
             shards,
             part_mask,
             hasher,
-        } => {
-            let mask = *part_mask;
-            let mut last_slot: Option<(usize, usize)> = None;
-            let mut last_bytes: Option<&[u8]> = None;
-            for row in 0..len {
-                if (row & CANCEL_POLL_MASK) == 0 {
-                    check_cancelled(cancel)?;
-                }
-                if !ancestor_is_valid(ancestor_mask, row) {
-                    last_slot = None;
-                    last_bytes = None;
-                    shards[0].record_null();
-                    continue;
-                }
-                match extract_borrowed_val(array, row)? {
-                    BorrowedKeyVal::Null => {
-                        last_slot = None;
-                        last_bytes = None;
-                        shards[0].record_null();
-                    }
-                    BorrowedKeyVal::Bytes(b) => {
-                        if let (Some((part, slot)), Some(prev_b)) = (last_slot, last_bytes)
-                            && prev_b == b
-                        {
-                            shards[part].mark_slot_dup(slot);
-                            continue;
-                        }
-                        let h = HashedStringKey::hash_bytes(b, hasher);
-                        let part = partition_for_hash(h, mask);
-                        let slot = shards[part].record_bytes_with_hash(b, h)?;
-                        last_slot = Some((part, slot));
-                        last_bytes = Some(b);
-                    }
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "Pass-1 Bytes state received {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(())
-        }
+        } => ingest_pass1_arrow_bytes(array, ancestor_mask, shards, *part_mask, hasher, cancel),
     }
 }
 
@@ -1735,5 +1721,5 @@ struct WinningRows {
     num_riders: usize,
     arena: StringArena,
     dicts: DictRegistry,
-    _reservation: FusedReservation,
+    reservation: FusedReservation,
 }

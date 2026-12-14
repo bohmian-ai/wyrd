@@ -17,10 +17,8 @@
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryBuilder, BinaryViewArray, BinaryViewBuilder, BooleanArray,
@@ -629,6 +627,18 @@ pub(crate) struct DictRegistry {
     /// [`DictValuesSlice::VarBinView`] payloads pinned in [`Self::dicts`],
     /// keeping [`Self::allocated_bytes`] `O(1)`.
     varbinview_bytes: usize,
+    /// Number of execution-owned dictionaries counted by `DictLifecycleScope`.
+    #[cfg(any(test, feature = "test-support"))]
+    observed_dicts: usize,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for DictRegistry {
+    fn drop(&mut self) {
+        crate::oracle::vortex_engine::german_str::record_execution_dict_destroyed(
+            self.observed_dicts,
+        );
+    }
 }
 
 impl DictRegistry {
@@ -704,6 +714,12 @@ impl DictRegistry {
             .varbinview_bytes
             .saturating_add(dict.owned_heap_bytes());
         self.dicts.push(dict);
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.observed_dicts = self.observed_dicts.saturating_add(
+                crate::oracle::vortex_engine::german_str::record_execution_dict_acquired(),
+            );
+        }
         self.index.insert(id, slot);
         slot
     }
@@ -740,6 +756,11 @@ impl DictRegistry {
     #[inline]
     pub(crate) fn clear_retain_capacity(&mut self) {
         self.dicts.clear();
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let count = std::mem::take(&mut self.observed_dicts);
+            crate::oracle::vortex_engine::german_str::record_execution_dict_destroyed(count);
+        }
         self.index.clear();
         self.varbinview_bytes = 0;
     }
@@ -1405,8 +1426,12 @@ enum DerivedFpRep {
 /// string arena copies during interning and resolves derived bytes lazily ONLY
 /// for surviving output rows.
 struct DerivedFpGroupKeys {
-    /// Map from 128-bit derived fingerprint `[fp_lo, fp_hi]` to group id.
+    /// Map from 128-bit derived fingerprint `[fp_lo, fp_hi]` to primary group id.
     table: HashMap<[u64; 2], u32>,
+    /// Collision chains for genuinely unequal derived representatives sharing
+    /// the same 128-bit fingerprint (stays empty with 0 bytes allocated when no
+    /// collisions occur).
+    collisions: HashMap<[u64; 2], Vec<u32>>,
     /// Per-group 128-bit derived fingerprints (`[fp_lo, fp_hi]`), or `[0, 0]`
     /// for the SQL `NULL` group.
     fps: Vec<[u64; 2]>,
@@ -1427,6 +1452,7 @@ impl DerivedFpGroupKeys {
     fn new(pattern: PrefixDelimPattern) -> Self {
         Self {
             table: HashMap::new(),
+            collisions: HashMap::new(),
             fps: Vec::new(),
             reps: Vec::new(),
             owned_arena: Vec::new(),
@@ -1445,14 +1471,15 @@ impl DerivedFpGroupKeys {
     /// Clears all groups while retaining backing capacity.
     fn clear_retain_capacity(&mut self) {
         self.table.clear();
+        self.collisions.clear();
         self.fps.clear();
         self.reps.clear();
         self.owned_arena.clear();
         self.null_group = None;
     }
 
-    /// Returns bytes currently allocated by this table's index, provenance, and
-    /// fallback arena lanes.
+    /// Returns bytes currently allocated by this table's index, collision
+    /// chains, provenance, and fallback arena lanes.
     #[inline]
     #[must_use]
     fn allocated_bytes(&self) -> usize {
@@ -1466,7 +1493,25 @@ impl DerivedFpGroupKeys {
                 .next_power_of_two()
         };
         let map_bytes = map_buckets.saturating_mul(size_of::<([u64; 2], u32)>().saturating_add(1));
+        let collision_bytes = if self.collisions.capacity() == 0 {
+            0
+        } else {
+            let cb = self
+                .collisions
+                .capacity()
+                .saturating_mul(8)
+                .div_ceil(7)
+                .next_power_of_two();
+            let vec_bytes: usize = self
+                .collisions
+                .values()
+                .map(|v| v.capacity().saturating_mul(size_of::<u32>()))
+                .sum();
+            cb.saturating_mul(size_of::<([u64; 2], Vec<u32>)>().saturating_add(1))
+                .saturating_add(vec_bytes)
+        };
         map_bytes
+            .saturating_add(collision_bytes)
             .saturating_add(self.fps.capacity().saturating_mul(size_of::<[u64; 2]>()))
             .saturating_add(
                 self.reps
@@ -1476,9 +1521,10 @@ impl DerivedFpGroupKeys {
             .saturating_add(self.owned_arena.capacity())
     }
 
-    /// Conservative worst-case peak heap bytes (including `old + next`
-    /// reallocation overlap during incremental power-of-two growth) for a
-    /// fresh [`DerivedFpGroupKeys`] growing to `expected_groups` entries.
+    /// Conservative worst-case peak heap bytes (including collision-map
+    /// buckets, chain backing, and `old + next` reallocation overlap during
+    /// incremental power-of-two growth) for a fresh [`DerivedFpGroupKeys`]
+    /// growing to `expected_groups` entries.
     #[inline]
     #[must_use]
     fn estimate_growth_peak_bytes(expected_groups: usize) -> usize {
@@ -1488,8 +1534,13 @@ impl DerivedFpGroupKeys {
         let next_buckets = expected_groups
             .saturating_mul(8)
             .div_ceil(7)
-            .next_power_of_two();
-        let prev_buckets = next_buckets / 2;
+            .next_power_of_two()
+            .max(4);
+        let prev_buckets = if next_buckets > 4 {
+            next_buckets / 2
+        } else {
+            0
+        };
         let entry_stride = size_of::<([u64; 2], u32)>().saturating_add(1);
         let next_vec_cap = expected_groups.next_power_of_two().max(4);
         let prev_vec_cap = if next_vec_cap > 4 {
@@ -1497,7 +1548,7 @@ impl DerivedFpGroupKeys {
         } else {
             0
         };
-        prev_buckets
+        let ordinary_peak = prev_buckets
             .saturating_add(next_buckets)
             .saturating_mul(entry_stride)
             .saturating_add(
@@ -1509,12 +1560,88 @@ impl DerivedFpGroupKeys {
                 prev_vec_cap
                     .saturating_add(next_vec_cap)
                     .saturating_mul(size_of::<DerivedFpRep>()),
-            )
+            );
+        let collision_peak = if expected_groups >= 2 {
+            let coll_keys = expected_groups / 2;
+            let next_coll_buckets = coll_keys
+                .saturating_mul(8)
+                .div_ceil(7)
+                .next_power_of_two()
+                .max(4);
+            let prev_coll_buckets = if next_coll_buckets > 4 {
+                next_coll_buckets / 2
+            } else {
+                0
+            };
+            let coll_stride = size_of::<([u64; 2], Vec<u32>)>().saturating_add(1);
+            let coll_map_peak = prev_coll_buckets
+                .saturating_add(next_coll_buckets)
+                .saturating_mul(coll_stride);
+            let coll_chain_peak = (expected_groups - 1)
+                .saturating_mul(4)
+                .saturating_mul(size_of::<u32>());
+            coll_map_peak.saturating_add(coll_chain_peak)
+        } else {
+            0
+        };
+        ordinary_peak.saturating_add(collision_peak)
     }
 
-    /// Conservative worst-case heap byte growth (including `old + next`
-    /// reallocation overlap across one or more power-of-two doublings) when
-    /// inserting up to `additional_groups` new derived groups.
+    /// Conservative worst-case collision-map and collision-chain byte growth
+    /// (including `old + next` reallocation overlap) when inserting up to
+    /// `additional_groups` new derived groups.
+    #[inline]
+    #[must_use]
+    fn worst_case_collision_growth_bytes(&self, additional_groups: usize) -> usize {
+        let possible_collisions = if self.fps.is_empty() {
+            additional_groups.saturating_sub(1)
+        } else {
+            additional_groups
+        };
+        if possible_collisions == 0 {
+            return 0;
+        }
+        let mut coll_growth = 0_usize;
+        let new_coll_keys = self.collisions.len().saturating_add(possible_collisions);
+        if new_coll_keys > self.collisions.capacity() {
+            let old_cb = if self.collisions.capacity() == 0 {
+                0
+            } else {
+                self.collisions
+                    .capacity()
+                    .saturating_mul(8)
+                    .div_ceil(7)
+                    .next_power_of_two()
+                    .max(4)
+            };
+            let next_cb = new_coll_keys
+                .saturating_mul(8)
+                .div_ceil(7)
+                .next_power_of_two()
+                .max(old_cb.saturating_mul(2))
+                .max(4);
+            let prev_cb = old_cb.max(if next_cb > 4 { next_cb / 2 } else { 0 });
+            let peak_delta = prev_cb.saturating_add(next_cb).saturating_sub(old_cb);
+            let coll_stride = size_of::<([u64; 2], Vec<u32>)>().saturating_add(1);
+            coll_growth = coll_growth.saturating_add(peak_delta.saturating_mul(coll_stride));
+        }
+        let (existing_cap_sum, max_existing_cap) =
+            self.collisions
+                .values()
+                .fold((0_usize, 0_usize), |(sum, max_cap), chain| {
+                    let cap = chain.capacity();
+                    (sum.saturating_add(cap), max_cap.max(cap))
+                });
+        let chain_peak_elems = existing_cap_sum
+            .saturating_add(max_existing_cap)
+            .saturating_add(possible_collisions.saturating_mul(4));
+        coll_growth.saturating_add(chain_peak_elems.saturating_mul(size_of::<u32>()))
+    }
+
+    /// Conservative worst-case heap byte growth (including collision-map
+    /// buckets, chain backing, and `old + next` reallocation overlap across
+    /// one or more power-of-two doublings) when inserting up to
+    /// `additional_groups` new derived groups.
     #[inline]
     #[must_use]
     fn worst_case_growth_bytes(&self, additional_groups: usize) -> usize {
@@ -1533,13 +1660,19 @@ impl DerivedFpGroupKeys {
                     .saturating_mul(8)
                     .div_ceil(7)
                     .next_power_of_two()
+                    .max(4)
             };
             let next_buckets = new_len
                 .saturating_mul(8)
                 .div_ceil(7)
                 .next_power_of_two()
-                .max(old_buckets.saturating_mul(2));
-            let prev_buckets = old_buckets.max(next_buckets / 2);
+                .max(old_buckets.saturating_mul(2))
+                .max(4);
+            let prev_buckets = old_buckets.max(if next_buckets > 4 {
+                next_buckets / 2
+            } else {
+                0
+            });
             let entry_stride = size_of::<([u64; 2], u32)>().saturating_add(1);
             let peak_delta = prev_buckets
                 .saturating_add(next_buckets)
@@ -1569,7 +1702,7 @@ impl DerivedFpGroupKeys {
             growth = growth.saturating_add(peak_delta.saturating_mul(size_of::<DerivedFpRep>()));
         }
 
-        growth
+        growth.saturating_add(self.worst_case_collision_growth_bytes(additional_groups))
     }
 
     /// Conservative worst-case heap byte growth (including `old + next`
@@ -1611,40 +1744,156 @@ impl DerivedFpGroupKeys {
         total_bytes.saturating_mul(3).max(8)
     }
 
-    /// Interns a non-null derived `fp` with representative `(dict_slot, rep_code)`
-    /// provenance without copying any string bytes into an arena.
+    /// Invokes `f` with the exact derived bytes for `rep` resolved against
+    /// `self.owned_arena`, `self.pattern`, and `registry`.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the number of distinct derived groups exceeds `u32::MAX`
-    /// (unreachable in memory).
-    #[inline]
-    fn intern_fp(&mut self, fp: [u64; 2], dict_slot: u32, rep_code: u32) -> (usize, bool) {
-        if let Some(&gid) = self.table.get(&fp) {
-            return (gid as usize, false);
+    /// Propagates dictionary resolution or front-coded decode errors.
+    fn with_rep_derived_bytes<R>(
+        &self,
+        rep: DerivedFpRep,
+        registry: &DictRegistry,
+        f: impl FnOnce(Option<&[u8]>) -> DataFusionResult<R>,
+    ) -> DataFusionResult<R> {
+        let (slot, code) = match rep {
+            DerivedFpRep::Null => return f(None),
+            DerivedFpRep::Owned { offset, len } => {
+                return f(Some(self.owned_slice(offset, len)));
+            }
+            DerivedFpRep::DictCode { slot, code } => (slot, code),
+        };
+        let slice = registry.get(slot);
+        if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = slice {
+            let mut scratch = fp_entry.resolution_scratch();
+            fp_entry.with_resolved_entry_bytes(code, &mut scratch, |opt| {
+                let derived =
+                    opt.map(|bytes| extract_prefix_delim_bytes(bytes, self.pattern, true).0);
+                f(derived)
+            })?
+        } else {
+            let opt = slice.get_opt_bytes(code)?;
+            let derived = opt.map(|orig| extract_prefix_delim_bytes(orig, self.pattern, true).0);
+            f(derived)
         }
-        let next_gid = u32::try_from(self.fps.len()).expect("derived group count fits in u32");
+    }
+
+    /// Returns `true` when `cand_rep` has exact derived bytes equal to `target`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates dictionary resolution or front-coded decode errors.
+    fn rep_matches_bytes(
+        &self,
+        cand_rep: DerivedFpRep,
+        target: &[u8],
+        registry: &DictRegistry,
+    ) -> DataFusionResult<bool> {
+        self.with_rep_derived_bytes(cand_rep, registry, |opt| Ok(opt == Some(target)))
+    }
+
+    /// Finds an existing group sharing `fp` whose exact derived bytes match
+    /// `rep`, using fast provenance equality before resolving dictionary bytes.
+    ///
+    /// # Errors
+    ///
+    /// Propagates dictionary resolution or front-coded decode errors.
+    fn find_matching_rep(
+        &self,
+        fp: [u64; 2],
+        head_gid: u32,
+        rep: DerivedFpRep,
+        registry: &DictRegistry,
+    ) -> DataFusionResult<Option<usize>> {
+        let chain = self.collisions.get(&fp).map_or(&[][..], Vec::as_slice);
+        for &cand in std::iter::once(&head_gid).chain(chain.iter()) {
+            let cand_idx = cand as usize;
+            let cand_rep = self.reps[cand_idx];
+            if cand_rep == rep {
+                return Ok(Some(cand_idx));
+            }
+            let eq = self.with_rep_derived_bytes(rep, registry, |lhs| {
+                let Some(lhs_bytes) = lhs else {
+                    return Ok(false);
+                };
+                self.rep_matches_bytes(cand_rep, lhs_bytes, registry)
+            })?;
+            if eq {
+                return Ok(Some(cand_idx));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Shared interning operation for a derived key fingerprint `fp` and
+    /// representative `rep`.
+    ///
+    /// Uses [`Self::table`] to locate candidate groups, checks provenance
+    /// equality first, compares exact derived bytes when provenance cannot
+    /// establish equality, and chains genuinely unequal colliding
+    /// representatives under [`Self::collisions`]. Maintains a distinct SQL
+    /// `NULL` group via [`Self::intern_null`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if group count exceeds
+    /// `u32::MAX`, or propagates dictionary resolution errors.
+    fn intern_rep(
+        &mut self,
+        fp: [u64; 2],
+        rep: DerivedFpRep,
+        registry: &DictRegistry,
+    ) -> DataFusionResult<(usize, bool)> {
+        if rep == DerivedFpRep::Null {
+            return Ok(self.intern_null());
+        }
+        let existing_head = self.table.get(&fp).copied();
+        if let Some(head_gid) = existing_head
+            && let Some(matched) = self.find_matching_rep(fp, head_gid, rep, registry)?
+        {
+            return Ok((matched, false));
+        }
+        let next_gid = u32::try_from(self.fps.len()).map_err(|_| {
+            DataFusionError::ResourcesExhausted(
+                "derived fingerprint group count exceeded u32::MAX".to_owned(),
+            )
+        })?;
         self.fps.push(fp);
-        self.reps.push(DerivedFpRep::DictCode {
-            slot: dict_slot,
-            code: rep_code,
-        });
-        self.table.insert(fp, next_gid);
-        (next_gid as usize, true)
+        self.reps.push(rep);
+        if existing_head.is_some() {
+            self.collisions.entry(fp).or_default().push(next_gid);
+        } else {
+            self.table.insert(fp, next_gid);
+        }
+        Ok((next_gid as usize, true))
     }
 
     /// Interns an already-evaluated non-null derived key `bytes` with
-    /// fingerprint `fp`, copying `bytes` into [`Self::owned_arena`] only when
-    /// `fp` is not already present in [`Self::table`].
+    /// fingerprint `fp`, verifying exact derived-byte equality on fingerprint
+    /// matches and copying `bytes` into [`Self::owned_arena`] only when no
+    /// equal group exists yet.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if group count or
-    /// accumulated owned fallback arena size would exceed `u32::MAX` bytes.
+    /// accumulated owned fallback arena size would exceed `u32::MAX` bytes, or
+    /// propagates dictionary resolution errors.
     #[inline]
-    fn intern_owned_fp(&mut self, fp: [u64; 2], bytes: &[u8]) -> DataFusionResult<(usize, bool)> {
-        if let Some(&gid) = self.table.get(&fp) {
-            return Ok((gid as usize, false));
+    fn intern_owned_fp(
+        &mut self,
+        fp: [u64; 2],
+        bytes: &[u8],
+        registry: &DictRegistry,
+    ) -> DataFusionResult<(usize, bool)> {
+        let existing_head = self.table.get(&fp).copied();
+        if let Some(head_gid) = existing_head {
+            let chain = self.collisions.get(&fp).map_or(&[][..], Vec::as_slice);
+            for &cand in std::iter::once(&head_gid).chain(chain.iter()) {
+                let cand_idx = cand as usize;
+                if self.rep_matches_bytes(self.reps[cand_idx], bytes, registry)? {
+                    return Ok((cand_idx, false));
+                }
+            }
         }
         let next_gid = u32::try_from(self.fps.len()).map_err(|_| {
             DataFusionError::ResourcesExhausted(
@@ -1666,7 +1915,11 @@ impl DerivedFpGroupKeys {
         self.owned_arena.extend_from_slice(bytes);
         self.fps.push(fp);
         self.reps.push(DerivedFpRep::Owned { offset, len });
-        self.table.insert(fp, next_gid);
+        if existing_head.is_some() {
+            self.collisions.entry(fp).or_default().push(next_gid);
+        } else {
+            self.table.insert(fp, next_gid);
+        }
         Ok((next_gid as usize, true))
     }
 
@@ -1689,461 +1942,6 @@ impl DerivedFpGroupKeys {
         self.reps.push(DerivedFpRep::Null);
         self.null_group = Some(gid);
         (gid, true)
-    }
-}
-
-/// Cached per-dictionary [`PrefixDelimPattern`] `16 B/code` derived `Fp128`
-/// key-image table built in a single sweep with adjacent-value fingerprint
-/// reuse and representative code provenance (zero intermediary canonicalization
-/// hash tables).
-///
-/// Pins `_pin` so the underlying dictionary address cannot suffer ABA reuse
-/// while cached, and holds `_reservation` so every allocated byte is
-/// continuously accounted for against the query [`MemoryPool`].
-pub(crate) struct CachedPrefixDelimDict {
-    /// Per-code 128-bit derived key fingerprints (`[fp_lo, fp_hi]`, 16 B/code)
-    /// where `fp_lo` matches `LocalByteHasher::with_seed(BYTE_HASHER_SEED)`.
-    fingerprints: Vec<[u64; 2]>,
-    /// Optional per-code validity bitmap (`None` when all dictionary codes are
-    /// valid), distinguishing SQL `NULL` codes from valid derived entries.
-    validity: Option<vortex::buffer::BitBuffer>,
-    /// Pinned dictionary backing storage preventing pointer ABA reuse.
-    _pin: DictValuesSlice,
-    /// Continuous memory reservation covering [`Self::fingerprints`],
-    /// [`Self::validity`], and pinned `dict_slice.owned_heap_bytes()`.
-    _reservation: FusedReservation,
-    /// Diagnostic count of adjacent-value fingerprint reuses during the
-    /// single-pass build.
-    #[cfg(test)]
-    adjacent_reuses: usize,
-    /// Diagnostic count of dictionary entries visited during the single-pass
-    /// build (proving `entries_visited == dict_len`).
-    #[cfg(test)]
-    entries_visited: usize,
-}
-
-impl CachedPrefixDelimDict {
-    /// Returns the 128-bit derived key fingerprint `[fp_lo, fp_hi]` for `code`,
-    /// or `None` when `code` is out of bounds or SQL `NULL`.
-    #[inline]
-    #[must_use]
-    fn fp128(&self, code: u32) -> Option<[u64; 2]> {
-        let idx = usize::try_from(code).ok()?;
-        let fp = *self.fingerprints.get(idx)?;
-        if self.validity.as_ref().is_some_and(|bits| !bits.value(idx)) {
-            return None;
-        }
-        Some(fp)
-    }
-
-    /// Returns the number of dictionary codes covered by this key-image table.
-    #[cfg(test)]
-    #[must_use]
-    fn len(&self) -> usize {
-        self.fingerprints.len()
-    }
-
-    /// Returns the number of adjacent-value fingerprint reuses recorded during
-    /// the single-pass build.
-    #[cfg(test)]
-    #[must_use]
-    fn adjacent_reuses(&self) -> usize {
-        self.adjacent_reuses
-    }
-
-    /// Returns the number of dictionary entries visited during the single-pass
-    /// build.
-    #[cfg(test)]
-    #[must_use]
-    fn entries_visited(&self) -> usize {
-        self.entries_visited
-    }
-}
-
-/// Per-dictionary single-flight slot inside [`DerivedDictKeyCache`].
-///
-/// Concurrent misses for the same dictionary identity serialize on
-/// [`Self::build_gate`] so only one worker builds and hashes the derived table,
-/// while subsequent reads hit [`Self::ready`] lock-free without touching the
-/// build gate.
-struct PrefixDelimCacheSlot {
-    /// Published cached dictionary once built (lock-free read on hits).
-    ready: OnceLock<Arc<CachedPrefixDelimDict>>,
-    /// Single-flight gate ensuring at most one concurrent builder per key.
-    build_gate: Mutex<()>,
-}
-
-impl PrefixDelimCacheSlot {
-    /// Creates an empty single-flight cache slot.
-    #[must_use]
-    const fn new() -> Self {
-        Self {
-            ready: OnceLock::new(),
-            build_gate: Mutex::new(()),
-        }
-    }
-}
-
-/// Map of single-flight slots paired with its continuous cache-level
-/// [`FusedReservation`].
-struct DerivedDictKeyCacheMap {
-    /// Map from `DictValuesSlice::identity_key()` to its single-flight slot.
-    slots: HashMap<(u8, usize, usize), Arc<PrefixDelimCacheSlot>>,
-    /// Continuous memory reservation covering [`Self::slots`] capacity and all
-    /// inserted [`PrefixDelimCacheSlot`] allocations.
-    map_res: FusedReservation,
-}
-
-impl DerivedDictKeyCacheMap {
-    /// Estimates bytes required for `self.slots` plus `extra_slots` new
-    /// [`PrefixDelimCacheSlot`] entries, conservatively accounting for
-    /// `HashMap` capacity doubling and power-of-two bucket/control-byte
-    /// overhead when `self.slots.len() + extra_slots > self.slots.capacity()`.
-    #[inline]
-    #[must_use]
-    fn estimated_bytes(&self, extra_slots: usize) -> usize {
-        let next_len = self.slots.len().saturating_add(extra_slots);
-        let cur_cap = self.slots.capacity();
-        let next_cap = if extra_slots > 0 && next_len > cur_cap {
-            cur_cap.max(4).saturating_mul(2).max(next_len)
-        } else {
-            cur_cap.max(next_len)
-        };
-        let table_buckets = if next_cap == 0 {
-            0
-        } else {
-            next_cap.saturating_mul(8).div_ceil(7).next_power_of_two()
-        };
-        let entry_stride =
-            size_of::<((u8, usize, usize), Arc<PrefixDelimCacheSlot>)>().saturating_add(1);
-        table_buckets
-            .saturating_mul(entry_stride)
-            .saturating_add(next_len.saturating_mul(size_of::<PrefixDelimCacheSlot>()))
-    }
-}
-
-/// Query-scoped shared cache of native [`PrefixDelimPattern`] dictionary
-/// evaluations keyed by [`DictValuesSlice::identity_key`].
-///
-/// Ensures each shared dictionary's URL host extraction and 64-bit hashing is
-/// computed at most once across all worker flushes in the query (even under
-/// concurrent misses via per-key single-flight coordination), while
-/// pre-admitting map/slot storage, cache entries, and pinned `DictValuesSlice`
-/// heap bytes against `pool` and gracefully skipping caching (falling back to
-/// zero-copy uncached extraction) when `pool` headroom is tight.
-pub(crate) struct DerivedDictKeyCache {
-    /// Query memory pool governing cache entry pre-admission.
-    pool: Arc<dyn MemoryPool>,
-    /// RwLock-protected map of single-flight slots and its cache-level
-    /// reservation.
-    entries: RwLock<DerivedDictKeyCacheMap>,
-    /// Diagnostic count of cross-flush / cross-worker cache hits.
-    #[cfg(test)]
-    hits: AtomicUsize,
-    /// Diagnostic count of cache misses that populated a new dictionary entry.
-    #[cfg(test)]
-    misses: AtomicUsize,
-}
-
-impl DerivedDictKeyCache {
-    /// Creates an empty query-scoped [`DerivedDictKeyCache`] backed by `pool`.
-    #[must_use]
-    pub(crate) fn new(pool: Arc<dyn MemoryPool>) -> Self {
-        let map_res = FusedReservation::new("FusedDictGroupExec[derived_key_cache_map]", &pool);
-        Self {
-            pool,
-            entries: RwLock::new(DerivedDictKeyCacheMap {
-                slots: HashMap::new(),
-                map_res,
-            }),
-            #[cfg(test)]
-            hits: AtomicUsize::new(0),
-            #[cfg(test)]
-            misses: AtomicUsize::new(0),
-        }
-    }
-
-    /// Returns `(hits, misses)` recorded by this cache (for unit tests).
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn hit_miss_counts(&self) -> (usize, usize) {
-        (
-            self.hits.load(AtomicOrdering::Relaxed),
-            self.misses.load(AtomicOrdering::Relaxed),
-        )
-    }
-
-    /// Looks up an already-built [`CachedPrefixDelimDict`] by dictionary
-    /// identity without populating on miss.
-    fn get_if_cached(&self, key: (u8, usize, usize)) -> Option<Arc<CachedPrefixDelimDict>> {
-        let guard = self.entries.read().ok()?;
-        let slot = guard.slots.get(&key)?;
-        let found = slot.ready.get().map(Arc::clone);
-        #[cfg(test)]
-        if found.is_some() {
-            self.hits.fetch_add(1, AtomicOrdering::Relaxed);
-        }
-        found
-    }
-
-    /// Returns the cached [`CachedPrefixDelimDict`] for `dict_slice`,
-    /// coordinating concurrent misses per `identity_key()` via a single-flight
-    /// slot so only one worker builds and hashes the table.
-    ///
-    /// Pre-admits map/slot storage on the cache-level `map_res` BEFORE
-    /// inserting a new slot, and charges `entries` capacity plus pinned
-    /// `dict_slice.owned_heap_bytes()` on `CachedPrefixDelimDict._reservation`
-    /// for the full cache lifetime. Returns `Ok(None)` without error if
-    /// `self.pool` cannot admit either reservation so callers fall back
-    /// seamlessly to uncached zero-copy per-code extraction.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Execution`] on cooperative cancellation or
-    /// propagates dictionary lookup errors.
-    fn get_or_build_prefix_delim(
-        &self,
-        dict_slice: &DictValuesSlice,
-        pattern: PrefixDelimPattern,
-        cancel: Option<&CancellationToken>,
-    ) -> DataFusionResult<Option<Arc<CachedPrefixDelimDict>>> {
-        let key = dict_slice.identity_key();
-        if let Some(cached) = self.get_if_cached(key) {
-            return Ok(Some(cached));
-        }
-
-        // Obtain or insert the per-key single-flight slot under a brief write
-        // lock, pre-admitting map + slot storage BEFORE inserting on miss.
-        let slot = {
-            let Ok(mut guard) = self.entries.write() else {
-                return Ok(None);
-            };
-            if let Some(existing_slot) = guard.slots.get(&key) {
-                Arc::clone(existing_slot)
-            } else {
-                let target_map_bytes = guard.estimated_bytes(1);
-                if guard.map_res.sync_exact(target_map_bytes).is_err() {
-                    return Ok(None);
-                }
-                let new_slot = Arc::new(PrefixDelimCacheSlot::new());
-                guard.slots.insert(key, Arc::clone(&new_slot));
-                let exact_map_bytes = guard.estimated_bytes(0);
-                if guard.map_res.sync_exact(exact_map_bytes).is_err() {
-                    guard.slots.remove(&key);
-                    let shrunk_bytes = guard.estimated_bytes(0);
-                    let _ = guard.map_res.sync_exact(shrunk_bytes);
-                    return Ok(None);
-                }
-                new_slot
-            }
-        };
-
-        // Serialize concurrent misses for the same dictionary identity so only
-        // one worker builds/hashes while peers wait and reuse the published Arc.
-        let Ok(_build_guard) = slot.build_gate.lock() else {
-            return Ok(None);
-        };
-        if let Some(existing) = slot.ready.get() {
-            #[cfg(test)]
-            self.hits.fetch_add(1, AtomicOrdering::Relaxed);
-            return Ok(Some(Arc::clone(existing)));
-        }
-
-        let dict_len = dict_slice.len();
-        let validity_max_bytes = dict_len.div_ceil(8);
-        let alloc_bytes = dict_len
-            .saturating_mul(size_of::<[u64; 2]>())
-            .saturating_add(validity_max_bytes)
-            .saturating_add(dict_slice.owned_heap_bytes());
-        let mut reservation =
-            FusedReservation::new("FusedDictGroupExec[derived_key_cache]", &self.pool);
-        if reservation.sync_exact(alloc_bytes).is_err() {
-            return Ok(None);
-        }
-        let mut fingerprints: Vec<[u64; 2]> = Vec::new();
-        if fingerprints.try_reserve_exact(dict_len).is_err() {
-            return Ok(None);
-        }
-
-        let check_tail_newline = match dict_slice {
-            DictValuesSlice::Flat(retained) => retained.flat().bytes.contains(&b'\n'),
-            DictValuesSlice::VarBinView { .. } | DictValuesSlice::FrontCodedFingerprints(_) => true,
-        };
-        let is_sorted = dict_slice.is_sorted();
-        let mut validity_builder: Option<vortex::buffer::BitBufferMut> = None;
-        #[cfg(test)]
-        let mut adjacent_reuses = 0_usize;
-        #[cfg(test)]
-        let mut entries_visited = 0_usize;
-
-        if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = dict_slice {
-            // Stream front-coded entries in a single pass with an O(max_derived_len)
-            // adjacent-value buffer and zero full FlatDict expansion.
-            let mut prev_derived: Vec<u8> = Vec::new();
-            let mut prev_fp: Option<[u64; 2]> = None;
-            let mut prev_res =
-                FusedReservation::new("FusedDictGroupExec[derived_prev_scratch]", &self.pool);
-            let mut stream_oom = false;
-            let stream_res =
-                fp_entry.visit_entries_streamed(Some(&self.pool), cancel, |code, opt_bytes| {
-                    let idx = code as usize;
-                    #[cfg(test)]
-                    {
-                        entries_visited = entries_visited.saturating_add(1);
-                    }
-                    let Some(bytes) = opt_bytes else {
-                        let bits = validity_builder.get_or_insert_with(|| {
-                            let mut b = vortex::buffer::BitBufferMut::new_set(dict_len);
-                            b.unset(idx);
-                            b
-                        });
-                        bits.unset(idx);
-                        fingerprints.push([0_u64, 0_u64]);
-                        prev_fp = None;
-                        prev_derived.clear();
-                        return Ok(());
-                    };
-                    let (out_slice, _) =
-                        extract_prefix_delim_bytes(bytes, pattern, check_tail_newline);
-                    let fp = if let Some(pfp) = prev_fp
-                        && prev_derived.as_slice() == out_slice
-                    {
-                        #[cfg(test)]
-                        {
-                            adjacent_reuses = adjacent_reuses.saturating_add(1);
-                        }
-                        pfp
-                    } else {
-                        let computed = crate::oracle::vortex_scan::fp128_bytes(out_slice);
-                        if out_slice.len() > prev_derived.capacity() {
-                            let old_cap = prev_derived.capacity();
-                            let next_cap = out_slice.len().next_power_of_two();
-                            // Admit full `old + next` reallocation overlap BEFORE growing.
-                            if prev_res
-                                .sync_exact(old_cap.saturating_add(next_cap))
-                                .is_err()
-                            {
-                                stream_oom = true;
-                                return Err(DataFusionError::ResourcesExhausted(
-                                    "memory pool exhausted growing derived adjacent-value buffer"
-                                        .to_owned(),
-                                ));
-                            }
-                            if prev_derived
-                                .try_reserve_exact(next_cap.saturating_sub(prev_derived.len()))
-                                .is_err()
-                            {
-                                let _ = prev_res.sync_exact(old_cap);
-                                stream_oom = true;
-                                return Err(DataFusionError::ResourcesExhausted(
-                                    "allocator refused derived adjacent-value buffer".to_owned(),
-                                ));
-                            }
-                            let _ = prev_res.sync_exact(prev_derived.capacity());
-                        }
-                        prev_derived.clear();
-                        prev_derived.extend_from_slice(out_slice);
-                        prev_fp = Some(computed);
-                        computed
-                    };
-                    fingerprints.push(fp);
-                    Ok(())
-                });
-            drop(prev_derived);
-            drop(prev_res);
-            match stream_res {
-                Ok(()) => {}
-                Err(DataFusionError::ResourcesExhausted(_)) if stream_oom => return Ok(None),
-                Err(DataFusionError::ResourcesExhausted(_)) => return Ok(None),
-                Err(err) => return Err(err),
-            }
-        } else {
-            let mut prev_match: Option<(&[u8], [u64; 2])> = None;
-            let mut prev_out: Option<(&[u8], [u64; 2])> = None;
-            for idx in 0..dict_len {
-                if (idx & RADIX_CANCEL_POLL_MASK) == 0
-                    && cancel.is_some_and(CancellationToken::is_cancelled)
-                {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                #[cfg(test)]
-                {
-                    entries_visited = entries_visited.saturating_add(1);
-                }
-                let code = u32::try_from(idx).expect("dictionary code fits in u32");
-                let Some(bytes) = dict_slice.get_opt_bytes(code)? else {
-                    let bits = validity_builder.get_or_insert_with(|| {
-                        let mut b = vortex::buffer::BitBufferMut::new_set(dict_len);
-                        b.unset(idx);
-                        b
-                    });
-                    bits.unset(idx);
-                    fingerprints.push([0_u64, 0_u64]);
-                    prev_match = None;
-                    prev_out = None;
-                    continue;
-                };
-                if is_sorted
-                    && let Some((prefix_bytes, prev_fp)) = prev_match
-                    && bytes.starts_with(prefix_bytes)
-                    && (!check_tail_newline || !bytes[prefix_bytes.len()..].contains(&b'\n'))
-                {
-                    fingerprints.push(prev_fp);
-                    #[cfg(test)]
-                    {
-                        adjacent_reuses = adjacent_reuses.saturating_add(1);
-                    }
-                    continue;
-                }
-                let (out_slice, matched_span) =
-                    extract_prefix_delim_bytes(bytes, pattern, check_tail_newline);
-                let fp = if let Some((p_out, p_fp)) = prev_out
-                    && p_out == out_slice
-                {
-                    #[cfg(test)]
-                    {
-                        adjacent_reuses = adjacent_reuses.saturating_add(1);
-                    }
-                    p_fp
-                } else {
-                    let computed = crate::oracle::vortex_scan::fp128_bytes(out_slice);
-                    prev_out = Some((out_slice, computed));
-                    computed
-                };
-                fingerprints.push(fp);
-                prev_match = if is_sorted && let Some((_, slash_pos)) = matched_span {
-                    Some((&bytes[..=slash_pos], fp))
-                } else {
-                    None
-                };
-            }
-        }
-
-        let validity = validity_builder.map(vortex::buffer::BitBufferMut::freeze);
-        let actual_validity_bytes = validity.as_ref().map_or(0, |_| dict_len.div_ceil(8));
-        let exact_bytes = fingerprints
-            .capacity()
-            .saturating_mul(size_of::<[u64; 2]>())
-            .saturating_add(actual_validity_bytes)
-            .saturating_add(dict_slice.owned_heap_bytes());
-        if reservation.sync_exact(exact_bytes).is_err() {
-            return Ok(None);
-        }
-
-        let built = Arc::new(CachedPrefixDelimDict {
-            fingerprints,
-            validity,
-            _pin: dict_slice.clone(),
-            _reservation: reservation,
-            #[cfg(test)]
-            adjacent_reuses,
-            #[cfg(test)]
-            entries_visited,
-        });
-        let _ = slot.ready.set(Arc::clone(&built));
-        #[cfg(test)]
-        self.misses.fetch_add(1, AtomicOrdering::Relaxed);
-        Ok(Some(built))
     }
 }
 
@@ -2213,6 +2011,9 @@ pub(crate) struct DictGroupAccumulator {
 
 mod accumulator;
 pub mod compact;
+mod derived_cache;
+#[cfg(test)]
+mod derived_fold_tests;
 mod ingest;
 mod merge;
 mod output;
@@ -2220,3 +2021,6 @@ mod output;
 mod tests;
 
 pub(crate) use compact::*;
+#[cfg(test)]
+use derived_cache::PrefixDelimCacheSlot;
+pub(crate) use derived_cache::{CachedPrefixDelimDict, DerivedDictKeyCache};

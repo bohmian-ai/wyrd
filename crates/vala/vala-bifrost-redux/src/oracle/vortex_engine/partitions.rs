@@ -45,6 +45,50 @@ impl<K: GroupKey> FlushedPart<K> {
         Self { keys, accs, depot }
     }
 
+    /// Estimates the exact heap bytes that [`Self::with_capacity_in`] will
+    /// reserve for `key_cap` keys and `acc_cap` accumulator slots.
+    #[inline]
+    #[must_use]
+    pub(crate) fn estimate_capacity_bytes_in(
+        key_cap: usize,
+        acc_cap: usize,
+        has_depot: bool,
+    ) -> usize {
+        let key_bytes = if has_depot {
+            RegionDepot::pooled_vec_capacity_bytes::<K>(key_cap)
+        } else {
+            key_cap.saturating_mul(size_of::<K>())
+        };
+        let acc_bytes = if has_depot {
+            RegionDepot::pooled_vec_capacity_bytes::<AccSlot>(acc_cap)
+        } else {
+            acc_cap.saturating_mul(size_of::<AccSlot>())
+        };
+        key_bytes.saturating_add(acc_bytes)
+    }
+
+    /// Creates a pre-allocated [`FlushedPart`] checking out bounded backing
+    /// buffers from `depot` when present so repeated flushes recycle resident
+    /// allocations without reallocating.
+    #[must_use]
+    pub(crate) fn with_capacity_in(
+        key_cap: usize,
+        acc_cap: usize,
+        depot: Option<Arc<RegionDepot>>,
+    ) -> Self {
+        let (keys, accs) = if let Some(ref d) = depot {
+            let max_key = RegionDepot::pooled_vec_capacity_bytes::<K>(key_cap);
+            let max_acc = RegionDepot::pooled_vec_capacity_bytes::<AccSlot>(acc_cap);
+            (
+                d.take_vec_bounded(key_cap, max_key),
+                d.take_vec_bounded(acc_cap, max_acc),
+            )
+        } else {
+            (Vec::with_capacity(key_cap), Vec::with_capacity(acc_cap))
+        };
+        Self { keys, accs, depot }
+    }
+
     /// Estimates heap bytes retained by this flushed chunk.
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.keys.capacity() * size_of::<K>() + self.accs.capacity() * size_of::<AccSlot>()
@@ -189,33 +233,80 @@ impl<K: GroupKey> PartitionScatter<K> {
     /// Populates an empty block in place using `depot` when present (so
     /// production partition buffers are governed by the query's pool-backed
     /// reclaiming depot) or direct exact allocation when unpooled.
+    ///
+    /// Reuses already-emptied compatible `keys` / `run_lens` backing in place
+    /// and returns any incompatible prior backing to the previous depot before
+    /// replacing it.
     pub(super) fn allocate_buffers_in(
         &mut self,
         cap: usize,
         with_rle: bool,
         depot: Option<Arc<RegionDepot>>,
     ) {
-        self.depot = depot;
-        if let Some(ref depot) = self.depot {
-            self.keys =
-                depot.take_vec_bounded(cap, RegionDepot::pooled_vec_capacity_bytes::<K>(cap));
+        let max_key_bytes = if depot.is_some() {
+            RegionDepot::pooled_vec_capacity_bytes::<K>(cap)
         } else {
-            self.keys = Vec::with_capacity(cap);
+            cap.saturating_mul(size_of::<K>())
+        };
+        let keys_reusable = self.keys.is_empty()
+            && self.keys.capacity() >= cap
+            && self
+                .keys
+                .capacity()
+                .checked_mul(size_of::<K>())
+                .is_some_and(|b| b <= max_key_bytes);
+        if !keys_reusable {
+            let old_keys = std::mem::take(&mut self.keys);
+            if old_keys.capacity() > 0
+                && let Some(ref old_depot) = self.depot
+            {
+                old_depot.put_vec(old_keys);
+            }
+            self.keys = if let Some(ref d) = depot {
+                d.take_vec_bounded(cap, max_key_bytes)
+            } else {
+                Vec::with_capacity(cap)
+            };
         }
+
         let effective_cap = self.keys.capacity().max(cap);
         for col in &mut self.cols {
             col.reserve(effective_cap);
         }
+
         if with_rle && self.cols.is_empty() {
-            if let Some(ref depot) = self.depot {
-                self.run_lens = depot.take_vec_bounded(
-                    effective_cap,
-                    RegionDepot::pooled_vec_capacity_bytes::<u16>(effective_cap),
-                );
+            let max_rle_bytes = if depot.is_some() {
+                RegionDepot::pooled_vec_capacity_bytes::<u16>(effective_cap)
             } else {
-                self.run_lens = Vec::with_capacity(effective_cap);
+                effective_cap.saturating_mul(size_of::<u16>())
+            };
+            let rle_reusable = self.run_lens.is_empty()
+                && self.run_lens.capacity() >= effective_cap
+                && self
+                    .run_lens
+                    .capacity()
+                    .checked_mul(size_of::<u16>())
+                    .is_some_and(|b| b <= max_rle_bytes);
+            if !rle_reusable {
+                let old_rle = std::mem::take(&mut self.run_lens);
+                if old_rle.capacity() > 0
+                    && let Some(ref old_depot) = self.depot
+                {
+                    old_depot.put_vec(old_rle);
+                }
+                self.run_lens = if let Some(ref d) = depot {
+                    d.take_vec_bounded(effective_cap, max_rle_bytes)
+                } else {
+                    Vec::with_capacity(effective_cap)
+                };
+            }
+        } else if self.run_lens.capacity() > 0 {
+            let old_rle = std::mem::take(&mut self.run_lens);
+            if let Some(ref old_depot) = self.depot {
+                old_depot.put_vec(old_rle);
             }
         }
+        self.depot = depot;
     }
 
     /// Estimates heap bytes retained by this scatter buffer.
@@ -630,5 +721,378 @@ mod tests {
             Some(Arc::clone(&depot)),
         );
         assert_eq!(block.allocated_bytes(), admission);
+    }
+
+    /// Verifies bounded `RegionDepot` selection (filter before removal,
+    /// smallest compatible fit, zero `shrink_to`), unbounded checkout beyond
+    /// `4x` capacity, populated scatter-column and `FlushedPart` lifecycle
+    /// reuse across equal-size bursts with zero extra eligible allocations on
+    /// the second burst, live-consumer non-recycling, pressure
+    /// eviction/settlement, and all six depot observability counters.
+    #[test]
+    fn g4_scatter_region_reuse_and_pressure() {
+        verify_bounded_depot_filter_and_smallest_fit();
+        verify_unbounded_checkout_beyond_four_x();
+        verify_scatter_and_flushed_burst_reuse();
+        verify_scatter_depot_pressure_and_evictions();
+    }
+
+    /// Verifies a 32 KiB request with only a compatible 256 KiB buffer parked:
+    /// bounded refusal preserves the 256 KiB buffer and a subsequent unbounded
+    /// checkout (`usize::MAX`) reuses it without an undocumented `4x` cap.
+    fn verify_unbounded_checkout_beyond_four_x() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let raw_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+        let (depot, pool) = RegionDepot::for_pool(raw_pool);
+
+        let large_256k = Vec::<u64>::with_capacity(262_144 / size_of::<u64>());
+        let large_ptr = large_256k.as_ptr();
+        let large_cap = large_256k.capacity();
+        depot.put_vec(large_256k);
+        assert_eq!(depot.parked_bytes(), 262_144);
+
+        // Bounded 32 KiB request refuses the 256 KiB buffer and leaves it parked.
+        let bounded_32k = depot.take_vec_bounded::<u64>(4_096, 32_768);
+        assert_ne!(bounded_32k.as_ptr(), large_ptr);
+        assert_eq!(bounded_32k.capacity(), 4_096);
+        assert_eq!(
+            depot.parked_bytes(),
+            262_144,
+            "bounded refusal must preserve the parked 256 KiB buffer"
+        );
+
+        // Unbounded 32 KiB checkout searches through the final compatible class
+        // and reuses the 256 KiB buffer with zero shrinkage.
+        let unbounded_hit = depot.take_vec::<u64>(4_096);
+        assert_eq!(
+            unbounded_hit.as_ptr(),
+            large_ptr,
+            "unbounded checkout must reuse compatible 256 KiB buffer beyond 4x"
+        );
+        assert_eq!(unbounded_hit.capacity(), large_cap);
+        assert_eq!(depot.parked_bytes(), 0);
+
+        drop((bounded_32k, unbounded_hit));
+        depot.trim();
+        assert_eq!(depot.parked_bytes(), 0);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies `take_vec_bounded` filters oversized entries before removal
+    /// without `shrink_to`, chooses the smallest compatible allocation, and
+    /// records bypasses, hits, misses by class, returned bytes, and growth.
+    fn verify_bounded_depot_filter_and_smallest_fit() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let raw_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+        let (depot, _pool) = RegionDepot::for_pool(raw_pool);
+
+        // Park an oversized 36 KiB u64 buffer, then request exact 32 KiB bounded.
+        let oversized = Vec::<u64>::with_capacity(36_864 / 8);
+        let oversized_ptr = oversized.as_ptr();
+        depot.put_vec(oversized);
+        assert_eq!(depot.parked_bytes(), 36_864);
+
+        let exact_32k = depot.take_vec_bounded::<u64>(4_096, 32_768);
+        assert_eq!(exact_32k.capacity(), 4_096);
+        assert_ne!(exact_32k.as_ptr(), oversized_ptr);
+        assert_eq!(
+            depot.parked_bytes(),
+            36_864,
+            "oversized buffer must remain parked for larger future requests"
+        );
+        let class_32k = RegionDepot::take_class_of(32_768);
+        assert_eq!(depot.misses_in_class(class_32k), 1);
+
+        // A subsequent 36 KiB request hits the untouched oversized buffer with zero shrink.
+        let hit_36k = depot.take_vec_bounded::<u64>(4_608, 36_864);
+        assert_eq!(hit_36k.as_ptr(), oversized_ptr);
+        assert_eq!(hit_36k.capacity(), 36_864 / 8);
+        assert_eq!(depot.parked_bytes(), 0);
+
+        // Return 64 KiB, 40 KiB, and 48 KiB buffers; a bounded [32 KiB, 64 KiB]
+        // request must select the smallest compatible fit (40 KiB).
+        let buf_64k = Vec::<u64>::with_capacity(65_536 / 8);
+        let buf_40k = Vec::<u64>::with_capacity(40_960 / 8);
+        let buf_48k = Vec::<u64>::with_capacity(49_152 / 8);
+        let ptr_40k = buf_40k.as_ptr();
+        depot.put_vec(buf_64k);
+        depot.put_vec(buf_40k);
+        depot.put_vec(buf_48k);
+
+        let smallest = depot.take_vec_bounded::<u64>(4_096, 65_536);
+        assert_eq!(smallest.as_ptr(), ptr_40k);
+        assert_eq!(smallest.capacity(), 40_960 / 8);
+
+        // Small request below REGION_MIN counts as a bypass.
+        let tiny = depot.take_vec_bounded::<u64>(4, 32);
+        assert!(tiny.capacity() >= 4);
+        let stats = depot.stats();
+        assert!(stats.bypasses >= 1);
+        assert!(stats.hits >= 2);
+        assert!(stats.misses >= 1);
+        assert!(stats.returned_bytes >= 36_864 + 65_536 + 40_960 + 49_152);
+        assert!(stats.reservation_growth_bytes >= stats.returned_bytes);
+
+        drop((exact_32k, hit_36k, smallest, tiny));
+        depot.trim();
+        assert_eq!(depot.parked_bytes(), 0);
+    }
+
+    /// Drives one `WorkerKeyState<u64>` burst with populated `I64` and `F64`
+    /// scatter columns through L2 overflow, actual `FlushedPart` flush, and
+    /// scatter-tail population, returning the finished partition outputs.
+    fn run_populated_flush_and_scatter_burst(
+        aggs: &[super::super::agg_state::AggKind],
+        spec: &ScatterSpec,
+        pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+        depot: &Arc<RegionDepot>,
+        plan: PartitionPlan,
+    ) -> super::super::ingest::FinishedWorkerParts<u64> {
+        use super::super::agg_state::{ResolvedScatterCol, ResolvedSegment, RowSelection};
+        use super::super::german_str::{SharedBorrowedDictRegistry, StrArena, mix_u64};
+        use super::super::ingest::{SegmentWorkBufs, WorkerKeyState};
+        use super::super::vector::{DictValuesCache, WorkerScratch};
+        use datafusion::common::hash_utils::LocalByteHasher;
+        use vortex::array::VortexSessionExecute as _;
+        use vortex::session::VortexSession;
+
+        let mut worker = WorkerKeyState::<u64>::new_with_plan_and_depot(
+            aggs,
+            spec,
+            Some(pool),
+            Some(Arc::clone(depot)),
+            plan,
+        )
+        .expect("worker state")
+        .with_l2_max_entries(4_096);
+
+        let total_rows = 24_576_usize;
+        let khs: Vec<(u64, u64)> = (0..total_rows as u64).map(|k| (k, mix_u64(k))).collect();
+        let i64_vals: Vec<i64> = (0..total_rows)
+            .map(|i| i64::try_from(i).expect("row fits i64") + 1)
+            .collect();
+        let f64_vals: Vec<f64> = (0..total_rows).map(|i| (i as f64) * 0.5).collect();
+        let cols = vec![
+            ResolvedScatterCol::I64 {
+                vals: i64_vals,
+                valid: Vec::new(),
+                has_nulls: false,
+            },
+            ResolvedScatterCol::F64 {
+                vals: f64_vals,
+                valid: Vec::new(),
+                has_nulls: false,
+            },
+        ];
+        let resolved = ResolvedSegment {
+            cols: &cols,
+            agg_to_col: &spec.agg_to_col,
+        };
+        let mut dict_cache = DictValuesCache::new(pool);
+        let shared_dicts = SharedBorrowedDictRegistry::new(pool, false);
+        let mut local_dicts = Vec::new();
+        let mut arena = StrArena::new();
+        let hasher = LocalByteHasher::with_seed(0);
+        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let scratch = WorkerScratch {
+            dict_cache: &mut dict_cache,
+            shared_dicts: &shared_dicts,
+            shared_eval: None,
+            local_dicts: &mut local_dicts,
+            arena: &mut arena,
+            hasher: &hasher,
+            ctx: &mut ctx,
+        };
+        let mut work = SegmentWorkBufs::default();
+        worker.ingest_segment_selection(
+            &khs,
+            RowSelection::Dense,
+            resolved,
+            aggs,
+            &scratch,
+            &mut work,
+        );
+        assert!(
+            worker.is_scattered(),
+            "L2 must overflow, flush FlushedParts, and enter scatter mode"
+        );
+        worker.finish(0, aggs).expect("worker finish")
+    }
+
+    /// Collects non-empty backing pointers and total key/accumulator checksums
+    /// from finished `FlushedPart` and populated `PartitionScatter` outputs.
+    fn inspect_finished_burst(
+        finished: &super::super::ingest::FinishedWorkerParts<u64>,
+    ) -> (
+        Vec<*const u64>,
+        Vec<*const AccSlot>,
+        Vec<*const u64>,
+        usize,
+        i64,
+    ) {
+        let mut flushed_key_ptrs = Vec::new();
+        let mut flushed_acc_ptrs = Vec::new();
+        let mut scatter_key_ptrs = Vec::new();
+        let mut total_rows = 0_usize;
+        let mut total_i64_sum = 0_i64;
+        for part in &finished.flushed {
+            for chunk in part {
+                assert!(!chunk.keys.is_empty());
+                assert_eq!(chunk.accs.len(), chunk.keys.len() * 2);
+                flushed_key_ptrs.push(chunk.keys.as_ptr());
+                flushed_acc_ptrs.push(chunk.accs.as_ptr());
+                total_rows += chunk.keys.len();
+                for g in 0..chunk.keys.len() {
+                    total_i64_sum += chunk.accs[g * 2].lo.cast_signed();
+                }
+            }
+        }
+        for part in &finished.scattered {
+            for block in part {
+                assert!(!block.keys.is_empty());
+                assert_eq!(
+                    block.cols.len(),
+                    2,
+                    "populated scatter columns must be present"
+                );
+                assert!(block.allocated_bytes() > block.keys.capacity() * size_of::<u64>());
+                scatter_key_ptrs.push(block.keys.as_ptr());
+                total_rows += block.keys.len();
+                for &k in &block.keys {
+                    total_i64_sum += k.cast_signed() + 1;
+                }
+            }
+        }
+        (
+            flushed_key_ptrs,
+            flushed_acc_ptrs,
+            scatter_key_ptrs,
+            total_rows,
+            total_i64_sum,
+        )
+    }
+
+    /// Verifies populated scatter columns and `FlushedPart<u64>` recycle
+    /// backing across equal-size bursts through actual flush, held consumer
+    /// ownership, release, and a second equivalent burst with zero extra
+    /// eligible depot allocations.
+    fn verify_scatter_and_flushed_burst_reuse() {
+        use super::super::agg_state::AggKind;
+        use crate::oracle::hash_partition::T1_DEFAULT_BYTES;
+        use arrow::datatypes::DataType;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let raw_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+        let (depot, pool) = RegionDepot::for_pool(raw_pool);
+        let aggs = vec![
+            AggKind::Sum {
+                proj_col: 0,
+                input_type: DataType::Int64,
+                output_type: DataType::Int64,
+                input_nullable: false,
+            },
+            AggKind::Max {
+                proj_col: 1,
+                data_type: DataType::Float64,
+                input_nullable: false,
+            },
+        ];
+        let spec = ScatterSpec::build(&aggs);
+        assert_eq!(spec.cols.len(), 2);
+        let plan = PartitionPlan::for_estimate(32_768, 32, 1, 16 << 20, T1_DEFAULT_BYTES);
+
+        // Burst 1: real L2 flush -> FlushedPart + populated scatter columns.
+        let finished1 = run_populated_flush_and_scatter_burst(&aggs, &spec, &pool, &depot, plan);
+        let (flushed_k1, flushed_a1, scatter_k1, rows1, sum1) = inspect_finished_burst(&finished1);
+        assert!(!flushed_k1.is_empty());
+        assert!(!flushed_a1.is_empty());
+        assert!(!scatter_k1.is_empty());
+        assert_eq!(rows1, 24_576);
+        assert_eq!(sum1, (24_576_i64 * 24_577_i64) / 2);
+
+        // While live consumer holds `finished1`, none of its live buffers are parked.
+        assert_eq!(depot.parked_bytes(), 0);
+        let allocs_after_burst1 = depot.allocs();
+        assert!(allocs_after_burst1 > 0);
+
+        // Release held `FlushedPart` and `PartitionScatter` outputs back to depot.
+        drop(finished1);
+        assert!(
+            depot.parked_bytes() > 0,
+            "releasing burst 1 outputs must return eligible FlushedPart and scatter backing"
+        );
+
+        // Burst 2: equivalent flush + scatter burst must reuse parked backing
+        // with ZERO new depot allocations.
+        let finished2 = run_populated_flush_and_scatter_burst(&aggs, &spec, &pool, &depot, plan);
+        let (flushed_k2, flushed_a2, scatter_k2, rows2, sum2) = inspect_finished_burst(&finished2);
+        assert_eq!(rows2, rows1);
+        assert_eq!(sum2, sum1);
+        assert_eq!(
+            depot.allocs(),
+            allocs_after_burst1,
+            "second equivalent flush+scatter burst must perform zero new depot allocations"
+        );
+        assert!(
+            flushed_k2.iter().any(|p| flushed_k1.contains(p)),
+            "second burst must reuse parked FlushedPart key backing"
+        );
+        assert!(
+            flushed_a2.iter().any(|p| flushed_a1.contains(p)),
+            "second burst must reuse parked FlushedPart accumulator backing"
+        );
+        assert!(
+            scatter_k2.iter().any(|p| scatter_k1.contains(p)),
+            "second burst must reuse parked PartitionScatter key backing"
+        );
+
+        drop(finished2);
+        depot.trim();
+        assert_eq!(depot.parked_bytes(), 0);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies tight-pool pressure triggers depot reclamation and evictions
+    /// while respecting the pool limit and settling to zero on drop.
+    fn verify_scatter_depot_pressure_and_evictions() {
+        use crate::oracle::memory::TrackedReservation;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let limit = 256 << 10;
+        let raw_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let (depot, pool) = RegionDepot::for_pool(raw_pool);
+        let template = PartitionScatter::<u64>::new(&ScatterSpec::build(&[]));
+
+        // Park more than soft retention (limit / 6) to trigger soft-cap evictions.
+        let blocks: Vec<_> = (0..6)
+            .map(|_| {
+                PartitionScatter::with_capacity_like_in(
+                    &template,
+                    4_096,
+                    false,
+                    Some(Arc::clone(&depot)),
+                )
+            })
+            .collect();
+        drop(blocks);
+        assert!(
+            depot.evictions() >= 1,
+            "exceeding soft retention cap must record depot evictions"
+        );
+        assert!(pool.reserved() <= limit);
+
+        // Growing an external reservation to near-limit reclaims parked depot bytes.
+        let mut hog = TrackedReservation::new("pressure_hog", &pool);
+        hog.sync_exact(limit - (16 << 10))
+            .expect("reclaiming pool trims parked depot buffers before OOM");
+        assert!(pool.reserved() <= limit);
+        assert!(depot.parked_bytes() <= 16 << 10);
+
+        drop(hog);
+        depot.trim();
+        assert_eq!(depot.parked_bytes(), 0);
+        assert_eq!(pool.reserved(), 0);
     }
 }

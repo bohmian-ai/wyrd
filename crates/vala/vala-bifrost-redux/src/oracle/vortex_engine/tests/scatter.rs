@@ -250,11 +250,13 @@ async fn chunked_ingest_scatter_block_rolling_parity() {
     .await;
 }
 
-/// Verifies hoisted `FixedKeySchema::pack_segment_u128` (zero-`memset` first column
-/// and hoisted `PType` / `Dict` code dispatch) across signed/unsigned integer types,
-/// nullable columns, dictionary-encoded integers, and multi-column key packing.
-#[tokio::test]
-async fn hoisted_pack_segment_u128_all_ptypes_and_dict_parity() {
+/// Builds an 8,000-row batch covering all 8 signed/unsigned integer primitive types
+/// (`Int8`..`UInt64`, mixed nullable and non-nullable) plus a `val` payload column.
+///
+/// # Panics
+///
+/// Panics if integer conversions or [`RecordBatch::try_new`] fail.
+fn build_all_ptypes_pack_batch() -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("c_i8", DataType::Int8, true),
         Field::new("c_i16", DataType::Int16, false),
@@ -288,21 +290,29 @@ async fn hoisted_pack_segment_u128_all_ptypes_and_dict_parity() {
         c_u64.push((i % 11 != 0).then(|| u64::try_from(i % 29).expect("fits u64") + (1u64 << 62)));
         val.push(i64::from(i));
     }
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
+    RecordBatch::try_new(
+        schema,
         vec![
             Arc::new(arrow::array::Int8Array::from(c_i8)),
-            Arc::new(arrow::array::Int16Array::from(c_i16)),
+            Arc::new(Int16Array::from(c_i16)),
             Arc::new(Int32Array::from(c_i32)),
             Arc::new(Int64Array::from(c_i64)),
             Arc::new(arrow::array::UInt8Array::from(c_u8)),
             Arc::new(arrow::array::UInt16Array::from(c_u16)),
             Arc::new(arrow::array::UInt32Array::from(c_u32)),
-            Arc::new(arrow::array::UInt64Array::from(c_u64)),
+            Arc::new(UInt64Array::from(c_u64)),
             Arc::new(Int64Array::from(val)),
         ],
     )
-    .expect("batch");
+    .expect("batch")
+}
+
+/// Verifies hoisted `FixedKeySchema::pack_segment_u128` (zero-`memset` first column
+/// and hoisted `PType` / `Dict` code dispatch) across signed/unsigned integer types,
+/// nullable columns, dictionary-encoded integers, and multi-column key packing.
+#[tokio::test]
+async fn hoisted_pack_segment_u128_all_ptypes_and_dict_parity() {
+    let batch = build_all_ptypes_pack_batch();
     let ctx = setup_vortex_table(&[batch], 2, None).await;
 
     // FixedU32 multi-column: nullable i8 + non-null i16 (9 + 16 = 25 bits).
@@ -843,12 +853,13 @@ async fn skewed_and_uniform_group_hash_count_distinct_parity() {
     .await;
 }
 
-/// Verifies compact word-packed `AccWordLayout` (`1 word = 8 B` for
-/// `CountStar`/`Count`/`CountDistinct`, `2 words = 16 B` for `Sum`/`Avg`/`Min`/
-/// `Max`/`MinBytes`/`MaxBytes`) across both `Final` and `Partial -> Final` modes.
-#[tokio::test]
-async fn compact_acc_words_all_aggs_final_and_partial_parity() {
-    use super::agg_state::{AccWordLayout, AggKind};
+/// Verifies `AccWordLayout` word offsets and stride for a full mixed aggregate list.
+///
+/// # Panics
+///
+/// Panics if computed offsets or stride diverge from the compact 1-word/2-word layout.
+fn verify_compact_acc_word_layout() {
+    use super::agg_state::AccWordLayout;
 
     let sample_aggs = vec![
         AggKind::CountStar,
@@ -892,6 +903,14 @@ async fn compact_acc_words_all_aggs_final_and_partial_parity() {
         wl.stride, 14,
         "2x 1-word + 6x 2-word = 14 words (112 B vs 128 B)"
     );
+}
+
+/// Verifies compact word-packed `AccWordLayout` (`1 word = 8 B` for
+/// `CountStar`/`Count`/`CountDistinct`, `2 words = 16 B` for `Sum`/`Avg`/`Min`/
+/// `Max`/`MinBytes`/`MaxBytes`) across both `Final` and `Partial -> Final` modes.
+#[tokio::test]
+async fn compact_acc_words_all_aggs_final_and_partial_parity() {
+    verify_compact_acc_word_layout();
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int32, false),
@@ -915,28 +934,24 @@ async fn compact_acc_words_all_aggs_final_and_partial_parity() {
         vd.push((i % 13 != 0).then_some(i % 31));
     }
     let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
+        schema,
         vec![
             Arc::new(Int32Array::from(k)),
             Arc::new(Int64Array::from(vi)),
             Arc::new(Float64Array::from(vf)),
-            Arc::new(arrow::array::StringViewArray::from(vs)),
+            Arc::new(StringViewArray::from(vs)),
             Arc::new(Int32Array::from(vd)),
         ],
     )
     .expect("batch");
     let ctx = setup_vortex_table(&[batch], 4, None).await;
 
-    // COUNT(DISTINCT) with string MIN/MAX riders is declined by `FusedDistinctRidersExec`
-    // (and `vortex_engine/count_distinct.rs` is retired), so verify exact SQL parity
-    // on the fallback path while the non-distinct query below verifies `VortexAggregateExec`.
     assert_fallback_sql_parity(
         &ctx,
         "SELECT k, COUNT(*), COUNT(vi), SUM(vi), AVG(vf), MIN(vi), MAX(vi), MIN(vs), MAX(vs), COUNT(DISTINCT vd) \
          FROM t GROUP BY k ORDER BY k ASC LIMIT 40",
     )
     .await;
-    // Partial -> Final parity (without COUNT(DISTINCT), which stays Final-only).
     assert_sql_parity(
         &ctx,
         "SELECT k, COUNT(*), COUNT(vi), SUM(vi), AVG(vf), MIN(vi), MAX(vi), MIN(vs), MAX(vs) \
@@ -946,26 +961,50 @@ async fn compact_acc_words_all_aggs_final_and_partial_parity() {
     .await;
 }
 
+/// Visits each `(off, slice_len)` window of a `DictCodes::Packed` array and
+/// asserts exact parity with `full_expected[off..off + slice_len]`.
+///
+/// # Panics
+///
+/// Panics if `visit_dict_codes` fails or visited codes mismatch `full_expected`.
+fn assert_bitpacked_code_slices_parity(
+    packed: &super::vector::DictCodes,
+    full_expected: &[usize],
+    slices: &[(usize, usize)],
+    label: &str,
+    ctx: &mut vortex::array::ExecutionCtx,
+) {
+    for &(off, slice_len) in slices {
+        let mut got = Vec::with_capacity(slice_len);
+        super::vector::visit_dict_codes(packed, off, slice_len, ctx, |r, c| {
+            assert_eq!(r, got.len());
+            got.push(c);
+        })
+        .expect("visit bitpacked codes");
+        assert_eq!(
+            got.as_slice(),
+            &full_expected[off..off + slice_len],
+            "{label} packed mismatch at off={off}, len={slice_len}"
+        );
+    }
+}
+
 /// Verifies streaming L1 `FastLanes` `BitPacked` dictionary code unpack
 /// (`DictCodes::Packed` + `visit_dict_codes`) across `U8`, `U16`, and `U32`
 /// codes, non-zero slice offsets, and nullable validity masks.
 #[test]
 fn fastlanes_bitpacked_dict_codes_streaming_parity() {
     use vortex::VortexSessionDefault as _;
-    use vortex::array::IntoArray as _;
-    use vortex::array::arrays::PrimitiveArray;
-    use vortex::array::validity::Validity;
     use vortex::buffer::Buffer;
     use vortex::encodings::fastlanes::bitpack_compress::bitpack_encode;
     use vortex::session::VortexSession;
 
-    use super::vector::{DictCodes, visit_dict_codes};
+    use super::vector::DictCodes;
 
     let session = VortexSession::default();
     let mut ctx = session.create_execution_ctx();
-    let len = 3_100usize; // > 3 FastLanes 1,024-element blocks + tail
+    let len = 3_100usize;
 
-    // U8 codes (bit_width = 5)
     let u8_vals: Vec<u8> = (0..len)
         .map(|i| u8::try_from(i % 29).expect("u8"))
         .collect();
@@ -973,55 +1012,39 @@ fn fastlanes_bitpacked_dict_codes_streaming_parity() {
         Buffer::from_iter(u8_vals.iter().copied()),
         Validity::NonNullable,
     );
-    let u8_bp = bitpack_encode(&u8_prim, 5, None, &mut ctx)
-        .expect("bitpack u8")
-        .into_array();
-    let u8_packed = DictCodes::Packed(u8_bp);
-    for (off, slice_len) in [(0, len), (17, 2_050), (1_024, 1_025), (2_900, 200)] {
-        let mut got = Vec::with_capacity(slice_len);
-        visit_dict_codes(&u8_packed, off, slice_len, &mut ctx, |r, c| {
-            assert_eq!(r, got.len());
-            got.push(c);
-        })
-        .expect("visit u8");
-        let expected: Vec<usize> = u8_vals[off..off + slice_len]
-            .iter()
-            .map(|&v| usize::from(v))
-            .collect();
-        assert_eq!(
-            got, expected,
-            "u8 packed mismatch at off={off}, len={slice_len}"
-        );
-    }
+    let u8_packed = DictCodes::Packed(
+        bitpack_encode(&u8_prim, 5, None, &mut ctx)
+            .expect("bitpack u8")
+            .into_array(),
+    );
+    let u8_exp: Vec<usize> = u8_vals.iter().map(|&v| usize::from(v)).collect();
+    assert_bitpacked_code_slices_parity(
+        &u8_packed,
+        &u8_exp,
+        &[(0, len), (17, 2_050), (1_024, 1_025), (2_900, 200)],
+        "u8",
+        &mut ctx,
+    );
 
-    // U16 codes (bit_width = 11, with nulls via Validity::from_iter)
     let u16_vals: Vec<u16> = (0..len)
         .map(|i| u16::try_from((i * 37) % 1_900).expect("u16"))
         .collect();
     let validity = Validity::from_iter((0..len).map(|i| i % 13 != 0));
     let u16_prim = PrimitiveArray::new(Buffer::from_iter(u16_vals.iter().copied()), validity);
-    let u16_bp = bitpack_encode(&u16_prim, 11, None, &mut ctx)
-        .expect("bitpack u16")
-        .into_array();
-    let u16_packed = DictCodes::Packed(u16_bp);
-    for (off, slice_len) in [(0, len), (513, 1_537), (2_048, 1_052)] {
-        let mut got = Vec::with_capacity(slice_len);
-        visit_dict_codes(&u16_packed, off, slice_len, &mut ctx, |r, c| {
-            assert_eq!(r, got.len());
-            got.push(c);
-        })
-        .expect("visit u16");
-        let expected: Vec<usize> = u16_vals[off..off + slice_len]
-            .iter()
-            .map(|&v| usize::from(v))
-            .collect();
-        assert_eq!(
-            got, expected,
-            "u16 packed mismatch at off={off}, len={slice_len}"
-        );
-    }
+    let u16_packed = DictCodes::Packed(
+        bitpack_encode(&u16_prim, 11, None, &mut ctx)
+            .expect("bitpack u16")
+            .into_array(),
+    );
+    let u16_exp: Vec<usize> = u16_vals.iter().map(|&v| usize::from(v)).collect();
+    assert_bitpacked_code_slices_parity(
+        &u16_packed,
+        &u16_exp,
+        &[(0, len), (513, 1_537), (2_048, 1_052)],
+        "u16",
+        &mut ctx,
+    );
 
-    // U32 codes (bit_width = 17)
     let u32_vals: Vec<u32> = (0..len)
         .map(|i| u32::try_from((i * 1_009) % 120_000).expect("u32"))
         .collect();
@@ -1029,26 +1052,22 @@ fn fastlanes_bitpacked_dict_codes_streaming_parity() {
         Buffer::from_iter(u32_vals.iter().copied()),
         Validity::NonNullable,
     );
-    let u32_bp = bitpack_encode(&u32_prim, 17, None, &mut ctx)
-        .expect("bitpack u32")
-        .into_array();
-    let u32_packed = DictCodes::Packed(u32_bp);
-    for (off, slice_len) in [(0, len), (33, 2_500)] {
-        let mut got = Vec::with_capacity(slice_len);
-        visit_dict_codes(&u32_packed, off, slice_len, &mut ctx, |r, c| {
-            assert_eq!(r, got.len());
-            got.push(c);
-        })
-        .expect("visit u32");
-        let expected: Vec<usize> = u32_vals[off..off + slice_len]
-            .iter()
-            .map(|&v| usize::try_from(v).expect("usize"))
-            .collect();
-        assert_eq!(
-            got, expected,
-            "u32 packed mismatch at off={off}, len={slice_len}"
-        );
-    }
+    let u32_packed = DictCodes::Packed(
+        bitpack_encode(&u32_prim, 17, None, &mut ctx)
+            .expect("bitpack u32")
+            .into_array(),
+    );
+    let u32_exp: Vec<usize> = u32_vals
+        .iter()
+        .map(|&v| usize::try_from(v).expect("usize"))
+        .collect();
+    assert_bitpacked_code_slices_parity(
+        &u32_packed,
+        &u32_exp,
+        &[(0, len), (33, 2_500)],
+        "u32",
+        &mut ctx,
+    );
 }
 
 /// Verifies zero-copy [`CompressedOnPairDict`] (token bytes, offsets,
@@ -1131,32 +1150,21 @@ fn zero_copy_compressed_onpair_dict_parity() {
     }
 }
 
-/// Verifies sparse `Dict` active-code `take()` decompression
-/// (`len * 4 < values.len()`) matches full-dictionary decoding bit-for-bit
-/// across duplicate codes, `NULL` codes, empty strings, and non-zero offsets,
-/// without registering/decompressing the full dictionary.
-#[test]
-fn sparse_dict_active_code_take_parity() {
-    use datafusion::common::hash_utils::LocalByteHasher;
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    use vortex::VortexSessionDefault as _;
-    use vortex::array::IntoArray as _;
-    use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
-    use vortex::array::validity::Validity;
+/// Builds a sliced sparse `VortexColumn::Dict` (`slice_len * 4 < dict_len`)
+/// backed by an `OnPair` dictionary, returning `(col, values_arr, slice_len)`.
+///
+/// # Panics
+///
+/// Panics if `OnPair` compression fails.
+fn build_sparse_dict_take_col(
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> (super::vector::VortexColumn, vortex::array::ArrayRef, usize) {
     use vortex::buffer::Buffer;
     use vortex::mask::Mask;
-    use vortex::session::VortexSession;
     use vortex_onpair::{Config as OnPairConfig, onpair_compress};
 
-    use super::german_str::{
-        BYTE_HASHER_SEED, BorrowedDict, SharedBorrowedDictRegistry, StrArena, StrStore,
-    };
-    use super::vector::{
-        DictCodes, DictValuesCache, VortexColumn, WorkerScratch, resolve_str_segment,
-    };
+    use super::vector::{DictCodes, VortexColumn};
 
-    let session = VortexSession::default();
-    let mut ctx = session.create_execution_ctx();
     let dict_len = 2_000usize;
     let dict_rows: Vec<Option<String>> = (0..dict_len)
         .map(|i| match i {
@@ -1165,14 +1173,14 @@ fn sparse_dict_active_code_take_parity() {
             _ => Some(format!("https://news.example.org/article/{i}/title-body")),
         })
         .collect();
-    let vbv = VarBinViewArray::from_iter_nullable_str(dict_rows.iter().map(|s| s.as_deref()));
-    let values_arr = onpair_compress(&vbv.into_array(), OnPairConfig::default(), &mut ctx)
+    let vbv = VarBinViewArray::from_iter_nullable_str(dict_rows.iter().map(Option::as_deref));
+    let values_arr = onpair_compress(&vbv.into_array(), OnPairConfig::default(), ctx)
         .expect("onpair")
         .into_array();
 
     let total_codes = 200usize;
     let offset = 37usize;
-    let slice_len = 120usize; // 120 * 4 = 480 < 2,000 -> sparse path!
+    let slice_len = 120usize;
     let codes_vec: Vec<u16> = (0..total_codes)
         .map(|i| u16::try_from((i * 19) % 40).expect("u16"))
         .collect();
@@ -1186,59 +1194,84 @@ fn sparse_dict_active_code_take_parity() {
         offset,
         len: slice_len,
     };
+    (col, values_arr, slice_len)
+}
 
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
-    let shared_sparse = SharedBorrowedDictRegistry::new(&pool, false);
-    let mut dict_cache_sparse = DictValuesCache::default();
-    let mut local_dicts_sparse: Vec<BorrowedDict> = Vec::new();
-    let mut arena_sparse = StrArena::new();
+/// Resolves `col` via `resolve_str_segment` (optionally pre-populating the full
+/// dictionary cache when `pre_decode` is `true`) and returns `(resolved, frozen_dicts, arenas, registered_full)`.
+///
+/// # Panics
+///
+/// Resolved dictionary key/hash pairs, frozen borrowed dictionaries, local
+/// string arenas, and fast-path indicator.
+type ResolvedDictColStore = (
+    Vec<(GermanStr, u64)>,
+    Arc<super::german_str::SharedBorrowedDicts>,
+    Vec<Vec<u8>>,
+    bool,
+);
+
+/// Panics if resolution or freezing fails.
+fn resolve_dict_col_into_store(
+    col: &super::vector::VortexColumn,
+    values_arr: &vortex::array::ArrayRef,
+    slice_len: usize,
+    pre_decode: bool,
+    pool: &Arc<dyn MemoryPool>,
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> ResolvedDictColStore {
+    let shared = SharedBorrowedDictRegistry::new(pool, false);
+    let mut dict_cache = DictValuesCache::default();
+    let mut local_dicts = Vec::new();
+    let mut arena = StrArena::new();
     let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-    let mut out_sparse = Vec::new();
+    let mut out = Vec::new();
     {
         let mut scratch = WorkerScratch {
-            dict_cache: &mut dict_cache_sparse,
-            shared_dicts: &shared_sparse,
+            dict_cache: &mut dict_cache,
+            shared_dicts: &shared,
             shared_eval: None,
-            local_dicts: &mut local_dicts_sparse,
-            arena: &mut arena_sparse,
+            local_dicts: &mut local_dicts,
+            arena: &mut arena,
             hasher: &hasher,
-            ctx: &mut ctx,
+            ctx,
         };
-        resolve_str_segment(&col, slice_len, &mut scratch, &mut out_sparse)
-            .expect("sparse resolve");
+        if pre_decode {
+            let _ = scratch.get_or_decode_str(values_arr).expect("full decode");
+        }
+        super::vector::resolve_str_segment(col, slice_len, &mut scratch, &mut out)
+            .expect("resolve str segment");
     }
+    let registered_full = shared.contains(values_arr).expect("contains");
+    let frozen = shared.freeze().expect("freeze");
+    (out, frozen, vec![arena.into_vec()], registered_full)
+}
+
+/// Verifies sparse `Dict` active-code `take()` decompression
+/// (`len * 4 < values.len()`) matches full-dictionary decoding bit-for-bit
+/// across duplicate codes, `NULL` codes, empty strings, and non-zero offsets,
+/// without registering/decompressing the full dictionary.
+#[test]
+fn sparse_dict_active_code_take_parity() {
+    use vortex::VortexSessionDefault as _;
+    use vortex::session::VortexSession;
+
+    let session = VortexSession::default();
+    let mut ctx = session.create_execution_ctx();
+    let (col, values_arr, slice_len) = build_sparse_dict_take_col(&mut ctx);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
+
+    let (out_sparse, frozen_sparse, arenas_sparse, registered_sparse) =
+        resolve_dict_col_into_store(&col, &values_arr, slice_len, false, &pool, &mut ctx);
     assert!(
-        !shared_sparse.contains(&values_arr).expect("contains"),
+        !registered_sparse,
         "sparse take() must NOT decompress or register the full dictionary"
     );
+    let (out_full, frozen_full, arenas_full, _) =
+        resolve_dict_col_into_store(&col, &values_arr, slice_len, true, &pool, &mut ctx);
 
-    // Compare against full-dictionary decode (pre-populate cache so sparse gate skips).
-    let shared_full = SharedBorrowedDictRegistry::new(&pool, false);
-    let mut dict_cache_full = DictValuesCache::default();
-    let mut local_dicts_full: Vec<BorrowedDict> = Vec::new();
-    let mut arena_full = StrArena::new();
-    let mut out_full = Vec::new();
-    {
-        let mut scratch = WorkerScratch {
-            dict_cache: &mut dict_cache_full,
-            shared_dicts: &shared_full,
-            shared_eval: None,
-            local_dicts: &mut local_dicts_full,
-            arena: &mut arena_full,
-            hasher: &hasher,
-            ctx: &mut ctx,
-        };
-        let _ = scratch.get_or_decode_str(&values_arr).expect("full decode");
-        resolve_str_segment(&col, slice_len, &mut scratch, &mut out_full).expect("full resolve");
-    }
-
-    let frozen_sparse = shared_sparse.freeze().expect("freeze sparse");
-    let frozen_full = shared_full.freeze().expect("freeze full");
-    let arenas_sparse = vec![arena_sparse.into_vec()];
-    let arenas_full = vec![arena_full.into_vec()];
     let store_sparse = StrStore::new(frozen_sparse.as_slice(), &arenas_sparse);
     let store_full = StrStore::new(frozen_full.as_slice(), &arenas_full);
-
     assert_eq!(out_sparse.len(), slice_len);
     assert_eq!(out_full.len(), slice_len);
     for r in 0..slice_len {
@@ -1491,66 +1524,17 @@ async fn topk_primary_word_fast_reject_tie_breaking_parity() {
     .await;
 }
 
-/// Verifies inline compressed `OnPair` [`GermanStr`] handles (`<= 12`
-/// token bytes) and out-of-line compressed handles (`> 12` token bytes) across
-/// both `SingleCompressed` register equality/decoding AND `SingleCompressed ->
-/// Mixed` reconciliation.
-#[test]
-fn inline_compressed_onpair_single_and_mixed_parity() {
-    use datafusion::common::hash_utils::LocalByteHasher;
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    use vortex::VortexSessionDefault as _;
-    use vortex::array::IntoArray as _;
-    use vortex::array::arrays::VarBinViewArray;
-    use vortex::session::VortexSession;
-    use vortex_onpair::{Config as OnPairConfig, onpair_compress};
-
-    use super::german_str::{
-        BYTE_HASHER_SEED, CompressedOnPairDict, GermanStr, SharedBorrowedDictRegistry, StrArena,
-        StrOutputDecoder, StrStore, hash_opt_bytes,
-    };
-
-    let session = VortexSession::default();
-    let mut ctx = session.create_execution_ctx();
-    // Mix of short strings (compress to <= 12 token bytes -> inline!) and long
-    // strings (compress to > 12 token bytes -> out-of-line dict ref!).
-    let dict1_rows: Vec<Option<String>> = (0..300)
-        .map(|i| match i % 5 {
-            0 => Some(String::new()),
-            1 => None,
-            2 => Some(format!("short-{i}")),
-            3 => Some(format!("https://a.io/{i}")),
-            _ => Some(format!(
-                "https://very-long-domain.example.com/section-{i}/subpath/alpha/beta/gamma/delta/epsilon/zeta/eta/theta/{i}"
-            )),
-        })
-        .collect();
-    let vbv1 = VarBinViewArray::from_iter_nullable_str(dict1_rows.iter().map(|s| s.as_deref()));
-    let onpair1 = onpair_compress(&vbv1.into_array(), OnPairConfig::default(), &mut ctx)
-        .expect("onpair1")
-        .into_array();
-
-    // Second distinct OnPair dict to trigger `SingleCompressed -> Mixed`.
-    let dict2_rows: Vec<Option<String>> = (0..200)
-        .map(|i| Some(format!("completely-different-vocab-{i}-zzzz-qqqq-xxxx")))
-        .collect();
-    let vbv2 = VarBinViewArray::from_iter_nullable_str(dict2_rows.iter().map(|s| s.as_deref()));
-    let onpair2 = onpair_compress(&vbv2.into_array(), OnPairConfig::default(), &mut ctx)
-        .expect("onpair2")
-        .into_array();
-
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
-    let reg = SharedBorrowedDictRegistry::new(&pool, true);
-    let comp1 = Arc::new(
-        CompressedOnPairDict::try_new(&onpair1, &mut ctx)
-            .expect("try_new 1")
-            .expect("is OnPair"),
-    );
-    let (slot1, _) = reg
-        .try_register_compressed(&onpair1, &comp1)
-        .expect("reg1")
-        .expect("single compressed");
-
+/// Builds compressed [`GermanStr`] handles for every row of `dict1_rows` and
+/// asserts that both inline (`<= 12` token bytes) and out-of-line handles occur.
+///
+/// # Panics
+///
+/// Panics if either inline or out-of-line compressed handles are absent.
+fn build_inline_and_ool_compressed_handles(
+    dict1_rows: &[Option<String>],
+    comp1: &super::german_str::CompressedOnPairDict,
+    slot1: u32,
+) -> Vec<GermanStr> {
     let mut handles = Vec::with_capacity(dict1_rows.len());
     let mut saw_inline_compressed = false;
     let mut saw_out_of_line_compressed = false;
@@ -1578,8 +1562,114 @@ fn inline_compressed_onpair_single_and_mixed_parity() {
         saw_out_of_line_compressed,
         "must exercise out-of-line compressed OnPair"
     );
+    handles
+}
 
-    // Trigger SingleCompressed -> Mixed by registering incompatible dict2.
+/// Verifies reflexive equality, UTF-8 decoding, and simulated Mixed-mode arena
+/// redecoding across all compressed [`GermanStr`] handles.
+///
+/// # Panics
+///
+/// Panics if reflexive equality, decoded bytes, or redecoded hashes mismatch.
+fn assert_compressed_handles_decode_and_redecode(
+    handles: &[GermanStr],
+    expected_rows: &[Option<String>],
+    store: &StrStore<'_>,
+) {
+    use super::german_str::{StrComparisonScratch, StrOutputDecoder, hash_opt_bytes};
+
+    let mut decoder = StrOutputDecoder::new();
+    let mut redecode_arena = StrArena::new();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let mut cmp_scratch = StrComparisonScratch::default();
+
+    for (idx, (&gs, expected_opt)) in handles.iter().zip(expected_rows.iter()).enumerate() {
+        assert!(
+            store
+                .try_eq_with_scratch(gs, gs, &mut cmp_scratch.left, &mut cmp_scratch.right)
+                .expect("eq"),
+            "reflexive eq failed at {idx}"
+        );
+        let decoded: Option<String> = decoder
+            .with_decoded_bytes(store, gs, |opt| {
+                opt.map(|b| String::from_utf8(b.to_vec()).expect("utf8"))
+            })
+            .expect("decode");
+        assert_eq!(
+            &decoded,
+            expected_opt,
+            "decoded mismatch at idx={idx} (inline={})",
+            gs.is_compressed_inline()
+        );
+        if gs.is_compressed_ref() {
+            let (redec_gs, redec_h) = decoder
+                .with_decoded_bytes(store, gs, |opt| {
+                    (
+                        GermanStr::from_opt_bytes_in_arena(opt, &mut redecode_arena),
+                        hash_opt_bytes(&hasher, opt),
+                    )
+                })
+                .expect("redecode");
+            assert!(!redec_gs.is_compressed_ref());
+            assert_eq!(
+                redec_h,
+                hash_opt_bytes(&hasher, expected_opt.as_deref().map(str::as_bytes))
+            );
+        }
+    }
+}
+
+/// Verifies inline compressed `OnPair` [`GermanStr`] handles (`<= 12`
+/// token bytes) and out-of-line compressed handles (`> 12` token bytes) across
+/// both `SingleCompressed` register equality/decoding AND `SingleCompressed ->
+/// Mixed` reconciliation.
+#[test]
+fn inline_compressed_onpair_single_and_mixed_parity() {
+    use vortex::VortexSessionDefault as _;
+    use vortex::session::VortexSession;
+    use vortex_onpair::{Config as OnPairConfig, onpair_compress};
+
+    use super::german_str::CompressedOnPairDict;
+
+    let session = VortexSession::default();
+    let mut ctx = session.create_execution_ctx();
+    let dict1_rows: Vec<Option<String>> = (0..300)
+        .map(|i| match i % 5 {
+            0 => Some(String::new()),
+            1 => None,
+            2 => Some(format!("short-{i}")),
+            3 => Some(format!("https://a.io/{i}")),
+            _ => Some(format!(
+                "https://very-long-domain.example.com/section-{i}/subpath/alpha/beta/gamma/delta/epsilon/zeta/eta/theta/{i}"
+            )),
+        })
+        .collect();
+    let vbv1 = VarBinViewArray::from_iter_nullable_str(dict1_rows.iter().map(Option::as_deref));
+    let onpair1 = onpair_compress(&vbv1.into_array(), OnPairConfig::default(), &mut ctx)
+        .expect("onpair1")
+        .into_array();
+
+    let dict2_rows: Vec<Option<String>> = (0..200)
+        .map(|i| Some(format!("completely-different-vocab-{i}-zzzz-qqqq-xxxx")))
+        .collect();
+    let vbv2 = VarBinViewArray::from_iter_nullable_str(dict2_rows.iter().map(Option::as_deref));
+    let onpair2 = onpair_compress(&vbv2.into_array(), OnPairConfig::default(), &mut ctx)
+        .expect("onpair2")
+        .into_array();
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
+    let reg = SharedBorrowedDictRegistry::new(&pool, true);
+    let comp1 = Arc::new(
+        CompressedOnPairDict::try_new(&onpair1, &mut ctx)
+            .expect("try_new 1")
+            .expect("is OnPair"),
+    );
+    let (slot1, _) = reg
+        .try_register_compressed(&onpair1, &comp1)
+        .expect("reg1")
+        .expect("single compressed");
+    let handles = build_inline_and_ool_compressed_handles(&dict1_rows, &comp1, slot1);
+
     let comp2 = Arc::new(
         CompressedOnPairDict::try_new(&onpair2, &mut ctx)
             .expect("try_new 2")
@@ -1596,47 +1686,7 @@ fn inline_compressed_onpair_single_and_mixed_parity() {
 
     let arenas: Vec<Vec<u8>> = Vec::new();
     let store = StrStore::new(frozen.as_slice(), &arenas);
-    let mut decoder = StrOutputDecoder::new();
-    let mut redecode_arena = StrArena::new();
-    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-
-    let mut cmp_scratch = crate::oracle::vortex_engine::german_str::StrComparisonScratch::default();
-    for (idx, (&gs, expected_opt)) in handles.iter().zip(dict1_rows.iter()).enumerate() {
-        // Reflexive equality (2-instruction inline register compare for inline compressed!).
-        assert!(
-            store
-                .try_eq_with_scratch(gs, gs, &mut cmp_scratch.left, &mut cmp_scratch.right)
-                .expect("eq"),
-            "reflexive eq failed at {idx}"
-        );
-        let decoded: Option<String> = decoder
-            .with_decoded_bytes(&store, gs, |opt| {
-                opt.map(|b| String::from_utf8(b.to_vec()).expect("utf8"))
-            })
-            .expect("decode");
-        assert_eq!(
-            &decoded,
-            expected_opt,
-            "decoded mismatch at idx={idx} (inline={})",
-            gs.is_compressed_inline()
-        );
-        // Simulate Mixed reconciliation into `redecode_arena`.
-        if gs.is_compressed_ref() {
-            let (redec_gs, redec_h) = decoder
-                .with_decoded_bytes(&store, gs, |opt| {
-                    (
-                        GermanStr::from_opt_bytes_in_arena(opt, &mut redecode_arena),
-                        hash_opt_bytes(&hasher, opt),
-                    )
-                })
-                .expect("redecode");
-            assert!(!redec_gs.is_compressed_ref());
-            assert_eq!(
-                redec_h,
-                hash_opt_bytes(&hasher, expected_opt.as_deref().map(str::as_bytes))
-            );
-        }
-    }
+    assert_compressed_handles_decode_and_redecode(&handles, &dict1_rows, &store);
 }
 
 /// Verifies narrow `u64` (`total_bits <= 64`) AND wide `u128`
@@ -1706,12 +1756,13 @@ async fn narrow_u64_and_wide_u128_empty_str_fixed_plus_str_parity() {
     .await;
 }
 
-/// Verifies cross-segment L1 same-dict pre-aggregation across multiple
-/// segments sharing a computed `Dict` key (`REGEXP_REPLACE(referer, ...)`) with
-/// `COUNT(*)`, `AVG(octet_length(referer))`, `MIN(referer)`, `HAVING`, and `NULL`s
-/// (both `Final` and `Partial` modes).
-#[tokio::test]
-async fn cross_segment_same_dict_pre_agg_parity() {
+/// Builds 4 multi-segment `referer` batches containing `NULL`, `""`, and shared
+/// URL host patterns for cross-segment dictionary pre-aggregation tests.
+///
+/// # Panics
+///
+/// Panics if [`RecordBatch::try_new`] fails.
+fn build_cross_segment_referer_batches() -> Vec<RecordBatch> {
     let schema = Arc::new(Schema::new(vec![Field::new(
         "referer",
         DataType::Utf8View,
@@ -1737,127 +1788,101 @@ async fn cross_segment_same_dict_pre_agg_parity() {
         batches.push(
             RecordBatch::try_new(
                 Arc::clone(&schema),
-                vec![Arc::new(arrow::array::StringViewArray::from(refs))],
+                vec![Arc::new(StringViewArray::from(refs))],
             )
             .expect("batch"),
         );
     }
-    let ctx = setup_vortex_table(&batches, 2, None).await;
-    assert_sql_parity(
-        &ctx,
-        "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
-                AVG(octet_length(referer)) AS l, COUNT(*) AS c, MIN(referer) AS m \
-         FROM t \
-         WHERE referer <> '' \
-         GROUP BY k \
-         HAVING COUNT(*) > 50 \
-         ORDER BY l DESC, k ASC LIMIT 20",
-        "layout=GermanStr",
-    )
-    .await;
-    // Also exercise nullable key + COUNT(*)-only cross-segment dict accumulation.
-    assert_sql_parity(
-        &ctx,
-        "SELECT referer, COUNT(*) AS c FROM t GROUP BY referer ORDER BY c DESC, referer ASC LIMIT 25",
-        "layout=GermanStr",
-    )
-    .await;
-
-    // Verify distributed `Partial -> Final` parity on the same cross-segment
-    // same-dict pre-aggregation queries (simulating follower `VortexAggregateExec(Partial)`
-    // feeding leader `AggregateExec(Final)`).
-    for sql in [
-        "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
-                AVG(octet_length(referer)) AS l, COUNT(*) AS c, MIN(referer) AS m \
-         FROM t \
-         WHERE referer <> '' \
-         GROUP BY k \
-         HAVING COUNT(*) > 50 \
-         ORDER BY l DESC, k ASC LIMIT 20",
-        "SELECT referer, COUNT(*) AS c FROM t GROUP BY referer ORDER BY c DESC, referer ASC LIMIT 25",
-    ] {
-        let df = ctx.sql(sql).await.expect("sql");
-        let baseline_plan = df.create_physical_plan().await.expect("plan");
-        let distributed_plan = Arc::clone(&baseline_plan)
-            .transform_down(|node| {
-                if let Some(agg) = node.downcast_ref::<AggregateExec>()
-                    && *agg.mode() == datafusion::physical_plan::aggregates::AggregateMode::Partial
-                {
-                    return Ok(Transformed::yes(fuse_vortex_plans(Arc::clone(&node))));
-                }
-                Ok(Transformed::no(node))
-            })
-            .expect("transform")
-            .data;
-        let explain = displayable(distributed_plan.as_ref())
-            .indent(true)
-            .to_string();
-        assert!(
-            explain.contains("VortexAggregateExec: mode=Partial")
-                || explain.contains("FusedScalarAggregateExec: mode=Partial")
-                || explain.contains("FusedDictGroupExec: mode=Partial"),
-            "expected follower Partial fusion for `{sql}`:\n{explain}"
-        );
-        let baseline = collect(baseline_plan, ctx.task_ctx())
-            .await
-            .expect("baseline");
-        let distributed = collect(distributed_plan, ctx.task_ctx())
-            .await
-            .expect("distributed");
-        assert_eq!(
-            batches_to_sorted_lines(&baseline),
-            batches_to_sorted_lines(&distributed),
-            "K1 distributed Partial -> Final parity mismatch for `{sql}`"
-        );
-    }
+    batches
 }
 
-/// Verifies single-flight deduplication in [`SharedBorrowedDictRegistry`]
-/// across 8 concurrent threads simultaneously requesting both compressed `OnPair`
-/// registration and decoded `VarBinViewArray` registration on the same dictionary.
-#[test]
-fn shared_dict_registry_single_flight_dedup_concurrent() {
+/// Fuses follower `AggregateMode::Partial` operators in `sql` and asserts exact
+/// sorted-row parity against baseline DataFusion.
+///
+/// # Panics
+///
+/// Panics if follower Partial fusion or sorted output parity fails.
+async fn assert_distributed_partial_sql_parity(ctx: &SessionContext, sql: &str) {
+    let df = ctx.sql(sql).await.expect("sql");
+    let baseline_plan = df.create_physical_plan().await.expect("plan");
+    let distributed_plan = Arc::clone(&baseline_plan)
+        .transform_down(|node| {
+            if let Some(agg) = node.downcast_ref::<AggregateExec>()
+                && *agg.mode() == datafusion::physical_plan::aggregates::AggregateMode::Partial
+            {
+                return Ok(Transformed::yes(fuse_vortex_plans(Arc::clone(&node))));
+            }
+            Ok(Transformed::no(node))
+        })
+        .expect("transform")
+        .data;
+    let explain = displayable(distributed_plan.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        explain.contains("VortexAggregateExec: mode=Partial")
+            || explain.contains("FusedScalarAggregateExec: mode=Partial")
+            || explain.contains("FusedDictGroupExec: mode=Partial"),
+        "expected follower Partial fusion for `{sql}`:\n{explain}"
+    );
+    let baseline = collect(baseline_plan, ctx.task_ctx())
+        .await
+        .expect("baseline");
+    let distributed = collect(distributed_plan, ctx.task_ctx())
+        .await
+        .expect("distributed");
+    assert_eq!(
+        batches_to_sorted_lines(&baseline),
+        batches_to_sorted_lines(&distributed),
+        "K1 distributed Partial -> Final parity mismatch for `{sql}`"
+    );
+}
+
+/// Verifies cross-segment L1 same-dict pre-aggregation across multiple
+/// segments sharing a computed `Dict` key (`REGEXP_REPLACE(referer, ...)`) with
+/// `COUNT(*)`, `AVG(octet_length(referer))`, `MIN(referer)`, `HAVING`, and `NULL`s
+/// (both `Final` and `Partial` modes).
+#[tokio::test]
+async fn cross_segment_same_dict_pre_agg_parity() {
+    let batches = build_cross_segment_referer_batches();
+    let ctx = setup_vortex_table(&batches, 2, None).await;
+    let q_expr = "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
+                         AVG(octet_length(referer)) AS l, COUNT(*) AS c, MIN(referer) AS m \
+                  FROM t \
+                  WHERE referer <> '' \
+                  GROUP BY k \
+                  HAVING COUNT(*) > 50 \
+                  ORDER BY l DESC, k ASC LIMIT 20";
+    let q_raw = "SELECT referer, COUNT(*) AS c FROM t GROUP BY referer ORDER BY c DESC, referer ASC LIMIT 25";
+
+    assert_sql_parity(&ctx, q_expr, "layout=GermanStr").await;
+    assert_sql_parity(&ctx, q_raw, "layout=GermanStr").await;
+    assert_distributed_partial_sql_parity(&ctx, q_expr).await;
+    assert_distributed_partial_sql_parity(&ctx, q_raw).await;
+}
+
+/// Spawns `n_threads` concurrent callers to `get_or_try_register_compressed` on
+/// `onpair_arr`, asserting the builder executes once and all callers share one slot/Arc.
+///
+/// # Panics
+///
+/// Panics if more than one build runs or any thread receives a different slot or pointer.
+fn verify_concurrent_compressed_dict_register(
+    registry: &Arc<SharedBorrowedDictRegistry>,
+    onpair_arr: &vortex::array::ArrayRef,
+    n_threads: usize,
+) {
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use datafusion::execution::memory_pool::UnboundedMemoryPool;
-    use vortex::array::IntoArray as _;
-    use vortex::array::arrays::VarBinViewArray;
+    use super::german_str::CompressedOnPairDict;
 
-    use super::german_str::{
-        CompressedOnPairDict, SharedBorrowedDictRegistry, varbinview_allocated_bytes,
-    };
-
-    let strings: Vec<&str> = (0..128)
-        .map(|i| match i % 4 {
-            0 => "https://alpha.example.com/path/segment/one",
-            1 => "https://beta.example.com/path/segment/two",
-            2 => "https://gamma.example.com/path/segment/three",
-            _ => "https://delta.example.com/path/segment/four",
-        })
-        .collect();
-    let vbv = VarBinViewArray::from_iter_str(strings);
-    let mut vx_ctx = vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
-    let onpair_arr = vortex_onpair::onpair_compress(
-        &vbv.into_array(),
-        vortex_onpair::Config::default(),
-        &mut vx_ctx,
-    )
-    .expect("onpair compress")
-    .into_array();
-
-    let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
-        Arc::new(UnboundedMemoryPool::default());
-    let registry = Arc::new(SharedBorrowedDictRegistry::new(&pool, true));
-    let n_threads = 8usize;
-
-    // 1. Single-flight compressed OnPair registration: `build` must execute exactly once.
     let barrier = Arc::new(Barrier::new(n_threads));
     let comp_builds = Arc::new(AtomicUsize::new(0));
     let comp_results: Vec<(u32, usize)> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(n_threads);
         for _ in 0..n_threads {
-            let reg = Arc::clone(&registry);
+            let reg = Arc::clone(registry);
             let arr = onpair_arr.clone();
             let bar = Arc::clone(&barrier);
             let cnt = Arc::clone(&comp_builds);
@@ -1891,16 +1916,32 @@ fn shared_dict_registry_single_flight_dedup_concurrent() {
             "all threads must share identical slot & Arc"
         );
     }
+}
 
-    // 2. Single-flight decoded VarBinViewArray registration: `decode` must execute exactly once.
-    let barrier2 = Arc::new(Barrier::new(n_threads));
+/// Spawns `n_threads` concurrent callers to `get_or_register_decoded` on
+/// `onpair_arr`, asserting decompression executes once and all callers share one slot/Arc.
+///
+/// # Panics
+///
+/// Panics if more than one decode runs or any thread receives a different slot or pointer.
+fn verify_concurrent_decoded_dict_register(
+    registry: &Arc<SharedBorrowedDictRegistry>,
+    onpair_arr: &vortex::array::ArrayRef,
+    n_threads: usize,
+) {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::german_str::varbinview_allocated_bytes;
+
+    let barrier = Arc::new(Barrier::new(n_threads));
     let dec_builds = Arc::new(AtomicUsize::new(0));
     let dec_results: Vec<(u32, usize)> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(n_threads);
         for _ in 0..n_threads {
-            let reg = Arc::clone(&registry);
+            let reg = Arc::clone(registry);
             let arr = onpair_arr.clone();
-            let bar = Arc::clone(&barrier2);
+            let bar = Arc::clone(&barrier);
             let cnt = Arc::clone(&dec_builds);
             handles.push(s.spawn(move || {
                 let mut local_ctx =
@@ -1945,4 +1986,37 @@ fn shared_dict_registry_single_flight_dedup_concurrent() {
             "all threads must share identical slot & Arc"
         );
     }
+}
+
+/// Verifies single-flight deduplication in [`SharedBorrowedDictRegistry`]
+/// across 8 concurrent threads simultaneously requesting both compressed `OnPair`
+/// registration and decoded `VarBinViewArray` registration on the same dictionary.
+#[test]
+fn shared_dict_registry_single_flight_dedup_concurrent() {
+    use datafusion::execution::memory_pool::UnboundedMemoryPool;
+
+    let strings: Vec<&str> = (0..128)
+        .map(|i| match i % 4 {
+            0 => "https://alpha.example.com/path/segment/one",
+            1 => "https://beta.example.com/path/segment/two",
+            2 => "https://gamma.example.com/path/segment/three",
+            _ => "https://delta.example.com/path/segment/four",
+        })
+        .collect();
+    let vbv = VarBinViewArray::from_iter_str(strings);
+    let mut vx_ctx = vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
+    let onpair_arr = vortex_onpair::onpair_compress(
+        &vbv.into_array(),
+        vortex_onpair::Config::default(),
+        &mut vx_ctx,
+    )
+    .expect("onpair compress")
+    .into_array();
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    let registry = Arc::new(SharedBorrowedDictRegistry::new(&pool, true));
+    let n_threads = 8usize;
+
+    verify_concurrent_compressed_dict_register(&registry, &onpair_arr, n_threads);
+    verify_concurrent_decoded_dict_register(&registry, &onpair_arr, n_threads);
 }

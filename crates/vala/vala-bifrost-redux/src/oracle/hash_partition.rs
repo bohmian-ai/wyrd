@@ -167,6 +167,14 @@ pub(crate) const fn table_hash(h: u64) -> u64 {
     h.rotate_left(TABLE_HASH_ROTATE_LEFT)
 }
 
+/// Exposes [`table_hash`] for `test-support` verification harnesses.
+#[cfg(feature = "test-support")]
+#[inline]
+#[must_use]
+pub const fn table_hash_for_test(h: u64) -> u64 {
+    table_hash(h)
+}
+
 /// Exclusive upper bound on hash bits consumed by ingest partitioning
 /// (`0..opened_bits`) plus recursive sub-split routing (`opened_bits..end`).
 ///
@@ -180,7 +188,7 @@ pub const MAX_ROUTE_BIT_END: u32 = 33;
 pub const SUB_SPLIT_STEP_BITS: u32 = 3;
 
 const _: () = {
-    const FLAT_TAG_TABLE_H1_BIT_END: u32 = 16;
+    const FLAT_TAG_TABLE_H1_BIT_END: u32 = 24;
     const FLAT_TAG_TABLE_H2_BIT_START: u32 = 57;
 
     assert!(PARTITION_MIN_BITS >= 1);
@@ -188,8 +196,10 @@ const _: () = {
     assert!(PARTITION_DEFAULT_BITS <= PARTITION_WIDE_MIN_BITS);
     assert!(PARTITION_WIDE_MIN_BITS <= PARTITION_MAX_BITS);
     assert!((PARTITION_MAX_BITS as u32) + SUB_SPLIT_STEP_BITS <= MAX_ROUTE_BIT_END);
+    assert!(FLAT_TAG_TABLE_H1_BIT_END == 24);
     assert!(TABLE_HASH_ROTATE_LEFT >= FLAT_TAG_TABLE_H1_BIT_END);
     assert!(TABLE_HASH_ROTATE_LEFT + MAX_ROUTE_BIT_END <= FLAT_TAG_TABLE_H2_BIT_START);
+    assert!(FLAT_TAG_TABLE_H2_BIT_START < 64);
     assert!(SCATTER_BLOCK_HALVED_MIN > 0);
     assert!(SCATTER_BLOCK_HALVED_MIN <= SCATTER_BLOCK_BYTES);
     assert!(SCATTER_BLOCK_FULL_CHAIN >= 1);
@@ -834,5 +844,181 @@ mod tests {
         assert_eq!(levels, 7);
         assert_eq!(filter.base_shift + filter.bits, 32);
         assert!(!filter.can_refine());
+    }
+
+    /// Verifies flat-tag table size estimation (including exact `FlatTagTable`
+    /// parity, delegation from `fused::admission`, and checked overflow refusal)
+    /// and complete disjointness between routing bits `[0, 33)`, H1 `[0, 24)`,
+    /// and H2 `[57, 64)` across every legal recursive subdivision depth.
+    #[test]
+    fn g4_flat_tag_estimator_and_routing_disjoint() {
+        verify_flat_tag_estimator_boundaries_and_overflow();
+        verify_routing_h1_h2_bit_disjointness();
+        verify_all_legal_subdivision_depths();
+    }
+
+    /// Checks `estimate_flat_tag_table_bytes` and `try_estimate_flat_tag_table_bytes`
+    /// against `FlatTagTable::<u32>::with_capacity(n).allocation_size()`,
+    /// delegation through `fused::admission`, and safe overflow refusal.
+    fn verify_flat_tag_estimator_boundaries_and_overflow() {
+        use std::sync::Arc;
+
+        use datafusion::error::DataFusionError;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
+
+        use crate::oracle::fused::admission::estimate_flat_tag_table_bytes as admission_est;
+        use crate::oracle::memory::{
+            TrackedReservation, estimate_flat_tag_table_bytes, try_estimate_flat_tag_table_bytes,
+        };
+
+        for n in [
+            0, 1, 7, 8, 11, 12, 13, 15, 16, 24, 63, 64, 100, 1_024, 4_096,
+        ] {
+            let expected = FlatTagTable::<u32>::with_capacity(n).allocation_size();
+            let est = estimate_flat_tag_table_bytes(n);
+            assert_eq!(est, expected, "mismatch at n={n}");
+            assert_eq!(try_estimate_flat_tag_table_bytes(n), Some(expected));
+            assert_eq!(admission_est(n), expected);
+            if n == 0 {
+                assert_eq!(est, 0);
+            } else {
+                let scaled = (n * 4).div_ceil(3);
+                let buckets = scaled.max(16).next_power_of_two();
+                assert_eq!(est, 5 * buckets + 16);
+            }
+        }
+
+        // Largest representable power-of-two bucket tier fits, one entry more overflows.
+        let max_safe_buckets = (usize::MAX - 16) / 5;
+        let max_pow2_buckets = 1usize << max_safe_buckets.ilog2();
+        let max_safe_groups = (max_pow2_buckets / 4) * 3;
+        assert_eq!(
+            try_estimate_flat_tag_table_bytes(max_safe_groups),
+            Some(5 * max_pow2_buckets + 16)
+        );
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let mut res = TrackedReservation::new("flat_tag_overflow", &pool);
+        for overflow_n in [
+            max_safe_groups + 1,
+            usize::MAX / 4 + 1,
+            usize::MAX / 2,
+            usize::MAX,
+        ] {
+            assert_eq!(
+                try_estimate_flat_tag_table_bytes(overflow_n),
+                None,
+                "expected checked overflow at n={overflow_n}"
+            );
+            let sat = estimate_flat_tag_table_bytes(overflow_n);
+            assert_eq!(sat, usize::MAX);
+            assert_eq!(admission_est(overflow_n), usize::MAX);
+            let err = res
+                .sync_exact(sat)
+                .expect_err("overflow estimate must fail admission safely");
+            assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        }
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Flips every routing bit `[0, 33)` independently and verifies H1 `[0, 24)`
+    /// and H2 `[57, 64)` are invariant; varies every H1/H2 input bit `[33, 64)`
+    /// and verifies partition and legal child routing are invariant.
+    fn verify_routing_h1_h2_bit_disjointness() {
+        const H1_MASK: u64 = (1u64 << 24) - 1;
+        const H2_SHIFT: u32 = 57;
+
+        let base_hashes = [
+            0u64,
+            u64::MAX,
+            0x0123_4567_89AB_CDEF,
+            0xFEDC_BA98_7654_3210,
+            0xA5A5_5A5A_1357_2468,
+        ];
+
+        for base in base_hashes {
+            let base_th = table_hash(base);
+            let base_h1 = base_th & H1_MASK;
+            let base_h2 = base_th >> H2_SHIFT;
+
+            // Flip every routing bit b in [0, 33): H1 and H2 must not change,
+            // and the rotated flip must appear at bit b + 24 in [24, 57).
+            for b in 0..MAX_ROUTE_BIT_END {
+                let flipped = base ^ (1u64 << b);
+                let th = table_hash(flipped);
+                assert_eq!(th & H1_MASK, base_h1, "routing bit {b} perturbed H1");
+                assert_eq!(th >> H2_SHIFT, base_h2, "routing bit {b} perturbed H2");
+                assert_eq!(th ^ base_th, 1u64 << (b + TABLE_HASH_ROTATE_LEFT));
+            }
+
+            // Flip every H2 input bit [33, 40) and H1 input bit [40, 64):
+            // partition index and all legal SubSplitFilter matches must not change.
+            for opened in PARTITION_MIN_BITS..=PARTITION_MAX_BITS {
+                let plan = PartitionPlan::with_bits(opened);
+                let base_part = plan.partition_for_hash(base);
+                let mut deepest = plan.root_sub_split();
+                while deepest.can_refine() {
+                    let child = (base >> (deepest.base_shift + deepest.bits)) & 7;
+                    deepest = deepest.refine_child(child);
+                }
+                assert!(deepest.matches(base));
+
+                for b in MAX_ROUTE_BIT_END..64 {
+                    let varied = base ^ (1u64 << b);
+                    assert_eq!(
+                        plan.partition_for_hash(varied),
+                        base_part,
+                        "H1/H2 bit {b} perturbed partition at opened_bits={opened}"
+                    );
+                    assert!(
+                        deepest.matches(varied),
+                        "H1/H2 bit {b} perturbed deepest sub-split at opened_bits={opened}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Exercises every legal recursive subdivision depth across every valid
+    /// `opened_bits` in `PARTITION_MIN_BITS..=PARTITION_MAX_BITS`, verifying
+    /// exact depth limits, disjoint 8-way child partitioning, and DFS traversal.
+    fn verify_all_legal_subdivision_depths() {
+        for opened in PARTITION_MIN_BITS..=PARTITION_MAX_BITS {
+            let plan = PartitionPlan::with_bits(opened);
+            let expected_levels = (MAX_ROUTE_BIT_END - u32::from(opened)) / SUB_SPLIT_STEP_BITS;
+            let mut filter = plan.root_sub_split();
+            let mut levels = 0u32;
+
+            while filter.can_refine() {
+                let children: [SubSplitFilter; 8] =
+                    std::array::from_fn(|s| filter.refine_child(s as u64));
+                for sample in 0u64..128 {
+                    let h = (sample.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        & !(filter.mask << filter.base_shift))
+                        | (filter.target << filter.base_shift);
+                    assert!(filter.matches(h));
+                    let matched: usize = children.iter().filter(|c| c.matches(h)).count();
+                    assert_eq!(
+                        matched, 1,
+                        "children must partition parent disjointly at opened={opened}, level={levels}"
+                    );
+                }
+                filter = children[(levels as usize) & 7];
+                levels += 1;
+            }
+            assert_eq!(levels, expected_levels);
+            assert!(filter.base_shift + filter.bits <= MAX_ROUTE_BIT_END);
+            assert!(filter.base_shift + filter.bits + SUB_SPLIT_STEP_BITS > MAX_ROUTE_BIT_END);
+
+            // Verify depth-1 DFS visits all 8 children cleanly and terminates.
+            let mut cursor = Some(plan.root_sub_split().refine_child(0));
+            let mut visited = 0usize;
+            while let Some(node) = cursor {
+                visited += 1;
+                cursor = node.next_after_subtree();
+            }
+            assert_eq!(visited, 8);
+        }
     }
 }

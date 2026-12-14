@@ -45,7 +45,9 @@ pub(crate) struct FusedDistinctSpec {
 pub(super) enum DistinctLayout {
     /// Ungrouped values, including global dictionary entries.
     Global,
-    /// Integer keys stored inline.
+    /// Narrow integer keys stored inline as 32-bit [`Int32GroupKey`].
+    Integer32,
+    /// Wide integer/temporal keys stored inline as 64-bit [`Int64GroupKey`].
     Integer,
     /// String or binary keys represented by dictionary codes.
     Dictionary,
@@ -75,6 +77,7 @@ impl FusedDistinctSpec {
     pub(super) fn layout(&self) -> DistinctLayout {
         match self.group_cols.as_slice() {
             [] => DistinctLayout::Global,
+            [(_, ty)] if is_int32_group_type(ty) => DistinctLayout::Integer32,
             [(_, ty)] if is_int64_group_type(ty) => DistinctLayout::Integer,
             [(_, ty)] if is_str_group_type(ty) => DistinctLayout::Dictionary,
             [_, _] => DistinctLayout::Composite,
@@ -118,6 +121,19 @@ impl FusedDistinctSpec {
                 })
                 .max()
                 .unwrap_or(size_of::<DictDistinctPair<i64>>()),
+            DistinctLayout::Integer32 => self
+                .distincts
+                .iter()
+                .map(|d| match d.val_kind {
+                    DistinctValKind::I32 => size_of::<DistinctPair<super::Int32GroupKey, i32>>(),
+                    DistinctValKind::I64 => size_of::<DistinctPair<super::Int32GroupKey, i64>>(),
+                    DistinctValKind::U64 => size_of::<DistinctPair<super::Int32GroupKey, u64>>(),
+                    DistinctValKind::Bytes => {
+                        size_of::<DistinctPair<super::Int32GroupKey, ArenaStr>>()
+                    }
+                })
+                .max()
+                .unwrap_or(size_of::<DistinctPair<super::Int32GroupKey, i32>>()),
             DistinctLayout::Integer => self
                 .distincts
                 .iter()
@@ -143,6 +159,25 @@ impl FusedDistinctSpec {
         };
         u64::try_from(width.max(1)).unwrap_or(u64::MAX)
     }
+}
+
+/// Returns `true` when a group column of Arrow type `dt` fits losslessly in
+/// compact 32-bit [`super::Int32GroupKey`].
+#[inline]
+fn is_int32_group_type(dt: &DataType) -> bool {
+    let logical = match dt {
+        DataType::Dictionary(_, val_dt) => val_dt.as_ref(),
+        other => other,
+    };
+    matches!(
+        logical,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::Date32
+    )
 }
 
 /// Returns `true` when a group column of Arrow type `dt` maps to compact
@@ -277,6 +312,27 @@ impl<K: MergeGroupKey> TypedDistinctStream<K> {
             Self::I64(s) => s.dedup_front.slots.capacity(),
             Self::U64(s) => s.dedup_front.slots.capacity(),
             Self::Bytes(s) => s.dedup_front.slots.capacity(),
+        }
+    }
+
+    /// Returns total pairs scattered into partition blocks by this stream.
+    pub(super) fn emitted_pairs(&self) -> usize {
+        match self {
+            Self::I32(s) => s.scattered_pairs,
+            Self::I64(s) => s.scattered_pairs,
+            Self::U64(s) => s.scattered_pairs,
+            Self::Bytes(s) => s.scattered_pairs,
+        }
+    }
+
+    /// Returns total local duplicate hits (consecutive-run + `LocalDedupFront`)
+    /// absorbed by this stream before scatter.
+    pub(super) fn local_duplicate_hits(&self) -> usize {
+        match self {
+            Self::I32(s) => s.local_duplicate_hits(),
+            Self::I64(s) => s.local_duplicate_hits(),
+            Self::U64(s) => s.local_duplicate_hits(),
+            Self::Bytes(s) => s.local_duplicate_hits(),
         }
     }
 
@@ -770,20 +826,17 @@ impl DictCodeCache {
     ///
     /// Panics if a worker accumulates more than `u32::MAX - 1` distinct groups.
     #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal per-code memoization helper passing flat dict, cached hashes, code, group table, arena, hasher, and memory budget"
-    )]
     pub(super) fn resolve_or_intern_with_slot(
         &mut self,
-        flat: &FlatDict,
-        entry_hashes: Option<&[u64]>,
+        dict: &RetainedFlatDict,
         code: u32,
         groups: &mut WorkerGroupTable<FusedGroupKey>,
         arena: &mut ByteArena,
         hasher: &LocalByteHasher,
         budget: &mut IngestBudget<'_>,
     ) -> DataFusionResult<(ArenaStr, usize)> {
+        let flat = dict.flat();
+        let entry_hashes = dict.entry_hashes();
         let idx = usize::try_from(code).map_err(|_| {
             DataFusionError::Internal(format!(
                 "dictionary code {code} exceeds usize for flat dict len={}",

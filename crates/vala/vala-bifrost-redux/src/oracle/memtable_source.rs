@@ -639,7 +639,7 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::array::{Int64Array, RecordBatch};
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::common::ScalarValue;
     use datafusion::common::stats::Precision;
     use datafusion::common::{ColumnStatistics, Statistics};
@@ -852,12 +852,18 @@ mod tests {
     ///
     /// Panics when the source cannot be built, a batch is kept, sized, or
     /// classified wrongly, or the answer differs from the reference rows.
-    #[tokio::test]
-    async fn partial_statistics_preserve_conservative_filtering() {
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    /// Builds the four test `(RecordBatch, Statistics)` pairs covering exact
+    /// below-range, unknown-bounds, inexact-bounds, and exact above-range cases.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture batch construction fails.
+    fn partial_statistics_fixture_batches(
+        schema: &SchemaRef,
+    ) -> Vec<(RecordBatch, Arc<Statistics>)> {
         let recorded = |values: &[i64]| {
             let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
+                Arc::clone(schema),
                 vec![Arc::new(Int64Array::from(values.to_vec()))],
             )
             .expect("fixture batch");
@@ -873,12 +879,40 @@ mod tests {
         let (inexact_batch, inexact) = recorded(&[14, 15]);
         let inexact = Arc::new(inexact.as_ref().clone().to_inexact());
         let above = recorded(&[20, 21, 22]);
-        let batches = vec![
-            below.clone(),
+        vec![
+            below,
             (unknown_batch, unknown),
             (inexact_batch, inexact),
-            above.clone(),
-        ];
+            above,
+        ]
+    }
+
+    /// Collects and sorts the `Int64` values from column 0 across `rows`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if column 0 is not an `Int64Array`.
+    fn sorted_int64_ids(rows: &[RecordBatch]) -> Vec<i64> {
+        let mut ids = rows
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("ids")
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[tokio::test]
+    async fn partial_statistics_preserve_conservative_filtering() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batches = partial_statistics_fixture_batches(&schema);
         let statistics = batches
             .iter()
             .map(|(_, bounds)| Arc::clone(bounds))
@@ -894,22 +928,6 @@ mod tests {
             &(Arc::clone(&predicate) as Arc<dyn datafusion::physical_expr::PhysicalExpr>),
         )
         .expect("reference rows");
-        let ids = |rows: &[RecordBatch]| {
-            let mut ids = rows
-                .iter()
-                .flat_map(|batch| {
-                    batch
-                        .column(0)
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .expect("ids")
-                        .values()
-                        .to_vec()
-                })
-                .collect::<Vec<_>>();
-            ids.sort_unstable();
-            ids
-        };
         let scope = crate::scan_sizing::ScanScope {
             columns: vec!["id".to_owned()],
             filters: vec![datafusion::prelude::col("id").gt_eq(datafusion::prelude::lit(15_i64))],
@@ -962,7 +980,7 @@ mod tests {
                 .sum::<u64>(),
             "sizing counts the unknown and inexact batches and not the excluded one"
         );
-        assert_ne!(bytes(&below.1), 0);
+        assert_ne!(bytes(&statistics[0]), 0);
         assert_eq!(
             crate::scan_sizing::BatchPruning::try_new(&schema, Arc::clone(&predicate) as _)
                 .expect("the range is a pruning predicate")
@@ -970,8 +988,8 @@ mod tests {
             Vec::<bool>::new(),
             "no batches keep nothing"
         );
-        assert_eq!(ids(&rows), ids(&[reference]));
-        assert_eq!(ids(&rows), vec![15, 16, 20, 21, 22]);
+        assert_eq!(sorted_int64_ids(&rows), sorted_int64_ids(&[reference]));
+        assert_eq!(sorted_int64_ids(&rows), vec![15, 16, 20, 21, 22]);
     }
 
     /// The source reports Scribe's recorded bounds merged per partition and

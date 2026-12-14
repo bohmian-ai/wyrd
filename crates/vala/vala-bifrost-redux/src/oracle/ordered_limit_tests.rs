@@ -257,6 +257,41 @@ fn collect_data_flats(layout: &LayoutRef, flats: &mut Vec<LayoutRef>) -> VortexR
     Ok(())
 }
 
+/// Appends decoded dictionary codes from a primitive Vortex leaf into `codes`,
+/// honoring the leaf's validity `mask`.
+///
+/// # Panics
+///
+/// Panics if `prim` is not `U8`, `U16`, or `U32`.
+fn append_primitive_dict_codes(
+    prim: &vortex::array::arrays::PrimitiveArray,
+    mask: &vortex::mask::Mask,
+    codes: &mut Vec<Option<u32>>,
+) {
+    use vortex::array::dtype::PType;
+    use vortex::mask::Mask;
+
+    let all_valid = matches!(mask, Mask::AllTrue(_));
+    match prim.ptype() {
+        PType::U32 => {
+            for (i, &v) in prim.as_slice::<u32>().iter().enumerate() {
+                codes.push((all_valid || mask.value(i)).then_some(v));
+            }
+        }
+        PType::U16 => {
+            for (i, &v) in prim.as_slice::<u16>().iter().enumerate() {
+                codes.push((all_valid || mask.value(i)).then_some(u32::from(v)));
+            }
+        }
+        PType::U8 => {
+            for (i, &v) in prim.as_slice::<u8>().iter().enumerate() {
+                codes.push((all_valid || mask.value(i)).then_some(u32::from(v)));
+            }
+        }
+        other => panic!("unexpected persisted dict codes ptype: {other:?}"),
+    }
+}
+
 /// Decodes the persisted `DictLayout` `U32` codes across all data leaves of
 /// column `col_idx` in `file_bytes`.
 ///
@@ -270,10 +305,8 @@ async fn inspect_persisted_vortex_dict_codes(
 ) -> Vec<Option<u32>> {
     use vortex::array::VortexSessionExecute as _;
     use vortex::array::arrays::PrimitiveArray;
-    use vortex::array::dtype::PType;
     use vortex::array::serde::SerializedArray;
     use vortex::layout::layouts::flat::{Flat, unwrap_flat_segment};
-    use vortex::mask::Mask;
 
     let opened = oracle_vortex_session()
         .open_options()
@@ -333,25 +366,7 @@ async fn inspect_persisted_vortex_dict_codes(
             .validity()
             .and_then(|v| v.execute_mask(len, &mut exec_ctx))
             .expect("execute dict codes validity mask");
-        let all_valid = matches!(mask, Mask::AllTrue(_));
-        match prim.ptype() {
-            PType::U32 => {
-                for (i, &v) in prim.as_slice::<u32>().iter().enumerate() {
-                    codes.push((all_valid || mask.value(i)).then_some(v));
-                }
-            }
-            PType::U16 => {
-                for (i, &v) in prim.as_slice::<u16>().iter().enumerate() {
-                    codes.push((all_valid || mask.value(i)).then_some(u32::from(v)));
-                }
-            }
-            PType::U8 => {
-                for (i, &v) in prim.as_slice::<u8>().iter().enumerate() {
-                    codes.push((all_valid || mask.value(i)).then_some(u32::from(v)));
-                }
-            }
-            other => panic!("unexpected persisted dict codes ptype: {other:?}"),
-        }
+        append_primitive_dict_codes(&prim, &mask, &mut codes);
     }
     codes
 }
@@ -553,6 +568,121 @@ fn collect_group_counts(batches: &[RecordBatch]) -> Vec<(String, i64)> {
     out
 }
 
+/// Builds the 2-granule ordered Top-K fixture sorted on leading `key` ASC alone
+/// with `"a"` repeated across both span 0 and span 1.
+///
+/// # Panics
+///
+/// Panics if the constructed rows violate span-0 length or leading-key sort order.
+fn build_multi_span_ordered_topk_rows() -> Vec<(Option<&'static str>, Option<i64>, i64, bool)> {
+    let mut rows: Vec<(Option<&'static str>, Option<i64>, i64, bool)> = Vec::with_capacity(10_395);
+    rows.push((Some("a"), Some(0), 99, false));
+    rows.push((Some("a"), Some(4), 40, true));
+    rows.push((Some("a"), Some(3), 30, true));
+    for i in 0..8_189_i64 {
+        rows.push((Some("a"), Some(100 + i), 10_000 + i, false));
+    }
+    assert_eq!(
+        rows.len(),
+        8_192,
+        "span 0 must fill one full 8,192-row granule"
+    );
+    rows.push((Some("a"), Some(1), 11, true));
+    rows.push((Some("a"), Some(2), 20, true));
+    rows.push((Some("b"), Some(1), 10, true));
+    for i in 0..1_100_i64 {
+        rows.push((Some("b"), Some(2 + i), 20_000 + i, true));
+    }
+    for i in 0..1_100_i64 {
+        rows.push((Some("c"), Some(1 + i), 30_000 + i, true));
+    }
+
+    assert!(
+        rows.windows(2).all(|w| w[0].0 <= w[1].0),
+        "fixture rows must be sorted on leading key ASC"
+    );
+    assert_eq!(rows[0].0, Some("a"));
+    assert_eq!(rows[8_191].0, Some("a"));
+    assert_eq!(rows[8_192].0, Some("a"));
+    assert_eq!(rows[8_193].0, Some("a"));
+    rows
+}
+
+/// Asserts that `file_bytes` persists a 2+ granule `Zoned` layout (`8_192` rows)
+/// and sorted front-coded `DictLayout` values/codes for `key` with repeated `"a"`
+/// in both the earlier span and last span.
+///
+/// # Panics
+///
+/// Panics if the persisted layout geometry, dictionary values, or code counts
+/// do not match the multi-span Top-K contract.
+async fn assert_persisted_multi_span_dict_layout(file_bytes: &[u8], expected_rows: usize) {
+    let opened = oracle_vortex_session()
+        .open_options()
+        .include_metadata()
+        .open_buffer(ByteBuffer::from(file_bytes.to_vec()))
+        .expect("open written Vortex file");
+    let root_children = opened
+        .footer()
+        .layout()
+        .children()
+        .expect("root layout children");
+    let (zone_len, zone_count) = find_zoned_layout_geometry(&root_children[1])
+        .expect("inspect key zoned layout")
+        .expect("persisted key column must carry a Zoned layout");
+    assert_eq!(
+        zone_len, 8_192,
+        "two-layer compacted file must use 8,192-row granules"
+    );
+    assert!(
+        zone_count >= 2,
+        "ordered Top-K fixture must span at least 2 persisted granules, got {zone_count}"
+    );
+    let dict_values = crate::oracle::inspect_persisted_vortex_dict_values(file_bytes, "key")
+        .await
+        .expect("persisted key column must be a sorted front-coded U32 DictLayout");
+    let non_null_dict: Vec<&str> = dict_values.iter().filter_map(Option::as_deref).collect();
+    assert_eq!(
+        non_null_dict,
+        vec!["a", "b", "c"],
+        "persisted key DictLayout must hold sorted values [\"a\", \"b\", \"c\"], got {dict_values:?}"
+    );
+    let code_a = u32::try_from(
+        dict_values
+            .iter()
+            .position(|v| v.as_deref() == Some("a"))
+            .expect("\"a\" must exist in persisted key DictLayout"),
+    )
+    .expect("dict code fits u32");
+    let persisted_codes = inspect_persisted_vortex_dict_codes(file_bytes, 1).await;
+    assert_eq!(
+        persisted_codes.len(),
+        expected_rows,
+        "persisted dict code length must match written row count"
+    );
+    assert!(
+        persisted_codes.windows(2).all(|w| w[0] <= w[1]),
+        "persisted key DictLayout codes must be sorted non-decreasing"
+    );
+    let earlier_span_a_count = persisted_codes[..zone_len]
+        .iter()
+        .filter(|&&code| code == Some(code_a))
+        .count();
+    let last_span_start = (zone_count - 1) * zone_len;
+    let last_span_a_count = persisted_codes[last_span_start..]
+        .iter()
+        .filter(|&&code| code == Some(code_a))
+        .count();
+    assert!(
+        earlier_span_a_count >= 2,
+        "earlier persisted granule must repeat leading dict code {code_a} (\"a\") at least twice, got {earlier_span_a_count}"
+    );
+    assert!(
+        last_span_a_count >= 2,
+        "last persisted granule must repeat leading dict code {code_a} (\"a\") at least twice, got {last_span_a_count}"
+    );
+}
+
 /// Real-file seam proof for Acceptance 3.6 and REQ-011 (ordered row Top-K with
 /// late payload gather across multiple 8,192-row spans):
 ///
@@ -580,120 +710,14 @@ async fn ordered_topk_real_file_late_payload_gather_across_spans() {
     let fixture = RealFileFixture::new();
     let tenant = DataTenantId::new_v7();
 
-    // Build rows sorted on leading `key` ASC alone (secondary is unsorted):
-    // - Span 0 (rows 0..8_192): filtered-out (a, 0, 99), surviving (a, 4, 40)
-    //   and (a, 3, 30), plus 8,189 filtered-out "a" filler rows so span 0 is a
-    //   complete 8,192-row granule.
-    // - Span 1 (rows 8_192..10_395, last span): surviving (a, 1, 11),
-    //   (a, 2, 20), (b, 1, 10), plus 1,100 surviving "b" and 1,100 surviving "c"
-    //   payload rows so decoding all surviving payloads is > 2,200 rows.
-    let mut rows: Vec<(Option<&str>, Option<i64>, i64, bool)> = Vec::with_capacity(10_395);
-    rows.push((Some("a"), Some(0), 99, false));
-    rows.push((Some("a"), Some(4), 40, true));
-    rows.push((Some("a"), Some(3), 30, true));
-    for i in 0..8_189_i64 {
-        rows.push((Some("a"), Some(100 + i), 10_000 + i, false));
-    }
-    assert_eq!(
-        rows.len(),
-        8_192,
-        "span 0 must fill one full 8,192-row granule"
-    );
-    rows.push((Some("a"), Some(1), 11, true));
-    rows.push((Some("a"), Some(2), 20, true));
-    rows.push((Some("b"), Some(1), 10, true));
-    for i in 0..1_100_i64 {
-        rows.push((Some("b"), Some(2 + i), 20_000 + i, true));
-    }
-    for i in 0..1_100_i64 {
-        rows.push((Some("c"), Some(1 + i), 30_000 + i, true));
-    }
-
-    // Verify input fixture is sorted on leading `key` ASC alone and repeats "a"
-    // across both span 0 and span 1.
-    assert!(
-        rows.windows(2).all(|w| w[0].0 <= w[1].0),
-        "fixture rows must be sorted on leading key ASC"
-    );
-    assert_eq!(rows[0].0, Some("a"));
-    assert_eq!(rows[8_191].0, Some("a"));
-    assert_eq!(rows[8_192].0, Some("a"));
-    assert_eq!(rows[8_193].0, Some("a"));
-
+    let rows = build_multi_span_ordered_topk_rows();
     let batch = build_ordered_batch(&rows);
     let rel_path = "tenant/ordered_topk_multi_span.vortex";
     let sort_keys = vec!["key".to_owned()];
     let file_bytes =
         write_and_store_vortex_part(&fixture, tenant, rel_path, &batch, &sort_keys).await;
 
-    // Assert actual persisted Vortex Zoned span layout AND persisted sorted
-    // front-coded DictLayout values/codes on the `key` column, verifying
-    // repeated occurrences of the leading dictionary code ("a") in both the
-    // earlier span and the last span.
-    let opened = oracle_vortex_session()
-        .open_options()
-        .include_metadata()
-        .open_buffer(ByteBuffer::from(file_bytes.to_vec()))
-        .expect("open written Vortex file");
-    let root_children = opened
-        .footer()
-        .layout()
-        .children()
-        .expect("root layout children");
-    let (zone_len, zone_count) = find_zoned_layout_geometry(&root_children[1])
-        .expect("inspect key zoned layout")
-        .expect("persisted key column must carry a Zoned layout");
-    assert_eq!(
-        zone_len, 8_192,
-        "two-layer compacted file must use 8,192-row granules"
-    );
-    assert!(
-        zone_count >= 2,
-        "ordered Top-K fixture must span at least 2 persisted granules, got {zone_count}"
-    );
-    let dict_values = crate::oracle::inspect_persisted_vortex_dict_values(&file_bytes, "key")
-        .await
-        .expect("persisted key column must be a sorted front-coded U32 DictLayout");
-    let non_null_dict: Vec<&str> = dict_values.iter().filter_map(Option::as_deref).collect();
-    assert_eq!(
-        non_null_dict,
-        vec!["a", "b", "c"],
-        "persisted key DictLayout must hold sorted values [\"a\", \"b\", \"c\"], got {dict_values:?}"
-    );
-    let code_a = u32::try_from(
-        dict_values
-            .iter()
-            .position(|v| v.as_deref() == Some("a"))
-            .expect("\"a\" must exist in persisted key DictLayout"),
-    )
-    .expect("dict code fits u32");
-    let persisted_codes = inspect_persisted_vortex_dict_codes(&file_bytes, 1).await;
-    assert_eq!(
-        persisted_codes.len(),
-        rows.len(),
-        "persisted dict code length must match written row count"
-    );
-    assert!(
-        persisted_codes.windows(2).all(|w| w[0] <= w[1]),
-        "persisted key DictLayout codes must be sorted non-decreasing"
-    );
-    let earlier_span_a_count = persisted_codes[..zone_len]
-        .iter()
-        .filter(|&&code| code == Some(code_a))
-        .count();
-    let last_span_start = (zone_count - 1) * zone_len;
-    let last_span_a_count = persisted_codes[last_span_start..]
-        .iter()
-        .filter(|&&code| code == Some(code_a))
-        .count();
-    assert!(
-        earlier_span_a_count >= 2,
-        "earlier persisted granule must repeat leading dict code {code_a} (\"a\") at least twice, got {earlier_span_a_count}"
-    );
-    assert!(
-        last_span_a_count >= 2,
-        "last persisted granule must repeat leading dict code {code_a} (\"a\") at least twice, got {last_span_a_count}"
-    );
+    assert_persisted_multi_span_dict_layout(&file_bytes, rows.len()).await;
 
     let sql = "SELECT id FROM t WHERE keep = true ORDER BY key ASC, secondary ASC LIMIT 2 OFFSET 1";
     let (fused, batches) = execute_sql(
@@ -909,27 +933,17 @@ async fn ordered_topk_limit_zero_and_null_order() {
     }
 }
 
-/// Real-file seam proof for Acceptance 3.6 and REQ-011 (unordered grouped
-/// LIMIT completion):
-///
-/// Gives each of two pilot groups (`"g1"`, `"g2"`) 1 row in an early file/span
-/// and 2 rows in a later file/span, executes `SELECT key, COUNT(*) FROM t
-/// GROUP BY key LIMIT 1` (multi-file) and `SELECT key, COUNT(*) FROM t WHERE
-/// keep = true GROUP BY key LIMIT 1` (single-file multi-span), and requires
-/// EITHER `("g1", 3)` OR `("g2", 3)` (never count 1) plus
-/// `unordered_limit_locked_groups >= 1` folded into `QueryProfile`.
+/// Verifies Case A of unordered grouped `LIMIT`: two persisted files where each
+/// pilot group has 1 early row and 2 late rows, asserting full completion and
+/// `QueryProfile` folding of `unordered_limit_locked_groups`.
 ///
 /// # Panics
 ///
-/// Panics if the chosen group count is incomplete (e.g. 1 instead of 3) or if
-/// `unordered_limit_locked_groups` is missing or not folded.
-#[tokio::test]
-async fn unordered_grouped_limit_completes_locked_group_across_spans_and_files() {
-    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
-    let fixture = RealFileFixture::new();
-    let tenant = DataTenantId::new_v7();
-
-    // Case A: Two persisted files, exact unfiltered grouped LIMIT SQL.
+/// Panics if the chosen group count is incomplete or locked-group metrics fail.
+async fn assert_unordered_grouped_limit_across_files(
+    fixture: &RealFileFixture,
+    tenant: DataTenantId,
+) {
     let early_batch = build_ordered_batch(&[
         (Some("g1"), Some(1), 1, true),
         (Some("g2"), Some(1), 2, true),
@@ -943,9 +957,9 @@ async fn unordered_grouped_limit_completes_locked_group_across_spans_and_files()
     let early_path = "tenant/unordered_limit_early.vortex";
     let late_path = "tenant/unordered_limit_late.vortex";
     let early_bytes =
-        write_and_store_vortex_part(&fixture, tenant, early_path, &early_batch, &[]).await;
+        write_and_store_vortex_part(fixture, tenant, early_path, &early_batch, &[]).await;
     let late_bytes =
-        write_and_store_vortex_part(&fixture, tenant, late_path, &late_batch, &[]).await;
+        write_and_store_vortex_part(fixture, tenant, late_path, &late_batch, &[]).await;
 
     let sql_files = "SELECT key, COUNT(*) FROM t GROUP BY key LIMIT 1";
     let (fused_files, file_batches) = execute_sql(
@@ -992,8 +1006,18 @@ async fn unordered_grouped_limit_completes_locked_group_across_spans_and_files()
         locked_files,
         "QueryProfile must fold {UNORDERED_LIMIT_LOCKED_GROUPS_METRIC} faithfully: {counters:?}"
     );
+}
 
-    // Case B: Single persisted file spanning two real 8,192-row granules.
+/// Verifies Case B of unordered grouped `LIMIT`: a single persisted file
+/// spanning two real 8,192-row granules where each pilot group spans both granules.
+///
+/// # Panics
+///
+/// Panics if the chosen group count is incomplete or locked-group metrics fail.
+async fn assert_unordered_grouped_limit_across_spans(
+    fixture: &RealFileFixture,
+    tenant: DataTenantId,
+) {
     let mut span_rows: Vec<(Option<&str>, Option<i64>, i64, bool)> = Vec::with_capacity(8_196);
     span_rows.push((Some("g1"), Some(1), 1, true));
     span_rows.push((Some("g2"), Some(1), 2, true));
@@ -1009,7 +1033,7 @@ async fn unordered_grouped_limit_completes_locked_group_across_spans_and_files()
     let span_batch = build_ordered_batch(&span_rows);
     let span_path = "tenant/unordered_limit_multi_span.vortex";
     let span_bytes =
-        write_and_store_vortex_part(&fixture, tenant, span_path, &span_batch, &[]).await;
+        write_and_store_vortex_part(fixture, tenant, span_path, &span_batch, &[]).await;
 
     let sql_spans = "SELECT key, COUNT(*) FROM t WHERE keep = true GROUP BY key LIMIT 1";
     let (fused_spans, span_batches) = execute_sql(
@@ -1040,4 +1064,28 @@ async fn unordered_grouped_limit_completes_locked_group_across_spans_and_files()
         locked_spans >= 1,
         "multi-span unordered grouped LIMIT must report {UNORDERED_LIMIT_LOCKED_GROUPS_METRIC} >= 1, got {locked_spans}"
     );
+}
+
+/// Real-file seam proof for Acceptance 3.6 and REQ-011 (unordered grouped
+/// LIMIT completion):
+///
+/// Gives each of two pilot groups (`"g1"`, `"g2"`) 1 row in an early file/span
+/// and 2 rows in a later file/span, executes `SELECT key, COUNT(*) FROM t
+/// GROUP BY key LIMIT 1` (multi-file) and `SELECT key, COUNT(*) FROM t WHERE
+/// keep = true GROUP BY key LIMIT 1` (single-file multi-span), and requires
+/// EITHER `("g1", 3)` OR `("g2", 3)` (never count 1) plus
+/// `unordered_limit_locked_groups >= 1` folded into `QueryProfile`.
+///
+/// # Panics
+///
+/// Panics if the chosen group count is incomplete (e.g. 1 instead of 3) or if
+/// `unordered_limit_locked_groups` is missing or not folded.
+#[tokio::test]
+async fn unordered_grouped_limit_completes_locked_group_across_spans_and_files() {
+    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+    let fixture = RealFileFixture::new();
+    let tenant = DataTenantId::new_v7();
+
+    assert_unordered_grouped_limit_across_files(&fixture, tenant).await;
+    assert_unordered_grouped_limit_across_spans(&fixture, tenant).await;
 }

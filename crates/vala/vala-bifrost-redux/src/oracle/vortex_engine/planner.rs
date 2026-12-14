@@ -847,15 +847,186 @@ enum KeyPlan {
     },
 }
 
-/// Matches a 1-phase or 2-phase non-distinct `AggregateExec` (or standalone
-/// follower `Partial`) over a Vortex leaf.
-fn try_fuse_aggregate(
-    outer: &AggregateExec,
-    top_k: Option<TopKSpec>,
+/// Outcome of trimming redundant dependent integer-offset `GROUP BY` keys.
+struct KeyTrimPlan {
+    /// Per-original-key disposition (`Kept` or `Trimmed`).
+    key_plans: Vec<KeyPlan>,
+    /// Original indices of grouping keys retained for aggregation.
+    kept_orig_indices: Vec<usize>,
+    /// Map from original key index to its compacted position in `kept_orig_indices`.
+    orig_to_kept: Vec<Option<usize>>,
+}
+
+impl KeyTrimPlan {
+    /// Plans which `GROUP BY` keys stay in the aggregate and which dependent
+    /// integer-offset keys (`col ± const`) can be reconstructed post-aggregate.
+    fn build(
+        composed_keys: &[(Arc<dyn PhysicalExpr>, &str)],
+        raw_schema: &SchemaRef,
+        output_mode: AggregateOutputMode,
+        top_k: Option<&TopKSpec>,
+    ) -> Self {
+        let orig_key_count = composed_keys.len();
+        let mut base_scan_to_orig: Vec<(usize, usize)> = Vec::new();
+        if output_mode == AggregateOutputMode::Final {
+            for (orig_idx, (composed, _)) in composed_keys.iter().enumerate() {
+                if let Some(col) = (composed.as_ref() as &dyn Any).downcast_ref::<Column>()
+                    && is_integer_type(raw_schema.field(col.index()).data_type())
+                    && !base_scan_to_orig.iter().any(|(s, _)| *s == col.index())
+                {
+                    base_scan_to_orig.push((col.index(), orig_idx));
+                }
+            }
+        }
+        let mut key_plans: Vec<KeyPlan> = Vec::with_capacity(orig_key_count);
+        let mut kept_orig_indices: Vec<usize> = Vec::with_capacity(orig_key_count);
+        let mut orig_to_kept: Vec<Option<usize>> = vec![None; orig_key_count];
+        for (orig_idx, (composed, _)) in composed_keys.iter().enumerate() {
+            let is_sorted_key =
+                top_k.is_some_and(|spec| spec.sort_cols.iter().any(|sc| sc.output_col == orig_idx));
+            if output_mode == AggregateOutputMode::Final
+                && !is_sorted_key
+                && let Some(base_scan_idx) =
+                    match_dependent_integer_offset_key(composed, raw_schema)
+                && let Some(&(_, base_orig_idx)) =
+                    base_scan_to_orig.iter().find(|(s, _)| *s == base_scan_idx)
+                && base_orig_idx != orig_idx
+            {
+                key_plans.push(KeyPlan::Trimmed {
+                    base_scan_idx,
+                    base_orig_idx,
+                    composed: Arc::clone(composed),
+                });
+            } else {
+                let kept_pos = kept_orig_indices.len();
+                kept_orig_indices.push(orig_idx);
+                orig_to_kept[orig_idx] = Some(kept_pos);
+                key_plans.push(KeyPlan::Kept { kept_pos });
+            }
+        }
+        Self {
+            key_plans,
+            kept_orig_indices,
+            orig_to_kept,
+        }
+    }
+
+    /// Returns `true` when at least one dependent key was trimmed.
+    fn has_trimmed_keys(&self) -> bool {
+        self.kept_orig_indices.len() < self.key_plans.len()
+    }
+
+    /// Builds the aggregate's output schema before any post-aggregate
+    /// reconstruction projection.
+    fn aggregate_output_schema(
+        &self,
+        outer_schema: &SchemaRef,
+        agg_out_col_count: usize,
+    ) -> SchemaRef {
+        if !self.has_trimmed_keys() {
+            return Arc::clone(outer_schema);
+        }
+        let orig_key_count = self.key_plans.len();
+        let mut fields: Vec<FieldRef> =
+            Vec::with_capacity(self.kept_orig_indices.len() + agg_out_col_count);
+        for &orig_idx in &self.kept_orig_indices {
+            fields.push(Arc::clone(&outer_schema.fields()[orig_idx]));
+        }
+        for agg_field in &outer_schema.fields()[orig_key_count..] {
+            fields.push(Arc::clone(agg_field));
+        }
+        Arc::new(Schema::new(fields))
+    }
+
+    /// Remaps `top_k` sort column indices from `outer_schema` to the trimmed
+    /// aggregate output schema when keys were removed.
+    fn remap_top_k(&self, top_k: Option<TopKSpec>) -> Option<TopKSpec> {
+        if !self.has_trimmed_keys() {
+            return top_k;
+        }
+        let orig_key_count = self.key_plans.len();
+        let kept_len = self.kept_orig_indices.len();
+        top_k.and_then(|mut spec| {
+            for sc in Arc::make_mut(&mut spec.sort_cols) {
+                if sc.output_col < orig_key_count {
+                    sc.output_col = self.orig_to_kept[sc.output_col]?;
+                } else {
+                    sc.output_col = kept_len + (sc.output_col - orig_key_count);
+                }
+            }
+            Some(spec)
+        })
+    }
+
+    /// Wraps `agg_exec` in a post-aggregate `ProjectionExec` reconstructing
+    /// trimmed dependent integer-offset keys so the output schema matches
+    /// `outer_schema` bit-for-bit.
+    fn wrap_reconstruction_projection(
+        self,
+        agg_exec: Arc<dyn ExecutionPlan>,
+        outer_schema: &SchemaRef,
+        agg_output_schema: &SchemaRef,
+        agg_out_col_count: usize,
+    ) -> Option<Arc<dyn ExecutionPlan>> {
+        if !self.has_trimmed_keys() {
+            return Some(agg_exec);
+        }
+        let orig_key_count = self.key_plans.len();
+        let kept_len = self.kept_orig_indices.len();
+        let mut proj_exprs: Vec<(Arc<dyn PhysicalExpr>, String)> =
+            Vec::with_capacity(outer_schema.fields().len());
+        for (orig_idx, plan) in self.key_plans.into_iter().enumerate() {
+            let out_name = outer_schema.field(orig_idx).name().clone();
+            match plan {
+                KeyPlan::Kept { kept_pos } => {
+                    let col_name = agg_output_schema.field(kept_pos).name();
+                    proj_exprs.push((Arc::new(Column::new(col_name, kept_pos)), out_name));
+                }
+                KeyPlan::Trimmed {
+                    base_scan_idx,
+                    base_orig_idx,
+                    composed,
+                } => {
+                    let base_kept_pos = self.orig_to_kept[base_orig_idx]?;
+                    let base_col =
+                        Column::new(agg_output_schema.field(base_kept_pos).name(), base_kept_pos);
+                    let rewritten =
+                        rewrite_dependent_offset_expr(&composed, base_scan_idx, &base_col)?;
+                    proj_exprs.push((rewritten, out_name));
+                }
+            }
+        }
+        for j in 0..agg_out_col_count {
+            let src_idx = kept_len + j;
+            let out_name = outer_schema.field(orig_key_count + j).name().clone();
+            let src_name = agg_output_schema.field(src_idx).name();
+            proj_exprs.push((Arc::new(Column::new(src_name, src_idx)), out_name));
+        }
+
+        let proj = ProjectionExec::try_new(proj_exprs, agg_exec).ok()?;
+        let proj_schema = proj.schema();
+        if proj_schema.fields().len() != outer_schema.fields().len()
+            || !proj_schema
+                .fields()
+                .iter()
+                .zip(outer_schema.fields())
+                .all(|(got, exp)| got.data_type() == exp.data_type())
+        {
+            return None;
+        }
+        Some(Arc::new(proj))
+    }
+}
+
+/// Resolves the aggregate output mode, bottom `AggregateExec`, and matched
+/// Vortex scan leaf when `outer` is eligible for fusion.
+fn resolve_aggregate_leaf<'a>(
+    outer: &'a AggregateExec,
+    top_k: Option<&TopKSpec>,
     having_expr: Option<&Arc<dyn PhysicalExpr>>,
     parent_requires_hash: bool,
     unordered_limit: Option<usize>,
-) -> Option<Arc<dyn ExecutionPlan>> {
+) -> Option<(AggregateOutputMode, &'a AggregateExec, MatchedLeaf)> {
     if has_unsupported_agg_clauses(outer, false) {
         return None;
     }
@@ -864,8 +1035,6 @@ fn try_fuse_aggregate(
     if parent_requires_hash && matches!(outer.properties().partitioning, Partitioning::Hash(_, _)) {
         return None;
     }
-
-    // Determine output mode and locate the bottom AggregateExec (Partial or Single).
     let (output_mode, bottom_agg) = match outer.mode() {
         AggregateMode::Final | AggregateMode::FinalPartitioned => {
             let child = peel_exchange(outer.input());
@@ -889,7 +1058,6 @@ fn try_fuse_aggregate(
         }
         AggregateMode::PartialReduce => return None,
     };
-
     // Zero-group-key scalar aggregates and all COUNT(DISTINCT) aggregates are
     // owned exclusively by `oracle/fused/` (no selectable duplicates per REQ-008).
     if bottom_agg.group_expr().expr().is_empty()
@@ -897,70 +1065,23 @@ fn try_fuse_aggregate(
     {
         return None;
     }
-
     let leaf = match_vortex_leaf(bottom_agg.input())?;
+    Some((output_mode, bottom_agg, leaf))
+}
 
-    // Compose every GROUP BY expression onto `leaf.raw_schema` so we can detect
-    // redundant dependent integer-offset keys (`col ± const` where `col` is
-    // already grouped) before interning into `ColBuilder`.
-    let group_exprs = bottom_agg.group_expr().expr();
-    let orig_key_count = group_exprs.len();
-    let mut composed_keys: Vec<(Arc<dyn PhysicalExpr>, &str)> = Vec::with_capacity(orig_key_count);
-    for (expr, name) in group_exprs {
-        let composed = compose_expr_onto_raw(expr, &leaf)?;
-        composed_keys.push((composed, name.as_str()));
-    }
+/// Interned kept group-by column references alongside any matched native
+/// `CASE` dictionary selection for each kept key position.
+type InternedGroupKeys = (Vec<(ColRef, FieldRef)>, Vec<Option<CaseDictSelect>>);
 
-    // In `Final` mode, trim dependent integer-offset keys (`col ± const`,
-    // `const + col`, with optional lossless integer widening cast) whose base
-    // column `col` is already present as a direct grouping key and not
-    // referenced by pushed-down `top_k` sort keys. Trimmed keys are
-    // reconstructed by a lightweight post-aggregate `ProjectionExec`.
-    let mut base_scan_to_orig: Vec<(usize, usize)> = Vec::new();
-    if output_mode == AggregateOutputMode::Final {
-        for (orig_idx, (composed, _)) in composed_keys.iter().enumerate() {
-            if let Some(col) = (composed.as_ref() as &dyn Any).downcast_ref::<Column>()
-                && is_integer_type(leaf.raw_schema.field(col.index()).data_type())
-                && !base_scan_to_orig.iter().any(|(s, _)| *s == col.index())
-            {
-                base_scan_to_orig.push((col.index(), orig_idx));
-            }
-        }
-    }
-
-    let mut key_plans: Vec<KeyPlan> = Vec::with_capacity(orig_key_count);
-    let mut kept_orig_indices: Vec<usize> = Vec::with_capacity(orig_key_count);
-    let mut orig_to_kept: Vec<Option<usize>> = vec![None; orig_key_count];
-    for (orig_idx, (composed, _)) in composed_keys.iter().enumerate() {
-        let is_sorted_key = top_k
-            .as_ref()
-            .is_some_and(|spec| spec.sort_cols.iter().any(|sc| sc.output_col == orig_idx));
-        if output_mode == AggregateOutputMode::Final
-            && !is_sorted_key
-            && let Some(base_scan_idx) =
-                match_dependent_integer_offset_key(composed, &leaf.raw_schema)
-            && let Some(&(_, base_orig_idx)) =
-                base_scan_to_orig.iter().find(|(s, _)| *s == base_scan_idx)
-            && base_orig_idx != orig_idx
-        {
-            key_plans.push(KeyPlan::Trimmed {
-                base_scan_idx,
-                base_orig_idx,
-                composed: Arc::clone(composed),
-            });
-        } else {
-            let kept_pos = kept_orig_indices.len();
-            kept_orig_indices.push(orig_idx);
-            orig_to_kept[orig_idx] = Some(kept_pos);
-            key_plans.push(KeyPlan::Kept { kept_pos });
-        }
-    }
-    let has_trimmed_keys = kept_orig_indices.len() < orig_key_count;
-
-    // Extract kept GROUP BY columns (pure Column refs, native CASE dictionary
-    // selections, or non-volatile computed expressions).
-    // Pre-check whether all kept keys can form a CompositeDictKeySchema so we
-    // only intercept CASE expressions when composite handle selection applies.
+/// Interns the kept `GROUP BY` expressions into `builder`, intercepting native
+/// `CASE` dictionary selections whenever the key set is composite-dict eligible.
+fn intern_kept_group_keys(
+    group_exprs: &[(Arc<dyn PhysicalExpr>, String)],
+    composed_keys: &[(Arc<dyn PhysicalExpr>, &str)],
+    kept_orig_indices: &[usize],
+    leaf: &MatchedLeaf,
+    builder: &mut ColBuilder,
+) -> Option<InternedGroupKeys> {
     let kept_fields_for_composite: Option<Vec<(usize, FieldRef)>> = kept_orig_indices
         .iter()
         .map(|&orig_idx| {
@@ -973,38 +1094,67 @@ fn try_fuse_aggregate(
         .as_deref()
         .is_some_and(|cols| CompositeDictKeySchema::try_new(cols, &[]).is_some());
 
-    let mut builder = ColBuilder::new();
     let mut pending_keys: Vec<(ColRef, FieldRef)> = Vec::with_capacity(kept_orig_indices.len());
     let mut case_selects: Vec<Option<CaseDictSelect>> = Vec::with_capacity(kept_orig_indices.len());
-    for &orig_idx in &kept_orig_indices {
+    for &orig_idx in kept_orig_indices {
         let (expr, name) = &group_exprs[orig_idx];
         let (composed, _) = &composed_keys[orig_idx];
         if composite_eligible
             && let Some((col_ref, field, case_sel)) =
-                try_match_case_dict_key(composed, &leaf.raw_schema, &mut builder, Some(name))
+                try_match_case_dict_key(composed, &leaf.raw_schema, builder, Some(name))
         {
             pending_keys.push((col_ref, field));
             case_selects.push(Some(case_sel));
             continue;
         }
-        let (col_ref, field) = builder.intern_expr(expr, &leaf, Some(name.as_str()))?;
+        let (col_ref, field) = builder.intern_expr(expr, leaf, Some(name.as_str()))?;
         pending_keys.push((col_ref, field));
         case_selects.push(None);
     }
+    Some((pending_keys, case_selects))
+}
 
-    // Extract aggregate functions from bottom_agg (which sees leaf.input_schema).
-    let mut pending_aggs: Vec<(AggKind, Option<ColRef>)> =
-        Vec::with_capacity(bottom_agg.aggr_expr().len());
-    for aggr_expr in bottom_agg.aggr_expr() {
-        let matched = match_aggr_expr(aggr_expr, &leaf, &mut builder, output_mode)?;
-        pending_aggs.push(matched);
+/// Validates that the planned key and aggregate columns match `outer.schema()`
+/// column count and partial-mode data types, returning `agg_out_col_count`.
+fn validate_aggregate_output_schema(
+    outer: &AggregateExec,
+    output_mode: AggregateOutputMode,
+    orig_key_count: usize,
+    key_cols: &[(usize, FieldRef)],
+    aggs: &[AggKind],
+) -> Option<usize> {
+    let agg_out_col_count: usize = aggs.iter().map(|a| a.output_col_count(output_mode)).sum();
+    let expected_cols = orig_key_count + agg_out_col_count;
+    if expected_cols != outer.schema().fields().len() {
+        return None;
     }
+    if output_mode == AggregateOutputMode::Partial {
+        let mut expected_types: Vec<DataType> = Vec::with_capacity(expected_cols);
+        for (_, f) in key_cols {
+            expected_types.push(f.data_type().clone());
+        }
+        for agg in aggs {
+            expected_types.extend(agg.partial_state_types());
+        }
+        let schema = outer.schema();
+        if !expected_types
+            .iter()
+            .zip(schema.fields())
+            .all(|(exp, actual)| exp == actual.data_type())
+        {
+            return None;
+        }
+    }
+    Some(agg_out_col_count)
+}
 
-    // Resolve all ColRefs now that `builder.needed_scan_cols` is finalized.
-    let key_cols: Vec<(usize, FieldRef)> = pending_keys
-        .into_iter()
-        .map(|(cr, f)| (builder.resolve(cr), f))
-        .collect();
+/// Resolves pending aggregates' projected column indices and optional exact
+/// `i64` column bounds from `leaf`.
+fn resolve_pending_aggs(
+    pending_aggs: Vec<(AggKind, Option<ColRef>)>,
+    leaf: &MatchedLeaf,
+    builder: &ColBuilder,
+) -> (Vec<AggKind>, Vec<Option<(i64, i64)>>) {
     let mut aggs = Vec::with_capacity(pending_aggs.len());
     let mut agg_bounds = Vec::with_capacity(pending_aggs.len());
     for (mut kind, col_ref) in pending_aggs {
@@ -1017,37 +1167,71 @@ fn try_fuse_aggregate(
             ),
             _ => None,
         };
-        resolve_agg_col_ref(&mut kind, col_ref, &builder);
+        resolve_agg_col_ref(&mut kind, col_ref, builder);
         aggs.push(kind);
         agg_bounds.push(bounds);
     }
+    (aggs, agg_bounds)
+}
 
-    // Verify exact output schema column count (and exact DataTypes in Partial mode).
-    let agg_out_col_count: usize = aggs.iter().map(|a| a.output_col_count(output_mode)).sum();
-    let expected_cols = orig_key_count + agg_out_col_count;
-    if expected_cols != outer.schema().fields().len() {
-        return None;
-    }
-    if output_mode == AggregateOutputMode::Partial {
-        let mut expected_types: Vec<DataType> = Vec::with_capacity(expected_cols);
-        for (_, f) in &key_cols {
-            expected_types.push(f.data_type().clone());
-        }
-        for agg in &aggs {
-            expected_types.extend(agg.partial_state_types());
-        }
-        let schema = outer.schema();
-        if !expected_types
-            .iter()
-            .zip(schema.fields())
-            .all(|(exp, actual)| exp == actual.data_type())
-        {
-            return None;
-        }
+/// Matches a 1-phase or 2-phase non-distinct `AggregateExec` (or standalone
+/// follower `Partial`) over a Vortex leaf.
+fn try_fuse_aggregate(
+    outer: &AggregateExec,
+    top_k: Option<TopKSpec>,
+    having_expr: Option<&Arc<dyn PhysicalExpr>>,
+    parent_requires_hash: bool,
+    unordered_limit: Option<usize>,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let (output_mode, bottom_agg, leaf) = resolve_aggregate_leaf(
+        outer,
+        top_k.as_ref(),
+        having_expr,
+        parent_requires_hash,
+        unordered_limit,
+    )?;
+
+    let group_exprs = bottom_agg.group_expr().expr();
+    let orig_key_count = group_exprs.len();
+    let mut composed_keys: Vec<(Arc<dyn PhysicalExpr>, &str)> = Vec::with_capacity(orig_key_count);
+    for (expr, name) in group_exprs {
+        composed_keys.push((compose_expr_onto_raw(expr, &leaf)?, name.as_str()));
     }
 
-    // `having_expr` was compiled against `outer.schema()` (`orig_key_count` keys);
-    // `HavingPredicate` indexes `0..aggs.len()`, which is invariant under key trimming.
+    let trim_plan = KeyTrimPlan::build(
+        &composed_keys,
+        &leaf.raw_schema,
+        output_mode,
+        top_k.as_ref(),
+    );
+    let mut builder = ColBuilder::new();
+    let (pending_keys, case_selects) = intern_kept_group_keys(
+        group_exprs,
+        &composed_keys,
+        &trim_plan.kept_orig_indices,
+        &leaf,
+        &mut builder,
+    )?;
+
+    let mut pending_aggs: Vec<(AggKind, Option<ColRef>)> =
+        Vec::with_capacity(bottom_agg.aggr_expr().len());
+    for aggr_expr in bottom_agg.aggr_expr() {
+        pending_aggs.push(match_aggr_expr(
+            aggr_expr,
+            &leaf,
+            &mut builder,
+            output_mode,
+        )?);
+    }
+
+    let key_cols: Vec<(usize, FieldRef)> = pending_keys
+        .into_iter()
+        .map(|(cr, f)| (builder.resolve(cr), f))
+        .collect();
+    let (aggs, agg_bounds) = resolve_pending_aggs(pending_aggs, &leaf, &builder);
+
+    let agg_out_col_count =
+        validate_aggregate_output_schema(outer, output_mode, orig_key_count, &key_cols, &aggs)?;
     let having = match having_expr {
         Some(pred) => extract_having_predicates(pred, orig_key_count, &aggs)?,
         None => Vec::new(),
@@ -1055,7 +1239,7 @@ fn try_fuse_aggregate(
     let mut layout = KeyLayout::choose_with_case(&key_cols, &case_selects);
     if unordered_limit.is_some()
         && (matches!(layout, KeyLayout::Empty | KeyLayout::RowBytes(_))
-            || has_trimmed_keys
+            || trim_plan.has_trimmed_keys()
             || !builder.computed_cols.is_empty()
             || (bottom_agg.aggr_expr().len() == 1
                 && is_count_star_aggr(&bottom_agg.aggr_expr()[0])))
@@ -1063,43 +1247,13 @@ fn try_fuse_aggregate(
         return None;
     }
 
-    // Remap `top_k` sort column indices from `outer.schema()` to the trimmed
-    // aggregate output schema when redundant dependent keys were removed.
-    let remapped_top_k = if has_trimmed_keys {
-        top_k.and_then(|mut spec| {
-            for sc in Arc::make_mut(&mut spec.sort_cols) {
-                if sc.output_col < orig_key_count {
-                    sc.output_col = orig_to_kept[sc.output_col]?;
-                } else {
-                    sc.output_col = key_cols.len() + (sc.output_col - orig_key_count);
-                }
-            }
-            Some(spec)
-        })
-    } else {
-        top_k
-    };
-    let effective_top_k = sanitize_top_k(&layout, remapped_top_k);
-
+    let effective_top_k = sanitize_top_k(&layout, trim_plan.remap_top_k(top_k));
     let output_partitions = match layout {
         KeyLayout::Empty => 1,
         _ => outer.properties().partitioning.partition_count().max(1),
     };
-
     let outer_schema = outer.schema();
-    let agg_output_schema: SchemaRef = if has_trimmed_keys {
-        let mut fields: Vec<FieldRef> = Vec::with_capacity(key_cols.len() + agg_out_col_count);
-        for &orig_idx in &kept_orig_indices {
-            fields.push(Arc::clone(&outer_schema.fields()[orig_idx]));
-        }
-        for agg_field in &outer_schema.fields()[orig_key_count..] {
-            fields.push(Arc::clone(agg_field));
-        }
-        Arc::new(Schema::new(fields))
-    } else {
-        Arc::clone(&outer_schema)
-    };
-
+    let agg_output_schema = trim_plan.aggregate_output_schema(&outer_schema, agg_out_col_count);
     let scatter_spec = ScatterSpec::build_with_inline(&aggs, &agg_bounds, &key_cols, &mut layout);
     let agg_exec: Arc<dyn ExecutionPlan> =
         Arc::new(VortexAggregateExec::from_spec(VortexAggregateSpec {
@@ -1118,54 +1272,54 @@ fn try_fuse_aggregate(
             output_schema: Arc::clone(&agg_output_schema),
         }));
 
-    if !has_trimmed_keys {
-        return Some(agg_exec);
-    }
+    trim_plan.wrap_reconstruction_projection(
+        agg_exec,
+        &outer_schema,
+        &agg_output_schema,
+        agg_out_col_count,
+    )
+}
 
-    // Reconstruct trimmed dependent integer-offset columns in a lightweight
-    // post-aggregate `ProjectionExec` so the output schema matches `outer_schema`
-    // bit-for-bit.
-    let mut proj_exprs: Vec<(Arc<dyn PhysicalExpr>, String)> =
-        Vec::with_capacity(outer_schema.fields().len());
-    for (orig_idx, plan) in key_plans.into_iter().enumerate() {
-        let out_name = outer_schema.field(orig_idx).name().clone();
-        match plan {
-            KeyPlan::Kept { kept_pos } => {
-                let col_name = agg_output_schema.field(kept_pos).name();
-                proj_exprs.push((Arc::new(Column::new(col_name, kept_pos)), out_name));
+/// Matches `MIN(expr)` or `MAX(expr)` for supported numeric or byte/string types.
+fn match_min_max_aggr(
+    name: &str,
+    arg: &Arc<dyn PhysicalExpr>,
+    leaf: &MatchedLeaf,
+    builder: &mut ColBuilder,
+) -> Option<(AggKind, Option<ColRef>)> {
+    let (col_ref, field) = builder.intern_expr(arg, leaf, None)?;
+    let dt = field.data_type().clone();
+    if is_str_or_bin_type(&dt) {
+        let kind = if name == "min" {
+            AggKind::MinBytes {
+                proj_col: 0,
+                data_type: dt,
             }
-            KeyPlan::Trimmed {
-                base_scan_idx,
-                base_orig_idx,
-                composed,
-            } => {
-                let base_kept_pos = orig_to_kept[base_orig_idx]?;
-                let base_col =
-                    Column::new(agg_output_schema.field(base_kept_pos).name(), base_kept_pos);
-                let rewritten = rewrite_dependent_offset_expr(&composed, base_scan_idx, &base_col)?;
-                proj_exprs.push((rewritten, out_name));
+        } else {
+            AggKind::MaxBytes {
+                proj_col: 0,
+                data_type: dt,
             }
-        }
+        };
+        Some((kind, Some(col_ref)))
+    } else if is_minmax_numeric_type(&dt) {
+        let kind = if name == "min" {
+            AggKind::Min {
+                proj_col: 0,
+                data_type: dt,
+                input_nullable: field.is_nullable(),
+            }
+        } else {
+            AggKind::Max {
+                proj_col: 0,
+                data_type: dt,
+                input_nullable: field.is_nullable(),
+            }
+        };
+        Some((kind, Some(col_ref)))
+    } else {
+        None
     }
-    for j in 0..agg_out_col_count {
-        let src_idx = key_cols.len() + j;
-        let out_name = outer_schema.field(orig_key_count + j).name().clone();
-        let src_name = agg_output_schema.field(src_idx).name();
-        proj_exprs.push((Arc::new(Column::new(src_name, src_idx)), out_name));
-    }
-
-    let proj = ProjectionExec::try_new(proj_exprs, agg_exec).ok()?;
-    let proj_schema = proj.schema();
-    if proj_schema.fields().len() != outer_schema.fields().len()
-        || !proj_schema
-            .fields()
-            .iter()
-            .zip(outer_schema.fields())
-            .all(|(got, exp)| got.data_type() == exp.data_type())
-    {
-        return None;
-    }
-    Some(Arc::new(proj))
 }
 
 /// Converts one DataFusion [`AggregateFunctionExpr`] into an orthogonal [`AggKind`]
@@ -1256,44 +1410,7 @@ fn match_aggr_expr(
                 Some(col_ref),
             ))
         }
-        "min" | "max" => {
-            if args.len() != 1 {
-                return None;
-            }
-            let (col_ref, field) = builder.intern_expr(&args[0], leaf, None)?;
-            let dt = field.data_type().clone();
-            if is_str_or_bin_type(&dt) {
-                let kind = if name == "min" {
-                    AggKind::MinBytes {
-                        proj_col: 0,
-                        data_type: dt,
-                    }
-                } else {
-                    AggKind::MaxBytes {
-                        proj_col: 0,
-                        data_type: dt,
-                    }
-                };
-                Some((kind, Some(col_ref)))
-            } else if is_minmax_numeric_type(&dt) {
-                let kind = if name == "min" {
-                    AggKind::Min {
-                        proj_col: 0,
-                        data_type: dt,
-                        input_nullable: field.is_nullable(),
-                    }
-                } else {
-                    AggKind::Max {
-                        proj_col: 0,
-                        data_type: dt,
-                        input_nullable: field.is_nullable(),
-                    }
-                };
-                Some((kind, Some(col_ref)))
-            } else {
-                None
-            }
-        }
+        "min" | "max" if args.len() == 1 => match_min_max_aggr(name, &args[0], leaf, builder),
         _ => None,
     }
 }
@@ -1885,6 +2002,70 @@ mod tests {
     }
 
     /// Proves Q35 redundant dependent integer-offset key trimming:
+    /// Verifies that `sql` fuses into a 2-column trimmed `VortexAggregateExec`
+    /// and matches DataFusion baseline bit-for-bit (or returns an error on both).
+    ///
+    /// # Panics
+    ///
+    /// Panics if planning fails, key trimming does not occur, or results diverge.
+    async fn assert_trimmed_offset_sql_parity(
+        ctx: &datafusion::prelude::SessionContext,
+        sql: &str,
+        require_projection: bool,
+        allow_matching_error: bool,
+    ) {
+        let baseline = ctx
+            .sql(sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = fuse_vortex_plans(
+            ctx.sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan"),
+        );
+        let plan_str = format!("{}", displayable(fused.as_ref()).indent(true));
+        let vortex_agg = find_vortex_agg(&fused).expect("offset query must fuse");
+        assert_eq!(
+            vortex_agg.schema().fields().len(),
+            2,
+            "trimmed VortexAggregateExec must emit only [client_ip, COUNT(*)], plan:\n{plan_str}"
+        );
+        if require_projection {
+            assert!(
+                plan_str.contains("ProjectionExec"),
+                "trimmed dependent keys must be reconstructed via ProjectionExec:\n{plan_str}"
+            );
+        }
+        let out_schema = baseline.schema();
+        assert_eq!(fused.schema().fields().len(), out_schema.fields().len());
+        for (got, exp) in fused.schema().fields().iter().zip(out_schema.fields()) {
+            assert_eq!(got.data_type(), exp.data_type());
+        }
+        let base_res = collect(Arc::clone(&baseline), ctx.task_ctx()).await;
+        let fused_res = collect(Arc::clone(&fused), ctx.task_ctx()).await;
+        match (base_res, fused_res) {
+            (Ok(base_b), Ok(fused_b)) => {
+                let base_cat = concat_batches(&out_schema, &base_b).expect("base concat");
+                let fused_cat = concat_batches(&fused.schema(), &fused_b).expect("fused concat");
+                assert_eq!(
+                    fused_cat.columns(),
+                    base_cat.columns(),
+                    "fused output must match DataFusion baseline bit-for-bit for: {sql}"
+                );
+            }
+            (Err(_), Err(_)) if allow_matching_error => {}
+            (base_r, fused_r) => {
+                panic!("outcome diverged for `{sql}`: baseline={base_r:?}, fused={fused_r:?}")
+            }
+        }
+    }
+
     /// `GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3` trims the
     /// physical [`VortexAggregateExec`] down to a 1-key group on `ClientIP`
     /// (`KeyLayout::FixedU32` with zero `computed_cols`), reconstructs the
@@ -1917,129 +2098,37 @@ mod tests {
         .expect("batch");
         let ctx = super::super::tests::setup_vortex_table(&[batch], 2, None).await;
 
-        // 1. Canonical Q35 shape (including NULLs, i32::MIN, i32::MAX) with Top-K.
-        let q35_sql = "SELECT client_ip, client_ip - 1, client_ip - 2, client_ip - 3, COUNT(*) AS c \
-                       FROM t \
-                       GROUP BY client_ip, client_ip - 1, client_ip - 2, client_ip - 3 \
-                       ORDER BY c DESC, client_ip ASC \
-                       LIMIT 10";
-        let baseline = ctx
-            .sql(q35_sql)
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let fused = fuse_vortex_plans(Arc::clone(&baseline));
-        let plan_str = format!("{}", displayable(fused.as_ref()).indent(true));
-
-        let vortex_agg = find_vortex_agg(&fused).expect("Q35 must fuse into VortexAggregateExec");
-        assert_eq!(
-            vortex_agg.schema().fields().len(),
-            2,
-            "trimmed VortexAggregateExec must emit only [client_ip, COUNT(*)], plan:\n{plan_str}"
-        );
-        assert!(
-            plan_str.contains("ProjectionExec"),
-            "trimmed dependent keys must be reconstructed via post-aggregate ProjectionExec:\n{plan_str}"
-        );
-
-        let base_batches = collect(Arc::clone(&baseline), ctx.task_ctx())
-            .await
-            .expect("baseline collect");
-        let fused_batches = collect(Arc::clone(&fused), ctx.task_ctx())
-            .await
-            .expect("fused collect");
-        let out_schema = baseline.schema();
-        assert_eq!(fused.schema().fields().len(), out_schema.fields().len());
-        for (got, exp) in fused.schema().fields().iter().zip(out_schema.fields()) {
-            assert_eq!(got.data_type(), exp.data_type());
-        }
-        let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
-        let fused_cat = concat_batches(&fused.schema(), &fused_batches).expect("fused concat");
-        assert_eq!(
-            fused_cat.columns(),
-            base_cat.columns(),
-            "Q35 fused output must match DataFusion baseline bit-for-bit"
-        );
-
-        // 2. Commutative `const + col` and `col + const` shapes also trim to 1 key.
-        let plus_sql = "SELECT client_ip, client_ip + 5, 7 + client_ip, COUNT(*) AS c \
-                        FROM t \
-                        GROUP BY client_ip, client_ip + 5, 7 + client_ip \
-                        ORDER BY c DESC, client_ip ASC";
-        let plus_base = ctx
-            .sql(plus_sql)
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let plus_fused = fuse_vortex_plans(Arc::clone(&plus_base));
-        let plus_agg = find_vortex_agg(&plus_fused).expect("plus query must fuse");
-        assert_eq!(
-            plus_agg.schema().fields().len(),
-            2,
-            "commutative + offset keys must trim to 1 key"
-        );
-        let plus_base_cat = concat_batches(
-            &plus_base.schema(),
-            &collect(plus_base, ctx.task_ctx()).await.expect("base"),
+        assert_trimmed_offset_sql_parity(
+            &ctx,
+            "SELECT client_ip, client_ip - 1, client_ip - 2, client_ip - 3, COUNT(*) AS c \
+             FROM t \
+             GROUP BY client_ip, client_ip - 1, client_ip - 2, client_ip - 3 \
+             ORDER BY c DESC, client_ip ASC \
+             LIMIT 10",
+            true,
+            false,
         )
-        .expect("concat");
-        let plus_fused_cat = concat_batches(
-            &plus_fused.schema(),
-            &collect(Arc::clone(&plus_fused), ctx.task_ctx())
-                .await
-                .expect("fused"),
+        .await;
+        assert_trimmed_offset_sql_parity(
+            &ctx,
+            "SELECT client_ip, client_ip + 5, 7 + client_ip, COUNT(*) AS c \
+             FROM t \
+             GROUP BY client_ip, client_ip + 5, 7 + client_ip \
+             ORDER BY c DESC, client_ip ASC",
+            false,
+            false,
         )
-        .expect("concat");
-        assert_eq!(plus_fused_cat.columns(), plus_base_cat.columns());
-
-        // 3. Same-width wrapping/overflow (`i32::MIN - CAST(1 AS INT)`) must
-        //    match DataFusion baseline bit-for-bit (both wrapping value or error).
-        let overflow_sql = "SELECT client_ip, client_ip - CAST(1 AS INT), COUNT(*) AS c \
-                            FROM t \
-                            GROUP BY client_ip, client_ip - CAST(1 AS INT) \
-                            ORDER BY client_ip ASC";
-        let ov_base = ctx
-            .sql(overflow_sql)
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let ov_fused = fuse_vortex_plans(
-            ctx.sql(overflow_sql)
-                .await
-                .expect("sql")
-                .create_physical_plan()
-                .await
-                .expect("plan"),
-        );
-        let ov_agg = find_vortex_agg(&ov_fused).expect("same-width offset must fuse");
-        assert_eq!(
-            ov_agg.schema().fields().len(),
-            2,
-            "same-width offset key must trim to 1 key"
-        );
-        let ov_base_res = collect(Arc::clone(&ov_base), ctx.task_ctx()).await;
-        let ov_fused_res = collect(Arc::clone(&ov_fused), ctx.task_ctx()).await;
-        match (ov_base_res, ov_fused_res) {
-            (Ok(base_b), Ok(fused_b)) => {
-                let base_cat = concat_batches(&ov_base.schema(), &base_b).expect("base concat");
-                let fused_cat = concat_batches(&ov_fused.schema(), &fused_b).expect("fused concat");
-                assert_eq!(
-                    fused_cat.columns(),
-                    base_cat.columns(),
-                    "same-width i32::MIN - 1 wrapping output must match DataFusion baseline bit-for-bit"
-                );
-            }
-            (Err(_), Err(_)) => {}
-            (base_r, fused_r) => panic!(
-                "same-width overflow outcome diverged: baseline={base_r:?}, fused={fused_r:?}"
-            ),
-        }
+        .await;
+        assert_trimmed_offset_sql_parity(
+            &ctx,
+            "SELECT client_ip, client_ip - CAST(1 AS INT), COUNT(*) AS c \
+             FROM t \
+             GROUP BY client_ip, client_ip - CAST(1 AS INT) \
+             ORDER BY client_ip ASC",
+            false,
+            true,
+        )
+        .await;
     }
 
     /// Verifies that `peel_same_family_str_cast` and `try_match_case_dict_key`

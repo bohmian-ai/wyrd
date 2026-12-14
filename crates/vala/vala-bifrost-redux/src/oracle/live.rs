@@ -1469,6 +1469,67 @@ mod tests {
     /// # Panics
     /// Panics when a fixture cannot be built, or pruning, snapshotting,
     /// dealing, or the encoded fragment differ from the above.
+    /// Builds four consecutive hourly live routes starting at `first_hour`
+    /// microseconds.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any hourly timestamp boundary cannot be constructed.
+    fn four_hourly_live_routes(first_hour: i64, hour_micros: i64) -> LiveTableRoutes {
+        let mut routes =
+            crate::oracle::exec::tests::one_live_route(wyrd_spec::DataTenantId::new_v7());
+        let template = routes.routes[0].clone();
+        routes.routes = (0..4)
+            .map(|n| LiveScribeRoute {
+                time_partition: TimePartitionWire::new(
+                    wyrd_spec::vala::api::TimeGranularityWire::Hour,
+                    DateTime::from_timestamp_micros(first_hour + n * hour_micros).expect("instant"),
+                )
+                .expect("hour boundary"),
+                ..template.clone()
+            })
+            .collect();
+        routes
+    }
+
+    /// Asserts that `resolved`'s fragment for `route` carries no
+    /// `ScalarSubquery` and includes the resolved literal `expected_micros`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fragment encoding/decoding fails or the encoded placeholder
+    /// payload mismatches.
+    fn assert_fragment_ships_resolved_micros(
+        resolved: &LiveScribeExec,
+        route: &LiveScribeRoute,
+        expected_micros: i64,
+    ) {
+        use datafusion_proto::protobuf::{PhysicalPlanNode, physical_plan_node::PhysicalPlanType};
+        use prost::Message as _;
+
+        let (fragment, _) = resolved.fragment(route, 0).expect("the fragment encodes");
+        let root = PhysicalPlanNode::decode(fragment.physical_plan_bytes.as_slice())
+            .expect("the fragment plan decodes");
+        let Some(PhysicalPlanType::Extension(extension)) = root.physical_plan_type else {
+            panic!("the fragment ships only its placeholder");
+        };
+        let encoded = format!(
+            "{:?}",
+            crate::oracle::codec::OraclePhysicalExtensionCodec::preflight_extension(
+                &extension.node
+            )
+            .expect("the placeholder payload decodes")
+        );
+        assert!(
+            !encoded.contains("ScalarSubquery"),
+            "no scalar subquery ships"
+        );
+        assert!(
+            encoded.contains(&expected_micros.to_string()),
+            "the resolved literal ships"
+        );
+    }
+
     #[test]
     fn scalar_subquery_resolves_per_execution_after_static_pruning() {
         use super::super::exec::tests::FIXTURE_TIME_COLUMN;
@@ -1482,29 +1543,14 @@ mod tests {
         use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
         use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
         use datafusion::scalar::ScalarValue;
-        use datafusion_proto::protobuf::{PhysicalPlanNode, physical_plan_node::PhysicalPlanType};
-        use prost::Message as _;
 
-        /// One hour in microseconds, the width of each route's partition.
         const HOUR_MICROS: i64 = 3_600_000_000;
         let first_hour = 1_787_493_600_000_000_i64;
         let zone: Option<Arc<str>> = Some("UTC".into());
         let hour = |n: i64| {
             ScalarValue::TimestampMicrosecond(Some(first_hour + n * HOUR_MICROS), zone.clone())
         };
-        let mut routes =
-            crate::oracle::exec::tests::one_live_route(wyrd_spec::DataTenantId::new_v7());
-        let template = routes.routes[0].clone();
-        routes.routes = (0..4)
-            .map(|n| LiveScribeRoute {
-                time_partition: TimePartitionWire::new(
-                    wyrd_spec::vala::api::TimeGranularityWire::Hour,
-                    DateTime::from_timestamp_micros(first_hour + n * HOUR_MICROS).expect("instant"),
-                )
-                .expect("hour boundary"),
-                ..template.clone()
-            })
-            .collect();
+        let routes = four_hourly_live_routes(first_hour, HOUR_MICROS);
         let all = routes.routes.clone();
         let time_type = DataType::Timestamp(TimeUnit::Microsecond, zone.clone());
         let schema: SchemaRef = Arc::new(Schema::new(vec![
@@ -1568,29 +1614,10 @@ mod tests {
                 dealt, expected,
                 "the scalar narrows routes, each dealt exactly once"
             );
-            let (fragment, _) = resolved
-                .fragment(&expected[0], 0)
-                .expect("the fragment encodes");
-            let root = PhysicalPlanNode::decode(fragment.physical_plan_bytes.as_slice())
-                .expect("the fragment plan decodes");
-            let Some(PhysicalPlanType::Extension(extension)) = root.physical_plan_type else {
-                panic!("the fragment ships only its placeholder");
-            };
-            let encoded = format!(
-                "{:?}",
-                crate::oracle::codec::OraclePhysicalExtensionCodec::preflight_extension(
-                    &extension.node
-                )
-                .expect("the placeholder payload decodes")
-            );
-            assert!(
-                !encoded.contains("ScalarSubquery"),
-                "no scalar subquery ships"
-            );
-            let micros = first_hour + value * HOUR_MICROS;
-            assert!(
-                encoded.contains(&micros.to_string()),
-                "the resolved literal ships"
+            assert_fragment_ships_resolved_micros(
+                &resolved,
+                &expected[0],
+                first_hour + value * HOUR_MICROS,
             );
         }
     }
@@ -1808,6 +1835,79 @@ mod tests {
     /// # Panics
     /// Panics when the trace capture does not install, pushdown fails, a
     /// selection keeps the wrong routes, or any warning is captured.
+    /// Plans the compound span observation predicate against `schema` for a
+    /// lower timestamp bound of `start_nanos`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if schema conversion or physical expression planning fails.
+    fn plan_observe_span_predicate(schema: &SchemaRef, start_nanos: i64) -> Arc<dyn PhysicalExpr> {
+        datafusion::prelude::SessionContext::new()
+            .create_physical_expr(
+                datafusion::prelude::col(FIXTURE_TIME_COLUMN)
+                    .gt_eq(datafusion::prelude::lit(
+                        datafusion::scalar::ScalarValue::TimestampNanosecond(
+                            Some(start_nanos),
+                            Some("UTC".into()),
+                        ),
+                    ))
+                    .and(
+                        datafusion::prelude::col("service_name")
+                            .eq(datafusion::prelude::lit("checkout")),
+                    )
+                    .and(datafusion::prelude::col("kind").eq(datafusion::prelude::lit(2_i32)))
+                    .and(
+                        datafusion::prelude::col("gen_ai_operation_name")
+                            .eq(datafusion::prelude::lit("chat")),
+                    ),
+                &datafusion::common::DFSchema::try_from(schema.as_ref().clone())
+                    .expect("span schema"),
+            )
+            .expect("observe predicate plans")
+    }
+
+    /// Runs `FilterPushdown` over a 4-partition [`LiveScribeExec`] and returns
+    /// `(kept_route_count, dealt_per_partition)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if pushdown or static route resolution fails.
+    fn push_and_deal_live_routes(
+        routes: &LiveTableRoutes,
+        schema: &SchemaRef,
+        predicate: Arc<dyn PhysicalExpr>,
+    ) -> (usize, Vec<usize>) {
+        let leaf = Arc::new(LiveScribeExec::new(
+            routes.clone(),
+            crate::catalog::TimeAxis::new(
+                FIXTURE_TIME_COLUMN,
+                crate::catalog::TimeGranularity::Hour,
+            ),
+            "f".repeat(64),
+            schema.fields().iter().map(|f| f.name().clone()).collect(),
+            Arc::clone(schema),
+            4,
+        ));
+        let plan = FilterPushdown::new()
+            .optimize(
+                Arc::new(FilterExec::try_new(predicate, leaf).expect("filter plans")),
+                &ConfigOptions::default(),
+            )
+            .expect("pushdown runs");
+        let live = plan
+            .downcast_ref::<LiveScribeExec>()
+            .expect("the exact filter moves into the live leaf");
+        let dealt = (0..4)
+            .map(|partition| {
+                live.resolved(partition)
+                    .expect("static predicate resolves")
+                    .1
+                    .len()
+            })
+            .collect();
+        (live.routes.routes.len(), dealt)
+    }
+
     #[test]
     fn empty_live_route_selections_do_not_warn() {
         let (_telemetry, traces) =
@@ -1825,75 +1925,18 @@ mod tests {
         ]));
         let routes = crate::oracle::exec::tests::one_live_route(wyrd_spec::DataTenantId::new_v7());
         let route_hour_nanos = 1_787_493_600_000_000_000_i64;
-        let observe = |start_nanos: i64| {
-            datafusion::prelude::SessionContext::new()
-                .create_physical_expr(
-                    datafusion::prelude::col(FIXTURE_TIME_COLUMN)
-                        .gt_eq(datafusion::prelude::lit(
-                            datafusion::scalar::ScalarValue::TimestampNanosecond(
-                                Some(start_nanos),
-                                Some("UTC".into()),
-                            ),
-                        ))
-                        .and(
-                            datafusion::prelude::col("service_name")
-                                .eq(datafusion::prelude::lit("checkout")),
-                        )
-                        .and(datafusion::prelude::col("kind").eq(datafusion::prelude::lit(2_i32)))
-                        .and(
-                            datafusion::prelude::col("gen_ai_operation_name")
-                                .eq(datafusion::prelude::lit("chat")),
-                        ),
-                    &datafusion::common::DFSchema::try_from(schema.as_ref().clone())
-                        .expect("span schema"),
-                )
-                .expect("observe predicate plans")
-        };
-        let pushed = |predicate: Arc<dyn PhysicalExpr>| {
-            let leaf = Arc::new(LiveScribeExec::new(
-                routes.clone(),
-                crate::catalog::TimeAxis::new(
-                    FIXTURE_TIME_COLUMN,
-                    crate::catalog::TimeGranularity::Hour,
-                ),
-                "f".repeat(64),
-                schema.fields().iter().map(|f| f.name().clone()).collect(),
-                Arc::clone(&schema),
-                4,
-            ));
-            let plan = FilterPushdown::new()
-                .optimize(
-                    Arc::new(FilterExec::try_new(predicate, leaf).expect("filter plans")),
-                    &ConfigOptions::default(),
-                )
-                .expect("pushdown runs");
-            plan.downcast_ref::<LiveScribeExec>()
-                .expect("the exact filter moves into the live leaf")
-                .clone()
-        };
-        let dealt = |live: &LiveScribeExec| {
-            (0..4)
-                .map(|partition| {
-                    live.resolved(partition)
-                        .expect("static predicate resolves")
-                        .1
-                        .len()
-                })
-                .collect::<Vec<_>>()
-        };
 
         // Planned outside the captured span: session setup logs enough to
         // exhaust a span's event budget before the selection runs.
-        let after_the_hour = observe(route_hour_nanos + 3_600_000_000_000);
-        let within_the_hour = observe(route_hour_nanos);
+        let after_the_hour =
+            plan_observe_span_predicate(&schema, route_hour_nanos + 3_600_000_000_000);
+        let within_the_hour = plan_observe_span_predicate(&schema, route_hour_nanos);
         let checkpoint = traces.checkpoint();
         let (after_the_hour, within_the_hour) =
             tracing::info_span!("empty_live_routes").in_scope(|| {
-                let after_the_hour = pushed(after_the_hour);
-                let within_the_hour = pushed(within_the_hour);
                 (
-                    (after_the_hour.routes.routes.len(), dealt(&after_the_hour)),
-                    (within_the_hour.routes.routes.len(), dealt(&within_the_hour)),
+                    push_and_deal_live_routes(&routes, &schema, after_the_hour),
+                    push_and_deal_live_routes(&routes, &schema, within_the_hour),
                 )
             });
         let events = traces
@@ -2216,6 +2259,67 @@ mod tests {
     /// # Panics
     /// Panics when a fixture frame cannot be built, a valid frame is refused,
     /// a refused frame is accepted, or the collected evidence differs.
+    /// Encodes one schema + batch wire stream against `live` and returns the
+    /// live decoder along with its signed physical footer frame.
+    ///
+    /// # Panics
+    ///
+    /// Panics if test frame encoding or validation fails.
+    fn encode_live_attempt_with_footer(
+        live: &LiveScribeExec,
+        schema: &SchemaRef,
+        batch: &RecordBatch,
+        expected_fingerprint: &str,
+        signed: &str,
+        stats: WorkerScanStats,
+    ) -> (LiveFrameDecoder, WorkerAttemptFrame) {
+        let mut encoder = super::super::dispatcher::AttemptEncoder::default();
+        let mut decoder = LiveFrameDecoder::new(
+            expected_fingerprint.to_owned(),
+            Arc::clone(live.scan_metrics()),
+        );
+        for frame in [
+            encoder.start(Arc::clone(schema)).expect("schema frame"),
+            encoder.encode(batch).expect("batch frame").1,
+        ] {
+            decoder
+                .accept(LiveFrame::Wire(frame))
+                .expect("data frame validates");
+        }
+        let footer = encoder.finish_physical(signed, stats).expect("footer");
+        (decoder, footer)
+    }
+
+    /// Builds a single-partition [`LiveScribeExec`] over `schema` with no
+    /// routes for scan-completion accounting tests.
+    fn empty_completion_live_leaf(
+        binding: &TenantTableBinding,
+        schema: &SchemaRef,
+    ) -> LiveScribeExec {
+        LiveScribeExec::new(
+            LiveTableRoutes {
+                captures: LiveCaptures::none_for_test(binding.clone()),
+                binding: binding.clone(),
+                routes: Vec::new(),
+            },
+            crate::catalog::TimeAxis::new(
+                crate::oracle::exec::tests::FIXTURE_TIME_COLUMN,
+                crate::catalog::TimeGranularity::Hour,
+            ),
+            "f".repeat(64),
+            vec!["v".to_owned()],
+            Arc::clone(schema),
+            1,
+        )
+    }
+
+    /// Collects finalized `(physical_bytes_scanned, files_scanned)` from `live`.
+    fn finalized_live_scan_totals(live: &LiveScribeExec) -> (Option<u64>, u64) {
+        let mut stats = crate::oracle::exec::OracleQueryScanStats::from_plan(live);
+        stats.finalize();
+        (stats.physical_bytes_scanned, stats.files_scanned)
+    }
+
     #[test]
     fn variant_source_completion_counts_only_accepted_work() {
         let fingerprint = "a".repeat(64);
@@ -2230,52 +2334,22 @@ mod tests {
             namespace: "bifrost".to_owned(),
             table: "events".to_owned(),
         };
-        let leaf = || {
-            LiveScribeExec::new(
-                LiveTableRoutes {
-                    captures: LiveCaptures::none_for_test(binding.clone()),
-                    binding: binding.clone(),
-                    routes: Vec::new(),
-                },
-                crate::catalog::TimeAxis::new(
-                    crate::oracle::exec::tests::FIXTURE_TIME_COLUMN,
-                    crate::catalog::TimeGranularity::Hour,
-                ),
-                "f".repeat(64),
-                vec!["v".to_owned()],
-                Arc::clone(&schema),
-                1,
-            )
-        };
         let staged = |bytes| WorkerScanStats {
             bytes_scanned: Some(bytes),
             files_scanned: 1,
             partitions_scanned: 1,
             ..WorkerScanStats::default()
         };
-        let collected = |live: &LiveScribeExec| {
-            let mut stats = crate::oracle::exec::OracleQueryScanStats::from_plan(live);
-            stats.finalize();
-            (stats.physical_bytes_scanned, stats.files_scanned)
-        };
-        let remote = |live: &LiveScribeExec, signed: &str, stats| {
-            let mut encoder = super::super::dispatcher::AttemptEncoder::default();
-            let mut decoder =
-                LiveFrameDecoder::new(fingerprint.clone(), Arc::clone(live.scan_metrics()));
-            for frame in [
-                encoder.start(Arc::clone(&schema)).expect("schema frame"),
-                encoder.encode(&batch).expect("batch frame").1,
-            ] {
-                decoder
-                    .accept(LiveFrame::Wire(frame))
-                    .expect("data frame validates");
-            }
-            let footer = encoder.finish_physical(signed, stats).expect("footer");
-            (decoder, footer)
-        };
 
-        let live = leaf();
-        let (mut accepted, footer) = remote(&live, &fingerprint, staged(4096));
+        let live = empty_completion_live_leaf(&binding, &schema);
+        let (mut accepted, footer) = encode_live_attempt_with_footer(
+            &live,
+            &schema,
+            &batch,
+            &fingerprint,
+            &fingerprint,
+            staged(4096),
+        );
         accepted
             .accept(LiveFrame::Wire(footer.clone()))
             .expect("the signed footer validates");
@@ -2284,28 +2358,53 @@ mod tests {
             Err(LiveFrameError::AfterFooter),
             "a stale repeat of the accepted footer is refused"
         );
-        let (mut refused, footer) = remote(&live, &"b".repeat(64), staged(8192));
+        let (mut refused, footer) = encode_live_attempt_with_footer(
+            &live,
+            &schema,
+            &batch,
+            &fingerprint,
+            &"b".repeat(64),
+            staged(8192),
+        );
         assert_eq!(
             refused.accept(LiveFrame::Wire(footer)),
             Err(LiveFrameError::Footer),
             "a footer signed for another fragment is refused"
         );
-        let (cancelled, _) = remote(&live, &fingerprint, staged(16384));
+        let (cancelled, _) = encode_live_attempt_with_footer(
+            &live,
+            &schema,
+            &batch,
+            &fingerprint,
+            &fingerprint,
+            staged(16384),
+        );
         drop(cancelled);
         assert_eq!(
-            collected(&live),
+            finalized_live_scan_totals(&live),
             (Some(4096), 1),
             "only the accepted completion contributes, once"
         );
 
-        let zero = leaf();
-        let (mut decoder, footer) = remote(&zero, &fingerprint, staged(0));
+        let zero = empty_completion_live_leaf(&binding, &schema);
+        let (mut decoder, footer) = encode_live_attempt_with_footer(
+            &zero,
+            &schema,
+            &batch,
+            &fingerprint,
+            &fingerprint,
+            staged(0),
+        );
         decoder
             .accept(LiveFrame::Wire(footer))
             .expect("the zero-byte footer validates");
-        assert_eq!(collected(&zero), (Some(0), 1), "a known zero stays zero");
+        assert_eq!(
+            finalized_live_scan_totals(&zero),
+            (Some(0), 1),
+            "a known zero stays zero"
+        );
 
-        let memtable = leaf();
+        let memtable = empty_completion_live_leaf(&binding, &schema);
         let mut decoder =
             LiveFrameDecoder::new(fingerprint.clone(), Arc::clone(memtable.scan_metrics()));
         let mut tally = NativeOutputTally::default();
@@ -2314,10 +2413,10 @@ mod tests {
             .accept(LiveFrame::Batch(batch.clone()))
             .expect("in-process batch validates");
         decoder
-            .accept(tally.complete(fingerprint.clone(), WorkerScanStats::default()))
+            .accept(tally.complete(fingerprint, WorkerScanStats::default()))
             .expect("in-process completion validates");
         assert_eq!(
-            collected(&memtable),
+            finalized_live_scan_totals(&memtable),
             (None, 0),
             "decoded Arrow bytes are not file IO"
         );

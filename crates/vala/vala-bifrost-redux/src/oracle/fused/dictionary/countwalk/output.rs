@@ -4,9 +4,9 @@ use super::{
     DerivedFpRep, DictGroupAccumulator, DictGroupAggKind, DictHavingCountFloor, DictRegistry,
     DictTopKSpec, DictValuesSlice, DictWorkDiagnosticCounts, EmitBatchOpts, Float64Builder,
     FusedReservation, GroupKey, GroupKeyTable, Int32Builder, Int64Builder, LEN_MINMAX_EMPTY,
-    LargeBinaryBuilder, LargeStringArray, LengthSumCount, NullBufferBuilder, OffsetBuffer,
-    Ordering, PrefixDelimPattern, RecordBatch, SchemaRef, StringArena, StringArray,
-    StringViewBuilder, UInt32Builder, UInt64Builder, extract_prefix_delim_bytes,
+    LargeBinaryBuilder, LengthSumCount, NullBufferBuilder, OffsetBuffer, Ordering,
+    PrefixDelimPattern, RecordBatch, SchemaRef, StringArena, StringViewBuilder, UInt32Builder,
+    UInt64Builder, extract_prefix_delim_bytes,
 };
 
 use num_traits::ToPrimitive as _;
@@ -59,11 +59,8 @@ impl DictGroupAccumulator {
         heap_buf.try_reserve_exact(heap_cap).map_err(|e| {
             DataFusionError::ResourcesExhausted(format!("DictTopK heap allocation failed: {e}"))
         })?;
-        let mut heap: Vec<TopKHeapEntry<'_>> = heap_buf;
-        let mut threshold_count: u64 = 0;
+        let mut selector = TopKHeapSelector::new(heap_buf, limit, key_descending, key_nulls_first);
 
-        let mut left_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch> = None;
-        let mut right_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch> = None;
         for (part_idx, part) in parts.iter().enumerate() {
             let count_lane = match part.agg_slots.get(spec.count_agg_idx) {
                 Some(AggLaneSlot::Count(lane_idx)) => &part.count_lanes[*lane_idx],
@@ -83,66 +80,82 @@ impl DictGroupAccumulator {
                 {
                     continue;
                 }
-                if heap.len() == limit && count < threshold_count {
-                    continue;
-                }
-                let key_ref = if let Some(ref dfp) = part.derived_fp_keys {
-                    TopKKeyRef::DerivedFp {
-                        rep: dfp.reps[group_idx],
-                        pattern: dfp.pattern,
-                        owned_arena: &dfp.owned_arena,
-                        registry: &part.registry,
-                    }
-                } else {
-                    TopKKeyRef::Standard {
-                        key: part.keys.keys()[group_idx],
-                        arena: part.keys.arena(),
-                        registry: &part.registry,
-                    }
-                };
-                let cand = TopKHeapEntry {
-                    count,
-                    part_idx,
-                    group_idx,
-                    key_ref,
-                    key_descending,
-                    key_nulls_first,
-                };
-                if heap.len() < limit {
-                    try_top_k_heap_push(&mut heap, cand, &mut left_scratch, &mut right_scratch)?;
-                    if heap.len() == limit
-                        && let Some(worst) = heap.first()
-                    {
-                        threshold_count = worst.count;
-                    }
-                } else if let Some(worst) = heap.first()
-                    && cand.try_is_better_than(worst, &mut left_scratch, &mut right_scratch)?
-                {
-                    try_top_k_heap_replace_root(
-                        &mut heap,
-                        cand,
-                        &mut left_scratch,
-                        &mut right_scratch,
-                    )?;
-                    if let Some(new_worst) = heap.first() {
-                        threshold_count = new_worst.count;
-                    }
-                }
+                selector.consider(part_idx, part, group_idx, count)?;
             }
         }
 
-        // In-place heapsort over the max-heap (worst at root) yields exact
-        // best-first order while propagating any lazy key-decode error.
-        for end in (1..heap.len()).rev() {
-            heap.swap(0, end);
-            try_top_k_heap_sift_down(&mut heap[..end], 0, &mut left_scratch, &mut right_scratch)?;
-        }
-        let out: Vec<(usize, usize)> = heap
-            .into_iter()
-            .map(|e| (e.part_idx, e.group_idx))
-            .collect();
+        let out = selector.into_sorted_winners()?;
         drop(heap_res);
         Ok(out)
+    }
+
+    /// Computes Arrow heap bytes required to materialize the group key column
+    /// for `rows` from `parts`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if resolving any surviving derived
+    /// dictionary representative fails.
+    fn estimate_emit_key_bytes<I>(
+        parts: &[Self],
+        rows: I,
+        key_output_type: &DataType,
+    ) -> DataFusionResult<usize>
+    where
+        I: ExactSizeIterator<Item = (usize, usize)>,
+    {
+        let num_rows = rows.len();
+        let is_var_bytes_key = matches!(
+            key_output_type,
+            DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+        );
+        if !is_var_bytes_key {
+            return Ok(num_rows
+                .saturating_mul(8)
+                .saturating_add(num_rows.div_ceil(8))
+                .saturating_add(128));
+        }
+
+        let mut payload = 0_usize;
+        let mut fp_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch> = None;
+        for (p_idx, g_idx) in rows {
+            let part = &parts[p_idx];
+            let row_len = if let Some(ref dfp) = part.derived_fp_keys {
+                match dfp.reps[g_idx] {
+                    DerivedFpRep::Null => 0,
+                    DerivedFpRep::Owned { len, .. } => len as usize,
+                    DerivedFpRep::DictCode {
+                        slot,
+                        code: rep_code,
+                    } => match part.registry.get(slot) {
+                        DictValuesSlice::FrontCodedFingerprints(fp_entry) => {
+                            let scratch =
+                                fp_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
+                            fp_entry.with_resolved_entry_bytes(rep_code, scratch, |opt| {
+                                opt.map_or(0, |b| {
+                                    extract_prefix_delim_bytes(b, dfp.pattern, true).0.len()
+                                })
+                            })?
+                        }
+                        other => other.get_opt_bytes(rep_code)?.map_or(0, |b| {
+                            extract_prefix_delim_bytes(b, dfp.pattern, true).0.len()
+                        }),
+                    },
+                }
+            } else {
+                part.keys.keys()[g_idx].str_bytes_len(&part.registry)
+            };
+            payload = payload.saturating_add(row_len);
+        }
+        Ok(payload
+            .saturating_add(num_rows.saturating_mul(16))
+            .saturating_add(num_rows.div_ceil(8))
+            .saturating_add(256))
     }
 
     /// Computes Arrow heap bytes required to materialize `rows` from `parts`
@@ -167,57 +180,7 @@ impl DictGroupAccumulator {
         if num_rows == 0 || parts.is_empty() {
             return Ok(0);
         }
-        let is_var_bytes_key = matches!(
-            key_output_type,
-            DataType::Utf8
-                | DataType::LargeUtf8
-                | DataType::Utf8View
-                | DataType::Binary
-                | DataType::LargeBinary
-                | DataType::BinaryView
-        );
-        let key_bytes = if is_var_bytes_key {
-            let mut payload = 0_usize;
-            let mut fp_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch> = None;
-            for (p_idx, g_idx) in rows.clone() {
-                let part = &parts[p_idx];
-                let row_len = if let Some(ref dfp) = part.derived_fp_keys {
-                    match dfp.reps[g_idx] {
-                        DerivedFpRep::Null => 0,
-                        DerivedFpRep::Owned { len, .. } => len as usize,
-                        DerivedFpRep::DictCode {
-                            slot,
-                            code: rep_code,
-                        } => match part.registry.get(slot) {
-                            DictValuesSlice::FrontCodedFingerprints(fp_entry) => {
-                                let scratch =
-                                    fp_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
-                                fp_entry.with_resolved_entry_bytes(rep_code, scratch, |opt| {
-                                    opt.map_or(0, |b| {
-                                        extract_prefix_delim_bytes(b, dfp.pattern, true).0.len()
-                                    })
-                                })?
-                            }
-                            other => other.get_opt_bytes(rep_code)?.map_or(0, |b| {
-                                extract_prefix_delim_bytes(b, dfp.pattern, true).0.len()
-                            }),
-                        },
-                    }
-                } else {
-                    part.keys.keys()[g_idx].str_bytes_len(&part.registry)
-                };
-                payload = payload.saturating_add(row_len);
-            }
-            payload
-                .saturating_add(num_rows.saturating_mul(16))
-                .saturating_add(num_rows.div_ceil(8))
-                .saturating_add(256)
-        } else {
-            num_rows
-                .saturating_mul(8)
-                .saturating_add(num_rows.div_ceil(8))
-                .saturating_add(128)
-        };
+        let key_bytes = Self::estimate_emit_key_bytes(parts, rows.clone(), key_output_type)?;
 
         let mut agg_bytes = 0_usize;
         let aggs = &parts[0].aggs;
@@ -278,59 +241,68 @@ impl DictGroupAccumulator {
         Ok(key_bytes.saturating_add(agg_bytes))
     }
 
-    /// Emits `rows` (an ordered sequence of `(part_idx, group_idx)` pairs into
-    /// `parts`) as one Arrow [`RecordBatch`] matching `output_schema`,
-    /// materializing deferred `MIN`/`MAX` dictionary locators once per emitted
-    /// group.
-    ///
-    /// When `output_res` is `Some((res, base_bytes))`, pre-admits the estimated
-    /// batch size BEFORE allocating Arrow columns and reconciles `res` to
-    /// `base_bytes + batch.get_array_memory_size()` afterward.
+    /// Appends the `AVG(length(col))` column(s) for `lane_idx` to `columns` in
+    /// either partial `(count, sum)` or final `Float64` mode.
+    fn append_avg_length_columns<I>(
+        parts: &[Self],
+        rows: I,
+        lane_idx: usize,
+        output_mode: AggregateOutputMode,
+        columns: &mut Vec<ArrayRef>,
+    ) where
+        I: ExactSizeIterator<Item = (usize, usize)>,
+    {
+        let num_rows = rows.len();
+        if output_mode.is_partial() {
+            let mut count_builder = UInt64Builder::with_capacity(num_rows);
+            let mut sum_builder = Float64Builder::with_capacity(num_rows);
+            for (p_idx, g_idx) in rows {
+                let st = parts[p_idx].len_sum_lanes[lane_idx][g_idx];
+                if st.count == 0 {
+                    count_builder.append_null();
+                    sum_builder.append_null();
+                } else {
+                    count_builder.append_value(st.count);
+                    sum_builder.append_option(st.sum.to_f64());
+                }
+            }
+            columns.push(Arc::new(count_builder.finish()));
+            columns.push(Arc::new(sum_builder.finish()));
+        } else {
+            let mut avg_builder = Float64Builder::with_capacity(num_rows);
+            for (p_idx, g_idx) in rows {
+                let st = parts[p_idx].len_sum_lanes[lane_idx][g_idx];
+                let val = (st.count > 0)
+                    .then(|| {
+                        let s = st.sum.to_f64()?;
+                        let c = st.count.to_f64()?;
+                        Some(s / c)
+                    })
+                    .flatten();
+                avg_builder.append_option(val);
+            }
+            columns.push(Arc::new(avg_builder.finish()));
+        }
+    }
+
+    /// Appends all aggregate output columns for `rows` into `columns`,
+    /// returning the total deferred extremum materialization count.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] if memory pre-admission fails, UTF-8
-    /// validation fails, state types mismatch, or `RecordBatch::try_new` fails.
-    fn emit_rows_from_partitions<I>(
+    /// Returns [`DataFusionError`] if extremum UTF-8 validation fails, length
+    /// sums overflow, or aggregate lane layouts disagree.
+    fn append_aggregate_columns<I>(
         parts: &[Self],
         rows: I,
-        output_schema: &SchemaRef,
-        key_output_type: &DataType,
         output_mode: AggregateOutputMode,
-        work_diag: Option<&DictWorkDiagnosticCounts>,
-        output_res: Option<(&mut FusedReservation, usize)>,
-    ) -> DataFusionResult<RecordBatch>
+        columns: &mut Vec<ArrayRef>,
+    ) -> DataFusionResult<usize>
     where
         I: ExactSizeIterator<Item = (usize, usize)> + Clone,
     {
         let num_rows = rows.len();
-        if num_rows == 0 {
-            return Ok(RecordBatch::new_empty(Arc::clone(output_schema)));
-        }
-        let mut output_res = output_res;
-        if let Some((ref mut res, base_bytes)) = output_res {
-            let est_bytes =
-                Self::estimate_emit_rows_bytes(parts, rows.clone(), key_output_type, output_mode)?;
-            res.sync_exact(base_bytes.saturating_add(est_bytes))?;
-        }
         let aggs = &parts[0].aggs;
-        let mut columns: Vec<ArrayRef> = Vec::with_capacity(output_schema.fields().len());
-        if parts.iter().any(|p| p.derived_fp_keys.is_some()) {
-            columns.push(Self::emit_derived_fp_key_column(
-                parts,
-                rows.clone(),
-                key_output_type,
-            )?);
-        } else {
-            columns.push(GroupKeyTable::emit_arrow_column_from_pairs(
-                key_output_type,
-                rows.clone().map(|(p_idx, g_idx)| {
-                    let part = &parts[p_idx];
-                    (&part.keys.keys()[g_idx], part.keys.arena(), &part.registry)
-                }),
-            )?);
-        }
-
         let mut deferred_mat_count = 0_usize;
         for (agg_idx, kind) in aggs.iter().enumerate() {
             match (parts[0].agg_slots[agg_idx], kind) {
@@ -361,36 +333,13 @@ impl DictGroupAccumulator {
                     columns.push(col);
                 }
                 (AggLaneSlot::LenSum(lane_idx), DictGroupAggKind::AvgLengthSameCol { .. }) => {
-                    if output_mode.is_partial() {
-                        let mut count_builder = UInt64Builder::with_capacity(num_rows);
-                        let mut sum_builder = Float64Builder::with_capacity(num_rows);
-                        for (p_idx, g_idx) in rows.clone() {
-                            let st = parts[p_idx].len_sum_lanes[lane_idx][g_idx];
-                            if st.count == 0 {
-                                count_builder.append_null();
-                                sum_builder.append_null();
-                            } else {
-                                count_builder.append_value(st.count);
-                                sum_builder.append_option(st.sum.to_f64());
-                            }
-                        }
-                        columns.push(Arc::new(count_builder.finish()));
-                        columns.push(Arc::new(sum_builder.finish()));
-                    } else {
-                        let mut avg_builder = Float64Builder::with_capacity(num_rows);
-                        for (p_idx, g_idx) in rows.clone() {
-                            let st = parts[p_idx].len_sum_lanes[lane_idx][g_idx];
-                            let val = (st.count > 0)
-                                .then(|| {
-                                    let s = st.sum.to_f64()?;
-                                    let c = st.count.to_f64()?;
-                                    Some(s / c)
-                                })
-                                .flatten();
-                            avg_builder.append_option(val);
-                        }
-                        columns.push(Arc::new(avg_builder.finish()));
-                    }
+                    Self::append_avg_length_columns(
+                        parts,
+                        rows.clone(),
+                        lane_idx,
+                        output_mode,
+                        columns,
+                    );
                 }
                 (
                     AggLaneSlot::LenSum(lane_idx),
@@ -420,6 +369,62 @@ impl DictGroupAccumulator {
                 }
             }
         }
+        Ok(deferred_mat_count)
+    }
+
+    /// Emits `rows` (an ordered sequence of `(part_idx, group_idx)` pairs into
+    /// `parts`) as one Arrow [`RecordBatch`] matching `output_schema`,
+    /// materializing deferred `MIN`/`MAX` dictionary locators once per emitted
+    /// group.
+    ///
+    /// When `output_res` is `Some((res, base_bytes))`, pre-admits the estimated
+    /// batch size BEFORE allocating Arrow columns and reconciles `res` to
+    /// `base_bytes + batch.get_array_memory_size()` afterward.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if memory pre-admission fails, UTF-8
+    /// validation fails, state types mismatch, or `RecordBatch::try_new` fails.
+    fn emit_rows_from_partitions<I>(
+        parts: &[Self],
+        rows: I,
+        output_schema: &SchemaRef,
+        key_output_type: &DataType,
+        output_mode: AggregateOutputMode,
+        work_diag: Option<&DictWorkDiagnosticCounts>,
+        output_res: Option<(&mut FusedReservation, usize)>,
+    ) -> DataFusionResult<RecordBatch>
+    where
+        I: ExactSizeIterator<Item = (usize, usize)> + Clone,
+    {
+        if rows.len() == 0 {
+            return Ok(RecordBatch::new_empty(Arc::clone(output_schema)));
+        }
+        let mut output_res = output_res;
+        if let Some((ref mut res, base_bytes)) = output_res {
+            let est_bytes =
+                Self::estimate_emit_rows_bytes(parts, rows.clone(), key_output_type, output_mode)?;
+            res.sync_exact(base_bytes.saturating_add(est_bytes))?;
+        }
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(output_schema.fields().len());
+        if parts.iter().any(|p| p.derived_fp_keys.is_some()) {
+            columns.push(Self::emit_derived_fp_key_column(
+                parts,
+                rows.clone(),
+                key_output_type,
+            )?);
+        } else {
+            columns.push(GroupKeyTable::emit_arrow_column_from_pairs(
+                key_output_type,
+                rows.clone().map(|(p_idx, g_idx)| {
+                    let part = &parts[p_idx];
+                    (&part.keys.keys()[g_idx], part.keys.arena(), &part.registry)
+                }),
+            )?);
+        }
+
+        let deferred_mat_count =
+            Self::append_aggregate_columns(parts, rows, output_mode, &mut columns)?;
 
         if let Some(diag) = work_diag
             && deferred_mat_count > 0
@@ -492,6 +497,10 @@ impl DictGroupAccumulator {
         if num_groups == 0 {
             return Ok(RecordBatch::new_empty(Arc::clone(opts.output_schema)));
         }
+        #[cfg(any(test, feature = "test-support"))]
+        crate::oracle::vortex_engine::german_str::record_aggregate_render(
+            !self.registry.is_empty() || self.derived_fp_keys.is_some() || self.keys.len() > 0,
+        );
 
         let single = std::slice::from_ref(self);
         let active_floor = if opts.output_mode == AggregateOutputMode::Partial {
@@ -614,6 +623,12 @@ impl DictGroupAccumulator {
         }
         let winners =
             Self::select_top_k_from_partitions(parts, spec, opts.having_count_floor, pool)?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::oracle::vortex_engine::german_str::record_aggregate_render(
+            parts
+                .iter()
+                .any(|p| !p.registry.is_empty() || p.derived_fp_keys.is_some() || p.keys.len() > 0),
+        );
         Self::emit_rows_from_partitions(
             parts,
             winners.iter().copied(),
@@ -667,6 +682,100 @@ impl DictGroupAccumulator {
             )
     }
 
+    /// Resolves one derived `Fp128` group key into owned bytes (or `None` for
+    /// SQL `NULL`), reusing `fp_scratch` across front-coded dictionary lookups.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] if `part` lacks `derived_fp_keys`
+    /// or propagates dictionary resolution errors.
+    fn resolve_derived_key_bytes(
+        part: &Self,
+        g_idx: usize,
+        fp_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    ) -> DataFusionResult<Option<Vec<u8>>> {
+        let Some(ref dfp) = part.derived_fp_keys else {
+            return Err(DataFusionError::Internal(
+                "mixed derived_fp_keys and generic keys in emit_derived_fp_key_column".to_owned(),
+            ));
+        };
+        let (dict_slot, rep_code) = match dfp.reps[g_idx] {
+            DerivedFpRep::Null => return Ok(None),
+            DerivedFpRep::Owned { offset, len } => {
+                return Ok(Some(dfp.owned_slice(offset, len).to_vec()));
+            }
+            DerivedFpRep::DictCode { slot, code } => (slot, code),
+        };
+        let slice = part.registry.get(dict_slot);
+        if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = slice {
+            let scratch = fp_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
+            fp_entry.with_resolved_entry_bytes(rep_code, scratch, |opt| {
+                opt.map(|bytes| {
+                    let (derived, _) = extract_prefix_delim_bytes(bytes, dfp.pattern, true);
+                    derived.to_vec()
+                })
+            })
+        } else {
+            let Some(orig) = slice.get_opt_bytes(rep_code)? else {
+                return Ok(None);
+            };
+            let (derived, _) = extract_prefix_delim_bytes(orig, dfp.pattern, true);
+            Ok(Some(derived.to_vec()))
+        }
+    }
+
+    /// Appends resolved UTF-8 derived keys for `rows` via `append_opt`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on invalid UTF-8 or propagates
+    /// dictionary resolution errors.
+    fn for_each_derived_utf8<I>(
+        parts: &[Self],
+        rows: I,
+        mut append_opt: impl FnMut(Option<&str>),
+    ) -> DataFusionResult<()>
+    where
+        I: Iterator<Item = (usize, usize)>,
+    {
+        let mut fp_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch> = None;
+        for (p_idx, g_idx) in rows {
+            match Self::resolve_derived_key_bytes(&parts[p_idx], g_idx, &mut fp_scratch)? {
+                Some(bytes) => {
+                    let s = std::str::from_utf8(&bytes).map_err(|e| {
+                        DataFusionError::Execution(format!("invalid UTF-8 derived key: {e}"))
+                    })?;
+                    append_opt(Some(s));
+                }
+                None => append_opt(None),
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends resolved binary derived keys for `rows` via `append_opt`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates dictionary resolution errors.
+    fn for_each_derived_bytes<I>(
+        parts: &[Self],
+        rows: I,
+        mut append_opt: impl FnMut(Option<&[u8]>),
+    ) -> DataFusionResult<()>
+    where
+        I: Iterator<Item = (usize, usize)>,
+    {
+        let mut fp_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch> = None;
+        for (p_idx, g_idx) in rows {
+            match Self::resolve_derived_key_bytes(&parts[p_idx], g_idx, &mut fp_scratch)? {
+                Some(bytes) => append_opt(Some(&bytes)),
+                None => append_opt(None),
+            }
+        }
+        Ok(())
+    }
+
     /// Lazily renders derived group keys for surviving `(part_idx, group_idx)`
     /// rows from each group's `(dict_slot, rep_code)` provenance without having
     /// copied derived keys into a string arena during interning.
@@ -689,123 +798,37 @@ impl DictGroupAccumulator {
         };
 
         let num_rows = rows.len();
-        let mut fp_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch> = None;
-        let mut resolve_derived =
-            |p_idx: usize, g_idx: usize| -> DataFusionResult<Option<Vec<u8>>> {
-                let part = &parts[p_idx];
-                let Some(ref dfp) = part.derived_fp_keys else {
-                    return Err(DataFusionError::Internal(
-                        "mixed derived_fp_keys and generic keys in emit_derived_fp_key_column"
-                            .to_owned(),
-                    ));
-                };
-                let (dict_slot, rep_code) = match dfp.reps[g_idx] {
-                    DerivedFpRep::Null => return Ok(None),
-                    DerivedFpRep::Owned { offset, len } => {
-                        return Ok(Some(dfp.owned_slice(offset, len).to_vec()));
-                    }
-                    DerivedFpRep::DictCode { slot, code } => (slot, code),
-                };
-                let slice = part.registry.get(dict_slot);
-                if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = slice {
-                    let scratch = fp_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
-                    fp_entry.with_resolved_entry_bytes(rep_code, scratch, |opt| {
-                        opt.map(|bytes| {
-                            let (derived, _) = extract_prefix_delim_bytes(bytes, dfp.pattern, true);
-                            derived.to_vec()
-                        })
-                    })
-                } else {
-                    let Some(orig) = slice.get_opt_bytes(rep_code)? else {
-                        return Ok(None);
-                    };
-                    let (derived, _) = extract_prefix_delim_bytes(orig, dfp.pattern, true);
-                    Ok(Some(derived.to_vec()))
-                }
-            };
-
         match key_output_type {
             DataType::Utf8 => {
                 let mut b = StringBuilder::with_capacity(num_rows, num_rows.saturating_mul(16));
-                for (p_idx, g_idx) in rows {
-                    match resolve_derived(p_idx, g_idx)? {
-                        Some(bytes) => {
-                            let s = std::str::from_utf8(&bytes).map_err(|e| {
-                                DataFusionError::Execution(format!(
-                                    "invalid UTF-8 derived key: {e}"
-                                ))
-                            })?;
-                            b.append_value(s);
-                        }
-                        None => b.append_null(),
-                    }
-                }
+                Self::for_each_derived_utf8(parts, rows, |opt| b.append_option(opt))?;
                 Ok(Arc::new(b.finish()))
             }
             DataType::LargeUtf8 => {
                 let mut b =
                     LargeStringBuilder::with_capacity(num_rows, num_rows.saturating_mul(16));
-                for (p_idx, g_idx) in rows {
-                    match resolve_derived(p_idx, g_idx)? {
-                        Some(bytes) => {
-                            let s = std::str::from_utf8(&bytes).map_err(|e| {
-                                DataFusionError::Execution(format!(
-                                    "invalid UTF-8 derived key: {e}"
-                                ))
-                            })?;
-                            b.append_value(s);
-                        }
-                        None => b.append_null(),
-                    }
-                }
+                Self::for_each_derived_utf8(parts, rows, |opt| b.append_option(opt))?;
                 Ok(Arc::new(b.finish()))
             }
             DataType::Utf8View => {
                 let mut b = StringViewBuilder::with_capacity(num_rows);
-                for (p_idx, g_idx) in rows {
-                    match resolve_derived(p_idx, g_idx)? {
-                        Some(bytes) => {
-                            let s = std::str::from_utf8(&bytes).map_err(|e| {
-                                DataFusionError::Execution(format!(
-                                    "invalid UTF-8 derived key: {e}"
-                                ))
-                            })?;
-                            b.append_value(s);
-                        }
-                        None => b.append_null(),
-                    }
-                }
+                Self::for_each_derived_utf8(parts, rows, |opt| b.append_option(opt))?;
                 Ok(Arc::new(b.finish()))
             }
             DataType::Binary => {
                 let mut b = BinaryBuilder::with_capacity(num_rows, num_rows.saturating_mul(16));
-                for (p_idx, g_idx) in rows {
-                    match resolve_derived(p_idx, g_idx)? {
-                        Some(bytes) => b.append_value(&bytes),
-                        None => b.append_null(),
-                    }
-                }
+                Self::for_each_derived_bytes(parts, rows, |opt| b.append_option(opt))?;
                 Ok(Arc::new(b.finish()))
             }
             DataType::LargeBinary => {
                 let mut b =
                     LargeBinaryBuilder::with_capacity(num_rows, num_rows.saturating_mul(16));
-                for (p_idx, g_idx) in rows {
-                    match resolve_derived(p_idx, g_idx)? {
-                        Some(bytes) => b.append_value(&bytes),
-                        None => b.append_null(),
-                    }
-                }
+                Self::for_each_derived_bytes(parts, rows, |opt| b.append_option(opt))?;
                 Ok(Arc::new(b.finish()))
             }
             DataType::BinaryView => {
                 let mut b = BinaryViewBuilder::with_capacity(num_rows);
-                for (p_idx, g_idx) in rows {
-                    match resolve_derived(p_idx, g_idx)? {
-                        Some(bytes) => b.append_value(&bytes),
-                        None => b.append_null(),
-                    }
-                }
+                Self::for_each_derived_bytes(parts, rows, |opt| b.append_option(opt))?;
                 Ok(Arc::new(b.finish()))
             }
             other => Err(DataFusionError::Internal(format!(
@@ -1216,6 +1239,133 @@ fn try_top_k_heap_sift_down(
     Ok(())
 }
 
+/// Stateful bounded max-heap selector for Top-K `(part_idx, group_idx)` rows
+/// ordered by `(count DESC, key_tie_break)` with an `O(1)` count threshold.
+struct TopKHeapSelector<'a> {
+    /// Max-heap buffer with the worst retained candidate at index `0`.
+    heap: Vec<TopKHeapEntry<'a>>,
+    /// Maximum number of winners retained.
+    limit: usize,
+    /// Minimum count currently required to enter a full heap.
+    threshold_count: u64,
+    /// Secondary key sort direction (`true` = `DESC`, `false` = `ASC`).
+    key_descending: bool,
+    /// Secondary key null placement (`true` = `NULLS FIRST`, `false` = `NULLS LAST`).
+    key_nulls_first: bool,
+    /// Reusable front-coded resolve scratch for left-hand comparisons.
+    left_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    /// Reusable front-coded resolve scratch for right-hand comparisons.
+    right_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+}
+
+impl<'a> TopKHeapSelector<'a> {
+    /// Wraps a pre-reserved heap buffer with Top-K selection configuration.
+    const fn new(
+        heap: Vec<TopKHeapEntry<'a>>,
+        limit: usize,
+        key_descending: bool,
+        key_nulls_first: bool,
+    ) -> Self {
+        Self {
+            heap,
+            limit,
+            threshold_count: 0,
+            key_descending,
+            key_nulls_first,
+            left_scratch: None,
+            right_scratch: None,
+        }
+    }
+
+    /// Evaluates one candidate group against the current Top-K heap.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any lazy derived-key resolution failure during tie-breaking.
+    fn consider(
+        &mut self,
+        part_idx: usize,
+        part: &'a DictGroupAccumulator,
+        group_idx: usize,
+        count: u64,
+    ) -> DataFusionResult<()> {
+        if self.heap.len() == self.limit && count < self.threshold_count {
+            return Ok(());
+        }
+        let key_ref = if let Some(ref dfp) = part.derived_fp_keys {
+            TopKKeyRef::DerivedFp {
+                rep: dfp.reps[group_idx],
+                pattern: dfp.pattern,
+                owned_arena: &dfp.owned_arena,
+                registry: &part.registry,
+            }
+        } else {
+            TopKKeyRef::Standard {
+                key: part.keys.keys()[group_idx],
+                arena: part.keys.arena(),
+                registry: &part.registry,
+            }
+        };
+        let cand = TopKHeapEntry {
+            count,
+            part_idx,
+            group_idx,
+            key_ref,
+            key_descending: self.key_descending,
+            key_nulls_first: self.key_nulls_first,
+        };
+        if self.heap.len() < self.limit {
+            try_top_k_heap_push(
+                &mut self.heap,
+                cand,
+                &mut self.left_scratch,
+                &mut self.right_scratch,
+            )?;
+            if self.heap.len() == self.limit
+                && let Some(worst) = self.heap.first()
+            {
+                self.threshold_count = worst.count;
+            }
+        } else if let Some(worst) = self.heap.first()
+            && cand.try_is_better_than(worst, &mut self.left_scratch, &mut self.right_scratch)?
+        {
+            try_top_k_heap_replace_root(
+                &mut self.heap,
+                cand,
+                &mut self.left_scratch,
+                &mut self.right_scratch,
+            )?;
+            if let Some(new_worst) = self.heap.first() {
+                self.threshold_count = new_worst.count;
+            }
+        }
+        Ok(())
+    }
+
+    /// Consumes the selector and returns winners sorted in exact best-first
+    /// order via in-place heapsort.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any lazy derived-key resolution failure during final sort.
+    fn into_sorted_winners(mut self) -> DataFusionResult<Vec<(usize, usize)>> {
+        for end in (1..self.heap.len()).rev() {
+            self.heap.swap(0, end);
+            try_top_k_heap_sift_down(
+                &mut self.heap[..end],
+                0,
+                &mut self.left_scratch,
+                &mut self.right_scratch,
+            )?;
+        }
+        Ok(self
+            .heap
+            .into_iter()
+            .map(|e| (e.part_idx, e.group_idx))
+            .collect())
+    }
+}
+
 /// Replaces the worst retained candidate at `heap[0]` with `entry` and
 /// restores the max-heap invariant.
 ///
@@ -1230,6 +1380,71 @@ fn try_top_k_heap_replace_root<'a>(
 ) -> DataFusionResult<()> {
     heap[0] = entry;
     try_top_k_heap_sift_down(heap, 0, left_scratch, right_scratch)
+}
+
+/// Resolves each deferred extremum in `items`, counting deferred resolutions
+/// and invoking `append_opt` for each optional byte slice.
+///
+/// # Errors
+///
+/// Propagates dictionary resolution errors or errors returned by `append_opt`.
+fn for_each_resolved_extremum<'a, I>(
+    items: I,
+    mut append_opt: impl FnMut(Option<&[u8]>) -> DataFusionResult<()>,
+) -> DataFusionResult<usize>
+where
+    I: Iterator<Item = (&'a DeferredStringExtremum, &'a DictRegistry)>,
+{
+    let mut deferred_count = 0_usize;
+    for (ext, registry) in items {
+        let (opt_bytes, was_deferred) = ext.resolve_bytes(registry)?;
+        if was_deferred {
+            deferred_count = deferred_count.saturating_add(1);
+        }
+        append_opt(opt_bytes)?;
+    }
+    Ok(deferred_count)
+}
+
+/// Builds a `Utf8` or `LargeUtf8` Arrow string array from resolved deferred
+/// extremums using `OffsetSizeTrait`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] on offset overflow or invalid UTF-8.
+fn emit_extremum_utf8_array<'a, O, I>(items: I) -> DataFusionResult<(ArrayRef, usize)>
+where
+    O: arrow::array::OffsetSizeTrait,
+    I: ExactSizeIterator<Item = (&'a DeferredStringExtremum, &'a DictRegistry)>,
+{
+    let len = items.len();
+    let mut offsets: Vec<O> = Vec::with_capacity(len.saturating_add(1));
+    offsets.push(O::zero());
+    let mut values: Vec<u8> = Vec::with_capacity(len.saturating_mul(16));
+    let mut nulls = NullBufferBuilder::new(len);
+    let label = if O::IS_LARGE { "LargeUtf8" } else { "Utf8" };
+    let deferred_count = for_each_resolved_extremum(items, |opt_bytes| {
+        match opt_bytes {
+            None => nulls.append_null(),
+            Some(bytes) => {
+                nulls.append_non_null();
+                values.extend_from_slice(bytes);
+            }
+        }
+        let off = O::from_usize(values.len()).ok_or_else(|| {
+            DataFusionError::Internal(format!("{label} extremum offset overflow"))
+        })?;
+        offsets.push(off);
+        Ok(())
+    })?;
+    let offset_buf = OffsetBuffer::new(offsets.into());
+    let arr = arrow::array::GenericStringArray::<O>::try_new(
+        offset_buf,
+        Buffer::from_vec(values),
+        nulls.finish(),
+    )
+    .map_err(|e| DataFusionError::Internal(format!("invalid UTF-8 extremum: {e}")))?;
+    Ok((Arc::new(arr), deferred_count))
 }
 
 /// Emits one deferred `MIN`/`MAX` output column from an iterator of
@@ -1248,46 +1463,12 @@ where
     I: ExactSizeIterator<Item = (&'a DeferredStringExtremum, &'a DictRegistry)>,
 {
     let len = items.len();
-    let mut deferred_count = 0_usize;
-    let array: ArrayRef = match data_type {
-        DataType::Utf8 => {
-            let mut offsets: Vec<i32> = Vec::with_capacity(len.saturating_add(1));
-            offsets.push(0);
-            let mut values: Vec<u8> = Vec::with_capacity(len.saturating_mul(16));
-            let mut nulls = NullBufferBuilder::new(len);
-            for (ext, registry) in items {
-                let (opt_bytes, was_deferred) = ext.resolve_bytes(registry)?;
-                if was_deferred {
-                    deferred_count = deferred_count.saturating_add(1);
-                }
-                match opt_bytes {
-                    None => {
-                        nulls.append_null();
-                        offsets.push(i32::try_from(values.len()).map_err(|_| {
-                            DataFusionError::Internal("Utf8 extremum offset overflow".to_owned())
-                        })?);
-                    }
-                    Some(bytes) => {
-                        nulls.append_non_null();
-                        values.extend_from_slice(bytes);
-                        offsets.push(i32::try_from(values.len()).map_err(|_| {
-                            DataFusionError::Internal("Utf8 extremum offset overflow".to_owned())
-                        })?);
-                    }
-                }
-            }
-            let offset_buf = OffsetBuffer::new(offsets.into());
-            let arr = StringArray::try_new(offset_buf, Buffer::from_vec(values), nulls.finish())
-                .map_err(|e| DataFusionError::Internal(format!("invalid UTF-8 extremum: {e}")))?;
-            Arc::new(arr)
-        }
+    match data_type {
+        DataType::Utf8 => emit_extremum_utf8_array::<i32, _>(items),
+        DataType::LargeUtf8 => emit_extremum_utf8_array::<i64, _>(items),
         DataType::Utf8View => {
             let mut builder = StringViewBuilder::with_capacity(len);
-            for (ext, registry) in items {
-                let (opt_bytes, was_deferred) = ext.resolve_bytes(registry)?;
-                if was_deferred {
-                    deferred_count = deferred_count.saturating_add(1);
-                }
+            let deferred_count = for_each_resolved_extremum(items, |opt_bytes| {
                 match opt_bytes {
                     None => builder.append_null(),
                     Some(bytes) => {
@@ -1297,94 +1478,36 @@ where
                         builder.append_value(text);
                     }
                 }
-            }
-            Arc::new(builder.finish())
-        }
-        DataType::LargeUtf8 => {
-            let mut offsets: Vec<i64> = Vec::with_capacity(len.saturating_add(1));
-            offsets.push(0);
-            let mut values: Vec<u8> = Vec::with_capacity(len.saturating_mul(16));
-            let mut nulls = NullBufferBuilder::new(len);
-            for (ext, registry) in items {
-                let (opt_bytes, was_deferred) = ext.resolve_bytes(registry)?;
-                if was_deferred {
-                    deferred_count = deferred_count.saturating_add(1);
-                }
-                match opt_bytes {
-                    None => {
-                        nulls.append_null();
-                        offsets.push(i64::try_from(values.len()).map_err(|_| {
-                            DataFusionError::Internal(
-                                "LargeUtf8 extremum offset overflow".to_owned(),
-                            )
-                        })?);
-                    }
-                    Some(bytes) => {
-                        nulls.append_non_null();
-                        values.extend_from_slice(bytes);
-                        offsets.push(i64::try_from(values.len()).map_err(|_| {
-                            DataFusionError::Internal(
-                                "LargeUtf8 extremum offset overflow".to_owned(),
-                            )
-                        })?);
-                    }
-                }
-            }
-            let offset_buf = OffsetBuffer::new(offsets.into());
-            let arr =
-                LargeStringArray::try_new(offset_buf, Buffer::from_vec(values), nulls.finish())
-                    .map_err(|e| {
-                        DataFusionError::Internal(format!("invalid UTF-8 extremum: {e}"))
-                    })?;
-            Arc::new(arr)
+                Ok(())
+            })?;
+            Ok((Arc::new(builder.finish()), deferred_count))
         }
         DataType::Binary => {
             let mut builder = BinaryBuilder::with_capacity(len, len.saturating_mul(8));
-            for (ext, registry) in items {
-                let (opt_bytes, was_deferred) = ext.resolve_bytes(registry)?;
-                if was_deferred {
-                    deferred_count = deferred_count.saturating_add(1);
-                }
-                match opt_bytes {
-                    None => builder.append_null(),
-                    Some(bytes) => builder.append_value(bytes),
-                }
-            }
-            Arc::new(builder.finish())
+            let deferred_count = for_each_resolved_extremum(items, |opt_bytes| {
+                builder.append_option(opt_bytes);
+                Ok(())
+            })?;
+            Ok((Arc::new(builder.finish()), deferred_count))
         }
         DataType::BinaryView => {
             let mut builder = BinaryViewBuilder::with_capacity(len);
-            for (ext, registry) in items {
-                let (opt_bytes, was_deferred) = ext.resolve_bytes(registry)?;
-                if was_deferred {
-                    deferred_count = deferred_count.saturating_add(1);
-                }
-                match opt_bytes {
-                    None => builder.append_null(),
-                    Some(bytes) => builder.append_value(bytes),
-                }
-            }
-            Arc::new(builder.finish())
+            let deferred_count = for_each_resolved_extremum(items, |opt_bytes| {
+                builder.append_option(opt_bytes);
+                Ok(())
+            })?;
+            Ok((Arc::new(builder.finish()), deferred_count))
         }
         DataType::LargeBinary => {
             let mut builder = LargeBinaryBuilder::with_capacity(len, len.saturating_mul(8));
-            for (ext, registry) in items {
-                let (opt_bytes, was_deferred) = ext.resolve_bytes(registry)?;
-                if was_deferred {
-                    deferred_count = deferred_count.saturating_add(1);
-                }
-                match opt_bytes {
-                    None => builder.append_null(),
-                    Some(bytes) => builder.append_value(bytes),
-                }
-            }
-            Arc::new(builder.finish())
+            let deferred_count = for_each_resolved_extremum(items, |opt_bytes| {
+                builder.append_option(opt_bytes);
+                Ok(())
+            })?;
+            Ok((Arc::new(builder.finish()), deferred_count))
         }
-        other => {
-            return Err(DataFusionError::NotImplemented(format!(
-                "unsupported deferred extremum output type: {other:?}"
-            )));
-        }
-    };
-    Ok((array, deferred_count))
+        other => Err(DataFusionError::NotImplemented(format!(
+            "unsupported deferred extremum output type: {other:?}"
+        ))),
+    }
 }

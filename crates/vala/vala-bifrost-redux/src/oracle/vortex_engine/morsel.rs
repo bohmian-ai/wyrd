@@ -43,7 +43,52 @@ use datafusion::scalar::ScalarValue;
 use vortex_datafusion::VortexAccessPlan;
 
 use crate::oracle::fused::memory::FusedReservation;
+#[cfg(test)]
+use crate::oracle::fused::test_support::{
+    ClaimGuard, ExecutionLifecycleObserver, WorkerGuard, active_execution_lifecycle_observer,
+};
 use crate::oracle::fused::top_k_scan::PartSortEvidence;
+
+/// Extension wrapper keeping a test [`ClaimGuard`] alive on a claimed
+/// [`PartitionedFile`] until the scan stream finishes or is dropped.
+#[cfg(test)]
+struct ClaimGuardExt {
+    /// Held claim guard decremented when the last file/morsel clone drops.
+    _guard: Arc<ClaimGuard>,
+}
+
+/// Attaches `guard` onto `morsel` and `morsel.file.extensions` via a shared
+/// [`Arc<ClaimGuard>`] so the claim stays live across scan opening and
+/// streaming and settles to zero as soon as both drop.
+#[cfg(test)]
+fn with_claim_guard(mut morsel: Morsel, guard: Option<ClaimGuard>) -> Morsel {
+    let Some(guard) = guard else {
+        return morsel;
+    };
+    let shared = Arc::new(guard);
+    morsel.file.extensions.insert(ClaimGuardExt {
+        _guard: Arc::clone(&shared),
+    });
+    Morsel {
+        group_idx: morsel.group_idx,
+        file: morsel.file,
+        units: morsel.units,
+        _claim_guard: Some(shared),
+    }
+}
+
+/// Newly published slot claim returned by [`MorselScheduler::begin_claim`].
+struct StartedClaim {
+    /// Segment index owning `[lo..hi)`.
+    seg_idx: usize,
+    /// Inclusive first unit of the published claim.
+    lo: u32,
+    /// Exclusive upper unit of the published claim.
+    hi: u32,
+    /// Active per-execution claim guard when a test observer is attached.
+    #[cfg(test)]
+    claim_guard: Option<ClaimGuard>,
+}
 
 /// Targets four claims per active worker, leaving indivisible units intact.
 #[must_use]
@@ -78,6 +123,24 @@ pub(crate) struct Morsel {
     pub(crate) file: PartitionedFile,
     /// Number of scheduler units spanned by this morsel (`hi - lo`).
     pub(crate) units: u32,
+    /// Shared per-execution claim guard when a test observer is attached.
+    #[cfg(test)]
+    _claim_guard: Option<Arc<ClaimGuard>>,
+}
+
+impl Morsel {
+    /// Constructs a [`Morsel`] covering `units` scheduler units of `file`
+    /// without attaching a scheduler claim guard.
+    #[must_use]
+    pub(crate) const fn new(group_idx: usize, file: PartitionedFile, units: u32) -> Self {
+        Self {
+            group_idx,
+            file,
+            units,
+            #[cfg(test)]
+            _claim_guard: None,
+        }
+    }
 }
 
 /// Geometry of one contiguous file or row-range segment inside [`MorselScheduler`].
@@ -108,6 +171,18 @@ struct ClaimSegment {
     unit_end: u32,
     /// Byte/row mapping for unit indices inside `[unit_start..unit_end)`.
     kind: SegmentKind,
+}
+
+/// Borrowed span coordinates returned by [`RunningClaim::next_span_meta`]
+/// without cloning `PartitionedFile` or `Extensions`.
+#[cfg(feature = "test-support")]
+pub(crate) struct ClaimSpanMeta<'a> {
+    /// Object path of the claimed file segment.
+    pub(crate) location: &'a str,
+    /// Owning `file_groups` index.
+    pub(crate) group_idx: usize,
+    /// Optional explicit row or byte range for this span.
+    pub(crate) range: Option<(u64, u64)>,
 }
 
 impl ClaimSegment {
@@ -157,6 +232,52 @@ impl ClaimSegment {
         u32::try_from(units).unwrap_or(u32::MAX).max(1)
     }
 
+    /// Computes the [`ClaimSpanMeta`] coordinates for global unit span
+    /// `[lo..hi)` within `[self.unit_start..self.unit_end)` without cloning
+    /// `base_file` or `Extensions`.
+    #[cfg(feature = "test-support")]
+    fn span_meta(&self, lo: u32, hi: u32) -> ClaimSpanMeta<'_> {
+        debug_assert!(lo >= self.unit_start && lo < hi && hi <= self.unit_end);
+        let rel_lo = u64::from(lo - self.unit_start);
+        let rel_hi = u64::from(hi - self.unit_start);
+        let range = match self.kind {
+            SegmentKind::WholeFile | SegmentKind::CoalescedFile => self
+                .base_file
+                .extensions
+                .get::<VortexAccessPlan>()
+                .and_then(VortexAccessPlan::row_range)
+                .map(|r| (r.start, r.end))
+                .or_else(|| {
+                    self.base_file.range.as_ref().map(|r| {
+                        (
+                            u64::try_from(r.start.max(0)).unwrap_or(0),
+                            u64::try_from(r.end.max(0)).unwrap_or(0),
+                        )
+                    })
+                }),
+            SegmentKind::ByteRange { start, end, step } => {
+                let lo_i64 = i64::try_from(rel_lo).unwrap_or(0);
+                let hi_i64 = i64::try_from(rel_hi).unwrap_or(1);
+                let byte_start = start.saturating_add(lo_i64.saturating_mul(step)).min(end);
+                let byte_end = start.saturating_add(hi_i64.saturating_mul(step)).min(end);
+                Some((
+                    u64::try_from(byte_start.max(0)).unwrap_or(0),
+                    u64::try_from(byte_end.max(0)).unwrap_or(0),
+                ))
+            }
+            SegmentKind::RowRange { start, end, step } => {
+                let row_start = start.saturating_add(rel_lo.saturating_mul(step)).min(end);
+                let row_end = start.saturating_add(rel_hi.saturating_mul(step)).min(end);
+                Some((row_start, row_end))
+            }
+        };
+        ClaimSpanMeta {
+            location: self.base_file.object_meta.location.as_ref(),
+            group_idx: self.group_idx,
+            range,
+        }
+    }
+
     /// Materializes one contiguous [`Morsel`] covering global unit range
     /// `[lo..hi)` within `[self.unit_start..self.unit_end)`.
     fn materialize(&self, lo: u32, hi: u32) -> Morsel {
@@ -195,6 +316,8 @@ impl ClaimSegment {
             group_idx: self.group_idx,
             file: sub_file,
             units: hi - lo,
+            #[cfg(test)]
+            _claim_guard: None,
         }
     }
 }
@@ -432,6 +555,8 @@ pub(crate) struct RunningClaim {
     seg_idx: usize,
     claim_lo: u32,
     claim_hi: u32,
+    #[cfg(test)]
+    _claim_guard: Option<ClaimGuard>,
 }
 
 impl RunningClaim {
@@ -440,6 +565,19 @@ impl RunningClaim {
     /// (or split away by an idle peer).
     pub(crate) fn next_morsel(&self) -> Option<Morsel> {
         self.scheduler.advance_owner(self.slot_idx)
+    }
+
+    /// Atomically advances this running claim using the same lock-free slot
+    /// transition as [`Self::next_morsel`] and returns the next span's
+    /// [`ClaimSpanMeta`] coordinates without allocating a cloned
+    /// [`PartitionedFile`].
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub(crate) fn next_span_meta(&self) -> Option<ClaimSpanMeta<'_>> {
+        let slot = &self.scheduler.slots[self.slot_idx];
+        let (lo, hi) = slot.advance(slot.step())?;
+        let seg_idx = self.scheduler.segment_for_unit(lo)?;
+        Some(self.scheduler.segments[seg_idx].span_meta(lo, hi))
     }
 
     /// Atomically consumes all remaining unstarted units of this running claim
@@ -460,7 +598,7 @@ impl RunningClaim {
     }
 
     /// Returns the number of unstarted units currently remaining in this claim.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub(crate) fn remaining_units(&self) -> u32 {
         self.scheduler.slots[self.slot_idx].remaining()
@@ -486,6 +624,9 @@ pub(crate) struct MorselScheduler {
     /// Minimum estimated remaining time (in nanoseconds) for the split-off half
     /// of a running claim (`remaining_ns / 2 >= split_floor_ns`).
     split_floor_ns: u128,
+    /// Per-execution test observer bound when this scheduler was created.
+    #[cfg(test)]
+    observer: Option<ExecutionLifecycleObserver>,
 }
 
 impl MorselScheduler {
@@ -704,6 +845,8 @@ impl MorselScheduler {
             slots,
             epoch: Instant::now(),
             split_floor_ns: DEFAULT_SPLIT_FLOOR_NS,
+            #[cfg(test)]
+            observer: active_execution_lifecycle_observer(),
         }
     }
 
@@ -722,99 +865,12 @@ impl MorselScheduler {
         let mut total_units = 0_u32;
 
         if any_split_range {
-            let mut entries: Vec<(usize, &PartitionedFile)> = Vec::with_capacity(raw_file_count);
-            for (group_idx, fg) in file_scan_config.file_groups.iter().enumerate() {
-                for file in fg.files() {
-                    entries.push((group_idx, file));
-                }
-            }
-            let mut ranged_by_path: HashMap<&str, Vec<usize>> = HashMap::new();
-            for (idx, (_, file)) in entries.iter().enumerate() {
-                if file.range.is_some() && file.extensions.get::<VortexAccessPlan>().is_none() {
-                    ranged_by_path
-                        .entry(file.object_meta.location.as_ref())
-                        .or_default()
-                        .push(idx);
-                }
-            }
-            let mut consumed = vec![false; entries.len()];
-            for (idx, &(group_idx, file)) in entries.iter().enumerate() {
-                if consumed[idx] {
-                    continue;
-                }
-                if file.range.is_some()
-                    && file.extensions.get::<VortexAccessPlan>().is_none()
-                    && let Some(indices) = ranged_by_path.get(file.object_meta.location.as_ref())
-                    && indices.len() > 1
-                {
-                    let file_size = file.object_meta.size;
-                    let size_i64 = i64::try_from(file_size).unwrap_or(i64::MAX);
-                    let mut ranges: Vec<(i64, i64)> = Vec::with_capacity(indices.len());
-                    let mut eligible_indices: Vec<usize> = Vec::with_capacity(indices.len());
-                    for &entry_idx in indices {
-                        if consumed[entry_idx] {
-                            continue;
-                        }
-                        let candidate = entries[entry_idx].1;
-                        if candidate.object_meta.size == file_size
-                            && candidate.partition_values == file.partition_values
-                            && let Some(ref r) = candidate.range
-                        {
-                            let s = r.start.max(0);
-                            let e = r.end.min(size_i64);
-                            if e > s {
-                                ranges.push((s, e));
-                            }
-                            eligible_indices.push(entry_idx);
-                        }
-                    }
-                    if eligible_indices.len() > 1 {
-                        for entry_idx in eligible_indices {
-                            consumed[entry_idx] = true;
-                        }
-                        ranges.sort_unstable();
-                        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
-                        for (s, e) in ranges {
-                            if let Some(last) = merged.last_mut()
-                                && s <= last.1
-                            {
-                                last.1 = last.1.max(e);
-                            } else {
-                                merged.push((s, e));
-                            }
-                        }
-                        for (s, e) in merged {
-                            let mut coalesced = file.clone();
-                            coalesced.range = if s == 0 && e == size_i64 {
-                                None
-                            } else {
-                                Some(FileRange { start: s, end: e })
-                            };
-                            let kind = if coalesced.range.is_none() {
-                                SegmentKind::CoalescedFile
-                            } else {
-                                SegmentKind::WholeFile
-                            };
-                            push_whole_file_segment(
-                                group_idx,
-                                coalesced,
-                                kind,
-                                &mut segments,
-                                &mut total_units,
-                            );
-                        }
-                        continue;
-                    }
-                }
-                consumed[idx] = true;
-                push_whole_file_segment(
-                    group_idx,
-                    file.clone(),
-                    SegmentKind::WholeFile,
-                    &mut segments,
-                    &mut total_units,
-                );
-            }
+            coalesce_split_range_segments(
+                file_scan_config,
+                raw_file_count,
+                &mut segments,
+                &mut total_units,
+            );
         } else {
             for (group_idx, fg) in file_scan_config.file_groups.iter().enumerate() {
                 for file in fg.files() {
@@ -848,7 +904,29 @@ impl MorselScheduler {
             slots,
             epoch: Instant::now(),
             split_floor_ns: DEFAULT_SPLIT_FLOOR_NS,
+            #[cfg(test)]
+            observer: active_execution_lifecycle_observer(),
         }
+    }
+
+    /// Enters a worker lifecycle guard on this scheduler's attached test
+    /// observer, if one was active when the scheduler was constructed.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn enter_worker(&self) -> Option<WorkerGuard> {
+        self.observer
+            .as_ref()
+            .map(ExecutionLifecycleObserver::enter_worker)
+    }
+
+    /// Enters a scheduler-claim lifecycle guard on this scheduler's attached
+    /// test observer, if one was active when the scheduler was constructed.
+    #[cfg(test)]
+    #[must_use]
+    fn enter_claim(&self) -> Option<ClaimGuard> {
+        self.observer
+            .as_ref()
+            .map(ExecutionLifecycleObserver::enter_claim)
     }
 
     /// Returns the width-dependent startup claim size in atomic units.
@@ -917,7 +995,7 @@ impl MorselScheduler {
     }
 
     /// Publishes a cursor claim or a stolen tail using one slot per worker.
-    fn begin_claim(&self, slot_idx: usize) -> Option<(usize, u32, u32)> {
+    fn begin_claim(&self, slot_idx: usize) -> Option<StartedClaim> {
         let (seg_idx, lo, hi) = self
             .claim_from_cursor(self.startup_units)
             .or_else(|| self.try_split_running(slot_idx))?;
@@ -932,7 +1010,13 @@ impl MorselScheduler {
             slot.started_ns.store(self.now_ns(), Ordering::Relaxed);
         }
         slot.install(lo, hi);
-        Some((seg_idx, lo, hi))
+        Some(StartedClaim {
+            seg_idx,
+            lo,
+            hi,
+            #[cfg(test)]
+            claim_guard: self.enter_claim(),
+        })
     }
 
     /// Reserves the next granule before opening it. Only the unread suffix
@@ -947,16 +1031,27 @@ impl MorselScheduler {
     /// the unordered-LIMIT pilot before launching all workers).
     pub(crate) fn pop_pilot(&self) -> Option<Morsel> {
         let (seg_idx, lo, hi) = self.claim_from_cursor(self.startup_units)?;
-        Some(self.segments[seg_idx].materialize(lo, hi))
+        let morsel = self.segments[seg_idx].materialize(lo, hi);
+        #[cfg(test)]
+        let morsel = with_claim_guard(morsel, self.enter_claim());
+        Some(morsel)
     }
 
     /// Continues the worker's active claim or publishes fresh work on drain.
     pub(crate) fn next_for_worker(&self, worker_idx: usize) -> Option<Morsel> {
         let slot_idx = worker_idx % self.slots.len();
-        self.advance_owner(slot_idx).or_else(|| {
-            self.begin_claim(slot_idx)?;
-            self.advance_owner(slot_idx)
-        })
+        if let Some(morsel) = self.advance_owner(slot_idx) {
+            #[cfg(test)]
+            let morsel = with_claim_guard(morsel, self.enter_claim());
+            return Some(morsel);
+        }
+        let started = self.begin_claim(slot_idx)?;
+        let morsel = self.advance_owner(slot_idx)?;
+        #[cfg(not(test))]
+        let _ = started;
+        #[cfg(test)]
+        let morsel = with_claim_guard(morsel, started.claim_guard);
+        Some(morsel)
     }
 
     /// Records `units` skipped unread (e.g. via zone-map or range pruning
@@ -970,18 +1065,28 @@ impl MorselScheduler {
         }
     }
 
+    /// Returns the number of worker slots currently holding an active running
+    /// claim with unstarted units (test-only helper).
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub(crate) fn active_slot_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.remaining() > 0).count()
+    }
+
     /// Claims a splittable [`RunningClaim`] for `worker_idx` via lock-free
     /// atomic CAS (width-dependent startup claim from the global cursor, or
     /// tail-splitting the busiest running peer claim once the cursor drains).
     pub(crate) fn claim_for_worker(self: &Arc<Self>, worker_idx: usize) -> Option<RunningClaim> {
         let slot_idx = worker_idx % self.slots.len();
-        let (seg_idx, lo, hi) = self.begin_claim(slot_idx)?;
+        let started = self.begin_claim(slot_idx)?;
         Some(RunningClaim {
             scheduler: Arc::clone(self),
             slot_idx,
-            seg_idx,
-            claim_lo: lo,
-            claim_hi: hi,
+            seg_idx: started.seg_idx,
+            claim_lo: started.lo,
+            claim_hi: started.hi,
+            #[cfg(test)]
+            _claim_guard: started.claim_guard,
         })
     }
 }
@@ -1092,6 +1197,170 @@ fn count_per_file_raw_bytes(
     )
 }
 
+/// Merges overlapping or contiguous byte `ranges` for `file` and appends
+/// the resulting [`SegmentKind::CoalescedFile`] or [`SegmentKind::WholeFile`]
+/// segments.
+fn push_coalesced_ranges(
+    group_idx: usize,
+    file: &PartitionedFile,
+    size_i64: i64,
+    mut ranges: Vec<(i64, i64)>,
+    segments: &mut Vec<ClaimSegment>,
+    total_units: &mut u32,
+) {
+    ranges.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    for (s, e) in merged {
+        let mut coalesced = file.clone();
+        coalesced.range = if s == 0 && e == size_i64 {
+            None
+        } else {
+            Some(FileRange { start: s, end: e })
+        };
+        let kind = if coalesced.range.is_none() {
+            SegmentKind::CoalescedFile
+        } else {
+            SegmentKind::WholeFile
+        };
+        push_whole_file_segment(group_idx, coalesced, kind, segments, total_units);
+    }
+}
+
+/// Coalesces multiple split-range entries referring to the same physical file
+/// and appends all resulting per-file segments.
+fn coalesce_split_range_segments(
+    file_scan_config: &FileScanConfig,
+    raw_file_count: usize,
+    segments: &mut Vec<ClaimSegment>,
+    total_units: &mut u32,
+) {
+    let mut entries: Vec<(usize, &PartitionedFile)> = Vec::with_capacity(raw_file_count);
+    for (group_idx, fg) in file_scan_config.file_groups.iter().enumerate() {
+        for file in fg.files() {
+            entries.push((group_idx, file));
+        }
+    }
+    let mut ranged_by_path: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, (_, file)) in entries.iter().enumerate() {
+        if file.range.is_some() && file.extensions.get::<VortexAccessPlan>().is_none() {
+            ranged_by_path
+                .entry(file.object_meta.location.as_ref())
+                .or_default()
+                .push(idx);
+        }
+    }
+    let mut consumed = vec![false; entries.len()];
+    for (idx, &(group_idx, file)) in entries.iter().enumerate() {
+        if consumed[idx] {
+            continue;
+        }
+        if file.range.is_some()
+            && file.extensions.get::<VortexAccessPlan>().is_none()
+            && let Some(indices) = ranged_by_path.get(file.object_meta.location.as_ref())
+            && indices.len() > 1
+        {
+            let file_size = file.object_meta.size;
+            let size_i64 = i64::try_from(file_size).unwrap_or(i64::MAX);
+            let mut ranges: Vec<(i64, i64)> = Vec::with_capacity(indices.len());
+            let mut eligible_indices: Vec<usize> = Vec::with_capacity(indices.len());
+            for &entry_idx in indices {
+                if consumed[entry_idx] {
+                    continue;
+                }
+                let candidate = entries[entry_idx].1;
+                if candidate.object_meta.size == file_size
+                    && candidate.partition_values == file.partition_values
+                    && let Some(ref r) = candidate.range
+                {
+                    let s = r.start.max(0);
+                    let e = r.end.min(size_i64);
+                    if e > s {
+                        ranges.push((s, e));
+                    }
+                    eligible_indices.push(entry_idx);
+                }
+            }
+            if eligible_indices.len() > 1 {
+                for entry_idx in eligible_indices {
+                    consumed[entry_idx] = true;
+                }
+                push_coalesced_ranges(group_idx, file, size_i64, ranges, segments, total_units);
+                continue;
+            }
+        }
+        consumed[idx] = true;
+        push_whole_file_segment(
+            group_idx,
+            file.clone(),
+            SegmentKind::WholeFile,
+            segments,
+            total_units,
+        );
+    }
+}
+
+/// Replaces `segments[idx]` with one or more [`SegmentKind::RowRange`] segments
+/// derived from `row_ranges`, returning the number of segments inserted (`0` if
+/// `row_ranges` has no non-empty range or `cursor` is exhausted).
+fn split_row_range_tail_segment(
+    segments: &mut Vec<ClaimSegment>,
+    idx: usize,
+    row_ranges: &[std::ops::Range<u64>],
+    target_slices: usize,
+    cursor: &mut u32,
+) -> usize {
+    let non_empty_count = row_ranges.iter().filter(|r| r.end > r.start).count();
+    if non_empty_count == 0 {
+        return 0;
+    }
+    let group_idx = segments[idx].group_idx;
+    let base_file = Arc::clone(&segments[idx].base_file);
+    let slices_per_range = target_slices.div_ceil(non_empty_count).max(1);
+    let mut inserted = 0_usize;
+    for range in row_ranges {
+        let total_rows = range.end.saturating_sub(range.start);
+        if total_rows == 0 {
+            continue;
+        }
+        let avail = u32::MAX.saturating_sub(*cursor);
+        if avail == 0 {
+            break;
+        }
+        let positions = u32::try_from(slices_per_range).unwrap_or(avail).min(avail);
+        let (unit_count, step) = scan_geometry(total_rows, positions);
+        let unit_start = *cursor;
+        let unit_end = (*cursor).saturating_add(unit_count);
+        *cursor = unit_end;
+        let seg = ClaimSegment {
+            group_idx,
+            base_file: Arc::clone(&base_file),
+            unit_start,
+            unit_end,
+            kind: SegmentKind::RowRange {
+                start: range.start,
+                end: range.end,
+                step,
+            },
+        };
+        if inserted == 0 {
+            segments[idx] = seg;
+        } else {
+            segments.insert(idx + inserted, seg);
+        }
+        inserted += 1;
+    }
+    inserted
+}
+
 /// Splits the remainder tail files in `segments[whole_files..]` into
 /// `target_slices` intra-file byte-range or [`VortexAccessPlan`] row-range
 /// sub-morsels so all workers remain saturated during the final scan wave while
@@ -1116,51 +1385,20 @@ fn split_tail_segments(
             idx += 1;
             continue;
         }
-        let group_idx = segments[idx].group_idx;
         let base_file = Arc::clone(&segments[idx].base_file);
 
         if let Some(plan) = base_file.extensions.get::<VortexAccessPlan>() {
             if let Some(row_ranges) = plan.row_ranges() {
-                let non_empty_count = row_ranges.iter().filter(|r| r.end > r.start).count();
-                if non_empty_count > 0 {
-                    let slices_per_range = target_slices.div_ceil(non_empty_count).max(1);
-                    let mut inserted = 0_usize;
-                    for range in row_ranges {
-                        let total_rows = range.end.saturating_sub(range.start);
-                        if total_rows == 0 {
-                            continue;
-                        }
-                        let avail = u32::MAX.saturating_sub(cursor);
-                        if avail == 0 {
-                            break;
-                        }
-                        let positions = u32::try_from(slices_per_range).unwrap_or(avail).min(avail);
-                        let (unit_count, step) = scan_geometry(total_rows, positions);
-                        let unit_start = cursor;
-                        let unit_end = cursor.saturating_add(unit_count);
-                        cursor = unit_end;
-                        let seg = ClaimSegment {
-                            group_idx,
-                            base_file: Arc::clone(&base_file),
-                            unit_start,
-                            unit_end,
-                            kind: SegmentKind::RowRange {
-                                start: range.start,
-                                end: range.end,
-                                step,
-                            },
-                        };
-                        if inserted == 0 {
-                            segments[idx] = seg;
-                        } else {
-                            segments.insert(idx + inserted, seg);
-                        }
-                        inserted += 1;
-                    }
-                    if inserted > 0 {
-                        idx += inserted;
-                        continue;
-                    }
+                let inserted = split_row_range_tail_segment(
+                    segments,
+                    idx,
+                    row_ranges,
+                    target_slices,
+                    &mut cursor,
+                );
+                if inserted > 0 {
+                    idx += inserted;
+                    continue;
                 }
             }
             if plan.selection().is_some() {
@@ -1371,1008 +1609,4 @@ fn push_file_segments(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use arrow::datatypes::{DataType, Field, Schema};
-    use datafusion::datasource::object_store::ObjectStoreUrl;
-    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
-    use vortex_datafusion::VortexSource;
-
-    use super::*;
-    use crate::oracle::vortex_scan::oracle_vortex_session;
-
-    /// Checks that small physical byte and row spans split with execution width.
-    ///
-    /// # Panics
-    ///
-    /// Panics if claims fail to scale or escape their access range.
-    #[test]
-    fn byte_governed_morsel_limit_and_dict_eval_contract() {
-        let slot = ActiveClaimSlot::new();
-        slot.install(7, 12);
-        assert_eq!(slot.try_split(), Some((10, 12)));
-        assert_eq!(slot.advance(u32::MAX), Some((7, 10)));
-
-        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
-        let source = Arc::new(VortexSource::new(schema.into(), oracle_vortex_session()));
-        let config = |file| {
-            FileScanConfigBuilder::new(
-                ObjectStoreUrl::parse("memory://claims").expect("URL"),
-                source.clone(),
-            )
-            .with_file_groups(vec![FileGroup::new(vec![file])])
-            .build()
-        };
-        let mut file = PartitionedFile::new("regions.vortex", 3 * 1024 * 1024);
-        let bytes = config(file.clone());
-        let first_span = |width| {
-            let claim = MorselScheduler::new(&bytes, width)
-                .pop_pilot()
-                .expect("byte claim");
-            file_scanned_bytes(&claim.file)
-        };
-        assert_eq!(first_span(1), 3 * 1024 * 1024);
-        let mut full_round = bytes.clone();
-        full_round.file_groups = (0..4)
-            .map(|i| {
-                FileGroup::new(vec![PartitionedFile::new(
-                    format!("part-{i}.vortex"),
-                    50_000 + i,
-                )])
-            })
-            .collect();
-        let full = MorselScheduler::new(&full_round, 4);
-        for worker in 0..4 {
-            let only = full.next_for_worker(worker).expect("one file per worker");
-            assert_eq!(only.group_idx, worker);
-            assert!(only.file.range.is_none());
-        }
-        assert!(full.next_for_worker(0).is_none());
-        let serial = MorselScheduler::new(&bytes, 1);
-        let only = serial.next_for_worker(0).expect("one byte scan");
-        assert_eq!(file_scanned_bytes(&only.file), 3 * 1024 * 1024);
-        assert!(serial.next_for_worker(0).is_none());
-        assert!(first_span(8) > 64);
-        assert_eq!(first_span(2), 4 * first_span(8));
-
-        file.extensions
-            .insert(VortexAccessPlan::default().with_row_range(50_000..150_000));
-        let rows = config(file.clone());
-        file.extensions
-            .insert(VortexAccessPlan::default().with_row_range(0..8 * 5 * 8_192));
-        let parallel = MorselScheduler::new(&config(file), 2).with_split_floor_ns(0);
-        for _ in 0..7 {
-            parallel.pop_pilot().expect("earlier claim");
-        }
-        let next_rows = |worker| {
-            parallel
-                .next_for_worker(worker)
-                .and_then(|next| next.file.extensions.get::<VortexAccessPlan>()?.row_range())
-        };
-        assert_eq!(next_rows(0), Some(286_720..294_912));
-        assert_eq!(next_rows(1), Some(311_296..319_488));
-        assert_eq!(next_rows(1), Some(319_488..327_680));
-        assert_eq!(next_rows(0), Some(294_912..303_104));
-        assert_eq!(next_rows(0), Some(303_104..311_296));
-        assert_eq!(next_rows(0), None);
-        assert_eq!(next_rows(1), None);
-        // A slower owner with fewer remaining granules wins over a
-        // longer, recently started window.
-        let slow = ActiveClaimSlot::new();
-        slow.install(0, 4);
-        let fast = ActiveClaimSlot::new();
-        fast.install(4, 14);
-        fast.started_ns.store(99, Ordering::Relaxed);
-        assert!(slow.remaining_ns(100) > fast.remaining_ns(100));
-        let serial = MorselScheduler::new(&rows, 1);
-        let only = serial.next_for_worker(0).expect("one serial scan");
-        let plan = only
-            .file
-            .extensions
-            .get::<VortexAccessPlan>()
-            .expect("row plan");
-        assert_eq!(plan.row_range(), Some(50_000..150_000));
-        assert!(serial.next_for_worker(0).is_none());
-        let scheduler = MorselScheduler::new(&rows, 8);
-        let mut cursor = 50_000;
-        let mut claims = 0;
-        while let Some(morsel) = scheduler.next_for_worker(0) {
-            let plan = morsel
-                .file
-                .extensions
-                .get::<VortexAccessPlan>()
-                .expect("access plan");
-            let range = &plan.row_ranges().expect("row ranges")[0];
-            assert_eq!(range.start, cursor);
-            assert!(range.end > range.start && range.end <= 150_000);
-            cursor = range.end;
-            claims += 1;
-        }
-        assert!(claims >= 8);
-        assert_eq!(cursor, 150_000);
-    }
-
-    /// Verifies that a single large file is NOT capped at 16 morsels when
-    /// `worker_count = 32`, saturating all 32 workers while preserving exact
-    /// contiguous byte-range coverage with zero gaps or overlaps.
-    ///
-    /// # Panics
-    ///
-    /// Panics if fewer than 32 workers receive initial work or if byte ranges
-    /// fail to tile the file contiguously.
-    #[test]
-    fn single_large_file_exceeds_sixteen_morsels_for_thirty_two_workers() {
-        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
-        let source = Arc::new(VortexSource::new(
-            Arc::clone(&schema).into(),
-            oracle_vortex_session(),
-        ));
-        let file_size: u64 = 1024 * 1024 * 1024; // 1 GiB
-        let cfg = FileScanConfigBuilder::new(
-            ObjectStoreUrl::parse("memory://morsel-32c").expect("parse url"),
-            source as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
-        )
-        .with_file_groups(vec![FileGroup::new(vec![PartitionedFile::new(
-            "large.vortex",
-            file_size,
-        )])])
-        .build();
-
-        let scheduler = MorselScheduler::new(&cfg, 32);
-        let mut ranges: Vec<(i64, i64)> = Vec::new();
-        for w in 0..32 {
-            let seed = scheduler
-                .next_for_worker(w)
-                .expect("every 32c worker must receive an initial morsel");
-            let r = seed.file.range.expect("byte range set");
-            ranges.push((r.start, r.end));
-        }
-        while let Some(m) = scheduler.next_for_worker(0) {
-            let r = m.file.range.expect("byte range set");
-            ranges.push((r.start, r.end));
-        }
-        assert!(
-            ranges.len() >= 32,
-            "expected >= 32 morsels for 1 GiB file on 32 workers, got {}",
-            ranges.len()
-        );
-        ranges.sort_unstable_by_key(|(s, _)| *s);
-        assert_eq!(ranges[0].0, 0);
-        for pair in ranges.windows(2) {
-            assert_eq!(pair[0].1, pair[1].0, "byte ranges must be contiguous");
-        }
-        assert_eq!(
-            ranges.last().expect("non-empty").1,
-            i64::try_from(file_size).expect("fits i64")
-        );
-    }
-
-    /// Verifies width-dependent [`startup_claim_units`] scaling across worker
-    /// widths and hard file-boundary clipping (no claim crosses a file edge).
-    ///
-    /// # Panics
-    ///
-    /// Panics if startup claim sizes do not scale inversely with width or if
-    /// any claim spans across file boundaries.
-    #[test]
-    fn startup_claim_units_scales_with_worker_width_and_clips_file_boundaries() {
-        assert_eq!(startup_claim_units(256, 1), 64);
-        assert_eq!(startup_claim_units(256, 4), 16);
-        assert_eq!(startup_claim_units(256, 16), 4);
-        assert_eq!(startup_claim_units(256, 32), 2);
-        assert_eq!(startup_claim_units(8, 8), 1);
-
-        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
-        let source = Arc::new(VortexSource::new(
-            Arc::clone(&schema).into(),
-            oracle_vortex_session(),
-        ));
-        let file_a = 64 * 1024 * 1024;
-        let file_b = 64 * 1024 * 1024;
-        let cfg = FileScanConfigBuilder::new(
-            ObjectStoreUrl::parse("memory://morsel-bounds").expect("parse url"),
-            source as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
-        )
-        .with_file_groups(vec![FileGroup::new(vec![
-            PartitionedFile::new("a.vortex", file_a),
-            PartitionedFile::new("b.vortex", file_b),
-        ])])
-        .build();
-
-        let scheduler = MorselScheduler::new(&cfg, 2);
-        assert_eq!(u64::from(scheduler.total_units()), file_a + file_b);
-        assert_eq!(scheduler.startup_claim_size(), scheduler.total_units() / 8);
-
-        let mut a_ranges = Vec::new();
-        let mut b_ranges = Vec::new();
-        while let Some(m) = scheduler.next_for_worker(0) {
-            let r = m.file.range.expect("byte range set");
-            match m.file.object_meta.location.as_ref() {
-                "a.vortex" => a_ranges.push((r.start, r.end)),
-                "b.vortex" => b_ranges.push((r.start, r.end)),
-                other => panic!("unexpected file {other}"),
-            }
-        }
-        for (ranges, expected_size) in [(&mut a_ranges, file_a), (&mut b_ranges, file_b)] {
-            ranges.sort_unstable_by_key(|(s, _)| *s);
-            assert_eq!(ranges[0].0, 0);
-            for pair in ranges.windows(2) {
-                assert_eq!(pair[0].1, pair[1].0);
-            }
-            assert_eq!(
-                ranges.last().expect("non-empty").1,
-                i64::try_from(expected_size).expect("fits i64")
-            );
-        }
-    }
-
-    /// Proves adaptive atomic-CAS claiming and running-claim tail splitting
-    /// under live multi-worker overlap using [`ActiveWorkerGuard`] and a
-    /// [`tokio::sync::Barrier`]: when the global cursor drains while one worker
-    /// holds a multi-unit running claim, idle peers atomically split its tail
-    /// half with zero gaps and zero overlapping byte ranges.
-    ///
-    /// # Panics
-    ///
-    /// Panics if concurrent worker overlap fails, running-claim splitting does
-    /// not fire, or byte ranges fail to tile the file exactly once.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn running_claim_splitting_rebalances_under_live_multi_worker_overlap() {
-        use std::sync::Mutex;
-        use std::sync::atomic::AtomicUsize;
-
-        use tokio::sync::Barrier;
-
-        use crate::oracle::fused::test_support::ActiveWorkerGuard;
-
-        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
-        let source = Arc::new(VortexSource::new(
-            Arc::clone(&schema).into(),
-            oracle_vortex_session(),
-        ));
-        let file_size: u64 = 128 * 1024 * 1024;
-        let mut stats = datafusion::common::Statistics::new_unknown(&schema);
-        stats.num_rows = datafusion::common::stats::Precision::Exact(32 * 8_192);
-        let file =
-            PartitionedFile::new("skewed.vortex", file_size).with_statistics(Arc::new(stats));
-        let cfg = FileScanConfigBuilder::new(
-            ObjectStoreUrl::parse("memory://morsel-split").expect("parse url"),
-            source as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
-        )
-        .with_file_groups(vec![FileGroup::new(vec![file])])
-        .build();
-
-        let scheduler = Arc::new(MorselScheduler::new(&cfg, 2).with_split_floor_ns(0));
-        assert_eq!(u64::from(scheduler.total_units()), file_size);
-        assert_eq!(scheduler.startup_claim_size(), scheduler.total_units() / 8);
-
-        // Drain 7 of the 8 cursor claims into a baseline list, leaving the final
-        // claim to be claimed by worker 0 and split by idle worker 1.
-        let claimed_ranges = Arc::new(Mutex::new(Vec::<(i64, i64)>::new()));
-        for _ in 0..7 {
-            let m = scheduler.pop_pilot().expect("pre-drain claim");
-            let r = m.file.range.expect("range");
-            claimed_ranges.lock().expect("lock").push((r.start, r.end));
-        }
-
-        let w0_claim =
-            MorselScheduler::claim_for_worker(&scheduler, 0).expect("worker 0 claims final window");
-        assert_eq!(w0_claim.remaining_units(), scheduler.startup_claim_size());
-
-        let barrier = Arc::new(Barrier::new(2));
-        let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let w1_stolen = Arc::new(AtomicUsize::new(0));
-
-        let b0 = Arc::clone(&barrier);
-        let a0 = Arc::clone(&active);
-        let p0 = Arc::clone(&peak);
-        let out0 = Arc::clone(&claimed_ranges);
-        let h0 = tokio::spawn(async move {
-            let _guard = ActiveWorkerGuard::enter(a0, &p0);
-            // Reserve one physical granule, then meet the thief before draining.
-            let first = w0_claim.next_morsel().expect("w0 first unit");
-            let r = first.file.range.expect("range");
-            assert_eq!(r.end - r.start, 4 * 1024 * 1024);
-            out0.lock().expect("lock").push((r.start, r.end));
-            b0.wait().await;
-            if let Some(m) = w0_claim.take_coalesced_morsel() {
-                let r = m.file.range.expect("range");
-                out0.lock().expect("lock").push((r.start, r.end));
-            }
-        });
-
-        let sched1 = Arc::clone(&scheduler);
-        let b1 = Arc::clone(&barrier);
-        let a1 = Arc::clone(&active);
-        let p1 = Arc::clone(&peak);
-        let out1 = Arc::clone(&claimed_ranges);
-        let stolen1 = Arc::clone(&w1_stolen);
-        let h1 = tokio::spawn(async move {
-            let _guard = ActiveWorkerGuard::enter(a1, &p1);
-            // Global cursor is empty; worker 1 must CAS-split worker 0's running claim.
-            let stolen_claim = MorselScheduler::claim_for_worker(&sched1, 1)
-                .expect("idle worker 1 must split worker 0's running claim");
-            b1.wait().await;
-            if let Some(m) = stolen_claim.take_coalesced_morsel() {
-                stolen1.fetch_add(1, Ordering::SeqCst);
-                let r = m.file.range.expect("range");
-                out1.lock().expect("lock").push((r.start, r.end));
-            }
-        });
-
-        h0.await.expect("join w0");
-        h1.await.expect("join w1");
-
-        assert!(
-            peak.load(Ordering::SeqCst) >= 2,
-            "expected live 2-worker overlap, got peak={}",
-            peak.load(Ordering::SeqCst)
-        );
-        assert!(
-            w1_stolen.load(Ordering::SeqCst) >= 1,
-            "worker 1 must execute at least 1 unit stolen from worker 0's running claim"
-        );
-
-        let mut ranges = claimed_ranges.lock().expect("lock").clone();
-        ranges.sort_unstable_by_key(|(s, _)| *s);
-        assert_eq!(ranges[0].0, 0);
-        for pair in ranges.windows(2) {
-            assert_eq!(
-                pair[0].1, pair[1].0,
-                "split claims must cover every byte exactly once without gaps or overlaps"
-            );
-        }
-        assert_eq!(
-            ranges.last().expect("non-empty").1,
-            i64::try_from(file_size).expect("fits i64")
-        );
-    }
-
-    /// Verifies that [`MorselScheduler::try_new_reserved`] pre-admits the full
-    /// scheduling footprint (`segments`, `slots`, shared per-file
-    /// [`Arc<PartitionedFile>`] owned path/partition/extension bytes, plus
-    /// caller `seeds`) against [`FusedReservation`] BEFORE performing any heap
-    /// allocation, shares one [`Arc<PartitionedFile>`] across multi-range
-    /// segments of the same file, rejects tight-pool OOM with zero allocations
-    /// and zero residual reservation, and settles to zero on drop.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `estimated_bytes` under-counts owned allocations, if refused
-    /// pre-admission performs any heap allocation, if multi-range segments
-    /// duplicate `PartitionedFile`, or if memory does not settle to zero.
-    #[test]
-    fn try_new_reserved_pre_admits_scheduling_vectors_and_rejects_tight_pool() {
-        use std::sync::atomic::AtomicUsize;
-
-        use datafusion::error::DataFusionError;
-        use datafusion::execution::memory_pool::{
-            GreedyMemoryPool, MemoryLimit, MemoryPool, MemoryReservation,
-        };
-
-        use crate::oracle::fused::test_support::{PeakTrackingPool, count_thread_allocations};
-
-        /// Test-only [`MemoryPool`] whose refusal path returns an empty
-        /// `ResourcesExhausted(String::new())` with zero heap allocations so
-        /// [`count_thread_allocations`] can verify that refused pre-admission
-        /// performs zero allocations in [`MorselScheduler::try_new_reserved`].
-        #[derive(Debug)]
-        struct ZeroAllocTightPool {
-            limit: usize,
-            used: AtomicUsize,
-        }
-
-        impl ZeroAllocTightPool {
-            const fn new(limit: usize) -> Self {
-                Self {
-                    limit,
-                    used: AtomicUsize::new(0),
-                }
-            }
-        }
-
-        impl std::fmt::Display for ZeroAllocTightPool {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("ZeroAllocTightPool")
-            }
-        }
-
-        impl MemoryPool for ZeroAllocTightPool {
-            fn name(&self) -> &'static str {
-                "ZeroAllocTightPool"
-            }
-
-            fn grow(&self, _reservation: &MemoryReservation, additional: usize) {
-                self.used.fetch_add(additional, Ordering::Relaxed);
-            }
-
-            fn shrink(&self, _reservation: &MemoryReservation, shrink: usize) {
-                self.used.fetch_sub(shrink, Ordering::Relaxed);
-            }
-
-            fn try_grow(
-                &self,
-                _reservation: &MemoryReservation,
-                additional: usize,
-            ) -> DataFusionResult<()> {
-                let mut current = self.used.load(Ordering::Relaxed);
-                loop {
-                    let Some(next) = current.checked_add(additional) else {
-                        return Err(DataFusionError::ResourcesExhausted(String::new()));
-                    };
-                    if next > self.limit {
-                        return Err(DataFusionError::ResourcesExhausted(String::new()));
-                    }
-                    match self.used.compare_exchange_weak(
-                        current,
-                        next,
-                        Ordering::AcqRel,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => return Ok(()),
-                        Err(actual) => current = actual,
-                    }
-                }
-            }
-
-            fn reserved(&self) -> usize {
-                self.used.load(Ordering::Relaxed)
-            }
-
-            fn memory_limit(&self) -> MemoryLimit {
-                MemoryLimit::Finite(self.limit)
-            }
-        }
-
-        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
-        let source = Arc::new(VortexSource::new(
-            Arc::clone(&schema).into(),
-            oracle_vortex_session(),
-        ));
-
-        let file_count = 64_usize;
-        let ranges_per_file = 3_usize;
-        let expected_segments = file_count * ranges_per_file;
-        let deep_prefix = "nested_segment/".repeat(36); // 540 bytes
-        let mut total_path_bytes = 0_usize;
-        let mut total_partition_bytes = 0_usize;
-
-        let files: Vec<PartitionedFile> = (0..file_count)
-            .map(|i| {
-                let path = format!("warehouse/{deep_prefix}part_{i:03}.vortex");
-                assert!(path.len() >= 512, "test path must exceed 512 bytes");
-                let region = format!("region_{i:03}_{}", "p".repeat(128));
-                let mut file = PartitionedFile::new(path, 16 * 1024 * 1024);
-                file.partition_values = vec![
-                    ScalarValue::Utf8(Some(region)),
-                    ScalarValue::Int64(Some(i64::try_from(i).expect("fits i64"))),
-                ];
-                file.extensions
-                    .insert(VortexAccessPlan::default().with_row_ranges(vec![
-                        0..512_000,
-                        1_024_000..1_536_000,
-                        2_048_000..2_560_000,
-                    ]));
-                total_path_bytes += file.object_meta.location.as_ref().len();
-                total_partition_bytes += file
-                    .partition_values
-                    .iter()
-                    .map(ScalarValue::size)
-                    .sum::<usize>();
-                file
-            })
-            .collect();
-
-        let cfg = FileScanConfigBuilder::new(
-            ObjectStoreUrl::parse("memory://morsel-oom").expect("parse url"),
-            source as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
-        )
-        .with_file_groups(vec![FileGroup::new(files)])
-        .build();
-
-        let workers = 16_usize;
-        let seed_bytes = workers * size_of::<(usize, RunningClaim)>();
-        let sched_bytes = MorselScheduler::estimated_bytes(&cfg, workers);
-        let total_needed = sched_bytes + seed_bytes;
-
-        // Non-circular check: `estimated_bytes` must cover the real owned
-        // allocations (vector backings + per-file `PartitionedFile` structs +
-        // long object paths + partition values + `workers` live materialized
-        // seed `PartitionedFile` clones).
-        let min_single_file_bytes = size_of::<PartitionedFile>()
-            + (total_path_bytes / file_count)
-            + (total_partition_bytes / file_count);
-        let independent_min_bytes = size_of::<MorselScheduler>()
-            + expected_segments * size_of::<ClaimSegment>()
-            + workers * size_of::<ActiveClaimSlot>()
-            + file_count * size_of::<PartitionedFile>()
-            + total_path_bytes
-            + total_partition_bytes
-            + workers * min_single_file_bytes;
-        assert!(
-            sched_bytes >= independent_min_bytes,
-            "estimated_bytes ({sched_bytes}) must cover owned path/partition/vector + worker seed-clone allocations ({independent_min_bytes})"
-        );
-        let single_worker_bytes = MorselScheduler::estimated_bytes(&cfg, 1);
-        assert!(
-            sched_bytes.saturating_sub(single_worker_bytes)
-                >= (workers - 1) * min_single_file_bytes,
-            "estimated_bytes must scale by >= (workers - 1) * min_single_file_bytes ({} vs {})",
-            sched_bytes.saturating_sub(single_worker_bytes),
-            (workers - 1) * min_single_file_bytes
-        );
-        assert!(
-            total_path_bytes >= file_count * 512,
-            "expected >= 512 bytes per file path, got {total_path_bytes}"
-        );
-
-        // Refused pre-admission boundary: zero heap allocations may occur when
-        // the pool rejects `try_new_reserved` one byte below `total_needed`.
-        let zero_alloc_pool: Arc<dyn MemoryPool> =
-            Arc::new(ZeroAllocTightPool::new(total_needed - 1));
-        let mut zero_alloc_res = FusedReservation::new("morsel-zero-alloc", &zero_alloc_pool);
-        let (zero_alloc_result, allocs) = count_thread_allocations(|| {
-            MorselScheduler::try_new_reserved(&cfg, workers, seed_bytes, &mut zero_alloc_res)
-        });
-        assert!(
-            matches!(
-                zero_alloc_result,
-                Err(DataFusionError::ResourcesExhausted(_))
-            ),
-            "zero-alloc tight pool must return ResourcesExhausted"
-        );
-        assert_eq!(
-            allocs, 0,
-            "refused try_new_reserved must perform zero heap allocations before reservation check"
-        );
-        assert_eq!(zero_alloc_res.reserved(), 0);
-        drop(zero_alloc_res);
-        assert_eq!(zero_alloc_pool.reserved(), 0);
-
-        // Standard GreedyMemoryPool one byte below required scheduling bytes
-        // must also refuse cleanly with zero residual reservation.
-        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(total_needed - 1));
-        let mut tight_res = FusedReservation::new("morsel-tight", &tight_pool);
-        let Err(err) = MorselScheduler::try_new_reserved(&cfg, workers, seed_bytes, &mut tight_res)
-        else {
-            panic!("pool 1 byte below scheduling footprint must refuse");
-        };
-        assert!(
-            matches!(err, DataFusionError::ResourcesExhausted(_)),
-            "expected ResourcesExhausted, got {err:?}"
-        );
-        assert_eq!(tight_res.reserved(), 0);
-        drop(tight_res);
-        assert_eq!(tight_pool.reserved(), 0);
-
-        // Exact-fit pool must admit scheduling vectors + owned file metadata +
-        // seeds, share one `Arc<PartitionedFile>` across each file's row ranges,
-        // and settle cleanly to zero on drop.
-        let exact_inner: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(total_needed));
-        let exact_pool = Arc::new(PeakTrackingPool::new(exact_inner));
-        let exact_dyn: Arc<dyn MemoryPool> = exact_pool.clone();
-        let mut exact_res = FusedReservation::new("morsel-exact", &exact_dyn);
-        let scheduler =
-            MorselScheduler::try_new_reserved(&cfg, workers, seed_bytes, &mut exact_res)
-                .expect("exact-fit pool must admit scheduling vectors");
-        assert_eq!(exact_res.reserved(), total_needed);
-        assert_eq!(exact_pool.peak_reserved(), total_needed);
-        assert_eq!(scheduler.segments.len(), expected_segments);
-        assert_eq!(scheduler.segments.capacity(), expected_segments);
-        assert_eq!(scheduler.slots.capacity(), workers);
-        for file_idx in 0..file_count {
-            let base = file_idx * ranges_per_file;
-            let first = &scheduler.segments[base].base_file;
-            assert_eq!(
-                Arc::strong_count(first),
-                ranges_per_file,
-                "all row-range segments of one file must share a single Arc<PartitionedFile>"
-            );
-            for offset in 1..ranges_per_file {
-                assert!(
-                    Arc::ptr_eq(first, &scheduler.segments[base + offset].base_file),
-                    "segments of the same file must not duplicate PartitionedFile"
-                );
-            }
-        }
-        drop(scheduler);
-        drop(exact_res);
-        assert_eq!(exact_pool.reserved(), 0);
-    }
-
-    /// Verifies that [`MorselScheduler::try_new_per_file_reserved`] coalesces
-    /// split [`FileRange`] slices of each physical file across `file_groups`
-    /// into one whole-file unit per file regardless of file size or worker
-    /// count, pre-admits memory via [`MorselScheduler::estimated_per_file_bytes`],
-    /// and settles cleanly to zero on drop.
-    ///
-    /// # Panics
-    ///
-    /// Panics if split ranges are not coalesced into one unit per file, if
-    /// tight-pool pre-admission fails to reject, or if reserved memory leaks.
-    #[test]
-    fn try_new_per_file_reserved_coalesces_split_file_ranges_and_pre_admits() {
-        use datafusion::error::DataFusionError;
-        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-
-        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
-        let source = Arc::new(VortexSource::new(
-            Arc::clone(&schema).into(),
-            oracle_vortex_session(),
-        ));
-        let file_size: u64 = 64 * 1024 * 1024; // 64 MiB each
-        let mut groups = Vec::new();
-        for f_idx in 0..4_usize {
-            let path = format!("part_{f_idx}.vortex");
-            for chunk in 0..4_i64 {
-                let start = chunk * 16 * 1024 * 1024;
-                let end = (chunk + 1) * 16 * 1024 * 1024;
-                let mut pf = PartitionedFile::new(path.clone(), file_size);
-                pf.range = Some(FileRange { start, end });
-                groups.push(FileGroup::new(vec![pf]));
-            }
-        }
-        let cfg = FileScanConfigBuilder::new(
-            ObjectStoreUrl::parse("memory://morsel-per-file").expect("parse url"),
-            source as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
-        )
-        .with_file_groups(groups)
-        .build();
-
-        let workers = 4_usize;
-        let est = MorselScheduler::estimated_per_file_bytes(&cfg, workers);
-        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(est - 1));
-        let mut tight_res = FusedReservation::new("per-file-tight", &tight_pool);
-        let Err(err) = MorselScheduler::try_new_per_file_reserved(&cfg, workers, 0, &mut tight_res)
-        else {
-            panic!("tight pool must reject per-file scheduler pre-admission");
-        };
-        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
-        drop(tight_res);
-        assert_eq!(tight_pool.reserved(), 0);
-
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(est));
-        let mut res = FusedReservation::new("per-file-exact", &pool);
-        let sched = MorselScheduler::try_new_per_file_reserved(&cfg, workers, 0, &mut res)
-            .expect("exact pool must admit per-file scheduler");
-        assert_eq!(
-            sched.total_units(),
-            4,
-            "16 split FileRanges across 4 files with 4 workers must coalesce to exactly 4 whole-file units"
-        );
-        let mut seen = Vec::new();
-        while let Some(m) = sched.next_for_worker(0) {
-            assert!(
-                m.file.range.is_none(),
-                "full-file contiguous ranges must collapse to unsliced range: None"
-            );
-            seen.push(m.file.object_meta.location.to_string());
-        }
-        assert_eq!(seen.len(), 4);
-        drop(sched);
-        drop(res);
-        assert_eq!(pool.reserved(), 0);
-    }
-
-    /// Verifies that `ActiveClaimSlot::remaining_ns` paces remaining granules
-    /// strictly by units actually read rather than units skipped unread, and
-    /// resets skipped accounting on each newly installed claim.
-    ///
-    /// # Panics
-    ///
-    /// Panics if remaining time estimates include skipped units or fail to reset.
-    #[test]
-    fn active_claim_slot_paces_by_read_units_excluding_skipped() {
-        let slot = ActiveClaimSlot::new();
-        slot.install(0, 100);
-        slot.started_ns.store(0, Ordering::Relaxed);
-        assert_eq!(slot.advance(60), Some((0, 60)));
-
-        // All 60 taken units read: 40 remaining * 1 ms / 60 read.
-        assert_eq!(slot.remaining_ns(1_000_000), Some(666_666));
-
-        // 50 of 60 units skipped unread: 40 remaining * 1 ms / 10 read.
-        slot.record_skipped(50);
-        assert_eq!(slot.remaining_ns(1_000_000), Some(4_000_000));
-
-        // All 60 units skipped unread: 40 remaining * 1 ms / max(0, 1).
-        slot.record_skipped(10);
-        assert_eq!(slot.remaining_ns(1_000_000), Some(40_000_000));
-
-        // Installing a fresh claim resets the skipped counter.
-        slot.install(0, 100);
-        slot.started_ns.store(0, Ordering::Relaxed);
-        assert_eq!(slot.advance(60), Some((0, 60)));
-        assert_eq!(slot.remaining_ns(1_000_000), Some(666_666));
-    }
-
-    /// Verifies that [`MorselScheduler::try_split_running`] enforces the
-    /// half-duration floor (`remaining_ns / 2 >= split_floor_ns`), declining
-    /// short-remaining claims below the floor and splitting once the floor is
-    /// cleared.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a claim below the floor is split or a claim clearing the floor
-    /// is declined.
-    #[test]
-    fn try_split_running_declines_claims_below_half_duration_floor() {
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let source = Arc::new(VortexSource::new(
-            Arc::clone(&schema).into(),
-            oracle_vortex_session(),
-        ));
-        let file = PartitionedFile::new("floor.vortex", 64 * 1024 * 1024)
-            .with_extension(Arc::new(VortexAccessPlan::default().with_row_range(0..100)));
-        let cfg = FileScanConfigBuilder::new(
-            ObjectStoreUrl::parse("memory://morsel-floor").expect("parse url"),
-            source as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
-        )
-        .with_file_groups(vec![FileGroup::new(vec![file])])
-        .build();
-
-        // High floor declines splitting a running claim with short remaining time.
-        let high_floor =
-            MorselScheduler::new(&cfg, 2).with_split_floor_ns(u128::from(u64::MAX / 4));
-        high_floor.slots[0].granule.store(1, Ordering::Relaxed);
-        high_floor.slots[0].started_ns.store(0, Ordering::Relaxed);
-        high_floor.slots[0].install(0, 100);
-        assert_eq!(high_floor.slots[0].advance(20), Some((0, 20)));
-        assert!(
-            high_floor.try_split_running(1).is_none(),
-            "try_split_running must decline when remaining_ns / 2 < split_floor_ns"
-        );
-
-        // Once the floor is cleared, the same running claim is split cleanly.
-        let zero_floor = MorselScheduler::new(&cfg, 2).with_split_floor_ns(0);
-        zero_floor.slots[0].granule.store(1, Ordering::Relaxed);
-        zero_floor.slots[0].started_ns.store(0, Ordering::Relaxed);
-        zero_floor.slots[0].install(0, 100);
-        assert_eq!(zero_floor.slots[0].advance(20), Some((0, 20)));
-        let split = zero_floor
-            .try_split_running(1)
-            .expect("claim clearing the half-duration floor must split");
-        assert_eq!((split.1, split.2), (60, 100));
-    }
-
-    /// Verifies through a real Vortex scan with zone-map/predicate pruning that
-    /// empty (skipped) morsels call [`MorselScheduler::record_skipped_for_worker`]
-    /// and raise the worker's estimated remaining time so `try_split_running`
-    /// selects that worker as the split victim over an unskipped peer.
-    ///
-    /// # Panics
-    ///
-    /// Panics if Vortex scan setup fails, pruned granules yield batches, or
-    /// victim selection ignores skipped-unit pacing.
-    #[tokio::test]
-    async fn production_scan_skipped_morsels_pace_victim_selection() {
-        use datafusion::config::ConfigOptions;
-        use datafusion::datasource::physical_plan::FileSource as _;
-        use datafusion::object_store::ObjectStoreExt as _;
-        use datafusion::object_store::memory::InMemory;
-        use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
-        use datafusion::scalar::ScalarValue;
-        use futures_util::StreamExt as _;
-        use vortex::array::IntoArray as _;
-        use vortex::array::arrays::{PrimitiveArray, StructArray};
-        use vortex::file::WriteOptionsSessionExt as _;
-
-        let session = oracle_vortex_session();
-        let store: Arc<dyn datafusion::object_store::ObjectStore> = Arc::new(InMemory::new());
-        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
-
-        // Write 2 Vortex files of 32,768 sorted rows each (4 granules of 8,192 rows).
-        // File A has k in [0..32_768); File B has k in [100_000..132_768).
-        // Filter `k >= 200_000` zone-map prunes every granule of File A (0 batches).
-        let mut files = Vec::new();
-        for (name, base) in [("pruned.vortex", 0_i64), ("kept.vortex", 100_000_i64)] {
-            let vals: Vec<i64> = (base..base + 32_768).collect();
-            let vx =
-                StructArray::try_from_iter([("k", PrimitiveArray::from_iter(vals).into_array())])
-                    .expect("struct array")
-                    .into_array();
-            let mut bytes = Vec::new();
-            session
-                .write_options()
-                .write(&mut bytes, vx.to_array_stream())
-                .await
-                .expect("write vortex");
-            let len = u64::try_from(bytes.len()).expect("u64 len");
-            let path = datafusion::object_store::path::Path::from(name);
-            store.put(&path, bytes.into()).await.expect("put file");
-            let pf = PartitionedFile::new(name, len).with_extension(Arc::new(
-                VortexAccessPlan::default().with_row_range(0..32_768),
-            ));
-            files.push(pf);
-        }
-
-        // Pruning predicate: k >= 200_000 (prunes all granules of pruned.vortex).
-        let pruning_pred: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
-            Arc::new(BinaryExpr::new(
-                Arc::new(Column::new("k", 0)),
-                datafusion::logical_expr::Operator::GtEq,
-                Arc::new(Literal::new(ScalarValue::Int64(Some(200_000)))),
-            ));
-        let base_source = VortexSource::new(Arc::clone(&schema).into(), session);
-        let pushed = base_source
-            .try_pushdown_filters(vec![pruning_pred], &ConfigOptions::default())
-            .expect("pushdown")
-            .updated_node
-            .expect("updated VortexSource");
-        let source = Arc::new(
-            (&*pushed as &dyn Any)
-                .downcast_ref::<VortexSource>()
-                .expect("VortexSource")
-                .clone(),
-        );
-        let cfg = FileScanConfigBuilder::new(
-            ObjectStoreUrl::parse("memory://morsel-skip-scan").expect("parse url"),
-            Arc::clone(&source) as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
-        )
-        .with_file_groups(vec![FileGroup::new(files)])
-        .build();
-
-        // 3 workers: worker 0 scans pruned.vortex (file 0), worker 1 scans kept.vortex (file 1),
-        // worker 2 is the idle thief that calls try_split_running(2).
-        let sched = MorselScheduler::new(&cfg, 3).with_split_floor_ns(0);
-        // Install full-file claims on slots 0 and 1 with identical elapsed time and granule size.
-        let seg0_lo = sched.segments[0].unit_start;
-        let seg0_hi = sched.segments[0].unit_end;
-        let seg1_lo = sched.segments[1].unit_start;
-        let seg1_hi = sched.segments[1].unit_end;
-        let granule = ((seg0_hi - seg0_lo) / 4).max(1);
-        sched.next_unit.store(sched.total_units, Ordering::Release);
-        sched.slots[0]
-            .granule
-            .store(u64::from(granule), Ordering::Relaxed);
-        sched.slots[0].started_ns.store(0, Ordering::Relaxed);
-        sched.slots[0].install(seg0_lo, seg0_hi);
-        sched.slots[1]
-            .granule
-            .store(u64::from(granule), Ordering::Relaxed);
-        sched.slots[1].started_ns.store(0, Ordering::Relaxed);
-        sched.slots[1].install(seg1_lo, seg1_hi);
-
-        // Worker 0 advances two granules through the real Vortex scan; both are
-        // zone-map pruned (0 batches) and recorded via `record_skipped_for_worker`.
-        for _ in 0..2 {
-            let morsel = sched.next_for_worker(0).expect("w0 morsel");
-            let units = morsel.units;
-            let mut stream = source
-                .open_scan_batches(Arc::clone(&store), &cfg, morsel.group_idx, morsel.file)
-                .expect("open")
-                .await
-                .expect("stream");
-            let mut batches = 0usize;
-            while let Some(item) = stream.next().await {
-                let _ = item.expect("batch");
-                batches += 1;
-            }
-            assert_eq!(batches, 0, "zone-map predicate must prune granule");
-            sched.record_skipped_for_worker(0, units);
-        }
-
-        // Worker 1 advances the same two granules without skips (simulating read granules).
-        for _ in 0..2 {
-            let _ = sched.next_for_worker(1).expect("w1 morsel");
-        }
-        assert!(
-            sched.slots[0].skipped.load(Ordering::Relaxed) > 0,
-            "production scan loop must record skipped units on slot 0"
-        );
-
-        // Both workers have identical remaining granules and elapsed time, but
-        // worker 0 skipped its first 2 granules unread (higher remaining_ns) while
-        // worker 1 read 2 granules. Worker 2 must pick worker 0 as the split victim.
-        let (victim_seg, split_lo, split_hi) =
-            sched.try_split_running(2).expect("thief must split victim");
-        assert_eq!(
-            victim_seg, 0,
-            "victim selection must prefer slot 0 whose skipped units did not lower its pace"
-        );
-        assert!(split_lo < split_hi && split_lo >= seg0_lo && split_hi <= seg0_hi);
-    }
-
-    /// Verifies that finishing a live split-eligible claim via `clear_if_owned`
-    /// while a peer concurrently probes `try_split_from_slots` with elapsed
-    /// time above the floor cleanly settles the finish-vs-split race and leaves
-    /// the slot idle without stranding the peer or leaking state.
-    #[test]
-    fn concurrent_finish_declines_live_split_and_leaves_slot_idle() {
-        let slots = [ActiveClaimSlot::new()];
-        let started_ns = 1_000_000u64;
-        let probe_now_ns = started_ns + 10_000_000;
-        let phase = std::sync::atomic::AtomicU8::new(0);
-
-        // 0. Live claim with `now_ns > started_ns` reaches `victim.try_split()`,
-        //    returns `Some((50, 100))`, and subsequent `clear_if_owned` clears the
-        //    truncated `[0, 50)` range cleanly.
-        slots[0].set_started_ns(started_ns);
-        slots[0].install(0, 100);
-        assert_eq!(
-            try_split_from_slots(&slots, usize::MAX, probe_now_ns, 1),
-            Some((50, 100))
-        );
-        assert_eq!(slots[0].state_range(), (0, 50));
-        assert_eq!(slots[0].remaining(), 50);
-        slots[0].clear_if_owned(0, 100);
-        assert_eq!(slots[0].remaining(), 0);
-        assert!(try_split_from_slots(&slots, usize::MAX, probe_now_ns, 0).is_none());
-
-        // 1. Peer observes live claim that passes elapsed > 0 and rem / 2 >= 1;
-        //    owner finishes via clear_if_owned before split, declining the probe.
-        slots[0].set_started_ns(started_ns);
-        slots[0].install(0, 100);
-        let declined = std::thread::scope(|s| {
-            let h = s.spawn(|| {
-                let mut saw_live_eligible = false;
-                loop {
-                    if slots[0].remaining() > 0
-                        && slots[0]
-                            .remaining_ns(probe_now_ns)
-                            .is_some_and(|rem| rem / 2 >= 1)
-                    {
-                        saw_live_eligible = true;
-                        let _ = phase.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
-                    }
-                    if phase.load(Ordering::Acquire) >= 2 {
-                        let split = try_split_from_slots(&slots, usize::MAX, probe_now_ns, 1);
-                        let direct = slots[0].try_split();
-                        return saw_live_eligible && split.is_none() && direct.is_none();
-                    }
-                    std::thread::yield_now();
-                }
-            });
-            while phase.load(Ordering::Acquire) < 1 {
-                std::thread::yield_now();
-            }
-            slots[0].clear_if_owned(0, 100);
-            phase.store(2, Ordering::Release);
-            h.join().expect("peer thread joins cleanly")
-        });
-        assert!(
-            declined,
-            "peer must observe live split-eligible claim and see split declined after finish"
-        );
-        assert_eq!(slots[0].remaining(), 0);
-        assert!(try_split_from_slots(&slots, usize::MAX, probe_now_ns, 0).is_none());
-
-        // 2. Real concurrent race: owner advances and finishes via `clear_if_owned`
-        //    while peer calls `try_split_from_slots`, preserving exact-once ownership
-        //    over `0..100` with zero overlap and zero dropped units.
-        let barrier = std::sync::Barrier::new(2);
-        for _ in 0..64 {
-            slots[0].set_started_ns(started_ns);
-            slots[0].install(0, 100);
-            let mut owned = [0u8; 100];
-            let split = std::thread::scope(|s| {
-                let h = s.spawn(|| {
-                    barrier.wait();
-                    try_split_from_slots(&slots, usize::MAX, probe_now_ns, 1)
-                });
-                barrier.wait();
-                while let Some((lo, hi)) = slots[0].advance(1) {
-                    for u in lo..hi {
-                        owned[u as usize] += 1;
-                    }
-                }
-                slots[0].clear_if_owned(0, 100);
-                h.join().expect("racing peer thread joins cleanly")
-            });
-            if let Some((lo, hi)) = split {
-                assert!(lo < hi && hi <= 100, "invalid split range ({lo}, {hi})");
-                for u in lo..hi {
-                    owned[u as usize] += 1;
-                }
-            }
-            assert_eq!(
-                owned, [1u8; 100],
-                "every unit must be owned exactly once with zero overlap or drops"
-            );
-            assert_eq!(slots[0].remaining(), 0);
-            assert!(try_split_from_slots(&slots, usize::MAX, probe_now_ns, 0).is_none());
-        }
-    }
-}
+mod tests;

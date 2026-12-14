@@ -1,445 +1,450 @@
 #[cfg(test)]
 use super::OwnedGroupKey;
 use super::{
-    ArenaStr, Array, BinaryArray, BinaryViewArray, BoundedStringInterner, ByteArena,
-    DataFusionError, DataFusionResult, DataType, Date32Array, Date64Array, DictCodeCache,
+    ArenaStr, Array, BinaryArray, BinaryViewArray, BoundedStringInterner, ByteArena, BytesInterner,
+    DataFusionError, DataFusionResult, DataType, Date32Array, Date64Array, DictCodeTile,
     DictTileRef, DistinctSwwcStage, DistinctWorkerStream, Float32Array, Float64Array,
-    FusedGroupKey, IngestBudget, Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray,
-    LargeStringArray, LocalByteHasher, MergeGroupKey, RiderColSpec, RiderKind, RiderState,
-    StringArray, StringViewArray, TileColumn, TileValidity, TimeUnit, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
-    UInt16Array, UInt32Array, UInt64Array, WorkerGroupTable, resolve_arrow_dict_entry,
-    try_intern_bytes, try_intern_bytes_with_hash,
+    FusedGroupKey, GroupedScratchKey, IngestBudget, Int8Array, Int16Array, Int32Array, Int64Array,
+    LargeBinaryArray, LargeStringArray, LocalByteHasher, MergeGroupKey, PrimitiveTile,
+    RiderColSpec, RiderKind, RiderState, StringArray, StringViewArray, TileColumn, TileScratch,
+    TileValidity, TimeUnit, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array, WorkerGroupTable, resolve_arrow_dict_entry, try_intern_bytes,
+    try_intern_bytes_with_hash,
 };
 
-/// Ingests `num_rows` of a global string/binary distinct column into `stream`,
-/// marking dictionary codes in a compact L1-resident `u64` bitmap BEFORE
-/// string byte resolution, arena copy, or SWWC push (reusing cached
-/// [`RetainedFlatDict::entry_hashes`] when available), and interning
-/// non-dictionary fallback strings via [`BoundedStringInterner`].
+/// Interns one non-null dictionary code from `dict_ref` into `arena`, reusing
+/// cached `entry_hashes` when available.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError::ResourcesExhausted`] on OOM,
-/// [`DataFusionError::Internal`] on out-of-bounds dictionary codes, or
-/// [`DataFusionError::Execution`] for unsupported column types.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal global bytes distinct helper passing column, dict cache, string interner, arena, hasher, stream, and memory budget"
-)]
-pub(super) fn ingest_global_bytes_distinct(
-    col: &TileColumn<'_>,
-    num_rows: usize,
-    dict_cache: &mut DictCodeCache,
-    str_interner: &mut BoundedStringInterner,
+/// Returns [`DataFusionError::Internal`] if `code` is out of bounds or
+/// [`DataFusionError::ResourcesExhausted`] if `budget` refuses arena growth.
+#[inline]
+fn intern_dict_entry_bytes(
+    dict_ref: DictTileRef<'_>,
+    entry_hashes: Option<&[u64]>,
+    code: u32,
     arena: &mut ByteArena,
     hasher: &LocalByteHasher,
-    stream: &mut DistinctWorkerStream<(), ArenaStr>,
     budget: &mut IngestBudget<'_>,
-) -> DataFusionResult<usize> {
-    macro_rules! ingest_dict_codes {
-        ($dict_ref:expr, $codes:expr) => {{
-            let dict_ref: DictTileRef<'_> = $dict_ref;
-            if dict_cache.try_bind_bitmap_ref(dict_ref, budget)? {
-                #[cfg(test)]
-                {
-                    let valid_rows = match $codes.validity {
-                        TileValidity::AllValid => num_rows,
-                        TileValidity::AllNull => 0,
-                        TileValidity::Mask(mask) => mask[..num_rows].iter().filter(|&&v| v).count(),
-                    };
-                    dict_cache.dedup_skips = dict_cache.dedup_skips.saturating_add(valid_rows);
-                }
-                return Ok(0);
-            }
-            let dict_len = dict_ref.len();
-            let all_values_valid = dict_ref.all_values_valid();
-            let entry_hashes = dict_ref.entry_hashes();
-            let mut stage = DistinctSwwcStage::from_stream(stream.prepare_stage(budget)?);
-            match $codes.validity {
-                TileValidity::AllValid => {
-                    const CHUNK: usize = 1_024;
-                    let mut new_codes = [0u32; CHUNK];
-                    for chunk in $codes.values[..num_rows].chunks(CHUNK) {
-                        let max_code = chunk.iter().copied().fold(0, |a, b| a.max(b));
-                        if !matches!(usize::try_from(max_code), Ok(m) if m < dict_len) {
-                            return Err(DataFusionError::Internal(format!(
-                                "dictionary code {max_code} out of bounds for dict len={dict_len}"
-                            )));
-                        }
-                        let mut new_len = 0usize;
-                        let mut prev_code: Option<u32> = None;
-                        let seen = &mut dict_cache.seen_bits;
-                        for &raw_code in chunk {
-                            let code_u32 = u32::from(raw_code);
-                            if prev_code == Some(code_u32) {
-                                continue;
-                            }
-                            prev_code = Some(code_u32);
-                            let code = code_u32 as usize;
-                            let word = code >> 6;
-                            let bit = 1u64 << (code & 63);
-                            let prev = seen[word];
-                            if (prev & bit) == 0 {
-                                seen[word] = prev | bit;
-                                new_codes[new_len] = code_u32;
-                                new_len += 1;
-                            }
-                        }
-                        #[cfg(test)]
-                        {
-                            dict_cache.dedup_skips = dict_cache
-                                .dedup_skips
-                                .saturating_add(chunk.len().saturating_sub(new_len));
-                        }
-                        for &code in &new_codes[..new_len] {
-                            let idx = code as usize;
-                            if !all_values_valid && !dict_ref.is_value_valid(idx) {
-                                continue;
-                            }
-                            let bytes = dict_ref.get_bytes(code).ok_or_else(|| {
-                                DataFusionError::Internal(format!(
-                                    "dictionary code {code} out of bounds for dict len={dict_len}"
-                                ))
-                            })?;
-                            let interned =
-                                if let Some(h) = entry_hashes.and_then(|hs| hs.get(idx).copied()) {
-                                    try_intern_bytes_with_hash(arena, bytes, h, budget)?
-                                } else {
-                                    try_intern_bytes(arena, bytes, hasher, budget)?
-                                };
-                            stage.try_push(
-                                ((), 0),
-                                (interned, interned.hash),
-                                arena,
-                                stream,
-                                budget,
-                            )?;
-                        }
-                    }
-                }
-                TileValidity::AllNull => {}
-                TileValidity::Mask(mask) => {
-                    let mut prev_code: Option<u32> = None;
-                    for r in 0..num_rows {
-                        if mask[r] {
-                            let code = u32::from($codes.values[r]);
-                            if prev_code == Some(code) {
-                                #[cfg(test)]
-                                {
-                                    dict_cache.dedup_skips =
-                                        dict_cache.dedup_skips.saturating_add(1);
-                                }
-                                continue;
-                            }
-                            prev_code = Some(code);
-                            let idx = usize::try_from(code).map_err(|_| {
-                                DataFusionError::Internal(format!(
-                                    "dictionary code {code} exceeds usize for dict len={dict_len}"
-                                ))
-                            })?;
-                            if idx >= dict_len {
-                                return Err(DataFusionError::Internal(format!(
-                                    "dictionary code {code} out of bounds for dict len={dict_len}"
-                                )));
-                            }
-                            let word = idx >> 6;
-                            let bit = 1u64 << (idx & 63);
-                            let prev = dict_cache.seen_bits[word];
-                            if (prev & bit) == 0 {
-                                dict_cache.seen_bits[word] = prev | bit;
-                                if !all_values_valid && !dict_ref.is_value_valid(idx) {
-                                    continue;
-                                }
-                                let bytes = dict_ref.get_bytes(code).ok_or_else(|| {
-                                    DataFusionError::Internal(format!(
-                                        "dictionary code {code} out of bounds for dict len={dict_len}"
-                                    ))
-                                })?;
-                                let interned = if let Some(h) =
-                                    entry_hashes.and_then(|hs| hs.get(idx).copied())
-                                {
-                                    try_intern_bytes_with_hash(arena, bytes, h, budget)?
-                                } else {
-                                    try_intern_bytes(arena, bytes, hasher, budget)?
-                                };
-                                stage.try_push(
-                                    ((), 0),
-                                    (interned, interned.hash),
-                                    arena,
-                                    stream,
-                                    budget,
-                                )?;
-                            } else {
-                                #[cfg(test)]
-                                {
-                                    dict_cache.dedup_skips =
-                                        dict_cache.dedup_skips.saturating_add(1);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            stage.try_flush(stream, budget)?;
-            return Ok(num_rows);
-        }};
-    }
-
-    match col {
-        TileColumn::DictFlatU32 { dict, codes } => {
-            ingest_dict_codes!(DictTileRef::Flat(dict), codes)
-        }
-        TileColumn::DictFlatU16 { dict, codes } => {
-            ingest_dict_codes!(DictTileRef::Flat(dict), codes)
-        }
-        TileColumn::DictFlatU8 { dict, codes } => {
-            ingest_dict_codes!(DictTileRef::Flat(dict), codes)
-        }
-        TileColumn::DictVarBinViewU32 {
-            dict,
-            validity,
-            entry_hashes,
-            codes,
-        } => ingest_dict_codes!(
-            DictTileRef::VarBinView {
-                dict,
-                validity,
-                entry_hashes: *entry_hashes,
-            },
-            codes
-        ),
-        TileColumn::DictVarBinViewU16 {
-            dict,
-            validity,
-            entry_hashes,
-            codes,
-        } => ingest_dict_codes!(
-            DictTileRef::VarBinView {
-                dict,
-                validity,
-                entry_hashes: *entry_hashes,
-            },
-            codes
-        ),
-        TileColumn::DictVarBinViewU8 {
-            dict,
-            validity,
-            entry_hashes,
-            codes,
-        } => ingest_dict_codes!(
-            DictTileRef::VarBinView {
-                dict,
-                validity,
-                entry_hashes: *entry_hashes,
-            },
-            codes
-        ),
-        _ => {
-            let mut stage = DistinctSwwcStage::from_stream(stream.prepare_stage(budget)?);
-            let mut prev_interned: Option<ArenaStr> = None;
-            for r in 0..num_rows {
-                if let Some(bytes) = col.extract_bytes(r)? {
-                    if let Some(prev) = prev_interned
-                        && arena.as_bytes(prev) == bytes
-                    {
-                        continue;
-                    }
-                    let interned = str_interner.try_intern(bytes, arena, hasher, budget)?;
-                    prev_interned = Some(interned);
-                    stage.try_push(((), 0), (interned, interned.hash), arena, stream, budget)?;
-                }
-            }
-            stage.try_flush(stream, budget)?;
-            Ok(num_rows)
-        }
+) -> DataFusionResult<ArenaStr> {
+    let idx = code as usize;
+    let dict_len = dict_ref.len();
+    let bytes = dict_ref.get_bytes(code).ok_or_else(|| {
+        DataFusionError::Internal(format!(
+            "dictionary code {code} out of bounds for dict len={dict_len}"
+        ))
+    })?;
+    if let Some(h) = entry_hashes.and_then(|hs| hs.get(idx).copied()) {
+        try_intern_bytes_with_hash(arena, bytes, h, budget)
+    } else {
+        try_intern_bytes(arena, bytes, hasher, budget)
     }
 }
 
-/// Ingests `num_rows` of a grouped string/binary distinct column into `stream`,
-/// caching `(ArenaStr, hash)` per dictionary code via [`DictCodeCache`] and
-/// interning non-dictionary fallback strings via [`BoundedStringInterner`] so
-/// repeated strings copy at most once into `arena`.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::ResourcesExhausted`] on OOM,
-/// [`DataFusionError::Internal`] on out-of-bounds dictionary codes, or
-/// [`DataFusionError::Execution`] for unsupported column types.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal tile ingestion helper passing borrowed keys, hashes, dict cache, string interner, arena, optional presence trackers, and memory budget"
-)]
-pub(super) fn ingest_grouped_bytes_distinct<K: MergeGroupKey>(
-    col: &TileColumn<'_>,
-    num_rows: usize,
-    row_keys: &[K],
-    row_hashes: &[u64],
-    dict_cache: &mut DictCodeCache,
-    str_interner: &mut BoundedStringInterner,
-    arena: &mut ByteArena,
-    hasher: &LocalByteHasher,
-    stream: &mut DistinctWorkerStream<K, ArenaStr>,
-    mut single_null_groups: Option<&mut WorkerGroupTable<K>>,
-    mut multi_any_distinct: Option<&mut [bool]>,
-    budget: &mut IngestBudget<'_>,
-) -> DataFusionResult<()> {
-    macro_rules! ingest_dict_codes {
-        ($dict_ref:expr, $codes:expr) => {{
-            let dict_ref: DictTileRef<'_> = $dict_ref;
-            dict_cache.try_bind_ref_with_slots(dict_ref, false, budget)?;
-            let mut stage = DistinctSwwcStage::from_stream(stream.prepare_stage(budget)?);
-            match $codes.validity {
-                TileValidity::AllValid => {
-                    for r in 0..num_rows {
-                        if let Some(interned) = dict_cache.resolve_or_intern_ref(
-                            dict_ref,
-                            u32::from($codes.values[r]),
-                            arena,
-                            hasher,
-                            budget,
-                        )? {
-                            stage.try_push(
-                                (row_keys[r], row_hashes[r]),
-                                (interned, interned.hash),
-                                arena,
-                                stream,
-                                budget,
-                            )?;
-                            if let Some(mask_out) = multi_any_distinct.as_deref_mut() {
-                                mask_out[r] = true;
-                            }
-                        } else if let Some(groups) = single_null_groups.as_deref_mut() {
-                            let _ = groups.try_probe_or_insert(
-                                row_keys[r],
-                                row_hashes[r],
-                                arena,
-                                budget,
-                            )?;
-                        }
-                    }
+impl DistinctWorkerStream<(), ArenaStr> {
+    /// Scans an all-valid dictionary code slice in L1-resident chunks, marking
+    /// first-seen codes in `interner.dict_cache.seen_bits` before resolving
+    /// bytes or staging pairs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] on out-of-bounds dictionary codes
+    /// or [`DataFusionError::ResourcesExhausted`] on OOM.
+    fn ingest_global_dict_all_valid<C: Copy + Into<u32> + Ord>(
+        &mut self,
+        dict_ref: DictTileRef<'_>,
+        values: &[C],
+        interner: &mut BytesInterner<'_>,
+        arena: &mut ByteArena,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<()> {
+        const CHUNK: usize = 1_024;
+        let dict_len = dict_ref.len();
+        let all_values_valid = dict_ref.all_values_valid();
+        let entry_hashes = dict_ref.entry_hashes();
+        let mut stage = DistinctSwwcStage::from_stream(self.prepare_stage(budget)?);
+        let mut new_codes = [0u32; CHUNK];
+        for chunk in values.chunks(CHUNK) {
+            let max_code = chunk.iter().copied().fold(0u32, |a, b| a.max(b.into()));
+            if !matches!(usize::try_from(max_code), Ok(m) if m < dict_len) {
+                return Err(DataFusionError::Internal(format!(
+                    "dictionary code {max_code} out of bounds for dict len={dict_len}"
+                )));
+            }
+            let mut new_len = 0usize;
+            let mut prev_code: Option<u32> = None;
+            let seen = &mut interner.dict_cache.seen_bits;
+            for &raw_code in chunk {
+                let code_u32 = raw_code.into();
+                if prev_code == Some(code_u32) {
+                    continue;
                 }
-                TileValidity::AllNull => {
-                    if let Some(groups) = single_null_groups.as_deref_mut() {
-                        for r in 0..num_rows {
-                            let _ = groups.try_probe_or_insert(
-                                row_keys[r],
-                                row_hashes[r],
-                                arena,
-                                budget,
-                            )?;
-                        }
-                    }
-                }
-                TileValidity::Mask(mask) => {
-                    for r in 0..num_rows {
-                        if mask[r]
-                            && let Some(interned) = dict_cache.resolve_or_intern_ref(
-                                dict_ref,
-                                u32::from($codes.values[r]),
-                                arena,
-                                hasher,
-                                budget,
-                            )?
-                        {
-                            stage.try_push(
-                                (row_keys[r], row_hashes[r]),
-                                (interned, interned.hash),
-                                arena,
-                                stream,
-                                budget,
-                            )?;
-                            if let Some(mask_out) = multi_any_distinct.as_deref_mut() {
-                                mask_out[r] = true;
-                            }
-                        } else if let Some(groups) = single_null_groups.as_deref_mut() {
-                            let _ = groups.try_probe_or_insert(
-                                row_keys[r],
-                                row_hashes[r],
-                                arena,
-                                budget,
-                            )?;
-                        }
-                    }
+                prev_code = Some(code_u32);
+                let code = code_u32 as usize;
+                let word = code >> 6;
+                let bit = 1u64 << (code & 63);
+                let prev = seen[word];
+                if (prev & bit) == 0 {
+                    seen[word] = prev | bit;
+                    new_codes[new_len] = code_u32;
+                    new_len += 1;
                 }
             }
-            stage.try_flush(stream, budget)?;
-            return Ok(());
-        }};
+            #[cfg(test)]
+            {
+                interner.dict_cache.dedup_skips = interner
+                    .dict_cache
+                    .dedup_skips
+                    .saturating_add(chunk.len().saturating_sub(new_len));
+            }
+            for &code in &new_codes[..new_len] {
+                if !all_values_valid && !dict_ref.is_value_valid(code as usize) {
+                    continue;
+                }
+                let interned = intern_dict_entry_bytes(
+                    dict_ref,
+                    entry_hashes,
+                    code,
+                    arena,
+                    interner.hasher,
+                    budget,
+                )?;
+                stage.try_push(((), 0), (interned, interned.hash), arena, self, budget)?;
+            }
+        }
+        stage.try_flush(self, budget)
     }
 
-    match col {
-        TileColumn::DictFlatU32 { dict, codes } => {
-            ingest_dict_codes!(DictTileRef::Flat(dict), codes)
+    /// Scans a masked dictionary code slice, marking first-seen codes in
+    /// `interner.dict_cache.seen_bits` before resolving bytes or staging pairs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] on out-of-bounds dictionary codes
+    /// or [`DataFusionError::ResourcesExhausted`] on OOM.
+    fn ingest_global_dict_masked<C: Copy + Into<u32>>(
+        &mut self,
+        dict_ref: DictTileRef<'_>,
+        values: &[C],
+        mask: &[bool],
+        interner: &mut BytesInterner<'_>,
+        arena: &mut ByteArena,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<()> {
+        let dict_len = dict_ref.len();
+        let all_values_valid = dict_ref.all_values_valid();
+        let entry_hashes = dict_ref.entry_hashes();
+        let mut stage = DistinctSwwcStage::from_stream(self.prepare_stage(budget)?);
+        let mut prev_code: Option<u32> = None;
+        for (r, &raw_code) in values.iter().enumerate() {
+            if !mask[r] {
+                continue;
+            }
+            let code = raw_code.into();
+            if prev_code == Some(code) {
+                #[cfg(test)]
+                {
+                    interner.dict_cache.dedup_skips =
+                        interner.dict_cache.dedup_skips.saturating_add(1);
+                }
+                continue;
+            }
+            prev_code = Some(code);
+            let idx = usize::try_from(code).map_err(|_| {
+                DataFusionError::Internal(format!(
+                    "dictionary code {code} exceeds usize for dict len={dict_len}"
+                ))
+            })?;
+            if idx >= dict_len {
+                return Err(DataFusionError::Internal(format!(
+                    "dictionary code {code} out of bounds for dict len={dict_len}"
+                )));
+            }
+            let word = idx >> 6;
+            let bit = 1u64 << (idx & 63);
+            let prev = interner.dict_cache.seen_bits[word];
+            if (prev & bit) != 0 {
+                #[cfg(test)]
+                {
+                    interner.dict_cache.dedup_skips =
+                        interner.dict_cache.dedup_skips.saturating_add(1);
+                }
+                continue;
+            }
+            interner.dict_cache.seen_bits[word] = prev | bit;
+            if !all_values_valid && !dict_ref.is_value_valid(idx) {
+                continue;
+            }
+            let interned = intern_dict_entry_bytes(
+                dict_ref,
+                entry_hashes,
+                code,
+                arena,
+                interner.hasher,
+                budget,
+            )?;
+            stage.try_push(((), 0), (interned, interned.hash), arena, self, budget)?;
         }
-        TileColumn::DictFlatU16 { dict, codes } => {
-            ingest_dict_codes!(DictTileRef::Flat(dict), codes)
+        stage.try_flush(self, budget)
+    }
+
+    /// Binds `dict_ref`'s bitmap and ingests `num_rows` of dictionary codes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] on out-of-bounds dictionary codes
+    /// or [`DataFusionError::ResourcesExhausted`] on OOM.
+    fn ingest_global_dict_codes<C: Copy + Into<u32> + Ord>(
+        &mut self,
+        dict_ref: DictTileRef<'_>,
+        codes: &PrimitiveTile<'_, C>,
+        num_rows: usize,
+        interner: &mut BytesInterner<'_>,
+        arena: &mut ByteArena,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<usize> {
+        if interner.dict_cache.try_bind_bitmap_ref(dict_ref, budget)? {
+            #[cfg(test)]
+            {
+                let valid_rows = match codes.validity {
+                    TileValidity::AllValid => num_rows,
+                    TileValidity::AllNull => 0,
+                    TileValidity::Mask(mask) => mask[..num_rows].iter().filter(|&&v| v).count(),
+                };
+                interner.dict_cache.dedup_skips =
+                    interner.dict_cache.dedup_skips.saturating_add(valid_rows);
+            }
+            return Ok(0);
         }
-        TileColumn::DictFlatU8 { dict, codes } => {
-            ingest_dict_codes!(DictTileRef::Flat(dict), codes)
+        match codes.validity {
+            TileValidity::AllValid => self.ingest_global_dict_all_valid(
+                dict_ref,
+                &codes.values[..num_rows],
+                interner,
+                arena,
+                budget,
+            )?,
+            TileValidity::AllNull => {}
+            TileValidity::Mask(mask) => self.ingest_global_dict_masked(
+                dict_ref,
+                &codes.values[..num_rows],
+                &mask[..num_rows],
+                interner,
+                arena,
+                budget,
+            )?,
         }
-        TileColumn::DictVarBinViewU32 {
-            dict,
-            validity,
-            entry_hashes,
-            codes,
-        } => ingest_dict_codes!(
-            DictTileRef::VarBinView {
-                dict,
-                validity,
-                entry_hashes: *entry_hashes,
-            },
-            codes
-        ),
-        TileColumn::DictVarBinViewU16 {
-            dict,
-            validity,
-            entry_hashes,
-            codes,
-        } => ingest_dict_codes!(
-            DictTileRef::VarBinView {
-                dict,
-                validity,
-                entry_hashes: *entry_hashes,
-            },
-            codes
-        ),
-        TileColumn::DictVarBinViewU8 {
-            dict,
-            validity,
-            entry_hashes,
-            codes,
-        } => ingest_dict_codes!(
-            DictTileRef::VarBinView {
-                dict,
-                validity,
-                entry_hashes: *entry_hashes,
-            },
-            codes
-        ),
-        _ => {
-            let mut stage = DistinctSwwcStage::from_stream(stream.prepare_stage(budget)?);
-            for r in 0..num_rows {
-                if let Some(bytes) = col.extract_bytes(r)? {
-                    let interned = str_interner.try_intern(bytes, arena, hasher, budget)?;
-                    stage.try_push(
-                        (row_keys[r], row_hashes[r]),
-                        (interned, interned.hash),
-                        arena,
-                        stream,
-                        budget,
-                    )?;
-                    if let Some(mask_out) = multi_any_distinct.as_deref_mut() {
-                        mask_out[r] = true;
+        Ok(num_rows)
+    }
+
+    /// Ingests `num_rows` of a global string/binary distinct column into `self`,
+    /// marking dictionary codes in a compact L1-resident `u64` bitmap BEFORE
+    /// string byte resolution, arena copy, or SWWC push (reusing cached
+    /// [`RetainedFlatDict::entry_hashes`] when available), and interning
+    /// non-dictionary fallback strings via [`BoundedStringInterner`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM,
+    /// [`DataFusionError::Internal`] on out-of-bounds dictionary codes, or
+    /// [`DataFusionError::Execution`] for unsupported column types.
+    pub(super) fn ingest_global_bytes(
+        &mut self,
+        col: &TileColumn<'_>,
+        num_rows: usize,
+        interner: &mut BytesInterner<'_>,
+        arena: &mut ByteArena,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<usize> {
+        if let Some((dict_ref, code_tile)) = col.as_dict_tile() {
+            return match code_tile {
+                DictCodeTile::U32(codes) => self
+                    .ingest_global_dict_codes(dict_ref, codes, num_rows, interner, arena, budget),
+                DictCodeTile::U16(codes) => self
+                    .ingest_global_dict_codes(dict_ref, codes, num_rows, interner, arena, budget),
+                DictCodeTile::U8(codes) => self
+                    .ingest_global_dict_codes(dict_ref, codes, num_rows, interner, arena, budget),
+            };
+        }
+        let mut stage = DistinctSwwcStage::from_stream(self.prepare_stage(budget)?);
+        let mut prev_interned: Option<ArenaStr> = None;
+        for r in 0..num_rows {
+            if let Some(bytes) = col.extract_bytes(r)? {
+                if let Some(prev) = prev_interned
+                    && arena.as_bytes(prev) == bytes
+                {
+                    continue;
+                }
+                let interned =
+                    interner
+                        .str_interner
+                        .try_intern(bytes, arena, interner.hasher, budget)?;
+                prev_interned = Some(interned);
+                stage.try_push(((), 0), (interned, interned.hash), arena, self, budget)?;
+            }
+        }
+        stage.try_flush(self, budget)?;
+        Ok(num_rows)
+    }
+}
+
+impl<K: MergeGroupKey> DistinctWorkerStream<K, ArenaStr> {
+    /// Ingests one dictionary-encoded byte distinct column for grouped rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
+    /// [`DataFusionError::Internal`] on out-of-bounds dictionary codes.
+    fn ingest_grouped_dict_codes<C: Copy + Into<u32>>(
+        &mut self,
+        dict_codes: (DictTileRef<'_>, &PrimitiveTile<'_, C>),
+        interner: &mut BytesInterner<'_>,
+        scratch: &mut TileScratch,
+        mut null_groups: Option<&mut WorkerGroupTable<K>>,
+        arena: &mut ByteArena,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<()>
+    where
+        K: GroupedScratchKey,
+    {
+        let (dict_ref, codes) = dict_codes;
+        let (row_keys, row_hashes, any_distinct) = K::scratch_lanes(scratch);
+        let num_rows = row_hashes.len();
+        let has_multi_mask = !any_distinct.is_empty();
+        interner
+            .dict_cache
+            .try_bind_ref_with_slots(dict_ref, false, budget)?;
+        let mut stage = DistinctSwwcStage::from_stream(self.prepare_stage(budget)?);
+        match codes.validity {
+            TileValidity::AllNull => {
+                if let Some(groups) = null_groups.as_deref_mut() {
+                    for r in 0..num_rows {
+                        let _ = groups.try_probe_or_insert(
+                            row_keys[r],
+                            row_hashes[r],
+                            arena,
+                            budget,
+                        )?;
                     }
-                } else if let Some(groups) = single_null_groups.as_deref_mut() {
-                    let _ =
-                        groups.try_probe_or_insert(row_keys[r], row_hashes[r], arena, budget)?;
                 }
             }
-            stage.try_flush(stream, budget)?;
-            Ok(())
+            TileValidity::AllValid | TileValidity::Mask(_) => {
+                for r in 0..num_rows {
+                    let is_valid = match codes.validity {
+                        TileValidity::AllValid => true,
+                        TileValidity::Mask(mask) => mask[r],
+                        TileValidity::AllNull => false,
+                    };
+                    if is_valid
+                        && let Some(interned) = interner.dict_cache.resolve_or_intern_ref(
+                            dict_ref,
+                            codes.values[r].into(),
+                            arena,
+                            interner.hasher,
+                            budget,
+                        )?
+                    {
+                        stage.try_push(
+                            (row_keys[r], row_hashes[r]),
+                            (interned, interned.hash),
+                            arena,
+                            self,
+                            budget,
+                        )?;
+                        if has_multi_mask {
+                            any_distinct[r] = true;
+                        }
+                    } else if let Some(groups) = null_groups.as_deref_mut() {
+                        let _ = groups.try_probe_or_insert(
+                            row_keys[r],
+                            row_hashes[r],
+                            arena,
+                            budget,
+                        )?;
+                    }
+                }
+            }
         }
+        stage.try_flush(self, budget)
+    }
+
+    /// Ingests grouped rows of a string/binary distinct column into `self`,
+    /// caching `(ArenaStr, hash)` per dictionary code via [`DictCodeCache`] and
+    /// interning non-dictionary fallback strings via [`BoundedStringInterner`] so
+    /// repeated strings copy at most once into `arena`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM,
+    /// [`DataFusionError::Internal`] on out-of-bounds dictionary codes, or
+    /// [`DataFusionError::Execution`] for unsupported column types.
+    pub(super) fn ingest_grouped_bytes(
+        &mut self,
+        col: &TileColumn<'_>,
+        interner: &mut BytesInterner<'_>,
+        scratch: &mut TileScratch,
+        mut null_groups: Option<&mut WorkerGroupTable<K>>,
+        arena: &mut ByteArena,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<()>
+    where
+        K: GroupedScratchKey,
+    {
+        if let Some((dict_ref, code_tile)) = col.as_dict_tile() {
+            return match code_tile {
+                DictCodeTile::U32(codes) => self.ingest_grouped_dict_codes(
+                    (dict_ref, codes),
+                    interner,
+                    scratch,
+                    null_groups,
+                    arena,
+                    budget,
+                ),
+                DictCodeTile::U16(codes) => self.ingest_grouped_dict_codes(
+                    (dict_ref, codes),
+                    interner,
+                    scratch,
+                    null_groups,
+                    arena,
+                    budget,
+                ),
+                DictCodeTile::U8(codes) => self.ingest_grouped_dict_codes(
+                    (dict_ref, codes),
+                    interner,
+                    scratch,
+                    null_groups,
+                    arena,
+                    budget,
+                ),
+            };
+        }
+        let (row_keys, row_hashes, any_distinct) = K::scratch_lanes(scratch);
+        let num_rows = row_hashes.len();
+        let has_multi_mask = !any_distinct.is_empty();
+        let mut stage = DistinctSwwcStage::from_stream(self.prepare_stage(budget)?);
+        for r in 0..num_rows {
+            if let Some(bytes) = col.extract_bytes(r)? {
+                let interned =
+                    interner
+                        .str_interner
+                        .try_intern(bytes, arena, interner.hasher, budget)?;
+                stage.try_push(
+                    (row_keys[r], row_hashes[r]),
+                    (interned, interned.hash),
+                    arena,
+                    self,
+                    budget,
+                )?;
+                if has_multi_mask {
+                    any_distinct[r] = true;
+                }
+            } else if let Some(groups) = null_groups.as_deref_mut() {
+                let _ = groups.try_probe_or_insert(row_keys[r], row_hashes[r], arena, budget)?;
+            }
+        }
+        stage.try_flush(self, budget)
     }
 }
 
@@ -698,6 +703,101 @@ pub(super) fn extract_bytes_value(
     Ok(Some(bytes))
 }
 
+/// Resolves the [`TileColumn`] referenced by `rider_spec`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] if `col_idx` is missing or absent
+/// from `cols`.
+#[inline]
+fn resolve_rider_tile_col<'a>(
+    rider_spec: &RiderColSpec,
+    cols: &'a [Option<TileColumn<'a>>],
+    label: &str,
+) -> DataFusionResult<&'a TileColumn<'a>> {
+    let col_idx = rider_spec
+        .col_idx
+        .ok_or_else(|| DataFusionError::Internal(format!("{label} rider missing col_idx")))?;
+    cols.get(col_idx).and_then(Option::as_ref).ok_or_else(|| {
+        DataFusionError::Internal(format!(
+            "missing rider column {col_idx} in fused distinct tile"
+        ))
+    })
+}
+
+/// Updates one extrema accumulator (`value`, `has_value`) with `cand` when
+/// `is_better(cand, *value)` holds.
+#[inline]
+fn apply_extrema_candidate<T: Copy>(
+    value: &mut T,
+    has_value: &mut bool,
+    cand: Option<T>,
+    is_better: impl Fn(T, T) -> bool,
+) {
+    if let Some(v) = cand {
+        if !*has_value || is_better(v, *value) {
+            *value = v;
+        }
+        *has_value = true;
+    }
+}
+
+/// Folds one selected row into a `MIN` or `MAX` [`RiderState`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] on column/state mismatch or
+/// [`DataFusionError::Execution`] on unsupported column types.
+#[inline]
+fn update_extrema_rider(
+    state: &mut RiderState,
+    cols: &[Option<TileColumn<'_>>],
+    row: usize,
+    rider_spec: &RiderColSpec,
+) -> DataFusionResult<()> {
+    let label = match rider_spec.kind {
+        RiderKind::Min { .. } => "MIN(col)",
+        RiderKind::Max { .. } => "MAX(col)",
+        _ => {
+            return Err(DataFusionError::Internal(format!(
+                "mismatched rider kind {:?} and state {state:?}",
+                rider_spec.kind
+            )));
+        }
+    };
+    let col = resolve_rider_tile_col(rider_spec, cols, label)?;
+    match (&rider_spec.kind, state) {
+        (RiderKind::Min { .. }, RiderState::MinI64 { value, has_value }) => {
+            apply_extrema_candidate(value, has_value, col.extract_i64(row)?, |v, c| v < c);
+        }
+        (RiderKind::Max { .. }, RiderState::MaxI64 { value, has_value }) => {
+            apply_extrema_candidate(value, has_value, col.extract_i64(row)?, |v, c| v > c);
+        }
+        (RiderKind::Min { .. }, RiderState::MinU64 { value, has_value }) => {
+            apply_extrema_candidate(value, has_value, col.extract_u64(row)?, |v, c| v < c);
+        }
+        (RiderKind::Max { .. }, RiderState::MaxU64 { value, has_value }) => {
+            apply_extrema_candidate(value, has_value, col.extract_u64(row)?, |v, c| v > c);
+        }
+        (RiderKind::Min { .. }, RiderState::MinF64 { value, has_value }) => {
+            apply_extrema_candidate(value, has_value, col.extract_f64(row)?, |v, c| {
+                v.total_cmp(&c) == std::cmp::Ordering::Less
+            });
+        }
+        (RiderKind::Max { .. }, RiderState::MaxF64 { value, has_value }) => {
+            apply_extrema_candidate(value, has_value, col.extract_f64(row)?, |v, c| {
+                v.total_cmp(&c) == std::cmp::Ordering::Greater
+            });
+        }
+        (kind, other) => {
+            return Err(DataFusionError::Internal(format!(
+                "mismatched rider kind {kind:?} and state {other:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Folds one selected row's contribution for `rider_spec` directly in-place
 /// into `state` from a slice of aligned [`TileColumn`]s.
 ///
@@ -712,107 +812,46 @@ pub(super) fn update_rider_from_tile_col(
     row: usize,
     rider_spec: &RiderColSpec,
 ) -> DataFusionResult<()> {
-    let get_col = |label: &str| -> DataFusionResult<&TileColumn<'_>> {
-        let col_idx = rider_spec
-            .col_idx
-            .ok_or_else(|| DataFusionError::Internal(format!("{label} rider missing col_idx")))?;
-        cols.get(col_idx).and_then(Option::as_ref).ok_or_else(|| {
-            DataFusionError::Internal(format!(
-                "missing rider column {col_idx} in fused distinct tile"
-            ))
-        })
-    };
     match (&rider_spec.kind, state) {
         (RiderKind::CountStar, RiderState::Count(dst)) => {
             *dst = dst.wrapping_add(1);
         }
         (RiderKind::Count { .. }, RiderState::Count(dst)) => {
-            let col = get_col("COUNT(col)")?;
+            let col = resolve_rider_tile_col(rider_spec, cols, "COUNT(col)")?;
             if !col.is_null(row) {
                 *dst = dst.wrapping_add(1);
             }
         }
         (RiderKind::Sum { .. }, RiderState::SumI64 { sum, has_value }) => {
-            let col = get_col("SUM(col)")?;
+            let col = resolve_rider_tile_col(rider_spec, cols, "SUM(col)")?;
             if let Some(v) = col.extract_i64(row)? {
                 *sum = sum.wrapping_add(v);
                 *has_value = true;
             }
         }
         (RiderKind::Sum { .. }, RiderState::SumU64 { sum, has_value }) => {
-            let col = get_col("SUM(col)")?;
+            let col = resolve_rider_tile_col(rider_spec, cols, "SUM(col)")?;
             if let Some(v) = col.extract_u64(row)? {
                 *sum = sum.wrapping_add(v);
                 *has_value = true;
             }
         }
         (RiderKind::Sum { .. }, RiderState::SumF64 { sum, has_value }) => {
-            let col = get_col("SUM(col)")?;
+            let col = resolve_rider_tile_col(rider_spec, cols, "SUM(col)")?;
             if let Some(v) = col.extract_f64(row)? {
                 *sum += v;
                 *has_value = true;
             }
         }
         (RiderKind::Avg { .. }, RiderState::Avg { sum, count }) => {
-            let col = get_col("AVG(col)")?;
+            let col = resolve_rider_tile_col(rider_spec, cols, "AVG(col)")?;
             if let Some(v) = col.extract_f64(row)? {
                 *sum += v;
                 *count = count.saturating_add(1);
             }
         }
-        (RiderKind::Min { .. }, RiderState::MinI64 { value, has_value }) => {
-            let col = get_col("MIN(col)")?;
-            if let Some(v) = col.extract_i64(row)? {
-                if !*has_value || v < *value {
-                    *value = v;
-                }
-                *has_value = true;
-            }
-        }
-        (RiderKind::Min { .. }, RiderState::MinU64 { value, has_value }) => {
-            let col = get_col("MIN(col)")?;
-            if let Some(v) = col.extract_u64(row)? {
-                if !*has_value || v < *value {
-                    *value = v;
-                }
-                *has_value = true;
-            }
-        }
-        (RiderKind::Min { .. }, RiderState::MinF64 { value, has_value }) => {
-            let col = get_col("MIN(col)")?;
-            if let Some(v) = col.extract_f64(row)? {
-                if !*has_value || v.total_cmp(value) == std::cmp::Ordering::Less {
-                    *value = v;
-                }
-                *has_value = true;
-            }
-        }
-        (RiderKind::Max { .. }, RiderState::MaxI64 { value, has_value }) => {
-            let col = get_col("MAX(col)")?;
-            if let Some(v) = col.extract_i64(row)? {
-                if !*has_value || v > *value {
-                    *value = v;
-                }
-                *has_value = true;
-            }
-        }
-        (RiderKind::Max { .. }, RiderState::MaxU64 { value, has_value }) => {
-            let col = get_col("MAX(col)")?;
-            if let Some(v) = col.extract_u64(row)? {
-                if !*has_value || v > *value {
-                    *value = v;
-                }
-                *has_value = true;
-            }
-        }
-        (RiderKind::Max { .. }, RiderState::MaxF64 { value, has_value }) => {
-            let col = get_col("MAX(col)")?;
-            if let Some(v) = col.extract_f64(row)? {
-                if !*has_value || v.total_cmp(value) == std::cmp::Ordering::Greater {
-                    *value = v;
-                }
-                *has_value = true;
-            }
+        (RiderKind::Min { .. } | RiderKind::Max { .. }, state) => {
+            return update_extrema_rider(state, cols, row, rider_spec);
         }
         (kind, other) => {
             return Err(DataFusionError::Internal(format!(

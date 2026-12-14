@@ -845,40 +845,25 @@ impl CompactHashBucketTable {
         Ok((candidates, cands_res))
     }
 
-    /// Extracts count-Top-K [`CompactTopKCandidate`]s from the live buckets of
-    /// the current generation into `cand_state`, pruning buckets strictly below
-    /// `cand_state.effective_floor()` with zero string decoding.
+    /// Scans live buckets of the current generation into
+    /// `self.resolve_scratch.cand_heap`, keeping the highest `batch_size`
+    /// buckets at or above `min_floor` and returning `max_remaining_unresolved`.
     ///
     /// # Errors
     ///
-    /// Propagates cancellation, memory-pool refusal, or dictionary lookup
-    /// errors.
-    fn extract_current_generation_into_candidates(
+    /// Returns [`DataFusionError::Execution`] on cooperative cancellation.
+    fn scan_round1_top_buckets(
         &mut self,
-        ctx: &mut CompactCandidateExtractCtx<'_>,
-        cand_state: &mut CandidateCountState<'_>,
-    ) -> DataFusionResult<()> {
-        let part_chunks = ctx.part_chunks;
-        let workers = ctx.workers;
-        let cancel = ctx.cancel;
-        let pool = ctx.pool;
-        let limit = cand_state.limit;
-        self.resolve_scratch.prepare_for_pool(pool)?;
-
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        let mut batch_size = limit.max(16).saturating_mul(2).min(self.occupied);
-        let cand_heap_cap = batch_size.saturating_add(1);
-        self.resolve_scratch
-            .ensure_round1_capacity(cand_heap_cap, batch_size)?;
-
+        batch_size: usize,
+        min_floor: u64,
+        cancel: Option<&CancellationToken>,
+        #[cfg(test)] render_metrics: Option<&CompactTopKRenderMetrics>,
+    ) -> DataFusionResult<u64> {
         #[cfg(test)]
         {
             self.resolve_slot_scans = self.resolve_slot_scans.saturating_add(1);
         }
         let current_gen = self.current_gen;
-        let round1_min_floor = cand_state.effective_floor();
         let mut max_remaining_unresolved = 0_u64;
         let mut heap_floor = 0_u64;
         let mut heap_full = false;
@@ -892,9 +877,9 @@ impl CompactHashBucketTable {
                 continue;
             }
             let cnt = bucket.total_count;
-            if cnt < round1_min_floor {
+            if cnt < min_floor {
                 #[cfg(test)]
-                if let Some(m) = ctx.render_metrics {
+                if let Some(m) = render_metrics {
                     m.globally_eliminated_candidates
                         .fetch_add(1, AtomicOrdering::Relaxed);
                 }
@@ -929,157 +914,600 @@ impl CompactHashBucketTable {
                 heap_floor = self.resolve_scratch.cand_heap.peek().map_or(0, |r| r.0.0);
             }
         }
+        Ok(max_remaining_unresolved)
+    }
 
-        if !self.resolve_scratch.cand_heap.is_empty() {
-            self.resolve_scratch.batch.clear();
-            self.resolve_scratch.batch.extend(
-                self.resolve_scratch
-                    .cand_heap
-                    .drain()
-                    .map(|std::cmp::Reverse(entry)| entry),
-            );
+    /// Scans live buckets in `[floor_after_round1, max_remaining_unresolved]`
+    /// that were not already processed in Round 1 into
+    /// `self.resolve_scratch.remaining`, sorted descending by count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cooperative cancellation or
+    /// [`DataFusionError::ResourcesExhausted`] if scratch growth fails.
+    fn scan_remaining_buckets(
+        &mut self,
+        floor_after_round1: u64,
+        max_remaining_unresolved: u64,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<()> {
+        let boundary_count = self
+            .resolve_scratch
+            .batch
+            .iter()
+            .filter(|&&(cnt, _, _)| cnt == max_remaining_unresolved)
+            .count();
+        if boundary_count > 0 {
             self.resolve_scratch
-                .batch
-                .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-            let base_bytes = self.resolve_scratch.base_allocated_bytes();
-            let input = CompactResolveSliceInput {
-                slots: &self.slots,
-                part_chunks,
-                workers,
-                cancel,
-            };
-            let proved_done = {
-                let scratch = &mut self.resolve_scratch;
-                let scratch_res = scratch.reservation.as_mut().ok_or_else(|| {
-                    DataFusionError::Internal("missing compact resolve scratch reservation".into())
-                })?;
-                let mut multi = CompactMultiSourceScratch {
-                    multi_map: &mut scratch.multi_map,
-                    multi_contribs: &mut scratch.multi_contribs,
-                    multi_contrib_cap_bytes: &mut scratch.multi_contrib_cap_bytes,
-                    block_buf: &mut scratch.block_buf,
-                    exec_ctx: ctx.exec_ctx.as_deref_mut(),
-                    base_scratch_bytes: base_bytes,
-                    scratch_res,
-                };
-                Self::extract_candidate_slice(
-                    &input,
-                    &scratch.batch,
-                    &mut multi,
-                    cand_state,
-                    #[cfg(test)]
-                    ctx.render_metrics,
-                )?
-            };
-            #[cfg(test)]
-            {
-                self.resolve_rounds = self.resolve_rounds.saturating_add(1);
-            }
-
-            let floor_after_round1 = cand_state.effective_floor();
-            let done_after_round1 = proved_done
-                || max_remaining_unresolved == 0
-                || max_remaining_unresolved < floor_after_round1;
-
-            if !done_after_round1 {
-                let boundary_count = self
-                    .resolve_scratch
-                    .batch
-                    .iter()
-                    .filter(|&&(cnt, _, _)| cnt == max_remaining_unresolved)
-                    .count();
-                if boundary_count > 0 {
-                    self.resolve_scratch
-                        .ensure_boundary_hashes_capacity(boundary_count)?;
-                    let scratch = &mut self.resolve_scratch;
-                    for &(cnt, hash, _) in &scratch.batch {
-                        if cnt == max_remaining_unresolved {
-                            scratch.round1_boundary_hashes.insert(hash);
-                        }
-                    }
-                }
-
-                #[cfg(test)]
-                {
-                    self.resolve_slot_scans = self.resolve_slot_scans.saturating_add(1);
-                }
-                for (slot_idx, bucket) in self.slots.iter().enumerate() {
-                    if (slot_idx & RADIX_CANCEL_POLL_MASK) == 0
-                        && cancel.is_some_and(CancellationToken::is_cancelled)
-                    {
-                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                    }
-                    if bucket.generation != current_gen {
-                        continue;
-                    }
-                    let cnt = bucket.total_count;
-                    if cnt < floor_after_round1 || cnt > max_remaining_unresolved {
-                        continue;
-                    }
-                    if cnt == max_remaining_unresolved
-                        && self
-                            .resolve_scratch
-                            .round1_boundary_hashes
-                            .contains(&bucket.hash)
-                    {
-                        continue;
-                    }
-                    self.resolve_scratch
-                        .push_remaining((cnt, bucket.hash, slot_idx))?;
-                }
-                self.resolve_scratch
-                    .remaining
-                    .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-                let base_bytes = self.resolve_scratch.base_allocated_bytes();
-                let total_remaining = self.resolve_scratch.remaining.len();
-                let mut cursor = 0_usize;
-                while cursor < total_remaining {
-                    if cancel.is_some_and(CancellationToken::is_cancelled) {
-                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                    }
-                    if self.resolve_scratch.remaining[cursor].0 < cand_state.effective_floor() {
-                        break;
-                    }
-                    batch_size = batch_size.saturating_mul(2).min(total_remaining - cursor);
-                    let end = cursor.saturating_add(batch_size).min(total_remaining);
-                    let proved = {
-                        let scratch = &mut self.resolve_scratch;
-                        let scratch_res = scratch.reservation.as_mut().ok_or_else(|| {
-                            DataFusionError::Internal(
-                                "missing compact resolve scratch reservation".into(),
-                            )
-                        })?;
-                        let mut multi = CompactMultiSourceScratch {
-                            multi_map: &mut scratch.multi_map,
-                            multi_contribs: &mut scratch.multi_contribs,
-                            multi_contrib_cap_bytes: &mut scratch.multi_contrib_cap_bytes,
-                            block_buf: &mut scratch.block_buf,
-                            exec_ctx: ctx.exec_ctx.as_deref_mut(),
-                            base_scratch_bytes: base_bytes,
-                            scratch_res,
-                        };
-                        Self::extract_candidate_slice(
-                            &input,
-                            &scratch.remaining[cursor..end],
-                            &mut multi,
-                            cand_state,
-                            #[cfg(test)]
-                            ctx.render_metrics,
-                        )?
-                    };
-                    #[cfg(test)]
-                    {
-                        self.resolve_rounds = self.resolve_rounds.saturating_add(1);
-                    }
-                    if proved {
-                        break;
-                    }
-                    cursor = end;
+                .ensure_boundary_hashes_capacity(boundary_count)?;
+            let scratch = &mut self.resolve_scratch;
+            for &(cnt, hash, _) in &scratch.batch {
+                if cnt == max_remaining_unresolved {
+                    scratch.round1_boundary_hashes.insert(hash);
                 }
             }
         }
+
+        #[cfg(test)]
+        {
+            self.resolve_slot_scans = self.resolve_slot_scans.saturating_add(1);
+        }
+        let current_gen = self.current_gen;
+        for (slot_idx, bucket) in self.slots.iter().enumerate() {
+            if (slot_idx & RADIX_CANCEL_POLL_MASK) == 0
+                && cancel.is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            if bucket.generation != current_gen {
+                continue;
+            }
+            let cnt = bucket.total_count;
+            if cnt < floor_after_round1 || cnt > max_remaining_unresolved {
+                continue;
+            }
+            if cnt == max_remaining_unresolved
+                && self
+                    .resolve_scratch
+                    .round1_boundary_hashes
+                    .contains(&bucket.hash)
+            {
+                continue;
+            }
+            self.resolve_scratch
+                .push_remaining((cnt, bucket.hash, slot_idx))?;
+        }
+        self.resolve_scratch
+            .remaining
+            .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(())
+    }
+
+    /// Runs [`Self::extract_candidate_slice`] over either
+    /// `self.resolve_scratch.batch` (`remaining_range == None`) or a slice of
+    /// `self.resolve_scratch.remaining`, bumping `resolve_rounds` in test builds.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`Self::extract_candidate_slice`] or missing
+    /// scratch reservation.
+    fn extract_scratch_round(
+        &mut self,
+        ctx: &mut CompactCandidateExtractCtx<'_>,
+        remaining_range: Option<std::ops::Range<usize>>,
+        base_bytes: usize,
+        cand_state: &mut CandidateCountState<'_>,
+    ) -> DataFusionResult<bool> {
+        let input = CompactResolveSliceInput {
+            slots: &self.slots,
+            part_chunks: ctx.part_chunks,
+            workers: ctx.workers,
+            cancel: ctx.cancel,
+        };
+        let scratch = &mut self.resolve_scratch;
+        let scratch_res = scratch.reservation.as_mut().ok_or_else(|| {
+            DataFusionError::Internal("missing compact resolve scratch reservation".into())
+        })?;
+        let mut multi = CompactMultiSourceScratch {
+            multi_map: &mut scratch.multi_map,
+            multi_contribs: &mut scratch.multi_contribs,
+            multi_contrib_cap_bytes: &mut scratch.multi_contrib_cap_bytes,
+            block_buf: &mut scratch.block_buf,
+            exec_ctx: ctx.exec_ctx.as_deref_mut(),
+            base_scratch_bytes: base_bytes,
+            scratch_res,
+        };
+        let slice = match remaining_range {
+            None => scratch.batch.as_slice(),
+            Some(range) => &scratch.remaining[range],
+        };
+        let proved = Self::extract_candidate_slice(
+            &input,
+            slice,
+            &mut multi,
+            cand_state,
+            #[cfg(test)]
+            ctx.render_metrics,
+        )?;
+        #[cfg(test)]
+        {
+            self.resolve_rounds = self.resolve_rounds.saturating_add(1);
+        }
+        Ok(proved)
+    }
+
+    /// Extracts count-Top-K [`CompactTopKCandidate`]s from the live buckets of
+    /// the current generation into `cand_state`, pruning buckets strictly below
+    /// `cand_state.effective_floor()` with zero string decoding.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation, memory-pool refusal, or dictionary lookup
+    /// errors.
+    fn extract_current_generation_into_candidates(
+        &mut self,
+        ctx: &mut CompactCandidateExtractCtx<'_>,
+        cand_state: &mut CandidateCountState<'_>,
+    ) -> DataFusionResult<()> {
+        let cancel = ctx.cancel;
+        let limit = cand_state.limit;
+        self.resolve_scratch.prepare_for_pool(ctx.pool)?;
+
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        let mut batch_size = limit.max(16).saturating_mul(2).min(self.occupied);
+        let cand_heap_cap = batch_size.saturating_add(1);
+        self.resolve_scratch
+            .ensure_round1_capacity(cand_heap_cap, batch_size)?;
+
+        let round1_min_floor = cand_state.effective_floor();
+        let max_remaining_unresolved = self.scan_round1_top_buckets(
+            batch_size,
+            round1_min_floor,
+            cancel,
+            #[cfg(test)]
+            ctx.render_metrics,
+        )?;
+        if self.resolve_scratch.cand_heap.is_empty() {
+            return Ok(());
+        }
+
+        self.resolve_scratch.batch.clear();
+        self.resolve_scratch.batch.extend(
+            self.resolve_scratch
+                .cand_heap
+                .drain()
+                .map(|std::cmp::Reverse(entry)| entry),
+        );
+        self.resolve_scratch
+            .batch
+            .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let base_bytes = self.resolve_scratch.base_allocated_bytes();
+        let proved_done = self.extract_scratch_round(ctx, None, base_bytes, cand_state)?;
+        let floor_after_round1 = cand_state.effective_floor();
+        let done_after_round1 = proved_done
+            || max_remaining_unresolved == 0
+            || max_remaining_unresolved < floor_after_round1;
+        if done_after_round1 {
+            return Ok(());
+        }
+
+        self.scan_remaining_buckets(floor_after_round1, max_remaining_unresolved, cancel)?;
+        let base_bytes = self.resolve_scratch.base_allocated_bytes();
+        let total_remaining = self.resolve_scratch.remaining.len();
+        let mut cursor = 0_usize;
+        while cursor < total_remaining {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            if self.resolve_scratch.remaining[cursor].0 < cand_state.effective_floor() {
+                break;
+            }
+            batch_size = batch_size.saturating_mul(2).min(total_remaining - cursor);
+            let end = cursor.saturating_add(batch_size).min(total_remaining);
+            if self.extract_scratch_round(ctx, Some(cursor..end), base_bytes, cand_state)? {
+                break;
+            }
+            cursor = end;
+        }
+        Ok(())
+    }
+
+    /// Computes live scratch bytes held in `multi` excluding `block_buf`.
+    #[inline]
+    fn current_multi_scratch_bytes(multi: &CompactMultiSourceScratch<'_>) -> usize {
+        multi
+            .base_scratch_bytes
+            .saturating_add(estimate_compact_hash_table_bytes(
+                multi.multi_map.capacity(),
+                size_of::<(u64, usize)>(),
+            ))
+            .saturating_add(
+                multi
+                    .multi_contribs
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<(u32, u32, u32, u64)>>()),
+            )
+            .saturating_add(*multi.multi_contrib_cap_bytes)
+    }
+
+    /// Pushes one `(worker_idx, dict_slot, code, count)` contribution into
+    /// `slot_vec`, pre-admitting exponential capacity growth against
+    /// `scratch_res` before reserving.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `scratch_res` or
+    /// allocation refuses growth.
+    fn push_contrib_reserved(
+        slot_vec: &mut Vec<(u32, u32, u32, u64)>,
+        entry: (u32, u32, u32, u64),
+        multi_fixed_bytes: usize,
+        multi_contrib_cap_bytes: &mut usize,
+        scratch_res: &mut FusedReservation,
+    ) -> DataFusionResult<()> {
+        if slot_vec.len() == slot_vec.capacity() {
+            let old_cap = slot_vec.capacity();
+            let new_cap = if old_cap == 0 {
+                4
+            } else {
+                old_cap.saturating_mul(2)
+            };
+            let peak_add = new_cap.saturating_mul(size_of::<(u32, u32, u32, u64)>());
+            scratch_res.sync_exact(
+                multi_fixed_bytes
+                    .saturating_add(*multi_contrib_cap_bytes)
+                    .saturating_add(peak_add),
+            )?;
+            slot_vec.try_reserve_exact(new_cap - old_cap).map_err(|e| {
+                DataFusionError::ResourcesExhausted(format!(
+                    "compact contribution list allocation failed: {e}"
+                ))
+            })?;
+            let delta_bytes = slot_vec
+                .capacity()
+                .saturating_sub(old_cap)
+                .saturating_mul(size_of::<(u32, u32, u32, u64)>());
+            *multi_contrib_cap_bytes = multi_contrib_cap_bytes.saturating_add(delta_bytes);
+            scratch_res.sync_exact(multi_fixed_bytes.saturating_add(*multi_contrib_cap_bytes))?;
+        }
+        slot_vec.push(entry);
+        Ok(())
+    }
+
+    /// Ensures `multi_map` and `multi_contribs` capacity for `multi_count`
+    /// multi-source buckets, returning `multi_fixed_bytes` (including
+    /// `block_buf.capacity()`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on reservation or
+    /// allocation refusal.
+    fn prepare_multi_contrib_storage(
+        multi_count: usize,
+        multi: &mut CompactMultiSourceScratch<'_>,
+    ) -> DataFusionResult<usize> {
+        multi.multi_map.clear();
+        for v in multi.multi_contribs.iter_mut() {
+            v.clear();
+        }
+        if multi_count > 1 && multi.multi_map.capacity() < multi_count {
+            let target_cap = multi_count.max(16).next_power_of_two();
+            let add_peak = estimate_compact_hash_table_bytes(target_cap, size_of::<(u64, usize)>());
+            let cur_total =
+                Self::current_multi_scratch_bytes(multi).saturating_add(multi.block_buf.capacity());
+            multi
+                .scratch_res
+                .sync_exact(cur_total.saturating_add(add_peak))?;
+            multi.multi_map.reserve(target_cap);
+        }
+        if multi.multi_contribs.len() < multi_count {
+            if multi.multi_contribs.capacity() < multi_count {
+                let add_peak = multi_count.saturating_mul(size_of::<Vec<(u32, u32, u32, u64)>>());
+                let cur_total = Self::current_multi_scratch_bytes(multi)
+                    .saturating_add(multi.block_buf.capacity());
+                multi
+                    .scratch_res
+                    .sync_exact(cur_total.saturating_add(add_peak))?;
+                multi
+                    .multi_contribs
+                    .try_reserve_exact(multi_count - multi.multi_contribs.len())
+                    .map_err(|e| {
+                        DataFusionError::ResourcesExhausted(format!(
+                            "compact multi-contrib spine allocation failed: {e}"
+                        ))
+                    })?;
+            }
+            multi.multi_contribs.resize_with(multi_count, Vec::new);
+        }
+        let multi_fixed_bytes = multi
+            .base_scratch_bytes
+            .saturating_add(multi.block_buf.capacity())
+            .saturating_add(estimate_compact_hash_table_bytes(
+                multi.multi_map.capacity(),
+                size_of::<(u64, usize)>(),
+            ))
+            .saturating_add(
+                multi
+                    .multi_contribs
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<(u32, u32, u32, u64)>>()),
+            );
+        multi
+            .scratch_res
+            .sync_exact(multi_fixed_bytes.saturating_add(*multi.multi_contrib_cap_bytes))?;
+        Ok(multi_fixed_bytes)
+    }
+
+    /// Scans `input.part_chunks` in one pass to collect contributions for all
+    /// multi-source buckets in `remaining_candidates` at or above
+    /// `cur_threshold`, returning the number of multi-source buckets collected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cooperative cancellation or
+    /// [`DataFusionError::ResourcesExhausted`] on scratch growth refusal.
+    fn collect_multi_source_contribs(
+        input: &CompactResolveSliceInput<'_>,
+        remaining_candidates: &[(u64, u64, usize)],
+        cur_threshold: u64,
+        multi: &mut CompactMultiSourceScratch<'_>,
+    ) -> DataFusionResult<usize> {
+        let mut multi_count = 0_usize;
+        let mut single_multi_hash = 0_u64;
+        for &(bucket_total_count, bucket_hash, slot_idx) in remaining_candidates {
+            if bucket_total_count < cur_threshold {
+                break;
+            }
+            if input.slots[slot_idx].contrib_count > 1 {
+                single_multi_hash = bucket_hash;
+                multi_count += 1;
+            }
+        }
+        if multi_count == 0 {
+            return Ok(0);
+        }
+
+        let multi_fixed_bytes = Self::prepare_multi_contrib_storage(multi_count, multi)?;
+        let poll_chunk = RADIX_CANCEL_POLL_MASK.saturating_add(1);
+
+        if multi_count == 1 {
+            let slot_vec = &mut multi.multi_contribs[0];
+            for &(worker_idx, ref part_blocks) in input.part_chunks {
+                for block in part_blocks.blocks() {
+                    for chunk in block.chunks(poll_chunk) {
+                        if input.cancel.is_some_and(CancellationToken::is_cancelled) {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
+                        for &rec in chunk {
+                            if rec.hash != single_multi_hash {
+                                continue;
+                            }
+                            Self::push_contrib_reserved(
+                                slot_vec,
+                                (worker_idx, rec.dict_slot, rec.code, rec.count),
+                                multi_fixed_bytes,
+                                multi.multi_contrib_cap_bytes,
+                                multi.scratch_res,
+                            )?;
+                        }
+                    }
+                }
+            }
+            return Ok(1);
+        }
+
+        let mut bloom = [0_u64; 4];
+        let mut m_idx = 0_usize;
+        for &(bucket_total_count, bucket_hash, slot_idx) in remaining_candidates {
+            if bucket_total_count < cur_threshold {
+                break;
+            }
+            if input.slots[slot_idx].contrib_count > 1 {
+                multi.multi_map.insert(bucket_hash, m_idx);
+                let bit1 = usize::try_from(bucket_hash & 255).unwrap_or(0);
+                let bit2 = usize::try_from((bucket_hash >> 16) & 255).unwrap_or(0);
+                bloom[bit1 >> 6] |= 1_u64 << (bit1 & 63);
+                bloom[bit2 >> 6] |= 1_u64 << (bit2 & 63);
+                m_idx += 1;
+            }
+        }
+
+        for &(worker_idx, ref part_blocks) in input.part_chunks {
+            for block in part_blocks.blocks() {
+                for chunk in block.chunks(poll_chunk) {
+                    if input.cancel.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                    }
+                    for &rec in chunk {
+                        let bit1 = usize::try_from(rec.hash & 255).unwrap_or(0);
+                        let bit2 = usize::try_from((rec.hash >> 16) & 255).unwrap_or(0);
+                        if (bloom[bit1 >> 6] & (1_u64 << (bit1 & 63))) == 0
+                            || (bloom[bit2 >> 6] & (1_u64 << (bit2 & 63))) == 0
+                        {
+                            continue;
+                        }
+                        if let Some(&target_idx) = multi.multi_map.get(&rec.hash) {
+                            Self::push_contrib_reserved(
+                                &mut multi.multi_contribs[target_idx],
+                                (worker_idx, rec.dict_slot, rec.code, rec.count),
+                                multi_fixed_bytes,
+                                multi.multi_contrib_cap_bytes,
+                                multi.scratch_res,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(multi_count)
+    }
+
+    /// Resolves `(fp128, is_front_coded)` for a single worker contribution
+    /// `(w_idx, dict_slot, code)` without decoding front-coded string payloads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] if `dict_slot` or `code` is out
+    /// of bounds or resolves to `NULL`.
+    fn resolve_contrib_fp128(
+        workers: &[CompactWorkerRegistry],
+        w_idx: u32,
+        dict_slot: u32,
+        code: u32,
+    ) -> DataFusionResult<([u64; 2], bool)> {
+        if dict_slot == COMPACT_FALLBACK_DICT_SLOT {
+            let mut inline_buf = [0_u8; INLINE_STR_MAX];
+            let mut unused_block = Vec::new();
+            let bytes = workers[w_idx as usize].resolve_bytes_into(
+                dict_slot,
+                code,
+                &mut inline_buf,
+                &mut unused_block,
+                None,
+                &mut |_| Ok(()),
+            )?;
+            return Ok((crate::oracle::vortex_scan::fp128_bytes(bytes), false));
+        }
+        let dict = workers[w_idx as usize]
+            .registry
+            .dicts()
+            .get(dict_slot as usize)
+            .ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "compact dict_slot {dict_slot} out of bounds for len={}",
+                    workers[w_idx as usize].registry.dicts().len()
+                ))
+            })?;
+        match dict {
+            DictValuesSlice::FrontCodedFingerprints(entry) => {
+                let fp = entry.table.fp128(code).ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "compact front-coded fingerprint ({dict_slot}, {code}) is NULL or OOB"
+                    ))
+                })?;
+                Ok((fp, true))
+            }
+            DictValuesSlice::Flat(_) | DictValuesSlice::VarBinView { .. } => {
+                let bytes = dict.get_opt_bytes(code)?.ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "compact dict record ({dict_slot}, {code}) resolved to NULL"
+                    ))
+                })?;
+                Ok((crate::oracle::vortex_scan::fp128_bytes(bytes), false))
+            }
+        }
+    }
+
+    /// Disambiguates a multi-contribution bucket via 128-bit `Fp128`
+    /// fingerprints (preferring non-front-coded representatives when mixed)
+    /// and pushes surviving candidates into `cand_state`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates dictionary lookup errors or memory-pool refusal.
+    fn resolve_multi_contribs_into_candidates(
+        contribs: &[(u32, u32, u32, u64)],
+        cand_state: &mut CandidateCountState<'_>,
+        pressure: &mut CandidatePressureCtx<'_>,
+    ) -> DataFusionResult<()> {
+        if contribs.len() == 1 {
+            let (w_idx, dict_slot, code, cnt) = contribs[0];
+            return cand_state.push_candidate(
+                CompactTopKCandidate {
+                    count: cnt,
+                    worker_idx: w_idx,
+                    dict_slot,
+                    code,
+                },
+                pressure,
+            );
+        }
+
+        let (first_w, first_slot, first_code, first_cnt) = contribs[0];
+        let (first_fp, mut rep_is_fp) =
+            Self::resolve_contrib_fp128(pressure.workers, first_w, first_slot, first_code)?;
+        let mut rep = (first_w, first_slot, first_code);
+        let mut all_same_fp128 = true;
+        let mut summed_cnt = first_cnt;
+        for &(w_idx, dict_slot, code, cnt) in &contribs[1..] {
+            let (fp, is_fp) =
+                Self::resolve_contrib_fp128(pressure.workers, w_idx, dict_slot, code)?;
+            if fp != first_fp {
+                all_same_fp128 = false;
+                break;
+            }
+            if rep_is_fp && !is_fp {
+                rep = (w_idx, dict_slot, code);
+                rep_is_fp = false;
+            }
+            summed_cnt = summed_cnt.saturating_add(cnt);
+        }
+
+        if all_same_fp128 {
+            if summed_cnt >= cand_state.effective_floor() {
+                cand_state.push_candidate(
+                    CompactTopKCandidate {
+                        count: summed_cnt,
+                        worker_idx: rep.0,
+                        dict_slot: rep.1,
+                        code: rep.2,
+                    },
+                    pressure,
+                )?;
+            }
+            return Ok(());
+        }
+
+        let current_scratch_bytes = pressure.scratch_other_bytes;
+        let fp_map_bytes = estimate_compact_hash_table_bytes(
+            contribs.len(),
+            size_of::<([u64; 2], (u32, u32, u32, u64, bool))>(),
+        );
+        pressure.scratch_res.sync_exact(
+            current_scratch_bytes
+                .saturating_add(pressure.block_buf.capacity())
+                .saturating_add(fp_map_bytes),
+        )?;
+        let mut fp_groups: HashMap<[u64; 2], (u32, u32, u32, u64, bool)> =
+            HashMap::with_capacity(contribs.len());
+        for &(w_idx, dict_slot, code, cnt) in contribs {
+            let (fp, is_fp) =
+                Self::resolve_contrib_fp128(pressure.workers, w_idx, dict_slot, code)?;
+            fp_groups
+                .entry(fp)
+                .and_modify(|e| {
+                    e.3 = e.3.saturating_add(cnt);
+                    if e.4 && !is_fp {
+                        e.0 = w_idx;
+                        e.1 = dict_slot;
+                        e.2 = code;
+                        e.4 = false;
+                    }
+                })
+                .or_insert((w_idx, dict_slot, code, cnt, is_fp));
+        }
+        pressure.scratch_other_bytes = current_scratch_bytes.saturating_add(fp_map_bytes);
+        for (_, (rep_w, rep_slot, rep_code, exact_cnt, _)) in fp_groups {
+            if exact_cnt < cand_state.effective_floor() {
+                continue;
+            }
+            cand_state.push_candidate(
+                CompactTopKCandidate {
+                    count: exact_cnt,
+                    worker_idx: rep_w,
+                    dict_slot: rep_slot,
+                    code: rep_code,
+                },
+                pressure,
+            )?;
+        }
+        pressure.scratch_other_bytes = current_scratch_bytes;
+        pressure
+            .scratch_res
+            .sync_exact(current_scratch_bytes.saturating_add(pressure.block_buf.capacity()))?;
         Ok(())
     }
 
@@ -1105,30 +1533,7 @@ impl CompactHashBucketTable {
         cand_state: &mut CandidateCountState<'_>,
         #[cfg(test)] render_metrics: Option<&CompactTopKRenderMetrics>,
     ) -> DataFusionResult<bool> {
-        let slots = input.slots;
-        let part_chunks = input.part_chunks;
-        let workers = input.workers;
-        let cancel = input.cancel;
-        let multi_map = &mut *multi.multi_map;
-        let multi_contribs = &mut *multi.multi_contribs;
-        let multi_contrib_cap_bytes = &mut *multi.multi_contrib_cap_bytes;
-        let block_buf = &mut *multi.block_buf;
-        let mut exec_ctx = multi.exec_ctx.as_deref_mut();
-        let base_scratch_bytes = multi.base_scratch_bytes;
-        let scratch_res = &mut *multi.scratch_res;
-        let poll_chunk = RADIX_CANCEL_POLL_MASK.saturating_add(1);
-
-        let phase_a_other_bytes = base_scratch_bytes
-            .saturating_add(estimate_compact_hash_table_bytes(
-                multi_map.capacity(),
-                size_of::<(u64, usize)>(),
-            ))
-            .saturating_add(
-                multi_contribs
-                    .capacity()
-                    .saturating_mul(size_of::<Vec<(u32, u32, u32, u64)>>()),
-            )
-            .saturating_add(*multi_contrib_cap_bytes);
+        let phase_a_other_bytes = Self::current_multi_scratch_bytes(multi);
 
         // Phase A: leading single-source (`contrib_count == 1`) buckets emit
         // lightweight representatives directly with ZERO rescan and ZERO string
@@ -1141,7 +1546,7 @@ impl CompactHashBucketTable {
                 proved_done = true;
                 break;
             }
-            let bucket = &slots[slot_idx];
+            let bucket = &input.slots[slot_idx];
             if bucket.contrib_count != 1 {
                 break;
             }
@@ -1152,10 +1557,10 @@ impl CompactHashBucketTable {
                 code: bucket.first_code,
             };
             let mut pressure = CandidatePressureCtx {
-                workers,
-                block_buf,
-                exec_ctx: exec_ctx.as_deref_mut(),
-                scratch_res,
+                workers: input.workers,
+                block_buf: multi.block_buf,
+                exec_ctx: multi.exec_ctx.as_deref_mut(),
+                scratch_res: multi.scratch_res,
                 scratch_other_bytes: phase_a_other_bytes,
                 #[cfg(test)]
                 render_metrics,
@@ -1170,236 +1575,27 @@ impl CompactHashBucketTable {
 
         // Phase B: collect multi-source contributions for remaining buckets at
         // or above the current floor.
-        let cur_threshold = cand_state.effective_floor();
-        let mut multi_count = 0_usize;
-        let mut single_multi_hash = 0_u64;
-        for &(bucket_total_count, bucket_hash, slot_idx) in &candidates[next_idx..] {
-            if bucket_total_count < cur_threshold {
-                break;
-            }
-            if slots[slot_idx].contrib_count > 1 {
-                single_multi_hash = bucket_hash;
-                multi_count += 1;
-            }
-        }
+        let remaining = &candidates[next_idx..];
+        let multi_count = Self::collect_multi_source_contribs(
+            input,
+            remaining,
+            cand_state.effective_floor(),
+            multi,
+        )?;
+        let current_scratch_bytes = Self::current_multi_scratch_bytes(multi);
 
-        if multi_count > 0 {
-            multi_map.clear();
-            for v in multi_contribs.iter_mut() {
-                v.clear();
-            }
-
-            if multi_count > 1 && multi_map.capacity() < multi_count {
-                let target_cap = multi_count.max(16).next_power_of_two();
-                let add_peak =
-                    estimate_compact_hash_table_bytes(target_cap, size_of::<(u64, usize)>());
-                let cur_total = base_scratch_bytes
-                    .saturating_add(block_buf.capacity())
-                    .saturating_add(estimate_compact_hash_table_bytes(
-                        multi_map.capacity(),
-                        size_of::<(u64, usize)>(),
-                    ))
-                    .saturating_add(
-                        multi_contribs
-                            .capacity()
-                            .saturating_mul(size_of::<Vec<(u32, u32, u32, u64)>>()),
-                    )
-                    .saturating_add(*multi_contrib_cap_bytes);
-                scratch_res.sync_exact(cur_total.saturating_add(add_peak))?;
-                multi_map.reserve(target_cap);
-            }
-            if multi_contribs.len() < multi_count {
-                if multi_contribs.capacity() < multi_count {
-                    let add_peak =
-                        multi_count.saturating_mul(size_of::<Vec<(u32, u32, u32, u64)>>());
-                    let cur_total = base_scratch_bytes
-                        .saturating_add(block_buf.capacity())
-                        .saturating_add(estimate_compact_hash_table_bytes(
-                            multi_map.capacity(),
-                            size_of::<(u64, usize)>(),
-                        ))
-                        .saturating_add(
-                            multi_contribs
-                                .capacity()
-                                .saturating_mul(size_of::<Vec<(u32, u32, u32, u64)>>()),
-                        )
-                        .saturating_add(*multi_contrib_cap_bytes);
-                    scratch_res.sync_exact(cur_total.saturating_add(add_peak))?;
-                    multi_contribs
-                        .try_reserve_exact(multi_count - multi_contribs.len())
-                        .map_err(|e| {
-                            DataFusionError::ResourcesExhausted(format!(
-                                "compact multi-contrib spine allocation failed: {e}"
-                            ))
-                        })?;
-                }
-                multi_contribs.resize_with(multi_count, Vec::new);
-            }
-
-            let multi_fixed_bytes = base_scratch_bytes
-                .saturating_add(block_buf.capacity())
-                .saturating_add(estimate_compact_hash_table_bytes(
-                    multi_map.capacity(),
-                    size_of::<(u64, usize)>(),
-                ))
-                .saturating_add(
-                    multi_contribs
-                        .capacity()
-                        .saturating_mul(size_of::<Vec<(u32, u32, u32, u64)>>()),
-                );
-            scratch_res.sync_exact(multi_fixed_bytes.saturating_add(*multi_contrib_cap_bytes))?;
-
-            let mut bloom = [0_u64; 4];
-            if multi_count > 1 {
-                let mut m_idx = 0_usize;
-                for &(bucket_total_count, bucket_hash, slot_idx) in &candidates[next_idx..] {
-                    if bucket_total_count < cur_threshold {
-                        break;
-                    }
-                    if slots[slot_idx].contrib_count > 1 {
-                        multi_map.insert(bucket_hash, m_idx);
-                        let bit1 = usize::try_from(bucket_hash & 255).unwrap_or(0);
-                        let bit2 = usize::try_from((bucket_hash >> 16) & 255).unwrap_or(0);
-                        bloom[bit1 >> 6] |= 1_u64 << (bit1 & 63);
-                        bloom[bit2 >> 6] |= 1_u64 << (bit2 & 63);
-                        m_idx += 1;
-                    }
-                }
-            }
-
-            if multi_count == 1 {
-                let slot_vec = &mut multi_contribs[0];
-                for &(worker_idx, ref part_blocks) in part_chunks {
-                    for block in part_blocks.blocks() {
-                        for chunk in block.chunks(poll_chunk) {
-                            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                                return Err(DataFusionError::Execution(
-                                    "query cancelled".to_owned(),
-                                ));
-                            }
-                            for &rec in chunk {
-                                if rec.hash != single_multi_hash {
-                                    continue;
-                                }
-                                if slot_vec.len() == slot_vec.capacity() {
-                                    let old_cap = slot_vec.capacity();
-                                    let new_cap = if old_cap == 0 {
-                                        4
-                                    } else {
-                                        old_cap.saturating_mul(2)
-                                    };
-                                    let peak_add =
-                                        new_cap.saturating_mul(size_of::<(u32, u32, u32, u64)>());
-                                    scratch_res.sync_exact(
-                                        multi_fixed_bytes
-                                            .saturating_add(*multi_contrib_cap_bytes)
-                                            .saturating_add(peak_add),
-                                    )?;
-                                    slot_vec.try_reserve_exact(new_cap - old_cap).map_err(|e| {
-                                        DataFusionError::ResourcesExhausted(format!(
-                                            "compact contribution list allocation failed: {e}"
-                                        ))
-                                    })?;
-                                    let delta_bytes = slot_vec
-                                        .capacity()
-                                        .saturating_sub(old_cap)
-                                        .saturating_mul(size_of::<(u32, u32, u32, u64)>());
-                                    *multi_contrib_cap_bytes =
-                                        multi_contrib_cap_bytes.saturating_add(delta_bytes);
-                                    scratch_res.sync_exact(
-                                        multi_fixed_bytes.saturating_add(*multi_contrib_cap_bytes),
-                                    )?;
-                                }
-                                slot_vec.push((worker_idx, rec.dict_slot, rec.code, rec.count));
-                            }
-                        }
-                    }
-                }
-            } else {
-                for &(worker_idx, ref part_blocks) in part_chunks {
-                    for block in part_blocks.blocks() {
-                        for chunk in block.chunks(poll_chunk) {
-                            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                                return Err(DataFusionError::Execution(
-                                    "query cancelled".to_owned(),
-                                ));
-                            }
-                            for &rec in chunk {
-                                let bit1 = usize::try_from(rec.hash & 255).unwrap_or(0);
-                                let bit2 = usize::try_from((rec.hash >> 16) & 255).unwrap_or(0);
-                                if (bloom[bit1 >> 6] & (1_u64 << (bit1 & 63))) == 0
-                                    || (bloom[bit2 >> 6] & (1_u64 << (bit2 & 63))) == 0
-                                {
-                                    continue;
-                                }
-                                if let Some(&target_idx) = multi_map.get(&rec.hash) {
-                                    let slot_vec = &mut multi_contribs[target_idx];
-                                    if slot_vec.len() == slot_vec.capacity() {
-                                        let old_cap = slot_vec.capacity();
-                                        let new_cap = if old_cap == 0 {
-                                            4
-                                        } else {
-                                            old_cap.saturating_mul(2)
-                                        };
-                                        let peak_add =
-                                            new_cap
-                                                .saturating_mul(size_of::<(u32, u32, u32, u64)>());
-                                        scratch_res.sync_exact(
-                                            multi_fixed_bytes
-                                                .saturating_add(*multi_contrib_cap_bytes)
-                                                .saturating_add(peak_add),
-                                        )?;
-                                        slot_vec.try_reserve_exact(new_cap - old_cap).map_err(
-                                            |e| {
-                                                DataFusionError::ResourcesExhausted(format!(
-                                                    "compact contribution list allocation failed: {e}"
-                                                ))
-                                            },
-                                        )?;
-                                        let delta_bytes = slot_vec
-                                            .capacity()
-                                            .saturating_sub(old_cap)
-                                            .saturating_mul(size_of::<(u32, u32, u32, u64)>());
-                                        *multi_contrib_cap_bytes =
-                                            multi_contrib_cap_bytes.saturating_add(delta_bytes);
-                                        scratch_res.sync_exact(
-                                            multi_fixed_bytes
-                                                .saturating_add(*multi_contrib_cap_bytes),
-                                        )?;
-                                    }
-                                    slot_vec.push((worker_idx, rec.dict_slot, rec.code, rec.count));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let current_scratch_bytes = base_scratch_bytes
-            .saturating_add(estimate_compact_hash_table_bytes(
-                multi_map.capacity(),
-                size_of::<(u64, usize)>(),
-            ))
-            .saturating_add(
-                multi_contribs
-                    .capacity()
-                    .saturating_mul(size_of::<Vec<(u32, u32, u32, u64)>>()),
-            )
-            .saturating_add(*multi_contrib_cap_bytes);
-
-        for &(bucket_total_count, bucket_hash, slot_idx) in &candidates[next_idx..] {
+        for &(bucket_total_count, bucket_hash, slot_idx) in remaining {
             if bucket_total_count < cand_state.effective_floor() {
                 proved_done = true;
                 break;
             }
-            let bucket = &slots[slot_idx];
+            let bucket = &input.slots[slot_idx];
             if bucket.contrib_count == 1 {
                 let mut pressure = CandidatePressureCtx {
-                    workers,
-                    block_buf,
-                    exec_ctx: exec_ctx.as_deref_mut(),
-                    scratch_res,
+                    workers: input.workers,
+                    block_buf: multi.block_buf,
+                    exec_ctx: multi.exec_ctx.as_deref_mut(),
+                    scratch_res: multi.scratch_res,
                     scratch_other_bytes: current_scratch_bytes,
                     #[cfg(test)]
                     render_metrics,
@@ -1418,171 +1614,22 @@ impl CompactHashBucketTable {
             let target_idx = if multi_count == 1 {
                 0
             } else {
-                multi_map[&bucket_hash]
+                multi.multi_map[&bucket_hash]
             };
-            let contribs = &multi_contribs[target_idx];
-            if contribs.len() == 1 {
-                let (w_idx, dict_slot, code, cnt) = contribs[0];
-                let mut pressure = CandidatePressureCtx {
-                    workers,
-                    block_buf,
-                    exec_ctx: exec_ctx.as_deref_mut(),
-                    scratch_res,
-                    scratch_other_bytes: current_scratch_bytes,
-                    #[cfg(test)]
-                    render_metrics,
-                };
-                cand_state.push_candidate(
-                    CompactTopKCandidate {
-                        count: cnt,
-                        worker_idx: w_idx,
-                        dict_slot,
-                        code,
-                    },
-                    &mut pressure,
-                )?;
-            } else {
-                let fp128_of = |w_idx: u32,
-                                dict_slot: u32,
-                                code: u32|
-                 -> DataFusionResult<([u64; 2], bool)> {
-                    if dict_slot == COMPACT_FALLBACK_DICT_SLOT {
-                        let mut inline_buf = [0_u8; INLINE_STR_MAX];
-                        let mut unused_block = Vec::new();
-                        let bytes = workers[w_idx as usize].resolve_bytes_into(
-                            dict_slot,
-                            code,
-                            &mut inline_buf,
-                            &mut unused_block,
-                            None,
-                            &mut |_| Ok(()),
-                        )?;
-                        return Ok((crate::oracle::vortex_scan::fp128_bytes(bytes), false));
-                    }
-                    let dict = workers[w_idx as usize]
-                        .registry
-                        .dicts()
-                        .get(dict_slot as usize)
-                        .ok_or_else(|| {
-                            DataFusionError::Internal(format!(
-                                "compact dict_slot {dict_slot} out of bounds for len={}",
-                                workers[w_idx as usize].registry.dicts().len()
-                            ))
-                        })?;
-                    match dict {
-                        DictValuesSlice::FrontCodedFingerprints(entry) => {
-                            let fp = entry.table.fp128(code).ok_or_else(|| {
-                                DataFusionError::Internal(format!(
-                                    "compact front-coded fingerprint ({dict_slot}, {code}) is NULL or OOB"
-                                ))
-                            })?;
-                            Ok((fp, true))
-                        }
-                        DictValuesSlice::Flat(_) | DictValuesSlice::VarBinView { .. } => {
-                            let bytes = dict.get_opt_bytes(code)?.ok_or_else(|| {
-                                DataFusionError::Internal(format!(
-                                    "compact dict record ({dict_slot}, {code}) resolved to NULL"
-                                ))
-                            })?;
-                            Ok((crate::oracle::vortex_scan::fp128_bytes(bytes), false))
-                        }
-                    }
-                };
-
-                let (first_w, first_slot, first_code, first_cnt) = contribs[0];
-                let (first_fp, mut rep_is_fp) = fp128_of(first_w, first_slot, first_code)?;
-                let mut rep = (first_w, first_slot, first_code);
-                let mut all_same_fp128 = true;
-                let mut summed_cnt = first_cnt;
-                for &(w_idx, dict_slot, code, cnt) in &contribs[1..] {
-                    let (fp, is_fp) = fp128_of(w_idx, dict_slot, code)?;
-                    if fp != first_fp {
-                        all_same_fp128 = false;
-                        break;
-                    }
-                    if rep_is_fp && !is_fp {
-                        rep = (w_idx, dict_slot, code);
-                        rep_is_fp = false;
-                    }
-                    summed_cnt = summed_cnt.saturating_add(cnt);
-                }
-
-                if all_same_fp128 {
-                    if summed_cnt >= cand_state.effective_floor() {
-                        let mut pressure = CandidatePressureCtx {
-                            workers,
-                            block_buf,
-                            exec_ctx: exec_ctx.as_deref_mut(),
-                            scratch_res,
-                            scratch_other_bytes: current_scratch_bytes,
-                            #[cfg(test)]
-                            render_metrics,
-                        };
-                        cand_state.push_candidate(
-                            CompactTopKCandidate {
-                                count: summed_cnt,
-                                worker_idx: rep.0,
-                                dict_slot: rep.1,
-                                code: rep.2,
-                            },
-                            &mut pressure,
-                        )?;
-                    }
-                } else {
-                    let fp_map_bytes = estimate_compact_hash_table_bytes(
-                        contribs.len(),
-                        size_of::<([u64; 2], (u32, u32, u32, u64, bool))>(),
-                    );
-                    scratch_res.sync_exact(
-                        current_scratch_bytes
-                            .saturating_add(block_buf.capacity())
-                            .saturating_add(fp_map_bytes),
-                    )?;
-                    let mut fp_groups: HashMap<[u64; 2], (u32, u32, u32, u64, bool)> =
-                        HashMap::with_capacity(contribs.len());
-                    for &(w_idx, dict_slot, code, cnt) in contribs {
-                        let (fp, is_fp) = fp128_of(w_idx, dict_slot, code)?;
-                        fp_groups
-                            .entry(fp)
-                            .and_modify(|e| {
-                                e.3 = e.3.saturating_add(cnt);
-                                if e.4 && !is_fp {
-                                    e.0 = w_idx;
-                                    e.1 = dict_slot;
-                                    e.2 = code;
-                                    e.4 = false;
-                                }
-                            })
-                            .or_insert((w_idx, dict_slot, code, cnt, is_fp));
-                    }
-                    let fp_scratch_bytes = current_scratch_bytes.saturating_add(fp_map_bytes);
-                    for (_, (rep_w, rep_slot, rep_code, exact_cnt, _)) in fp_groups {
-                        if exact_cnt < cand_state.effective_floor() {
-                            continue;
-                        }
-                        let mut pressure = CandidatePressureCtx {
-                            workers,
-                            block_buf,
-                            exec_ctx: exec_ctx.as_deref_mut(),
-                            scratch_res,
-                            scratch_other_bytes: fp_scratch_bytes,
-                            #[cfg(test)]
-                            render_metrics,
-                        };
-                        cand_state.push_candidate(
-                            CompactTopKCandidate {
-                                count: exact_cnt,
-                                worker_idx: rep_w,
-                                dict_slot: rep_slot,
-                                code: rep_code,
-                            },
-                            &mut pressure,
-                        )?;
-                    }
-                    scratch_res
-                        .sync_exact(current_scratch_bytes.saturating_add(block_buf.capacity()))?;
-                }
-            }
+            let mut pressure = CandidatePressureCtx {
+                workers: input.workers,
+                block_buf: multi.block_buf,
+                exec_ctx: multi.exec_ctx.as_deref_mut(),
+                scratch_res: multi.scratch_res,
+                scratch_other_bytes: current_scratch_bytes,
+                #[cfg(test)]
+                render_metrics,
+            };
+            Self::resolve_multi_contribs_into_candidates(
+                &multi.multi_contribs[target_idx],
+                cand_state,
+                &mut pressure,
+            )?;
         }
 
         Ok(proved_done)
@@ -1885,8 +1932,145 @@ impl CandidateCountState<'_> {
         Ok(())
     }
 
-    /// Appends one `count == floor_count` candidate into [`Self::tied`],
-    /// strictly bounding retained tie state to `max(2 * limit, 64)` (`O(K)`)
+    /// Attempts to append `cand` to `self.tied` without exceeding
+    /// `max_tied_len` or the memory pool, returning `Ok(true)` if appended or
+    /// `Ok(false)` when tie compaction is required.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if allocator reservation
+    /// fails after pool admission.
+    fn try_push_tied_within_bound(&mut self, cand: CompactTopKCandidate) -> DataFusionResult<bool> {
+        let max_tied_len = self.limit.saturating_mul(2).max(64);
+        if self.tied.len() >= max_tied_len {
+            return Ok(false);
+        }
+        if self.tied.len() < self.tied.capacity() {
+            self.tied.push(cand);
+            return Ok(true);
+        }
+        let old_cap = self.tied.capacity();
+        let next_cap = if old_cap == 0 {
+            self.limit.max(16).min(max_tied_len)
+        } else {
+            old_cap.saturating_mul(2).min(max_tied_len)
+        };
+        let old_tied_bytes = old_cap.saturating_mul(size_of::<CompactTopKCandidate>());
+        let next_tied_bytes = next_cap.saturating_mul(size_of::<CompactTopKCandidate>());
+        // Pre-admit reallocation overlap (`old_tied_bytes + next_tied_bytes`)
+        // before growing `self.tied`.
+        if self
+            .reservation
+            .sync_exact(
+                self.above_bytes
+                    .saturating_add(old_tied_bytes)
+                    .saturating_add(next_tied_bytes),
+            )
+            .is_err()
+        {
+            return Ok(false);
+        }
+        self.tied
+            .try_reserve_exact(next_cap - self.tied.len())
+            .map_err(|e| {
+                DataFusionError::ResourcesExhausted(format!(
+                    "compact tied candidate allocation failed: {e}"
+                ))
+            })?;
+        self.tied.push(cand);
+        self.reservation.sync_exact(self.total_bytes())?;
+        Ok(true)
+    }
+
+    /// Evaluates one candidate `c` against the bounded worst-first tie heap,
+    /// pre-admitting replacement key payload bytes on `self.reservation` and
+    /// block-decode scratch on `pressure.scratch_res`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on reservation or
+    /// allocation refusal, or propagates dictionary lookup errors.
+    fn consider_tied_heap_candidate(
+        &mut self,
+        c: CompactTopKCandidate,
+        needed: usize,
+        fixed_bytes: usize,
+        heap: &mut BinaryHeap<CompactTieHeapEntry>,
+        payload_bytes: &mut usize,
+        pressure: &mut CandidatePressureCtx<'_>,
+    ) -> DataFusionResult<()> {
+        let mut inline_buf = [0_u8; INLINE_STR_MAX];
+        let old_block_cap = pressure.block_buf.capacity();
+        let scratch_other = pressure.scratch_other_bytes;
+        let bytes = pressure.workers[c.worker_idx as usize].resolve_bytes_into(
+            c.dict_slot,
+            c.code,
+            &mut inline_buf,
+            pressure.block_buf,
+            pressure.exec_ctx.as_deref_mut(),
+            &mut |peak_block_bytes| {
+                pressure
+                    .scratch_res
+                    .sync_exact(scratch_other.saturating_add(peak_block_bytes))
+            },
+        )?;
+        #[cfg(test)]
+        if let Some(m) = pressure.render_metrics {
+            m.tie_comparison_decodes
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            record_front_coded_restart_metric(pressure.workers, c.worker_idx, c.dict_slot, m);
+        }
+        let key_desc = self.key_descending;
+        let should_insert = if heap.len() < needed {
+            true
+        } else if let Some(worst) = heap.peek() {
+            if key_desc {
+                bytes > worst.key_bytes.as_slice()
+            } else {
+                bytes < worst.key_bytes.as_slice()
+            }
+        } else {
+            false
+        };
+        if should_insert {
+            // Pre-admit replacement payload overlap BEFORE allocating `key_bytes`.
+            self.reservation.sync_exact(
+                fixed_bytes
+                    .saturating_add(*payload_bytes)
+                    .saturating_add(bytes.len()),
+            )?;
+            let mut key_bytes = Vec::new();
+            key_bytes.try_reserve_exact(bytes.len()).map_err(|e| {
+                DataFusionError::ResourcesExhausted(format!(
+                    "compact local tie key allocation failed: {e}"
+                ))
+            })?;
+            key_bytes.extend_from_slice(bytes);
+            let added_cap = key_bytes.capacity();
+            if heap.len() == needed
+                && let Some(evicted) = heap.pop()
+            {
+                *payload_bytes = payload_bytes.saturating_sub(evicted.key_bytes.capacity());
+            }
+            *payload_bytes = payload_bytes.saturating_add(added_cap);
+            heap.push(CompactTieHeapEntry {
+                key_bytes,
+                candidate: c,
+                key_descending: key_desc,
+            });
+            self.reservation
+                .sync_exact(fixed_bytes.saturating_add(*payload_bytes))?;
+        }
+        if pressure.block_buf.capacity() != old_block_cap {
+            pressure
+                .scratch_res
+                .sync_exact(scratch_other.saturating_add(pressure.block_buf.capacity()))?;
+        }
+        Ok(())
+    }
+
+    /// Appends one candidate at the current `floor_count` boundary, bounding
+    /// per-partition tie memory to at most `max(2 * limit, 64)` candidates
     /// by compacting through a governed `O(log K)` worst-first binary heap
     /// whenever the tie tail reaches that bound or the memory pool rejects
     /// growth.
@@ -1904,42 +2088,8 @@ impl CandidateCountState<'_> {
         cand: CompactTopKCandidate,
         pressure: &mut CandidatePressureCtx<'_>,
     ) -> DataFusionResult<()> {
-        let max_tied_len = self.limit.saturating_mul(2).max(64);
-        if self.tied.len() < max_tied_len {
-            if self.tied.len() < self.tied.capacity() {
-                self.tied.push(cand);
-                return Ok(());
-            }
-            let old_cap = self.tied.capacity();
-            let next_cap = if old_cap == 0 {
-                self.limit.max(16).min(max_tied_len)
-            } else {
-                old_cap.saturating_mul(2).min(max_tied_len)
-            };
-            let old_tied_bytes = old_cap.saturating_mul(size_of::<CompactTopKCandidate>());
-            let next_tied_bytes = next_cap.saturating_mul(size_of::<CompactTopKCandidate>());
-            // Pre-admit reallocation overlap (`old_tied_bytes + next_tied_bytes`)
-            // before growing `self.tied`.
-            if self
-                .reservation
-                .sync_exact(
-                    self.above_bytes
-                        .saturating_add(old_tied_bytes)
-                        .saturating_add(next_tied_bytes),
-                )
-                .is_ok()
-            {
-                self.tied
-                    .try_reserve_exact(next_cap - self.tied.len())
-                    .map_err(|e| {
-                        DataFusionError::ResourcesExhausted(format!(
-                            "compact tied candidate allocation failed: {e}"
-                        ))
-                    })?;
-                self.tied.push(cand);
-                self.reservation.sync_exact(self.total_bytes())?;
-                return Ok(());
-            }
+        if self.try_push_tied_within_bound(cand)? {
+            return Ok(());
         }
 
         // Memory pressure fallback: compact `tied` down to at most
@@ -1977,75 +2127,16 @@ impl CandidateCountState<'_> {
         })?;
         let mut heap: BinaryHeap<CompactTieHeapEntry> = BinaryHeap::from(heap_buf);
         let mut payload_bytes = 0_usize;
-        let key_desc = self.key_descending;
 
         for c in old_tied.iter().copied().chain(std::iter::once(cand)) {
-            let mut inline_buf = [0_u8; INLINE_STR_MAX];
-            let old_block_cap = pressure.block_buf.capacity();
-            let scratch_other = pressure.scratch_other_bytes;
-            let bytes = pressure.workers[c.worker_idx as usize].resolve_bytes_into(
-                c.dict_slot,
-                c.code,
-                &mut inline_buf,
-                pressure.block_buf,
-                pressure.exec_ctx.as_deref_mut(),
-                &mut |peak_block_bytes| {
-                    pressure
-                        .scratch_res
-                        .sync_exact(scratch_other.saturating_add(peak_block_bytes))
-                },
+            self.consider_tied_heap_candidate(
+                c,
+                needed,
+                fixed_bytes,
+                &mut heap,
+                &mut payload_bytes,
+                pressure,
             )?;
-            #[cfg(test)]
-            if let Some(m) = pressure.render_metrics {
-                m.tie_comparison_decodes
-                    .fetch_add(1, AtomicOrdering::Relaxed);
-                record_front_coded_restart_metric(pressure.workers, c.worker_idx, c.dict_slot, m);
-            }
-            let should_insert = if heap.len() < needed {
-                true
-            } else if let Some(worst) = heap.peek() {
-                if key_desc {
-                    bytes > worst.key_bytes.as_slice()
-                } else {
-                    bytes < worst.key_bytes.as_slice()
-                }
-            } else {
-                false
-            };
-            if should_insert {
-                // Pre-admit replacement payload overlap BEFORE allocating `key_bytes`.
-                self.reservation.sync_exact(
-                    fixed_bytes
-                        .saturating_add(payload_bytes)
-                        .saturating_add(bytes.len()),
-                )?;
-                let mut key_bytes = Vec::new();
-                key_bytes.try_reserve_exact(bytes.len()).map_err(|e| {
-                    DataFusionError::ResourcesExhausted(format!(
-                        "compact local tie key allocation failed: {e}"
-                    ))
-                })?;
-                key_bytes.extend_from_slice(bytes);
-                let added_cap = key_bytes.capacity();
-                if heap.len() == needed
-                    && let Some(evicted) = heap.pop()
-                {
-                    payload_bytes = payload_bytes.saturating_sub(evicted.key_bytes.capacity());
-                }
-                payload_bytes = payload_bytes.saturating_add(added_cap);
-                heap.push(CompactTieHeapEntry {
-                    key_bytes,
-                    candidate: c,
-                    key_descending: key_desc,
-                });
-                self.reservation
-                    .sync_exact(fixed_bytes.saturating_add(payload_bytes))?;
-            }
-            if pressure.block_buf.capacity() != old_block_cap {
-                pressure
-                    .scratch_res
-                    .sync_exact(scratch_other.saturating_add(pressure.block_buf.capacity()))?;
-            }
         }
 
         // Admit simultaneous overlap of `old_tied`, `heap`, and compacted `self.tied`

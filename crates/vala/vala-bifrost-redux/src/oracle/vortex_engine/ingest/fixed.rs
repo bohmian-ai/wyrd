@@ -1,5 +1,6 @@
 //! Ingestion kernels for fixed-width keys and fixed keys paired with a string.
 
+use super::super::key_layout::FixedKeyCol;
 use super::{
     AccSlot, AggKind, Arc, BorrowedDict, CompactFixed64StrKey, DataFusionResult, DecodedSegment,
     DenseU32Mode, DenseU32Table, DictCodes, FixedIntKey, FixedKeySchema, GermanStr, GroupKey,
@@ -16,6 +17,11 @@ use super::{
 /// `out` via 1,024-element L1 stack buffers with zero heap allocation.
 ///
 /// Returns `Ok(true)` when `out` was populated directly (`out.len() == seg.len`).
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if slicing or FastLanes
+/// chunk unpacking fails.
 fn try_extract_u32_keys_direct(
     schema: &FixedKeySchema,
     seg: &DecodedSegment,
@@ -35,57 +41,7 @@ fn try_extract_u32_keys_direct(
             if !validity.all_true() {
                 return Ok(false);
             }
-            let off = *offset;
-            let end = off + seg.len;
-            out.clear();
-            out.reserve(seg.len);
-            match array.ptype() {
-                vortex::dtype::PType::I32 => {
-                    out.extend(
-                        array.as_slice::<i32>()[off..end]
-                            .iter()
-                            .map(|&v| v.cast_unsigned()),
-                    );
-                    Ok(true)
-                }
-                vortex::dtype::PType::U32 => {
-                    out.extend_from_slice(&array.as_slice::<u32>()[off..end]);
-                    Ok(true)
-                }
-                vortex::dtype::PType::I16 => {
-                    out.extend(
-                        array.as_slice::<i16>()[off..end]
-                            .iter()
-                            .map(|&v| u32::from(v.cast_unsigned())),
-                    );
-                    Ok(true)
-                }
-                vortex::dtype::PType::U16 => {
-                    out.extend(
-                        array.as_slice::<u16>()[off..end]
-                            .iter()
-                            .map(|&v| u32::from(v)),
-                    );
-                    Ok(true)
-                }
-                vortex::dtype::PType::I8 => {
-                    out.extend(
-                        array.as_slice::<i8>()[off..end]
-                            .iter()
-                            .map(|&v| u32::from(v.cast_unsigned())),
-                    );
-                    Ok(true)
-                }
-                vortex::dtype::PType::U8 => {
-                    out.extend(
-                        array.as_slice::<u8>()[off..end]
-                            .iter()
-                            .map(|&v| u32::from(v)),
-                    );
-                    Ok(true)
-                }
-                _ => Ok(false),
-            }
+            Ok(extract_u32_primitive_slice(array, *offset, seg.len, out))
         }
         VortexColumn::PackedPrimitive {
             array,
@@ -96,58 +52,133 @@ fn try_extract_u32_keys_direct(
             if !validity.all_true() {
                 return Ok(false);
             }
-            let off = *offset;
-            let sliced = if off == 0 && seg.len == array.len() {
-                array.clone()
-            } else {
-                array
-                    .slice(off..off + seg.len)
-                    .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?
-            };
-            out.clear();
-            out.reserve(seg.len);
-            macro_rules! stream_u32 {
-                ($ty:ty, $conv:expr) => {{
-                    let mut scratch =
-                        [<$ty>::default(); vortex::encodings::fastlanes::FL_CHUNK_SIZE];
-                    vortex::encodings::fastlanes::unpack_primitive_chunks(
-                        &sliced,
-                        &mut scratch,
-                        ctx,
-                        |chunk| {
-                            for &v in chunk {
-                                out.push(($conv)(v));
-                            }
-                        },
-                    )
-                    .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?
-                }};
-            }
-            let handled = match sliced.dtype() {
-                vortex::dtype::DType::Primitive(vortex::dtype::PType::I32, _) => {
-                    stream_u32!(i32, i32::cast_unsigned)
-                }
-                vortex::dtype::DType::Primitive(vortex::dtype::PType::U32, _) => {
-                    stream_u32!(u32, |v: u32| v)
-                }
-                vortex::dtype::DType::Primitive(vortex::dtype::PType::I16, _) => {
-                    stream_u32!(i16, |v: i16| u32::from(v.cast_unsigned()))
-                }
-                vortex::dtype::DType::Primitive(vortex::dtype::PType::U16, _) => {
-                    stream_u32!(u16, u32::from)
-                }
-                vortex::dtype::DType::Primitive(vortex::dtype::PType::I8, _) => {
-                    stream_u32!(i8, |v: i8| u32::from(v.cast_unsigned()))
-                }
-                vortex::dtype::DType::Primitive(vortex::dtype::PType::U8, _) => {
-                    stream_u32!(u8, u32::from)
-                }
-                _ => false,
-            };
-            Ok(handled)
+            extract_u32_packed_slice(array, *offset, seg.len, ctx, out)
         }
         _ => Ok(false),
     }
+}
+
+/// Copies a non-null [`vortex::array::arrays::PrimitiveArray`] slice `[off..off + len]`
+/// of `<= 32`-bit integers directly into `out` as raw `u32` bit patterns.
+fn extract_u32_primitive_slice(
+    array: &vortex::array::arrays::PrimitiveArray,
+    off: usize,
+    len: usize,
+    out: &mut Vec<u32>,
+) -> bool {
+    let end = off + len;
+    out.clear();
+    out.reserve(len);
+    match array.ptype() {
+        vortex::dtype::PType::I32 => {
+            out.extend(
+                array.as_slice::<i32>()[off..end]
+                    .iter()
+                    .map(|&v| v.cast_unsigned()),
+            );
+            true
+        }
+        vortex::dtype::PType::U32 => {
+            out.extend_from_slice(&array.as_slice::<u32>()[off..end]);
+            true
+        }
+        vortex::dtype::PType::I16 => {
+            out.extend(
+                array.as_slice::<i16>()[off..end]
+                    .iter()
+                    .map(|&v| u32::from(v.cast_unsigned())),
+            );
+            true
+        }
+        vortex::dtype::PType::U16 => {
+            out.extend(
+                array.as_slice::<u16>()[off..end]
+                    .iter()
+                    .map(|&v| u32::from(v)),
+            );
+            true
+        }
+        vortex::dtype::PType::I8 => {
+            out.extend(
+                array.as_slice::<i8>()[off..end]
+                    .iter()
+                    .map(|&v| u32::from(v.cast_unsigned())),
+            );
+            true
+        }
+        vortex::dtype::PType::U8 => {
+            out.extend(
+                array.as_slice::<u8>()[off..end]
+                    .iter()
+                    .map(|&v| u32::from(v)),
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Streams a non-null FastLanes [`VortexColumn::PackedPrimitive`] slice
+/// `[off..off + len]` of `<= 32`-bit integers directly into `out`.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if slicing or FastLanes
+/// chunk unpacking fails.
+fn extract_u32_packed_slice(
+    array: &vortex::array::ArrayRef,
+    off: usize,
+    len: usize,
+    ctx: &mut vortex::array::ExecutionCtx,
+    out: &mut Vec<u32>,
+) -> DataFusionResult<bool> {
+    let sliced = if off == 0 && len == array.len() {
+        array.clone()
+    } else {
+        array
+            .slice(off..off + len)
+            .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?
+    };
+    out.clear();
+    out.reserve(len);
+    macro_rules! stream_u32 {
+        ($ty:ty, $conv:expr) => {{
+            let mut scratch = [<$ty>::default(); vortex::encodings::fastlanes::FL_CHUNK_SIZE];
+            vortex::encodings::fastlanes::unpack_primitive_chunks(
+                &sliced,
+                &mut scratch,
+                ctx,
+                |chunk| {
+                    for &v in chunk {
+                        out.push(($conv)(v));
+                    }
+                },
+            )
+            .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?
+        }};
+    }
+    let handled = match sliced.dtype() {
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::I32, _) => {
+            stream_u32!(i32, i32::cast_unsigned)
+        }
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::U32, _) => {
+            stream_u32!(u32, |v: u32| v)
+        }
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::I16, _) => {
+            stream_u32!(i16, |v: i16| u32::from(v.cast_unsigned()))
+        }
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::U16, _) => {
+            stream_u32!(u16, u32::from)
+        }
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::I8, _) => {
+            stream_u32!(i8, |v: i8| u32::from(v.cast_unsigned()))
+        }
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::U8, _) => {
+            stream_u32!(u8, u32::from)
+        }
+        _ => false,
+    };
+    Ok(handled)
 }
 
 /// Canonicalizes an `f32` value (`-0.0` -> `+0.0`, NaN -> canonical NaN) into
@@ -175,6 +206,238 @@ fn canon_f64_bits(v: f64) -> u64 {
     } else {
         v.to_bits()
     }
+}
+
+/// Returns `true` when every column in `schema` has a directly packable
+/// [`VortexColumn::Primitive`] or FastLanes [`VortexColumn::PackedPrimitive`]
+/// representation in `seg`.
+fn can_pack_u64_keys_direct(schema: &FixedKeySchema, seg: &DecodedSegment) -> bool {
+    schema.cols.iter().all(|col| {
+        if matches!(col.data_type, arrow::datatypes::DataType::Boolean) {
+            return false;
+        }
+        match &seg.columns[col.proj_col] {
+            VortexColumn::Primitive { array, .. } => matches!(
+                array.ptype(),
+                vortex::dtype::PType::I8
+                    | vortex::dtype::PType::U8
+                    | vortex::dtype::PType::I16
+                    | vortex::dtype::PType::U16
+                    | vortex::dtype::PType::I32
+                    | vortex::dtype::PType::U32
+                    | vortex::dtype::PType::I64
+                    | vortex::dtype::PType::U64
+                    | vortex::dtype::PType::F32
+                    | vortex::dtype::PType::F64
+            ),
+            VortexColumn::PackedPrimitive { array, .. } => matches!(
+                array.dtype(),
+                vortex::dtype::DType::Primitive(
+                    vortex::dtype::PType::I8
+                        | vortex::dtype::PType::U8
+                        | vortex::dtype::PType::I16
+                        | vortex::dtype::PType::U16
+                        | vortex::dtype::PType::I32
+                        | vortex::dtype::PType::U32
+                        | vortex::dtype::PType::I64
+                        | vortex::dtype::PType::U64,
+                    _
+                )
+            ),
+            _ => false,
+        }
+    })
+}
+
+/// Packs one typed value slice into `out` at `col`'s bit offset and optional
+/// null-bit position, writing fresh words when `is_first` is `true` and
+/// OR-ing into existing words otherwise.
+#[inline]
+fn pack_typed_slice_u64<T: Copy>(
+    vals: &[T],
+    validity: &vortex::mask::Mask,
+    validity_offset: usize,
+    col: &FixedKeyCol,
+    is_first: bool,
+    out: &mut [u64],
+    to_bits: impl Fn(T) -> u64,
+) {
+    let mask = if col.bit_width == 64 {
+        u64::MAX
+    } else {
+        (1u64 << col.bit_width) - 1
+    };
+    let null_mask = col.null_bit.map_or(0u64, |nb| 1u64 << nb);
+    let shift = col.bit_offset;
+    if validity.all_true() {
+        if is_first {
+            for (dst, &v) in out.iter_mut().zip(vals.iter()) {
+                *dst = null_mask | ((to_bits(v) & mask) << shift);
+            }
+        } else {
+            for (dst, &v) in out.iter_mut().zip(vals.iter()) {
+                *dst |= null_mask | ((to_bits(v) & mask) << shift);
+            }
+        }
+    } else if is_first {
+        for (r, (dst, &v)) in out.iter_mut().zip(vals.iter()).enumerate() {
+            *dst = if validity.value(validity_offset + r) {
+                null_mask | ((to_bits(v) & mask) << shift)
+            } else {
+                0
+            };
+        }
+    } else {
+        for (r, (dst, &v)) in out.iter_mut().zip(vals.iter()).enumerate() {
+            if validity.value(validity_offset + r) {
+                *dst |= null_mask | ((to_bits(v) & mask) << shift);
+            }
+        }
+    }
+}
+
+/// Packs one [`VortexColumn::Primitive`] key column into `out`, returning
+/// `false` if the primitive type is unsupported (e.g. `F16`).
+fn pack_primitive_col_u64(
+    col: &FixedKeyCol,
+    is_first: bool,
+    array: &vortex::array::arrays::PrimitiveArray,
+    validity: &vortex::mask::Mask,
+    offset: usize,
+    out: &mut [u64],
+) -> bool {
+    use vortex::dtype::PType;
+    let end = offset + out.len();
+    match array.ptype() {
+        PType::I8 => {
+            let s = &array.as_slice::<i8>()[offset..end];
+            pack_typed_slice_u64(s, validity, offset, col, is_first, out, |v| {
+                u64::from(v.cast_unsigned())
+            });
+        }
+        PType::U8 => {
+            let s = &array.as_slice::<u8>()[offset..end];
+            pack_typed_slice_u64(s, validity, offset, col, is_first, out, u64::from);
+        }
+        PType::I16 => {
+            let s = &array.as_slice::<i16>()[offset..end];
+            pack_typed_slice_u64(s, validity, offset, col, is_first, out, |v| {
+                u64::from(v.cast_unsigned())
+            });
+        }
+        PType::U16 => {
+            let s = &array.as_slice::<u16>()[offset..end];
+            pack_typed_slice_u64(s, validity, offset, col, is_first, out, u64::from);
+        }
+        PType::I32 => {
+            let s = &array.as_slice::<i32>()[offset..end];
+            pack_typed_slice_u64(s, validity, offset, col, is_first, out, |v| {
+                u64::from(v.cast_unsigned())
+            });
+        }
+        PType::U32 => {
+            let s = &array.as_slice::<u32>()[offset..end];
+            pack_typed_slice_u64(s, validity, offset, col, is_first, out, u64::from);
+        }
+        PType::I64 => {
+            let s = &array.as_slice::<i64>()[offset..end];
+            pack_typed_slice_u64(s, validity, offset, col, is_first, out, i64::cast_unsigned);
+        }
+        PType::U64 => {
+            let s = &array.as_slice::<u64>()[offset..end];
+            pack_typed_slice_u64(s, validity, offset, col, is_first, out, |v| v);
+        }
+        PType::F32 => {
+            let s = &array.as_slice::<f32>()[offset..end];
+            pack_typed_slice_u64(s, validity, offset, col, is_first, out, canon_f32_bits);
+        }
+        PType::F64 => {
+            let s = &array.as_slice::<f64>()[offset..end];
+            pack_typed_slice_u64(s, validity, offset, col, is_first, out, canon_f64_bits);
+        }
+        PType::F16 => return false,
+    }
+    true
+}
+
+/// Streams one FastLanes [`VortexColumn::PackedPrimitive`] key column into
+/// `out` via 1,024-element L1 stack chunks, returning `Ok(false)` when the
+/// underlying encoding is not handled.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if slicing or FastLanes
+/// chunk unpacking fails.
+fn pack_packed_col_u64(
+    col: &FixedKeyCol,
+    is_first: bool,
+    array: &vortex::array::ArrayRef,
+    validity: &vortex::mask::Mask,
+    offset: usize,
+    ctx: &mut vortex::array::ExecutionCtx,
+    out: &mut [u64],
+) -> DataFusionResult<bool> {
+    let len = out.len();
+    let sliced = if offset == 0 && len == array.len() {
+        array.clone()
+    } else {
+        array
+            .slice(offset..offset + len)
+            .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?
+    };
+    macro_rules! pack_fl_u64 {
+        ($ty:ty, $to_bits:expr) => {{
+            let mut scratch = [<$ty>::default(); vortex::encodings::fastlanes::FL_CHUNK_SIZE];
+            let mut row = 0usize;
+            vortex::encodings::fastlanes::unpack_primitive_chunks(
+                &sliced,
+                &mut scratch,
+                ctx,
+                |chunk| {
+                    let dst = &mut out[row..row + chunk.len()];
+                    pack_typed_slice_u64(
+                        chunk,
+                        validity,
+                        offset + row,
+                        col,
+                        is_first,
+                        dst,
+                        $to_bits,
+                    );
+                    row += chunk.len();
+                },
+            )
+            .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?
+        }};
+    }
+    let handled = match sliced.dtype() {
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::I8, _) => {
+            pack_fl_u64!(i8, |v: i8| u64::from(v.cast_unsigned()))
+        }
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::U8, _) => {
+            pack_fl_u64!(u8, u64::from)
+        }
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::I16, _) => {
+            pack_fl_u64!(i16, |v: i16| u64::from(v.cast_unsigned()))
+        }
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::U16, _) => {
+            pack_fl_u64!(u16, u64::from)
+        }
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::I32, _) => {
+            pack_fl_u64!(i32, |v: i32| u64::from(v.cast_unsigned()))
+        }
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::U32, _) => {
+            pack_fl_u64!(u32, u64::from)
+        }
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::I64, _) => {
+            pack_fl_u64!(i64, i64::cast_unsigned)
+        }
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::U64, _) => {
+            pack_fl_u64!(u64, |v: u64| v)
+        }
+        _ => false,
+    };
+    Ok(handled)
 }
 
 /// Directly packs any `<= 64`-bit [`FixedKeySchema`] (single-column non-null,
@@ -209,217 +472,31 @@ pub(super) fn try_pack_u64_keys_direct(
     if try_extract_u64_keys_direct(schema, seg, ctx, out)? {
         return Ok(true);
     }
-    // Verify up front that every column is Primitive/PackedPrimitive with a
-    // directly supported PType so we never leave `out` partially packed.
-    for col in &schema.cols {
-        if matches!(col.data_type, arrow::datatypes::DataType::Boolean) {
-            return Ok(false);
-        }
-        match &seg.columns[col.proj_col] {
-            VortexColumn::Primitive { array, .. } => {
-                if !matches!(
-                    array.ptype(),
-                    vortex::dtype::PType::I8
-                        | vortex::dtype::PType::U8
-                        | vortex::dtype::PType::I16
-                        | vortex::dtype::PType::U16
-                        | vortex::dtype::PType::I32
-                        | vortex::dtype::PType::U32
-                        | vortex::dtype::PType::I64
-                        | vortex::dtype::PType::U64
-                        | vortex::dtype::PType::F32
-                        | vortex::dtype::PType::F64
-                ) {
-                    return Ok(false);
-                }
-            }
-            VortexColumn::PackedPrimitive { array, .. } => {
-                if !matches!(
-                    array.dtype(),
-                    vortex::dtype::DType::Primitive(
-                        vortex::dtype::PType::I8
-                            | vortex::dtype::PType::U8
-                            | vortex::dtype::PType::I16
-                            | vortex::dtype::PType::U16
-                            | vortex::dtype::PType::I32
-                            | vortex::dtype::PType::U32
-                            | vortex::dtype::PType::I64
-                            | vortex::dtype::PType::U64,
-                        _
-                    )
-                ) {
-                    return Ok(false);
-                }
-            }
-            _ => return Ok(false),
-        }
+    if !can_pack_u64_keys_direct(schema, seg) {
+        return Ok(false);
     }
 
     out.clear();
     out.resize(seg.len, 0u64);
     for (col_idx, col) in schema.cols.iter().enumerate() {
         let is_first = col_idx == 0;
-        let mask = if col.bit_width == 64 {
-            u64::MAX
-        } else {
-            (1u64 << col.bit_width) - 1
-        };
-        let null_mask = col.null_bit.map_or(0u64, |nb| 1u64 << nb);
-        let shift = col.bit_offset;
-
-        match &seg.columns[col.proj_col] {
+        let ok = match &seg.columns[col.proj_col] {
             VortexColumn::Primitive {
                 array,
                 validity,
                 offset,
                 ..
-            } => {
-                let off = *offset;
-                let end = off + seg.len;
-                macro_rules! pack_prim_u64 {
-                    ($ty:ty, $to_bits:expr) => {{
-                        let vals = &array.as_slice::<$ty>()[off..end];
-                        if validity.all_true() {
-                            if is_first {
-                                for (dst, &v) in out.iter_mut().zip(vals.iter()) {
-                                    *dst = null_mask | ((($to_bits)(v) & mask) << shift);
-                                }
-                            } else {
-                                for (dst, &v) in out.iter_mut().zip(vals.iter()) {
-                                    *dst |= null_mask | ((($to_bits)(v) & mask) << shift);
-                                }
-                            }
-                        } else if is_first {
-                            for (r, (dst, &v)) in out.iter_mut().zip(vals.iter()).enumerate() {
-                                *dst = if validity.value(off + r) {
-                                    null_mask | ((($to_bits)(v) & mask) << shift)
-                                } else {
-                                    0
-                                };
-                            }
-                        } else {
-                            for (r, (dst, &v)) in out.iter_mut().zip(vals.iter()).enumerate() {
-                                if validity.value(off + r) {
-                                    *dst |= null_mask | ((($to_bits)(v) & mask) << shift);
-                                }
-                            }
-                        }
-                    }};
-                }
-                match array.ptype() {
-                    vortex::dtype::PType::I8 => {
-                        pack_prim_u64!(i8, |v: i8| u64::from(v.cast_unsigned()));
-                    }
-                    vortex::dtype::PType::U8 => pack_prim_u64!(u8, u64::from),
-                    vortex::dtype::PType::I16 => {
-                        pack_prim_u64!(i16, |v: i16| u64::from(v.cast_unsigned()));
-                    }
-                    vortex::dtype::PType::U16 => pack_prim_u64!(u16, u64::from),
-                    vortex::dtype::PType::I32 => {
-                        pack_prim_u64!(i32, |v: i32| u64::from(v.cast_unsigned()));
-                    }
-                    vortex::dtype::PType::U32 => pack_prim_u64!(u32, u64::from),
-                    vortex::dtype::PType::I64 => pack_prim_u64!(i64, i64::cast_unsigned),
-                    vortex::dtype::PType::U64 => pack_prim_u64!(u64, |v: u64| v),
-                    vortex::dtype::PType::F32 => pack_prim_u64!(f32, canon_f32_bits),
-                    vortex::dtype::PType::F64 => pack_prim_u64!(f64, canon_f64_bits),
-                    vortex::dtype::PType::F16 => return Ok(false),
-                }
-            }
+            } => pack_primitive_col_u64(col, is_first, array, validity, *offset, out),
             VortexColumn::PackedPrimitive {
                 array,
                 validity,
                 offset,
                 ..
-            } => {
-                let off = *offset;
-                let sliced = if off == 0 && seg.len == array.len() {
-                    array.clone()
-                } else {
-                    array
-                        .slice(off..off + seg.len)
-                        .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?
-                };
-                macro_rules! pack_fl_u64 {
-                    ($ty:ty, $to_bits:expr) => {{
-                        let mut scratch =
-                            [<$ty>::default(); vortex::encodings::fastlanes::FL_CHUNK_SIZE];
-                        let mut row = 0usize;
-                        let all_true = validity.all_true();
-                        let handled = vortex::encodings::fastlanes::unpack_primitive_chunks(
-                            &sliced,
-                            &mut scratch,
-                            ctx,
-                            |chunk| {
-                                if all_true {
-                                    if is_first {
-                                        for &v in chunk {
-                                            out[row] =
-                                                null_mask | ((($to_bits)(v) & mask) << shift);
-                                            row += 1;
-                                        }
-                                    } else {
-                                        for &v in chunk {
-                                            out[row] |=
-                                                null_mask | ((($to_bits)(v) & mask) << shift);
-                                            row += 1;
-                                        }
-                                    }
-                                } else if is_first {
-                                    for &v in chunk {
-                                        out[row] = if validity.value(off + row) {
-                                            null_mask | ((($to_bits)(v) & mask) << shift)
-                                        } else {
-                                            0
-                                        };
-                                        row += 1;
-                                    }
-                                } else {
-                                    for &v in chunk {
-                                        if validity.value(off + row) {
-                                            out[row] |=
-                                                null_mask | ((($to_bits)(v) & mask) << shift);
-                                        }
-                                        row += 1;
-                                    }
-                                }
-                            },
-                        )
-                        .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
-                        if !handled {
-                            return Ok(false);
-                        }
-                    }};
-                }
-                match sliced.dtype() {
-                    vortex::dtype::DType::Primitive(vortex::dtype::PType::I8, _) => {
-                        pack_fl_u64!(i8, |v: i8| u64::from(v.cast_unsigned()));
-                    }
-                    vortex::dtype::DType::Primitive(vortex::dtype::PType::U8, _) => {
-                        pack_fl_u64!(u8, u64::from);
-                    }
-                    vortex::dtype::DType::Primitive(vortex::dtype::PType::I16, _) => {
-                        pack_fl_u64!(i16, |v: i16| u64::from(v.cast_unsigned()));
-                    }
-                    vortex::dtype::DType::Primitive(vortex::dtype::PType::U16, _) => {
-                        pack_fl_u64!(u16, u64::from);
-                    }
-                    vortex::dtype::DType::Primitive(vortex::dtype::PType::I32, _) => {
-                        pack_fl_u64!(i32, |v: i32| u64::from(v.cast_unsigned()));
-                    }
-                    vortex::dtype::DType::Primitive(vortex::dtype::PType::U32, _) => {
-                        pack_fl_u64!(u32, u64::from);
-                    }
-                    vortex::dtype::DType::Primitive(vortex::dtype::PType::I64, _) => {
-                        pack_fl_u64!(i64, i64::cast_unsigned);
-                    }
-                    vortex::dtype::DType::Primitive(vortex::dtype::PType::U64, _) => {
-                        pack_fl_u64!(u64, |v: u64| v);
-                    }
-                    _ => return Ok(false),
-                }
-            }
-            _ => return Ok(false),
+            } => pack_packed_col_u64(col, is_first, array, validity, *offset, ctx, out)?,
+            _ => false,
+        };
+        if !ok {
+            return Ok(false);
         }
     }
     Ok(true)
@@ -456,73 +533,7 @@ fn try_extract_u64_keys_direct(
             if !validity.all_true() {
                 return Ok(false);
             }
-            let off = *offset;
-            let end = off + seg.len;
-            out.clear();
-            out.reserve(seg.len);
-            match array.ptype() {
-                vortex::dtype::PType::I64 => {
-                    out.extend(
-                        array.as_slice::<i64>()[off..end]
-                            .iter()
-                            .map(|&v| v.cast_unsigned()),
-                    );
-                    Ok(true)
-                }
-                vortex::dtype::PType::U64 => {
-                    out.extend_from_slice(&array.as_slice::<u64>()[off..end]);
-                    Ok(true)
-                }
-                vortex::dtype::PType::I32 => {
-                    out.extend(
-                        array.as_slice::<i32>()[off..end]
-                            .iter()
-                            .map(|&v| u64::from(v.cast_unsigned())),
-                    );
-                    Ok(true)
-                }
-                vortex::dtype::PType::U32 => {
-                    out.extend(
-                        array.as_slice::<u32>()[off..end]
-                            .iter()
-                            .map(|&v| u64::from(v)),
-                    );
-                    Ok(true)
-                }
-                vortex::dtype::PType::I16 => {
-                    out.extend(
-                        array.as_slice::<i16>()[off..end]
-                            .iter()
-                            .map(|&v| u64::from(v.cast_unsigned())),
-                    );
-                    Ok(true)
-                }
-                vortex::dtype::PType::U16 => {
-                    out.extend(
-                        array.as_slice::<u16>()[off..end]
-                            .iter()
-                            .map(|&v| u64::from(v)),
-                    );
-                    Ok(true)
-                }
-                vortex::dtype::PType::I8 => {
-                    out.extend(
-                        array.as_slice::<i8>()[off..end]
-                            .iter()
-                            .map(|&v| u64::from(v.cast_unsigned())),
-                    );
-                    Ok(true)
-                }
-                vortex::dtype::PType::U8 => {
-                    out.extend(
-                        array.as_slice::<u8>()[off..end]
-                            .iter()
-                            .map(|&v| u64::from(v)),
-                    );
-                    Ok(true)
-                }
-                _ => Ok(false),
-            }
+            Ok(extract_u64_primitive_slice(array, *offset, seg.len, out))
         }
         VortexColumn::PackedPrimitive {
             array,
@@ -533,64 +544,155 @@ fn try_extract_u64_keys_direct(
             if !validity.all_true() {
                 return Ok(false);
             }
-            let off = *offset;
-            let sliced = if off == 0 && seg.len == array.len() {
-                array.clone()
-            } else {
-                array
-                    .slice(off..off + seg.len)
-                    .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?
-            };
-            out.clear();
-            out.reserve(seg.len);
-            macro_rules! stream_u64 {
-                ($ty:ty, $conv:expr) => {{
-                    let mut scratch =
-                        [<$ty>::default(); vortex::encodings::fastlanes::FL_CHUNK_SIZE];
-                    vortex::encodings::fastlanes::unpack_primitive_chunks(
-                        &sliced,
-                        &mut scratch,
-                        ctx,
-                        |chunk| {
-                            for &v in chunk {
-                                out.push(($conv)(v));
-                            }
-                        },
-                    )
-                    .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?
-                }};
-            }
-            let handled = match sliced.dtype() {
-                vortex::dtype::DType::Primitive(vortex::dtype::PType::I64, _) => {
-                    stream_u64!(i64, i64::cast_unsigned)
-                }
-                vortex::dtype::DType::Primitive(vortex::dtype::PType::U64, _) => {
-                    stream_u64!(u64, |v: u64| v)
-                }
-                vortex::dtype::DType::Primitive(vortex::dtype::PType::I32, _) => {
-                    stream_u64!(i32, |v: i32| u64::from(v.cast_unsigned()))
-                }
-                vortex::dtype::DType::Primitive(vortex::dtype::PType::U32, _) => {
-                    stream_u64!(u32, u64::from)
-                }
-                vortex::dtype::DType::Primitive(vortex::dtype::PType::I16, _) => {
-                    stream_u64!(i16, |v: i16| u64::from(v.cast_unsigned()))
-                }
-                vortex::dtype::DType::Primitive(vortex::dtype::PType::U16, _) => {
-                    stream_u64!(u16, u64::from)
-                }
-                vortex::dtype::DType::Primitive(vortex::dtype::PType::I8, _) => {
-                    stream_u64!(i8, |v: i8| u64::from(v.cast_unsigned()))
-                }
-                vortex::dtype::DType::Primitive(vortex::dtype::PType::U8, _) => {
-                    stream_u64!(u8, u64::from)
-                }
-                _ => false,
-            };
-            Ok(handled)
+            extract_u64_packed_slice(array, *offset, seg.len, ctx, out)
         }
         _ => Ok(false),
     }
+}
+
+/// Copies a non-null [`vortex::array::arrays::PrimitiveArray`] slice `[off..off + len]`
+/// of `<= 64`-bit integers directly into `out` as raw `u64` bit patterns.
+fn extract_u64_primitive_slice(
+    array: &vortex::array::arrays::PrimitiveArray,
+    off: usize,
+    len: usize,
+    out: &mut Vec<u64>,
+) -> bool {
+    let end = off + len;
+    out.clear();
+    out.reserve(len);
+    match array.ptype() {
+        vortex::dtype::PType::I64 => {
+            out.extend(
+                array.as_slice::<i64>()[off..end]
+                    .iter()
+                    .map(|&v| v.cast_unsigned()),
+            );
+            true
+        }
+        vortex::dtype::PType::U64 => {
+            out.extend_from_slice(&array.as_slice::<u64>()[off..end]);
+            true
+        }
+        vortex::dtype::PType::I32 => {
+            out.extend(
+                array.as_slice::<i32>()[off..end]
+                    .iter()
+                    .map(|&v| u64::from(v.cast_unsigned())),
+            );
+            true
+        }
+        vortex::dtype::PType::U32 => {
+            out.extend(
+                array.as_slice::<u32>()[off..end]
+                    .iter()
+                    .map(|&v| u64::from(v)),
+            );
+            true
+        }
+        vortex::dtype::PType::I16 => {
+            out.extend(
+                array.as_slice::<i16>()[off..end]
+                    .iter()
+                    .map(|&v| u64::from(v.cast_unsigned())),
+            );
+            true
+        }
+        vortex::dtype::PType::U16 => {
+            out.extend(
+                array.as_slice::<u16>()[off..end]
+                    .iter()
+                    .map(|&v| u64::from(v)),
+            );
+            true
+        }
+        vortex::dtype::PType::I8 => {
+            out.extend(
+                array.as_slice::<i8>()[off..end]
+                    .iter()
+                    .map(|&v| u64::from(v.cast_unsigned())),
+            );
+            true
+        }
+        vortex::dtype::PType::U8 => {
+            out.extend(
+                array.as_slice::<u8>()[off..end]
+                    .iter()
+                    .map(|&v| u64::from(v)),
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Streams a non-null FastLanes [`VortexColumn::PackedPrimitive`] slice
+/// `[off..off + len]` of `<= 64`-bit integers directly into `out`.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if slicing or FastLanes
+/// chunk unpacking fails.
+fn extract_u64_packed_slice(
+    array: &vortex::array::ArrayRef,
+    off: usize,
+    len: usize,
+    ctx: &mut vortex::array::ExecutionCtx,
+    out: &mut Vec<u64>,
+) -> DataFusionResult<bool> {
+    let sliced = if off == 0 && len == array.len() {
+        array.clone()
+    } else {
+        array
+            .slice(off..off + len)
+            .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?
+    };
+    out.clear();
+    out.reserve(len);
+    macro_rules! stream_u64 {
+        ($ty:ty, $conv:expr) => {{
+            let mut scratch = [<$ty>::default(); vortex::encodings::fastlanes::FL_CHUNK_SIZE];
+            vortex::encodings::fastlanes::unpack_primitive_chunks(
+                &sliced,
+                &mut scratch,
+                ctx,
+                |chunk| {
+                    for &v in chunk {
+                        out.push(($conv)(v));
+                    }
+                },
+            )
+            .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?
+        }};
+    }
+    let handled = match sliced.dtype() {
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::I64, _) => {
+            stream_u64!(i64, i64::cast_unsigned)
+        }
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::U64, _) => {
+            stream_u64!(u64, |v: u64| v)
+        }
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::I32, _) => {
+            stream_u64!(i32, |v: i32| u64::from(v.cast_unsigned()))
+        }
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::U32, _) => {
+            stream_u64!(u32, u64::from)
+        }
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::I16, _) => {
+            stream_u64!(i16, |v: i16| u64::from(v.cast_unsigned()))
+        }
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::U16, _) => {
+            stream_u64!(u16, u64::from)
+        }
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::I8, _) => {
+            stream_u64!(i8, |v: i8| u64::from(v.cast_unsigned()))
+        }
+        vortex::dtype::DType::Primitive(vortex::dtype::PType::U8, _) => {
+            stream_u64!(u8, u64::from)
+        }
+        _ => false,
+    };
+    Ok(handled)
 }
 
 /// Runs bounded-hash L2 pre-aggregation directly over fixed-width `keys` with
@@ -700,6 +802,98 @@ pub(super) fn ingest_fixed_slice_into_worker<K: FixedIntKey>(
     Ok(())
 }
 
+/// Extracts or packs `FixedU32` keys for `seg`, splitting nullable rows into
+/// `non_null_rows` and `null_rows` when `has_nulls` is `true`.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if key extraction or
+/// packing fails.
+///
+/// # Panics
+///
+/// Panics if the segment row count exceeds `u32::MAX`.
+fn extract_u32_segment_keys(
+    schema: &FixedKeySchema,
+    seg: &DecodedSegment,
+    scratch: &mut WorkerScratch<'_>,
+    bufs: &mut SegmentScratchBufs,
+    u32_keys: &mut Vec<u32>,
+    non_null_rows: &mut Vec<u32>,
+    null_rows: &mut Vec<u32>,
+) -> DataFusionResult<bool> {
+    if try_extract_u32_keys_direct(schema, seg, scratch.ctx, u32_keys)? {
+        return Ok(false);
+    }
+    let has_nulls = schema.pack_segment_u128_with_nulls(
+        seg,
+        scratch.dict_cache,
+        scratch.ctx,
+        &mut bufs.fixed_keys,
+        &mut bufs.key_valid_buf,
+    )?;
+    u32_keys.reserve(bufs.fixed_keys.len());
+    if has_nulls {
+        non_null_rows.reserve(bufs.fixed_keys.len());
+        for (r, &w) in bufs.fixed_keys.iter().enumerate() {
+            let r32 = u32::try_from(r).expect("segment row fits in u32");
+            if bufs.key_valid_buf[r] != 0 {
+                u32_keys.push(u32::from_u128_word(w));
+                non_null_rows.push(r32);
+            } else {
+                null_rows.push(r32);
+            }
+        }
+    } else {
+        for &w in &bufs.fixed_keys {
+            u32_keys.push(u32::from_u128_word(w));
+        }
+    }
+    Ok(has_nulls)
+}
+
+/// Ingests the leading in-range prefix of `u32_keys` into an active
+/// [`DenseU32Table`], returning the first row index outside the dense range.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if direct or fallback
+/// aggregate decoding fails.
+fn ingest_u32_dense_prefix(
+    tbl: &mut DenseU32Table,
+    u32_keys: &[u32],
+    selection: RowSelection<'_>,
+    plan: (&DecodedSegment, &[AggKind], &ScatterSpec),
+    scratch: &mut WorkerScratch<'_>,
+    bufs: &mut SegmentScratchBufs,
+) -> DataFusionResult<usize> {
+    if u32_keys.is_empty() {
+        return Ok(0);
+    }
+    let (seg, aggs, scatter_spec) = plan;
+    if aggs.len() == 1 && matches!(aggs[0], AggKind::CountStar) {
+        return Ok(tbl.ingest_count_star(u32_keys));
+    }
+    let tail_start = tbl.prepare_slots(u32_keys, aggs, &mut bufs.work.l2_slot_indices);
+    if tail_start > 0 {
+        let fallback_aggs =
+            tbl.update_direct_aggs(aggs, seg, &bufs.work.l2_slot_indices, selection, scratch)?;
+        if !fallback_aggs.is_empty() {
+            let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+            let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+            tbl.update_fallback_aggs(
+                &fallback_aggs,
+                aggs,
+                resolved,
+                &work.l2_slot_indices,
+                selection,
+                &store,
+            );
+        }
+    }
+    Ok(tail_start)
+}
+
 /// Ingests one segment for `FixedU32`, using direct-indexed [`DenseU32Table`]
 /// L2 mode when keys fit in the bounded dense range and falling back cleanly
 /// (once, mid-segment if needed) to bounded-hash [`WorkerKeyState<u32>`] L2 and
@@ -731,37 +925,15 @@ pub(super) fn ingest_fixed_u32_segment(
     null_rows.clear();
 
     let res = (|| -> DataFusionResult<()> {
-        let has_nulls = if try_extract_u32_keys_direct(schema, seg, scratch.ctx, &mut u32_keys)? {
-            false
-        } else {
-            let hn = schema.pack_segment_u128_with_nulls(
-                seg,
-                scratch.dict_cache,
-                scratch.ctx,
-                &mut bufs.fixed_keys,
-                &mut bufs.key_valid_buf,
-            )?;
-            if hn {
-                u32_keys.reserve(bufs.fixed_keys.len());
-                non_null_rows.reserve(bufs.fixed_keys.len());
-                for (r, &w) in bufs.fixed_keys.iter().enumerate() {
-                    let r32 = u32::try_from(r).expect("segment row fits in u32");
-                    if bufs.key_valid_buf[r] != 0 {
-                        u32_keys.push(u32::from_u128_word(w));
-                        non_null_rows.push(r32);
-                    } else {
-                        null_rows.push(r32);
-                    }
-                }
-            } else {
-                u32_keys.reserve(bufs.fixed_keys.len());
-                for &w in &bufs.fixed_keys {
-                    u32_keys.push(u32::from_u128_word(w));
-                }
-            }
-            hn
-        };
-
+        let has_nulls = extract_u32_segment_keys(
+            schema,
+            seg,
+            scratch,
+            bufs,
+            &mut u32_keys,
+            &mut non_null_rows,
+            &mut null_rows,
+        )?;
         let selection = if has_nulls {
             RowSelection::Selected(&non_null_rows)
         } else {
@@ -782,47 +954,18 @@ pub(super) fn ingest_fixed_u32_segment(
             }
         }
 
-        let mut tail_start = u32_keys.len();
-        if let DenseU32Mode::Active(tbl) = dense {
-            if !u32_keys.is_empty() {
-                if aggs.len() == 1 && matches!(aggs[0], AggKind::CountStar) {
-                    tail_start = tbl.ingest_count_star(&u32_keys);
-                } else {
-                    tail_start = tbl.prepare_slots(&u32_keys, aggs, &mut bufs.work.l2_slot_indices);
-                    if tail_start > 0 {
-                        let fallback_aggs = tbl.update_direct_aggs(
-                            aggs,
-                            seg,
-                            &bufs.work.l2_slot_indices,
-                            selection,
-                            scratch,
-                        )?;
-                        if !fallback_aggs.is_empty() {
-                            let (resolved, work) =
-                                bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
-                            let store =
-                                StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-                            tbl.update_fallback_aggs(
-                                &fallback_aggs,
-                                aggs,
-                                resolved,
-                                &work.l2_slot_indices,
-                                selection,
-                                &store,
-                            );
-                        }
-                    }
-                }
-            }
-            if tail_start < u32_keys.len() {
+        let tail_start = if let DenseU32Mode::Active(tbl) = dense {
+            let consumed = ingest_u32_dense_prefix(tbl, &u32_keys, selection, plan, scratch, bufs)?;
+            if consumed < u32_keys.len() {
                 // Out-of-range key arrived: flush dense table once and transition to Hash.
                 tbl.flush_into_parts(state);
                 state.take_oom_err()?;
                 *dense = DenseU32Mode::Hash;
             }
+            consumed
         } else {
-            tail_start = 0;
-        }
+            0
+        };
 
         // Handle full segment (Hash / Pending->Hash) or out-of-range tail directly in bounded L2/scatter.
         if tail_start < u32_keys.len() {
@@ -1653,6 +1796,106 @@ fn ingest_fixed_plus_str_count_only<W: FixedPlusStrWord, Src: FixedPlusStrCountS
     Ok(())
 }
 
+/// Attempts `FixedPlusStr` `COUNT(*)` ingestion using governed `16 B/code`
+/// front-coded `Fp128` dictionary fingerprints, returning `Ok(true)` if handled.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if fingerprint resolution,
+/// registration, or code unpacking fails.
+fn try_ingest_front_coded_dict_count<W: FixedPlusStrWord>(
+    main: &mut WorkerKeyState<W::MainKey>,
+    es: &mut WorkerKeyState<W>,
+    dict: DictSlice<'_>,
+    aggs: &[AggKind],
+    scratch: &mut WorkerScratch<'_>,
+    fixed_keys: &[W],
+) -> DataFusionResult<bool> {
+    let Some(fp_entry) =
+        crate::oracle::vortex_scan::try_resolve_front_coded_fingerprints(dict.values, scratch.ctx)?
+    else {
+        return Ok(false);
+    };
+    let dict_slot = scratch.shared_dicts.register_front_coded_fingerprints(
+        dict.values,
+        Arc::clone(&fp_entry),
+        scratch.ctx.session(),
+    )?;
+    if (dict_slot as usize) >= scratch.local_dicts.len() {
+        *scratch.local_dicts = scratch.shared_dicts.snapshot();
+    }
+    let reader = FrontCodedFp128Reader {
+        dict_all_valid: fp_entry.table.validity.is_none(),
+        unique_empty: fp_entry.unique_empty_code(),
+        fp_entry: fp_entry.as_ref(),
+        dict_slot,
+    };
+    let source = DictCountSource {
+        dict,
+        ctx: scratch.ctx,
+        fixed_keys,
+        reader,
+    };
+    ingest_fixed_plus_str_count_only(
+        main,
+        es,
+        aggs,
+        scratch.local_dicts.as_slice(),
+        scratch.arena,
+        source,
+    )?;
+    Ok(true)
+}
+
+/// Attempts `FixedPlusStr` `COUNT(*)` ingestion using a cache-resident flat
+/// dictionary with `Fp128` fingerprints, returning `Ok(true)` if handled.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if dictionary decoding,
+/// fingerprint generation, or code unpacking fails.
+fn try_ingest_flat_dict_count<W: FixedPlusStrWord>(
+    main: &mut WorkerKeyState<W::MainKey>,
+    es: &mut WorkerKeyState<W>,
+    dict: DictSlice<'_>,
+    aggs: &[AggKind],
+    scratch: &mut WorkerScratch<'_>,
+    fixed_keys: &[W],
+) -> DataFusionResult<bool> {
+    let Some(retained) = extract_retained_flat_dict_any(dict.values) else {
+        return Ok(false);
+    };
+    let (dict_slot, decoded) = scratch
+        .shared_dicts
+        .get_or_decode_varbinview(dict.values, scratch.ctx)?;
+    let entry_fps = scratch
+        .shared_dicts
+        .entry_fp128_for_decoded(dict_slot, &decoded)?;
+    if (dict_slot as usize) >= scratch.local_dicts.len() {
+        *scratch.local_dicts = scratch.shared_dicts.snapshot();
+    }
+    let reader = FlatDictFp128Reader {
+        retained: &retained,
+        entry_fps: entry_fps.as_slice(),
+        dict_slot,
+    };
+    let source = DictCountSource {
+        dict,
+        ctx: scratch.ctx,
+        fixed_keys,
+        reader,
+    };
+    ingest_fixed_plus_str_count_only(
+        main,
+        es,
+        aggs,
+        scratch.local_dicts.as_slice(),
+        scratch.arena,
+        source,
+    )?;
+    Ok(true)
+}
+
 /// Fused single-pass `FixedPlusStr` `COUNT(*)` Dict ingestion generic over
 /// narrow 64-bit ([`CompactFixed64StrKey`] / `u64`) or wide 128-bit
 /// (`(u128, HashedGermanStr)` / `u128`) key lanes.
@@ -1680,68 +1923,11 @@ pub(super) fn ingest_fixed_plus_str_dict_count_only<W: FixedPlusStrWord>(
     scratch: &mut WorkerScratch<'_>,
     fixed_keys: &[W],
 ) -> DataFusionResult<()> {
-    if let Some(fp_entry) =
-        crate::oracle::vortex_scan::try_resolve_front_coded_fingerprints(dict.values, scratch.ctx)?
-    {
-        let dict_slot = scratch.shared_dicts.register_front_coded_fingerprints(
-            dict.values,
-            Arc::clone(&fp_entry),
-            scratch.ctx.session(),
-        )?;
-        if (dict_slot as usize) >= scratch.local_dicts.len() {
-            *scratch.local_dicts = scratch.shared_dicts.snapshot();
-        }
-        let reader = FrontCodedFp128Reader {
-            dict_all_valid: fp_entry.table.validity.is_none(),
-            unique_empty: fp_entry.unique_empty_code(),
-            fp_entry: fp_entry.as_ref(),
-            dict_slot,
-        };
-        let source = DictCountSource {
-            dict,
-            ctx: scratch.ctx,
-            fixed_keys,
-            reader,
-        };
-        return ingest_fixed_plus_str_count_only(
-            main,
-            es,
-            aggs,
-            scratch.local_dicts.as_slice(),
-            scratch.arena,
-            source,
-        );
+    if try_ingest_front_coded_dict_count(main, es, dict, aggs, scratch, fixed_keys)? {
+        return Ok(());
     }
-
-    if let Some(retained) = extract_retained_flat_dict_any(dict.values) {
-        let (dict_slot, decoded) = scratch
-            .shared_dicts
-            .get_or_decode_varbinview(dict.values, scratch.ctx)?;
-        let entry_fps = scratch
-            .shared_dicts
-            .entry_fp128_for_decoded(dict_slot, &decoded)?;
-        if (dict_slot as usize) >= scratch.local_dicts.len() {
-            *scratch.local_dicts = scratch.shared_dicts.snapshot();
-        }
-        let reader = FlatDictFp128Reader {
-            retained: &retained,
-            entry_fps: entry_fps.as_slice(),
-            dict_slot,
-        };
-        let source = DictCountSource {
-            dict,
-            ctx: scratch.ctx,
-            fixed_keys,
-            reader,
-        };
-        return ingest_fixed_plus_str_count_only(
-            main,
-            es,
-            aggs,
-            scratch.local_dicts.as_slice(),
-            scratch.arena,
-            source,
-        );
+    if try_ingest_flat_dict_count(main, es, dict, aggs, scratch, fixed_keys)? {
+        return Ok(());
     }
 
     let (cached, was_hit) =

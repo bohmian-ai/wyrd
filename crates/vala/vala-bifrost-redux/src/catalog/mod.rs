@@ -36,6 +36,8 @@ pub use bifrost_catalog::{
     reset_cut_reads_for_test, reset_sealed_pin_count_for_test, sealed_pin_count_for_test,
 };
 pub use error::BifrostCatalogError;
+#[cfg(any(test, feature = "test-support"))]
+pub use iceberg_storage::BifrostIcebergStorage;
 pub use layout::{
     LayoutSortKey, NullOrder, PhysicalLayout, SortDirection, TABLE_VERSION_PROPERTY, TimeAxis,
     TimeColumnValues, TimeGranularity, TimePartition, TimePartitionError, TimePrecision,

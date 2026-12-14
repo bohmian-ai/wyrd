@@ -617,7 +617,7 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
                 .saturating_add(actual_full_cap);
         }
 
-        let mut next_block = oracle_region_depot().take_vec::<u64>(block_elems);
+        let mut next_block = oracle_region_depot().take_vec_bounded::<u64>(block_elems, block_bytes);
         let next_cap = next_block.capacity();
         next_block.push(raw);
 
@@ -1376,6 +1376,230 @@ fn finalize_pass1_bytes_owner(
     })
 }
 
+/// Slab-sizing statistics accumulated across Pass-1 admitted byte keys before
+/// pre-admitting and allocating a combined [`StringArena`].
+#[derive(Default)]
+struct Pass1BytesArenaPlan {
+    regular_payload_bytes: usize,
+    regular_count: usize,
+    max_regular_len: usize,
+    oversized_bytes: usize,
+    oversized_count: usize,
+}
+
+impl Pass1BytesArenaPlan {
+    /// Accounts for one admitted byte key of length `len` bytes.
+    #[inline]
+    fn observe_len(&mut self, len: usize) {
+        if len > INLINE_STR_MAX {
+            if len > STRING_ARENA_SLAB_BYTES {
+                self.oversized_bytes = self.oversized_bytes.saturating_add(len);
+                self.oversized_count = self.oversized_count.saturating_add(1);
+            } else {
+                self.regular_payload_bytes = self.regular_payload_bytes.saturating_add(len);
+                self.regular_count = self.regular_count.saturating_add(1);
+                self.max_regular_len = self.max_regular_len.max(len);
+            }
+        }
+    }
+
+    /// Returns total non-inline payload bytes across regular and oversized keys.
+    #[inline]
+    fn arena_needed(&self) -> usize {
+        self.regular_payload_bytes
+            .saturating_add(self.oversized_bytes)
+    }
+
+    /// Returns the slab-accurate fresh [`StringArena`] allocation estimate.
+    #[inline]
+    fn estimated_slab_bytes(&self) -> usize {
+        StringArena::estimate_fresh_slab_bytes(
+            self.regular_payload_bytes,
+            self.regular_count,
+            self.max_regular_len,
+            self.oversized_bytes,
+            self.oversized_count,
+        )
+    }
+}
+
+/// Fast path combining a single Pass-1 byte-key owner into [`FlatBytesAdmitSet`]
+/// without copying string arena payloads.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation or memory exhaustion.
+fn combine_single_pass1_bytes_owner(
+    mut o: Pass1BytesOwnerOut,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<FlatBytesAdmitSet> {
+    let total = o.repeated.len().saturating_add(o.singletons.len());
+    let existing_bytes = o
+        .repeated
+        .capacity()
+        .saturating_add(o.singletons.capacity())
+        .saturating_mul(size_of::<HashedStringKey>())
+        .saturating_add(o.arena.allocated_bytes());
+    let combined_vec_bytes = total.saturating_mul(size_of::<HashedStringKey>());
+    // Pre-admit combined key vector while `o.repeated` + `o.singletons` coexist.
+    o.reservation
+        .sync_exact(existing_bytes.saturating_add(combined_vec_bytes))?;
+    let mut keys = Vec::with_capacity(total);
+    let mut copied = 0usize;
+    for k in o.repeated {
+        if (copied & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
+        copied += 1;
+        keys.push(k);
+    }
+    for k in o.singletons {
+        if (copied & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
+        copied += 1;
+        keys.push(k);
+    }
+    o.reservation.sync_exact(
+        keys.capacity()
+            .saturating_mul(size_of::<HashedStringKey>())
+            .saturating_add(o.arena.allocated_bytes()),
+    )?;
+    FlatBytesAdmitSet::try_from_owned_keys(
+        keys,
+        o.arena,
+        o.has_null,
+        o.eliminated_rows,
+        o.reservation,
+        cancel,
+    )
+}
+
+/// Selects at most `keep_singletons` `(owner_idx, singleton_idx)` pairs from
+/// `owners` under `order` using a bounded max-heap pre-sized to `keep_singletons`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+fn select_top_pass1_bytes_singletons(
+    owners: &[Pass1BytesOwnerOut],
+    keep_singletons: usize,
+    order: SecondaryScalarOrder,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<Vec<(usize, usize)>> {
+    let mut top_singletons: Vec<(usize, usize)> = Vec::with_capacity(keep_singletons);
+    if keep_singletons == 0 {
+        return Ok(top_singletons);
+    }
+    let cmp_ref = |&(oa, sa): &(usize, usize), &(ob, sb): &(usize, usize)| -> Ordering {
+        let mut buf_a = [0u8; INLINE_STR_MAX];
+        let mut buf_b = [0u8; INLINE_STR_MAX];
+        let ba = owners[oa].singletons[sa].as_bytes(&owners[oa].arena, &mut buf_a);
+        let bb = owners[ob].singletons[sb].as_bytes(&owners[ob].arena, &mut buf_b);
+        match order {
+            SecondaryScalarOrder::Asc { .. } | SecondaryScalarOrder::Unspecified => ba.cmp(bb),
+            SecondaryScalarOrder::Desc { .. } => bb.cmp(ba),
+        }
+    };
+    let mut scan_idx = 0usize;
+    for (o_idx, o) in owners.iter().enumerate() {
+        for s_idx in 0..o.singletons.len() {
+            if (scan_idx & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            scan_idx += 1;
+            bounded_max_heap_push(
+                &mut top_singletons,
+                keep_singletons,
+                (o_idx, s_idx),
+                &cmp_ref,
+            );
+        }
+    }
+    Ok(top_singletons)
+}
+
+/// Measures slab-accurate [`StringArena`] requirements across all repeated keys
+/// in `owners` and selected `top_singletons`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+fn measure_pass1_bytes_arena(
+    owners: &[Pass1BytesOwnerOut],
+    top_singletons: &[(usize, usize)],
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<Pass1BytesArenaPlan> {
+    let mut plan = Pass1BytesArenaPlan::default();
+    let mut inline_buf = [0u8; INLINE_STR_MAX];
+    let mut size_idx = 0usize;
+    for o in owners {
+        for &k in &o.repeated {
+            if (size_idx & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            size_idx += 1;
+            plan.observe_len(k.as_bytes(&o.arena, &mut inline_buf).len());
+        }
+    }
+    for &(o_idx, s_idx) in top_singletons {
+        if (size_idx & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
+        size_idx += 1;
+        let k = owners[o_idx].singletons[s_idx];
+        plan.observe_len(k.as_bytes(&owners[o_idx].arena, &mut inline_buf).len());
+    }
+    Ok(plan)
+}
+
+/// Copies all repeated keys from `owners` and selected `top_singletons` into a
+/// fresh combined key vector and [`StringArena`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+fn copy_pass1_bytes_admitted(
+    owners: &[Pass1BytesOwnerOut],
+    top_singletons: &[(usize, usize)],
+    arena_needed: usize,
+    total_admitted: usize,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<(Vec<HashedStringKey>, StringArena)> {
+    let mut combined_arena = StringArena::with_capacity(arena_needed);
+    let mut combined_keys = Vec::with_capacity(total_admitted);
+    let mut inline_buf = [0u8; INLINE_STR_MAX];
+    let mut seen_idx = 0usize;
+    for o in owners {
+        for &k in &o.repeated {
+            if (seen_idx & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            seen_idx += 1;
+            let b = k.as_bytes(&o.arena, &mut inline_buf);
+            combined_keys.push(HashedStringKey::from_bytes_with_hash(
+                b,
+                k.hash(),
+                &mut combined_arena,
+            ));
+        }
+    }
+    for &(o_idx, s_idx) in top_singletons {
+        if (seen_idx & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
+        seen_idx += 1;
+        let k = owners[o_idx].singletons[s_idx];
+        let b = k.as_bytes(&owners[o_idx].arena, &mut inline_buf);
+        combined_keys.push(HashedStringKey::from_bytes_with_hash(
+            b,
+            k.hash(),
+            &mut combined_arena,
+        ));
+    }
+    Ok((combined_keys, combined_arena))
+}
+
 /// Combines pruned per-partition byte-key Pass-1 owner outputs into the final
 /// [`FlatBytesAdmitSet`].
 ///
@@ -1389,47 +1613,8 @@ fn combine_pass1_bytes_owners(
     cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<FlatBytesAdmitSet> {
     if owners.len() == 1 {
-        let mut o = owners.into_iter().next().expect("checked len == 1");
-        let total = o.repeated.len().saturating_add(o.singletons.len());
-        let existing_bytes = o
-            .repeated
-            .capacity()
-            .saturating_add(o.singletons.capacity())
-            .saturating_mul(size_of::<HashedStringKey>())
-            .saturating_add(o.arena.allocated_bytes());
-        let combined_vec_bytes = total.saturating_mul(size_of::<HashedStringKey>());
-        // Pre-admit combined key vector while `o.repeated` + `o.singletons` coexist.
-        o.reservation
-            .sync_exact(existing_bytes.saturating_add(combined_vec_bytes))?;
-        let mut keys = Vec::with_capacity(total);
-        let mut copied = 0usize;
-        for k in o.repeated {
-            if (copied & CANCEL_POLL_MASK) == 0 {
-                check_cancelled(cancel)?;
-            }
-            copied += 1;
-            keys.push(k);
-        }
-        for k in o.singletons {
-            if (copied & CANCEL_POLL_MASK) == 0 {
-                check_cancelled(cancel)?;
-            }
-            copied += 1;
-            keys.push(k);
-        }
-        o.reservation.sync_exact(
-            keys.capacity()
-                .saturating_mul(size_of::<HashedStringKey>())
-                .saturating_add(o.arena.allocated_bytes()),
-        )?;
-        return FlatBytesAdmitSet::try_from_owned_keys(
-            keys,
-            o.arena,
-            o.has_null,
-            o.eliminated_rows,
-            o.reservation,
-            cancel,
-        );
+        let owner = owners.into_iter().next().expect("checked len == 1");
+        return combine_single_pass1_bytes_owner(owner, cancel);
     }
 
     let retention_bound = spec.limit().saturating_add(spec.offset());
@@ -1451,126 +1636,24 @@ fn combine_pass1_bytes_owners(
     let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool);
     let heap_bytes = keep_singletons.saturating_mul(size_of::<(usize, usize)>());
     reservation.sync_exact(heap_bytes)?;
-    let mut top_singletons: Vec<(usize, usize)> = Vec::with_capacity(keep_singletons);
-    if keep_singletons > 0 {
-        let cmp_ref = |&(oa, sa): &(usize, usize), &(ob, sb): &(usize, usize)| -> Ordering {
-            let mut buf_a = [0u8; INLINE_STR_MAX];
-            let mut buf_b = [0u8; INLINE_STR_MAX];
-            let ba = owners[oa].singletons[sa].as_bytes(&owners[oa].arena, &mut buf_a);
-            let bb = owners[ob].singletons[sb].as_bytes(&owners[ob].arena, &mut buf_b);
-            match order {
-                SecondaryScalarOrder::Asc { .. } | SecondaryScalarOrder::Unspecified => ba.cmp(bb),
-                SecondaryScalarOrder::Desc { .. } => bb.cmp(ba),
-            }
-        };
-        let mut scan_idx = 0usize;
-        for (o_idx, o) in owners.iter().enumerate() {
-            for s_idx in 0..o.singletons.len() {
-                if (scan_idx & CANCEL_POLL_MASK) == 0 {
-                    check_cancelled(cancel)?;
-                }
-                scan_idx += 1;
-                bounded_max_heap_push(
-                    &mut top_singletons,
-                    keep_singletons,
-                    (o_idx, s_idx),
-                    &cmp_ref,
-                );
-            }
-        }
-    }
+    let top_singletons =
+        select_top_pass1_bytes_singletons(&owners, keep_singletons, order, cancel)?;
     eliminated_rows = eliminated_rows.saturating_add((total_singletons - keep_singletons) as u64);
 
-    // Compute slab-accurate arena bytes needed for combined admitted keys,
-    // polling `cancel` every 4,096 keys.
-    let mut regular_payload_bytes = 0usize;
-    let mut regular_count = 0usize;
-    let mut max_regular_len = 0usize;
-    let mut oversized_bytes = 0usize;
-    let mut oversized_count = 0usize;
-    let mut inline_buf = [0u8; INLINE_STR_MAX];
-    let mut size_idx = 0usize;
-    for o in &owners {
-        for &k in &o.repeated {
-            if (size_idx & CANCEL_POLL_MASK) == 0 {
-                check_cancelled(cancel)?;
-            }
-            size_idx += 1;
-            let len = k.as_bytes(&o.arena, &mut inline_buf).len();
-            if len > INLINE_STR_MAX {
-                if len > STRING_ARENA_SLAB_BYTES {
-                    oversized_bytes = oversized_bytes.saturating_add(len);
-                    oversized_count = oversized_count.saturating_add(1);
-                } else {
-                    regular_payload_bytes = regular_payload_bytes.saturating_add(len);
-                    regular_count = regular_count.saturating_add(1);
-                    max_regular_len = max_regular_len.max(len);
-                }
-            }
-        }
-    }
-    for &(o_idx, s_idx) in &top_singletons {
-        if (size_idx & CANCEL_POLL_MASK) == 0 {
-            check_cancelled(cancel)?;
-        }
-        size_idx += 1;
-        let k = owners[o_idx].singletons[s_idx];
-        let len = k.as_bytes(&owners[o_idx].arena, &mut inline_buf).len();
-        if len > INLINE_STR_MAX {
-            if len > STRING_ARENA_SLAB_BYTES {
-                oversized_bytes = oversized_bytes.saturating_add(len);
-                oversized_count = oversized_count.saturating_add(1);
-            } else {
-                regular_payload_bytes = regular_payload_bytes.saturating_add(len);
-                regular_count = regular_count.saturating_add(1);
-                max_regular_len = max_regular_len.max(len);
-            }
-        }
-    }
-
-    let arena_needed = regular_payload_bytes.saturating_add(oversized_bytes);
-    let arena_est = StringArena::estimate_fresh_slab_bytes(
-        regular_payload_bytes,
-        regular_count,
-        max_regular_len,
-        oversized_bytes,
-        oversized_count,
-    );
+    // Compute slab-accurate arena bytes needed for combined admitted keys.
+    let arena_plan = measure_pass1_bytes_arena(&owners, &top_singletons, cancel)?;
     let total_admitted = total_repeated.saturating_add(keep_singletons);
     let combined_est_bytes = total_admitted
         .saturating_mul(size_of::<HashedStringKey>())
-        .saturating_add(arena_est);
+        .saturating_add(arena_plan.estimated_slab_bytes());
     reservation.sync_exact(heap_bytes.saturating_add(combined_est_bytes))?;
-    let mut combined_arena = StringArena::with_capacity(arena_needed);
-    let mut combined_keys = Vec::with_capacity(total_admitted);
-    let mut seen_idx = 0usize;
-    for o in &owners {
-        for &k in &o.repeated {
-            if (seen_idx & CANCEL_POLL_MASK) == 0 {
-                check_cancelled(cancel)?;
-            }
-            seen_idx += 1;
-            let b = k.as_bytes(&o.arena, &mut inline_buf);
-            combined_keys.push(HashedStringKey::from_bytes_with_hash(
-                b,
-                k.hash(),
-                &mut combined_arena,
-            ));
-        }
-    }
-    for &(o_idx, s_idx) in &top_singletons {
-        if (seen_idx & CANCEL_POLL_MASK) == 0 {
-            check_cancelled(cancel)?;
-        }
-        seen_idx += 1;
-        let k = owners[o_idx].singletons[s_idx];
-        let b = k.as_bytes(&owners[o_idx].arena, &mut inline_buf);
-        combined_keys.push(HashedStringKey::from_bytes_with_hash(
-            b,
-            k.hash(),
-            &mut combined_arena,
-        ));
-    }
+    let (combined_keys, combined_arena) = copy_pass1_bytes_admitted(
+        &owners,
+        &top_singletons,
+        arena_plan.arena_needed(),
+        total_admitted,
+        cancel,
+    )?;
     drop(top_singletons);
     drop(owners);
     let actual_combined_bytes = combined_keys
@@ -1711,6 +1794,90 @@ impl ScalarTileScratch {
             *slot = Some(Box::default());
         }
         Ok(slot.as_deref_mut().expect("just initialized"))
+    }
+    /// Returns the typed [`PrimitiveTileScratch`] for `T`, pre-admitting
+    /// `size_of::<PrimitiveTileScratch<T>>()` on `res` before boxing if absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `res` cannot admit
+    /// the new scratch allocation.
+    fn get_or_alloc_for<T: TileScratchSlot>(
+        &mut self,
+        res: &mut FusedReservation,
+    ) -> DataFusionResult<&mut PrimitiveTileScratch<T>> {
+        let cur_total = self.allocated_bytes();
+        Self::get_or_alloc(T::slot_mut(self), cur_total, res)
+    }
+
+    /// Returns the typed [`PrimitiveTileScratch`] for `T`, boxing a default
+    /// instance if absent (used when scratch bytes were already pre-admitted).
+    #[inline]
+    fn get_or_insert_for<T: TileScratchSlot>(&mut self) -> &mut PrimitiveTileScratch<T> {
+        T::slot_mut(self).get_or_insert_with(Box::default)
+    }
+}
+
+/// Maps a primitive integer type to its corresponding boxed tile scratch slot
+/// inside [`ScalarTileScratch`].
+trait TileScratchSlot: FastLanesChunkUnpack + Default {
+    /// Returns a mutable reference to this type's slot in `scratch`.
+    fn slot_mut(scratch: &mut ScalarTileScratch) -> &mut Option<Box<PrimitiveTileScratch<Self>>>;
+}
+
+impl TileScratchSlot for i8 {
+    #[inline]
+    fn slot_mut(scratch: &mut ScalarTileScratch) -> &mut Option<Box<PrimitiveTileScratch<Self>>> {
+        &mut scratch.i8
+    }
+}
+
+impl TileScratchSlot for i16 {
+    #[inline]
+    fn slot_mut(scratch: &mut ScalarTileScratch) -> &mut Option<Box<PrimitiveTileScratch<Self>>> {
+        &mut scratch.i16
+    }
+}
+
+impl TileScratchSlot for i32 {
+    #[inline]
+    fn slot_mut(scratch: &mut ScalarTileScratch) -> &mut Option<Box<PrimitiveTileScratch<Self>>> {
+        &mut scratch.i32
+    }
+}
+
+impl TileScratchSlot for i64 {
+    #[inline]
+    fn slot_mut(scratch: &mut ScalarTileScratch) -> &mut Option<Box<PrimitiveTileScratch<Self>>> {
+        &mut scratch.i64
+    }
+}
+
+impl TileScratchSlot for u8 {
+    #[inline]
+    fn slot_mut(scratch: &mut ScalarTileScratch) -> &mut Option<Box<PrimitiveTileScratch<Self>>> {
+        &mut scratch.u8
+    }
+}
+
+impl TileScratchSlot for u16 {
+    #[inline]
+    fn slot_mut(scratch: &mut ScalarTileScratch) -> &mut Option<Box<PrimitiveTileScratch<Self>>> {
+        &mut scratch.u16
+    }
+}
+
+impl TileScratchSlot for u32 {
+    #[inline]
+    fn slot_mut(scratch: &mut ScalarTileScratch) -> &mut Option<Box<PrimitiveTileScratch<Self>>> {
+        &mut scratch.u32
+    }
+}
+
+impl TileScratchSlot for u64 {
+    #[inline]
+    fn slot_mut(scratch: &mut ScalarTileScratch) -> &mut Option<Box<PrimitiveTileScratch<Self>>> {
+        &mut scratch.u64
     }
 }
 

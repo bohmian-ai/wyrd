@@ -154,29 +154,16 @@ impl DenseU32Table {
         Self::try_init_with_grant_and_pool(keys, aggs, grant_bytes, None)
     }
 
-    /// Attempts to initialize a [`DenseU32Table`] from `keys`, `aggs`, an
-    /// explicit admitted `grant_bytes` budget, and an optional [`MemoryPool`].
-    ///
-    /// Admits exact bitmap + accumulator (or compact `u32` count) bytes against
-    /// `pool` BEFORE allocating any backing vector, returning `None` with zero
-    /// allocations if the pool refuses.
-    #[must_use]
-    pub fn try_init_with_grant_and_pool(
+    /// Chooses the dense base key and rounded slot capacity (`<= max_cap`) for
+    /// `keys`, returning `None` if the key span fails [`dense_pays`] or exceeds
+    /// `grant_bytes`.
+    fn choose_base_and_cap(
         keys: &[u32],
-        aggs: &[AggKind],
+        num_aggs: usize,
         grant_bytes: usize,
-        pool: Option<&Arc<dyn MemoryPool>>,
-    ) -> Option<Self> {
-        if keys.is_empty() || grant_bytes == 0 {
-            return None;
-        }
-        let count_star_only = aggs.len() == 1 && matches!(aggs[0], AggKind::CountStar);
-        let slot_bytes = aggs.len().saturating_mul(size_of::<AccSlot>());
-        let max_cap = max_dense_cap_for_grant(aggs.len(), grant_bytes);
-        if max_cap == 0 {
-            return None;
-        }
-
+        max_cap: usize,
+    ) -> Option<(u32, usize)> {
+        let slot_bytes = num_aggs.saturating_mul(size_of::<AccSlot>());
         let mut min_u = u32::MAX;
         let mut max_u = 0u32;
         let mut min_i = i32::MAX;
@@ -217,48 +204,71 @@ impl DenseU32Table {
         }
         let cap = needed
             .checked_next_power_of_two()
-            .filter(|&p| p <= max_cap && dense_storage_bytes(p, aggs.len()) <= grant_bytes)
+            .filter(|&p| p <= max_cap && dense_storage_bytes(p, num_aggs) <= grant_bytes)
             .unwrap_or(needed);
-        if dense_storage_bytes(cap, aggs.len()) > grant_bytes {
+        if dense_storage_bytes(cap, num_aggs) > grant_bytes {
             return None;
         }
+        Some((base_key, cap))
+    }
+
+    /// Allocates compact `u32` count storage for `COUNT(*)`-only plans after
+    /// admitting exact bytes against `pool`.
+    fn init_count_star_storage(
+        base_key: u32,
+        cap: usize,
+        max_cap: usize,
+        grant_bytes: usize,
+        num_aggs: usize,
+        pool: Option<&Arc<dyn MemoryPool>>,
+    ) -> Option<Self> {
+        let need_bytes = cap.saturating_mul(size_of::<u32>());
+        let mut reservation =
+            pool.map(|p| MemoryConsumer::new("VortexAggregateExec[dense_u32]").register(p));
+        if let Some(res) = reservation.as_mut()
+            && res.try_grow(need_bytes).is_err()
+        {
+            return None;
+        }
+        let mut counts_u32 = Vec::new();
+        counts_u32.try_reserve_exact(cap).ok()?;
+        counts_u32.resize(cap, 0);
+        let actual = counts_u32.capacity().saturating_mul(size_of::<u32>());
+        if let Some(res) = reservation.as_mut() {
+            if actual > need_bytes && res.try_grow(actual - need_bytes).is_err() {
+                return None;
+            } else if actual < need_bytes {
+                res.shrink(need_bytes - actual);
+            }
+        }
+        Some(Self {
+            base_key,
+            cap,
+            max_cap,
+            grant_bytes,
+            rows_seen: 0,
+            counts_u32,
+            occupied: Vec::new(),
+            accs: Vec::new(),
+            num_aggs,
+            has_bytes_minmax: false,
+            reservation,
+        })
+    }
+
+    /// Allocates general `(occupied, accs)` storage after admitting exact
+    /// bitmap and accumulator bytes against `pool`.
+    fn init_general_storage(
+        base_key: u32,
+        cap: usize,
+        max_cap: usize,
+        grant_bytes: usize,
+        aggs: &[AggKind],
+        pool: Option<&Arc<dyn MemoryPool>>,
+    ) -> Option<Self> {
         let has_bytes_minmax = aggs
             .iter()
             .any(|a| matches!(a, AggKind::MinBytes { .. } | AggKind::MaxBytes { .. }));
-        if count_star_only {
-            let need_bytes = cap.saturating_mul(size_of::<u32>());
-            let mut reservation =
-                pool.map(|p| MemoryConsumer::new("VortexAggregateExec[dense_u32]").register(p));
-            if let Some(res) = reservation.as_mut()
-                && res.try_grow(need_bytes).is_err()
-            {
-                return None;
-            }
-            let mut counts_u32 = Vec::new();
-            counts_u32.try_reserve_exact(cap).ok()?;
-            counts_u32.resize(cap, 0);
-            let actual = counts_u32.capacity().saturating_mul(size_of::<u32>());
-            if let Some(res) = reservation.as_mut() {
-                if actual > need_bytes && res.try_grow(actual - need_bytes).is_err() {
-                    return None;
-                } else if actual < need_bytes {
-                    res.shrink(need_bytes - actual);
-                }
-            }
-            return Some(Self {
-                base_key,
-                cap,
-                max_cap,
-                grant_bytes,
-                rows_seen: 0,
-                counts_u32,
-                occupied: Vec::new(),
-                accs: Vec::new(),
-                num_aggs: aggs.len(),
-                has_bytes_minmax: false,
-                reservation,
-            });
-        }
         let words = cap.div_ceil(64);
         let acc_len = cap.saturating_mul(aggs.len());
         let need_bytes = words
@@ -301,6 +311,34 @@ impl DenseU32Table {
             has_bytes_minmax,
             reservation,
         })
+    }
+
+    /// Attempts to initialize a [`DenseU32Table`] from `keys`, `aggs`, an
+    /// explicit admitted `grant_bytes` budget, and an optional [`MemoryPool`].
+    ///
+    /// Admits exact bitmap + accumulator (or compact `u32` count) bytes against
+    /// `pool` BEFORE allocating any backing vector, returning `None` with zero
+    /// allocations if the pool refuses.
+    #[must_use]
+    pub fn try_init_with_grant_and_pool(
+        keys: &[u32],
+        aggs: &[AggKind],
+        grant_bytes: usize,
+        pool: Option<&Arc<dyn MemoryPool>>,
+    ) -> Option<Self> {
+        if keys.is_empty() || grant_bytes == 0 {
+            return None;
+        }
+        let max_cap = max_dense_cap_for_grant(aggs.len(), grant_bytes);
+        if max_cap == 0 {
+            return None;
+        }
+        let (base_key, cap) = Self::choose_base_and_cap(keys, aggs.len(), grant_bytes, max_cap)?;
+        if aggs.len() == 1 && matches!(aggs[0], AggKind::CountStar) {
+            Self::init_count_star_storage(base_key, cap, max_cap, grant_bytes, aggs.len(), pool)
+        } else {
+            Self::init_general_storage(base_key, cap, max_cap, grant_bytes, aggs, pool)
+        }
     }
 
     /// Returns bytes currently charged in this table's memory reservation.
@@ -390,6 +428,74 @@ impl DenseU32Table {
         true
     }
 
+    /// Shrinks the live memory reservation back down to [`Self::allocated_bytes`].
+    fn shrink_reservation_to_live(&mut self) {
+        let live = self.allocated_bytes();
+        if let Some(res) = self.reservation.as_mut() {
+            let excess = res.size().saturating_sub(live);
+            if excess > 0 {
+                res.shrink(excess);
+            }
+        }
+    }
+
+    /// Grows compact `counts_u32` storage to `candidate_cap`, admitting peak
+    /// reallocation bytes before growing and reconciling afterwards.
+    fn grow_counts_u32(&mut self, candidate_cap: usize) -> bool {
+        let old_bytes = self.counts_u32.capacity().saturating_mul(size_of::<u32>());
+        let new_bytes = candidate_cap.saturating_mul(size_of::<u32>());
+        let peak_bytes = old_bytes.saturating_add(new_bytes);
+        if let Some(res) = self.reservation.as_mut() {
+            let delta = peak_bytes.saturating_sub(res.size());
+            if delta > 0 && res.try_grow(delta).is_err() {
+                return false;
+            }
+        }
+        let add = candidate_cap.saturating_sub(self.counts_u32.len());
+        if self.counts_u32.try_reserve_exact(add).is_err() {
+            self.shrink_reservation_to_live();
+            return false;
+        }
+        self.counts_u32.resize(candidate_cap, 0);
+        self.cap = candidate_cap;
+        self.shrink_reservation_to_live();
+        true
+    }
+
+    /// Grows general `(occupied, accs)` storage to `candidate_cap`, admitting
+    /// peak reallocation bytes before growing and reconciling afterwards.
+    fn grow_occupied_and_accs(&mut self, candidate_cap: usize) -> bool {
+        let new_words = candidate_cap.div_ceil(64);
+        let new_acc_len = candidate_cap.saturating_mul(self.num_aggs);
+        let old_occ = self.occupied.capacity().saturating_mul(size_of::<u64>());
+        let old_acc = self.accs.capacity().saturating_mul(size_of::<AccSlot>());
+        let new_occ = new_words.saturating_mul(size_of::<u64>());
+        let new_acc = new_acc_len.saturating_mul(size_of::<AccSlot>());
+        let peak_bytes = old_occ
+            .saturating_add(new_occ)
+            .saturating_add(old_acc)
+            .max(new_occ.saturating_add(old_acc).saturating_add(new_acc));
+        if let Some(res) = self.reservation.as_mut() {
+            let delta = peak_bytes.saturating_sub(res.size());
+            if delta > 0 && res.try_grow(delta).is_err() {
+                return false;
+            }
+        }
+        let add_words = new_words.saturating_sub(self.occupied.len());
+        let add_accs = new_acc_len.saturating_sub(self.accs.len());
+        if self.occupied.try_reserve_exact(add_words).is_err()
+            || self.accs.try_reserve_exact(add_accs).is_err()
+        {
+            self.shrink_reservation_to_live();
+            return false;
+        }
+        self.occupied.resize(new_words, 0);
+        self.accs.resize(new_acc_len, AccSlot::default());
+        self.cap = candidate_cap;
+        self.shrink_reservation_to_live();
+        true
+    }
+
     /// Grows dense storage to at least `needed` slots (`<= max_cap`) using exact
     /// capacity reservation only when [`dense_pays`] still holds for the widened
     /// span and total observed rows. Admits reallocation peak bytes BEFORE
@@ -426,79 +532,11 @@ impl DenseU32Table {
         {
             return false;
         }
-        if !self.counts_u32.is_empty() {
-            let old_bytes = self.counts_u32.capacity().saturating_mul(size_of::<u32>());
-            let new_bytes = candidate_cap.saturating_mul(size_of::<u32>());
-            let peak_bytes = old_bytes.saturating_add(new_bytes);
-            if let Some(res) = self.reservation.as_mut() {
-                let delta = peak_bytes.saturating_sub(res.size());
-                if delta > 0 && res.try_grow(delta).is_err() {
-                    return false;
-                }
-            }
-            let add = candidate_cap.saturating_sub(self.counts_u32.len());
-            if self.counts_u32.try_reserve_exact(add).is_err() {
-                let live = self.allocated_bytes();
-                if let Some(res) = self.reservation.as_mut() {
-                    let excess = res.size().saturating_sub(live);
-                    if excess > 0 {
-                        res.shrink(excess);
-                    }
-                }
-                return false;
-            }
-            self.counts_u32.resize(candidate_cap, 0);
-            self.cap = candidate_cap;
-            let live = self.allocated_bytes();
-            if let Some(res) = self.reservation.as_mut() {
-                let excess = res.size().saturating_sub(live);
-                if excess > 0 {
-                    res.shrink(excess);
-                }
-            }
-            return true;
+        if self.counts_u32.is_empty() {
+            self.grow_occupied_and_accs(candidate_cap)
+        } else {
+            self.grow_counts_u32(candidate_cap)
         }
-        let new_words = candidate_cap.div_ceil(64);
-        let new_acc_len = candidate_cap.saturating_mul(self.num_aggs);
-        let old_occ = self.occupied.capacity().saturating_mul(size_of::<u64>());
-        let old_acc = self.accs.capacity().saturating_mul(size_of::<AccSlot>());
-        let new_occ = new_words.saturating_mul(size_of::<u64>());
-        let new_acc = new_acc_len.saturating_mul(size_of::<AccSlot>());
-        let peak_bytes = old_occ
-            .saturating_add(new_occ)
-            .saturating_add(old_acc)
-            .max(new_occ.saturating_add(old_acc).saturating_add(new_acc));
-        if let Some(res) = self.reservation.as_mut() {
-            let delta = peak_bytes.saturating_sub(res.size());
-            if delta > 0 && res.try_grow(delta).is_err() {
-                return false;
-            }
-        }
-        let add_words = new_words.saturating_sub(self.occupied.len());
-        let add_accs = new_acc_len.saturating_sub(self.accs.len());
-        if self.occupied.try_reserve_exact(add_words).is_err()
-            || self.accs.try_reserve_exact(add_accs).is_err()
-        {
-            let live = self.allocated_bytes();
-            if let Some(res) = self.reservation.as_mut() {
-                let excess = res.size().saturating_sub(live);
-                if excess > 0 {
-                    res.shrink(excess);
-                }
-            }
-            return false;
-        }
-        self.occupied.resize(new_words, 0);
-        self.accs.resize(new_acc_len, AccSlot::default());
-        self.cap = candidate_cap;
-        let live = self.allocated_bytes();
-        if let Some(res) = self.reservation.as_mut() {
-            let excess = res.size().saturating_sub(live);
-            if excess > 0 {
-                res.shrink(excess);
-            }
-        }
-        true
     }
 
     /// Single-pass direct accumulation for `COUNT(*)`-only plans
@@ -1094,6 +1132,120 @@ fn update_count_runs(accs: &mut [AccSlot], num_aggs: usize, agg_idx: usize, slot
     accs[idx].lo = accs[idx].lo.wrapping_add(run_len);
 }
 
+/// Dispatches direct `SUM` accumulation over `col` (`Primitive` or `Dict`),
+/// returning `Ok(false)` when `col` must fall back to [`ResolvedSegment`].
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if primitive dictionary
+/// decoding or FastLanes code unpacking fails.
+fn update_sum_direct(
+    accs: &mut [AccSlot],
+    agg_pos: (usize, usize),
+    output_type: &DataType,
+    col_len: (&VortexColumn, usize),
+    rows: (&[u32], Option<&[u32]>),
+    scratch: &mut WorkerScratch<'_>,
+) -> DataFusionResult<bool> {
+    let (col, seg_len) = col_len;
+    let (slot_indices, row_indices) = rows;
+    match col {
+        VortexColumn::Primitive {
+            array,
+            validity,
+            offset,
+            ..
+        } if validity.all_true() => Ok(update_sum_prim(
+            accs,
+            agg_pos,
+            output_type,
+            (array, *offset, seg_len),
+            rows,
+        )),
+        VortexColumn::Dict {
+            codes,
+            codes_validity,
+            values,
+            compacted: None,
+            offset,
+            ..
+        } if row_indices.is_none() => {
+            let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
+            update_sum_dict(
+                accs,
+                agg_pos,
+                output_type,
+                (
+                    codes,
+                    codes_validity,
+                    *offset,
+                    &cached.values,
+                    &cached.validity,
+                ),
+                slot_indices,
+                scratch.ctx,
+            )
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Dispatches direct `AVG` accumulation over `col` (`Primitive` or `Dict`),
+/// returning `Ok(false)` when `col` must fall back to [`ResolvedSegment`].
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if primitive dictionary
+/// decoding or FastLanes code unpacking fails.
+fn update_avg_direct(
+    accs: &mut [AccSlot],
+    agg_pos: (usize, usize),
+    col_len: (&VortexColumn, usize),
+    rows: (&[u32], Option<&[u32]>),
+    scratch: &mut WorkerScratch<'_>,
+) -> DataFusionResult<bool> {
+    let (col, seg_len) = col_len;
+    let (slot_indices, row_indices) = rows;
+    match col {
+        VortexColumn::Primitive {
+            array,
+            validity,
+            offset,
+            ..
+        } if validity.all_true() => Ok(update_avg_prim(
+            accs,
+            agg_pos,
+            (array, *offset, seg_len),
+            rows,
+        )),
+        VortexColumn::Dict {
+            codes,
+            codes_validity,
+            values,
+            compacted: None,
+            offset,
+            ..
+        } => {
+            let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
+            update_avg_dict(
+                accs,
+                agg_pos,
+                (
+                    codes,
+                    codes_validity,
+                    *offset,
+                    &cached.values,
+                    &cached.validity,
+                ),
+                slot_indices,
+                row_indices,
+                scratch.ctx,
+            )
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Attempts direct zero-copy columnar accumulation of one aggregate into `accs`,
 /// returning `Ok(true)` when handled directly or `Ok(false)` when caller should
 /// fall back to [`ResolvedSegment`].
@@ -1142,83 +1294,21 @@ fn update_single_agg_direct(
             proj_col,
             output_type,
             ..
-        } => match &seg.columns[*proj_col] {
-            VortexColumn::Primitive {
-                array,
-                validity,
-                offset,
-                ..
-            } if validity.all_true() => Ok(update_sum_prim(
-                accs,
-                (num_aggs, agg_idx),
-                output_type,
-                (array, *offset, seg.len),
-                (slot_indices, row_indices),
-            )),
-            VortexColumn::Dict {
-                codes,
-                codes_validity,
-                values,
-                compacted: None,
-                offset,
-                ..
-            } if row_indices.is_none() => {
-                let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
-                update_sum_dict(
-                    accs,
-                    (num_aggs, agg_idx),
-                    output_type,
-                    (
-                        codes,
-                        codes_validity,
-                        *offset,
-                        &cached.values,
-                        &cached.validity,
-                    ),
-                    slot_indices,
-                    scratch.ctx,
-                )
-            }
-            _ => Ok(false),
-        },
-        AggKind::Avg { proj_col, .. } => match &seg.columns[*proj_col] {
-            VortexColumn::Primitive {
-                array,
-                validity,
-                offset,
-                ..
-            } if validity.all_true() => Ok(update_avg_prim(
-                accs,
-                (num_aggs, agg_idx),
-                (array, *offset, seg.len),
-                (slot_indices, row_indices),
-            )),
-            VortexColumn::Dict {
-                codes,
-                codes_validity,
-                values,
-                compacted: None,
-                offset,
-                ..
-            } => {
-                let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
-                update_avg_dict(
-                    accs,
-                    (num_aggs, agg_idx),
-                    (
-                        codes,
-                        codes_validity,
-                        *offset,
-                        &cached.values,
-                        &cached.validity,
-                    ),
-                    slot_indices,
-                    row_indices,
-                    scratch.ctx,
-                )
-            }
-            _ => Ok(false),
-        },
+        } => update_sum_direct(
+            accs,
+            (num_aggs, agg_idx),
+            output_type,
+            (&seg.columns[*proj_col], seg.len),
+            (slot_indices, row_indices),
+            scratch,
+        ),
+        AggKind::Avg { proj_col, .. } => update_avg_direct(
+            accs,
+            (num_aggs, agg_idx),
+            (&seg.columns[*proj_col], seg.len),
+            (slot_indices, row_indices),
+            scratch,
+        ),
         AggKind::Min {
             proj_col,
             data_type,
@@ -1250,43 +1340,110 @@ fn update_single_agg_direct(
     }
 }
 
-/// Applies `$update` to each `(acc_slot, raw_val)` over a non-null primitive
+/// Applies `update` to each `(acc_slot, raw_val)` over a non-null primitive
 /// slice `vals` for either dense (`0..slot_indices.len()`) or selected rows,
 /// caching the active [`AccSlot`] in registers across consecutive identical
 /// slot indices to avoid repeated memory traffic on sorted/clustered runs.
-macro_rules! apply_prim_slice {
-    ($accs:expr, $num_aggs:expr, $agg_idx:expr, $slot_indices:expr, $row_indices:expr, $vals:expr, |$slot:ident, $val:ident| $body:block) => {
-        if let Some(&first_s) = $slot_indices.first() {
-            let mut cur_s = first_s;
-            let mut cur_idx = (cur_s as usize) * $num_aggs + $agg_idx;
-            let mut local_slot = $accs[cur_idx];
-            if let Some(rows) = $row_indices {
-                for (&s, &r) in $slot_indices.iter().zip(rows.iter()) {
-                    if s != cur_s {
-                        $accs[cur_idx] = local_slot;
-                        cur_s = s;
-                        cur_idx = (s as usize) * $num_aggs + $agg_idx;
-                        local_slot = $accs[cur_idx];
-                    }
-                    let $slot = &mut local_slot;
-                    let $val = $vals[r as usize];
-                    $body
-                }
-            } else {
-                for (&s, &$val) in $slot_indices.iter().zip($vals.iter()) {
-                    if s != cur_s {
-                        $accs[cur_idx] = local_slot;
-                        cur_s = s;
-                        cur_idx = (s as usize) * $num_aggs + $agg_idx;
-                        local_slot = $accs[cur_idx];
-                    }
-                    let $slot = &mut local_slot;
-                    $body
-                }
-            }
-            $accs[cur_idx] = local_slot;
-        }
+#[inline]
+fn apply_prim_slice<T: Copy>(
+    accs: &mut [AccSlot],
+    agg_pos: (usize, usize),
+    rows: (&[u32], Option<&[u32]>),
+    vals: &[T],
+    mut update: impl FnMut(&mut AccSlot, T),
+) {
+    let (num_aggs, agg_idx) = agg_pos;
+    let (slot_indices, row_indices) = rows;
+    let Some(&first_s) = slot_indices.first() else {
+        return;
     };
+    let mut cur_s = first_s;
+    let mut cur_idx = (cur_s as usize) * num_aggs + agg_idx;
+    let mut local_slot = accs[cur_idx];
+    if let Some(selected) = row_indices {
+        for (&s, &r) in slot_indices.iter().zip(selected.iter()) {
+            if s != cur_s {
+                accs[cur_idx] = local_slot;
+                cur_s = s;
+                cur_idx = (s as usize) * num_aggs + agg_idx;
+                local_slot = accs[cur_idx];
+            }
+            update(&mut local_slot, vals[r as usize]);
+        }
+    } else {
+        for (&s, &v) in slot_indices.iter().zip(vals.iter()) {
+            if s != cur_s {
+                accs[cur_idx] = local_slot;
+                cur_s = s;
+                cur_idx = (s as usize) * num_aggs + agg_idx;
+                local_slot = accs[cur_idx];
+            }
+            update(&mut local_slot, v);
+        }
+    }
+    accs[cur_idx] = local_slot;
+}
+
+/// Direct signed `SUM` accumulation over a non-null integer [`PrimitiveArray`]
+/// slice, widening values to `i64`.
+fn update_sum_prim_i64(
+    accs: &mut [AccSlot],
+    agg_pos: (usize, usize),
+    prim: (&PrimitiveArray, usize, usize),
+    rows: (&[u32], Option<&[u32]>),
+) -> bool {
+    let (array, offset, len) = prim;
+    let end = offset + len;
+    match array.ptype() {
+        PType::I8 => {
+            let vals = &array.as_slice::<i8>()[offset..end];
+            apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                s.update_sum_i64(i64::from(v));
+            });
+            true
+        }
+        PType::I16 => {
+            let vals = &array.as_slice::<i16>()[offset..end];
+            apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                s.update_sum_i64(i64::from(v));
+            });
+            true
+        }
+        PType::I32 => {
+            let vals = &array.as_slice::<i32>()[offset..end];
+            apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                s.update_sum_i64(i64::from(v));
+            });
+            true
+        }
+        PType::I64 => {
+            let vals = &array.as_slice::<i64>()[offset..end];
+            apply_prim_slice(accs, agg_pos, rows, vals, AccSlot::update_sum_i64);
+            true
+        }
+        PType::U8 => {
+            let vals = &array.as_slice::<u8>()[offset..end];
+            apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                s.update_sum_i64(i64::from(v));
+            });
+            true
+        }
+        PType::U16 => {
+            let vals = &array.as_slice::<u16>()[offset..end];
+            apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                s.update_sum_i64(i64::from(v));
+            });
+            true
+        }
+        PType::U32 => {
+            let vals = &array.as_slice::<u32>()[offset..end];
+            apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                s.update_sum_i64(i64::from(v));
+            });
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Direct `SUM` accumulation over a non-null [`PrimitiveArray`] slice.
@@ -1302,40 +1459,20 @@ fn update_sum_prim(
     prim: (&PrimitiveArray, usize, usize),
     rows: (&[u32], Option<&[u32]>),
 ) -> bool {
-    let (num_aggs, agg_idx) = agg_pos;
     let (array, offset, len) = prim;
-    let (slot_indices, row_indices) = rows;
     let end = offset + len;
     match output_type {
         DataType::Float32 | DataType::Float64 => match array.ptype() {
             PType::F64 => {
                 let vals = &array.as_slice::<f64>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_sum_f64(v);
-                    }
-                );
+                apply_prim_slice(accs, agg_pos, rows, vals, AccSlot::update_sum_f64);
                 true
             }
             PType::F32 => {
                 let vals = &array.as_slice::<f32>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_sum_f64(f64::from(v));
-                    }
-                );
+                apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                    s.update_sum_f64(f64::from(v));
+                });
                 true
             }
             _ => false,
@@ -1343,174 +1480,146 @@ fn update_sum_prim(
         DataType::UInt64 => match array.ptype() {
             PType::U8 => {
                 let vals = &array.as_slice::<u8>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_sum_u64(u64::from(v));
-                    }
-                );
+                apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                    s.update_sum_u64(u64::from(v));
+                });
                 true
             }
             PType::U16 => {
                 let vals = &array.as_slice::<u16>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_sum_u64(u64::from(v));
-                    }
-                );
+                apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                    s.update_sum_u64(u64::from(v));
+                });
                 true
             }
             PType::U32 => {
                 let vals = &array.as_slice::<u32>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_sum_u64(u64::from(v));
-                    }
-                );
+                apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                    s.update_sum_u64(u64::from(v));
+                });
                 true
             }
             PType::U64 => {
                 let vals = &array.as_slice::<u64>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_sum_u64(v);
-                    }
-                );
+                apply_prim_slice(accs, agg_pos, rows, vals, AccSlot::update_sum_u64);
                 true
             }
             _ => false,
         },
-        _ => match array.ptype() {
-            PType::I8 => {
-                let vals = &array.as_slice::<i8>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_sum_i64(i64::from(v));
-                    }
-                );
-                true
+        _ => update_sum_prim_i64(accs, agg_pos, prim, rows),
+    }
+}
+
+/// Folds a typed dictionary-values slice through `codes` into `accs` for `SUM`
+/// accumulation, caching the active [`AccSlot`] across consecutive identical
+/// slot indices.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if FastLanes dictionary
+/// code unpacking fails.
+fn fold_sum_dict_typed<V: Copy>(
+    accs: &mut [AccSlot],
+    agg_pos: (usize, usize),
+    dict: (
+        &super::super::vector::DictCodes,
+        &vortex::mask::Mask,
+        usize,
+        &[V],
+        &vortex::mask::Mask,
+    ),
+    slot_indices: &[u32],
+    ctx: &mut vortex::array::ExecutionCtx,
+    mut apply: impl FnMut(&mut AccSlot, V),
+) -> DataFusionResult<bool> {
+    let (num_aggs, agg_idx) = agg_pos;
+    let (codes, codes_validity, offset, dv, vals_validity) = dict;
+    let Some(&first_s) = slot_indices.first() else {
+        return Ok(true);
+    };
+    let count = slot_indices.len();
+    let codes_all_valid = codes_validity.all_true();
+    let vals_all_valid = vals_validity.all_true();
+    let mut cur_s = first_s;
+    let mut cur_idx = (cur_s as usize) * num_aggs + agg_idx;
+    let mut local_slot = accs[cur_idx];
+    if codes_all_valid && vals_all_valid {
+        visit_dict_codes(codes, offset, count, ctx, |r, code| {
+            let s = slot_indices[r];
+            if s != cur_s {
+                accs[cur_idx] = local_slot;
+                cur_s = s;
+                cur_idx = (s as usize) * num_aggs + agg_idx;
+                local_slot = accs[cur_idx];
             }
-            PType::I16 => {
-                let vals = &array.as_slice::<i16>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_sum_i64(i64::from(v));
-                    }
-                );
-                true
+            apply(&mut local_slot, dv[code]);
+        })?;
+    } else {
+        visit_dict_codes(codes, offset, count, ctx, |r, code| {
+            if (codes_all_valid || codes_validity.value(offset + r))
+                && (vals_all_valid || vals_validity.value(code))
+            {
+                let s = slot_indices[r];
+                if s != cur_s {
+                    accs[cur_idx] = local_slot;
+                    cur_s = s;
+                    cur_idx = (s as usize) * num_aggs + agg_idx;
+                    local_slot = accs[cur_idx];
+                }
+                apply(&mut local_slot, dv[code]);
             }
-            PType::I32 => {
-                let vals = &array.as_slice::<i32>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_sum_i64(i64::from(v));
-                    }
-                );
-                true
-            }
-            PType::I64 => {
-                let vals = &array.as_slice::<i64>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_sum_i64(v);
-                    }
-                );
-                true
-            }
-            PType::U8 => {
-                let vals = &array.as_slice::<u8>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_sum_i64(i64::from(v));
-                    }
-                );
-                true
-            }
-            PType::U16 => {
-                let vals = &array.as_slice::<u16>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_sum_i64(i64::from(v));
-                    }
-                );
-                true
-            }
-            PType::U32 => {
-                let vals = &array.as_slice::<u32>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_sum_i64(i64::from(v));
-                    }
-                );
-                true
-            }
-            _ => false,
-        },
+        })?;
+    }
+    accs[cur_idx] = local_slot;
+    Ok(true)
+}
+
+/// Direct signed `SUM` accumulation over a dictionary-encoded integer column.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if FastLanes dictionary
+/// code unpacking fails.
+fn update_sum_dict_signed(
+    accs: &mut [AccSlot],
+    agg_pos: (usize, usize),
+    dict: (
+        &super::super::vector::DictCodes,
+        &vortex::mask::Mask,
+        usize,
+        &PrimitiveArray,
+        &vortex::mask::Mask,
+    ),
+    slot_indices: &[u32],
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<bool> {
+    let (codes, cv, off, dict_vals, vv) = dict;
+    match dict_vals.ptype() {
+        PType::I16 => fold_sum_dict_typed(
+            accs,
+            agg_pos,
+            (codes, cv, off, dict_vals.as_slice::<i16>(), vv),
+            slot_indices,
+            ctx,
+            |s, v| s.update_sum_i64(i64::from(v)),
+        ),
+        PType::I32 => fold_sum_dict_typed(
+            accs,
+            agg_pos,
+            (codes, cv, off, dict_vals.as_slice::<i32>(), vv),
+            slot_indices,
+            ctx,
+            |s, v| s.update_sum_i64(i64::from(v)),
+        ),
+        PType::I64 => fold_sum_dict_typed(
+            accs,
+            agg_pos,
+            (codes, cv, off, dict_vals.as_slice::<i64>(), vv),
+            slot_indices,
+            ctx,
+            AccSlot::update_sum_i64,
+        ),
+        _ => Ok(false),
     }
 }
 
@@ -1541,94 +1650,47 @@ fn update_sum_dict(
     slot_indices: &[u32],
     ctx: &mut vortex::array::ExecutionCtx,
 ) -> DataFusionResult<bool> {
-    let (num_aggs, agg_idx) = agg_pos;
-    let (codes, codes_validity, offset, dict_vals, vals_validity) = dict;
-    let count = slot_indices.len();
-    let codes_all_valid = codes_validity.all_true();
-    let vals_all_valid = vals_validity.all_true();
-    macro_rules! fold_sum_dict {
-        ($dv:expr, $apply:expr) => {{
-            if let Some(&first_s) = slot_indices.first() {
-                let mut cur_s = first_s;
-                let mut cur_idx = (cur_s as usize) * num_aggs + agg_idx;
-                let mut local_slot = accs[cur_idx];
-                if codes_all_valid && vals_all_valid {
-                    visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                        let s = slot_indices[r];
-                        if s != cur_s {
-                            accs[cur_idx] = local_slot;
-                            cur_s = s;
-                            cur_idx = (s as usize) * num_aggs + agg_idx;
-                            local_slot = accs[cur_idx];
-                        }
-                        ($apply)(&mut local_slot, $dv[code]);
-                    })?;
-                } else {
-                    visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                        if (codes_all_valid || codes_validity.value(offset + r))
-                            && (vals_all_valid || vals_validity.value(code))
-                        {
-                            let s = slot_indices[r];
-                            if s != cur_s {
-                                accs[cur_idx] = local_slot;
-                                cur_s = s;
-                                cur_idx = (s as usize) * num_aggs + agg_idx;
-                                local_slot = accs[cur_idx];
-                            }
-                            ($apply)(&mut local_slot, $dv[code]);
-                        }
-                    })?;
-                }
-                accs[cur_idx] = local_slot;
-            }
-            Ok(true)
-        }};
-    }
+    let (codes, cv, off, dict_vals, vv) = dict;
     match output_type {
         DataType::Float32 | DataType::Float64 => match dict_vals.ptype() {
-            PType::F64 => {
-                fold_sum_dict!(dict_vals.as_slice::<f64>(), |slot: &mut AccSlot, v| {
-                    slot.update_sum_f64(v);
-                })
-            }
-            PType::F32 => {
-                fold_sum_dict!(dict_vals.as_slice::<f32>(), |slot: &mut AccSlot, v| {
-                    slot.update_sum_f64(f64::from(v));
-                })
-            }
+            PType::F64 => fold_sum_dict_typed(
+                accs,
+                agg_pos,
+                (codes, cv, off, dict_vals.as_slice::<f64>(), vv),
+                slot_indices,
+                ctx,
+                AccSlot::update_sum_f64,
+            ),
+            PType::F32 => fold_sum_dict_typed(
+                accs,
+                agg_pos,
+                (codes, cv, off, dict_vals.as_slice::<f32>(), vv),
+                slot_indices,
+                ctx,
+                |s, v| s.update_sum_f64(f64::from(v)),
+            ),
             _ => Ok(false),
         },
         DataType::UInt64 => match dict_vals.ptype() {
-            PType::U32 => {
-                fold_sum_dict!(dict_vals.as_slice::<u32>(), |slot: &mut AccSlot, v| {
-                    slot.update_sum_u64(u64::from(v));
-                })
-            }
-            PType::U64 => {
-                fold_sum_dict!(dict_vals.as_slice::<u64>(), |slot: &mut AccSlot, v| {
-                    slot.update_sum_u64(v);
-                })
-            }
+            PType::U32 => fold_sum_dict_typed(
+                accs,
+                agg_pos,
+                (codes, cv, off, dict_vals.as_slice::<u32>(), vv),
+                slot_indices,
+                ctx,
+                |s, v| s.update_sum_u64(u64::from(v)),
+            ),
+            PType::U64 => fold_sum_dict_typed(
+                accs,
+                agg_pos,
+                (codes, cv, off, dict_vals.as_slice::<u64>(), vv),
+                slot_indices,
+                ctx,
+                AccSlot::update_sum_u64,
+            ),
             _ => Ok(false),
         },
-        _ => match dict_vals.ptype() {
-            PType::I16 => {
-                fold_sum_dict!(dict_vals.as_slice::<i16>(), |slot: &mut AccSlot, v| {
-                    slot.update_sum_i64(i64::from(v));
-                })
-            }
-            PType::I32 => {
-                fold_sum_dict!(dict_vals.as_slice::<i32>(), |slot: &mut AccSlot, v| {
-                    slot.update_sum_i64(i64::from(v));
-                })
-            }
-            PType::I64 => {
-                fold_sum_dict!(dict_vals.as_slice::<i64>(), |slot: &mut AccSlot, v| {
-                    slot.update_sum_i64(v);
-                })
-            }
-            _ => Ok(false),
-        },
+        _ => update_sum_dict_signed(accs, agg_pos, dict, slot_indices, ctx),
     }
 }
 
@@ -1644,166 +1706,409 @@ fn update_avg_prim(
     prim: (&PrimitiveArray, usize, usize),
     rows: (&[u32], Option<&[u32]>),
 ) -> bool {
-    let (num_aggs, agg_idx) = agg_pos;
     let (array, offset, len) = prim;
-    let (slot_indices, row_indices) = rows;
     let end = offset + len;
     match array.ptype() {
         PType::I8 => {
             let vals = &array.as_slice::<i8>()[offset..end];
-            apply_prim_slice!(
-                accs,
-                num_aggs,
-                agg_idx,
-                slot_indices,
-                row_indices,
-                vals,
-                |slot, v| {
-                    slot.update_avg_f64(f64::from(v));
-                }
-            );
+            apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                s.update_avg_f64(f64::from(v));
+            });
             true
         }
         PType::I16 => {
             let vals = &array.as_slice::<i16>()[offset..end];
-            apply_prim_slice!(
-                accs,
-                num_aggs,
-                agg_idx,
-                slot_indices,
-                row_indices,
-                vals,
-                |slot, v| {
-                    slot.update_avg_f64(f64::from(v));
-                }
-            );
+            apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                s.update_avg_f64(f64::from(v));
+            });
             true
         }
         PType::I32 => {
             let vals = &array.as_slice::<i32>()[offset..end];
-            apply_prim_slice!(
-                accs,
-                num_aggs,
-                agg_idx,
-                slot_indices,
-                row_indices,
-                vals,
-                |slot, v| {
-                    slot.update_avg_f64(f64::from(v));
-                }
-            );
+            apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                s.update_avg_f64(f64::from(v));
+            });
             true
         }
         PType::I64 => {
             let vals = &array.as_slice::<i64>()[offset..end];
-            apply_prim_slice!(
-                accs,
-                num_aggs,
-                agg_idx,
-                slot_indices,
-                row_indices,
-                vals,
-                |slot, v| {
-                    if let Some(f) = v.to_f64() {
-                        slot.update_avg_f64(f);
-                    }
+            apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                if let Some(f) = v.to_f64() {
+                    s.update_avg_f64(f);
                 }
-            );
+            });
             true
         }
         PType::U8 => {
             let vals = &array.as_slice::<u8>()[offset..end];
-            apply_prim_slice!(
-                accs,
-                num_aggs,
-                agg_idx,
-                slot_indices,
-                row_indices,
-                vals,
-                |slot, v| {
-                    slot.update_avg_f64(f64::from(v));
-                }
-            );
+            apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                s.update_avg_f64(f64::from(v));
+            });
             true
         }
         PType::U16 => {
             let vals = &array.as_slice::<u16>()[offset..end];
-            apply_prim_slice!(
-                accs,
-                num_aggs,
-                agg_idx,
-                slot_indices,
-                row_indices,
-                vals,
-                |slot, v| {
-                    slot.update_avg_f64(f64::from(v));
-                }
-            );
+            apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                s.update_avg_f64(f64::from(v));
+            });
             true
         }
         PType::U32 => {
             let vals = &array.as_slice::<u32>()[offset..end];
-            apply_prim_slice!(
-                accs,
-                num_aggs,
-                agg_idx,
-                slot_indices,
-                row_indices,
-                vals,
-                |slot, v| {
-                    slot.update_avg_f64(f64::from(v));
-                }
-            );
+            apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                s.update_avg_f64(f64::from(v));
+            });
             true
         }
         PType::U64 => {
             let vals = &array.as_slice::<u64>()[offset..end];
-            apply_prim_slice!(
-                accs,
-                num_aggs,
-                agg_idx,
-                slot_indices,
-                row_indices,
-                vals,
-                |slot, v| {
-                    if let Some(f) = v.to_f64() {
-                        slot.update_avg_f64(f);
-                    }
+            apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                if let Some(f) = v.to_f64() {
+                    s.update_avg_f64(f);
                 }
-            );
+            });
             true
         }
         PType::F32 => {
             let vals = &array.as_slice::<f32>()[offset..end];
-            apply_prim_slice!(
-                accs,
-                num_aggs,
-                agg_idx,
-                slot_indices,
-                row_indices,
-                vals,
-                |slot, v| {
-                    slot.update_avg_f64(f64::from(v));
-                }
-            );
+            apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                s.update_avg_f64(f64::from(v));
+            });
             true
         }
         PType::F64 => {
             let vals = &array.as_slice::<f64>()[offset..end];
-            apply_prim_slice!(
-                accs,
-                num_aggs,
-                agg_idx,
-                slot_indices,
-                row_indices,
-                vals,
-                |slot, v| {
-                    slot.update_avg_f64(v);
-                }
-            );
+            apply_prim_slice(accs, agg_pos, rows, vals, AccSlot::update_avg_f64);
             true
         }
         PType::F16 => false,
+    }
+}
+
+/// Folds selected rows of a typed dictionary code/value pair into `AVG`
+/// accumulator slots, caching the active [`AccSlot`] across identical slots.
+#[inline]
+fn fold_avg_dict_selected_codes<V: Copy, C: Copy>(
+    accs: &mut [AccSlot],
+    agg_pos: (usize, usize),
+    dict_slice: (&[V], &vortex::mask::Mask),
+    code_slice: (&[C], &vortex::mask::Mask, usize),
+    rows: (&[u32], &[u32]),
+    as_usize: impl Fn(C) -> usize,
+    to_f64: impl Fn(V) -> Option<f64>,
+) {
+    let (num_aggs, agg_idx) = agg_pos;
+    let (dv, vals_validity) = dict_slice;
+    let (cs, codes_validity, offset) = code_slice;
+    let (slot_indices, selected) = rows;
+    let Some(&first_s) = slot_indices.first() else {
+        return;
+    };
+    let codes_all_valid = codes_validity.all_true();
+    let vals_all_valid = vals_validity.all_true();
+    let mut cur_s = first_s;
+    let mut cur_idx = (cur_s as usize) * num_aggs + agg_idx;
+    let mut local_slot = accs[cur_idx];
+    if codes_all_valid && vals_all_valid {
+        for (&s, &r) in slot_indices.iter().zip(selected.iter()) {
+            if s != cur_s {
+                accs[cur_idx] = local_slot;
+                cur_s = s;
+                cur_idx = (s as usize) * num_aggs + agg_idx;
+                local_slot = accs[cur_idx];
+            }
+            let code = as_usize(cs[offset + r as usize]);
+            if let Some(f) = to_f64(dv[code]) {
+                local_slot.update_avg_f64(f);
+            }
+        }
+    } else {
+        for (&s, &r) in slot_indices.iter().zip(selected.iter()) {
+            let row_idx = offset + r as usize;
+            if !codes_all_valid && !codes_validity.value(row_idx) {
+                continue;
+            }
+            let code = as_usize(cs[row_idx]);
+            if !vals_all_valid && !vals_validity.value(code) {
+                continue;
+            }
+            if let Some(f) = to_f64(dv[code]) {
+                if s != cur_s {
+                    accs[cur_idx] = local_slot;
+                    cur_s = s;
+                    cur_idx = (s as usize) * num_aggs + agg_idx;
+                    local_slot = accs[cur_idx];
+                }
+                local_slot.update_avg_f64(f);
+            }
+        }
+    }
+    accs[cur_idx] = local_slot;
+}
+
+/// Dispatches selected-row dictionary `AVG` folding over primitive `u8`/`u16`/`u32`
+/// dictionary codes.
+fn fold_avg_dict_selected<V: Copy>(
+    accs: &mut [AccSlot],
+    agg_pos: (usize, usize),
+    dict_slice: (&[V], &vortex::mask::Mask),
+    code_prim: (&PrimitiveArray, &vortex::mask::Mask, usize),
+    rows: (&[u32], &[u32]),
+    to_f64: impl Fn(V) -> Option<f64>,
+) -> bool {
+    let (prim, codes_validity, offset) = code_prim;
+    match prim.ptype() {
+        PType::U8 => {
+            fold_avg_dict_selected_codes(
+                accs,
+                agg_pos,
+                dict_slice,
+                (prim.as_slice::<u8>(), codes_validity, offset),
+                rows,
+                usize::from,
+                to_f64,
+            );
+            true
+        }
+        PType::U16 => {
+            fold_avg_dict_selected_codes(
+                accs,
+                agg_pos,
+                dict_slice,
+                (prim.as_slice::<u16>(), codes_validity, offset),
+                rows,
+                usize::from,
+                to_f64,
+            );
+            true
+        }
+        PType::U32 => {
+            fold_avg_dict_selected_codes(
+                accs,
+                agg_pos,
+                dict_slice,
+                (prim.as_slice::<u32>(), codes_validity, offset),
+                rows,
+                |c| c as usize,
+                to_f64,
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Selected-row `AVG` accumulation over a primitive-coded dictionary column.
+fn update_avg_dict_selected(
+    accs: &mut [AccSlot],
+    agg_pos: (usize, usize),
+    dict: (
+        &PrimitiveArray,
+        &vortex::mask::Mask,
+        usize,
+        &PrimitiveArray,
+        &vortex::mask::Mask,
+    ),
+    rows: (&[u32], &[u32]),
+) -> bool {
+    let (code_prim, codes_validity, offset, dict_vals, vals_validity) = dict;
+    let code_spec = (code_prim, codes_validity, offset);
+    match dict_vals.ptype() {
+        PType::I16 => fold_avg_dict_selected(
+            accs,
+            agg_pos,
+            (dict_vals.as_slice::<i16>(), vals_validity),
+            code_spec,
+            rows,
+            |v| Some(f64::from(v)),
+        ),
+        PType::I32 => fold_avg_dict_selected(
+            accs,
+            agg_pos,
+            (dict_vals.as_slice::<i32>(), vals_validity),
+            code_spec,
+            rows,
+            |v| Some(f64::from(v)),
+        ),
+        PType::I64 => fold_avg_dict_selected(
+            accs,
+            agg_pos,
+            (dict_vals.as_slice::<i64>(), vals_validity),
+            code_spec,
+            rows,
+            |v| v.to_f64(),
+        ),
+        PType::U16 => fold_avg_dict_selected(
+            accs,
+            agg_pos,
+            (dict_vals.as_slice::<u16>(), vals_validity),
+            code_spec,
+            rows,
+            |v| Some(f64::from(v)),
+        ),
+        PType::U32 => fold_avg_dict_selected(
+            accs,
+            agg_pos,
+            (dict_vals.as_slice::<u32>(), vals_validity),
+            code_spec,
+            rows,
+            |v| Some(f64::from(v)),
+        ),
+        PType::U64 => fold_avg_dict_selected(
+            accs,
+            agg_pos,
+            (dict_vals.as_slice::<u64>(), vals_validity),
+            code_spec,
+            rows,
+            |v| v.to_f64(),
+        ),
+        PType::F32 => fold_avg_dict_selected(
+            accs,
+            agg_pos,
+            (dict_vals.as_slice::<f32>(), vals_validity),
+            code_spec,
+            rows,
+            |v| Some(f64::from(v)),
+        ),
+        PType::F64 => fold_avg_dict_selected(
+            accs,
+            agg_pos,
+            (dict_vals.as_slice::<f64>(), vals_validity),
+            code_spec,
+            rows,
+            Some,
+        ),
+        _ => false,
+    }
+}
+
+/// Folds dense rows of a typed dictionary slice into `AVG` accumulator slots.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if FastLanes dictionary
+/// code unpacking fails.
+fn fold_avg_dict_dense<V: Copy>(
+    accs: &mut [AccSlot],
+    agg_pos: (usize, usize),
+    dict: (
+        &super::super::vector::DictCodes,
+        &vortex::mask::Mask,
+        usize,
+        &[V],
+        &vortex::mask::Mask,
+    ),
+    slot_indices: &[u32],
+    ctx: &mut vortex::array::ExecutionCtx,
+    to_f64: impl Fn(V) -> Option<f64>,
+) -> DataFusionResult<bool> {
+    let (num_aggs, agg_idx) = agg_pos;
+    let (codes, codes_validity, offset, dv, vals_validity) = dict;
+    let Some(&first_s) = slot_indices.first() else {
+        return Ok(true);
+    };
+    let count = slot_indices.len();
+    let codes_all_valid = codes_validity.all_true();
+    let vals_all_valid = vals_validity.all_true();
+    let mut cur_s = first_s;
+    let mut cur_idx = (cur_s as usize) * num_aggs + agg_idx;
+    let mut local_slot = accs[cur_idx];
+    if codes_all_valid && vals_all_valid {
+        visit_dict_codes(codes, offset, count, ctx, |r, code| {
+            let s = slot_indices[r];
+            if s != cur_s {
+                accs[cur_idx] = local_slot;
+                cur_s = s;
+                cur_idx = (s as usize) * num_aggs + agg_idx;
+                local_slot = accs[cur_idx];
+            }
+            if let Some(f) = to_f64(dv[code]) {
+                local_slot.update_avg_f64(f);
+            }
+        })?;
+    } else {
+        visit_dict_codes(codes, offset, count, ctx, |r, code| {
+            if (codes_all_valid || codes_validity.value(offset + r))
+                && (vals_all_valid || vals_validity.value(code))
+                && let Some(f) = to_f64(dv[code])
+            {
+                let s = slot_indices[r];
+                if s != cur_s {
+                    accs[cur_idx] = local_slot;
+                    cur_s = s;
+                    cur_idx = (s as usize) * num_aggs + agg_idx;
+                    local_slot = accs[cur_idx];
+                }
+                local_slot.update_avg_f64(f);
+            }
+        })?;
+    }
+    accs[cur_idx] = local_slot;
+    Ok(true)
+}
+
+/// Dense-row `AVG` accumulation over unsigned/float dictionary value types.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if FastLanes dictionary
+/// code unpacking fails.
+fn update_avg_dict_dense_unsigned_or_float(
+    accs: &mut [AccSlot],
+    agg_pos: (usize, usize),
+    dict: (
+        &super::super::vector::DictCodes,
+        &vortex::mask::Mask,
+        usize,
+        &PrimitiveArray,
+        &vortex::mask::Mask,
+    ),
+    slot_indices: &[u32],
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<bool> {
+    let (codes, cv, off, dict_vals, vv) = dict;
+    match dict_vals.ptype() {
+        PType::U16 => fold_avg_dict_dense(
+            accs,
+            agg_pos,
+            (codes, cv, off, dict_vals.as_slice::<u16>(), vv),
+            slot_indices,
+            ctx,
+            |v| Some(f64::from(v)),
+        ),
+        PType::U32 => fold_avg_dict_dense(
+            accs,
+            agg_pos,
+            (codes, cv, off, dict_vals.as_slice::<u32>(), vv),
+            slot_indices,
+            ctx,
+            |v| Some(f64::from(v)),
+        ),
+        PType::U64 => fold_avg_dict_dense(
+            accs,
+            agg_pos,
+            (codes, cv, off, dict_vals.as_slice::<u64>(), vv),
+            slot_indices,
+            ctx,
+            |v| v.to_f64(),
+        ),
+        PType::F32 => fold_avg_dict_dense(
+            accs,
+            agg_pos,
+            (codes, cv, off, dict_vals.as_slice::<f32>(), vv),
+            slot_indices,
+            ctx,
+            |v| Some(f64::from(v)),
+        ),
+        PType::F64 => fold_avg_dict_dense(
+            accs,
+            agg_pos,
+            (codes, cv, off, dict_vals.as_slice::<f64>(), vv),
+            slot_indices,
+            ctx,
+            Some,
+        ),
+        _ => Ok(false),
     }
 }
 
@@ -1836,133 +2141,44 @@ fn update_avg_dict(
     row_indices: Option<&[u32]>,
     ctx: &mut vortex::array::ExecutionCtx,
 ) -> DataFusionResult<bool> {
-    let (num_aggs, agg_idx) = agg_pos;
-    let (codes, codes_validity, offset, dict_vals, vals_validity) = dict;
-    let codes_all_valid = codes_validity.all_true();
-    let vals_all_valid = vals_validity.all_true();
+    let (codes, cv, off, dict_vals, vv) = dict;
     if let Some(rows) = row_indices {
         let super::super::vector::DictCodes::Primitive(code_prim) = codes.as_unwrapped() else {
             return Ok(false);
         };
-        macro_rules! fold_selected {
-            ($dv:expr, $to_f64:expr) => {{
-                macro_rules! run_codes {
-                    ($cs:expr, $as_usize:expr) => {{
-                        if let Some(&first_s) = slot_indices.first() {
-                            let mut cur_s = first_s;
-                            let mut cur_idx = (cur_s as usize) * num_aggs + agg_idx;
-                            let mut local_slot = accs[cur_idx];
-                            if codes_all_valid && vals_all_valid {
-                                for (&s, &r) in slot_indices.iter().zip(rows.iter()) {
-                                    if s != cur_s {
-                                        accs[cur_idx] = local_slot;
-                                        cur_s = s;
-                                        cur_idx = (s as usize) * num_aggs + agg_idx;
-                                        local_slot = accs[cur_idx];
-                                    }
-                                    let code = ($as_usize)($cs[offset + r as usize]);
-                                    if let Some(f) = ($to_f64)($dv[code]) {
-                                        local_slot.update_avg_f64(f);
-                                    }
-                                }
-                            } else {
-                                for (&s, &r) in slot_indices.iter().zip(rows.iter()) {
-                                    let row_idx = offset + r as usize;
-                                    if !codes_all_valid && !codes_validity.value(row_idx) {
-                                        continue;
-                                    }
-                                    let code = ($as_usize)($cs[row_idx]);
-                                    if !vals_all_valid && !vals_validity.value(code) {
-                                        continue;
-                                    }
-                                    if let Some(f) = ($to_f64)($dv[code]) {
-                                        if s != cur_s {
-                                            accs[cur_idx] = local_slot;
-                                            cur_s = s;
-                                            cur_idx = (s as usize) * num_aggs + agg_idx;
-                                            local_slot = accs[cur_idx];
-                                        }
-                                        local_slot.update_avg_f64(f);
-                                    }
-                                }
-                            }
-                            accs[cur_idx] = local_slot;
-                        }
-                        Ok(true)
-                    }};
-                }
-                match code_prim.ptype() {
-                    PType::U8 => run_codes!(code_prim.as_slice::<u8>(), usize::from),
-                    PType::U16 => run_codes!(code_prim.as_slice::<u16>(), usize::from),
-                    PType::U32 => run_codes!(code_prim.as_slice::<u32>(), |c: u32| c as usize),
-                    _ => Ok(false),
-                }
-            }};
-        }
-        return match dict_vals.ptype() {
-            PType::I16 => fold_selected!(dict_vals.as_slice::<i16>(), |v| Some(f64::from(v))),
-            PType::I32 => fold_selected!(dict_vals.as_slice::<i32>(), |v| Some(f64::from(v))),
-            PType::I64 => fold_selected!(dict_vals.as_slice::<i64>(), |v: i64| v.to_f64()),
-            PType::U16 => fold_selected!(dict_vals.as_slice::<u16>(), |v| Some(f64::from(v))),
-            PType::U32 => fold_selected!(dict_vals.as_slice::<u32>(), |v| Some(f64::from(v))),
-            PType::U64 => fold_selected!(dict_vals.as_slice::<u64>(), |v: u64| v.to_f64()),
-            PType::F32 => fold_selected!(dict_vals.as_slice::<f32>(), |v| Some(f64::from(v))),
-            PType::F64 => fold_selected!(dict_vals.as_slice::<f64>(), Some),
-            _ => Ok(false),
-        };
-    }
-    let count = slot_indices.len();
-    macro_rules! fold_dense {
-        ($dv:expr, $to_f64:expr) => {{
-            if let Some(&first_s) = slot_indices.first() {
-                let mut cur_s = first_s;
-                let mut cur_idx = (cur_s as usize) * num_aggs + agg_idx;
-                let mut local_slot = accs[cur_idx];
-                if codes_all_valid && vals_all_valid {
-                    visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                        let s = slot_indices[r];
-                        if s != cur_s {
-                            accs[cur_idx] = local_slot;
-                            cur_s = s;
-                            cur_idx = (s as usize) * num_aggs + agg_idx;
-                            local_slot = accs[cur_idx];
-                        }
-                        if let Some(f) = ($to_f64)($dv[code]) {
-                            local_slot.update_avg_f64(f);
-                        }
-                    })?;
-                } else {
-                    visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                        if (codes_all_valid || codes_validity.value(offset + r))
-                            && (vals_all_valid || vals_validity.value(code))
-                            && let Some(f) = ($to_f64)($dv[code])
-                        {
-                            let s = slot_indices[r];
-                            if s != cur_s {
-                                accs[cur_idx] = local_slot;
-                                cur_s = s;
-                                cur_idx = (s as usize) * num_aggs + agg_idx;
-                                local_slot = accs[cur_idx];
-                            }
-                            local_slot.update_avg_f64(f);
-                        }
-                    })?;
-                }
-                accs[cur_idx] = local_slot;
-            }
-            Ok(true)
-        }};
+        return Ok(update_avg_dict_selected(
+            accs,
+            agg_pos,
+            (code_prim, cv, off, dict_vals, vv),
+            (slot_indices, rows),
+        ));
     }
     match dict_vals.ptype() {
-        PType::I16 => fold_dense!(dict_vals.as_slice::<i16>(), |v| Some(f64::from(v))),
-        PType::I32 => fold_dense!(dict_vals.as_slice::<i32>(), |v| Some(f64::from(v))),
-        PType::I64 => fold_dense!(dict_vals.as_slice::<i64>(), |v: i64| v.to_f64()),
-        PType::U16 => fold_dense!(dict_vals.as_slice::<u16>(), |v| Some(f64::from(v))),
-        PType::U32 => fold_dense!(dict_vals.as_slice::<u32>(), |v| Some(f64::from(v))),
-        PType::U64 => fold_dense!(dict_vals.as_slice::<u64>(), |v: u64| v.to_f64()),
-        PType::F32 => fold_dense!(dict_vals.as_slice::<f32>(), |v| Some(f64::from(v))),
-        PType::F64 => fold_dense!(dict_vals.as_slice::<f64>(), Some),
-        _ => Ok(false),
+        PType::I16 => fold_avg_dict_dense(
+            accs,
+            agg_pos,
+            (codes, cv, off, dict_vals.as_slice::<i16>(), vv),
+            slot_indices,
+            ctx,
+            |v| Some(f64::from(v)),
+        ),
+        PType::I32 => fold_avg_dict_dense(
+            accs,
+            agg_pos,
+            (codes, cv, off, dict_vals.as_slice::<i32>(), vv),
+            slot_indices,
+            ctx,
+            |v| Some(f64::from(v)),
+        ),
+        PType::I64 => fold_avg_dict_dense(
+            accs,
+            agg_pos,
+            (codes, cv, off, dict_vals.as_slice::<i64>(), vv),
+            slot_indices,
+            ctx,
+            |v| v.to_f64(),
+        ),
+        _ => update_avg_dict_dense_unsigned_or_float(accs, agg_pos, dict, slot_indices, ctx),
     }
 }
 
@@ -1979,41 +2195,23 @@ fn update_minmax_prim(
     prim: (&PrimitiveArray, usize, usize),
     rows: (&[u32], Option<&[u32]>),
 ) -> bool {
-    let (num_aggs, agg_idx) = agg_pos;
     let (data_type, is_min) = minmax;
     let (array, offset, len) = prim;
-    let (slot_indices, row_indices) = rows;
     let end = offset + len;
     match data_type {
         DataType::Float32 | DataType::Float64 => match array.ptype() {
             PType::F64 => {
                 let vals = &array.as_slice::<f64>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_minmax_f64(v, is_min);
-                    }
-                );
+                apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                    s.update_minmax_f64(v, is_min);
+                });
                 true
             }
             PType::F32 => {
                 let vals = &array.as_slice::<f32>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_minmax_f64(f64::from(v), is_min);
-                    }
-                );
+                apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                    s.update_minmax_f64(f64::from(v), is_min);
+                });
                 true
             }
             _ => false,
@@ -2021,17 +2219,9 @@ fn update_minmax_prim(
         DataType::UInt64 => match array.ptype() {
             PType::U64 => {
                 let vals = &array.as_slice::<u64>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_minmax_u64(v, is_min);
-                    }
-                );
+                apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                    s.update_minmax_u64(v, is_min);
+                });
                 true
             }
             _ => false,
@@ -2039,62 +2229,30 @@ fn update_minmax_prim(
         _ => match array.ptype() {
             PType::I16 => {
                 let vals = &array.as_slice::<i16>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_minmax_i64(i64::from(v), is_min);
-                    }
-                );
+                apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                    s.update_minmax_i64(i64::from(v), is_min);
+                });
                 true
             }
             PType::I32 => {
                 let vals = &array.as_slice::<i32>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_minmax_i64(i64::from(v), is_min);
-                    }
-                );
+                apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                    s.update_minmax_i64(i64::from(v), is_min);
+                });
                 true
             }
             PType::I64 => {
                 let vals = &array.as_slice::<i64>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_minmax_i64(v, is_min);
-                    }
-                );
+                apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                    s.update_minmax_i64(v, is_min);
+                });
                 true
             }
             PType::U32 => {
                 let vals = &array.as_slice::<u32>()[offset..end];
-                apply_prim_slice!(
-                    accs,
-                    num_aggs,
-                    agg_idx,
-                    slot_indices,
-                    row_indices,
-                    vals,
-                    |slot, v| {
-                        slot.update_minmax_i64(i64::from(v), is_min);
-                    }
-                );
+                apply_prim_slice(accs, agg_pos, rows, vals, |s, v| {
+                    s.update_minmax_i64(i64::from(v), is_min);
+                });
                 true
             }
             _ => false,

@@ -475,6 +475,11 @@ struct ResourceGovernorInner {
     decode_depot_reserved_bytes: AtomicUsize,
     /// Pre-registered `metrics` handles for role-memory lifecycle transitions.
     memory_metrics: OnceLock<MemoryTransitionMetrics>,
+    /// Weak registry of live [`GovernedMemoryView`] query pools attached to
+    /// this governor root so resident caches can atomically hand off a query
+    /// [`MemoryReservation`] to a [`MetadataReservation`] on the same ledger
+    /// without a transient `2x` reservation or uncharged window.
+    query_views: Mutex<Vec<Weak<GovernedMemoryView>>>,
 }
 
 impl Drop for ResourceGovernorInner {
@@ -681,6 +686,7 @@ impl BifrostResourceGovernor {
                 decode_depot: OnceLock::new(),
                 decode_depot_reserved_bytes: AtomicUsize::new(0),
                 memory_metrics: OnceLock::new(),
+                query_views: Mutex::new(Vec::new()),
             }),
         };
         root.record_plan_metrics();
@@ -1225,6 +1231,79 @@ impl BifrostResourceGovernor {
         })
     }
 
+    /// Atomically transfers `governed + headroom` bytes already charged to an
+    /// Oracle query pool view on this governor into a resident
+    /// [`OracleMemoryLease`] without changing the aggregate process charge.
+    ///
+    /// When `headroom == 0`, the transfer requires zero additional headroom on
+    /// the shared cap and never bumps the process memory high-water mark. When
+    /// `headroom > 0`, promotes those infallible-overshoot bytes into governed
+    /// Oracle bytes only if `governed_total() <= managed_memory_bytes` (trimming
+    /// the decode depot first if needed), leaving all counters untouched on
+    /// refusal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BifrostResourceError::InvalidPlan`] when Oracle is inactive,
+    /// [`BifrostResourceError::Occupied`] when `headroom > 0` cannot fit inside
+    /// the shared cap, or [`BifrostResourceError::Poisoned`] on ledger
+    /// underflow or overflow.
+    fn try_transfer_query_memory_to_oracle_lease(
+        &self,
+        governed: usize,
+        headroom: usize,
+    ) -> Result<OracleMemoryLease, BifrostResourceError> {
+        let bytes = governed
+            .checked_add(headroom)
+            .ok_or_else(accounting_overflow)?;
+        let metrics = self.memory_metrics();
+        let mut state = self.lock_state()?;
+        let plan = self.plan();
+        if !plan.oracle_enabled {
+            return Err(BifrostResourceError::InvalidPlan {
+                detail: "Oracle resources requested while the role is inactive".to_owned(),
+            });
+        }
+        if headroom > 0 {
+            if state.governed_total() > plan.managed_memory_bytes {
+                let _ = self.release_decode_depot_locked(&mut state);
+            }
+            if state.governed_total() > plan.managed_memory_bytes {
+                return Err(BifrostResourceError::Occupied {
+                    detail: "Oracle memory transfer exceeds the shared Bifrost cap".to_owned(),
+                });
+            }
+            if state.infallible_headroom_bytes < headroom
+                || state.oracle_infallible_headroom_bytes < headroom
+            {
+                return Err(self.poison_locked(&mut state, "query transfer headroom underflow"));
+            }
+        }
+        if state.oracle_query_memory_used_bytes < governed
+            || state.held(MemoryHolder::Oracle) < governed
+        {
+            return Err(self.poison_locked(&mut state, "query transfer governed underflow"));
+        }
+        let next_held = state
+            .held(MemoryHolder::Oracle)
+            .checked_add(headroom)
+            .ok_or_else(accounting_overflow)?;
+        state.oracle_query_memory_used_bytes -= governed;
+        if headroom > 0 {
+            state.infallible_headroom_bytes -= headroom;
+            state.oracle_infallible_headroom_bytes -= headroom;
+            state.held_bytes[MemoryHolder::Oracle as usize] = next_held;
+        }
+        record_oracle_capacity(&state, &plan, self.oracle_class_split(), metrics);
+        metrics.record_oracle_memory_used(state.oracle_memory_used());
+        drop(state);
+        Ok(OracleMemoryLease {
+            bytes,
+            governor: self.clone(),
+            released: false,
+        })
+    }
+
     /// Charges `bytes` to `holder` when the shared cap covers them.
     ///
     /// This is the one fallible admission every governed holder uses: it
@@ -1243,7 +1322,12 @@ impl BifrostResourceGovernor {
         bytes: usize,
     ) -> Result<(), BifrostResourceError> {
         let charged = self.apply_charge_locked(state, holder, bytes);
-        Self::record_charge_outcome_with(self.memory_metrics(), holder, &charged, state.held(holder));
+        Self::record_charge_outcome_with(
+            self.memory_metrics(),
+            holder,
+            &charged,
+            state.held(holder),
+        );
         charged.map(|_| ())
     }
 

@@ -87,13 +87,14 @@ fn sparse_codes_and_decoded_values_fit_the_worker_grant() {
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Verifies that `resolve_str_segment` recognizes an already-decoded
-/// `RetainedFlatDict` BEFORE sparse decompression (`would_full_decompress == false`),
-/// never invokes `take(...).execute::<VarBinViewArray>()`, copies zero bytes
-/// into `scratch.arena`, and reuses cached `FlatDict::entry_hashes()`.
-#[test]
-fn retained_flat_dict_skips_sparse_take_and_reuses_entry_hashes() {
-    let dict_len = 4_096usize;
+/// Builds a cached `FlatDict` fixture with `dict_len` URL-shaped entries.
+fn build_cached_flat_dict_fixture(
+    dict_len: usize,
+) -> (
+    FlatDict,
+    Arc<crate::storage::file_cache::ChargedEntry<FlatDict>>,
+    vortex::array::ArrayRef,
+) {
     let mut offsets = Vec::with_capacity(dict_len + 1);
     let mut bytes = Vec::new();
     offsets.push(0u32);
@@ -123,10 +124,20 @@ fn retained_flat_dict_skips_sparse_take_and_reuses_entry_hashes() {
     else {
         panic!("expected cached FlatDict");
     };
-    let expected_hashes = entry.entry_hashes();
     let retained = RetainedFlatDict::Cached(Arc::clone(&entry));
     let values =
         varbin_array_from_retained_flat_dict(retained, DType::Utf8(Nullability::NonNullable));
+    (flat, entry, values)
+}
+
+/// Verifies that `resolve_str_segment` recognizes an already-decoded
+/// `RetainedFlatDict` BEFORE sparse decompression (`would_full_decompress == false`),
+/// never invokes `take(...).execute::<VarBinViewArray>()`, copies zero bytes
+/// into `scratch.arena`, and reuses cached `FlatDict::entry_hashes()`.
+#[test]
+fn retained_flat_dict_skips_sparse_take_and_reuses_entry_hashes() {
+    let (flat, entry, values) = build_cached_flat_dict_fixture(4_096);
+    let expected_hashes = entry.entry_hashes();
 
     // Sparse segment: 32 rows out of 4,096 dict entries (`len * 4 < values.len()`).
     let codes_vec: Vec<u32> = (0..32u32).map(|r| (r * 97) % 4_096).collect();
@@ -250,6 +261,71 @@ fn resolve_arrow_dict_entry_covers_all_eight_integer_key_types_and_nulls() {
     assert!(super::resolve_arrow_dict_entry(&plain, 0).is_err());
 }
 
+/// Runs one bounded-memory sparse dictionary resolution case and verifies
+/// admission, peak memory tracking, and arena retention invariants.
+fn assert_sparse_peak_case(
+    session: &VortexSession,
+    limit: usize,
+    col: &VortexColumn,
+    selected_long: bool,
+    long: &str,
+) {
+    use crate::oracle::prepared_scalar_tests::PeakTrackingMemoryPool;
+    use vortex::array::memory::{MemorySessionExt as _, RecyclingBufferAllocator};
+
+    let measured = Arc::new(PeakTrackingMemoryPool::new(limit));
+    let pool: Arc<dyn MemoryPool> = measured.clone();
+    let shared = SharedBorrowedDictRegistry::new(&pool, false);
+    let mut cache = DictValuesCache::new(&pool);
+    let allocator = RecyclingBufferAllocator::new(0);
+    let mut ctx = session
+        .fork()
+        .with_allocator(allocator.as_allocator_ref())
+        .create_execution_ctx();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let mut arena = StrArena::default();
+    let mut local = Vec::new();
+    let mut scratch = WorkerScratch {
+        dict_cache: &mut cache,
+        shared_dicts: &shared,
+        shared_eval: None,
+        local_dicts: &mut local,
+        arena: &mut arena,
+        hasher: &hasher,
+        ctx: &mut ctx,
+    };
+    let mut out = Vec::new();
+    let result = resolve_str_segment(col, 3, &mut scratch, &mut out);
+    if !selected_long {
+        result.expect("the unselected outlier must not consume the grant");
+        assert!(arena.as_slice().is_empty());
+        assert!(allocator.stats().requested_bytes < 4096);
+        assert_eq!(out[0].1, hash_opt_bytes(&hasher, Some(b"short")));
+        assert!(out[1].0.is_null());
+    } else if limit < 2 * long.len() {
+        assert!(matches!(
+            result,
+            Err(datafusion::error::DataFusionError::ResourcesExhausted(_))
+        ));
+        assert!(out.is_empty());
+        assert_eq!(arena.allocated_bytes(), 0);
+        assert!(
+            allocator.stats().requested_bytes < 4096,
+            "decoded before admission: {:?}",
+            allocator.stats()
+        );
+    } else {
+        result.expect("sufficient grant");
+        assert_eq!(arena.as_slice(), long.as_bytes());
+        assert!(out[1].0.is_null());
+        assert_eq!(out[0].1, out[2].1);
+        assert!(measured.peak_reserved() >= 2 * long.len());
+        assert_eq!(pool.reserved(), arena.allocated_bytes());
+    }
+    drop(arena);
+    assert_eq!(pool.reserved(), 0);
+}
+
 /// A selected outlier must be refused before the decoder asks for its payload.
 /// A larger grant must retain the arena charge after transient buffers drop.
 ///
@@ -259,10 +335,8 @@ fn resolve_arrow_dict_entry_covers_all_eight_integer_key_types_and_nulls() {
 /// null, copies duplicate codes, or releases the worker charge prematurely.
 #[test]
 fn byte_governed_morsel_limit_and_dict_eval_contract_sparse_peak() {
-    use crate::oracle::prepared_scalar_tests::PeakTrackingMemoryPool;
     use vortex::array::IntoArray as _;
     use vortex::array::arrays::VarBinViewArray;
-    use vortex::array::memory::{MemorySessionExt as _, RecyclingBufferAllocator};
     use vortex_onpair::{Config, onpair_compress};
 
     let session = VortexSession::default();
@@ -306,57 +380,7 @@ fn byte_governed_morsel_limit_and_dict_eval_contract_sparse_peak() {
         (96 * 1024, selected(compressed.clone(), 17, 18), true),
         (1024 * 1024, selected(compressed, 17, 18), true),
     ] {
-        let measured = Arc::new(PeakTrackingMemoryPool::new(limit));
-        let pool: Arc<dyn MemoryPool> = measured.clone();
-        let shared = SharedBorrowedDictRegistry::new(&pool, false);
-        let mut cache = DictValuesCache::new(&pool);
-        let allocator = RecyclingBufferAllocator::new(0);
-        let mut ctx = session
-            .fork()
-            .with_allocator(allocator.as_allocator_ref())
-            .create_execution_ctx();
-        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-        let mut arena = StrArena::default();
-        let mut local = Vec::new();
-        let mut scratch = WorkerScratch {
-            dict_cache: &mut cache,
-            shared_dicts: &shared,
-            shared_eval: None,
-            local_dicts: &mut local,
-            arena: &mut arena,
-            hasher: &hasher,
-            ctx: &mut ctx,
-        };
-        let mut out = Vec::new();
-        let result = resolve_str_segment(&col, 3, &mut scratch, &mut out);
-        if !selected_long {
-            result.expect("the unselected outlier must not consume the grant");
-            assert!(arena.as_slice().is_empty());
-            assert!(allocator.stats().requested_bytes < 4096);
-            assert_eq!(out[0].1, hash_opt_bytes(&hasher, Some(b"short")));
-            assert!(out[1].0.is_null());
-        } else if limit < 2 * long.len() {
-            assert!(matches!(
-                result,
-                Err(datafusion::error::DataFusionError::ResourcesExhausted(_))
-            ));
-            assert!(out.is_empty());
-            assert_eq!(arena.allocated_bytes(), 0);
-            assert!(
-                allocator.stats().requested_bytes < 4096,
-                "decoded before admission: {:?}",
-                allocator.stats()
-            );
-        } else {
-            result.expect("sufficient grant");
-            assert_eq!(arena.as_slice(), long.as_bytes());
-            assert!(out[1].0.is_null());
-            assert_eq!(out[0].1, out[2].1);
-            assert!(measured.peak_reserved() >= 2 * long.len());
-            assert_eq!(pool.reserved(), arena.allocated_bytes());
-        }
-        drop(arena);
-        assert_eq!(pool.reserved(), 0);
+        assert_sparse_peak_case(&session, limit, &col, selected_long, &long);
     }
 }
 

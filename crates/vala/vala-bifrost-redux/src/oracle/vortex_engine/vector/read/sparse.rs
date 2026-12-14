@@ -99,50 +99,7 @@ pub(super) fn resolve_sparse_str_dict_segment(
         )));
     }
 
-    let mut capacity = len.min(values.len());
-    while capacity > 0 {
-        let bytes = estimate_flat_tag_table_bytes(capacity)
-            .saturating_add(capacity.saturating_mul(size_of::<u32>()));
-        if temp_res.try_grow(bytes).is_ok() {
-            break;
-        }
-        capacity /= 2;
-    }
-    let mut unique_codes = Vec::with_capacity(capacity);
-    let mut table = FlatTagTable::<u32>::with_capacity(capacity);
-    let hash = |code| mix_u64(u64::from(code));
-    for code in &mut row_to_unique {
-        if *code == COMPACT_NULL_ID {
-            continue;
-        }
-        let h = hash(*code);
-        if let Some(&id) = table.find(h, |&id| unique_codes[id as usize] == *code) {
-            *code = id;
-            continue;
-        }
-        let growth = flat_tag_table_next_growth_peak(&table);
-        let old = table.allocation_size();
-        let code_growth = vec_growth_bytes_for(&unique_codes, 1);
-        let replaced = if code_growth == 0 {
-            0
-        } else {
-            unique_codes.capacity() * size_of::<u32>()
-        };
-        let extra = growth.saturating_add(code_growth).saturating_add(replaced);
-        if extra > 0 {
-            temp_res.try_grow(extra)?;
-        }
-        let id = u32::try_from(unique_codes.len()).expect("unique codes fit in u32");
-        unique_codes.push(*code);
-        table.insert_unique(h, id, |&id| hash(unique_codes[id as usize]));
-        if extra > 0 {
-            temp_res.shrink(replaced + if growth > 0 { old } else { 0 });
-        }
-        *code = id;
-    }
-    let table_bytes = table.allocation_size();
-    drop(table);
-    temp_res.shrink(table_bytes);
+    let unique_codes = deduplicate_sparse_codes(&mut row_to_unique, values.len(), &temp_res)?;
 
     if unique_codes.is_empty() {
         out.resize(len, (GermanStr::NULL, null_h));
@@ -182,6 +139,69 @@ pub(super) fn resolve_sparse_str_dict_segment(
         }
     }
     Ok(())
+}
+
+/// Deduplicates physical dictionary codes in `row_to_unique` in place,
+/// rewriting each non-null entry to its index in the returned `unique_codes`
+/// vector while charging temporary hash-table memory to `temp_res`.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if growing `temp_res` exceeds the pool budget.
+///
+/// # Panics
+///
+/// Panics if the number of distinct codes exceeds `u32::MAX`.
+fn deduplicate_sparse_codes(
+    row_to_unique: &mut [u32],
+    values_len: usize,
+    temp_res: &MemoryReservation,
+) -> DataFusionResult<Vec<u32>> {
+    let mut capacity = row_to_unique.len().min(values_len);
+    while capacity > 0 {
+        let bytes = estimate_flat_tag_table_bytes(capacity)
+            .saturating_add(capacity.saturating_mul(size_of::<u32>()));
+        if temp_res.try_grow(bytes).is_ok() {
+            break;
+        }
+        capacity /= 2;
+    }
+    let mut unique_codes = Vec::with_capacity(capacity);
+    let mut table = FlatTagTable::<u32>::with_capacity(capacity);
+    let hash = |code| mix_u64(u64::from(code));
+    for code in row_to_unique {
+        if *code == COMPACT_NULL_ID {
+            continue;
+        }
+        let h = hash(*code);
+        if let Some(&id) = table.find(h, |&id| unique_codes[id as usize] == *code) {
+            *code = id;
+            continue;
+        }
+        let growth = flat_tag_table_next_growth_peak(&table);
+        let old = table.allocation_size();
+        let code_growth = vec_growth_bytes_for(&unique_codes, 1);
+        let replaced = if code_growth == 0 {
+            0
+        } else {
+            unique_codes.capacity() * size_of::<u32>()
+        };
+        let extra = growth.saturating_add(code_growth).saturating_add(replaced);
+        if extra > 0 {
+            temp_res.try_grow(extra)?;
+        }
+        let id = u32::try_from(unique_codes.len()).expect("unique codes fit in u32");
+        unique_codes.push(*code);
+        table.insert_unique(h, id, |&id| hash(unique_codes[id as usize]));
+        if extra > 0 {
+            temp_res.shrink(replaced + if growth > 0 { old } else { 0 });
+        }
+        *code = id;
+    }
+    let table_bytes = table.allocation_size();
+    drop(table);
+    temp_res.shrink(table_bytes);
+    Ok(unique_codes)
 }
 
 /// Reserves a fixed-width metadata child before a codec materializes it.

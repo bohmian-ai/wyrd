@@ -20,7 +20,7 @@ use crate::oracle::memory::{
 
 use super::super::agg_state::{AccSlot, AccWordLayout, AggKind};
 #[cfg(test)]
-use super::super::agg_state::{InlineFastPlan, InlinePayloadSpec, TypedScatterCol};
+use super::super::agg_state::{InlinePayloadSpec, TypedScatterCol};
 use super::super::german_str::{StrStore, table_hash};
 use super::super::key_layout::GroupKey;
 use super::super::memory::TrackedReservation;
@@ -276,6 +276,68 @@ impl FixedMergeOp {
         }
     }
 
+    /// Updates a `MIN`/`MAX` word pair in `gw` from `col` at `row`.
+    #[inline]
+    fn update_scattered_minmax(self, gw: &mut [u64], col: Option<&TypedScatterCol>, row: usize) {
+        match self {
+            Self::MinI64 { off, .. } => {
+                if let Some(c) = col
+                    && let Some(v) = c.get_i64(row)
+                    && (gw[off + 1] == 0 || v < gw[off].cast_signed())
+                {
+                    gw[off] = v.cast_unsigned();
+                    gw[off + 1] = 1;
+                }
+            }
+            Self::MaxI64 { off, .. } => {
+                if let Some(c) = col
+                    && let Some(v) = c.get_i64(row)
+                    && (gw[off + 1] == 0 || v > gw[off].cast_signed())
+                {
+                    gw[off] = v.cast_unsigned();
+                    gw[off + 1] = 1;
+                }
+            }
+            Self::MinU64 { off, .. } => {
+                if let Some(c) = col
+                    && let Some(v) = c.get_u64(row)
+                    && (gw[off + 1] == 0 || v < gw[off])
+                {
+                    gw[off] = v;
+                    gw[off + 1] = 1;
+                }
+            }
+            Self::MaxU64 { off, .. } => {
+                if let Some(c) = col
+                    && let Some(v) = c.get_u64(row)
+                    && (gw[off + 1] == 0 || v > gw[off])
+                {
+                    gw[off] = v;
+                    gw[off + 1] = 1;
+                }
+            }
+            Self::MinF64 { off, .. } => {
+                if let Some(c) = col
+                    && let Some(v) = c.get_f64(row)
+                    && (gw[off + 1] == 0 || v.total_cmp(&f64::from_bits(gw[off])).is_lt())
+                {
+                    gw[off] = v.to_bits();
+                    gw[off + 1] = 1;
+                }
+            }
+            Self::MaxF64 { off, .. } => {
+                if let Some(c) = col
+                    && let Some(v) = c.get_f64(row)
+                    && (gw[off + 1] == 0 || v.total_cmp(&f64::from_bits(gw[off])).is_gt())
+                {
+                    gw[off] = v.to_bits();
+                    gw[off + 1] = 1;
+                }
+            }
+            _ => unreachable!("non-minmax op routed to update_scattered_minmax"),
+        }
+    }
+
     /// Updates `gw` at `self`'s compiled word offset directly from a bound
     /// scattered column `col` at `(row, run_len)`.
     ///
@@ -347,60 +409,12 @@ impl FixedMergeOp {
                     gw[off + 1] = gw[off + 1].wrapping_add(rl);
                 }
             }
-            Self::MinI64 { off, .. } => {
-                if let Some(c) = col
-                    && let Some(v) = c.get_i64(row)
-                    && (gw[off + 1] == 0 || v < gw[off].cast_signed())
-                {
-                    gw[off] = v.cast_unsigned();
-                    gw[off + 1] = 1;
-                }
-            }
-            Self::MaxI64 { off, .. } => {
-                if let Some(c) = col
-                    && let Some(v) = c.get_i64(row)
-                    && (gw[off + 1] == 0 || v > gw[off].cast_signed())
-                {
-                    gw[off] = v.cast_unsigned();
-                    gw[off + 1] = 1;
-                }
-            }
-            Self::MinU64 { off, .. } => {
-                if let Some(c) = col
-                    && let Some(v) = c.get_u64(row)
-                    && (gw[off + 1] == 0 || v < gw[off])
-                {
-                    gw[off] = v;
-                    gw[off + 1] = 1;
-                }
-            }
-            Self::MaxU64 { off, .. } => {
-                if let Some(c) = col
-                    && let Some(v) = c.get_u64(row)
-                    && (gw[off + 1] == 0 || v > gw[off])
-                {
-                    gw[off] = v;
-                    gw[off + 1] = 1;
-                }
-            }
-            Self::MinF64 { off, .. } => {
-                if let Some(c) = col
-                    && let Some(v) = c.get_f64(row)
-                    && (gw[off + 1] == 0 || v.total_cmp(&f64::from_bits(gw[off])).is_lt())
-                {
-                    gw[off] = v.to_bits();
-                    gw[off + 1] = 1;
-                }
-            }
-            Self::MaxF64 { off, .. } => {
-                if let Some(c) = col
-                    && let Some(v) = c.get_f64(row)
-                    && (gw[off + 1] == 0 || v.total_cmp(&f64::from_bits(gw[off])).is_gt())
-                {
-                    gw[off] = v.to_bits();
-                    gw[off + 1] = 1;
-                }
-            }
+            Self::MinI64 { .. }
+            | Self::MaxI64 { .. }
+            | Self::MinU64 { .. }
+            | Self::MaxU64 { .. }
+            | Self::MinF64 { .. }
+            | Self::MaxF64 { .. } => self.update_scattered_minmax(gw, col, row),
         }
     }
 }
@@ -1025,115 +1039,27 @@ impl<K: GroupKey> MergeTable<K> {
     ) -> DataFusionResult<()> {
         let (keys, hashes) = keys_and_hashes;
         let stride = self.word_layout.stride;
-        match inline.fast_plan {
-            InlineFastPlan::CountStarSumI64Avg {
-                count_off,
-                sum_off,
-                sum_shift,
-                sum_kind,
-                avg_sum_off,
-                avg_shift,
-                avg_kind,
-            } => self.probe_and_update_stream(
-                (keys, hashes, inline.key_mask),
-                ctx,
-                tracked,
-                base_bytes,
-                prev_alloc,
-                |acc_words, _, slot, i| {
-                    let gw = &mut acc_words[slot * stride..(slot + 1) * stride];
-                    let raw = keys[i].as_u128_raw();
-                    gw[count_off] = gw[count_off].wrapping_add(1);
-                    let sv = sum_kind.extract_i64(raw, sum_shift);
-                    gw[sum_off] = gw[sum_off].cast_signed().wrapping_add(sv).cast_unsigned();
-                    gw[sum_off + 1] = 1;
-                    let av = avg_kind.extract_f64(raw, avg_shift);
-                    gw[avg_sum_off] = (f64::from_bits(gw[avg_sum_off]) + av).to_bits();
-                },
-            ),
-            InlineFastPlan::CountStarSumI64 {
-                count_off,
-                sum_off,
-                sum_shift,
-                sum_kind,
-            } => self.probe_and_update_stream(
-                (keys, hashes, inline.key_mask),
-                ctx,
-                tracked,
-                base_bytes,
-                prev_alloc,
-                |acc_words, _, slot, i| {
-                    let gw = &mut acc_words[slot * stride..(slot + 1) * stride];
-                    let raw = keys[i].as_u128_raw();
-                    gw[count_off] = gw[count_off].wrapping_add(1);
-                    let sv = sum_kind.extract_i64(raw, sum_shift);
-                    gw[sum_off] = gw[sum_off].cast_signed().wrapping_add(sv).cast_unsigned();
-                    gw[sum_off + 1] = 1;
-                },
-            ),
-            InlineFastPlan::CountStarAvg {
-                count_off,
-                avg_sum_off,
-                avg_shift,
-                avg_kind,
-            } => self.probe_and_update_stream(
-                (keys, hashes, inline.key_mask),
-                ctx,
-                tracked,
-                base_bytes,
-                prev_alloc,
-                |acc_words, _, slot, i| {
-                    let gw = &mut acc_words[slot * stride..(slot + 1) * stride];
-                    let raw = keys[i].as_u128_raw();
-                    gw[count_off] = gw[count_off].wrapping_add(1);
-                    let av = avg_kind.extract_f64(raw, avg_shift);
-                    gw[avg_sum_off] = (f64::from_bits(gw[avg_sum_off]) + av).to_bits();
-                },
-            ),
-            InlineFastPlan::SumI64Only {
-                sum_off,
-                sum_shift,
-                sum_kind,
-            } => self.probe_and_update_stream(
-                (keys, hashes, inline.key_mask),
-                ctx,
-                tracked,
-                base_bytes,
-                prev_alloc,
-                |acc_words, _, slot, i| {
-                    let gw = &mut acc_words[slot * stride..(slot + 1) * stride];
-                    let raw = keys[i].as_u128_raw();
-                    let sv = sum_kind.extract_i64(raw, sum_shift);
-                    gw[sum_off] = gw[sum_off].cast_signed().wrapping_add(sv).cast_unsigned();
-                    gw[sum_off + 1] = 1;
-                },
-            ),
-            InlineFastPlan::Generic => {
-                let aggs = ctx.aggs;
-                let agg_to_col = &ctx.scatter_spec.agg_to_col;
-                let num_aggs = aggs.len();
-                self.probe_and_update_stream(
-                    (keys, hashes, inline.key_mask),
-                    ctx,
-                    tracked,
-                    base_bytes,
-                    prev_alloc,
-                    |acc_words, word_layout, slot, i| {
-                        if num_aggs > 0 {
-                            let gw = &mut acc_words[slot * stride..(slot + 1) * stride];
-                            let raw = keys[i].as_u128_raw();
-                            inline.update_group_words_generic(
-                                gw,
-                                raw,
-                                aggs,
-                                agg_to_col,
-                                word_layout,
-                            );
-                        }
-                    },
-                )
-            }
-        }
+        let aggs = ctx.aggs;
+        let agg_to_col = &ctx.scatter_spec.agg_to_col;
+        self.probe_and_update_stream(
+            (keys, hashes, inline.key_mask),
+            ctx,
+            tracked,
+            base_bytes,
+            prev_alloc,
+            |acc_words, word_layout, slot, i| {
+                let gw = &mut acc_words[slot * stride..(slot + 1) * stride];
+                super::apply_inline_payload_words(
+                    gw,
+                    keys[i].as_u128_raw(),
+                    1,
+                    inline,
+                    aggs,
+                    agg_to_col,
+                    word_layout,
+                );
+            },
+        )
     }
 
     /// Merges one borrowed [`ScatteredSlice`] into `self` using inline-payload
@@ -1443,6 +1369,51 @@ mod tests {
         }
     }
 
+    /// Verifies `try_reserve_initial` pre-sizing under tight and sufficient pools.
+    ///
+    /// # Panics
+    ///
+    /// Panics if pre-sizing rehashes within initial capacity or leaks memory.
+    fn assert_try_reserve_initial_hash_skip(
+        aggs: &[AggKind],
+        store: &StrStore<'_>,
+        hasher: &LocalByteHasher,
+        pool: &Arc<dyn MemoryPool>,
+    ) {
+        let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
+        let mut tiny_res = TrackedReservation::new("merge_table_init_tight", &tiny_pool);
+        let mut tight_table = MergeTable::<u128>::new(aggs);
+        assert!(!tight_table.try_reserve_initial(4096, aggs, &mut tiny_res, 0));
+        assert_eq!(tight_table.table.allocation_size(), 0);
+        assert_eq!(tight_table.hashes.capacity(), 0);
+        drop(tight_table);
+        drop(tiny_res);
+        assert_eq!(tiny_pool.reserved(), 0);
+
+        let mut ok_res = TrackedReservation::new("merge_table_init_ok", pool);
+        let mut pre_table = MergeTable::<u128>::new(aggs);
+        assert!(pre_table.try_reserve_initial(256, aggs, &mut ok_res, 0));
+        assert_eq!(pre_table.hashes.capacity(), 0);
+        assert!(pre_table.fast_insert_limit >= 256);
+        let alloc_before = pre_table.table.allocation_size();
+        for k in 0_u128..256 {
+            let h = k.hash_key(store, hasher);
+            let (_, inserted) = pre_table
+                .try_probe_or_insert(k, h, aggs, store, hasher, (&mut ok_res, 0))
+                .expect("pre-sized insert");
+            assert!(inserted);
+        }
+        assert_eq!(pre_table.hashes.capacity(), 0);
+        assert_eq!(
+            pre_table.table.allocation_size(),
+            alloc_before,
+            "pre-sized table must not rehash within initial capacity"
+        );
+        drop(pre_table);
+        drop(ok_res);
+        assert_eq!(pool.reserved(), 0);
+    }
+
     /// Verifies that [`MergeTable<u128>`] (`CHEAP_REHASH == true`) keeps
     /// `hashes.capacity() == 0` across growth/rehash and `try_reserve_initial`,
     /// while non-cheap keys (`CHEAP_REHASH == false`) still populate and reuse
@@ -1518,40 +1489,6 @@ mod tests {
         drop(nc_tracked);
         assert_eq!(pool.reserved(), 0);
 
-        // 3. `try_reserve_initial` pre-sizes cleanly when budget allows (keeping
-        //    `hashes.capacity() == 0` for `u128`) and falls back gracefully
-        //    without mutating state under a tight pool.
-        let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
-        let mut tiny_res = TrackedReservation::new("merge_table_init_tight", &tiny_pool);
-        let mut tight_table = MergeTable::<u128>::new(&aggs);
-        assert!(!tight_table.try_reserve_initial(4096, &aggs, &mut tiny_res, 0));
-        assert_eq!(tight_table.table.allocation_size(), 0);
-        assert_eq!(tight_table.hashes.capacity(), 0);
-        drop(tight_table);
-        drop(tiny_res);
-        assert_eq!(tiny_pool.reserved(), 0);
-
-        let mut ok_res = TrackedReservation::new("merge_table_init_ok", &pool);
-        let mut pre_table = MergeTable::<u128>::new(&aggs);
-        assert!(pre_table.try_reserve_initial(256, &aggs, &mut ok_res, 0));
-        assert_eq!(pre_table.hashes.capacity(), 0);
-        assert!(pre_table.fast_insert_limit >= 256);
-        let alloc_before = pre_table.table.allocation_size();
-        for k in 0_u128..256 {
-            let h = k.hash_key(&store, &hasher);
-            let (_, inserted) = pre_table
-                .try_probe_or_insert(k, h, &aggs, &store, &hasher, (&mut ok_res, 0))
-                .expect("pre-sized insert");
-            assert!(inserted);
-        }
-        assert_eq!(pre_table.hashes.capacity(), 0);
-        assert_eq!(
-            pre_table.table.allocation_size(),
-            alloc_before,
-            "pre-sized table must not rehash within initial capacity"
-        );
-        drop(pre_table);
-        drop(ok_res);
-        assert_eq!(pool.reserved(), 0);
+        assert_try_reserve_initial_hash_skip(&aggs, &store, &hasher, &pool);
     }
 }

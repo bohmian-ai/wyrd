@@ -350,30 +350,56 @@ impl TrackedReservation {
 }
 
 /// Computes the exact heap byte allocation of DataFusion's
-/// `FlatTagTable<u32>::with_capacity(expected_groups)`:
-/// `5 * expected_groups.saturating_mul(4).div_ceil(3).max(16).next_power_of_two() + 16`,
-/// or `0` when `expected_groups == 0`.
+/// `FlatTagTable<u32>::with_capacity(expected_groups)` using checked
+/// arithmetic, returning `None` if intermediate scaling, bucket rounding, or
+/// total byte calculation overflows `usize`.
+///
+/// Formula for representable nonzero `expected_groups`:
+/// - `scaled = ceil(4 * expected_groups / 3)`
+/// - `buckets = next_power_of_two(max(16, scaled))`
+/// - `bytes = 5 * buckets + 16`
+///
+/// Returns `Some(0)` when `expected_groups == 0`.
 #[inline]
 #[must_use]
-pub(crate) const fn estimate_flat_tag_table_bytes(expected_groups: usize) -> usize {
+pub(crate) const fn try_estimate_flat_tag_table_bytes(expected_groups: usize) -> Option<usize> {
     const GROUP_WIDTH: usize = 16;
     const BYTES_PER_SLOT: usize = size_of::<u8>() + size_of::<u32>();
     if expected_groups == 0 {
-        return 0;
+        return Some(0);
     }
-    let scaled = expected_groups.saturating_mul(4).div_ceil(3);
+    let Some(quad) = expected_groups.checked_mul(4) else {
+        return None;
+    };
+    let scaled = quad.div_ceil(3);
     let min_buckets = if scaled < GROUP_WIDTH {
         GROUP_WIDTH
     } else {
         scaled
     };
-    let buckets = match min_buckets.checked_next_power_of_two() {
-        Some(b) => b,
-        None => usize::MAX / BYTES_PER_SLOT,
+    let Some(buckets) = min_buckets.checked_next_power_of_two() else {
+        return None;
     };
-    buckets
-        .saturating_mul(BYTES_PER_SLOT)
-        .saturating_add(GROUP_WIDTH)
+    let Some(slot_bytes) = buckets.checked_mul(BYTES_PER_SLOT) else {
+        return None;
+    };
+    slot_bytes.checked_add(GROUP_WIDTH)
+}
+
+/// Computes the exact heap byte allocation of DataFusion's
+/// `FlatTagTable<u32>::with_capacity(expected_groups)`:
+/// `5 * next_power_of_two(max(16, ceil(4 * expected_groups / 3))) + 16`,
+/// or `0` when `expected_groups == 0`.
+///
+/// Saturates to `usize::MAX` on overflow so memory-pool admission safely
+/// refuses unrepresentable sizes.
+#[inline]
+#[must_use]
+pub(crate) const fn estimate_flat_tag_table_bytes(expected_groups: usize) -> usize {
+    match try_estimate_flat_tag_table_bytes(expected_groups) {
+        Some(bytes) => bytes,
+        None => usize::MAX,
+    }
 }
 
 /// Computes the peak additional heap bytes [`FlatTagTable<u32>`] will allocate
@@ -1217,7 +1243,7 @@ impl ParkedAlignedBuf {
 
     /// Returns the carrier's element size in bytes.
     #[inline]
-    const fn elem_size(&self) -> usize {
+    pub(super) const fn elem_size(&self) -> usize {
         match self {
             Self::U8(_) => 1,
             Self::U16(_) => 2,

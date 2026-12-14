@@ -49,7 +49,7 @@ use vortex::layout::layouts::dict::Dict as DictLayoutTag;
 use vortex::layout::layouts::struct_::Struct as StructLayoutTag;
 use vortex::layout::layouts::zoned::Zoned as ZonedLayoutTag;
 use vortex::layout::segments::{SegmentCache, SegmentFuture, SegmentId, SegmentSource};
-use vortex::session::VortexSession;
+use vortex::session::{SessionExt as _, VortexSession};
 use vortex_datafusion::reader::VortexReaderFactory;
 use vortex_datafusion::{
     CachedVortexMetadata, VortexPhysicalCodec, VortexSource, VortexTableOptions,
@@ -438,14 +438,40 @@ pub(crate) fn try_resolve_front_coded_fingerprints(
         })
 }
 
+/// Looks up a previously validated [`CachedOpenedVortexFile`] for `file`
+/// scoped to `session`'s owning tenant, store, and [`FileMetadataCache`].
+///
+/// Performs zero object-store IO and zero heap allocations on warm hits.
+#[must_use]
+pub(crate) fn lookup_cached_opened_vortex_file(
+    session: &VortexSession,
+    fallback_store: &Arc<dyn ObjectStore>,
+    file: &PartitionedFile,
+) -> Option<Arc<CachedOpenedVortexFile>> {
+    use vortex::session::SessionExt as _;
+
+    let lifecycle = session.get_opt::<VortexScanLifecycleSession>()?;
+    let meta_cache = lifecycle.metadata_cache.as_ref()?.upgrade()?;
+    let store = session
+        .get_opt::<VortexStoreSession>()
+        .map_or_else(|| Arc::clone(fallback_store), |var| Arc::clone(&var.0));
+    opened_vortex_file_cache().get_validated(
+        &meta_cache,
+        &store,
+        &file.object_meta,
+        lifecycle.tenant,
+    )
+}
+
 /// Opens a [`vortex::file::VortexFile`] using the warehouse [`ObjectStore`]
 /// bound onto `session` via [`VortexStoreSession`] when present, falling back
 /// to `fallback_store` for plain listing-table [`VortexSource`]s.
 ///
-/// This is the single canonical opener for every fused metadata/footer/zoned-stats
-/// caller in `oracle/`, ensuring tenant-scoped warehouse paths always resolve
+/// This is the single canonical lightweight opener for fused footer/zoned-stats
+/// callers in `oracle/`, ensuring tenant-scoped warehouse paths always resolve
 /// against the same prefixed store as [`TenantVortexReaderFactory`] rather than
-/// DataFusion's unprefixed `LocalFileSystem`.
+/// DataFusion's unprefixed `LocalFileSystem`, without eagerly loading user
+/// metadata segments outside the tail read.
 ///
 /// # Errors
 ///
@@ -468,8 +494,35 @@ pub(crate) async fn open_session_vortex_file(
         .map_err(|e| DataFusionError::External(Box::new(e)))
 }
 
-/// Opens a Vortex file's [`Footer`](vortex::file::Footer) via
-/// [`open_session_vortex_file`].
+/// Opens a [`vortex::file::VortexFile`] with user-defined metadata segments
+/// eagerly loaded via `.include_metadata()`, strictly for callers that consume
+/// file metadata or seal segments directly.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] if opening or decoding the Vortex
+/// file or its metadata segments fails.
+#[cfg(test)]
+pub(crate) async fn open_session_vortex_file_with_metadata(
+    session: &VortexSession,
+    fallback_store: &Arc<dyn ObjectStore>,
+    file: &PartitionedFile,
+) -> DataFusionResult<vortex::file::VortexFile> {
+    use vortex::session::SessionExt as _;
+    let store = session
+        .get_opt::<VortexStoreSession>()
+        .map_or_else(|| Arc::clone(fallback_store), |var| Arc::clone(&var.0));
+    session
+        .open_options()
+        .include_metadata()
+        .with_file_size(file.object_meta.size)
+        .open_object_store(&store, file.object_meta.location.clone())
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))
+}
+
+/// Opens a Vortex file's [`Footer`](vortex::file::Footer) via lightweight
+/// [`open_session_vortex_file`] without fetching out-of-tail metadata segments.
 ///
 /// # Errors
 ///
@@ -496,6 +549,17 @@ pub(super) fn bind_source_attempt_context(
     if let Some(session_var) = source.vortex_session().get_opt::<VortexAttemptSession>() {
         session_var.0.bind(cancel, memory_pool);
     }
+}
+
+/// Returns the attempt [`CancellationToken`] currently bound on `source`'s
+/// [`VortexAttemptSession`], when present.
+pub(super) fn source_attempt_cancel(source: &VortexSource) -> Option<CancellationToken> {
+    use vortex::session::SessionExt as _;
+
+    source
+        .vortex_session()
+        .get_opt::<VortexAttemptSession>()
+        .map(|session_var| session_var.0.cancellation_token())
 }
 
 /// Walks `plan` top-down and binds `cancel` (when `Some`) and `memory_pool`
@@ -802,6 +866,71 @@ pub(super) fn attach_decode_buffer_depot(
     session.with_allocator(alloc_ref).with_some(session_var)
 }
 
+/// Returns the [`ScanLifecycleCounters`] bound to `source` via
+/// [`tenant_reads`], if present.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn scan_lifecycle_counters(source: &VortexSource) -> Option<Arc<ScanLifecycleCounters>> {
+    source
+        .vortex_session()
+        .get_opt::<VortexScanLifecycleSession>()
+        .map(|session| Arc::clone(&session.counters))
+}
+
+/// Attaches immutable-file segment unwrap and front-coded dictionary caches to
+/// `session` for scans reading warehouse objects.
+fn attach_immutable_file_caches(
+    session: VortexSession,
+    file_cache: Arc<ImmutableFileCache>,
+    attempt: Arc<VortexAttemptContext>,
+    dict_slices: Arc<RwLock<HashMap<DictSliceSegmentKey, DictSliceCoords>>>,
+    metadata_resources: Option<OracleMetadataResources>,
+) -> VortexSession {
+    let fc_cache = Arc::new(
+        FrontCodedDictCache::new(Arc::clone(&file_cache), Arc::clone(&attempt), dict_slices)
+            .with_metadata_resources(metadata_resources),
+    );
+    session
+        .with_some(vortex::layout::layouts::flat::SegmentUnwrapSession::new(
+            Arc::new(ImmutableSegmentUnwrapCache {
+                immutable_file_cache: file_cache,
+                attempt,
+            }),
+        ))
+        .with_some(VortexFrontCodedCacheSession(Arc::clone(&fc_cache)))
+        .with_some(vortex::layout::layouts::dict::FrontCodedDictSession::new(
+            fc_cache,
+        ))
+}
+
+/// Builds the forked scan [`VortexSession`] for `tenant` over `store`,
+/// attaching the attempt context, lifecycle counters, and decode buffer depot.
+fn build_tenant_vortex_session(
+    store: Arc<dyn ObjectStore>,
+    tenant: DataTenantId,
+    attempt: Arc<VortexAttemptContext>,
+    counters: Arc<ScanLifecycleCounters>,
+    metadata_cache: Option<Weak<FileMetadataCache>>,
+    decode_depot: Option<DecodeBufferDepot>,
+) -> VortexSession {
+    let mut session = oracle_vortex_session()
+        .fork()
+        .with_some(VortexAttemptSession(attempt))
+        .with_some(VortexStoreSession(store))
+        .with_some(VortexScanLifecycleSession {
+            tenant,
+            counters,
+            metadata_cache,
+        })
+        .with_some(crate::oracle::fused::top_k_scan::Phase2AdaptiveLaneSession::new());
+    if let Some(depot) = decode_depot
+        && depot.max_retained_bytes() > 0
+    {
+        session = attach_decode_buffer_depot(session, depot);
+    }
+    session
+}
+
 /// Installs on `source` the reads of `objects` as `tenant`: the tenant-proving
 /// reader factory over the objects' store and byte cache, the footer cache for
 /// warehouse objects, the shared pool-governed decode buffer depot, and the
@@ -850,17 +979,19 @@ fn tenant_reads(
         ),
     };
     let attempt = VortexAttemptContext::new();
+    let counters = ScanLifecycleCounters::new();
     let dict_slices = Arc::new(RwLock::new(HashMap::new()));
-    let store_for_session = Arc::clone(&store);
-    let decoded_onpair_for_session = decoded_onpair_cache.clone();
-    let mut session = oracle_vortex_session()
-        .fork()
-        .with_some(VortexAttemptSession(Arc::clone(&attempt)))
-        .with_some(VortexStoreSession(store_for_session));
-    if let Some(depot) = decode_depot
-        && depot.max_retained_bytes() > 0
-    {
-        session = attach_decode_buffer_depot(session, depot);
+    let store_for_meta = Arc::downgrade(&store);
+    let mut session = build_tenant_vortex_session(
+        Arc::clone(&store),
+        tenant,
+        Arc::clone(&attempt),
+        Arc::clone(&counters),
+        cache.as_ref().map(Arc::downgrade),
+        decode_depot,
+    );
+    if let Some(onpair_cache) = decoded_onpair_cache.clone() {
+        session = session.with_some(VortexDecodedOnPairCacheSession(onpair_cache));
     }
     let factory = TenantVortexReaderFactory {
         store,
@@ -871,28 +1002,18 @@ fn tenant_reads(
         dict_slices: Arc::clone(&dict_slices),
         attempt: Arc::clone(&attempt),
         metadata_resources: metadata_resources.clone(),
+        counters,
         cache_writes,
         tenant,
     };
-    if let Some(onpair_cache) = decoded_onpair_for_session {
-        session = session.with_some(VortexDecodedOnPairCacheSession(onpair_cache));
-    }
     if let Some(file_cache) = immutable_file_cache {
-        let fc_cache = Arc::new(
-            FrontCodedDictCache::new(Arc::clone(&file_cache), Arc::clone(&attempt), dict_slices)
-                .with_metadata_resources(metadata_resources),
+        session = attach_immutable_file_caches(
+            session,
+            file_cache,
+            attempt,
+            dict_slices,
+            metadata_resources,
         );
-        session = session
-            .with_some(vortex::layout::layouts::flat::SegmentUnwrapSession::new(
-                Arc::new(ImmutableSegmentUnwrapCache {
-                    immutable_file_cache: file_cache,
-                    attempt,
-                }),
-            ))
-            .with_some(VortexFrontCodedCacheSession(Arc::clone(&fc_cache)))
-            .with_some(vortex::layout::layouts::dict::FrontCodedDictSession::new(
-                fc_cache,
-            ));
     }
     let source = source
         .with_session(session)
@@ -901,6 +1022,7 @@ fn tenant_reads(
     Arc::new(match cache {
         Some(cache) => source.with_file_metadata_cache(Arc::new(OpenedFileMetadataCache {
             inner: cache,
+            store: Some(store_for_meta),
             tenant,
         })),
         None => source,
@@ -944,6 +1066,31 @@ pub(super) fn try_get_cached_vortex_file(
 /// Opens and validates one warehouse Vortex object for `tenant`, reusing the
 /// process-level bounded [`OpenedVortexFileCache`] across queries.
 ///
+/// Reads and validates `vortex_file`'s tenant seal for `tenant` at `location`.
+///
+/// # Errors
+///
+/// Returns [`BifrostError::QueryTenantInvariant`] in its catalog envelope when
+/// the file does not prove `tenant`, or [`SealRefusal`] when the seal is
+/// invalid.
+fn read_cached_vortex_schema(
+    vortex_file: &VortexFile,
+    tenant: DataTenantId,
+    location: &Path,
+) -> DataFusionResult<arrow::datatypes::Schema> {
+    VortexSeal::read_schema(vortex_file, tenant).map_err(|refusal| match refusal {
+        SealRefusal::Tenant(detail) => {
+            tracing::error!(
+                detail = %detail,
+                path = %location,
+                "cached Vortex object does not prove the authenticated tenant"
+            );
+            super::QueryCatalogError::external(BifrostError::QueryTenantInvariant)
+        }
+        refusal @ SealRefusal::Invalid(_) => DataFusionError::External(Box::new(refusal)),
+    })
+}
+
 /// On a cache hit for `(path, tenant)`, returns the already-validated
 /// `Arc<CachedOpenedVortexFile>` (including its pre-built cache-only sizing
 /// `LayoutReader`) without touching `FileMetadataCache`, re-opening the file,
@@ -973,18 +1120,7 @@ pub(super) async fn open_cached_vortex_file(
     }
     metrics::counter!("bifrost_vortex_file_cache_misses_total").increment(1);
     let vortex_file = cache_footer(store, cache, ranges, path, size).await?;
-    let schema =
-        VortexSeal::read_schema(&vortex_file, tenant).map_err(|refusal| match refusal {
-            SealRefusal::Tenant(detail) => {
-                tracing::error!(
-                    detail = %detail,
-                    path = %meta.location,
-                    "cached Vortex object does not prove the authenticated tenant"
-                );
-                super::QueryCatalogError::external(BifrostError::QueryTenantInvariant)
-            }
-            refusal @ SealRefusal::Invalid(_) => DataFusionError::External(Box::new(refusal)),
-        })?;
+    let schema = read_cached_vortex_schema(&vortex_file, tenant, &meta.location)?;
     let storage_schema = storage_schema(&schema);
     let sizing_file = match ranges {
         Some(ranges) => {
@@ -999,7 +1135,9 @@ pub(super) async fn open_cached_vortex_file(
                     path: Arc::from(path_str),
                 }))
         }
-        None => vortex_file.clone(),
+        None => vortex_file
+            .clone()
+            .with_segment_source(Arc::new(MetadataOnlySegments)),
     };
     let cached_metadata = Arc::new(CachedVortexMetadata::new(&vortex_file));
     let sizing_summary =
@@ -1041,6 +1179,7 @@ pub(super) async fn open_cached_vortex_file(
         sizing_summary,
         dict_slice_coords,
         object_meta: meta,
+        store: Some(Arc::downgrade(store)),
         owner: Arc::downgrade(cache),
         charged_bytes,
         prepared_index: prepared_slot,
@@ -1095,6 +1234,7 @@ pub(super) async fn cache_footer(
         ranges: ranges.cloned(),
         cache_writes: true,
         path_hash,
+        counters: None,
     });
     let mut options = session.open_options().with_file_size(size);
     if let Some(ranges) = ranges {
@@ -1179,33 +1319,58 @@ pub(crate) mod tests {
     include!("vortex_scan/tests/restart_blocks.rs");
     include!("vortex_scan/tests/dictionary_consumers.rs");
 
-    /// Proves that when `prepared_indexes` refuses admission (`capacity <
-    /// estimated`), [`TenantVortexReaderFactory::ensure_prepared_index`] returns
-    /// `Ok(None)` immediately with zero segment reads (never invoking
-    /// [`build_prepared_file_index_from_file`]), and succeeds once capacity is
-    /// restored.
-    #[tokio::test]
-    async fn ensure_prepared_index_refused_performs_zero_segment_reads() {
-        /// Segment source wrapper counting every segment read triggered by
-        /// [`build_prepared_file_index_from_file`].
-        struct CountingSegmentSource {
-            /// Underlying segment source delegated to on each request.
-            inner: Arc<dyn SegmentSource>,
-            /// Total number of segment read requests observed.
-            requests: Arc<std::sync::atomic::AtomicUsize>,
-        }
+    /// Segment source wrapper counting every segment read triggered by
+    /// [`build_prepared_file_index_from_file`].
+    struct CountingSegmentSource {
+        /// Underlying segment source delegated to on each request.
+        inner: Arc<dyn SegmentSource>,
+        /// Total number of segment read requests observed.
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+    }
 
-        impl SegmentSource for CountingSegmentSource {
-            fn request(&self, id: SegmentId) -> SegmentFuture {
-                self.requests
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                self.inner.request(id)
-            }
+    impl SegmentSource for CountingSegmentSource {
+        fn request(&self, id: SegmentId) -> SegmentFuture {
+            self.requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.request(id)
         }
+    }
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let log = Arc::new(ReadLog::default());
-        let warehouse = logged_warehouse(dir.path(), &log);
+    /// Builds a [`TenantVortexReaderFactory`] wired to `storage` for unit tests.
+    fn test_reader_factory_for_storage(
+        storage: &crate::storage::BifrostStorage,
+        decoded_onpair_cache: Option<Arc<DecodedOnPairCache>>,
+    ) -> TenantVortexReaderFactory {
+        TenantVortexReaderFactory {
+            store: Arc::clone(storage.objects()),
+            metadata_cache: storage.metadata_cache().cloned(),
+            ranges: storage.data_cache().cloned(),
+            immutable_file_cache: storage.immutable_file_cache().cloned(),
+            decoded_onpair_cache,
+            dict_slices: Arc::new(RwLock::new(HashMap::new())),
+            attempt: VortexAttemptContext::new(),
+            metadata_resources: storage.metadata_resources().cloned(),
+            counters: ScanLifecycleCounters::new(),
+            cache_writes: true,
+            tenant: *FIXTURE_TENANT,
+        }
+    }
+
+    /// Writes a sealed two-column Vortex file for prepared-index refusal tests
+    /// and returns `(schema, file_len, counting_file, segment_requests)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if building, persisting, or opening the fixture fails.
+    async fn setup_prepared_refusal_fixture(
+        store: &Arc<dyn ObjectStore>,
+        path: &Path,
+    ) -> (
+        SchemaRef,
+        u64,
+        VortexFile,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("label", DataType::Utf8, false),
@@ -1221,19 +1386,10 @@ pub(crate) mod tests {
         )
         .expect("record batch");
         let bytes = write_sealed(&batch, &[], *FIXTURE_TENANT);
-        let path = Path::from("warehouse/prepared-refusal/part-000.vortex");
-        let store = warehouse.storage().objects();
         store
-            .put(&path, PutPayload::from_bytes(Bytes::from(bytes.clone())))
+            .put(path, PutPayload::from_bytes(Bytes::from(bytes.clone())))
             .await
             .expect("put vortex file");
-        let file_len = bytes.len() as u64;
-
-        let file_cache = warehouse
-            .storage()
-            .immutable_file_cache()
-            .expect("immutable_file_cache enabled");
-
         let segment_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let opened = oracle_vortex_session()
             .open_options()
@@ -1247,18 +1403,32 @@ pub(crate) mod tests {
                 inner: opened.segment_source(),
                 requests: Arc::clone(&segment_requests),
             }));
+        (schema, bytes.len() as u64, vortex_file, segment_requests)
+    }
 
+    /// Proves that when `prepared_indexes` refuses admission (`capacity <
+    /// estimated`), [`TenantVortexReaderFactory::ensure_prepared_index`] returns
+    /// `Ok(None)` immediately with zero segment reads (never invoking
+    /// [`build_prepared_file_index_from_file`]), and succeeds once capacity is
+    /// restored.
+    #[tokio::test]
+    async fn ensure_prepared_index_refused_performs_zero_segment_reads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = Arc::new(ReadLog::default());
+        let warehouse = logged_warehouse(dir.path(), &log);
+        let path = Path::from("warehouse/prepared-refusal/part-000.vortex");
+        let store = warehouse.storage().objects();
+        let (schema, file_len, vortex_file, segment_requests) =
+            setup_prepared_refusal_fixture(store, &path).await;
+        let file_cache = warehouse
+            .storage()
+            .immutable_file_cache()
+            .expect("immutable_file_cache enabled");
         let factory = TenantVortexReaderFactory {
-            store: Arc::clone(store),
             metadata_cache: None,
             ranges: None,
-            immutable_file_cache: Some(Arc::clone(file_cache)),
-            decoded_onpair_cache: None,
-            dict_slices: Arc::new(RwLock::new(HashMap::new())),
-            attempt: VortexAttemptContext::new(),
             metadata_resources: None,
-            cache_writes: true,
-            tenant: *FIXTURE_TENANT,
+            ..test_reader_factory_for_storage(warehouse.storage(), None)
         };
 
         // Tighten `prepared_indexes` cap below the file's estimated size so
@@ -1266,9 +1436,10 @@ pub(crate) mod tests {
         file_cache.set_prepared_indexes_cap_for_test(Some(64));
         let reads_before = log.ranges(file_len).len();
         let refusals_before = file_cache.stats()[1].refusals;
+        let object = ObjectIdentity::from_path(path.as_ref(), None);
 
         let refused = factory
-            .ensure_prepared_index(path.as_ref(), &vortex_file, Some(schema.as_ref()))
+            .ensure_prepared_index(object, &vortex_file, Some(schema.as_ref()))
             .await
             .expect("refusal must return Ok(None), not an error");
         assert!(
@@ -1291,7 +1462,7 @@ pub(crate) mod tests {
         );
         let key = PreparedIndexKey {
             tenant_id: *FIXTURE_TENANT,
-            object: ObjectIdentity::from_path(path.as_ref(), None),
+            object,
         };
         assert!(
             file_cache.get_prepared_index(&key).is_none(),
@@ -1301,7 +1472,7 @@ pub(crate) mod tests {
         // Restoring normal budget admits and populates real granule stats.
         file_cache.set_prepared_indexes_cap_for_test(None);
         let admitted = factory
-            .ensure_prepared_index(path.as_ref(), &vortex_file, Some(schema.as_ref()))
+            .ensure_prepared_index(object, &vortex_file, Some(schema.as_ref()))
             .await
             .expect("admitted ensure_prepared_index succeeds")
             .expect("index must be cached once capacity is restored");
@@ -1372,28 +1543,15 @@ pub(crate) mod tests {
             .await
             .expect("open vortex file");
 
-        let meta_cache = storage.metadata_cache().cloned();
-        let factory = TenantVortexReaderFactory {
-            store: Arc::clone(&store),
-            metadata_cache: meta_cache.clone(),
-            ranges: storage.data_cache().cloned(),
-            immutable_file_cache: storage.immutable_file_cache().cloned(),
-            decoded_onpair_cache: Some(Arc::clone(&onpair_cache)),
-            dict_slices: Arc::new(RwLock::new(HashMap::new())),
-            attempt: VortexAttemptContext::new(),
-            metadata_resources: storage.metadata_resources().cloned(),
-            cache_writes: true,
-            tenant: *FIXTURE_TENANT,
-        };
-
         // Cold validate_file populates OpenedVortexFileCache + dict_slice_coords.
+        let factory = test_reader_factory_for_storage(storage, Some(Arc::clone(&onpair_cache)));
         let _ = factory
             .validate_file(&pf, &vortex_file, false)
             .await
             .expect("cold validate_file");
         let cached = opened_vortex_file_cache()
             .get(
-                meta_cache.as_ref().expect("metadata cache"),
+                storage.metadata_cache().expect("metadata cache"),
                 &path,
                 *FIXTURE_TENANT,
                 size,
@@ -1404,18 +1562,8 @@ pub(crate) mod tests {
         // eviction) must NOT re-walk `collect_dict_slice_coords` yet must
         // re-register every cached coordinate into the fresh cache.
         let fresh_onpair = Arc::new(DecodedOnPairCache::new(4 << 20, None));
-        let warm_factory = TenantVortexReaderFactory {
-            store: Arc::clone(&store),
-            metadata_cache: meta_cache,
-            ranges: storage.data_cache().cloned(),
-            immutable_file_cache: storage.immutable_file_cache().cloned(),
-            decoded_onpair_cache: Some(Arc::clone(&fresh_onpair)),
-            dict_slices: Arc::new(RwLock::new(HashMap::new())),
-            attempt: VortexAttemptContext::new(),
-            metadata_resources: storage.metadata_resources().cloned(),
-            cache_writes: true,
-            tenant: *FIXTURE_TENANT,
-        };
+        let warm_factory =
+            test_reader_factory_for_storage(storage, Some(Arc::clone(&fresh_onpair)));
 
         let calls_before =
             COLLECT_DICT_SLICE_COORDS_CALLS.load(std::sync::atomic::Ordering::Relaxed);

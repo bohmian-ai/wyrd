@@ -1,3 +1,238 @@
+/// Key components identifying one snapshot-pinned physical plan template cache
+/// entry for a single query execution.
+struct PhysicalPlanKeyParts {
+    /// Cacheable query parameters bound for the statement.
+    params: Vec<planner::CacheableQueryParam>,
+    /// Pinned `(table_uid, schema_id, snapshot_id)` tuple per cut table.
+    snapshots: Vec<(TableUid, i32, Option<i64>)>,
+    /// Verification row-scope discriminator derived from `context` and cuts.
+    verification_scope: planner::VerificationRowScope,
+}
+
+impl PhysicalPlanKeyParts {
+    /// Computes the snapshot-pinned cache key components for `request` over
+    /// `cuts`.
+    fn build(
+        context: &AuthorizedQueryContext,
+        request: &BifrostQueryRequest,
+        cuts: &[PinnedSealedTable],
+    ) -> Self {
+        Self {
+            params: planner::CacheableQueryParam::from_slice(&request.params),
+            snapshots: cuts
+                .iter()
+                .map(|cut| {
+                    (
+                        cut.table_uid,
+                        cut.iceberg_table.metadata().current_schema_id(),
+                        cut.iceberg_table.metadata().current_snapshot_id(),
+                    )
+                })
+                .collect(),
+            verification_scope: planner::VerificationRowScope::for_query(context, cuts),
+        }
+    }
+}
+
+/// Already-probed listing scopes and live discovery reused across cold planning.
+type ProbedLiveDiscovery = (Vec<(String, crate::scan_sizing::ScanScope)>, LiveDiscovery);
+
+/// Outcome of probing the persisted-only physical plan template cache before
+/// cold planning.
+enum PhysicalTemplateProbe {
+    /// Cache hit verified against live discovery and freshly restored.
+    Restored(RetainedPhysicalPlan),
+    /// Live discovery proved at least one pinned table cut stale; caller must
+    /// repin from Postgres.
+    StaleCut,
+    /// Cache miss or live routes present; carries any already-probed live
+    /// discovery so cold planning can reuse it when scopes match.
+    Miss(Option<ProbedLiveDiscovery>),
+}
+
+/// Maps a terminal Scribe live-stream listing refusal to the public
+/// [`BifrostError`] contract and logs the diagnostic warning.
+fn map_tail_listing_refusal(table: &str, error: TailReadError) -> BifrostError {
+    tracing::warn!(
+        table = %table,
+        ?error,
+        "Oracle fails a query whose live stream listing was refused"
+    );
+    match error {
+        TailReadError::DeadlineElapsed => BifrostError::QueryTimeout,
+        TailReadError::Authorization { .. } | TailReadError::Binding => {
+            BifrostError::QueryPeerSecurity
+        }
+        _ => BifrostError::QueryExecutionFailed,
+    }
+}
+
+/// Packages discovered live routes and their owned Scribe capture leases for
+/// one table binding against the frozen `roster`.
+///
+/// # Errors
+///
+/// Returns [`BifrostError::QueryExecutionFailed`] when a discovered route names
+/// a Scribe node absent from `roster`.
+fn build_live_table_routes(
+    discovery: &Arc<dyn TailStreamDiscovery>,
+    roster: &OracleQueryAttemptRoster,
+    binding: wyrd_spec::vala::api::TenantTableBinding,
+    routes: Vec<tail_discovery::DiscoveredTailRoute>,
+    deadline: Instant,
+) -> Result<live::LiveTableRoutes, BifrostError> {
+    let mut captures = Vec::<(OracleQueryParticipant, uuid::Uuid)>::new();
+    for route in &routes {
+        if !captures.iter().any(|(_, id)| *id == route.capture_id)
+            && let Some(scribe) = roster
+                .scribes()
+                .iter()
+                .find(|scribe| scribe.node_id == route.stream.node_id)
+        {
+            captures.push((scribe.clone(), route.capture_id));
+        }
+    }
+    // Owned before any fallible step, so an error below releases them.
+    let captures = Arc::new(live::LiveCaptures::new(
+        Arc::clone(discovery),
+        binding.clone(),
+        roster.attempt_id().as_uuid(),
+        captures,
+        deadline,
+    ));
+    let routes = routes
+        .into_iter()
+        .map(|route| {
+            let endpoint = roster
+                .scribes()
+                .iter()
+                .find(|scribe| scribe.node_id == route.stream.node_id)
+                .map(|scribe| scribe.endpoint.clone())
+                .ok_or(BifrostError::QueryExecutionFailed)?;
+            Ok(live::LiveScribeRoute {
+                node_id: route.stream.node_id,
+                writer_epoch: route.stream.writer_epoch,
+                endpoint,
+                time_partition: route.time_partition,
+                bytes: route.bytes,
+                capture_id: route.capture_id,
+            })
+        })
+        .collect::<Result<Vec<_>, BifrostError>>()?;
+    Ok(live::LiveTableRoutes {
+        binding,
+        routes,
+        captures,
+    })
+}
+
+/// Extracts the underlying [`vortex_datafusion::VortexSource`] and pre-pruned
+/// metric set from any supported Vortex leaf operator.
+fn extract_vortex_leaf_source(
+    any: &dyn std::any::Any,
+) -> Option<(
+    &vortex_datafusion::VortexSource,
+    &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
+)> {
+    if let Some(agg) = any.downcast_ref::<fused::FusedScalarAggregateExec>() {
+        return Some((
+            agg.vortex_source(),
+            agg.file_scan_config().file_source().metrics(),
+        ));
+    }
+    if let Some(agg) = any.downcast_ref::<fused::FusedDictGroupExec>() {
+        return Some((
+            agg.vortex_source(),
+            agg.file_scan_config().file_source().metrics(),
+        ));
+    }
+    if let Some(agg) = any.downcast_ref::<fused::FusedDistinctRidersExec>() {
+        return Some((
+            agg.vortex_source(),
+            agg.file_scan_config().file_source().metrics(),
+        ));
+    }
+    if let Some(agg) = any.downcast_ref::<fused::FusedTwoPassTopKExec>() {
+        return Some((
+            agg.vortex_source(),
+            agg.file_scan_config().file_source().metrics(),
+        ));
+    }
+    if let Some(agg) = any.downcast_ref::<fused::FusedUnorderedLimitExec>() {
+        return Some((
+            agg.vortex_source(),
+            agg.file_scan_config().file_source().metrics(),
+        ));
+    }
+    if let Some(topk) = any.downcast_ref::<fused::VortexTopKScanExec>() {
+        return Some((
+            topk.phase1_vortex_source(),
+            topk.file_scan_config().file_source().metrics(),
+        ));
+    }
+    if let Some(agg) = any.downcast_ref::<vortex_engine::VortexAggregateExec>() {
+        return Some((
+            agg.vortex_source(),
+            agg.file_scan_config().file_source().metrics(),
+        ));
+    }
+    if let Some(exec) = any.downcast_ref::<datafusion::datasource::source::DataSourceExec>()
+        && let Some(config) = (exec.data_source().as_ref() as &dyn std::any::Any)
+            .downcast_ref::<datafusion::datasource::physical_plan::FileScanConfig>(
+        )
+        && let Some(source) = (config.file_source().as_ref() as &dyn std::any::Any)
+            .downcast_ref::<vortex_datafusion::VortexSource>()
+    {
+        return Some((source, config.file_source().metrics()));
+    }
+    None
+}
+
+/// Walks `plan` in post-order (matching `TreeNode::transform_up`), validating
+/// that no node prevents safe reset-and-reuse and encoding every `VortexSource`
+/// leaf for fresh per-execution decoding.
+fn collect_cacheable_vortex_leaves(
+    plan: &Arc<dyn ExecutionPlan>,
+    leaves: &mut Vec<planner::CachedVortexLeaf>,
+) -> bool {
+    for child in plan.children() {
+        if !collect_cacheable_vortex_leaves(child, leaves) {
+            return false;
+        }
+    }
+    let any = plan.as_ref() as &dyn std::any::Any;
+    if any.is::<live::LiveScribeExec>()
+        || any.is::<datafusion_distributed::DistributedExec>()
+        || any.is::<datafusion_distributed::DistributedLeafExec>()
+        || any.is::<datafusion::physical_plan::recursive_query::RecursiveQueryExec>()
+    {
+        return false;
+    }
+    if let Some(filter) = any.downcast_ref::<datafusion::physical_plan::filter::FilterExec>()
+        && physical_expr_has_dynamic_filter(filter.predicate())
+    {
+        return false;
+    }
+    if let Some((source, metrics)) = extract_vortex_leaf_source(any) {
+        if source
+            .predicate()
+            .is_some_and(physical_expr_has_dynamic_filter)
+        {
+            return false;
+        }
+        let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
+            return false;
+        };
+        let (pruned_stats, pruned_bloom) = extract_pre_pruned_metrics(metrics);
+        leaves.push(planner::CachedVortexLeaf {
+            cache_writes,
+            pruned_stats,
+            pruned_bloom,
+        });
+    }
+    true
+}
+
 /// Builds a snapshot-pinned [`planner::PhysicalPlanTemplate`] from `root` when
 /// every node in `root` can be safely reset and reused across executions.
 fn prepare_cached_physical_plan(
@@ -19,6 +254,106 @@ fn prepare_cached_physical_plan(
         sized_row_groups,
         touches_gateway_payload,
     })
+}
+
+/// Consumes the next cached Vortex leaf descriptor in post-order traversal.
+///
+/// # Errors
+///
+/// Returns an internal `DataFusion` error when the restored plan visits more
+/// Vortex leaves than were captured in `leaves`.
+fn next_cached_vortex_leaf<'a>(
+    leaves: &'a [planner::CachedVortexLeaf],
+    leaf_index: &mut usize,
+) -> datafusion::error::Result<&'a planner::CachedVortexLeaf> {
+    let leaf = leaves.get(*leaf_index).ok_or_else(|| {
+        DataFusionError::Internal("cached physical plan vortex leaf count mismatch".to_owned())
+    })?;
+    *leaf_index += 1;
+    Ok(leaf)
+}
+
+/// Rebinds one cached [`vortex_datafusion::VortexSource`] to `storage` and
+/// `tenant` with fresh metric registries and restores its pre-pruned counts.
+fn bind_restored_vortex_source(
+    source: &vortex_datafusion::VortexSource,
+    storage: &Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+    leaf: &planner::CachedVortexLeaf,
+) -> Arc<vortex_datafusion::VortexSource> {
+    let bound =
+        vortex_scan::bind_warehouse_vortex_source_fresh(source, storage, tenant, leaf.cache_writes);
+    restore_pre_pruned_metrics(bound.as_ref(), leaf.pruned_stats, leaf.pruned_bloom);
+    bound
+}
+
+/// Rebinds a single cached Vortex leaf operator node when `node` is one of the
+/// supported Vortex execution plans, returning `Ok(None)` for non-leaf nodes.
+///
+/// # Errors
+///
+/// Returns a `DataFusion` error when `template.vortex_leaves` is exhausted.
+fn restore_cached_vortex_node(
+    node: &Arc<dyn ExecutionPlan>,
+    template: &planner::PhysicalPlanTemplate,
+    leaf_index: &mut usize,
+    storage: &Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+) -> datafusion::error::Result<Option<Arc<dyn ExecutionPlan>>> {
+    let any = node.as_ref() as &dyn std::any::Any;
+    if let Some(agg) = any.downcast_ref::<fused::FusedScalarAggregateExec>() {
+        let leaf = next_cached_vortex_leaf(&template.vortex_leaves, leaf_index)?;
+        let bound = bind_restored_vortex_source(agg.vortex_source(), storage, tenant, leaf);
+        return Ok(Some(agg.rebind_vortex_source(bound)));
+    }
+    if let Some(agg) = any.downcast_ref::<fused::FusedDictGroupExec>() {
+        let leaf = next_cached_vortex_leaf(&template.vortex_leaves, leaf_index)?;
+        let bound = bind_restored_vortex_source(agg.vortex_source(), storage, tenant, leaf);
+        return Ok(Some(agg.rebind_vortex_source(bound)));
+    }
+    if let Some(agg) = any.downcast_ref::<fused::FusedDistinctRidersExec>() {
+        let leaf = next_cached_vortex_leaf(&template.vortex_leaves, leaf_index)?;
+        let bound = bind_restored_vortex_source(agg.vortex_source(), storage, tenant, leaf);
+        return Ok(Some(agg.rebind_vortex_source(bound)));
+    }
+    if let Some(agg) = any.downcast_ref::<fused::FusedTwoPassTopKExec>() {
+        let leaf = next_cached_vortex_leaf(&template.vortex_leaves, leaf_index)?;
+        let bound = bind_restored_vortex_source(agg.vortex_source(), storage, tenant, leaf);
+        return Ok(Some(agg.rebind_vortex_source(bound)));
+    }
+    if let Some(agg) = any.downcast_ref::<fused::FusedUnorderedLimitExec>() {
+        let leaf = next_cached_vortex_leaf(&template.vortex_leaves, leaf_index)?;
+        let bound = bind_restored_vortex_source(agg.vortex_source(), storage, tenant, leaf);
+        return Ok(Some(agg.rebind_vortex_source(bound)));
+    }
+    if let Some(topk) = any.downcast_ref::<fused::VortexTopKScanExec>() {
+        let leaf = next_cached_vortex_leaf(&template.vortex_leaves, leaf_index)?;
+        let rebound = topk
+            .rebind_vortex_sources(|src| bind_restored_vortex_source(src, storage, tenant, leaf));
+        return Ok(Some(rebound));
+    }
+    if let Some(agg) = any.downcast_ref::<vortex_engine::VortexAggregateExec>() {
+        let leaf = next_cached_vortex_leaf(&template.vortex_leaves, leaf_index)?;
+        let bound = bind_restored_vortex_source(agg.vortex_source(), storage, tenant, leaf);
+        return Ok(Some(agg.rebind_vortex_source(bound)));
+    }
+    if let Some(exec) = any.downcast_ref::<datafusion::datasource::source::DataSourceExec>()
+        && let Some(config) = (exec.data_source().as_ref() as &dyn std::any::Any)
+            .downcast_ref::<datafusion::datasource::physical_plan::FileScanConfig>(
+        )
+        && let Some(vortex) = (config.file_source().as_ref() as &dyn std::any::Any)
+            .downcast_ref::<vortex_datafusion::VortexSource>()
+    {
+        let leaf = next_cached_vortex_leaf(&template.vortex_leaves, leaf_index)?;
+        let bound = bind_restored_vortex_source(vortex, storage, tenant, leaf);
+        let mut rebound_config = config.clone();
+        rebound_config.file_source =
+            bound as Arc<dyn datafusion::datasource::physical_plan::FileSource>;
+        return Ok(Some(
+            datafusion::datasource::source::DataSourceExec::from_data_source(rebound_config),
+        ));
+    }
+    Ok(None)
 }
 
 /// Restores a fresh, isolated [`ExecutionPlan`] from `template` for one
@@ -44,154 +379,10 @@ fn restore_cached_physical_plan(
     let mut leaf_index = 0_usize;
     let restored = Arc::clone(&template.plan)
         .transform_up(|node| {
-            let any = node.as_ref() as &dyn std::any::Any;
-            if let Some(agg) = any.downcast_ref::<fused::FusedScalarAggregateExec>() {
-                let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "cached physical plan vortex leaf count mismatch".to_owned(),
-                    )
-                })?;
-                leaf_index += 1;
-                let bound = vortex_scan::bind_warehouse_vortex_source_fresh(
-                    agg.vortex_source(),
-                    storage,
-                    tenant,
-                    leaf.cache_writes,
-                );
-                restore_pre_pruned_metrics(bound.as_ref(), leaf.pruned_stats, leaf.pruned_bloom);
-                return Ok(Transformed::yes(agg.rebind_vortex_source(bound)));
-            }
-            if let Some(agg) = any.downcast_ref::<fused::FusedDictGroupExec>() {
-                let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "cached physical plan vortex leaf count mismatch".to_owned(),
-                    )
-                })?;
-                leaf_index += 1;
-                let bound = vortex_scan::bind_warehouse_vortex_source_fresh(
-                    agg.vortex_source(),
-                    storage,
-                    tenant,
-                    leaf.cache_writes,
-                );
-                restore_pre_pruned_metrics(bound.as_ref(), leaf.pruned_stats, leaf.pruned_bloom);
-                return Ok(Transformed::yes(agg.rebind_vortex_source(bound)));
-            }
-            if let Some(agg) = any.downcast_ref::<fused::FusedDistinctRidersExec>() {
-                let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "cached physical plan vortex leaf count mismatch".to_owned(),
-                    )
-                })?;
-                leaf_index += 1;
-                let bound = vortex_scan::bind_warehouse_vortex_source_fresh(
-                    agg.vortex_source(),
-                    storage,
-                    tenant,
-                    leaf.cache_writes,
-                );
-                restore_pre_pruned_metrics(bound.as_ref(), leaf.pruned_stats, leaf.pruned_bloom);
-                return Ok(Transformed::yes(agg.rebind_vortex_source(bound)));
-            }
-            if let Some(agg) = any.downcast_ref::<fused::FusedTwoPassTopKExec>() {
-                let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "cached physical plan vortex leaf count mismatch".to_owned(),
-                    )
-                })?;
-                leaf_index += 1;
-                let bound = vortex_scan::bind_warehouse_vortex_source_fresh(
-                    agg.vortex_source(),
-                    storage,
-                    tenant,
-                    leaf.cache_writes,
-                );
-                restore_pre_pruned_metrics(bound.as_ref(), leaf.pruned_stats, leaf.pruned_bloom);
-                return Ok(Transformed::yes(agg.rebind_vortex_source(bound)));
-            }
-            if let Some(agg) = any.downcast_ref::<fused::FusedUnorderedLimitExec>() {
-                let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "cached physical plan vortex leaf count mismatch".to_owned(),
-                    )
-                })?;
-                leaf_index += 1;
-                let bound = vortex_scan::bind_warehouse_vortex_source_fresh(
-                    agg.vortex_source(),
-                    storage,
-                    tenant,
-                    leaf.cache_writes,
-                );
-                restore_pre_pruned_metrics(bound.as_ref(), leaf.pruned_stats, leaf.pruned_bloom);
-                return Ok(Transformed::yes(agg.rebind_vortex_source(bound)));
-            }
-            if let Some(topk) = any.downcast_ref::<fused::VortexTopKScanExec>() {
-                let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "cached physical plan vortex leaf count mismatch".to_owned(),
-                    )
-                })?;
-                leaf_index += 1;
-                let rebound = topk.rebind_vortex_sources(|src| {
-                    let bound = vortex_scan::bind_warehouse_vortex_source_fresh(
-                        src,
-                        storage,
-                        tenant,
-                        leaf.cache_writes,
-                    );
-                    restore_pre_pruned_metrics(
-                        bound.as_ref(),
-                        leaf.pruned_stats,
-                        leaf.pruned_bloom,
-                    );
-                    bound
-                });
-                return Ok(Transformed::yes(rebound));
-            }
-            if let Some(agg) = any.downcast_ref::<vortex_engine::VortexAggregateExec>() {
-                let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "cached physical plan vortex leaf count mismatch".to_owned(),
-                    )
-                })?;
-                leaf_index += 1;
-                let bound = vortex_scan::bind_warehouse_vortex_source_fresh(
-                    agg.vortex_source(),
-                    storage,
-                    tenant,
-                    leaf.cache_writes,
-                );
-                restore_pre_pruned_metrics(bound.as_ref(), leaf.pruned_stats, leaf.pruned_bloom);
-                return Ok(Transformed::yes(agg.rebind_vortex_source(bound)));
-            }
-            if let Some(exec) = any.downcast_ref::<datafusion::datasource::source::DataSourceExec>()
-                && let Some(config) = (exec.data_source().as_ref() as &dyn std::any::Any)
-                    .downcast_ref::<datafusion::datasource::physical_plan::FileScanConfig>(
-                )
-                && let Some(vortex) = (config.file_source().as_ref() as &dyn std::any::Any)
-                    .downcast_ref::<vortex_datafusion::VortexSource>()
+            if let Some(rebound) =
+                restore_cached_vortex_node(&node, template, &mut leaf_index, storage, tenant)?
             {
-                let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "cached physical plan vortex leaf count mismatch".to_owned(),
-                    )
-                })?;
-                leaf_index += 1;
-                let bound = vortex_scan::bind_warehouse_vortex_source_fresh(
-                    vortex,
-                    storage,
-                    tenant,
-                    leaf.cache_writes,
-                );
-                restore_pre_pruned_metrics(bound.as_ref(), leaf.pruned_stats, leaf.pruned_bloom);
-                let mut rebound_config = config.clone();
-                rebound_config.file_source =
-                    bound as Arc<dyn datafusion::datasource::physical_plan::FileSource>;
-                return Ok(Transformed::yes(
-                    datafusion::datasource::source::DataSourceExec::from_data_source(
-                        rebound_config,
-                    ),
-                ));
+                return Ok(Transformed::yes(rebound));
             }
             let reset = Arc::clone(&node).reset_state()?;
             Ok(Transformed::yes(reset))
@@ -1965,4 +2156,3 @@ fn laned_batches(
         });
     Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, stream))
 }
-

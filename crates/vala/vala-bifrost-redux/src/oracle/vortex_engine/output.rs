@@ -36,6 +36,8 @@ pub(crate) fn build_output_batches(
     if num_groups == 0 {
         return Ok(Vec::new());
     }
+    #[cfg(any(test, feature = "test-support"))]
+    super::german_str::record_aggregate_render(store.has_dicts());
     let num_aggs = aggs.len();
     let mut all_cols = Vec::with_capacity(schema.fields().len());
     all_cols.extend(key_arrays);
@@ -366,6 +368,86 @@ impl EncodedRow<'_> {
     }
 }
 
+/// Bounds construction memory for a sparse or dense Arrow `Union` column.
+fn union_construction_bytes(
+    fields: &arrow::datatypes::UnionFields,
+    mode: UnionMode,
+    rows: usize,
+    encoded: usize,
+    max_row: usize,
+    payloads: &mut std::slice::Iter<'_, ChildPayload>,
+) -> usize {
+    // The per-arm vectors grow geometrically. All indices remain live
+    // alongside one child slice vector, tags and dense offsets.
+    let sparse = mode == UnionMode::Sparse;
+    let tuples = rows
+        .saturating_mul(2)
+        .saturating_add(fields.len().saturating_mul(3));
+    let scratch = tuples
+        .saturating_mul(size_of::<(usize, &[u8])>())
+        .saturating_add(rows.saturating_mul(
+            size_of::<&[u8]>() + size_of::<i8>() + if sparse { 0 } else { size_of::<i32>() },
+        ));
+    // Dense tags precede nested slots. Missing rows come from null
+    // parents (or converter scratch) and select the first arm.
+    let mut arms = payloads.clone();
+    let mut synthetic = rows;
+    if !sparse {
+        for arm in payloads.by_ref().take(fields.len()) {
+            synthetic = synthetic.saturating_sub(arm.rows);
+        }
+    }
+    fields
+        .iter()
+        .enumerate()
+        .fold(scratch, |bytes, (index, (_, child))| {
+            let dt = child.data_type();
+            let (occupancy, encoded, longest) = if sparse {
+                let null_width = RowWidth::Null.bytes(dt);
+                (
+                    rows,
+                    encoded.saturating_add(rows.saturating_mul(null_width)),
+                    max_row.max(null_width),
+                )
+            } else {
+                let mut arm = arms.next().copied().unwrap_or_default();
+                if index == 0 && synthetic > 0 {
+                    arm.add_rows(synthetic, RowWidth::Null.bytes(dt));
+                }
+                (arm.rows, arm.bytes, arm.longest)
+            };
+            bytes.saturating_add(array_construction_bytes(
+                dt, occupancy, encoded, longest, payloads,
+            ))
+        })
+}
+
+/// Bounds construction memory for a `RunEndEncoded` column.
+fn run_end_construction_bytes(
+    ends: &DataType,
+    values: &DataType,
+    rows: usize,
+    encoded: usize,
+    max_row: usize,
+    payloads: &mut std::slice::Iter<'_, ChildPayload>,
+) -> usize {
+    // Arrow retains a Vec per run and seeds the next one with the
+    // previous capacity. Doubling can reach twice the longest row.
+    // Include the spare buffer, run indices, Vec headers and slices.
+    let capacity = max_row.saturating_mul(2).max(8);
+    let per_run = capacity.saturating_add(
+        2 * (size_of::<Vec<u8>>() + size_of::<usize>() + size_of::<i64>()) + size_of::<&[u8]>(),
+    );
+    rows.saturating_add(1)
+        .saturating_mul(per_run)
+        .saturating_add(array_construction_bytes(
+            ends, rows, encoded, max_row, payloads,
+        ))
+        .saturating_add(array_construction_bytes(
+            values, rows, encoded, max_row, payloads,
+        ))
+}
+
 /// Bounds array headers, aligned buffers, validity and child conversion space.
 /// The encoded rows bound the shared variable payload separately. At each
 /// list level Arrow also holds unwrapped child bytes, offsets and row slices
@@ -441,78 +523,16 @@ fn array_construction_bytes(
             ))
         }),
         DataType::Union(fields, mode) => {
-            // The per-arm vectors grow geometrically. All indices remain live
-            // alongside one child slice vector, tags and dense offsets.
-            let sparse = *mode == UnionMode::Sparse;
-            let tuples = rows
-                .saturating_mul(2)
-                .saturating_add(fields.len().saturating_mul(3));
-            let scratch = tuples
-                .saturating_mul(size_of::<(usize, &[u8])>())
-                .saturating_add(rows.saturating_mul(
-                    size_of::<&[u8]>()
-                        + size_of::<i8>()
-                        + if sparse { 0 } else { size_of::<i32>() },
-                ));
-            // Dense tags precede nested slots. Missing rows come from null
-            // parents (or converter scratch) and select the first arm.
-            let mut arms = payloads.clone();
-            let mut synthetic = rows;
-            if !sparse {
-                for arm in payloads.by_ref().take(fields.len()) {
-                    synthetic = synthetic.saturating_sub(arm.rows);
-                }
-            }
-            fields
-                .iter()
-                .enumerate()
-                .fold(scratch, |bytes, (index, (_, child))| {
-                    let dt = child.data_type();
-                    let (occupancy, encoded, longest) = if sparse {
-                        let null_width = RowWidth::Null.bytes(dt);
-                        (
-                            rows,
-                            encoded.saturating_add(rows.saturating_mul(null_width)),
-                            max_row.max(null_width),
-                        )
-                    } else {
-                        let mut arm = arms.next().copied().unwrap_or_default();
-                        if index == 0 && synthetic > 0 {
-                            arm.add_rows(synthetic, RowWidth::Null.bytes(dt));
-                        }
-                        (arm.rows, arm.bytes, arm.longest)
-                    };
-                    bytes.saturating_add(array_construction_bytes(
-                        dt, occupancy, encoded, longest, payloads,
-                    ))
-                })
+            union_construction_bytes(fields, *mode, rows, encoded, max_row, payloads)
         }
-        DataType::RunEndEncoded(ends, values) => {
-            // Arrow retains a Vec per run and seeds the next one with the
-            // previous capacity. Doubling can reach twice the longest row.
-            // Include the spare buffer, run indices, Vec headers and slices.
-            let capacity = max_row.saturating_mul(2).max(8);
-            let per_run = capacity.saturating_add(
-                2 * (size_of::<Vec<u8>>() + size_of::<usize>() + size_of::<i64>())
-                    + size_of::<&[u8]>(),
-            );
-            rows.saturating_add(1)
-                .saturating_mul(per_run)
-                .saturating_add(array_construction_bytes(
-                    ends.data_type(),
-                    rows,
-                    encoded,
-                    max_row,
-                    payloads,
-                ))
-                .saturating_add(array_construction_bytes(
-                    values.data_type(),
-                    rows,
-                    encoded,
-                    max_row,
-                    payloads,
-                ))
-        }
+        DataType::RunEndEncoded(ends, values) => run_end_construction_bytes(
+            ends.data_type(),
+            values.data_type(),
+            rows,
+            encoded,
+            max_row,
+            payloads,
+        ),
         DataType::Dictionary(_, value) => {
             array_construction_bytes(value, rows, encoded, max_row, payloads)
         }
@@ -550,133 +570,48 @@ fn converter_scratch_bytes(dt: &DataType) -> usize {
     }
 }
 
-/// Reserves construction space before decoding, then transfers the reconciled
-/// charge to the shared buffers. A failed build drops its reservation locally.
+/// Resolves one scalar string/binary key's decoded byte contribution and
+/// updates `scratch` with the largest compressed value seen so far.
 ///
 /// # Errors
-/// Propagates pool refusal, dictionary resolution and emission errors.
-pub(super) fn emit_admitted(
-    output: Option<&MemoryReservation>,
+///
+/// Propagates lazy dictionary resolution failures.
+fn scalar_payload_bytes(
+    store: &super::german_str::StrStore<'_>,
+    key: GermanStr,
+    blocks: &mut Option<ViewBlocks>,
+    fp_scratch: &mut crate::oracle::vortex_scan::FrontCodedResolveScratch,
+    scratch: &mut usize,
+) -> DataFusionResult<usize> {
+    let len = store.output_len(key, fp_scratch)?;
+    if key.is_compressed_ref() {
+        *scratch = (*scratch).max(len);
+    }
+    Ok(ViewBlocks::append(blocks, len))
+}
+
+/// Sums per-column Arrow array construction and row-converter scratch bytes
+/// across `ctx.output_schema`.
+fn schema_construction_bytes(
     ctx: &MergeContext<'_>,
     rows: usize,
-    keys: impl IntoIterator<Item = GermanStr>,
-    slots: &[AccSlot],
-    build: impl FnOnce() -> DataFusionResult<Vec<RecordBatch>>,
-) -> DataFusionResult<Vec<RecordBatch>> {
-    let Some(output) = output else {
-        return build();
-    };
-    let mut payload = 0usize;
-    // Columns decode sequentially. One reusable row buffer coexists with
-    // the destination, including when a compressed value fits inline.
-    let mut scratch = 0usize;
-    let mut fp_scratch = ctx.store.resolution_scratch();
-    let mut scalar_bytes =
-        |key: GermanStr,
-         blocks: &mut Option<ViewBlocks>,
-         fp_scratch: &mut crate::oracle::vortex_scan::FrontCodedResolveScratch|
-         -> DataFusionResult<usize> {
-            let len = ctx.store.output_len(key, fp_scratch)?;
-            if key.is_compressed_ref() {
-                scratch = scratch.max(len);
-            }
-            Ok(ViewBlocks::append(blocks, len))
-        };
-    // Composite keys encode up to 64 string columns in validity-mask order.
-    let mut columns = [None; 64];
-    let mut string_columns = 0;
-    for (column, field) in columns.iter_mut().zip(
-        ctx.output_schema
-            .fields()
-            .iter()
-            .take(ctx.num_key_cols)
-            .filter(|f| super::key_layout::is_str_or_bin_type(f.data_type())),
-    ) {
-        string_columns += 1;
-        *column = ViewBlocks::for_type(field.data_type());
-    }
-    let key_types = || {
-        ctx.output_schema
-            .fields()
-            .iter()
-            .take(ctx.num_key_cols)
-            .map(|f| f.data_type())
-    };
-    let count: usize = if ctx.arrow_rows {
-        key_types().map(payload_count).sum()
-    } else {
-        0
-    };
-    let charge = output.split(0);
-    if count > 0 {
-        charge.try_grow(count.saturating_mul(size_of::<ChildPayload>()))?;
-    }
-    let mut payloads = vec![ChildPayload::default(); count];
-    let mut encoded = 0usize;
-    let mut max_row = 0usize;
-    for key in keys {
-        if ctx.arrow_rows {
-            let len = if payloads.is_empty() {
-                ctx.store.output_len(key, &mut fp_scratch)?
-            } else {
-                ctx.store.try_with_bytes(key, &mut fp_scratch, |row| {
-                    let Some(row) = row else { return 0 };
-                    EncodedRow {
-                        byte: &|i| row[i],
-                        offset: 0,
-                    }
-                    .fields(key_types(), &mut payloads);
-                    row.len()
-                })?
-            };
-            encoded = encoded.saturating_add(len);
-            max_row = max_row.max(len);
-            if key.is_inline_or_null() {
-                payload = payload
-                    .saturating_add(size_of::<([u8; super::german_str::INLINE_STR_MAX], usize)>());
-            }
-        } else if key.is_composite_key() {
-            ctx.store.visit_composite_lengths(key, |i, len| {
-                payload = payload.saturating_add(ViewBlocks::append(&mut columns[i], len));
-            });
-        } else {
-            payload = payload.saturating_add(scalar_bytes(key, &mut columns[0], &mut fp_scratch)?);
-        }
-    }
-    // String keys gather one handle per row. Mixed layouts also gather
-    // packed fixed words. Byte extrema reuse this space after key decoding.
-    let mut gather_width = if ctx.arrow_rows {
-        // Parsed rows stream into Arrow's slice vector without a second row list.
-        size_of::<GermanStr>() + size_of::<&[u8]>()
-    } else if string_columns == 0 {
-        0
-    } else if string_columns < ctx.num_key_cols {
-        size_of::<GermanStr>() + size_of::<u128>()
-    } else {
-        size_of::<GermanStr>()
-    };
-    for (i, agg) in ctx.aggs.iter().enumerate() {
-        if let AggKind::MinBytes { data_type, .. } | AggKind::MaxBytes { data_type, .. } = agg {
-            gather_width = gather_width.max(size_of::<GermanStr>());
-            let mut blocks = ViewBlocks::for_type(data_type);
-            for slot in slots.iter().skip(i).step_by(ctx.aggs.len()) {
-                let key = GermanStr::from_u64_pair(slot.lo, slot.hi);
-                payload = payload.saturating_add(scalar_bytes(key, &mut blocks, &mut fp_scratch)?);
-            }
-        }
-    }
-    let mut bytes = payload
-        .saturating_add(encoded)
-        .saturating_add(scratch)
-        .saturating_add(rows.saturating_mul(gather_width));
+    encoded: usize,
+    max_row: usize,
+    payloads: &[ChildPayload],
+) -> usize {
     // Keep mandatory sibling bytes out of run bounds.
     let minimum = if ctx.arrow_rows {
-        key_types().fold(0usize, |sum, dt| {
-            sum.saturating_add(RowWidth::Minimum.bytes(dt))
-        })
+        ctx.output_schema
+            .fields()
+            .iter()
+            .take(ctx.num_key_cols)
+            .fold(0usize, |sum, field| {
+                sum.saturating_add(RowWidth::Minimum.bytes(field.data_type()))
+            })
     } else {
         0
     };
+    let mut bytes = 0usize;
     let mut counters = payloads.iter();
     for (index, field) in ctx.output_schema.fields().iter().enumerate() {
         let dt = field.data_type();
@@ -694,6 +629,178 @@ pub(super) fn emit_admitted(
             &mut counters,
         ));
     }
+    bytes
+}
+
+/// Accumulates byte-extrema (`MinBytes`/`MaxBytes`) output payload bytes and
+/// updates `gather_width` and `scratch` for all aggregate columns.
+///
+/// # Errors
+///
+/// Propagates lazy dictionary resolution failures.
+fn agg_extrema_payload_bytes(
+    ctx: &MergeContext<'_>,
+    slots: &[AccSlot],
+    fp_scratch: &mut crate::oracle::vortex_scan::FrontCodedResolveScratch,
+    scratch: &mut usize,
+    gather_width: &mut usize,
+) -> DataFusionResult<usize> {
+    let mut payload = 0usize;
+    for (i, agg) in ctx.aggs.iter().enumerate() {
+        if let AggKind::MinBytes { data_type, .. } | AggKind::MaxBytes { data_type, .. } = agg {
+            *gather_width = (*gather_width).max(size_of::<GermanStr>());
+            let mut blocks = ViewBlocks::for_type(data_type);
+            for slot in slots.iter().skip(i).step_by(ctx.aggs.len()) {
+                let key = GermanStr::from_u64_pair(slot.lo, slot.hi);
+                payload = payload.saturating_add(scalar_payload_bytes(
+                    ctx.store,
+                    key,
+                    &mut blocks,
+                    fp_scratch,
+                    scratch,
+                )?);
+            }
+        }
+    }
+    Ok(payload)
+}
+
+/// Scans output `keys` to compute decoded payload bytes, encoded row-bytes
+/// totals, max encoded row width, compressed decode scratch, and per-column
+/// child payload statistics.
+///
+/// # Errors
+///
+/// Propagates lazy dictionary resolution failures.
+fn scan_key_payload_metrics(
+    ctx: &MergeContext<'_>,
+    keys: impl IntoIterator<Item = GermanStr>,
+    columns: &mut [Option<ViewBlocks>; 64],
+    payloads: &mut [ChildPayload],
+    fp_scratch: &mut crate::oracle::vortex_scan::FrontCodedResolveScratch,
+) -> DataFusionResult<(usize, usize, usize, usize)> {
+    let key_types = || {
+        ctx.output_schema
+            .fields()
+            .iter()
+            .take(ctx.num_key_cols)
+            .map(|f| f.data_type())
+    };
+    let mut payload = 0usize;
+    let mut scratch = 0usize;
+    let mut encoded = 0usize;
+    let mut max_row = 0usize;
+    for key in keys {
+        if ctx.arrow_rows {
+            let len = if payloads.is_empty() {
+                ctx.store.output_len(key, fp_scratch)?
+            } else {
+                ctx.store.try_with_bytes(key, fp_scratch, |row| {
+                    let Some(row) = row else { return 0 };
+                    EncodedRow {
+                        byte: &|i| row[i],
+                        offset: 0,
+                    }
+                    .fields(key_types(), payloads);
+                    row.len()
+                })?
+            };
+            encoded = encoded.saturating_add(len);
+            max_row = max_row.max(len);
+            if key.is_inline_or_null() {
+                payload = payload
+                    .saturating_add(size_of::<([u8; super::german_str::INLINE_STR_MAX], usize)>());
+            }
+        } else if key.is_composite_key() {
+            ctx.store.visit_composite_lengths(key, |i, len| {
+                payload = payload.saturating_add(ViewBlocks::append(&mut columns[i], len));
+            });
+        } else {
+            payload = payload.saturating_add(scalar_payload_bytes(
+                ctx.store,
+                key,
+                &mut columns[0],
+                fp_scratch,
+                &mut scratch,
+            )?);
+        }
+    }
+    Ok((payload, scratch, encoded, max_row))
+}
+
+/// Reserves construction space before decoding, then transfers the reconciled
+/// charge to the shared buffers. A failed build drops its reservation locally.
+///
+/// # Errors
+/// Propagates pool refusal, dictionary resolution and emission errors.
+pub(crate) fn emit_admitted(
+    output: Option<&MemoryReservation>,
+    ctx: &MergeContext<'_>,
+    rows: usize,
+    keys: impl IntoIterator<Item = GermanStr>,
+    slots: &[AccSlot],
+    build: impl FnOnce() -> DataFusionResult<Vec<RecordBatch>>,
+) -> DataFusionResult<Vec<RecordBatch>> {
+    let Some(output) = output else {
+        return build();
+    };
+    let mut fp_scratch = ctx.store.resolution_scratch();
+    // Composite keys encode up to 64 string columns in validity-mask order.
+    let mut columns = [None; 64];
+    let mut string_columns = 0;
+    for (column, field) in columns.iter_mut().zip(
+        ctx.output_schema
+            .fields()
+            .iter()
+            .take(ctx.num_key_cols)
+            .filter(|f| super::key_layout::is_str_or_bin_type(f.data_type())),
+    ) {
+        string_columns += 1;
+        *column = ViewBlocks::for_type(field.data_type());
+    }
+    let count: usize = if ctx.arrow_rows {
+        ctx.output_schema
+            .fields()
+            .iter()
+            .take(ctx.num_key_cols)
+            .map(|f| payload_count(f.data_type()))
+            .sum()
+    } else {
+        0
+    };
+    let charge = output.split(0);
+    if count > 0 {
+        charge.try_grow(count.saturating_mul(size_of::<ChildPayload>()))?;
+    }
+    let mut payloads = vec![ChildPayload::default(); count];
+    let (mut payload, mut scratch, encoded, max_row) =
+        scan_key_payload_metrics(ctx, keys, &mut columns, &mut payloads, &mut fp_scratch)?;
+    // String keys gather one handle per row. Mixed layouts also gather
+    // packed fixed words. Byte extrema reuse this space after key decoding.
+    let mut gather_width = if ctx.arrow_rows {
+        // Parsed rows stream into Arrow's slice vector without a second row list.
+        size_of::<GermanStr>() + size_of::<&[u8]>()
+    } else if string_columns == 0 {
+        0
+    } else if string_columns < ctx.num_key_cols {
+        size_of::<GermanStr>() + size_of::<u128>()
+    } else {
+        size_of::<GermanStr>()
+    };
+    payload = payload.saturating_add(agg_extrema_payload_bytes(
+        ctx,
+        slots,
+        &mut fp_scratch,
+        &mut scratch,
+        &mut gather_width,
+    )?);
+    let bytes = payload
+        .saturating_add(encoded)
+        .saturating_add(scratch)
+        .saturating_add(rows.saturating_mul(gather_width))
+        .saturating_add(schema_construction_bytes(
+            ctx, rows, encoded, max_row, &payloads,
+        ));
     drop(payloads);
     charge.try_resize(bytes)?;
     let slices = build()?;

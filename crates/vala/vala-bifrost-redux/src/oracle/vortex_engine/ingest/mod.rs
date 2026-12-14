@@ -289,6 +289,9 @@ pub(crate) struct SegmentWorkBufs {
     pub(crate) bank_rows: Vec<u32>,
     /// Reusable probed L2 group slot indices for agg-outer, row-inner L2 updates.
     pub(crate) l2_slot_indices: Vec<u32>,
+    /// Reusable `(HashedGermanStr, hash)` key buffer for `GermanStr`/`RowBytes`
+    /// segments and composite scatter tail materialization.
+    pub(crate) str_khs: Vec<(HashedGermanStr, u64)>,
     /// Both string lanes reuse the same key and routing buffers. Their credit
     /// follows the buffers even when a different lane grows them next.
     scratch_res: Option<MemoryReservation>,
@@ -308,6 +311,7 @@ impl SegmentWorkBufs {
             .saturating_add(self.part_counts.capacity() * size_of::<usize>())
             .saturating_add(self.bank_rows.capacity() * size_of::<u32>())
             .saturating_add(self.l2_slot_indices.capacity() * size_of::<u32>())
+            .saturating_add(self.str_khs.capacity() * size_of::<(HashedGermanStr, u64)>())
     }
 }
 
@@ -327,8 +331,6 @@ pub(crate) struct SegmentScratchBufs {
     pub(crate) u64_khs: Vec<(u64, u64)>,
     /// Reusable `(u128, hash)` key buffer for `FixedPlusStr` empty-string segments.
     pub(crate) u128_khs: Vec<(u128, u64)>,
-    /// Reusable `(HashedGermanStr, hash)` key buffer for `GermanStr`/`RowBytes` segments.
-    pub(crate) str_khs: Vec<(HashedGermanStr, u64)>,
     /// Reusable `(CompactFixed64StrKey, hash)` key buffer for narrow `FixedPlusStr` segments.
     pub(crate) fixed64_str_khs: Vec<(CompactFixed64StrKey, u64)>,
     /// Reusable `((u128, HashedGermanStr), hash)` key buffer for wide `FixedPlusStr` segments.
@@ -381,7 +383,6 @@ impl SegmentScratchBufs {
             .saturating_add(self.str_keys.capacity() * size_of::<(GermanStr, u64)>())
             .saturating_add(self.u64_khs.capacity() * size_of::<(u64, u64)>())
             .saturating_add(self.u128_khs.capacity() * size_of::<(u128, u64)>())
-            .saturating_add(self.str_khs.capacity() * size_of::<(HashedGermanStr, u64)>())
             .saturating_add(
                 self.fixed64_str_khs.capacity() * size_of::<(CompactFixed64StrKey, u64)>(),
             )
@@ -777,6 +778,453 @@ impl FixedPlusStrWorkerState {
                 res
             }
         }
+    }
+
+    /// Ingests one segment into this `FixedPlusStr` worker state, taking the
+    /// dictionary fast path when the string column is an uncompacted
+    /// [`VortexColumn::Dict`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`datafusion::error::DataFusionError`] if key packing,
+    /// dictionary decoding, scatter resolution, or reservation fails.
+    fn ingest_segment(
+        &mut self,
+        seg: &DecodedSegment,
+        aggs: &[AggKind],
+        scatter_spec: &ScatterSpec,
+        scratch: &mut WorkerScratch<'_>,
+        bufs: &mut SegmentScratchBufs,
+    ) -> DataFusionResult<()> {
+        self.pack_fixed_keys(seg, scratch, bufs)?;
+        let count_only = scatter_spec.cols.is_empty();
+        // Fast path when string column is a Dict: skip resolving/hashing `""` codes.
+        if let VortexColumn::Dict {
+            codes,
+            codes_validity,
+            values,
+            compacted: None,
+            offset,
+            ..
+        } = &seg.columns[self.schema.str_col.proj_col]
+        {
+            let dict_slice = DictSlice {
+                codes,
+                codes_validity,
+                values,
+                offset: *offset,
+                len: seg.len,
+            };
+            if count_only {
+                bufs.hashes_computed = bufs.hashes_computed.saturating_add(seg.len);
+                return self.ingest_dict_count_only(dict_slice, aggs, scatter_spec, scratch, bufs);
+            }
+            resolve_fps_dict_str_keys(dict_slice, scratch, &mut bufs.str_keys)?;
+            bufs.hashes_computed = bufs.hashes_computed.saturating_add(seg.len);
+            return self.ingest_batched(seg, aggs, scatter_spec, scratch, bufs);
+        }
+        resolve_str_segment(
+            &seg.columns[self.schema.str_col.proj_col],
+            seg.len,
+            scratch,
+            &mut bufs.str_keys,
+        )?;
+        // Align non-dictionary `FixedPlusStr` hashes with `Fp128`'s `fp_lo`
+        // so mixed Dict + non-Dict stripes route identical strings to the
+        // exact same partition and merge bucket.
+        {
+            let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+            for (gs, sh) in &mut bufs.str_keys {
+                if !gs.is_empty_non_null() {
+                    *sh = store.try_with_opt_bytes(*gs, &mut bufs.fp_scratch, fp128_opt_lo)?;
+                }
+            }
+        }
+        bufs.hashes_computed = bufs.hashes_computed.saturating_add(seg.len);
+        if count_only {
+            self.ingest_resolved_count_only(aggs, scatter_spec, scratch, bufs)
+        } else {
+            self.ingest_batched(seg, aggs, scatter_spec, scratch, bufs)
+        }
+    }
+
+    /// Packs the fixed-width prefix columns for `seg` into `bufs.u64_keys`
+    /// (`U64` lane) or `bufs.fixed_keys` (`U128` lane).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`datafusion::error::DataFusionError`] if key packing fails.
+    fn pack_fixed_keys(
+        &self,
+        seg: &DecodedSegment,
+        scratch: &mut WorkerScratch<'_>,
+        bufs: &mut SegmentScratchBufs,
+    ) -> DataFusionResult<()> {
+        match &self.lane {
+            FixedPlusStrLane::U64 { .. } => {
+                if !try_pack_u64_keys_direct(
+                    &self.schema.fixed_schema,
+                    seg,
+                    scratch.ctx,
+                    &mut bufs.u64_keys,
+                )? {
+                    self.schema.fixed_schema.pack_segment_u128(
+                        seg,
+                        scratch.dict_cache,
+                        scratch.ctx,
+                        &mut bufs.fixed_keys,
+                    )?;
+                    bufs.u64_keys.clear();
+                    bufs.u64_keys.reserve(bufs.fixed_keys.len());
+                    for &w in &bufs.fixed_keys {
+                        bufs.u64_keys.push(u64::from_u128_word(w));
+                    }
+                }
+            }
+            FixedPlusStrLane::U128 { .. } => {
+                self.schema.fixed_schema.pack_segment_u128(
+                    seg,
+                    scratch.dict_cache,
+                    scratch.ctx,
+                    &mut bufs.fixed_keys,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ingests a count-only dictionary-encoded `FixedPlusStr` segment directly
+    /// into the active lane's `main` and lazy `empty_str` workers.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`datafusion::error::DataFusionError`] if initializing the
+    /// empty-string worker or unpacking dictionary codes fails.
+    fn ingest_dict_count_only(
+        &mut self,
+        dict_slice: DictSlice<'_>,
+        aggs: &[AggKind],
+        scatter_spec: &ScatterSpec,
+        scratch: &mut WorkerScratch<'_>,
+        bufs: &SegmentScratchBufs,
+    ) -> DataFusionResult<()> {
+        match &mut self.lane {
+            FixedPlusStrLane::U64 { main, empty_str } => {
+                let part_plan = main.partition_plan();
+                let es = WorkerKeyState::empty_lane(
+                    empty_str,
+                    aggs,
+                    scatter_spec,
+                    self.pool.as_ref(),
+                    part_plan,
+                )?;
+                ingest_fixed_plus_str_dict_count_only(
+                    main,
+                    es,
+                    dict_slice,
+                    aggs,
+                    scratch,
+                    &bufs.u64_keys,
+                )
+            }
+            FixedPlusStrLane::U128 { main, empty_str } => {
+                let part_plan = main.partition_plan();
+                let es = WorkerKeyState::empty_lane(
+                    empty_str,
+                    aggs,
+                    scatter_spec,
+                    self.pool.as_ref(),
+                    part_plan,
+                )?;
+                ingest_fixed_plus_str_dict_count_only(
+                    main,
+                    es,
+                    dict_slice,
+                    aggs,
+                    scratch,
+                    &bufs.fixed_keys,
+                )
+            }
+        }
+    }
+
+    /// Ingests a count-only non-dictionary `FixedPlusStr` segment whose string
+    /// keys have already been resolved into `bufs.str_keys`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`datafusion::error::DataFusionError`] if initializing the
+    /// empty-string worker fails.
+    fn ingest_resolved_count_only(
+        &mut self,
+        aggs: &[AggKind],
+        scatter_spec: &ScatterSpec,
+        scratch: &WorkerScratch<'_>,
+        bufs: &SegmentScratchBufs,
+    ) -> DataFusionResult<()> {
+        match &mut self.lane {
+            FixedPlusStrLane::U64 { main, empty_str } => {
+                let part_plan = main.partition_plan();
+                let es = WorkerKeyState::empty_lane(
+                    empty_str,
+                    aggs,
+                    scatter_spec,
+                    self.pool.as_ref(),
+                    part_plan,
+                )?;
+                ingest_fixed_plus_str_resolved_count_only(
+                    main,
+                    es,
+                    aggs,
+                    scratch,
+                    &bufs.u64_keys,
+                    &bufs.str_keys,
+                );
+            }
+            FixedPlusStrLane::U128 { main, empty_str } => {
+                let part_plan = main.partition_plan();
+                let es = WorkerKeyState::empty_lane(
+                    empty_str,
+                    aggs,
+                    scatter_spec,
+                    self.pool.as_ref(),
+                    part_plan,
+                )?;
+                ingest_fixed_plus_str_resolved_count_only(
+                    main,
+                    es,
+                    aggs,
+                    scratch,
+                    &bufs.fixed_keys,
+                    &bufs.str_keys,
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Resolves an uncompacted dictionary string column for a payload-bearing
+/// `FixedPlusStr` segment into `out_str_keys` using 128-bit fingerprints when
+/// available and skipping hashing for empty strings.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if fingerprint resolution,
+/// dictionary decoding, or code unpacking fails.
+fn resolve_fps_dict_str_keys(
+    dict: DictSlice<'_>,
+    scratch: &mut WorkerScratch<'_>,
+    out_str_keys: &mut Vec<(GermanStr, u64)>,
+) -> DataFusionResult<()> {
+    out_str_keys.clear();
+    out_str_keys.reserve(dict.len);
+    if let Some(fp_entry) =
+        crate::oracle::vortex_scan::try_resolve_front_coded_fingerprints(dict.values, scratch.ctx)?
+    {
+        return resolve_fps_front_coded_dict(dict, fp_entry, scratch, out_str_keys);
+    }
+    if let Some(retained) = extract_retained_flat_dict_any(dict.values) {
+        return resolve_fps_retained_flat_dict(dict, &retained, scratch, out_str_keys);
+    }
+    resolve_fps_cached_dict(dict, scratch, out_str_keys)
+}
+
+/// Resolves `dict` codes against a front-coded 128-bit fingerprint table into
+/// `out_str_keys`.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if dictionary registration
+/// or code unpacking fails.
+fn resolve_fps_front_coded_dict(
+    dict: DictSlice<'_>,
+    fp_entry: Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+    scratch: &mut WorkerScratch<'_>,
+    out_str_keys: &mut Vec<(GermanStr, u64)>,
+) -> DataFusionResult<()> {
+    let dict_slot = scratch.shared_dicts.register_front_coded_fingerprints(
+        dict.values,
+        Arc::clone(&fp_entry),
+        scratch.ctx.session(),
+    )?;
+    if (dict_slot as usize) >= scratch.local_dicts.len() {
+        *scratch.local_dicts = scratch.shared_dicts.snapshot();
+    }
+    let fps = &fp_entry.table.fingerprints;
+    let dict_all_valid = fp_entry.table.validity.is_none();
+    let resolve_code = |code: usize| -> (GermanStr, u64) {
+        let c32 = u32::try_from(code).expect("dict code fits in u32");
+        if !dict_all_valid && !fp_entry.table.is_valid(c32) {
+            (GermanStr::FP128_NULL, STR_NULL_HASH)
+        } else if fp_entry.is_empty_code(c32) {
+            (GermanStr::EMPTY, 0)
+        } else {
+            let [fp_lo, fp_hi] = fps[code];
+            (
+                GermanStr::from_fp128_dict_entry(dict_slot, c32, fp_hi),
+                fp_lo,
+            )
+        }
+    };
+    visit_fps_dict_entries(
+        dict,
+        scratch.ctx,
+        out_str_keys,
+        (GermanStr::FP128_NULL, STR_NULL_HASH),
+        resolve_code,
+    )
+}
+
+/// Resolves `dict` codes backed by a [`crate::storage::file_cache::RetainedFlatDict`]
+/// into `out_str_keys` using cached 128-bit fingerprints.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if dictionary decoding,
+/// fingerprint generation, or code unpacking fails.
+fn resolve_fps_retained_flat_dict(
+    dict: DictSlice<'_>,
+    retained: &crate::storage::file_cache::RetainedFlatDict,
+    scratch: &mut WorkerScratch<'_>,
+    out_str_keys: &mut Vec<(GermanStr, u64)>,
+) -> DataFusionResult<()> {
+    let (dict_slot, decoded) = scratch
+        .shared_dicts
+        .get_or_decode_varbinview(dict.values, scratch.ctx)?;
+    let entry_fps = scratch
+        .shared_dicts
+        .entry_fp128_for_decoded(dict_slot, &decoded)?;
+    if (dict_slot as usize) >= scratch.local_dicts.len() {
+        *scratch.local_dicts = scratch.shared_dicts.snapshot();
+    }
+    let resolve_code = |code: usize| -> (GermanStr, u64) {
+        let c32 = u32::try_from(code).expect("dict code fits in u32");
+        match retained.get_bytes(c32) {
+            Some(b"") => (GermanStr::EMPTY, 0),
+            Some(_) => {
+                let [fp_lo, fp_hi] = entry_fps[code];
+                (
+                    GermanStr::from_fp128_dict_entry(dict_slot, c32, fp_hi),
+                    fp_lo,
+                )
+            }
+            None => (GermanStr::FP128_NULL, STR_NULL_HASH),
+        }
+    };
+    visit_fps_dict_entries(
+        dict,
+        scratch.ctx,
+        out_str_keys,
+        (GermanStr::FP128_NULL, STR_NULL_HASH),
+        resolve_code,
+    )
+}
+
+/// Resolves `dict` codes through `scratch.dict_cache` into `out_str_keys`.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if dictionary decoding,
+/// fingerprint generation, or code unpacking fails.
+fn resolve_fps_cached_dict(
+    dict: DictSlice<'_>,
+    scratch: &mut WorkerScratch<'_>,
+    out_str_keys: &mut Vec<(GermanStr, u64)>,
+) -> DataFusionResult<()> {
+    let (cached, was_hit) =
+        scratch
+            .dict_cache
+            .get_or_decode_str(dict.values, scratch.shared_dicts, scratch.ctx)?;
+    if !was_hit || (cached.dict_slot as usize) >= scratch.local_dicts.len() {
+        *scratch.local_dicts = scratch.shared_dicts.snapshot();
+    }
+    if let BorrowedDict::Decoded(ref decoded) = cached.dict {
+        let dict_slot = cached.dict_slot;
+        let entry_fps = scratch
+            .shared_dicts
+            .entry_fp128_for_decoded(dict_slot, decoded)?;
+        let fast_empty = cached.fast_empty_str_code();
+        let dict_validity = &cached.validity;
+        let dict_all_valid = dict_validity.all_true();
+        let resolve_code = |code: usize| -> (GermanStr, u64) {
+            let is_empty = match fast_empty {
+                Some(ec) => code == ec,
+                None => cached.is_empty_str_code(code),
+            };
+            if is_empty {
+                (GermanStr::EMPTY, 0)
+            } else if dict_all_valid || dict_validity.value(code) {
+                let c32 = u32::try_from(code).expect("dict code fits in u32");
+                let [fp_lo, fp_hi] = entry_fps[code];
+                (
+                    GermanStr::from_fp128_dict_entry(dict_slot, c32, fp_hi),
+                    fp_lo,
+                )
+            } else {
+                (GermanStr::FP128_NULL, STR_NULL_HASH)
+            }
+        };
+        visit_fps_dict_entries(
+            dict,
+            scratch.ctx,
+            out_str_keys,
+            (GermanStr::FP128_NULL, STR_NULL_HASH),
+            resolve_code,
+        )
+    } else {
+        let hasher = scratch.hasher;
+        let null_hash = hash_opt_bytes(hasher, None);
+        let fast_empty = cached.fast_empty_str_code();
+        let resolve_code = |code: usize| -> (GermanStr, u64) {
+            let is_empty = match fast_empty {
+                Some(ec) => code == ec,
+                None => cached.is_empty_str_code(code),
+            };
+            if is_empty {
+                (GermanStr::EMPTY, 0)
+            } else {
+                cached.resolve(code, hasher)
+            }
+        };
+        visit_fps_dict_entries(
+            dict,
+            scratch.ctx,
+            out_str_keys,
+            (GermanStr::NULL, null_hash),
+            resolve_code,
+        )
+    }
+}
+
+/// Visits `dict.codes[dict.offset..dict.offset + dict.len]`, pushing
+/// `resolve_code(code)` for valid entries and `null_entry` for null codes into
+/// `out_str_keys`.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if unpacking dictionary
+/// codes fails.
+#[inline]
+fn visit_fps_dict_entries(
+    dict: DictSlice<'_>,
+    ctx: &mut vortex::array::ExecutionCtx,
+    out_str_keys: &mut Vec<(GermanStr, u64)>,
+    null_entry: (GermanStr, u64),
+    mut resolve_code: impl FnMut(usize) -> (GermanStr, u64),
+) -> DataFusionResult<()> {
+    if dict.codes_validity.all_true() {
+        visit_dict_codes(dict.codes, dict.offset, dict.len, ctx, |_, code| {
+            out_str_keys.push(resolve_code(code));
+        })
+    } else {
+        visit_dict_codes(dict.codes, dict.offset, dict.len, ctx, |r, code| {
+            if dict.codes_validity.value(dict.offset + r) {
+                out_str_keys.push(resolve_code(code));
+            } else {
+                out_str_keys.push(null_entry);
+            }
+        })
     }
 }
 
@@ -1406,590 +1854,38 @@ impl WorkerState {
                 ingest_fixed_u64_segment(state, schema, (seg, aggs, scatter_spec), scratch, bufs)?;
             }
             Self::FixedU128 { schema, state } => {
-                schema.pack_segment_u128(
-                    seg,
-                    scratch.dict_cache,
-                    scratch.ctx,
-                    &mut bufs.fixed_keys,
-                )?;
-                if let Some(inline) = &scatter_spec.inline_payload {
-                    if state.is_scattered() {
-                        inline.pack_segment_into_u128(
-                            seg,
-                            scratch.dict_cache,
-                            scratch.ctx,
-                            &mut bufs.fixed_keys,
-                        )?;
-                        let hashes =
-                            state.scatter_inline_u128_segment(&bufs.fixed_keys, inline.key_mask);
-                        bufs.hashes_computed = bufs.hashes_computed.saturating_add(hashes);
-                    } else {
-                        let mut fixed_keys = std::mem::take(&mut bufs.fixed_keys);
-                        let res = ingest_fixed_l2_only(
-                            state,
-                            &fixed_keys,
-                            RowSelection::Dense,
-                            (seg, aggs, scatter_spec),
-                            scratch,
-                            bufs,
-                        )
-                        .and_then(|start_pos| {
-                            if !state.has_oom_err() && start_pos < fixed_keys.len() {
-                                inline.pack_segment_into_u128(
-                                    seg,
-                                    scratch.dict_cache,
-                                    scratch.ctx,
-                                    &mut fixed_keys,
-                                )?;
-                                let hashes = state.scatter_inline_u128_segment(
-                                    &fixed_keys[start_pos..],
-                                    inline.key_mask,
-                                );
-                                bufs.hashes_computed = bufs.hashes_computed.saturating_add(hashes);
-                            }
-                            Ok(())
-                        });
-                        bufs.fixed_keys = fixed_keys;
-                        res?;
-                    }
-                } else {
-                    let fixed_keys = std::mem::take(&mut bufs.fixed_keys);
-                    let res = ingest_fixed_slice_into_worker(
-                        state,
-                        &fixed_keys,
-                        RowSelection::Dense,
-                        (seg, aggs, scatter_spec),
-                        scratch,
-                        bufs,
-                    );
-                    bufs.fixed_keys = fixed_keys;
-                    res?;
-                }
+                ingest_fixed_u128_segment(state, schema, (seg, aggs, scatter_spec), scratch, bufs)?;
             }
             Self::GermanStr {
                 schema,
                 state,
                 pending_dict,
             } => {
-                if pending_dict.try_ingest_segment(state, schema.proj_col, seg, aggs, scratch)? {
-                    return Ok(());
-                }
-                pending_dict.flush_into(state, aggs, scratch)?;
-                resolve_str_segment(
-                    &seg.columns[schema.proj_col],
-                    seg.len,
+                ingest_german_str_segment(
+                    state,
+                    pending_dict,
+                    schema,
+                    (seg, aggs, scatter_spec),
                     scratch,
-                    &mut bufs.str_keys,
+                    bufs,
                 )?;
-                let mut khs = std::mem::take(&mut bufs.str_khs);
-                khs.clear();
-                khs.reserve(bufs.str_keys.len());
-                for &(gs, h) in &bufs.str_keys {
-                    khs.push((HashedGermanStr::new(gs, h), h));
-                }
-                bufs.hashes_computed = bufs.hashes_computed.saturating_add(khs.len());
-                let res: DataFusionResult<()> = (|| {
-                    let (resolved, work) =
-                        bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
-                    state.ingest_segment_selection(
-                        &khs,
-                        RowSelection::Dense,
-                        resolved,
-                        aggs,
-                        scratch,
-                        work,
-                    );
-                    Ok(())
-                })();
-                bufs.str_khs = khs;
-                res?;
             }
             Self::RowBytes {
                 schema,
                 composite_plan,
                 state,
             } => {
-                if let (Some(composite), Some((layout, plan))) =
-                    (&schema.composite, composite_plan.as_ref())
-                {
-                    let mut fixed_keys = std::mem::take(&mut bufs.fixed_keys);
-                    let mut composite_rows = std::mem::take(&mut bufs.composite_rows);
-                    let mut tail_khs = std::mem::take(&mut bufs.str_khs);
-                    let res: DataFusionResult<()> = (|| {
-                        composite::resolve_composite_rows(
-                            composite,
-                            seg,
-                            scratch,
-                            &mut fixed_keys,
-                            &mut composite_rows,
-                        )?;
-                        let mut stats = bufs.composite_stats;
-                        let (resolved, work) =
-                            bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
-                        let before = stats.hashes;
-                        state.ingest_composite_segment(
-                            &composite_rows,
-                            *layout,
-                            plan,
-                            &fixed_keys,
-                            resolved,
-                            aggs,
-                            scratch.local_dicts.as_slice(),
-                            scratch.arena,
-                            work,
-                            &mut tail_khs,
-                            &mut stats,
-                        );
-                        bufs.composite_stats = stats;
-                        bufs.hashes_computed =
-                            bufs.hashes_computed.saturating_add(stats.hashes - before);
-                        Ok(())
-                    })();
-                    bufs.fixed_keys = fixed_keys;
-                    bufs.composite_rows = composite_rows;
-                    bufs.str_khs = tail_khs;
-                    res?;
-                } else {
-                    let mut khs = std::mem::take(&mut bufs.str_khs);
-                    let res: DataFusionResult<()> = (|| {
-                        let converter = if let Some(c) = bufs.row_converter.as_ref() {
-                            c
-                        } else {
-                            bufs.row_converter = Some(schema.converter()?);
-                            bufs.row_converter.as_ref().expect("just initialized")
-                        };
-                        let keys =
-                            schema.encode_segment(seg, converter, scratch.arena, scratch.ctx)?;
-                        khs.clear();
-                        khs.reserve(keys.len());
-                        let empty_store = StrStore::single(&[], scratch.arena.as_slice());
-                        for gs in keys {
-                            let h = empty_store.hash_resident_with(gs, scratch.hasher);
-                            khs.push((HashedGermanStr::new(gs, h), h));
-                        }
-                        bufs.hashes_computed = bufs.hashes_computed.saturating_add(khs.len());
-                        let (resolved, work) =
-                            bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
-                        state.ingest_segment_selection(
-                            &khs,
-                            RowSelection::Dense,
-                            resolved,
-                            aggs,
-                            scratch,
-                            work,
-                        );
-                        Ok(())
-                    })();
-                    bufs.str_khs = khs;
-                    res?;
-                }
+                ingest_row_bytes_segment(
+                    state,
+                    schema,
+                    composite_plan.as_ref(),
+                    (seg, aggs, scatter_spec),
+                    scratch,
+                    bufs,
+                )?;
             }
             Self::FixedPlusStr(fps) => {
-                match &fps.lane {
-                    FixedPlusStrLane::U64 { .. } => {
-                        if !try_pack_u64_keys_direct(
-                            &fps.schema.fixed_schema,
-                            seg,
-                            scratch.ctx,
-                            &mut bufs.u64_keys,
-                        )? {
-                            fps.schema.fixed_schema.pack_segment_u128(
-                                seg,
-                                scratch.dict_cache,
-                                scratch.ctx,
-                                &mut bufs.fixed_keys,
-                            )?;
-                            bufs.u64_keys.clear();
-                            bufs.u64_keys.reserve(bufs.fixed_keys.len());
-                            for &w in &bufs.fixed_keys {
-                                bufs.u64_keys.push(u64::from_u128_word(w));
-                            }
-                        }
-                    }
-                    FixedPlusStrLane::U128 { .. } => {
-                        fps.schema.fixed_schema.pack_segment_u128(
-                            seg,
-                            scratch.dict_cache,
-                            scratch.ctx,
-                            &mut bufs.fixed_keys,
-                        )?;
-                    }
-                }
-                let count_only = scatter_spec.cols.is_empty();
-                // Fast path when string column is a Dict: skip resolving/hashing `""` codes.
-                if let VortexColumn::Dict {
-                    codes,
-                    codes_validity,
-                    values,
-                    compacted: None,
-                    offset,
-                    ..
-                } = &seg.columns[fps.schema.str_col.proj_col]
-                {
-                    let off = *offset;
-                    if count_only {
-                        bufs.hashes_computed = bufs.hashes_computed.saturating_add(seg.len);
-                        let dict_slice = DictSlice {
-                            codes,
-                            codes_validity,
-                            values,
-                            offset: off,
-                            len: seg.len,
-                        };
-                        match &mut fps.lane {
-                            FixedPlusStrLane::U64 { main, empty_str } => {
-                                let part_plan = main.partition_plan();
-                                let es = WorkerKeyState::empty_lane(
-                                    empty_str,
-                                    aggs,
-                                    scatter_spec,
-                                    fps.pool.as_ref(),
-                                    part_plan,
-                                )?;
-                                ingest_fixed_plus_str_dict_count_only(
-                                    main,
-                                    es,
-                                    dict_slice,
-                                    aggs,
-                                    scratch,
-                                    &bufs.u64_keys,
-                                )?;
-                            }
-                            FixedPlusStrLane::U128 { main, empty_str } => {
-                                let part_plan = main.partition_plan();
-                                let es = WorkerKeyState::empty_lane(
-                                    empty_str,
-                                    aggs,
-                                    scatter_spec,
-                                    fps.pool.as_ref(),
-                                    part_plan,
-                                )?;
-                                ingest_fixed_plus_str_dict_count_only(
-                                    main,
-                                    es,
-                                    dict_slice,
-                                    aggs,
-                                    scratch,
-                                    &bufs.fixed_keys,
-                                )?;
-                            }
-                        }
-                        return Ok(());
-                    }
-                    bufs.str_keys.clear();
-                    bufs.str_keys.reserve(seg.len);
-                    if let Some(fp_entry) =
-                        crate::oracle::vortex_scan::try_resolve_front_coded_fingerprints(
-                            values,
-                            scratch.ctx,
-                        )?
-                    {
-                        let dict_slot = scratch.shared_dicts.register_front_coded_fingerprints(
-                            values,
-                            Arc::clone(&fp_entry),
-                            scratch.ctx.session(),
-                        )?;
-                        if (dict_slot as usize) >= scratch.local_dicts.len() {
-                            *scratch.local_dicts = scratch.shared_dicts.snapshot();
-                        }
-                        let fps = &fp_entry.table.fingerprints;
-                        let dict_all_valid = fp_entry.table.validity.is_none();
-                        if codes_validity.all_true() {
-                            visit_dict_codes(codes, off, seg.len, scratch.ctx, |_, code| {
-                                let c32 = u32::try_from(code).expect("dict code fits in u32");
-                                if !dict_all_valid && !fp_entry.table.is_valid(c32) {
-                                    bufs.str_keys.push((GermanStr::FP128_NULL, STR_NULL_HASH));
-                                } else if fp_entry.is_empty_code(c32) {
-                                    bufs.str_keys.push((GermanStr::EMPTY, 0));
-                                } else {
-                                    let [fp_lo, fp_hi] = fps[code];
-                                    bufs.str_keys.push((
-                                        GermanStr::from_fp128_dict_entry(dict_slot, c32, fp_hi),
-                                        fp_lo,
-                                    ));
-                                }
-                            })?;
-                        } else {
-                            visit_dict_codes(codes, off, seg.len, scratch.ctx, |r, code| {
-                                if codes_validity.value(off + r) {
-                                    let c32 = u32::try_from(code).expect("dict code fits in u32");
-                                    if !dict_all_valid && !fp_entry.table.is_valid(c32) {
-                                        bufs.str_keys.push((GermanStr::FP128_NULL, STR_NULL_HASH));
-                                    } else if fp_entry.is_empty_code(c32) {
-                                        bufs.str_keys.push((GermanStr::EMPTY, 0));
-                                    } else {
-                                        let [fp_lo, fp_hi] = fps[code];
-                                        bufs.str_keys.push((
-                                            GermanStr::from_fp128_dict_entry(dict_slot, c32, fp_hi),
-                                            fp_lo,
-                                        ));
-                                    }
-                                } else {
-                                    bufs.str_keys.push((GermanStr::FP128_NULL, STR_NULL_HASH));
-                                }
-                            })?;
-                        }
-                    } else if let Some(retained) = extract_retained_flat_dict_any(values) {
-                        let (dict_slot, decoded) = scratch
-                            .shared_dicts
-                            .get_or_decode_varbinview(values, scratch.ctx)?;
-                        let entry_fps = scratch
-                            .shared_dicts
-                            .entry_fp128_for_decoded(dict_slot, &decoded)?;
-                        if (dict_slot as usize) >= scratch.local_dicts.len() {
-                            *scratch.local_dicts = scratch.shared_dicts.snapshot();
-                        }
-                        if codes_validity.all_true() {
-                            visit_dict_codes(codes, off, seg.len, scratch.ctx, |_, code| {
-                                let c32 = u32::try_from(code).expect("dict code fits in u32");
-                                match retained.get_bytes(c32) {
-                                    Some(b"") => bufs.str_keys.push((GermanStr::EMPTY, 0)),
-                                    Some(_) => {
-                                        let [fp_lo, fp_hi] = entry_fps[code];
-                                        bufs.str_keys.push((
-                                            GermanStr::from_fp128_dict_entry(dict_slot, c32, fp_hi),
-                                            fp_lo,
-                                        ));
-                                    }
-                                    None => {
-                                        bufs.str_keys.push((GermanStr::FP128_NULL, STR_NULL_HASH));
-                                    }
-                                }
-                            })?;
-                        } else {
-                            visit_dict_codes(codes, off, seg.len, scratch.ctx, |r, code| {
-                                if codes_validity.value(off + r) {
-                                    let c32 = u32::try_from(code).expect("dict code fits in u32");
-                                    match retained.get_bytes(c32) {
-                                        Some(b"") => bufs.str_keys.push((GermanStr::EMPTY, 0)),
-                                        Some(_) => {
-                                            let [fp_lo, fp_hi] = entry_fps[code];
-                                            bufs.str_keys.push((
-                                                GermanStr::from_fp128_dict_entry(
-                                                    dict_slot, c32, fp_hi,
-                                                ),
-                                                fp_lo,
-                                            ));
-                                        }
-                                        None => {
-                                            bufs.str_keys
-                                                .push((GermanStr::FP128_NULL, STR_NULL_HASH));
-                                        }
-                                    }
-                                } else {
-                                    bufs.str_keys.push((GermanStr::FP128_NULL, STR_NULL_HASH));
-                                }
-                            })?;
-                        }
-                    } else {
-                        let (cached, was_hit) = scratch.dict_cache.get_or_decode_str(
-                            values,
-                            scratch.shared_dicts,
-                            scratch.ctx,
-                        )?;
-                        if !was_hit || (cached.dict_slot as usize) >= scratch.local_dicts.len() {
-                            *scratch.local_dicts = scratch.shared_dicts.snapshot();
-                        }
-                        if let BorrowedDict::Decoded(ref decoded) = cached.dict {
-                            let dict_slot = cached.dict_slot;
-                            let entry_fps = scratch
-                                .shared_dicts
-                                .entry_fp128_for_decoded(dict_slot, decoded)?;
-                            let fast_empty = cached.fast_empty_str_code();
-                            let dict_validity = &cached.validity;
-                            let dict_all_valid = dict_validity.all_true();
-                            if codes_validity.all_true() {
-                                if let Some(empty_code) = fast_empty {
-                                    visit_dict_codes(
-                                        codes,
-                                        off,
-                                        seg.len,
-                                        scratch.ctx,
-                                        |_, code| {
-                                            if code == empty_code {
-                                                bufs.str_keys.push((GermanStr::EMPTY, 0));
-                                            } else if dict_all_valid || dict_validity.value(code) {
-                                                let c32 = u32::try_from(code)
-                                                    .expect("dict code fits in u32");
-                                                let [fp_lo, fp_hi] = entry_fps[code];
-                                                bufs.str_keys.push((
-                                                    GermanStr::from_fp128_dict_entry(
-                                                        dict_slot, c32, fp_hi,
-                                                    ),
-                                                    fp_lo,
-                                                ));
-                                            } else {
-                                                bufs.str_keys
-                                                    .push((GermanStr::FP128_NULL, STR_NULL_HASH));
-                                            }
-                                        },
-                                    )?;
-                                } else {
-                                    visit_dict_codes(
-                                        codes,
-                                        off,
-                                        seg.len,
-                                        scratch.ctx,
-                                        |_, code| {
-                                            if cached.is_empty_str_code(code) {
-                                                bufs.str_keys.push((GermanStr::EMPTY, 0));
-                                            } else if dict_all_valid || dict_validity.value(code) {
-                                                let c32 = u32::try_from(code)
-                                                    .expect("dict code fits in u32");
-                                                let [fp_lo, fp_hi] = entry_fps[code];
-                                                bufs.str_keys.push((
-                                                    GermanStr::from_fp128_dict_entry(
-                                                        dict_slot, c32, fp_hi,
-                                                    ),
-                                                    fp_lo,
-                                                ));
-                                            } else {
-                                                bufs.str_keys
-                                                    .push((GermanStr::FP128_NULL, STR_NULL_HASH));
-                                            }
-                                        },
-                                    )?;
-                                }
-                            } else {
-                                visit_dict_codes(codes, off, seg.len, scratch.ctx, |r, code| {
-                                    if codes_validity.value(off + r) {
-                                        if cached.is_empty_str_code(code) {
-                                            bufs.str_keys.push((GermanStr::EMPTY, 0));
-                                        } else if dict_all_valid || dict_validity.value(code) {
-                                            let c32 =
-                                                u32::try_from(code).expect("dict code fits in u32");
-                                            let [fp_lo, fp_hi] = entry_fps[code];
-                                            bufs.str_keys.push((
-                                                GermanStr::from_fp128_dict_entry(
-                                                    dict_slot, c32, fp_hi,
-                                                ),
-                                                fp_lo,
-                                            ));
-                                        } else {
-                                            bufs.str_keys
-                                                .push((GermanStr::FP128_NULL, STR_NULL_HASH));
-                                        }
-                                    } else {
-                                        bufs.str_keys.push((GermanStr::FP128_NULL, STR_NULL_HASH));
-                                    }
-                                })?;
-                            }
-                        } else {
-                            let hasher = scratch.hasher;
-                            let null_hash = hash_opt_bytes(hasher, None);
-                            let fast_empty = cached.fast_empty_str_code();
-                            if codes_validity.all_true() {
-                                if let Some(empty_code) = fast_empty {
-                                    visit_dict_codes(
-                                        codes,
-                                        off,
-                                        seg.len,
-                                        scratch.ctx,
-                                        |_, code| {
-                                            if code == empty_code {
-                                                bufs.str_keys.push((GermanStr::EMPTY, 0));
-                                            } else {
-                                                bufs.str_keys.push(cached.resolve(code, hasher));
-                                            }
-                                        },
-                                    )?;
-                                } else {
-                                    visit_dict_codes(
-                                        codes,
-                                        off,
-                                        seg.len,
-                                        scratch.ctx,
-                                        |_, code| {
-                                            if cached.is_empty_str_code(code) {
-                                                bufs.str_keys.push((GermanStr::EMPTY, 0));
-                                            } else {
-                                                bufs.str_keys.push(cached.resolve(code, hasher));
-                                            }
-                                        },
-                                    )?;
-                                }
-                            } else {
-                                visit_dict_codes(codes, off, seg.len, scratch.ctx, |r, code| {
-                                    if codes_validity.value(off + r) {
-                                        if cached.is_empty_str_code(code) {
-                                            bufs.str_keys.push((GermanStr::EMPTY, 0));
-                                        } else {
-                                            bufs.str_keys.push(cached.resolve(code, hasher));
-                                        }
-                                    } else {
-                                        bufs.str_keys.push((GermanStr::NULL, null_hash));
-                                    }
-                                })?;
-                            }
-                        }
-                    }
-                    bufs.hashes_computed = bufs.hashes_computed.saturating_add(seg.len);
-                    return fps.ingest_batched(seg, aggs, scatter_spec, scratch, bufs);
-                }
-                resolve_str_segment(
-                    &seg.columns[fps.schema.str_col.proj_col],
-                    seg.len,
-                    scratch,
-                    &mut bufs.str_keys,
-                )?;
-                // Align non-dictionary `FixedPlusStr` hashes with `Fp128`'s `fp_lo`
-                // so mixed Dict + non-Dict stripes route identical strings to the
-                // exact same partition and merge bucket.
-                {
-                    let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-                    for (gs, sh) in &mut bufs.str_keys {
-                        if !gs.is_empty_non_null() {
-                            *sh = store.try_with_opt_bytes(
-                                *gs,
-                                &mut bufs.fp_scratch,
-                                fp128_opt_lo,
-                            )?;
-                        }
-                    }
-                }
-                bufs.hashes_computed = bufs.hashes_computed.saturating_add(seg.len);
-                if count_only {
-                    match &mut fps.lane {
-                        FixedPlusStrLane::U64 { main, empty_str } => {
-                            let part_plan = main.partition_plan();
-                            let es = WorkerKeyState::empty_lane(
-                                empty_str,
-                                aggs,
-                                scatter_spec,
-                                fps.pool.as_ref(),
-                                part_plan,
-                            )?;
-                            ingest_fixed_plus_str_resolved_count_only(
-                                main,
-                                es,
-                                aggs,
-                                scratch,
-                                &bufs.u64_keys,
-                                &bufs.str_keys,
-                            );
-                        }
-                        FixedPlusStrLane::U128 { main, empty_str } => {
-                            let part_plan = main.partition_plan();
-                            let es = WorkerKeyState::empty_lane(
-                                empty_str,
-                                aggs,
-                                scatter_spec,
-                                fps.pool.as_ref(),
-                                part_plan,
-                            )?;
-                            ingest_fixed_plus_str_resolved_count_only(
-                                main,
-                                es,
-                                aggs,
-                                scratch,
-                                &bufs.fixed_keys,
-                                &bufs.str_keys,
-                            );
-                        }
-                    }
-                } else {
-                    fps.ingest_batched(seg, aggs, scatter_spec, scratch, bufs)?;
-                }
+                fps.ingest_segment(seg, aggs, scatter_spec, scratch, bufs)?;
             }
             Self::Locked(locked) => {
                 bufs.hashes_computed = bufs.hashes_computed.saturating_add(seg.len);
@@ -1998,6 +1894,338 @@ impl WorkerState {
         }
         Ok(())
     }
+}
+
+/// Packs and ingests one `FixedU128` segment into `state`, applying inline
+/// payload scatter packing when configured in `scatter_spec`.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if key packing, scatter
+/// column resolution, or memory reservation fails.
+fn ingest_fixed_u128_segment(
+    state: &mut WorkerKeyState<u128>,
+    schema: &FixedKeySchema,
+    (seg, aggs, scatter_spec): (&DecodedSegment, &[AggKind], &ScatterSpec),
+    scratch: &mut WorkerScratch<'_>,
+    bufs: &mut SegmentScratchBufs,
+) -> DataFusionResult<()> {
+    schema.pack_segment_u128(seg, scratch.dict_cache, scratch.ctx, &mut bufs.fixed_keys)?;
+    if let Some(inline) = &scatter_spec.inline_payload {
+        if state.is_scattered() {
+            inline.pack_segment_into_u128(
+                seg,
+                scratch.dict_cache,
+                scratch.ctx,
+                &mut bufs.fixed_keys,
+            )?;
+            let hashes = state.scatter_inline_u128_segment(&bufs.fixed_keys, inline.key_mask);
+            bufs.hashes_computed = bufs.hashes_computed.saturating_add(hashes);
+        } else {
+            let mut fixed_keys = std::mem::take(&mut bufs.fixed_keys);
+            let res = ingest_fixed_l2_only(
+                state,
+                &fixed_keys,
+                RowSelection::Dense,
+                (seg, aggs, scatter_spec),
+                scratch,
+                bufs,
+            )
+            .and_then(|start_pos| {
+                if !state.has_oom_err() && start_pos < fixed_keys.len() {
+                    inline.pack_segment_into_u128(
+                        seg,
+                        scratch.dict_cache,
+                        scratch.ctx,
+                        &mut fixed_keys,
+                    )?;
+                    let hashes = state
+                        .scatter_inline_u128_segment(&fixed_keys[start_pos..], inline.key_mask);
+                    bufs.hashes_computed = bufs.hashes_computed.saturating_add(hashes);
+                }
+                Ok(())
+            });
+            bufs.fixed_keys = fixed_keys;
+            res?;
+        }
+    } else {
+        let fixed_keys = std::mem::take(&mut bufs.fixed_keys);
+        let res = ingest_fixed_slice_into_worker(
+            state,
+            &fixed_keys,
+            RowSelection::Dense,
+            (seg, aggs, scatter_spec),
+            scratch,
+            bufs,
+        );
+        bufs.fixed_keys = fixed_keys;
+        res?;
+    }
+    Ok(())
+}
+
+/// Ingests one `GermanStr` segment via cross-segment dictionary pre-aggregation
+/// when eligible, falling back to row-wise string ingestion otherwise.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if dictionary decoding,
+/// scatter resolution, or reservation fails.
+fn ingest_german_str_segment(
+    state: &mut WorkerKeyState<HashedGermanStr>,
+    pending_dict: &mut PendingDictPreAgg,
+    schema: &StrKeySchema,
+    (seg, aggs, scatter_spec): (&DecodedSegment, &[AggKind], &ScatterSpec),
+    scratch: &mut WorkerScratch<'_>,
+    bufs: &mut SegmentScratchBufs,
+) -> DataFusionResult<()> {
+    if pending_dict.try_ingest_segment(state, schema.proj_col, seg, aggs, scratch)? {
+        return Ok(());
+    }
+    pending_dict.flush_into(state, aggs, scratch)?;
+    resolve_str_segment(
+        &seg.columns[schema.proj_col],
+        seg.len,
+        scratch,
+        &mut bufs.str_keys,
+    )?;
+    let mut khs = std::mem::take(&mut bufs.work.str_khs);
+    khs.clear();
+    khs.reserve(bufs.str_keys.len());
+    for &(gs, h) in &bufs.str_keys {
+        khs.push((HashedGermanStr::new(gs, h), h));
+    }
+    bufs.hashes_computed = bufs.hashes_computed.saturating_add(khs.len());
+    let res: DataFusionResult<()> = (|| {
+        let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+        state.ingest_segment_selection(&khs, RowSelection::Dense, resolved, aggs, scratch, work);
+        Ok(())
+    })();
+    bufs.work.str_khs = khs;
+    res
+}
+
+/// Ingests one `RowBytes` segment using either the direct composite
+/// [`composite::CompositeRows`] fast path or Arrow `RowConverter` encoding.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if composite resolution,
+/// row conversion, scatter resolution, or reservation fails.
+fn ingest_row_bytes_segment(
+    state: &mut WorkerKeyState<HashedGermanStr>,
+    schema: &RowBytesKeySchema,
+    composite_plan: Option<&(composite::CompositeLayout, composite::FixedIngestPlan)>,
+    (seg, aggs, scatter_spec): (&DecodedSegment, &[AggKind], &ScatterSpec),
+    scratch: &mut WorkerScratch<'_>,
+    bufs: &mut SegmentScratchBufs,
+) -> DataFusionResult<()> {
+    if let (Some(composite), Some((layout, plan))) = (&schema.composite, composite_plan) {
+        let mut fixed_keys = std::mem::take(&mut bufs.fixed_keys);
+        let mut composite_rows = std::mem::take(&mut bufs.composite_rows);
+        let res: DataFusionResult<()> = (|| {
+            composite::resolve_composite_rows(
+                composite,
+                seg,
+                scratch,
+                &mut fixed_keys,
+                &mut composite_rows,
+            )?;
+            let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+            let delta = state.ingest_composite_segment(
+                (&composite_rows, *layout, &fixed_keys),
+                (plan, aggs),
+                resolved,
+                (scratch.local_dicts.as_slice(), scratch.arena),
+                work,
+            );
+            bufs.composite_stats.rows = bufs.composite_stats.rows.saturating_add(delta.rows);
+            bufs.composite_stats.probes = bufs.composite_stats.probes.saturating_add(delta.probes);
+            bufs.composite_stats.hashes = bufs.composite_stats.hashes.saturating_add(delta.hashes);
+            bufs.composite_stats.arena_records = bufs
+                .composite_stats
+                .arena_records
+                .saturating_add(delta.arena_records);
+            bufs.hashes_computed = bufs.hashes_computed.saturating_add(delta.hashes);
+            Ok(())
+        })();
+        bufs.fixed_keys = fixed_keys;
+        bufs.composite_rows = composite_rows;
+        res
+    } else {
+        let mut khs = std::mem::take(&mut bufs.work.str_khs);
+        let res: DataFusionResult<()> = (|| {
+            let converter = if let Some(c) = bufs.row_converter.as_ref() {
+                c
+            } else {
+                bufs.row_converter = Some(schema.converter()?);
+                bufs.row_converter.as_ref().expect("just initialized")
+            };
+            let keys = schema.encode_segment(seg, converter, scratch.arena, scratch.ctx)?;
+            khs.clear();
+            khs.reserve(keys.len());
+            let empty_store = StrStore::single(&[], scratch.arena.as_slice());
+            for gs in keys {
+                let h = empty_store.hash_resident_with(gs, scratch.hasher);
+                khs.push((HashedGermanStr::new(gs, h), h));
+            }
+            bufs.hashes_computed = bufs.hashes_computed.saturating_add(khs.len());
+            let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+            state.ingest_segment_selection(
+                &khs,
+                RowSelection::Dense,
+                resolved,
+                aggs,
+                scratch,
+                work,
+            );
+            Ok(())
+        })();
+        bufs.work.str_khs = khs;
+        res
+    }
+}
+
+/// Returns `true` when `expr` is a non-null empty string or binary literal.
+fn is_empty_str_lit(expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>) -> bool {
+    let Some(lit) = (expr.as_ref() as &dyn std::any::Any)
+        .downcast_ref::<datafusion::physical_expr::expressions::Literal>()
+    else {
+        return false;
+    };
+    matches!(
+        lit.value(),
+        datafusion::common::ScalarValue::Utf8(Some(s))
+            | datafusion::common::ScalarValue::LargeUtf8(Some(s))
+            | datafusion::common::ScalarValue::Utf8View(Some(s))
+            if s.is_empty()
+    ) || matches!(
+        lit.value(),
+        datafusion::common::ScalarValue::Binary(Some(b))
+            | datafusion::common::ScalarValue::LargeBinary(Some(b))
+            | datafusion::common::ScalarValue::BinaryView(Some(b))
+            if b.is_empty()
+    )
+}
+
+/// Returns `true` when `expr` is a `Column` referencing `target_idx` or
+/// `target_name`.
+fn is_target_col(
+    expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+    target_idx: usize,
+    target_name: &str,
+) -> bool {
+    (expr.as_ref() as &dyn std::any::Any)
+        .downcast_ref::<datafusion::physical_expr::expressions::Column>()
+        .is_some_and(|c| c.index() == target_idx || c.name() == target_name)
+}
+
+/// Returns `true` if `expr` or any descendant references `(target_idx, target_name)`.
+fn expr_refs_col(
+    expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+    target_idx: usize,
+    target_name: &str,
+) -> bool {
+    if is_target_col(expr, target_idx, target_name) {
+        return true;
+    }
+    expr.children()
+        .iter()
+        .any(|child| expr_refs_col(child, target_idx, target_name))
+}
+
+/// Returns `true` when every reference to `(target_idx, target_name)` inside
+/// `expr` tests strictly emptiness (`= ''` / `<> ''`) or nullability
+/// (`IS [NOT] NULL`), combined via boolean `AND`/`OR`/`NOT`.
+fn expr_only_emptiness_or_nullability(
+    expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+    target_idx: usize,
+    target_name: &str,
+) -> bool {
+    use std::any::Any;
+
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{BinaryExpr, IsNotNullExpr, IsNullExpr, NotExpr};
+
+    if !expr_refs_col(expr, target_idx, target_name) {
+        return true;
+    }
+    if let Some(isn) = (expr.as_ref() as &dyn Any).downcast_ref::<IsNullExpr>() {
+        return is_target_col(isn.arg(), target_idx, target_name);
+    }
+    if let Some(isnn) = (expr.as_ref() as &dyn Any).downcast_ref::<IsNotNullExpr>() {
+        return is_target_col(isnn.arg(), target_idx, target_name);
+    }
+    if let Some(not) = (expr.as_ref() as &dyn Any).downcast_ref::<NotExpr>() {
+        return expr_only_emptiness_or_nullability(not.arg(), target_idx, target_name);
+    }
+    if let Some(bin) = (expr.as_ref() as &dyn Any).downcast_ref::<BinaryExpr>() {
+        match bin.op() {
+            Operator::And | Operator::Or => {
+                return expr_only_emptiness_or_nullability(bin.left(), target_idx, target_name)
+                    && expr_only_emptiness_or_nullability(bin.right(), target_idx, target_name);
+            }
+            Operator::Eq | Operator::NotEq => {
+                return (is_target_col(bin.left(), target_idx, target_name)
+                    && is_empty_str_lit(bin.right()))
+                    || (is_target_col(bin.right(), target_idx, target_name)
+                        && is_empty_str_lit(bin.left()));
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Resolves the file-schema column index for `scan_col_idx` and validates that
+/// it matches `expected_type` and is not referenced by any other projection.
+fn resolve_hash_only_table_col_idx(
+    spec: &super::VortexAggregateSpec,
+    scan_col_idx: usize,
+    expected_type: &arrow::datatypes::DataType,
+) -> Option<usize> {
+    use arrow::datatypes::DataType;
+    use datafusion::physical_expr::expressions::Column;
+
+    let file_schema = spec.file_scan_config.file_schema();
+    let num_file_cols = file_schema.fields().len();
+    let proj = spec.file_scan_config.file_source().projection();
+    let table_col_idx = match proj {
+        None => scan_col_idx,
+        Some(proj_exprs) => {
+            let pexpr = proj_exprs.as_ref().get(scan_col_idx)?;
+            let col = (pexpr.expr.as_ref() as &dyn std::any::Any).downcast_ref::<Column>()?;
+            let idx = col.index();
+            if idx >= num_file_cols || file_schema.field(idx).name() != col.name() {
+                return None;
+            }
+            idx
+        }
+    };
+    if table_col_idx >= num_file_cols {
+        return None;
+    }
+    let field = file_schema.field(table_col_idx);
+    if !matches!(
+        field.data_type(),
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+    ) || field.data_type() != expected_type
+    {
+        return None;
+    }
+    if let Some(proj_exprs) = proj {
+        for (pos, pexpr) in proj_exprs.as_ref().iter().enumerate() {
+            if pos != scan_col_idx && expr_refs_col(&pexpr.expr, table_col_idx, field.name()) {
+                return None;
+            }
+        }
+    }
+    Some(table_col_idx)
 }
 
 /// Returns `(pure_hash_only_col_ids, emptiness_hash_only_col_ids)` for
@@ -2014,103 +2242,6 @@ impl WorkerState {
 pub(crate) fn hash_only_col_ids_for_vortex_agg(
     agg: &super::VortexAggregateExec,
 ) -> (Vec<u32>, Vec<u32>) {
-    use std::any::Any;
-
-    use arrow::datatypes::DataType;
-    use datafusion::common::ScalarValue;
-    use datafusion::logical_expr::Operator;
-    use datafusion::physical_expr::expressions::{
-        BinaryExpr, Column, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
-    };
-
-    /// Returns `true` when `expr` is a non-null empty string or binary literal.
-    fn is_empty_str_lit(expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>) -> bool {
-        let Some(lit) = (expr.as_ref() as &dyn Any).downcast_ref::<Literal>() else {
-            return false;
-        };
-        matches!(
-            lit.value(),
-            ScalarValue::Utf8(Some(s))
-                | ScalarValue::LargeUtf8(Some(s))
-                | ScalarValue::Utf8View(Some(s))
-                if s.is_empty()
-        ) || matches!(
-            lit.value(),
-            ScalarValue::Binary(Some(b))
-                | ScalarValue::LargeBinary(Some(b))
-                | ScalarValue::BinaryView(Some(b))
-                if b.is_empty()
-        )
-    }
-
-    /// Returns `true` when `expr` is a `Column` referencing `target_idx` or
-    /// `target_name`.
-    fn is_target_col(
-        expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
-        target_idx: usize,
-        target_name: &str,
-    ) -> bool {
-        (expr.as_ref() as &dyn Any)
-            .downcast_ref::<Column>()
-            .is_some_and(|c| c.index() == target_idx || c.name() == target_name)
-    }
-
-    /// Returns `true` if `expr` or any descendant references `(target_idx, target_name)`.
-    fn expr_refs_col(
-        expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
-        target_idx: usize,
-        target_name: &str,
-    ) -> bool {
-        if is_target_col(expr, target_idx, target_name) {
-            return true;
-        }
-        expr.children()
-            .iter()
-            .any(|child| expr_refs_col(child, target_idx, target_name))
-    }
-
-    /// Returns `true` when every reference to `(target_idx, target_name)` inside
-    /// `expr` tests strictly emptiness (`= ''` / `<> ''`) or nullability
-    /// (`IS [NOT] NULL`), combined via boolean `AND`/`OR`/`NOT`.
-    fn expr_only_emptiness_or_nullability(
-        expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
-        target_idx: usize,
-        target_name: &str,
-    ) -> bool {
-        if !expr_refs_col(expr, target_idx, target_name) {
-            return true;
-        }
-        if let Some(isn) = (expr.as_ref() as &dyn Any).downcast_ref::<IsNullExpr>() {
-            return is_target_col(isn.arg(), target_idx, target_name);
-        }
-        if let Some(isnn) = (expr.as_ref() as &dyn Any).downcast_ref::<IsNotNullExpr>() {
-            return is_target_col(isnn.arg(), target_idx, target_name);
-        }
-        if let Some(not) = (expr.as_ref() as &dyn Any).downcast_ref::<NotExpr>() {
-            return expr_only_emptiness_or_nullability(not.arg(), target_idx, target_name);
-        }
-        if let Some(bin) = (expr.as_ref() as &dyn Any).downcast_ref::<BinaryExpr>() {
-            match bin.op() {
-                Operator::And | Operator::Or => {
-                    return expr_only_emptiness_or_nullability(bin.left(), target_idx, target_name)
-                        && expr_only_emptiness_or_nullability(
-                            bin.right(),
-                            target_idx,
-                            target_name,
-                        );
-                }
-                Operator::Eq | Operator::NotEq => {
-                    return (is_target_col(bin.left(), target_idx, target_name)
-                        && is_empty_str_lit(bin.right()))
-                        || (is_target_col(bin.right(), target_idx, target_name)
-                            && is_empty_str_lit(bin.left()));
-                }
-                _ => return false,
-            }
-        }
-        false
-    }
-
     let spec = &agg.spec;
     let KeyLayout::FixedPlusStr(fps_schema) = &spec.layout else {
         return (Vec::new(), Vec::new());
@@ -2124,74 +2255,25 @@ pub(crate) fn hash_only_col_ids_for_vortex_agg(
     };
 
     // Disqualify if any aggregate or computed column consumes the string key column.
-    for agg_kind in &spec.aggs {
-        match agg_kind {
-            AggKind::CountStar => {}
-            AggKind::Count { proj_col, .. }
-            | AggKind::Sum { proj_col, .. }
-            | AggKind::Avg { proj_col, .. }
-            | AggKind::Min { proj_col, .. }
-            | AggKind::Max { proj_col, .. }
-            | AggKind::MinBytes { proj_col, .. }
-            | AggKind::MaxBytes { proj_col, .. } => {
-                if *proj_col == str_proj_col {
-                    return (Vec::new(), Vec::new());
-                }
-            }
-        }
-    }
-    for cc in &spec.computed_cols {
-        if cc.input_proj_cols.contains(&str_proj_col) {
-            return (Vec::new(), Vec::new());
-        }
-    }
-
-    let file_schema = spec.file_scan_config.file_schema();
-    let num_file_cols = file_schema.fields().len();
-    let proj = spec.file_scan_config.file_source().projection();
-    let table_col_idx = match proj {
-        None => scan_col_idx,
-        Some(proj_exprs) => {
-            let Some(pexpr) = proj_exprs.as_ref().get(scan_col_idx) else {
-                return (Vec::new(), Vec::new());
-            };
-            let Some(col) = (pexpr.expr.as_ref() as &dyn Any).downcast_ref::<Column>() else {
-                return (Vec::new(), Vec::new());
-            };
-            let idx = col.index();
-            if idx >= num_file_cols || file_schema.field(idx).name() != col.name() {
-                return (Vec::new(), Vec::new());
-            }
-            idx
-        }
-    };
-    if table_col_idx >= num_file_cols {
-        return (Vec::new(), Vec::new());
-    }
-    let field = file_schema.field(table_col_idx);
-    if !matches!(
-        field.data_type(),
-        DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Utf8View
-            | DataType::Binary
-            | DataType::LargeBinary
-            | DataType::BinaryView
-    ) || field.data_type() != &fps_schema.str_col.data_type
+    if spec
+        .aggs
+        .iter()
+        .any(|agg_kind| agg_kind.proj_col() == Some(str_proj_col))
+        || spec
+            .computed_cols
+            .iter()
+            .any(|cc| cc.input_proj_cols.contains(&str_proj_col))
     {
         return (Vec::new(), Vec::new());
     }
 
-    if let Some(proj_exprs) = proj {
-        for (pos, pexpr) in proj_exprs.as_ref().iter().enumerate() {
-            if pos == scan_col_idx {
-                continue;
-            }
-            if expr_refs_col(&pexpr.expr, table_col_idx, field.name()) {
-                return (Vec::new(), Vec::new());
-            }
-        }
-    }
+    let Some(table_col_idx) =
+        resolve_hash_only_table_col_idx(spec, scan_col_idx, &fps_schema.str_col.data_type)
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    let file_schema = spec.file_scan_config.file_schema();
+    let field = file_schema.field(table_col_idx);
 
     let converter = crate::oracle::vortex_scan::oracle_expression_converter();
     let mut needs_emptiness_pred = false;

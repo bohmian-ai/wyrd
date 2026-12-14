@@ -36,7 +36,9 @@ const MERGE_DENSE_UNRESOLVED: u32 = u32::MAX;
 #[inline]
 fn small_nonneg_int_key<K: MergeGroupKey>(key: K) -> Option<usize> {
     let any = &key as &dyn std::any::Any;
-    let val = if let Some(&super::Int64GroupKey(v)) = any.downcast_ref::<super::Int64GroupKey>() {
+    let val = if let Some(&super::Int32GroupKey(v)) = any.downcast_ref::<super::Int32GroupKey>() {
+        i64::from(v?)
+    } else if let Some(&super::Int64GroupKey(v)) = any.downcast_ref::<super::Int64GroupKey>() {
         v?
     } else if let Some(&super::FusedGroupKey::Int64(v)) = any.downcast_ref::<super::FusedGroupKey>()
     {
@@ -444,20 +446,17 @@ impl<K: MergeGroupKey> MergeTable<K> {
     /// Panics if the number of distinct groups in a single partition exceeds
     /// `u32::MAX`.
     #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal merge-table probe/insert passing key, hash, rider kinds, arena, hasher, reservation, and base bytes"
-    )]
     pub fn try_probe_or_insert(
         &mut self,
         key: K,
         hash: u64,
-        rider_kinds: &[RiderKind],
-        arena: &ByteArena,
-        hasher: &LocalByteHasher,
+        ctx: &PartitionMergeContext<'_>,
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<(usize, bool)> {
+        let rider_kinds = ctx.rider_kinds;
+        let arena = ctx.arena;
+        let hasher = ctx.hasher;
         let th = table_hash(hash);
         let (table_peak, vec_growth) = self.next_insert_peak_growth_bytes();
         let total_peak = table_peak.saturating_add(vec_growth);
@@ -552,20 +551,16 @@ impl<K: MergeGroupKey> MergeTable<K> {
     /// Panics if the number of distinct groups in one partition exceeds
     /// `u32::MAX`.
     #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "direct owner fold passing key, distinct index, rider kinds, arena, hasher, reservation, and base bytes"
-    )]
-    pub fn try_fold_distinct_one(
+    pub(crate) fn try_fold_distinct_one(
         &mut self,
         key: K,
         distinct_idx: usize,
-        rider_kinds: &[RiderKind],
-        arena: &ByteArena,
-        hasher: &LocalByteHasher,
+        ctx: &PartitionMergeContext<'_>,
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<()> {
+        let arena = ctx.arena;
+        let hasher = ctx.hasher;
         #[cfg(test)]
         {
             self.group_table_lookups
@@ -613,8 +608,7 @@ impl<K: MergeGroupKey> MergeTable<K> {
         }
 
         let h = key.hash_key(arena, hasher);
-        let (slot, _) =
-            self.try_probe_or_insert(key, h, rider_kinds, arena, hasher, tracked, base_bytes)?;
+        let (slot, _) = self.try_probe_or_insert(key, h, ctx, tracked, base_bytes)?;
         self.add_distinct_count(slot, distinct_idx, 1);
         self.last_slot = Some((key, slot));
         Ok(())
@@ -634,21 +628,17 @@ impl<K: MergeGroupKey> MergeTable<K> {
     /// Panics if the number of distinct groups in one partition exceeds
     /// `u32::MAX` or `distinct_idx >= self.num_distincts`.
     #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "direct owner partial fold passing key, distinct index, scalar, rider kinds, arena, hasher, reservation, and base bytes"
-    )]
     pub(crate) fn try_fold_distinct_value(
         &mut self,
         key: K,
         distinct_idx: usize,
         val: impl DistinctValue,
-        rider_kinds: &[RiderKind],
-        arena: &ByteArena,
-        hasher: &LocalByteHasher,
+        ctx: &PartitionMergeContext<'_>,
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<()> {
+        let arena = ctx.arena;
+        let hasher = ctx.hasher;
         #[cfg(test)]
         {
             self.group_table_lookups
@@ -667,8 +657,7 @@ impl<K: MergeGroupKey> MergeTable<K> {
             s
         } else {
             let h = key.hash_key(arena, hasher);
-            let (s, _) =
-                self.try_probe_or_insert(key, h, rider_kinds, arena, hasher, tracked, base_bytes)?;
+            let (s, _) = self.try_probe_or_insert(key, h, ctx, tracked, base_bytes)?;
             self.last_slot = Some((key, s));
             s
         };
@@ -702,7 +691,6 @@ impl<K: MergeGroupKey> MergeTable<K> {
         base_bytes: usize,
         prev_alloc: &mut usize,
     ) -> DataFusionResult<()> {
-        let rider_kinds = ctx.rider_kinds;
         let arena = ctx.arena;
         let hasher = ctx.hasher;
         let keys = &chunk.keys;
@@ -731,15 +719,8 @@ impl<K: MergeGroupKey> MergeTable<K> {
                 self.table.prefetch(table_hash(ah));
                 prefetch_slice_element(keys, ahead);
             }
-            let (slot, _inserted) = self.try_probe_or_insert(
-                keys[i],
-                h,
-                rider_kinds,
-                arena,
-                hasher,
-                tracked,
-                base_bytes,
-            )?;
+            let (slot, _inserted) =
+                self.try_probe_or_insert(keys[i], h, ctx, tracked, base_bytes)?;
             if num_riders > 0 {
                 let dst_base = slot * num_riders;
                 let src_base = i * num_riders;
@@ -779,7 +760,6 @@ impl<K: MergeGroupKey> MergeTable<K> {
         base_bytes: usize,
         prev_alloc: &mut usize,
     ) -> DataFusionResult<bool> {
-        let rider_kinds = ctx.rider_kinds;
         let arena = ctx.arena;
         let hasher = ctx.hasher;
         let keys = &chunk.keys;
@@ -804,7 +784,7 @@ impl<K: MergeGroupKey> MergeTable<K> {
                     return Ok(false);
                 }
             } else {
-                self.try_probe_or_insert(key, h, rider_kinds, arena, hasher, tracked, base_bytes)?
+                self.try_probe_or_insert(key, h, ctx, tracked, base_bytes)?
                     .0
             };
             if num_riders > 0 {

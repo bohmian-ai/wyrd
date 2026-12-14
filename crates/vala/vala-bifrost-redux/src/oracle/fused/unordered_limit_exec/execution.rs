@@ -10,15 +10,18 @@ use crate::oracle::profile::{
 };
 use crate::oracle::vortex_engine::unordered_limit::scan::{AdaptivePilot, VortexBatchStream};
 use arrow::array::{
-    ArrayRef, BinaryBuilder, BinaryViewBuilder, BooleanBuilder, Date32Builder, Date64Builder,
-    Int8Builder, Int16Builder, Int32Builder, Int64Array, Int64Builder, LargeBinaryBuilder,
-    LargeStringBuilder, RecordBatch, StringBuilder, StringViewBuilder, TimestampMicrosecondBuilder,
-    TimestampMillisecondBuilder, TimestampNanosecondBuilder, TimestampSecondBuilder, UInt8Builder,
-    UInt16Builder, UInt32Builder, UInt64Builder,
+    ArrayRef, BinaryBuilder, BinaryViewBuilder, BooleanBuilder, Int64Array, LargeBinaryBuilder,
+    LargeStringBuilder, PrimitiveBuilder, RecordBatch, StringBuilder, StringViewBuilder,
 };
-use arrow::datatypes::{DataType, SchemaRef, TimeUnit};
+use arrow::datatypes::{
+    ArrowPrimitiveType, DataType, Date32Type, Date64Type, Int8Type, Int16Type, Int32Type,
+    Int64Type, SchemaRef, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::object_store::ObjectStore;
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,12 +32,13 @@ use vortex::array::VortexSessionExecute as _;
 #[cfg(test)]
 use super::{AtomicOrdering, AtomicUsize, PhaseBStats};
 use super::{
-    CANCEL_POLL_ROW_MASK, CompositeKeyVal, EscapeWorkerResult, FusedUnorderedLimitSpec,
-    LINEAR_PRIMARY_FILTER_MAX, LockedGroupMatcher, Morsel, MorselScheduler, SharedProbeDictCache,
-    TwoPassOutputCol, UnorderedLimitSubstrateMetrics, admit_and_decode_scan_batch,
-    arrow_varlen_byte_len, build_phase_b_primary_pushdown, check_cancelled,
-    composite_key_owned_bytes, extract_composite_key_val, find_matching_group_in_rb,
-    hash_map_backing_bytes, reserve_count_entry, run_parallel_escape_worker, run_phase_b_worker,
+    CANCEL_POLL_ROW_MASK, CompositeKeyVal, EscapeWorkerResult, EscapeWorkerShared,
+    FusedUnorderedLimitSpec, LINEAR_PRIMARY_FILTER_MAX, LockedGroupMatcher, Morsel,
+    MorselScheduler, PhaseBShared, SharedProbeDictCache, TwoPassOutputCol,
+    UnorderedLimitSubstrateMetrics, admit_and_decode_scan_batch, arrow_varlen_byte_len,
+    build_phase_b_primary_pushdown, check_cancelled, composite_key_owned_bytes,
+    extract_composite_key_val, find_matching_group_in_rb, hash_map_backing_bytes,
+    reserve_count_entry, run_parallel_escape_worker, run_phase_b_worker,
 };
 
 /// Computes exact total UTF-8/binary payload byte length for group column `pos`.
@@ -112,56 +116,72 @@ fn estimate_unordered_limit_output_bytes(
     total
 }
 
-/// Emits one output group-key column using exact pre-admitted builder
-/// capacities matching [`estimate_unordered_limit_output_bytes`].
+/// Appends signed integer or temporal `CompositeKeyVal::Int64` keys into a
+/// pre-sized Arrow primitive builder.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError`] on mismatched key variant or unsupported type.
-fn emit_unordered_key_column(
+/// Returns [`DataFusionError::Internal`] if a key variant is neither `Int64`
+/// nor `Null`.
+fn emit_signed_prim<T: ArrowPrimitiveType>(
+    mut b: PrimitiveBuilder<T>,
+    rows: &[(Vec<CompositeKeyVal>, i64)],
+    pos: usize,
+    conv: impl Fn(i64) -> T::Native,
+) -> DataFusionResult<ArrayRef> {
+    for (k, _) in rows {
+        match &k[pos] {
+            CompositeKeyVal::Int64(v) => b.append_value(conv(*v)),
+            CompositeKeyVal::Null => b.append_null(),
+            other => {
+                return Err(DataFusionError::Internal(format!(
+                    "mismatched signed integer key value: {other:?}"
+                )));
+            }
+        }
+    }
+    Ok(Arc::new(b.finish()))
+}
+
+/// Appends unsigned integer `CompositeKeyVal::UInt64` keys into a pre-sized
+/// Arrow primitive builder.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] if a key variant is neither `UInt64`
+/// nor `Null`.
+fn emit_unsigned_prim<T: ArrowPrimitiveType>(
+    mut b: PrimitiveBuilder<T>,
+    rows: &[(Vec<CompositeKeyVal>, i64)],
+    pos: usize,
+    conv: impl Fn(u64) -> T::Native,
+) -> DataFusionResult<ArrayRef> {
+    for (k, _) in rows {
+        match &k[pos] {
+            CompositeKeyVal::UInt64(v) => b.append_value(conv(*v)),
+            CompositeKeyVal::Null => b.append_null(),
+            other => {
+                return Err(DataFusionError::Internal(format!(
+                    "mismatched unsigned integer key value: {other:?}"
+                )));
+            }
+        }
+    }
+    Ok(Arc::new(b.finish()))
+}
+
+/// Emits one UTF-8 (`Utf8`, `LargeUtf8`, `Utf8View`) key column with exact
+/// pre-admitted capacities.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] on mismatched key variant.
+fn emit_unordered_utf8_column(
     dt: &DataType,
     rows: &[(Vec<CompositeKeyVal>, i64)],
     pos: usize,
 ) -> DataFusionResult<ArrayRef> {
     let n = rows.len();
-    /// Appends signed integer or temporal `CompositeKeyVal::Int64` keys into a
-    /// pre-sized Arrow primitive builder.
-    macro_rules! emit_signed {
-        ($builder:expr, $conv:expr) => {{
-            let mut b = $builder;
-            for (k, _) in rows {
-                match &k[pos] {
-                    CompositeKeyVal::Int64(v) => b.append_value($conv(*v)),
-                    CompositeKeyVal::Null => b.append_null(),
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "mismatched signed integer key value: {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }};
-    }
-    /// Appends unsigned integer `CompositeKeyVal::UInt64` keys into a
-    /// pre-sized Arrow primitive builder.
-    macro_rules! emit_unsigned {
-        ($builder:expr, $conv:expr) => {{
-            let mut b = $builder;
-            for (k, _) in rows {
-                match &k[pos] {
-                    CompositeKeyVal::UInt64(v) => b.append_value($conv(*v)),
-                    CompositeKeyVal::Null => b.append_null(),
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "mismatched unsigned integer key value: {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }};
-    }
     match dt {
         DataType::Utf8 => {
             let mut b = StringBuilder::with_capacity(n, exact_group_varlen_bytes(rows, pos));
@@ -216,6 +236,23 @@ fn emit_unordered_key_column(
             }
             Ok(Arc::new(b.finish()))
         }
+        other => unreachable!("unexpected non-utf8 type {other:?}"),
+    }
+}
+
+/// Emits one binary (`Binary`, `LargeBinary`, `BinaryView`) key column with
+/// exact pre-admitted capacities.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] on mismatched key variant.
+fn emit_unordered_binary_column(
+    dt: &DataType,
+    rows: &[(Vec<CompositeKeyVal>, i64)],
+    pos: usize,
+) -> DataFusionResult<ArrayRef> {
+    let n = rows.len();
+    match dt {
         DataType::Binary => {
             let mut b = BinaryBuilder::with_capacity(n, exact_group_varlen_bytes(rows, pos));
             for (k, _) in rows {
@@ -269,6 +306,109 @@ fn emit_unordered_key_column(
             }
             Ok(Arc::new(b.finish()))
         }
+        other => unreachable!("unexpected non-binary type {other:?}"),
+    }
+}
+
+/// Emits one signed integer or temporal key column with exact pre-admitted
+/// builder capacity.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] on mismatched key variant.
+fn emit_unordered_signed_column(
+    dt: &DataType,
+    rows: &[(Vec<CompositeKeyVal>, i64)],
+    pos: usize,
+) -> DataFusionResult<ArrayRef> {
+    let n = rows.len();
+    match dt {
+        DataType::Int8 => emit_signed_prim(
+            PrimitiveBuilder::<Int8Type>::with_capacity(n),
+            rows,
+            pos,
+            |v| i8::try_from(v).unwrap_or(0),
+        ),
+        DataType::Int16 => emit_signed_prim(
+            PrimitiveBuilder::<Int16Type>::with_capacity(n),
+            rows,
+            pos,
+            |v| i16::try_from(v).unwrap_or(0),
+        ),
+        DataType::Int32 => emit_signed_prim(
+            PrimitiveBuilder::<Int32Type>::with_capacity(n),
+            rows,
+            pos,
+            |v| i32::try_from(v).unwrap_or(0),
+        ),
+        DataType::Int64 => emit_signed_prim(
+            PrimitiveBuilder::<Int64Type>::with_capacity(n),
+            rows,
+            pos,
+            |v| v,
+        ),
+        DataType::Date32 => emit_signed_prim(
+            PrimitiveBuilder::<Date32Type>::with_capacity(n),
+            rows,
+            pos,
+            |v| i32::try_from(v).unwrap_or(0),
+        ),
+        DataType::Date64 => emit_signed_prim(
+            PrimitiveBuilder::<Date64Type>::with_capacity(n),
+            rows,
+            pos,
+            |v| v,
+        ),
+        DataType::Timestamp(TimeUnit::Second, tz) => emit_signed_prim(
+            PrimitiveBuilder::<TimestampSecondType>::with_capacity(n).with_timezone_opt(tz.clone()),
+            rows,
+            pos,
+            |v| v,
+        ),
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => emit_signed_prim(
+            PrimitiveBuilder::<TimestampMillisecondType>::with_capacity(n)
+                .with_timezone_opt(tz.clone()),
+            rows,
+            pos,
+            |v| v,
+        ),
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => emit_signed_prim(
+            PrimitiveBuilder::<TimestampMicrosecondType>::with_capacity(n)
+                .with_timezone_opt(tz.clone()),
+            rows,
+            pos,
+            |v| v,
+        ),
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => emit_signed_prim(
+            PrimitiveBuilder::<TimestampNanosecondType>::with_capacity(n)
+                .with_timezone_opt(tz.clone()),
+            rows,
+            pos,
+            |v| v,
+        ),
+        other => unreachable!("unexpected non-signed type {other:?}"),
+    }
+}
+
+/// Emits one output group-key column using exact pre-admitted builder
+/// capacities matching [`estimate_unordered_limit_output_bytes`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on mismatched key variant or unsupported type.
+fn emit_unordered_key_column(
+    dt: &DataType,
+    rows: &[(Vec<CompositeKeyVal>, i64)],
+    pos: usize,
+) -> DataFusionResult<ArrayRef> {
+    let n = rows.len();
+    match dt {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            emit_unordered_utf8_column(dt, rows, pos)
+        }
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+            emit_unordered_binary_column(dt, rows, pos)
+        }
         DataType::Boolean => {
             let mut b = BooleanBuilder::with_capacity(n);
             for (k, _) in rows {
@@ -284,39 +424,37 @@ fn emit_unordered_key_column(
             }
             Ok(Arc::new(b.finish()))
         }
-        DataType::Int8 => emit_signed!(Int8Builder::with_capacity(n), |v| i8::try_from(v)
-            .unwrap_or(0)),
-        DataType::Int16 => emit_signed!(Int16Builder::with_capacity(n), |v| i16::try_from(v)
-            .unwrap_or(0)),
-        DataType::Int32 => emit_signed!(Int32Builder::with_capacity(n), |v| i32::try_from(v)
-            .unwrap_or(0)),
-        DataType::Int64 => emit_signed!(Int64Builder::with_capacity(n), |v| v),
-        DataType::Date32 => emit_signed!(Date32Builder::with_capacity(n), |v| i32::try_from(v)
-            .unwrap_or(0)),
-        DataType::Date64 => emit_signed!(Date64Builder::with_capacity(n), |v| v),
-        DataType::Timestamp(TimeUnit::Second, tz) => emit_signed!(
-            TimestampSecondBuilder::with_capacity(n).with_timezone_opt(tz.clone()),
-            |v| v
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Timestamp(_, _) => emit_unordered_signed_column(dt, rows, pos),
+        DataType::UInt8 => emit_unsigned_prim(
+            PrimitiveBuilder::<UInt8Type>::with_capacity(n),
+            rows,
+            pos,
+            |v| u8::try_from(v).unwrap_or(0),
         ),
-        DataType::Timestamp(TimeUnit::Millisecond, tz) => emit_signed!(
-            TimestampMillisecondBuilder::with_capacity(n).with_timezone_opt(tz.clone()),
-            |v| v
+        DataType::UInt16 => emit_unsigned_prim(
+            PrimitiveBuilder::<UInt16Type>::with_capacity(n),
+            rows,
+            pos,
+            |v| u16::try_from(v).unwrap_or(0),
         ),
-        DataType::Timestamp(TimeUnit::Microsecond, tz) => emit_signed!(
-            TimestampMicrosecondBuilder::with_capacity(n).with_timezone_opt(tz.clone()),
-            |v| v
+        DataType::UInt32 => emit_unsigned_prim(
+            PrimitiveBuilder::<UInt32Type>::with_capacity(n),
+            rows,
+            pos,
+            |v| u32::try_from(v).unwrap_or(0),
         ),
-        DataType::Timestamp(TimeUnit::Nanosecond, tz) => emit_signed!(
-            TimestampNanosecondBuilder::with_capacity(n).with_timezone_opt(tz.clone()),
-            |v| v
+        DataType::UInt64 => emit_unsigned_prim(
+            PrimitiveBuilder::<UInt64Type>::with_capacity(n),
+            rows,
+            pos,
+            |v| v,
         ),
-        DataType::UInt8 => emit_unsigned!(UInt8Builder::with_capacity(n), |v| u8::try_from(v)
-            .unwrap_or(0)),
-        DataType::UInt16 => emit_unsigned!(UInt16Builder::with_capacity(n), |v| u16::try_from(v)
-            .unwrap_or(0)),
-        DataType::UInt32 => emit_unsigned!(UInt32Builder::with_capacity(n), |v| u32::try_from(v)
-            .unwrap_or(0)),
-        DataType::UInt64 => emit_unsigned!(UInt64Builder::with_capacity(n), |v| v),
         other => super::super::two_pass_exec::emit_key_column(other, rows, pos),
     }
 }
@@ -430,6 +568,550 @@ const EMPTY_PHASE_B_STATS: PhaseBStatsOut = None;
 #[cfg(not(test))]
 const EMPTY_PHASE_B_STATS: PhaseBStatsOut = ();
 
+/// Seeded initial work for one parallel completion or escape worker.
+type WorkerSeed = (usize, Option<VortexBatchStream>, Option<Morsel>);
+
+/// Shared execution environment constructed once by
+/// [`execute_unordered_limit_inner`] and passed to pilot, escape, and Phase B
+/// execution helpers.
+struct UnorderedLimitRunEnv<'a> {
+    /// Operator specification.
+    spec: Arc<FusedUnorderedLimitSpec>,
+    /// DataFusion task context.
+    context: Arc<TaskContext>,
+    /// Execution plan metric set.
+    metrics: &'a ExecutionPlanMetricsSet,
+    /// Output partition index.
+    partition: usize,
+    /// Substrate diagnostic metric counters.
+    substrate: UnorderedLimitSubstrateMetrics,
+    /// Query memory pool.
+    pool: Arc<dyn MemoryPool>,
+    /// Shared worker cancellation token (cancelled on drop).
+    worker_cancel: CancellationToken,
+    /// Stealable morsel scheduler.
+    scheduler: Arc<MorselScheduler>,
+    /// Reservation retaining scheduler memory until parallel fan-out finishes.
+    sched_res: FusedReservation,
+    /// Object store backing the selected Vortex files.
+    object_store: Arc<dyn ObjectStore>,
+    /// Configured worker parallelism.
+    target_partitions: usize,
+}
+
+/// Folds one decoded Arrow pilot batch into `groups`, charging the batch and
+/// any newly copied keys against `reservation`.
+///
+/// # Errors
+///
+/// Propagates cancellation, key extraction, and reservation errors.
+fn consume_pilot_record_batch(
+    rb: &RecordBatch,
+    batch_bytes: usize,
+    spec: &FusedUnorderedLimitSpec,
+    groups: &mut PilotGroups,
+    reservation: &mut FusedReservation,
+    worker_cancel: &CancellationToken,
+) -> DataFusionResult<()> {
+    let row_fixed_key_bytes = spec
+        .group_scan_cols
+        .len()
+        .saturating_mul(size_of::<CompositeKeyVal>());
+    for row in 0..rb.num_rows() {
+        if (row & CANCEL_POLL_ROW_MASK) == 0 {
+            check_cancelled(Some(worker_cancel))?;
+        }
+        if groups.keys.len() <= LINEAR_PRIMARY_FILTER_MAX {
+            if let Some(slot) =
+                find_matching_group_in_rb(rb, row, &spec.group_scan_cols, &groups.keys)?
+            {
+                groups.counts[slot] = groups.counts[slot].saturating_add(1);
+                continue;
+            }
+            if groups.keys.len() >= spec.limit {
+                continue;
+            }
+        }
+
+        let row_varlen_bytes: usize = spec
+            .group_scan_cols
+            .iter()
+            .map(|&(scan_col, _)| arrow_varlen_byte_len(rb.column(scan_col).as_ref(), row))
+            .sum();
+        let live_pilot_bytes = groups.retained_bytes();
+        reservation.sync(
+            live_pilot_bytes
+                .saturating_add(batch_bytes)
+                .saturating_add(row_fixed_key_bytes)
+                .saturating_add(row_varlen_bytes),
+        )?;
+        let mut key = Vec::with_capacity(spec.group_scan_cols.len());
+        for &(scan_col, _) in &spec.group_scan_cols {
+            key.push(extract_composite_key_val(
+                rb.column(scan_col).as_ref(),
+                row,
+            )?);
+        }
+        groups.add(key, 1, spec.limit, batch_bytes, reservation)?;
+    }
+    Ok(())
+}
+
+/// Phase A (Pilot): scans pilot batches until `spec.limit` groups lock or
+/// discovery stalls, returning the discovered [`PilotGroups`], remaining worker
+/// seeds, and pilot morsel count.
+///
+/// # Errors
+///
+/// Propagates cancellation, scan/decode, and memory-pool exhaustion errors.
+async fn run_pilot_discovery(
+    env: &UnorderedLimitRunEnv<'_>,
+    reservation: &mut FusedReservation,
+) -> DataFusionResult<(PilotGroups, Vec<WorkerSeed>, usize)> {
+    let vx_session = env.spec.vortex_source.vortex_session().clone();
+    let mut ctx = vx_session.create_execution_ctx();
+    let mut groups = PilotGroups::default();
+    let mut pilot = AdaptivePilot::new(
+        env.spec.limit,
+        &env.scheduler,
+        &env.spec.vortex_source,
+        &env.spec.file_scan_config,
+        &env.object_store,
+        Some(&env.worker_cancel),
+    );
+    while let Some(scan_batch) = pilot.next_batch(groups.keys.len()).await? {
+        env.substrate.segments_scanned.add(1);
+        let live_pilot_bytes = groups.retained_bytes();
+        let Some((rb, batch_bytes)) = admit_and_decode_scan_batch(
+            scan_batch,
+            &env.spec.raw_schema,
+            &mut ctx,
+            reservation,
+            live_pilot_bytes,
+        )?
+        else {
+            continue;
+        };
+        consume_pilot_record_batch(
+            &rb,
+            batch_bytes,
+            &env.spec,
+            &mut groups,
+            reservation,
+            &env.worker_cancel,
+        )?;
+        drop(rb);
+        reservation.sync(groups.retained_bytes())?;
+    }
+    let pilot_morsels_scanned = pilot.files_opened;
+    env.substrate.files_opened.add(pilot_morsels_scanned);
+    env.substrate.scans_built.add(pilot_morsels_scanned);
+    env.substrate.bytes_read.add(pilot.bytes_read);
+    let mut pilot_leftover_stream = pilot.into_remainder();
+
+    let mut seeds = Vec::with_capacity(env.target_partitions);
+    for worker_idx in 0..env.target_partitions {
+        let initial_stream = if worker_idx == 0 {
+            pilot_leftover_stream.take()
+        } else {
+            None
+        };
+        let initial_morsel = if initial_stream.is_some() {
+            None
+        } else {
+            env.scheduler.next_for_worker(worker_idx)
+        };
+        if initial_stream.is_some() || initial_morsel.is_some() {
+            seeds.push((worker_idx, initial_stream, initial_morsel));
+        }
+    }
+    Ok((groups, seeds, pilot_morsels_scanned))
+}
+
+/// Joins all parallel-escape workers and merges their local count maps into
+/// `groups`, keeping each worker's charge live until ownership moves or drops.
+///
+/// # Errors
+///
+/// Cancels and drains sibling workers before propagating the first error.
+async fn join_and_merge_escape_workers(
+    join_set: &mut JoinSet<EscapeWorkerResult>,
+    groups: &mut PilotGroups,
+    limit: usize,
+    reservation: &mut FusedReservation,
+    worker_cancel: &CancellationToken,
+) -> DataFusionResult<()> {
+    let merge_res: DataFusionResult<()> = async {
+        while let Some(joined) = join_set.join_next().await {
+            let (worker_map, mut worker_key_bytes, mut worker_res) = joined.map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "FusedUnorderedLimitExec escape worker task failed: {e}"
+                ))
+            })??;
+            let worker_backing =
+                hash_map_backing_bytes::<Vec<CompositeKeyVal>, i64>(worker_map.capacity());
+            for (key, cnt) in worker_map {
+                let key_bytes = composite_key_owned_bytes(&key, key.capacity());
+                groups.add(key, cnt, limit, 0, reservation)?;
+                worker_key_bytes = worker_key_bytes.saturating_sub(key_bytes);
+                worker_res.sync_exact(worker_backing.saturating_add(worker_key_bytes))?;
+            }
+            drop(worker_res);
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(err) = merge_res {
+        worker_cancel.cancel();
+        abort_and_drain_join_set(join_set).await;
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Pilot escape fan-out: executes remaining work across parallel grouping
+/// workers when Phase A stalls below `spec.limit` groups and merges counts
+/// with exact single-count semantics before truncating to `spec.limit`.
+///
+/// # Errors
+///
+/// Propagates cancellation, worker panic/error, and memory-pool exhaustion.
+async fn run_pilot_escape_fanout(
+    env: UnorderedLimitRunEnv<'_>,
+    mut groups: PilotGroups,
+    seeds: Vec<WorkerSeed>,
+    pilot_morsels_scanned: usize,
+    mut reservation: FusedReservation,
+) -> DataFusionResult<(RecordBatch, Option<FusedReservation>, PhaseBStatsOut)> {
+    #[cfg(test)]
+    let escape_stats = {
+        let stats = Arc::new(PhaseBStats::default());
+        if let Some(overlap) = env
+            .context
+            .session_config()
+            .get_extension::<super::tests::BatchOverlap>()
+        {
+            stats.overlap.get_or_init(|| overlap);
+        }
+        stats
+            .pilot_morsels_scanned
+            .store(pilot_morsels_scanned, AtomicOrdering::Relaxed);
+        stats.pilot_escaped.store(1, AtomicOrdering::Relaxed);
+        stats
+    };
+    #[cfg(not(test))]
+    let _ = pilot_morsels_scanned;
+
+    let shared = Arc::new(EscapeWorkerShared {
+        scheduler: Arc::clone(&env.scheduler),
+        spec: Arc::clone(&env.spec),
+        object_store: Arc::clone(&env.object_store),
+        pool: Arc::clone(&env.pool),
+        substrate: env.substrate.clone(),
+        attempt_cancel: Some(env.worker_cancel.clone()),
+        #[cfg(test)]
+        stats: Arc::clone(&escape_stats),
+    });
+    let mut join_set: JoinSet<EscapeWorkerResult> = JoinSet::new();
+    for (worker_idx, initial_stream, initial_morsel) in seeds {
+        join_set.spawn(run_parallel_escape_worker(
+            worker_idx,
+            initial_stream,
+            initial_morsel,
+            Arc::clone(&shared),
+        ));
+    }
+    drop(shared);
+
+    join_and_merge_escape_workers(
+        &mut join_set,
+        &mut groups,
+        env.spec.limit,
+        &mut reservation,
+        &env.worker_cancel,
+    )
+    .await?;
+
+    drop(env.scheduler);
+    drop(env.sched_res);
+    let PilotGroups {
+        keys: locked_keys,
+        counts: pilot_counts,
+        index,
+        key_bytes,
+    } = groups;
+    drop(index);
+
+    #[cfg(test)]
+    let out_stats = Some(escape_stats);
+    #[cfg(not(test))]
+    let out_stats = ();
+
+    let emitted_groups = locked_keys.len();
+    if emitted_groups > 0 {
+        record_unordered_limit_locked_groups(env.metrics, env.partition, emitted_groups);
+    }
+    if emitted_groups == 0 {
+        return Ok((
+            RecordBatch::new_empty(Arc::clone(&env.spec.output_schema)),
+            None,
+            out_stats,
+        ));
+    }
+
+    let batch = finish_counts(
+        &env.spec,
+        locked_keys,
+        pilot_counts,
+        key_bytes,
+        &mut reservation,
+    )?;
+    Ok((batch, Some(reservation), out_stats))
+}
+
+/// Snapshots the test-only [`PhaseBStats`] atomic counters out of `matcher`
+/// before `Arc::try_unwrap(matcher)` consumes it.
+#[cfg(test)]
+fn snapshot_phase_b_stats(matcher: &LockedGroupMatcher) -> Arc<PhaseBStats> {
+    Arc::new(PhaseBStats {
+        overlap: std::sync::OnceLock::new(),
+        prepared_tiles: AtomicUsize::new(
+            matcher.stats.prepared_tiles.load(AtomicOrdering::Relaxed),
+        ),
+        rows_rejected_on_fixed_key: AtomicUsize::new(
+            matcher
+                .stats
+                .rows_rejected_on_fixed_key
+                .load(AtomicOrdering::Relaxed),
+        ),
+        secondary_probes: AtomicUsize::new(
+            matcher.stats.secondary_probes.load(AtomicOrdering::Relaxed),
+        ),
+        secondary_spans_peeled: AtomicUsize::new(
+            matcher
+                .stats
+                .secondary_spans_peeled
+                .load(AtomicOrdering::Relaxed),
+        ),
+        in_flight_workers: AtomicUsize::new(
+            matcher
+                .stats
+                .in_flight_workers
+                .load(AtomicOrdering::Relaxed),
+        ),
+        peak_concurrent_workers: AtomicUsize::new(
+            matcher
+                .stats
+                .peak_concurrent_workers
+                .load(AtomicOrdering::Relaxed),
+        ),
+        pilot_morsels_scanned: AtomicUsize::new(
+            matcher
+                .stats
+                .pilot_morsels_scanned
+                .load(AtomicOrdering::Relaxed),
+        ),
+        pilot_escaped: AtomicUsize::new(0),
+        phase_b_predicate_pushed: AtomicUsize::new(
+            matcher
+                .stats
+                .phase_b_predicate_pushed
+                .load(AtomicOrdering::Relaxed),
+        ),
+        phase_b_rows_received: AtomicUsize::new(
+            matcher
+                .stats
+                .phase_b_rows_received
+                .load(AtomicOrdering::Relaxed),
+        ),
+    })
+}
+
+/// Builds the shared immutable [`PhaseBShared`] context for parallel workers,
+/// attempting optional primary-key pushdown into `VortexSource`.
+fn build_phase_b_shared(
+    env: &UnorderedLimitRunEnv<'_>,
+    matcher: &Arc<LockedGroupMatcher>,
+    pilot_morsels_scanned: usize,
+) -> Arc<PhaseBShared> {
+    let (phase_b_source, phase_b_config, pushed_primary_pred) = matcher
+        .primary_fixed
+        .as_ref()
+        .and_then(|filter| {
+            build_phase_b_primary_pushdown(&env.spec, filter, &env.worker_cancel, &env.pool)
+        })
+        .map_or_else(
+            || {
+                (
+                    Arc::clone(&env.spec.vortex_source),
+                    Arc::new(env.spec.file_scan_config.clone()),
+                    false,
+                )
+            },
+            |(vs, fsc)| (vs, Arc::new(fsc), true),
+        );
+    #[cfg(test)]
+    {
+        if let Some(overlap) = env
+            .context
+            .session_config()
+            .get_extension::<super::tests::BatchOverlap>()
+        {
+            matcher.stats.overlap.get_or_init(|| overlap);
+        }
+        matcher
+            .stats
+            .pilot_morsels_scanned
+            .store(pilot_morsels_scanned, AtomicOrdering::Relaxed);
+        matcher
+            .stats
+            .phase_b_predicate_pushed
+            .store(usize::from(pushed_primary_pred), AtomicOrdering::Relaxed);
+    }
+    #[cfg(not(test))]
+    let _ = (pilot_morsels_scanned, pushed_primary_pred);
+
+    let decoded_onpair_cache = env
+        .context
+        .session_config()
+        .get_extension::<crate::storage::DecodedOnPairCache>();
+    let shared_dicts = Arc::new(SharedProbeDictCache::new(
+        &env.pool,
+        decoded_onpair_cache,
+        Some(env.worker_cancel.clone()),
+    ));
+    Arc::new(PhaseBShared {
+        scheduler: Arc::clone(&env.scheduler),
+        spec: Arc::clone(&env.spec),
+        phase_b_source,
+        phase_b_config,
+        matcher: Arc::clone(matcher),
+        object_store: Arc::clone(&env.object_store),
+        shared_dicts,
+        pool: Arc::clone(&env.pool),
+        substrate: env.substrate.clone(),
+        attempt_cancel: Some(env.worker_cancel.clone()),
+    })
+}
+
+/// Joins all spawned Phase B workers and accumulates their local counts into
+/// `pilot_counts`, cancelling and draining sibling workers on any error.
+///
+/// # Errors
+///
+/// Propagates the first worker error or task join failure.
+async fn join_phase_b_workers(
+    join_set: &mut JoinSet<DataFusionResult<(Vec<i64>, FusedReservation)>>,
+    pilot_counts: &mut [i64],
+    worker_cancel: &CancellationToken,
+) -> DataFusionResult<()> {
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok((worker_counts, _worker_res))) => {
+                for (dst, &src) in pilot_counts.iter_mut().zip(&worker_counts) {
+                    *dst = dst.saturating_add(src);
+                }
+            }
+            Ok(Err(err)) => {
+                worker_cancel.cancel();
+                abort_and_drain_join_set(join_set).await;
+                return Err(err);
+            }
+            Err(join_err) => {
+                worker_cancel.cancel();
+                abort_and_drain_join_set(join_set).await;
+                return Err(DataFusionError::Execution(format!(
+                    "FusedUnorderedLimitExec worker task failed: {join_err}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Phase B (Parallel completion): fans out remaining work over locked groups
+/// using fixed-key-first prepared tiles and merges worker counts into the
+/// retained output [`RecordBatch`].
+///
+/// # Errors
+///
+/// Propagates cancellation, worker panic/error, and memory-pool exhaustion.
+async fn run_phase_b_fanout(
+    env: UnorderedLimitRunEnv<'_>,
+    groups: PilotGroups,
+    seeds: Vec<WorkerSeed>,
+    pilot_morsels_scanned: usize,
+    mut reservation: FusedReservation,
+) -> DataFusionResult<(RecordBatch, Option<FusedReservation>, PhaseBStatsOut)> {
+    let PilotGroups {
+        keys: locked_keys,
+        counts: mut pilot_counts,
+        index,
+        key_bytes: locked_key_heap_bytes,
+    } = groups;
+    drop(index);
+
+    let locked_groups = locked_keys.len();
+    if locked_groups > 0 {
+        record_unordered_limit_locked_groups(env.metrics, env.partition, locked_groups);
+    }
+    if locked_groups == 0 {
+        return Ok((
+            RecordBatch::new_empty(Arc::clone(&env.spec.output_schema)),
+            None,
+            EMPTY_PHASE_B_STATS,
+        ));
+    }
+
+    let table_bytes = locked_keys
+        .capacity()
+        .saturating_mul(size_of::<Vec<CompositeKeyVal>>())
+        .saturating_add(pilot_counts.capacity().saturating_mul(size_of::<i64>()))
+        .saturating_add(locked_key_heap_bytes);
+    let est_matcher_bytes =
+        LockedGroupMatcher::backing_bytes(&env.spec.group_scan_cols, locked_groups);
+    reservation.sync_exact(table_bytes.saturating_add(est_matcher_bytes))?;
+
+    let matcher = Arc::new(LockedGroupMatcher::new(
+        env.spec.group_scan_cols.clone(),
+        locked_keys,
+    ));
+    let shared = build_phase_b_shared(&env, &matcher, pilot_morsels_scanned);
+    let mut join_set: JoinSet<DataFusionResult<(Vec<i64>, FusedReservation)>> = JoinSet::new();
+    for (worker_idx, initial_stream, initial_morsel) in seeds {
+        join_set.spawn(run_phase_b_worker(
+            worker_idx,
+            initial_stream,
+            initial_morsel,
+            Arc::clone(&shared),
+        ));
+    }
+    drop(shared);
+
+    join_phase_b_workers(&mut join_set, &mut pilot_counts, &env.worker_cancel).await?;
+    drop(env.scheduler);
+    drop(env.sched_res);
+
+    #[cfg(test)]
+    let out_stats = Some(snapshot_phase_b_stats(&matcher));
+    #[cfg(not(test))]
+    let out_stats = ();
+
+    let owned_locked_keys = Arc::try_unwrap(matcher)
+        .map_err(|_| {
+            DataFusionError::Internal("completed LIMIT worker retained a matcher".to_owned())
+        })?
+        .locked_keys;
+    let batch = finish_counts(
+        &env.spec,
+        owned_locked_keys,
+        pilot_counts,
+        locked_key_heap_bytes,
+        &mut reservation,
+    )?;
+    Ok((batch, Some(reservation), out_stats))
+}
+
 /// Internal implementation of [`execute_unordered_limit`] returning Phase B
 /// instrumentation stats in tests so unit tests can verify prepared-tile
 /// consumption, fixed-key rejection, and simultaneous worker overlap.
@@ -492,11 +1174,7 @@ pub(super) async fn execute_unordered_limit_inner(
     }
 
     let target_partitions = context.session_config().target_partitions().max(1);
-    let seed_bytes = target_partitions.saturating_mul(size_of::<(
-        usize,
-        Option<VortexBatchStream>,
-        Option<Morsel>,
-    )>());
+    let seed_bytes = target_partitions.saturating_mul(size_of::<WorkerSeed>());
     let mut sched_res = FusedReservation::new("FusedUnorderedLimitExec[morsel_schedule]", &pool);
     let scheduler = Arc::new(MorselScheduler::try_new_reserved(
         &spec.file_scan_config,
@@ -507,422 +1185,30 @@ pub(super) async fn execute_unordered_limit_inner(
     let object_store = context
         .runtime_env()
         .object_store(&spec.file_scan_config.object_store_url)?;
-    let decoded_onpair_cache = context
-        .session_config()
-        .get_extension::<crate::storage::DecodedOnPairCache>();
-    let vx_session = spec.vortex_source.vortex_session().clone();
-    let mut ctx = vx_session.create_execution_ctx();
+    let env = UnorderedLimitRunEnv {
+        spec,
+        context,
+        metrics,
+        partition,
+        substrate,
+        pool: Arc::clone(&pool),
+        worker_cancel,
+        scheduler,
+        sched_res,
+        object_store,
+        target_partitions,
+    };
 
     let mut reservation = FusedReservation::new("FusedUnorderedLimitExec", &pool);
-    let mut groups = PilotGroups::default();
-    let mut pilot = AdaptivePilot::new(
-        spec.limit,
-        &scheduler,
-        &spec.vortex_source,
-        &spec.file_scan_config,
-        &object_store,
-        Some(&worker_cancel),
-    );
-    while let Some(scan_batch) = pilot.next_batch(groups.keys.len()).await? {
-        substrate.segments_scanned.add(1);
-        let live_pilot_bytes = groups.retained_bytes();
-        let Some((rb, batch_bytes)) = admit_and_decode_scan_batch(
-            scan_batch,
-            &spec.raw_schema,
-            &mut ctx,
-            &mut reservation,
-            live_pilot_bytes,
-        )?
-        else {
-            continue;
-        };
-        let row_fixed_key_bytes = spec
-            .group_scan_cols
-            .len()
-            .saturating_mul(size_of::<CompositeKeyVal>());
+    let (groups, seeds, pilot_morsels_scanned) =
+        run_pilot_discovery(&env, &mut reservation).await?;
 
-        for row in 0..rb.num_rows() {
-            if (row & CANCEL_POLL_ROW_MASK) == 0 {
-                check_cancelled(Some(&worker_cancel))?;
-            }
-            if groups.keys.len() <= LINEAR_PRIMARY_FILTER_MAX {
-                if let Some(slot) =
-                    find_matching_group_in_rb(&rb, row, &spec.group_scan_cols, &groups.keys)?
-                {
-                    groups.counts[slot] = groups.counts[slot].saturating_add(1);
-                    continue;
-                }
-                if groups.keys.len() >= spec.limit {
-                    continue;
-                }
-            }
-
-            let row_varlen_bytes: usize = spec
-                .group_scan_cols
-                .iter()
-                .map(|&(scan_col, _)| arrow_varlen_byte_len(rb.column(scan_col).as_ref(), row))
-                .sum();
-            let live_pilot_bytes = groups.retained_bytes();
-            // Pre-admit both fixed slots and owned string/binary payload bytes BEFORE copying,
-            // keeping `batch_bytes` continuously charged while `rb` is live.
-            reservation.sync(
-                live_pilot_bytes
-                    .saturating_add(batch_bytes)
-                    .saturating_add(row_fixed_key_bytes)
-                    .saturating_add(row_varlen_bytes),
-            )?;
-            let mut key = Vec::with_capacity(spec.group_scan_cols.len());
-            for &(scan_col, _) in &spec.group_scan_cols {
-                key.push(extract_composite_key_val(
-                    rb.column(scan_col).as_ref(),
-                    row,
-                )?);
-            }
-            groups.add(key, 1, spec.limit, batch_bytes, &mut reservation)?;
-        }
-        drop(rb);
-        reservation.sync(groups.retained_bytes())?;
-    }
-    let pilot_morsels_scanned = pilot.files_opened;
-    substrate.files_opened.add(pilot_morsels_scanned);
-    substrate.scans_built.add(pilot_morsels_scanned);
-    substrate.bytes_read.add(pilot.bytes_read);
-    let mut pilot_leftover_stream = pilot.into_remainder();
-
-    // Seed remaining work (unread batches of the pilot morsel + remaining morsels).
-    let mut seeds: Vec<(usize, Option<VortexBatchStream>, Option<Morsel>)> =
-        Vec::with_capacity(target_partitions);
-    for worker_idx in 0..target_partitions {
-        let initial_stream = if worker_idx == 0 {
-            pilot_leftover_stream.take()
-        } else {
-            None
-        };
-        let initial_morsel = if initial_stream.is_some() {
-            None
-        } else {
-            scheduler.next_for_worker(worker_idx)
-        };
-        if initial_stream.is_some() || initial_morsel.is_some() {
-            seeds.push((worker_idx, initial_stream, initial_morsel));
-        }
+    if groups.keys.len() < env.spec.limit && !seeds.is_empty() {
+        return run_pilot_escape_fanout(env, groups, seeds, pilot_morsels_scanned, reservation)
+            .await;
     }
 
-    // Pilot escape path: fewer than `spec.limit` groups were discovered
-    // before progress stalled and remaining work still exists. Fan out
-    // all remaining work across parallel grouping workers and merge counts with
-    // exact single-count semantics before truncating to `spec.limit`.
-    if groups.keys.len() < spec.limit && !seeds.is_empty() {
-        #[cfg(test)]
-        let escape_stats = Arc::new(PhaseBStats::default());
-        #[cfg(test)]
-        {
-            if let Some(overlap) = context
-                .session_config()
-                .get_extension::<super::tests::BatchOverlap>()
-            {
-                escape_stats.overlap.get_or_init(|| overlap);
-            }
-            escape_stats
-                .pilot_morsels_scanned
-                .store(pilot_morsels_scanned, AtomicOrdering::Relaxed);
-            escape_stats.pilot_escaped.store(1, AtomicOrdering::Relaxed);
-        }
-
-        let mut join_set: JoinSet<EscapeWorkerResult> = JoinSet::new();
-        for (worker_idx, initial_stream, initial_morsel) in seeds {
-            let scheduler = Arc::clone(&scheduler);
-            let spec = Arc::clone(&spec);
-            let object_store = Arc::clone(&object_store);
-            let pool = Arc::clone(&pool);
-            let substrate_w = substrate.clone();
-            let cancel = Some(worker_cancel.clone());
-            #[cfg(test)]
-            let stats_w = Arc::clone(&escape_stats);
-            join_set.spawn(run_parallel_escape_worker(
-                worker_idx,
-                initial_stream,
-                initial_morsel,
-                scheduler,
-                spec,
-                object_store,
-                pool,
-                substrate_w,
-                cancel,
-                #[cfg(test)]
-                stats_w,
-            ));
-        }
-
-        let merge_res: DataFusionResult<()> = async {
-            while let Some(joined) = join_set.join_next().await {
-                let (worker_map, mut worker_key_bytes, mut worker_res) =
-                    joined.map_err(|e| {
-                        DataFusionError::Execution(format!(
-                            "FusedUnorderedLimitExec escape worker task failed: {e}"
-                        ))
-                    })??;
-                let worker_backing =
-                    hash_map_backing_bytes::<Vec<CompositeKeyVal>, i64>(worker_map.capacity());
-                for (key, cnt) in worker_map {
-                    let key_bytes = composite_key_owned_bytes(&key, key.capacity());
-                    // Keep the worker charge until ownership has moved or the key was dropped.
-                    groups.add(key, cnt, spec.limit, 0, &mut reservation)?;
-                    worker_key_bytes = worker_key_bytes.saturating_sub(key_bytes);
-                    worker_res.sync_exact(worker_backing.saturating_add(worker_key_bytes))?;
-                }
-                drop(worker_res);
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(err) = merge_res {
-            worker_cancel.cancel();
-            abort_and_drain_join_set(&mut join_set).await;
-            return Err(err);
-        }
-
-        drop(scheduler);
-        drop(sched_res);
-        let PilotGroups {
-            keys: locked_keys,
-            counts: pilot_counts,
-            index,
-            key_bytes,
-        } = groups;
-        drop(index);
-
-        let emitted_groups = locked_keys.len();
-        if emitted_groups > 0 {
-            record_unordered_limit_locked_groups(metrics, partition, emitted_groups);
-        }
-        if emitted_groups == 0 {
-            return Ok((
-                RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
-                None,
-                #[cfg(test)]
-                Some(escape_stats),
-                #[cfg(not(test))]
-                (),
-            ));
-        }
-
-        let batch = finish_counts(
-            &spec,
-            locked_keys,
-            pilot_counts,
-            key_bytes,
-            &mut reservation,
-        )?;
-        #[cfg(test)]
-        let out_stats = Some(escape_stats);
-        #[cfg(not(test))]
-        let out_stats = ();
-        return Ok((batch, Some(reservation), out_stats));
-    }
-
-    let PilotGroups {
-        keys: locked_keys,
-        counts: mut pilot_counts,
-        index,
-        key_bytes: locked_key_heap_bytes,
-    } = groups;
-    drop(index);
-
-    let locked_groups = locked_keys.len();
-    if locked_groups > 0 {
-        record_unordered_limit_locked_groups(metrics, partition, locked_groups);
-    }
-    if locked_groups == 0 {
-        return Ok((
-            RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
-            None,
-            EMPTY_PHASE_B_STATS,
-        ));
-    }
-
-    // Reconcile reservation to ONLY `locked_keys` + `pilot_counts` + matcher
-    // structures after dropping the index.
-    let table_bytes = locked_keys
-        .capacity()
-        .saturating_mul(size_of::<Vec<CompositeKeyVal>>())
-        .saturating_add(pilot_counts.capacity().saturating_mul(size_of::<i64>()))
-        .saturating_add(locked_key_heap_bytes);
-    let est_matcher_bytes = LockedGroupMatcher::backing_bytes(&spec.group_scan_cols, locked_groups);
-    reservation.sync_exact(table_bytes.saturating_add(est_matcher_bytes))?;
-
-    // Phase B (Parallel completion): fan out all remaining work across
-    // `W <= target_partitions.min(available_work)` workers.
-    let matcher = Arc::new(LockedGroupMatcher::new(
-        spec.group_scan_cols.clone(),
-        locked_keys,
-    ));
-    let (phase_b_source, phase_b_config, pushed_primary_pred) = matcher
-        .primary_fixed
-        .as_ref()
-        .and_then(|filter| build_phase_b_primary_pushdown(&spec, filter, &worker_cancel, &pool))
-        .map_or_else(
-            || {
-                (
-                    Arc::clone(&spec.vortex_source),
-                    Arc::new(spec.file_scan_config.clone()),
-                    false,
-                )
-            },
-            |(vs, fsc)| (vs, Arc::new(fsc), true),
-        );
-    #[cfg(test)]
-    {
-        if let Some(overlap) = context
-            .session_config()
-            .get_extension::<super::tests::BatchOverlap>()
-        {
-            matcher.stats.overlap.get_or_init(|| overlap);
-        }
-        matcher
-            .stats
-            .pilot_morsels_scanned
-            .store(pilot_morsels_scanned, AtomicOrdering::Relaxed);
-        matcher
-            .stats
-            .phase_b_predicate_pushed
-            .store(usize::from(pushed_primary_pred), AtomicOrdering::Relaxed);
-    }
-    #[cfg(not(test))]
-    let _ = pushed_primary_pred;
-    let shared_dicts = Arc::new(SharedProbeDictCache::new(
-        &pool,
-        decoded_onpair_cache,
-        Some(worker_cancel.clone()),
-    ));
-
-    let mut join_set: JoinSet<DataFusionResult<(Vec<i64>, FusedReservation)>> = JoinSet::new();
-    for (worker_idx, initial_stream, initial_morsel) in seeds {
-        let scheduler = Arc::clone(&scheduler);
-        let spec = Arc::clone(&spec);
-        let phase_b_source = Arc::clone(&phase_b_source);
-        let phase_b_config = Arc::clone(&phase_b_config);
-        let matcher = Arc::clone(&matcher);
-        let object_store = Arc::clone(&object_store);
-        let shared_dicts = Arc::clone(&shared_dicts);
-        let pool = Arc::clone(&pool);
-        let substrate_w = substrate.clone();
-        let cancel = Some(worker_cancel.clone());
-        join_set.spawn(run_phase_b_worker(
-            worker_idx,
-            initial_stream,
-            initial_morsel,
-            scheduler,
-            spec,
-            phase_b_source,
-            phase_b_config,
-            matcher,
-            object_store,
-            shared_dicts,
-            pool,
-            substrate_w,
-            cancel,
-        ));
-    }
-
-    while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok(Ok((worker_counts, _worker_res))) => {
-                for (dst, &src) in pilot_counts.iter_mut().zip(&worker_counts) {
-                    *dst = dst.saturating_add(src);
-                }
-            }
-            Ok(Err(err)) => {
-                worker_cancel.cancel();
-                abort_and_drain_join_set(&mut join_set).await;
-                return Err(err);
-            }
-            Err(join_err) => {
-                worker_cancel.cancel();
-                abort_and_drain_join_set(&mut join_set).await;
-                return Err(DataFusionError::Execution(format!(
-                    "FusedUnorderedLimitExec worker task failed: {join_err}"
-                )));
-            }
-        }
-    }
-
-    drop(scheduler);
-    drop(sched_res);
-
-    #[cfg(test)]
-    let stats_snapshot = Arc::new(PhaseBStats {
-        overlap: std::sync::OnceLock::new(),
-        prepared_tiles: AtomicUsize::new(
-            matcher.stats.prepared_tiles.load(AtomicOrdering::Relaxed),
-        ),
-        rows_rejected_on_fixed_key: AtomicUsize::new(
-            matcher
-                .stats
-                .rows_rejected_on_fixed_key
-                .load(AtomicOrdering::Relaxed),
-        ),
-        secondary_probes: AtomicUsize::new(
-            matcher.stats.secondary_probes.load(AtomicOrdering::Relaxed),
-        ),
-        secondary_spans_peeled: AtomicUsize::new(
-            matcher
-                .stats
-                .secondary_spans_peeled
-                .load(AtomicOrdering::Relaxed),
-        ),
-        in_flight_workers: AtomicUsize::new(
-            matcher
-                .stats
-                .in_flight_workers
-                .load(AtomicOrdering::Relaxed),
-        ),
-        peak_concurrent_workers: AtomicUsize::new(
-            matcher
-                .stats
-                .peak_concurrent_workers
-                .load(AtomicOrdering::Relaxed),
-        ),
-        pilot_morsels_scanned: AtomicUsize::new(
-            matcher
-                .stats
-                .pilot_morsels_scanned
-                .load(AtomicOrdering::Relaxed),
-        ),
-        pilot_escaped: AtomicUsize::new(0),
-        phase_b_predicate_pushed: AtomicUsize::new(
-            matcher
-                .stats
-                .phase_b_predicate_pushed
-                .load(AtomicOrdering::Relaxed),
-        ),
-        phase_b_rows_received: AtomicUsize::new(
-            matcher
-                .stats
-                .phase_b_rows_received
-                .load(AtomicOrdering::Relaxed),
-        ),
-    });
-
-    // All Phase B workers have joined, so refcount is 1: move `locked_keys`
-    // out without cloning.
-    let owned_locked_keys = Arc::try_unwrap(matcher)
-        .map_err(|_| {
-            DataFusionError::Internal("completed LIMIT worker retained a matcher".to_owned())
-        })?
-        .locked_keys;
-    let batch = finish_counts(
-        &spec,
-        owned_locked_keys,
-        pilot_counts,
-        locked_key_heap_bytes,
-        &mut reservation,
-    )?;
-    #[cfg(test)]
-    let out_stats = Some(stats_snapshot);
-    #[cfg(not(test))]
-    let out_stats = ();
-    Ok((batch, Some(reservation), out_stats))
+    run_phase_b_fanout(env, groups, seeds, pilot_morsels_scanned, reservation).await
 }
 
 /// Moves admitted group keys and counts into output rows, charging the

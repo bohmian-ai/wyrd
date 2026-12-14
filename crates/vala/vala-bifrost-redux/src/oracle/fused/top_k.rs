@@ -1036,51 +1036,57 @@ impl<'a, K> StreamingTopK<'a, K> {
     ///
     /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
     /// `tracked` hits the pool limit.
+    /// Evaluates whether a candidate beats the current worst entry at heap root `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if resolving a borrowed string sort column fails.
     #[inline]
-    pub fn push_candidate<'b>(
+    fn beats_worst_candidate<'b>(
         &mut self,
-        key: K,
         slots: &[AccSlot],
-        key_sort_val: impl Fn(usize) -> BorrowedSortVal<'b>,
+        key_sort_val: &impl Fn(usize) -> BorrowedSortVal<'b>,
+        store: &StrStore<'_>,
+    ) -> DataFusionResult<bool> {
+        let mut ord = Ordering::Equal;
+        for (col, &sc) in self.sort_cols.as_slice().iter().enumerate() {
+            let cand =
+                eval_borrowed_sort_col(sc, self.num_key_cols, self.aggs, key_sort_val, slots);
+            ord = cand.cmp_against_compact(
+                (self.sort_vals[col], self.is_sort_null(0, col)),
+                &self.byte_arena,
+                store,
+                &mut self.resolve_scratch,
+                (sc.descending, sc.nulls_first),
+            )?;
+            if ord != Ordering::Equal {
+                break;
+            }
+        }
+        Ok(ord == Ordering::Less)
+    }
+
+    /// Computes and pre-admits buffer/arena growth required to store one candidate
+    /// before mutating heap backing storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `tracked` hits the pool limit.
+    fn pre_admit_candidate_growth<'b>(
+        &mut self,
+        full: bool,
+        slots: &[AccSlot],
+        key_sort_val: &impl Fn(usize) -> BorrowedSortVal<'b>,
         store: &StrStore<'_>,
         tracked: &mut FusedReservation,
         base_bytes: usize,
-    ) -> DataFusionResult<()> {
-        if self.limit == 0 {
-            return Ok(());
-        }
-        if self.fast_gate.fast_reject(slots) {
-            return Ok(());
-        }
+    ) -> DataFusionResult<(bool, usize, usize, usize)> {
         let num_sort_cols = self.sort_cols.as_slice().len();
-        let full = self.keys.len() >= self.limit;
-        if full {
-            let mut ord = Ordering::Equal;
-            for (col, &sc) in self.sort_cols.as_slice().iter().enumerate() {
-                let cand =
-                    eval_borrowed_sort_col(sc, self.num_key_cols, self.aggs, &key_sort_val, slots);
-                ord = cand.cmp_against_compact(
-                    (self.sort_vals[col], self.is_sort_null(0, col)),
-                    &self.byte_arena,
-                    store,
-                    &mut self.resolve_scratch,
-                    (sc.descending, sc.nulls_first),
-                )?;
-                if ord != Ordering::Equal {
-                    break;
-                }
-            }
-            if ord != Ordering::Less {
-                return Ok(());
-            }
-        }
-
-        // Pre-admit projected buffer growth BEFORE allocating.
         let mut payload_bytes = 0usize;
         let mut has_null = false;
         for &sc in self.sort_cols.as_slice() {
             let cand =
-                eval_borrowed_sort_col(sc, self.num_key_cols, self.aggs, &key_sort_val, slots);
+                eval_borrowed_sort_col(sc, self.num_key_cols, self.aggs, key_sort_val, slots);
             payload_bytes = payload_bytes
                 .saturating_add(cand.owned_payload_bytes(store, &mut self.resolve_scratch)?);
             if self.sort_nulls.is_empty() && cand.is_null() {
@@ -1145,6 +1151,134 @@ impl<'a, K> StreamingTopK<'a, K> {
                     .saturating_add(growth_peak),
             )?;
         }
+        Ok((growing, next_cap, payload_bytes, growth_peak))
+    }
+
+    /// Replaces the evicted root entry `0` in a full heap and restores heap order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if encoding a string sort value fails.
+    fn replace_worst_candidate<'b>(
+        &mut self,
+        key: K,
+        slots: &[AccSlot],
+        key_sort_val: &impl Fn(usize) -> BorrowedSortVal<'b>,
+        store: &StrStore<'_>,
+    ) -> DataFusionResult<()> {
+        let num_sort_cols = self.sort_cols.as_slice().len();
+        for col in 0..num_sort_cols {
+            if self.sort_kinds.as_slice()[col] == SortColKind::Bytes && !self.is_sort_null(0, col) {
+                let len = (self.sort_vals[col] & 0xFFFF_FFFF) as usize;
+                self.live_arena_bytes = self.live_arena_bytes.saturating_sub(len);
+            }
+        }
+        self.keys[0] = key;
+        let num_aggs = self.aggs.len();
+        if num_aggs > 0 {
+            self.flat_slots[..num_aggs].copy_from_slice(&slots[..num_aggs]);
+        }
+        for col in 0..num_sort_cols {
+            let sc = self.sort_cols.as_slice()[col];
+            let cand =
+                eval_borrowed_sort_col(sc, self.num_key_cols, self.aggs, key_sort_val, slots);
+            let kind = cand.col_kind();
+            if self.sort_kinds.as_slice()[col] == SortColKind::Unknown {
+                self.sort_kinds.as_mut_slice()[col] = kind;
+            }
+            let (word, is_null, added) =
+                cand.encode_into_arena(store, &mut self.resolve_scratch, &mut self.byte_arena)?;
+            self.sort_vals[col] = word;
+            self.set_sort_null(0, col, is_null);
+            self.live_arena_bytes = self.live_arena_bytes.saturating_add(added);
+        }
+        let len = self.keys.len();
+        self.sift_down(0, len);
+        Ok(())
+    }
+
+    /// Appends a candidate to a non-full heap (reserving pre-admitted capacity
+    /// when `growing` is true) and restores heap order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if encoding a string sort value fails.
+    fn append_candidate<'b>(
+        &mut self,
+        key: K,
+        slots: &[AccSlot],
+        key_sort_val: &impl Fn(usize) -> BorrowedSortVal<'b>,
+        store: &StrStore<'_>,
+        growing_cap: Option<usize>,
+    ) -> DataFusionResult<()> {
+        let num_sort_cols = self.sort_cols.as_slice().len();
+        if let Some(next_cap) = growing_cap {
+            let add_keys = next_cap.saturating_sub(self.keys.len());
+            self.keys.reserve_exact(add_keys);
+            let num_aggs = self.aggs.len();
+            if num_aggs > 0 {
+                let add_slots = next_cap
+                    .saturating_mul(num_aggs)
+                    .saturating_sub(self.flat_slots.len());
+                self.flat_slots.reserve_exact(add_slots);
+            }
+            if num_sort_cols > 0 {
+                let add_vals = next_cap
+                    .saturating_mul(num_sort_cols)
+                    .saturating_sub(self.sort_vals.len());
+                self.sort_vals.reserve_exact(add_vals);
+            }
+        }
+        let entry_idx = self.keys.len();
+        self.keys.push(key);
+        if !self.aggs.is_empty() {
+            self.flat_slots.extend_from_slice(&slots[..self.aggs.len()]);
+        }
+        for col in 0..num_sort_cols {
+            let sc = self.sort_cols.as_slice()[col];
+            let cand =
+                eval_borrowed_sort_col(sc, self.num_key_cols, self.aggs, key_sort_val, slots);
+            let kind = cand.col_kind();
+            if self.sort_kinds.as_slice()[col] == SortColKind::Unknown {
+                self.sort_kinds.as_mut_slice()[col] = kind;
+            }
+            let (word, is_null, added) =
+                cand.encode_into_arena(store, &mut self.resolve_scratch, &mut self.byte_arena)?;
+            self.sort_vals.push(word);
+            self.set_sort_null(entry_idx, col, is_null);
+            self.live_arena_bytes = self.live_arena_bytes.saturating_add(added);
+        }
+        self.sift_up(entry_idx);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn push_candidate<'b>(
+        &mut self,
+        key: K,
+        slots: &[AccSlot],
+        key_sort_val: impl Fn(usize) -> BorrowedSortVal<'b>,
+        store: &StrStore<'_>,
+        tracked: &mut FusedReservation,
+        base_bytes: usize,
+    ) -> DataFusionResult<()> {
+        if self.limit == 0 || self.fast_gate.fast_reject(slots) {
+            return Ok(());
+        }
+        let num_sort_cols = self.sort_cols.as_slice().len();
+        let full = self.keys.len() >= self.limit;
+        if full && !self.beats_worst_candidate(slots, &key_sort_val, store)? {
+            return Ok(());
+        }
+
+        let (growing, next_cap, payload_bytes, growth_peak) = self.pre_admit_candidate_growth(
+            full,
+            slots,
+            &key_sort_val,
+            store,
+            tracked,
+            base_bytes,
+        )?;
 
         if payload_bytes > 0
             && self.byte_arena.len().saturating_add(payload_bytes) > self.byte_arena.capacity()
@@ -1154,74 +1288,15 @@ impl<'a, K> StreamingTopK<'a, K> {
         }
 
         if full {
-            // Subtract evicted root's byte-arena payload from `live_arena_bytes`.
-            for col in 0..num_sort_cols {
-                if self.sort_kinds.as_slice()[col] == SortColKind::Bytes
-                    && !self.is_sort_null(0, col)
-                {
-                    let len = (self.sort_vals[col] & 0xFFFF_FFFF) as usize;
-                    self.live_arena_bytes = self.live_arena_bytes.saturating_sub(len);
-                }
-            }
-            self.keys[0] = key;
-            let num_aggs = self.aggs.len();
-            if num_aggs > 0 {
-                self.flat_slots[..num_aggs].copy_from_slice(&slots[..num_aggs]);
-            }
-            for col in 0..num_sort_cols {
-                let sc = self.sort_cols.as_slice()[col];
-                let cand =
-                    eval_borrowed_sort_col(sc, self.num_key_cols, self.aggs, &key_sort_val, slots);
-                let kind = cand.col_kind();
-                if self.sort_kinds.as_slice()[col] == SortColKind::Unknown {
-                    self.sort_kinds.as_mut_slice()[col] = kind;
-                }
-                let (word, is_null, added) =
-                    cand.encode_into_arena(store, &mut self.resolve_scratch, &mut self.byte_arena)?;
-                self.sort_vals[col] = word;
-                self.set_sort_null(0, col, is_null);
-                self.live_arena_bytes = self.live_arena_bytes.saturating_add(added);
-            }
-            let len = self.keys.len();
-            self.sift_down(0, len);
+            self.replace_worst_candidate(key, slots, &key_sort_val, store)?;
         } else {
-            if growing {
-                let add_keys = next_cap.saturating_sub(self.keys.len());
-                self.keys.reserve_exact(add_keys);
-                let num_aggs = self.aggs.len();
-                if num_aggs > 0 {
-                    let add_slots = next_cap
-                        .saturating_mul(num_aggs)
-                        .saturating_sub(self.flat_slots.len());
-                    self.flat_slots.reserve_exact(add_slots);
-                }
-                if num_sort_cols > 0 {
-                    let add_vals = next_cap
-                        .saturating_mul(num_sort_cols)
-                        .saturating_sub(self.sort_vals.len());
-                    self.sort_vals.reserve_exact(add_vals);
-                }
-            }
-            let entry_idx = self.keys.len();
-            self.keys.push(key);
-            if !self.aggs.is_empty() {
-                self.flat_slots.extend_from_slice(&slots[..self.aggs.len()]);
-            }
-            for col in 0..num_sort_cols {
-                let sc = self.sort_cols.as_slice()[col];
-                let cand =
-                    eval_borrowed_sort_col(sc, self.num_key_cols, self.aggs, &key_sort_val, slots);
-                let kind = cand.col_kind();
-                if self.sort_kinds.as_slice()[col] == SortColKind::Unknown {
-                    self.sort_kinds.as_mut_slice()[col] = kind;
-                }
-                let (word, is_null, added) =
-                    cand.encode_into_arena(store, &mut self.resolve_scratch, &mut self.byte_arena)?;
-                self.sort_vals.push(word);
-                self.set_sort_null(entry_idx, col, is_null);
-                self.live_arena_bytes = self.live_arena_bytes.saturating_add(added);
-            }
-            self.sift_up(entry_idx);
+            self.append_candidate(
+                key,
+                slots,
+                &key_sort_val,
+                store,
+                growing.then_some(next_cap),
+            )?;
         }
 
         if self.keys.len() >= self.limit && num_sort_cols > 0 {

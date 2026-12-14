@@ -86,19 +86,21 @@ async fn distributed_split_worker_two_pass_emits_declined_marker_only_when_diagn
     );
 }
 
+/// Returns `true` when `plan` or any descendant is a
+/// [`TwoPassDeclinedMarkerExec`].
+fn contains_declined_marker(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    if plan.downcast_ref::<TwoPassDeclinedMarkerExec>().is_some() {
+        return true;
+    }
+    plan.children().into_iter().any(contains_declined_marker)
+}
+
 /// Proves that `fuse_vortex_plans` keeps `DistributedExec` at the root,
 /// places `TwoPassDeclinedMarkerExec` only on Stage 0 (above any
 /// `NetworkBoundary`) when work diagnostics are enabled, and NEVER mutates
 /// any remote stage below a `NetworkBoundary`.
 #[tokio::test]
 async fn distributed_exec_keeps_root_and_never_mutates_remote_stages() {
-    fn contains_declined_marker(plan: &Arc<dyn ExecutionPlan>) -> bool {
-        if plan.downcast_ref::<TwoPassDeclinedMarkerExec>().is_some() {
-            return true;
-        }
-        plan.children().into_iter().any(contains_declined_marker)
-    }
-
     let schema = Arc::new(Schema::new(vec![
         Field::new("k1", DataType::Utf8, false),
         Field::new("k2", DataType::Utf8, false),
@@ -125,11 +127,6 @@ async fn distributed_exec_keeps_root_and_never_mutates_remote_stages() {
         .await
         .expect("plan");
 
-    // Build a 3-stage plan:
-    //   DistributedExec
-    //     -> SortPreservingMergeExec(fetch=2)
-    //       -> NetworkCoalesceExec (stage boundary)
-    //         -> SortExec(fetch=2) -> AggregateExec(Final) -> NetworkCoalesceExec -> Partial
     let remote_stage2 = baseline
         .transform_up(|node| {
             if let Some(agg) = node.downcast_ref::<AggregateExec>()
@@ -170,13 +167,10 @@ async fn distributed_exec_keeps_root_and_never_mutates_remote_stages() {
         Arc::new(SortPreservingMergeExec::new(sort_exprs, net_stage0).with_fetch(Some(2)));
     let dist_root: Arc<dyn ExecutionPlan> = Arc::new(DistributedExec::new(spm_stage0));
 
-    // Diagnostics OFF: DistributedExec stays at root, no marker anywhere.
     let fused_off = fuse_vortex_plans(Arc::clone(&dist_root));
     assert!(fused_off.downcast_ref::<DistributedExec>().is_some());
     assert!(!contains_declined_marker(&fused_off));
 
-    // Diagnostics ON: DistributedExec stays at root, Stage 0 child is wrapped
-    // in TwoPassDeclinedMarkerExec, and remote stage below NetworkBoundary is untouched.
     let _diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
     let fused_on = fuse_vortex_plans(dist_root);
     let dist = fused_on
@@ -186,7 +180,6 @@ async fn distributed_exec_keeps_root_and_never_mutates_remote_stages() {
     let marker = stage0
         .downcast_ref::<TwoPassDeclinedMarkerExec>()
         .expect("Stage 0 must be wrapped in TwoPassDeclinedMarkerExec");
-    // Verify nothing inside or below the NetworkBoundary was wrapped.
     let spm = marker.children()[0];
     let net = spm.children()[0];
     assert!(net.is_network_boundary());
@@ -196,26 +189,113 @@ async fn distributed_exec_keeps_root_and_never_mutates_remote_stages() {
     );
 }
 
-/// Proves narrow ordered Top-K admission requires proven exact sort-key
-/// bounds (not merely `total_files > 1`):
-/// - Multi-file Q24/Q26 WITHOUT exact sort-key bounds decline
-///   [`VortexTopKScanExec`] and stay on DataFusion's `SortExec`.
-/// - Multi-file Q24/Q26 WITH exact per-file sort-key bounds admit
-///   [`VortexTopKScanExec`] and match DataFusion baseline.
-/// - Multi-file Q25 (`ORDER BY search_phrase LIMIT 2`, leading key `Utf8`)
-///   declines [`VortexTopKScanExec`] even when bounds exist.
-#[tokio::test]
-async fn narrow_numeric_top_k_requires_exact_sort_key_bounds() {
-    use arrow::compute::concat_batches;
+/// Returns `true` when `plan` or any descendant is a [`VortexTopKScanExec`].
+fn plan_contains_top_k(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    if plan.downcast_ref::<VortexTopKScanExec>().is_some() {
+        return true;
+    }
+    plan.children().into_iter().any(plan_contains_top_k)
+}
+
+/// Attaches exact per-file `event_time` min/max statistics from `bounds` onto
+/// every `DataSourceExec` in `plan`.
+fn attach_exact_event_time_bounds(
+    plan: Arc<dyn ExecutionPlan>,
+    bounds: &[(i64, i64)],
+) -> Arc<dyn ExecutionPlan> {
     use datafusion::common::ScalarValue;
     use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
-    use datafusion::common::tree_node::{Transformed, TreeNode};
+    use datafusion::datasource::memory::DataSourceExec;
+
+    plan.transform_up(|node| {
+        let Some(dse) = node.downcast_ref::<DataSourceExec>() else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(fsc) = dse.data_source().downcast_ref::<FileScanConfig>() else {
+            return Ok(Transformed::no(node));
+        };
+        let mut next_cfg = fsc.clone();
+        let mut file_i = 0_usize;
+        next_cfg.file_groups = next_cfg
+            .file_groups
+            .into_iter()
+            .map(|group| {
+                let files = group
+                    .into_inner()
+                    .into_iter()
+                    .map(|mut file| {
+                        let (lo, hi) = bounds[file_i % bounds.len()];
+                        file_i += 1;
+                        let stats = Statistics {
+                            num_rows: Precision::Exact(3),
+                            total_byte_size: Precision::Absent,
+                            column_statistics: vec![
+                                ColumnStatistics {
+                                    null_count: Precision::Exact(0),
+                                    min_value: Precision::Exact(ScalarValue::Int64(Some(lo))),
+                                    max_value: Precision::Exact(ScalarValue::Int64(Some(hi))),
+                                    ..ColumnStatistics::new_unknown()
+                                },
+                                ColumnStatistics::new_unknown(),
+                            ],
+                        };
+                        file.statistics = Some(Arc::new(stats));
+                        file
+                    })
+                    .collect();
+                datafusion::datasource::physical_plan::FileGroup::new(files)
+            })
+            .collect();
+        Ok(Transformed::yes(Arc::new(DataSourceExec::new(Arc::new(
+            next_cfg,
+        )))))
+    })
+    .expect("transform")
+    .data
+}
+
+/// Strips per-file statistics from every `DataSourceExec` in `plan`.
+fn strip_file_statistics(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    use datafusion::datasource::memory::DataSourceExec;
+
+    plan.transform_up(|node| {
+        let Some(dse) = node.downcast_ref::<DataSourceExec>() else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(fsc) = dse.data_source().downcast_ref::<FileScanConfig>() else {
+            return Ok(Transformed::no(node));
+        };
+        let mut next_cfg = fsc.clone();
+        next_cfg.file_groups = next_cfg
+            .file_groups
+            .into_iter()
+            .map(|group| {
+                let files = group
+                    .into_inner()
+                    .into_iter()
+                    .map(|mut file| {
+                        file.statistics = None;
+                        file
+                    })
+                    .collect();
+                datafusion::datasource::physical_plan::FileGroup::new(files)
+            })
+            .collect();
+        Ok(Transformed::yes(Arc::new(DataSourceExec::new(Arc::new(
+            next_cfg,
+        )))))
+    })
+    .expect("transform")
+    .data
+}
+
+/// Builds a two-file in-memory Vortex `SessionContext` registered as table `t`
+/// for [`narrow_numeric_top_k_requires_exact_sort_key_bounds`].
+async fn build_narrow_topk_vortex_ctx() -> SessionContext {
     use datafusion::datasource::listing::{
         ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
     };
-    use datafusion::datasource::memory::DataSourceExec;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::physical_plan::collect;
     use datafusion::prelude::SessionConfig;
     use object_store::ObjectStore;
     use object_store::memory::InMemory;
@@ -225,96 +305,6 @@ async fn narrow_numeric_top_k_requires_exact_sort_key_bounds() {
     use vortex::file::WriteOptionsSessionExt as _;
     use vortex::io::object_store::ObjectStoreWrite;
     use vortex_datafusion::VortexFormat;
-
-    fn contains_top_k(plan: &Arc<dyn ExecutionPlan>) -> bool {
-        if plan.downcast_ref::<VortexTopKScanExec>().is_some() {
-            return true;
-        }
-        plan.children().into_iter().any(contains_top_k)
-    }
-
-    fn attach_exact_event_time_bounds(
-        plan: Arc<dyn ExecutionPlan>,
-        bounds: &[(i64, i64)],
-    ) -> Arc<dyn ExecutionPlan> {
-        plan.transform_up(|node| {
-            let Some(dse) = node.downcast_ref::<DataSourceExec>() else {
-                return Ok(Transformed::no(node));
-            };
-            let Some(fsc) = dse.data_source().downcast_ref::<FileScanConfig>() else {
-                return Ok(Transformed::no(node));
-            };
-            let mut next_cfg = fsc.clone();
-            let mut file_i = 0_usize;
-            next_cfg.file_groups = next_cfg
-                .file_groups
-                .into_iter()
-                .map(|group| {
-                    let files = group
-                        .into_inner()
-                        .into_iter()
-                        .map(|mut file| {
-                            let (lo, hi) = bounds[file_i % bounds.len()];
-                            file_i += 1;
-                            let stats = Statistics {
-                                num_rows: Precision::Exact(3),
-                                total_byte_size: Precision::Absent,
-                                column_statistics: vec![
-                                    ColumnStatistics {
-                                        null_count: Precision::Exact(0),
-                                        min_value: Precision::Exact(ScalarValue::Int64(Some(lo))),
-                                        max_value: Precision::Exact(ScalarValue::Int64(Some(hi))),
-                                        ..ColumnStatistics::new_unknown()
-                                    },
-                                    ColumnStatistics::new_unknown(),
-                                ],
-                            };
-                            file.statistics = Some(Arc::new(stats));
-                            file
-                        })
-                        .collect();
-                    datafusion::datasource::physical_plan::FileGroup::new(files)
-                })
-                .collect();
-            Ok(Transformed::yes(Arc::new(DataSourceExec::new(Arc::new(
-                next_cfg,
-            )))))
-        })
-        .expect("transform")
-        .data
-    }
-
-    fn strip_file_statistics(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-        plan.transform_up(|node| {
-            let Some(dse) = node.downcast_ref::<DataSourceExec>() else {
-                return Ok(Transformed::no(node));
-            };
-            let Some(fsc) = dse.data_source().downcast_ref::<FileScanConfig>() else {
-                return Ok(Transformed::no(node));
-            };
-            let mut next_cfg = fsc.clone();
-            next_cfg.file_groups = next_cfg
-                .file_groups
-                .into_iter()
-                .map(|group| {
-                    let files = group
-                        .into_inner()
-                        .into_iter()
-                        .map(|mut file| {
-                            file.statistics = None;
-                            file
-                        })
-                        .collect();
-                    datafusion::datasource::physical_plan::FileGroup::new(files)
-                })
-                .collect();
-            Ok(Transformed::yes(Arc::new(DataSourceExec::new(Arc::new(
-                next_cfg,
-            )))))
-        })
-        .expect("transform")
-        .data
-    }
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("event_time", DataType::Int64, false),
@@ -371,12 +361,90 @@ async fn narrow_numeric_top_k_requires_exact_sort_key_bounds() {
     let table_url = ListingTableUrl::parse("memory://topk-planner/data/").expect("table url");
     let table_cfg = ListingTableConfig::new(table_url)
         .with_listing_options(opts)
-        .with_schema(Arc::clone(&schema));
+        .with_schema(schema);
     let table = Arc::new(ListingTable::try_new(table_cfg).expect("listing table"));
     ctx.register_table("t", table).expect("register");
+    ctx
+}
 
-    // 1. Without exact sort-key bounds (even with `total_files > 1`),
-    //    narrow Q24/Q26/Q25 all decline and stay on vectorized SortExec.
+/// Verifies bounded Top-K admission and result parity against vanilla DataFusion
+/// for one `(label, sql, expect_admitted)` case.
+async fn assert_bounded_topk_admission_and_parity(
+    ctx: &SessionContext,
+    file_bounds: &[(i64, i64)],
+    (label, sql, expect_admitted): (&str, &str, bool),
+) {
+    use arrow::compute::concat_batches;
+    use datafusion::physical_plan::collect;
+
+    let baseline = ctx
+        .sql(sql)
+        .await
+        .expect("sql")
+        .create_physical_plan()
+        .await
+        .expect("plan");
+    let plan_for_fuse = attach_exact_event_time_bounds(
+        ctx.sql(sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan"),
+        file_bounds,
+    );
+    let fused = fuse_vortex_plans(plan_for_fuse);
+    assert_eq!(
+        plan_contains_top_k(&fused),
+        expect_admitted,
+        "{label}: unexpected VortexTopKScanExec admission for `{sql}`"
+    );
+
+    let out_schema = fused.schema();
+    let base_batches = collect(baseline, ctx.task_ctx()).await.expect("baseline");
+    let fused_batches = collect(fused, ctx.task_ctx()).await.expect("fused");
+    let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
+    let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
+    if label == "Q24" {
+        let mut base_vals: Vec<&str> = base_cat
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("str")
+            .iter()
+            .flatten()
+            .collect();
+        let mut fused_vals: Vec<&str> = fused_cat
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("str")
+            .iter()
+            .flatten()
+            .collect();
+        base_vals.sort_unstable();
+        fused_vals.sort_unstable();
+        assert_eq!(fused_vals, base_vals, "{label}: result parity mismatch");
+    } else {
+        assert_eq!(
+            fused_cat, base_cat,
+            "{label}: exact ordered parity mismatch"
+        );
+    }
+}
+
+/// Proves narrow ordered Top-K admission requires proven exact sort-key
+/// bounds (not merely `total_files > 1`):
+/// - Multi-file Q24/Q26 WITHOUT exact sort-key bounds decline
+///   [`VortexTopKScanExec`] and stay on DataFusion's `SortExec`.
+/// - Multi-file Q24/Q26 WITH exact per-file sort-key bounds admit
+///   [`VortexTopKScanExec`] and match DataFusion baseline.
+/// - Multi-file Q25 (`ORDER BY search_phrase LIMIT 2`, leading key `Utf8`)
+///   declines [`VortexTopKScanExec`] even when bounds exist.
+#[tokio::test]
+async fn narrow_numeric_top_k_requires_exact_sort_key_bounds() {
+    let ctx = build_narrow_topk_vortex_ctx().await;
+
     for (label, sql) in [
         (
             "Q24_unbounded",
@@ -401,16 +469,13 @@ async fn narrow_numeric_top_k_requires_exact_sort_key_bounds() {
         );
         let fused = fuse_vortex_plans(plan);
         assert!(
-            !contains_top_k(&fused),
+            !plan_contains_top_k(&fused),
             "{label}: narrow Top-K without exact bounds must NOT admit VortexTopKScanExec"
         );
     }
 
-    // 2. With exact sort-key bounds, Q24 and Q26 admit VortexTopKScanExec
-    //    and match baseline; Q25 (narrow Utf8 leading key without deferred
-    //    payload) declines and stays on vectorized SortExec.
     let file_bounds = [(10_i64, 30_i64), (5_i64, 40_i64)];
-    for (label, sql, expect_admitted) in [
+    for case in [
         (
             "Q24",
             "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY event_time LIMIT 2",
@@ -427,60 +492,7 @@ async fn narrow_numeric_top_k_requires_exact_sort_key_bounds() {
             false,
         ),
     ] {
-        let baseline = ctx
-            .sql(sql)
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let plan_for_fuse = attach_exact_event_time_bounds(
-            ctx.sql(sql)
-                .await
-                .expect("sql")
-                .create_physical_plan()
-                .await
-                .expect("plan"),
-            &file_bounds,
-        );
-        let fused = fuse_vortex_plans(plan_for_fuse);
-        assert_eq!(
-            contains_top_k(&fused),
-            expect_admitted,
-            "{label}: unexpected VortexTopKScanExec admission for `{sql}`"
-        );
-
-        let out_schema = fused.schema();
-        let base_batches = collect(baseline, ctx.task_ctx()).await.expect("baseline");
-        let fused_batches = collect(fused, ctx.task_ctx()).await.expect("fused");
-        let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
-        let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
-        if label == "Q24" {
-            let mut base_vals: Vec<&str> = base_cat
-                .column(0)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("str")
-                .iter()
-                .flatten()
-                .collect();
-            let mut fused_vals: Vec<&str> = fused_cat
-                .column(0)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("str")
-                .iter()
-                .flatten()
-                .collect();
-            base_vals.sort_unstable();
-            fused_vals.sort_unstable();
-            assert_eq!(fused_vals, base_vals, "{label}: result parity mismatch");
-        } else {
-            assert_eq!(
-                fused_cat, base_cat,
-                "{label}: exact ordered parity mismatch"
-            );
-        }
+        assert_bounded_topk_admission_and_parity(&ctx, &file_bounds, case).await;
     }
 }
 
@@ -598,6 +610,141 @@ enum CodeToken<'a> {
     Punct(u8),
 }
 
+/// Advances `i` and `line` past a nested `/* ... */` block comment.
+fn skip_block_comment(bytes: &[u8], i: &mut usize, line: &mut usize) {
+    let len = bytes.len();
+    let mut depth = 1usize;
+    *i += 2;
+    while *i < len && depth > 0 {
+        if bytes[*i] == b'\n' {
+            *line += 1;
+            *i += 1;
+        } else if bytes[*i] == b'/' && *i + 1 < len && bytes[*i + 1] == b'*' {
+            depth += 1;
+            *i += 2;
+        } else if bytes[*i] == b'*' && *i + 1 < len && bytes[*i + 1] == b'/' {
+            depth -= 1;
+            *i += 2;
+        } else {
+            *i += 1;
+        }
+    }
+}
+
+/// If `bytes[*i..]` begins a raw string literal (`r"..."`, `r#"..."#`,
+/// `br#"..."#`, `cr#"..."#`), skips past it and returns `true`.
+fn try_skip_raw_string(bytes: &[u8], i: &mut usize, line: &mut usize) -> bool {
+    let len = bytes.len();
+    let b = bytes[*i];
+    let plen = if b == b'r' {
+        1
+    } else if (b == b'b' || b == b'c') && *i + 1 < len && bytes[*i + 1] == b'r' {
+        2
+    } else {
+        return false;
+    };
+    let mut j = *i + plen;
+    let mut hashes = 0usize;
+    while j < len && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j >= len || bytes[j] != b'"' {
+        return false;
+    }
+    *i = j + 1;
+    while *i < len {
+        if bytes[*i] == b'\n' {
+            *line += 1;
+            *i += 1;
+        } else if bytes[*i] == b'"' {
+            *i += 1;
+            let mut closing = 0usize;
+            while closing < hashes && *i + closing < len && bytes[*i + closing] == b'#' {
+                closing += 1;
+            }
+            if closing == hashes {
+                *i += closing;
+                break;
+            }
+        } else {
+            *i += 1;
+        }
+    }
+    true
+}
+
+/// If `bytes[*i..]` begins a regular, byte, or C string literal, skips past it
+/// and returns `true`.
+fn try_skip_quoted_string(bytes: &[u8], i: &mut usize, line: &mut usize) -> bool {
+    let len = bytes.len();
+    let b = bytes[*i];
+    let start = if b == b'"' {
+        *i + 1
+    } else if (b == b'b' || b == b'c') && *i + 1 < len && bytes[*i + 1] == b'"' {
+        *i + 2
+    } else {
+        return false;
+    };
+    *i = start;
+    while *i < len {
+        if bytes[*i] == b'\\' && *i + 1 < len {
+            if bytes[*i + 1] == b'\n' {
+                *line += 1;
+            }
+            *i += 2;
+        } else if bytes[*i] == b'"' {
+            *i += 1;
+            break;
+        } else {
+            if bytes[*i] == b'\n' {
+                *line += 1;
+            }
+            *i += 1;
+        }
+    }
+    true
+}
+
+/// If `src[*i..]` begins a char or byte literal (excluding lifetimes like `'a`),
+/// skips past it and returns `true`.
+fn try_skip_char_literal(src: &str, i: &mut usize) -> bool {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let b = bytes[*i];
+    let qpos = if b == b'\'' {
+        *i
+    } else if b == b'b' && *i + 1 < len && bytes[*i + 1] == b'\'' {
+        *i + 1
+    } else {
+        return false;
+    };
+    let mut j = qpos + 1;
+    let mut matched_end = None;
+    if j < len && bytes[j] == b'\\' {
+        j += 1;
+        if j < len {
+            j += 1;
+            while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'\'' {
+                matched_end = Some(j + 1);
+            }
+        }
+    } else if j < len && bytes[j] != b'\n' && bytes[j] != b'\'' {
+        let ch_len = src[j..].chars().next().map_or(1, char::len_utf8);
+        if j + ch_len < len && bytes[j + ch_len] == b'\'' {
+            matched_end = Some(j + ch_len + 1);
+        }
+    }
+    if let Some(end) = matched_end {
+        *i = end;
+        return true;
+    }
+    false
+}
+
 /// Lexes `src` with persistent multi-line Rust lexical state (nested
 /// `/* ... */` block comments, `//` line comments, regular `"..."` /
 /// `b"..."` / `c"..."` strings, `r#"..."#` / `br#"..."#` / `cr#"..."#` raw
@@ -612,17 +759,11 @@ fn lex_rust_code_tokens(src: &str) -> Vec<(usize, CodeToken<'_>)> {
 
     while i < len {
         let b = bytes[i];
-
-        // Whitespace.
         if b.is_ascii_whitespace() {
-            if b == b'\n' {
-                line += 1;
-            }
+            line += usize::from(b == b'\n');
             i += 1;
             continue;
         }
-
-        // `//` line comment.
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
             i += 2;
             while i < len && bytes[i] != b'\n' {
@@ -630,133 +771,16 @@ fn lex_rust_code_tokens(src: &str) -> Vec<(usize, CodeToken<'_>)> {
             }
             continue;
         }
-
-        // Nested `/* ... */` block comment.
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            let mut depth = 1usize;
-            i += 2;
-            while i < len && depth > 0 {
-                if bytes[i] == b'\n' {
-                    line += 1;
-                    i += 1;
-                } else if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
+            skip_block_comment(bytes, &mut i, &mut line);
             continue;
         }
-
-        // Raw string literals: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
-        let raw_prefix_len = if b == b'r' {
-            Some(1)
-        } else if (b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r' {
-            Some(2)
-        } else {
-            None
-        };
-        if let Some(plen) = raw_prefix_len {
-            let mut j = i + plen;
-            let mut hashes = 0usize;
-            while j < len && bytes[j] == b'#' {
-                hashes += 1;
-                j += 1;
-            }
-            if j < len && bytes[j] == b'"' {
-                i = j + 1;
-                while i < len {
-                    if bytes[i] == b'\n' {
-                        line += 1;
-                        i += 1;
-                    } else if bytes[i] == b'"' {
-                        i += 1;
-                        let mut closing = 0usize;
-                        while closing < hashes && i + closing < len && bytes[i + closing] == b'#' {
-                            closing += 1;
-                        }
-                        if closing == hashes {
-                            i += closing;
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                continue;
-            }
-        }
-
-        // Regular / byte / C string literals: `"..."`, `b"..."`, `c"..."`.
-        let str_start = if b == b'"' {
-            Some(i + 1)
-        } else if (b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"' {
-            Some(i + 2)
-        } else {
-            None
-        };
-        if let Some(start) = str_start {
-            i = start;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    if bytes[i + 1] == b'\n' {
-                        line += 1;
-                    }
-                    i += 2;
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    if bytes[i] == b'\n' {
-                        line += 1;
-                    }
-                    i += 1;
-                }
-            }
+        if try_skip_raw_string(bytes, &mut i, &mut line)
+            || try_skip_quoted_string(bytes, &mut i, &mut line)
+            || try_skip_char_literal(src, &mut i)
+        {
             continue;
         }
-
-        // Char / byte literals: `'a'`, `'\n'`, `'\x7f'`, `'\u{1234}'`, `b'{'`,
-        // while leaving lifetimes (`'a`, `'static`) untouched.
-        let char_quote_pos = if b == b'\'' {
-            Some(i)
-        } else if b == b'b' && i + 1 < len && bytes[i + 1] == b'\'' {
-            Some(i + 1)
-        } else {
-            None
-        };
-        if let Some(qpos) = char_quote_pos {
-            let mut j = qpos + 1;
-            let mut matched_end = None;
-            if j < len && bytes[j] == b'\\' {
-                j += 1;
-                if j < len {
-                    j += 1;
-                    while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
-                        j += 1;
-                    }
-                    if j < len && bytes[j] == b'\'' {
-                        matched_end = Some(j + 1);
-                    }
-                }
-            } else if j < len && bytes[j] != b'\n' && bytes[j] != b'\'' {
-                // Advance one UTF-8 scalar and check for immediate closing `'`.
-                let ch_len = src[j..].chars().next().map_or(1, char::len_utf8);
-                if j + ch_len < len && bytes[j + ch_len] == b'\'' {
-                    matched_end = Some(j + ch_len + 1);
-                }
-            }
-            if let Some(end) = matched_end {
-                i = end;
-                continue;
-            }
-        }
-
-        // Identifier / keyword.
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
             i += 1;
@@ -766,8 +790,6 @@ fn lex_rust_code_tokens(src: &str) -> Vec<(usize, CodeToken<'_>)> {
             tokens.push((line, CodeToken::Ident(&src[start..i])));
             continue;
         }
-
-        // Punctuation / other single byte.
         tokens.push((line, CodeToken::Punct(b)));
         i += 1;
     }
@@ -947,42 +969,44 @@ fn forbid_direct_open_object_store_bypasses_in_oracle() {
 /// or `"octet_length"`) and declines narrowing string/binary casts such as
 /// `LargeUtf8 -> Utf8` while accepting guaranteed-lossless casts such as
 /// `Utf8 -> LargeUtf8`.
+/// Custom test UDF mimicking built-in length function names to verify
+/// `extract_same_col_length_metric` checks UDF identity rather than string names.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct CustomNamedLenUdf {
+    /// Spoofed function name.
+    name: &'static str,
+    /// Fixed input signature.
+    sig: datafusion::logical_expr::Signature,
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for CustomNamedLenUdf {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.sig
+    }
+    fn return_type(&self, _arg_types: &[DataType]) -> datafusion::error::Result<DataType> {
+        Ok(DataType::Int32)
+    }
+    fn invoke_with_args(
+        &self,
+        _args: datafusion::logical_expr::ScalarFunctionArgs,
+    ) -> datafusion::error::Result<datafusion::logical_expr::ColumnarValue> {
+        unreachable!("planner-only test")
+    }
+}
+
 #[test]
 fn length_metric_matcher_rejects_custom_udf_and_narrowing_string_casts() {
     use arrow::datatypes::{Field, Schema};
     use datafusion::common::config::ConfigOptions;
     use datafusion::datasource::object_store::ObjectStoreUrl;
     use datafusion::datasource::physical_plan::FileScanConfigBuilder;
-    use datafusion::logical_expr::{
-        ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
-    };
+    use datafusion::logical_expr::{ScalarUDF, Signature, Volatility};
     use datafusion::physical_expr::expressions::CastExpr;
     use vortex::session::VortexSession;
     use vortex_datafusion::VortexSource;
-
-    #[derive(Debug, PartialEq, Eq, Hash)]
-    struct CustomNamedLenUdf {
-        name: &'static str,
-        sig: Signature,
-    }
-
-    impl ScalarUDFImpl for CustomNamedLenUdf {
-        fn name(&self) -> &str {
-            self.name
-        }
-        fn signature(&self) -> &Signature {
-            &self.sig
-        }
-        fn return_type(&self, _arg_types: &[DataType]) -> datafusion::error::Result<DataType> {
-            Ok(DataType::Int32)
-        }
-        fn invoke_with_args(
-            &self,
-            _args: ScalarFunctionArgs,
-        ) -> datafusion::error::Result<ColumnarValue> {
-            unreachable!("planner-only test")
-        }
-    }
 
     let raw_schema = Arc::new(Schema::new(vec![
         Field::new("s_utf8", DataType::Utf8, true),
@@ -1008,43 +1032,25 @@ fn length_metric_matcher_rejects_custom_udf_and_narrowing_string_casts() {
     let cfg = Arc::new(ConfigOptions::default());
     let return_i32 = Arc::new(Field::new("len", DataType::Int32, true));
 
-    // 1. Custom UDF named "character_length" MUST be declined.
-    let custom_char = Arc::new(ScalarUDF::new_from_impl(CustomNamedLenUdf {
-        name: "character_length",
-        sig: Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
-    }));
-    let custom_char_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
-        "character_length",
-        custom_char,
-        vec![Arc::new(Column::new("s_utf8", 0))],
-        Arc::clone(&return_i32),
-        Arc::clone(&cfg),
-    ));
-    assert_eq!(
-        extract_same_col_length_metric(&custom_char_expr, &leaf, 0),
-        None,
-        "custom UDF named character_length must be declined"
-    );
+    for name in ["character_length", "octet_length"] {
+        let custom_udf = Arc::new(ScalarUDF::new_from_impl(CustomNamedLenUdf {
+            name,
+            sig: Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
+        }));
+        let custom_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            name,
+            custom_udf,
+            vec![Arc::new(Column::new("s_utf8", 0))],
+            Arc::clone(&return_i32),
+            Arc::clone(&cfg),
+        ));
+        assert_eq!(
+            extract_same_col_length_metric(&custom_expr, &leaf, 0),
+            None,
+            "custom UDF named {name} must be declined"
+        );
+    }
 
-    // 2. Custom UDF named "octet_length" MUST be declined.
-    let custom_octet = Arc::new(ScalarUDF::new_from_impl(CustomNamedLenUdf {
-        name: "octet_length",
-        sig: Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
-    }));
-    let custom_octet_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
-        "octet_length",
-        custom_octet,
-        vec![Arc::new(Column::new("s_utf8", 0))],
-        Arc::clone(&return_i32),
-        Arc::clone(&cfg),
-    ));
-    assert_eq!(
-        extract_same_col_length_metric(&custom_octet_expr, &leaf, 0),
-        None,
-        "custom UDF named octet_length must be declined"
-    );
-
-    // 3. Built-in CharacterLengthFunc with guaranteed-lossless Utf8 -> LargeUtf8 is accepted.
     let builtin_char = datafusion::functions::unicode::character_length();
     let widen_arg: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
         Arc::new(Column::new("s_utf8", 0)),
@@ -1064,7 +1070,6 @@ fn length_metric_matcher_rejects_custom_udf_and_narrowing_string_casts() {
         "built-in character_length with lossless Utf8 -> LargeUtf8 cast must be accepted"
     );
 
-    // 4. Built-in CharacterLengthFunc with narrowing LargeUtf8 -> Utf8 MUST be declined.
     let narrow_arg: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
         Arc::new(Column::new("s_large", 1)),
         DataType::Utf8,
@@ -1084,26 +1089,40 @@ fn length_metric_matcher_rejects_custom_udf_and_narrowing_string_casts() {
     );
 }
 
-/// Verifies that `HAVING COUNT(*) > N` / `>= N` (including reversed
-/// literal order and `AND` conjuncts) pushes [`DictHavingCountFloor`] into
-/// [`FusedDictGroupExec`] through `fuse_vortex_plans` while preserving the
-/// outer `FilterExec`, declines `OR` / negative / overflowing bounds, and
-/// matches vanilla DataFusion SQL parity end-to-end.
-#[tokio::test]
-async fn dict_group_having_count_floor_pushed_from_sql_filter_with_parity() {
-    use std::collections::HashMap;
+/// Recursively finds the first [`FusedDictGroupExec`] node in `plan`.
+fn find_dict_exec(plan: &Arc<dyn ExecutionPlan>) -> Option<&FusedDictGroupExec> {
+    if let Some(d) = plan.downcast_ref::<FusedDictGroupExec>() {
+        return Some(d);
+    }
+    for child in plan.children() {
+        if let Some(found) = find_dict_exec(child) {
+            return Some(found);
+        }
+    }
+    None
+}
 
-    use arrow::array::{Float64Array, Int64Array, StringViewArray};
-    use arrow::datatypes::{Field, Schema};
-    use arrow::record_batch::RecordBatch;
+/// Returns `true` if `plan` contains any [`FilterExec`] node.
+fn plan_has_filter_exec(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    if plan.downcast_ref::<FilterExec>().is_some() {
+        return true;
+    }
+    plan.children().into_iter().any(plan_has_filter_exec)
+}
+
+/// Builds a two-file Vortex + MemTable test `SessionContext` with hot and cold
+/// referer hosts for [`dict_group_having_count_floor_pushed_from_sql_filter_with_parity`].
+async fn build_having_count_floor_ctx() -> (
+    SessionContext,
+    Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) {
+    use arrow::array::StringViewArray;
     use datafusion::datasource::listing::{
         ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
     };
-    use datafusion::datasource::memory::MemTable;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::physical_plan::{collect, displayable};
-    use datafusion::prelude::{SessionConfig, SessionContext};
+    use datafusion::prelude::SessionConfig;
     use object_store::ObjectStoreExt as _;
     use object_store::memory::InMemory;
     use object_store::path::Path as ObjPath;
@@ -1113,27 +1132,6 @@ async fn dict_group_having_count_floor_pushed_from_sql_filter_with_parity() {
     use vortex::session::VortexSession;
     use vortex_datafusion::VortexFormat;
 
-    /// Recursively finds the first [`FusedDictGroupExec`] node in `plan`.
-    fn find_dict_exec(plan: &Arc<dyn ExecutionPlan>) -> Option<&FusedDictGroupExec> {
-        if let Some(d) = plan.downcast_ref::<FusedDictGroupExec>() {
-            return Some(d);
-        }
-        for child in plan.children() {
-            if let Some(found) = find_dict_exec(child) {
-                return Some(found);
-            }
-        }
-        None
-    }
-
-    /// Returns `true` if `plan` contains any [`FilterExec`] node.
-    fn has_filter_exec(plan: &Arc<dyn ExecutionPlan>) -> bool {
-        if plan.downcast_ref::<FilterExec>().is_some() {
-            return true;
-        }
-        plan.children().into_iter().any(has_filter_exec)
-    }
-
     let store = Arc::new(InMemory::new());
     let vx_session = VortexSession::default();
     let schema = Arc::new(Schema::new(vec![Field::new(
@@ -1142,8 +1140,6 @@ async fn dict_group_having_count_floor_pushed_from_sql_filter_with_parity() {
         true,
     )]));
 
-    // Build 3 hot hosts (count = 80 each) + 40 cold hosts (count = 3 each)
-    // across 2 Vortex files.
     let mut all_batches: Vec<RecordBatch> = Vec::new();
     for file_idx in 0..2_usize {
         let mut vals: Vec<Option<String>> = Vec::new();
@@ -1209,10 +1205,60 @@ async fn dict_group_having_count_floor_pushed_from_sql_filter_with_parity() {
         .expect("register vx_hits");
     ctx.register_table(
         "mem_hits",
-        Arc::new(MemTable::try_new(Arc::clone(&schema), vec![all_batches]).expect("mem")),
+        Arc::new(MemTable::try_new(schema, vec![all_batches]).expect("mem")),
     )
     .expect("register mem_hits");
+    (ctx, pool)
+}
 
+/// Collects `(host -> (avg_len, count, min_referer))` rows from `batches`.
+fn collect_having_host_map(
+    batches: &[RecordBatch],
+) -> std::collections::HashMap<String, (f64, i64, String)> {
+    use arrow::array::{Float64Array, StringViewArray};
+
+    let mut out = std::collections::HashMap::new();
+    for b in batches {
+        let ks = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .expect("k");
+        let ls = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("l");
+        let cs = b
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("c");
+        let mns = b
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .expect("mn");
+        for r in 0..b.num_rows() {
+            out.insert(
+                ks.value(r).to_owned(),
+                (ls.value(r), cs.value(r), mns.value(r).to_owned()),
+            );
+        }
+    }
+    out
+}
+
+/// Verifies that `HAVING COUNT(*) > N` / `>= N` (including reversed
+/// literal order and `AND` conjuncts) pushes [`DictHavingCountFloor`] into
+/// [`FusedDictGroupExec`] through `fuse_vortex_plans` while preserving the
+/// outer `FilterExec`, declines `OR` / negative / overflowing bounds, and
+/// matches vanilla DataFusion SQL parity end-to-end.
+#[tokio::test]
+async fn dict_group_having_count_floor_pushed_from_sql_filter_with_parity() {
+    use datafusion::physical_plan::{collect, displayable};
+
+    let (ctx, pool) = build_having_count_floor_ctx().await;
     let sql_vx = "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
                          AVG(LENGTH(referer)) AS l, \
                          COUNT(*) AS c, \
@@ -1244,7 +1290,7 @@ async fn dict_group_having_count_floor_pushed_from_sql_filter_with_parity() {
         "COUNT(*) > 50 must encode min_count=51"
     );
     assert!(
-        has_filter_exec(&fused),
+        plan_has_filter_exec(&fused),
         "outer FilterExec must remain intact:\n{plan_text}"
     );
 
@@ -1256,42 +1302,8 @@ async fn dict_group_having_count_floor_pushed_from_sql_filter_with_parity() {
         .collect()
         .await
         .expect("collect mem");
-
-    let collect_map = |batches: &[RecordBatch]| -> HashMap<String, (f64, i64, String)> {
-        let mut out = HashMap::new();
-        for b in batches {
-            let ks = b
-                .column(0)
-                .as_any()
-                .downcast_ref::<StringViewArray>()
-                .expect("k");
-            let ls = b
-                .column(1)
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .expect("l");
-            let cs = b
-                .column(2)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("c");
-            let mns = b
-                .column(3)
-                .as_any()
-                .downcast_ref::<StringViewArray>()
-                .expect("mn");
-            for r in 0..b.num_rows() {
-                out.insert(
-                    ks.value(r).to_owned(),
-                    (ls.value(r), cs.value(r), mns.value(r).to_owned()),
-                );
-            }
-        }
-        out
-    };
-
-    let got = collect_map(&fused_batches);
-    let exp = collect_map(&ref_batches);
+    let got = collect_having_host_map(&fused_batches);
+    let exp = collect_having_host_map(&ref_batches);
     assert_eq!(got.len(), 3, "only the 3 hot hosts have count > 50");
     assert_eq!(got.len(), exp.len());
     for (k, (el, ec, emn)) in &exp {
@@ -1301,7 +1313,6 @@ async fn dict_group_having_count_floor_pushed_from_sql_filter_with_parity() {
         assert!((gl - el).abs() < 1e-9);
     }
 
-    // Unit checks on `extract_having_count_floor` for OR, negative, and reversed bounds.
     let aggs = vec![
         DictGroupAggKind::AvgLengthSameCol {
             metric: LengthMetric::CharLength,

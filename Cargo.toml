@@ -290,9 +290,9 @@ datafusion-distributed = { git = "file:///home/thorrester/Documents/GitHub/dataf
 # strategy hooks and per-function expression conversion. Bifrost's own layouts
 # live in `vala-bifrost-redux`. The crates.io patches below put it on the same
 # DataFusion 56 / Arrow 60.2 graph.
-vortex = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "06d8267928d3e5f179d555926ede2752cb470acd", default-features = false, features = ["files", "parquet-variant", "zstd", "tokio", "object_store"] }
-vortex-datafusion = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "06d8267928d3e5f179d555926ede2752cb470acd" }
-vortex-onpair = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "06d8267928d3e5f179d555926ede2752cb470acd", default-features = false }
+vortex = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "dd6c855096199a5f50c8737530663e2a7143d523", default-features = false, features = ["files", "parquet-variant", "zstd", "tokio", "object_store"] }
+vortex-datafusion = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "dd6c855096199a5f50c8737530663e2a7143d523" }
+vortex-onpair = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "dd6c855096199a5f50c8737530663e2a7143d523", default-features = false }
 
 # The Wyrd DataFusion fork (56.0.0 plus nested-field access, UDF input
 # requirements, nested statistics pruning, the Variant functions, the per-file
@@ -376,11 +376,6 @@ parquet = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "99
 bohmian-parquet-variant = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
 bohmian-parquet-variant-compute = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
 bohmian-parquet-variant-json = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "9924758fdc4d94e7bf12d4de99f01d623a28fcba" }
-
-[patch."file:///home/thorrester/Documents/GitHub/vortex"]
-vortex = { path = "/home/thorrester/Documents/GitHub/vortex/vortex" }
-vortex-datafusion = { path = "/home/thorrester/Documents/GitHub/vortex/vortex-datafusion" }
-vortex-onpair = { path = "/home/thorrester/Documents/GitHub/vortex/encodings/onpair" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

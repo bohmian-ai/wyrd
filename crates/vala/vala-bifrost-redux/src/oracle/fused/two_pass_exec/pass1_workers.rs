@@ -32,180 +32,102 @@ struct Pass1MergeShared {
     worker_batches: Vec<Vec<Pass1PrimBucket>>,
 }
 
-/// Finalizes all Pass-1 primitive worker scatter buffers (`i64` or `u64`):
-/// merges per-worker top-`K` singleton floors into one global top-`K` floor,
-/// injects those `<= K` floor keys TWICE into their radix partitions, distributes
-/// non-empty L2-sized radix partitions across `W_merge` merge workers (each
-/// allocating ONE reusable inline `u64` duplicate table), and combines their
-/// disjoint admitted outputs into [`FlatU64AdmitSet`].
-///
-/// Retains all scan-worker reservations, floor-chunk reservations, and merge
-/// metadata reservations continuously while `run_parallel_owner_tasks` reads
-/// scattered chunks, and releases those reservations strictly before parking
-/// consumed chunks back into [`oracle_region_depot`] (via [`Pass1MergeShared`]).
+/// Injects the global top-`K` Pass-1 floor keys twice into their radix
+/// partitions so singleton candidates are guaranteed to appear in the duplicate
+/// output set even when fewer than `retention_bound` true duplicates exist.
+/// Returns total live bytes allocated in floor chunks.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError`] on cancellation, memory exhaustion, or task
-/// failure.
-async fn finalize_pass1_prim_scatter<T: Pass1ScalarKey>(
-    scatters: Vec<Pass1PrimScatter<T>>,
-    num_partitions: usize,
-    admission_spec: TwoPassAdmissionSpec,
-    target_partitions: usize,
-    pool: &Arc<dyn MemoryPool>,
+/// Returns [`DataFusionError`] on cancellation or memory exhaustion.
+fn inject_pass1_prim_floor_keys<T: Pass1ScalarKey>(
+    global_floor: Pass1TopKFloor<T>,
+    buckets: &mut [Pass1PrimBucket],
+    floor_res: &mut FusedReservation,
+    part_mask: usize,
     cancel: Option<&CancellationToken>,
     to_u64: impl Fn(T) -> u64,
-) -> DataFusionResult<FlatU64AdmitSet> {
-    let p = num_partitions.max(1);
-    let part_mask = p - 1;
-    let retention_bound = admission_spec
-        .limit()
-        .saturating_add(admission_spec.offset());
-    let order = admission_spec.secondary_order();
-
-    // Pre-admit `part_chunk_counts` and merge metadata (bucket headers,
-    // chunk-header vectors, scan-reservation vector, and global top-K floor)
-    // before allocating.
-    let counts_bytes = p.saturating_mul(size_of::<usize>());
-    let mut meta_res = FusedReservation::new("FusedTwoPassTopK::pass1_merge_meta", pool);
-    meta_res.sync_exact(counts_bytes)?;
-    let mut part_chunk_counts = vec![0usize; p];
-    let mut total_worker_floor_keys = 0usize;
-    for s in &scatters {
-        total_worker_floor_keys = total_worker_floor_keys.saturating_add(s.floor.len());
-        for (part, shard) in s.shards.iter().enumerate() {
-            let cnt = shard.non_empty_block_count();
-            if cnt > 0 {
-                part_chunk_counts[part] = part_chunk_counts[part].saturating_add(cnt);
-            }
-        }
-    }
-    let global_floor_cap = retention_bound.min(total_worker_floor_keys);
-    let total_chunk_headers: usize = part_chunk_counts.iter().copied().sum();
-    let buckets_meta_bytes = p
-        .saturating_mul(size_of::<Pass1PrimBucket>())
-        .saturating_add(total_chunk_headers.saturating_mul(size_of::<Vec<u64>>()))
-        .saturating_add(scatters.len().saturating_mul(size_of::<FusedReservation>()))
-        .saturating_add(global_floor_cap.saturating_mul(size_of::<T>()));
-    meta_res.sync_exact(counts_bytes.saturating_add(buckets_meta_bytes))?;
-
-    // Declare `buckets` BEFORE `scan_reservations` and `floor_res` so on any
-    // pre-merge early return (OOM or cancellation), `floor_res` and
-    // `scan_reservations` drop FIRST (releasing charges) and `buckets` drops
-    // SECOND (parking blocks in `oracle_region_depot`).
-    let mut buckets: Vec<Pass1PrimBucket> = part_chunk_counts
-        .into_iter()
-        .map(|cnt| Pass1PrimBucket {
-            chunks: Vec::with_capacity(cnt),
-            total_len: 0,
-        })
-        .collect();
-    let mut scan_reservations: Vec<FusedReservation> = Vec::with_capacity(scatters.len());
-    let mut floor_res = FusedReservation::new("FusedTwoPassTopK::pass1_floor", pool);
-    meta_res.sync_exact(buckets_meta_bytes)?;
-    let mut admit_null = false;
-    let mut global_floor = Pass1TopKFloor::with_capacity(retention_bound, global_floor_cap, order);
-
-    for scatter in scatters {
-        admit_null |= scatter.has_null;
-        for (idx, val) in scatter.floor.into_iter().enumerate() {
-            if (idx & CANCEL_POLL_MASK) == 0 {
-                check_cancelled(cancel)?;
-            }
-            global_floor.insert_preallocated(val);
-        }
-        for (part, mut shard) in scatter.shards.into_iter().enumerate() {
-            shard.drain_into_bucket(&mut buckets[part]);
-        }
-        // Keep each scan worker's reservation alive continuously until merge
-        // workers finish consuming and returning its shard blocks.
-        scan_reservations.push(scatter.reservation);
-    }
-
-    // Inject global top-K floor keys TWICE into their radix partitions so
-    // singleton candidates are guaranteed to appear in the duplicate output
-    // set even when fewer than `retention_bound` true duplicates exist.
+) -> DataFusionResult<usize> {
     let floor_count = global_floor.len();
+    if floor_count == 0 {
+        return Ok(0);
+    }
+    let staging_bytes = floor_count.saturating_mul(size_of::<(usize, u64)>());
+    let payload_bytes = floor_count
+        .saturating_mul(2)
+        .saturating_mul(size_of::<u64>());
+    floor_res.sync_exact(staging_bytes.saturating_add(payload_bytes))?;
+
+    let mut floor_pairs: Vec<(usize, u64)> = Vec::with_capacity(floor_count);
+    for (idx, val) in global_floor.into_iter().enumerate() {
+        if (idx & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
+        let raw = to_u64(val);
+        let part = partition_for_raw_key(raw, part_mask);
+        floor_pairs.push((part, raw));
+    }
+    floor_pairs.sort_unstable_by_key(|&(part, _)| part);
+
     let mut floor_live_bytes = 0usize;
-    if floor_count > 0 {
-        // Pre-admit sorted `(part, raw)` staging vec + 2x raw `u64` floor
-        // chunks before allocating; any bucket spine growth is pre-admitted
-        // with its exact old + new overlap peak immediately before growing.
-        let staging_bytes = floor_count.saturating_mul(size_of::<(usize, u64)>());
-        let payload_bytes = floor_count
-            .saturating_mul(2)
-            .saturating_mul(size_of::<u64>());
-        floor_res.sync_exact(staging_bytes.saturating_add(payload_bytes))?;
-
-        let mut floor_pairs: Vec<(usize, u64)> = Vec::with_capacity(floor_count);
-        for (idx, val) in global_floor.into_iter().enumerate() {
-            if (idx & CANCEL_POLL_MASK) == 0 {
-                check_cancelled(cancel)?;
-            }
-            let raw = to_u64(val);
-            let part = partition_for_raw_key(raw, part_mask);
-            floor_pairs.push((part, raw));
+    let mut floor_extra_spine_bytes = 0usize;
+    let mut i = 0usize;
+    while i < floor_pairs.len() {
+        let part = floor_pairs[i].0;
+        let mut j = i + 1;
+        while j < floor_pairs.len() && floor_pairs[j].0 == part {
+            j += 1;
         }
-        floor_pairs.sort_unstable_by_key(|&(part, _)| part);
-
-        let mut floor_extra_spine_bytes = 0usize;
-        let mut i = 0usize;
-        while i < floor_pairs.len() {
-            let part = floor_pairs[i].0;
-            let mut j = i + 1;
-            while j < floor_pairs.len() && floor_pairs[j].0 == part {
-                j += 1;
-            }
-            let bucket = &mut buckets[part];
-            if bucket.chunks.len() == bucket.chunks.capacity() {
-                let old_cap = bucket.chunks.capacity();
-                let new_cap = old_cap.saturating_add(1);
-                let spine_overlap_bytes = old_cap
-                    .saturating_add(new_cap)
-                    .saturating_mul(size_of::<Vec<u64>>());
-                let peak_floor_bytes = staging_bytes
-                    .saturating_add(payload_bytes)
-                    .saturating_add(floor_extra_spine_bytes)
-                    .saturating_add(spine_overlap_bytes);
-                floor_res.sync(peak_floor_bytes)?;
-                bucket.chunks.reserve_exact(1);
-                let actual_added = bucket.chunks.capacity().saturating_sub(old_cap);
-                floor_extra_spine_bytes = floor_extra_spine_bytes
-                    .saturating_add(actual_added.saturating_mul(size_of::<Vec<u64>>()));
-            }
-            let mut chunk = Vec::with_capacity((j - i).saturating_mul(2));
-            for &(_, raw) in &floor_pairs[i..j] {
-                chunk.push(raw);
-                chunk.push(raw);
-            }
-            floor_live_bytes =
-                floor_live_bytes.saturating_add(chunk.capacity().saturating_mul(size_of::<u64>()));
-            bucket.push_chunk(chunk);
-            i = j;
+        let bucket = &mut buckets[part];
+        if bucket.chunks.len() == bucket.chunks.capacity() {
+            let old_cap = bucket.chunks.capacity();
+            let new_cap = old_cap.saturating_add(1);
+            let spine_overlap_bytes = old_cap
+                .saturating_add(new_cap)
+                .saturating_mul(size_of::<Vec<u64>>());
+            let peak_floor_bytes = staging_bytes
+                .saturating_add(payload_bytes)
+                .saturating_add(floor_extra_spine_bytes)
+                .saturating_add(spine_overlap_bytes);
+            floor_res.sync(peak_floor_bytes)?;
+            bucket.chunks.reserve_exact(1);
+            let actual_added = bucket.chunks.capacity().saturating_sub(old_cap);
+            floor_extra_spine_bytes = floor_extra_spine_bytes
+                .saturating_add(actual_added.saturating_mul(size_of::<Vec<u64>>()));
         }
-        drop(floor_pairs);
-        floor_res.sync_exact(floor_live_bytes.saturating_add(floor_extra_spine_bytes))?;
-    } else {
-        drop(global_floor);
+        let mut chunk = Vec::with_capacity((j - i).saturating_mul(2));
+        for &(_, raw) in &floor_pairs[i..j] {
+            chunk.push(raw);
+            chunk.push(raw);
+        }
+        floor_live_bytes =
+            floor_live_bytes.saturating_add(chunk.capacity().saturating_mul(size_of::<u64>()));
+        bucket.push_chunk(chunk);
+        i = j;
     }
+    drop(floor_pairs);
+    floor_res.sync_exact(floor_live_bytes.saturating_add(floor_extra_spine_bytes))?;
+    Ok(floor_live_bytes)
+}
 
-    let non_empty_count = buckets.iter().filter(|b| b.total_len > 0).count();
-    if non_empty_count == 0 {
-        drop(buckets);
-        drop(meta_res);
-        drop(floor_res);
-        drop(scan_reservations);
-        return FlatU64AdmitSet::try_from_keys(
-            Vec::new(),
-            admit_null,
-            0,
-            FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
-            cancel,
-        );
-    }
-
-    let num_merge_workers = target_partitions.max(1).min(non_empty_count);
+/// Distributes non-empty Pass-1 primitive buckets round-robin across
+/// `num_merge_workers` and bundles them with all retained reservations inside
+/// [`Pass1MergeShared`]. Parameter order guarantees reservations drop before
+/// `buckets` on any early error.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if metadata pre-admission
+/// fails.
+fn build_pass1_prim_merge_shared(
+    buckets: Vec<Pass1PrimBucket>,
+    scan_reservations: Vec<FusedReservation>,
+    mut floor_res: FusedReservation,
+    mut meta_res: FusedReservation,
+    floor_live_bytes: usize,
+    non_empty_count: usize,
+    num_merge_workers: usize,
+) -> DataFusionResult<Arc<Pass1MergeShared>> {
     let batch_meta_bytes = num_merge_workers
         .saturating_mul(size_of::<Vec<Pass1PrimBucket>>())
         .saturating_add(non_empty_count.saturating_mul(size_of::<Pass1PrimBucket>()));
@@ -246,14 +168,69 @@ async fn finalize_pass1_prim_scatter<T: Pass1ScalarKey>(
                 .saturating_mul(size_of::<FusedReservation>()),
         );
     meta_res.sync_exact(settled_meta_bytes)?;
-    if floor_count > 0 {
+    if floor_live_bytes > 0 {
         floor_res.sync_exact(floor_live_bytes)?;
     }
 
-    let shared = Arc::new(Pass1MergeShared {
+    Ok(Arc::new(Pass1MergeShared {
         retained_reservations: (scan_reservations, floor_res, meta_res),
         worker_batches,
-    });
+    }))
+}
+
+/// Pre-admits and counts per-partition scatter chunk headers and worker floor
+/// totals before allocating Pass-1 primitive merge buckets. Returns
+/// `(part_chunk_counts, global_floor_cap, buckets_meta_bytes)`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `meta_res` refuses the
+/// pre-admission charge.
+fn pre_admit_pass1_prim_buckets<T: Pass1ScalarKey>(
+    scatters: &[Pass1PrimScatter<T>],
+    p: usize,
+    retention_bound: usize,
+    meta_res: &mut FusedReservation,
+) -> DataFusionResult<(Vec<usize>, usize, usize)> {
+    let counts_bytes = p.saturating_mul(size_of::<usize>());
+    meta_res.sync_exact(counts_bytes)?;
+    let mut part_chunk_counts = vec![0usize; p];
+    let mut total_worker_floor_keys = 0usize;
+    for s in scatters {
+        total_worker_floor_keys = total_worker_floor_keys.saturating_add(s.floor.len());
+        for (part, shard) in s.shards.iter().enumerate() {
+            let cnt = shard.non_empty_block_count();
+            if cnt > 0 {
+                part_chunk_counts[part] = part_chunk_counts[part].saturating_add(cnt);
+            }
+        }
+    }
+    let global_floor_cap = retention_bound.min(total_worker_floor_keys);
+    let total_chunk_headers: usize = part_chunk_counts.iter().copied().sum();
+    let buckets_meta_bytes = p
+        .saturating_mul(size_of::<Pass1PrimBucket>())
+        .saturating_add(total_chunk_headers.saturating_mul(size_of::<Vec<u64>>()))
+        .saturating_add(scatters.len().saturating_mul(size_of::<FusedReservation>()))
+        .saturating_add(global_floor_cap.saturating_mul(size_of::<T>()));
+    meta_res.sync_exact(counts_bytes.saturating_add(buckets_meta_bytes))?;
+    Ok((part_chunk_counts, global_floor_cap, buckets_meta_bytes))
+}
+
+/// Runs parallel Pass-1 primitive owner merge tasks over `shared`, releases all
+/// retained reservations strictly before parking consumed blocks back into
+/// [`oracle_region_depot`], and combines the disjoint outputs.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, memory exhaustion, or task
+/// failure.
+async fn execute_pass1_prim_owner_merge(
+    shared: Arc<Pass1MergeShared>,
+    num_merge_workers: usize,
+    admit_null: bool,
+    pool: &Arc<dyn MemoryPool>,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<FlatU64AdmitSet> {
     let owner_tasks: Vec<_> = (0..num_merge_workers)
         .map(|worker_idx| {
             let pool_clone = Arc::clone(pool);
@@ -270,9 +247,6 @@ async fn finalize_pass1_prim_scatter<T: Pass1ScalarKey>(
         .collect();
 
     let merge_outputs = run_parallel_owner_tasks(owner_tasks, num_merge_workers, cancel).await?;
-    // All worker `shared` clones have dropped above; unwrap `shared`, drop
-    // reservations first, and park all consumed blocks in one batched depot
-    // lock acquisition strictly after reservations settle.
     if let Ok(Pass1MergeShared {
         retained_reservations,
         worker_batches,
@@ -289,6 +263,110 @@ async fn finalize_pass1_prim_scatter<T: Pass1ScalarKey>(
     combine_pass1_u64_merge_outputs(merge_outputs, admit_null, pool, cancel)
 }
 
+/// Finalizes all Pass-1 primitive worker scatter buffers (`i64` or `u64`):
+/// merges per-worker top-`K` singleton floors into one global top-`K` floor,
+/// injects those `<= K` floor keys TWICE into their radix partitions, distributes
+/// non-empty L2-sized radix partitions across `W_merge` merge workers (each
+/// allocating ONE reusable inline `u64` duplicate table), and combines their
+/// disjoint admitted outputs into [`FlatU64AdmitSet`].
+///
+/// Retains all scan-worker reservations, floor-chunk reservations, and merge
+/// metadata reservations continuously while `run_parallel_owner_tasks` reads
+/// scattered chunks, and releases those reservations strictly before parking
+/// consumed chunks back into [`oracle_region_depot`] (via [`Pass1MergeShared`]).
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, memory exhaustion, or task
+/// failure.
+async fn finalize_pass1_prim_scatter<T: Pass1ScalarKey>(
+    scatters: Vec<Pass1PrimScatter<T>>,
+    num_partitions: usize,
+    admission_spec: TwoPassAdmissionSpec,
+    target_partitions: usize,
+    pool: &Arc<dyn MemoryPool>,
+    cancel: Option<&CancellationToken>,
+    to_u64: impl Fn(T) -> u64,
+) -> DataFusionResult<FlatU64AdmitSet> {
+    let p = num_partitions.max(1);
+    let part_mask = p - 1;
+    let retention_bound = admission_spec
+        .limit()
+        .saturating_add(admission_spec.offset());
+    let order = admission_spec.secondary_order();
+
+    let mut meta_res = FusedReservation::new("FusedTwoPassTopK::pass1_merge_meta", pool);
+    let (part_chunk_counts, global_floor_cap, buckets_meta_bytes) =
+        pre_admit_pass1_prim_buckets(&scatters, p, retention_bound, &mut meta_res)?;
+
+    // Declare `buckets` BEFORE `scan_reservations` and `floor_res` so on any
+    // pre-merge early return (OOM or cancellation), `floor_res` and
+    // `scan_reservations` drop FIRST (releasing charges) and `buckets` drops
+    // SECOND (parking blocks in `oracle_region_depot`).
+    let mut buckets: Vec<Pass1PrimBucket> = part_chunk_counts
+        .into_iter()
+        .map(|cnt| Pass1PrimBucket {
+            chunks: Vec::with_capacity(cnt),
+            total_len: 0,
+        })
+        .collect();
+    let mut scan_reservations: Vec<FusedReservation> = Vec::with_capacity(scatters.len());
+    let mut floor_res = FusedReservation::new("FusedTwoPassTopK::pass1_floor", pool);
+    meta_res.sync_exact(buckets_meta_bytes)?;
+    let mut admit_null = false;
+    let mut global_floor = Pass1TopKFloor::with_capacity(retention_bound, global_floor_cap, order);
+
+    for scatter in scatters {
+        admit_null |= scatter.has_null;
+        for (idx, val) in scatter.floor.into_iter().enumerate() {
+            if (idx & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            global_floor.insert_preallocated(val);
+        }
+        for (part, mut shard) in scatter.shards.into_iter().enumerate() {
+            shard.drain_into_bucket(&mut buckets[part]);
+        }
+        scan_reservations.push(scatter.reservation);
+    }
+
+    let floor_live_bytes = inject_pass1_prim_floor_keys(
+        global_floor,
+        &mut buckets,
+        &mut floor_res,
+        part_mask,
+        cancel,
+        to_u64,
+    )?;
+
+    let non_empty_count = buckets.iter().filter(|b| b.total_len > 0).count();
+    if non_empty_count == 0 {
+        drop(buckets);
+        drop(meta_res);
+        drop(floor_res);
+        drop(scan_reservations);
+        return FlatU64AdmitSet::try_from_keys(
+            Vec::new(),
+            admit_null,
+            0,
+            FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
+            cancel,
+        );
+    }
+
+    let num_merge_workers = target_partitions.max(1).min(non_empty_count);
+    let shared = build_pass1_prim_merge_shared(
+        buckets,
+        scan_reservations,
+        floor_res,
+        meta_res,
+        floor_live_bytes,
+        non_empty_count,
+        num_merge_workers,
+    )?;
+    execute_pass1_prim_owner_merge(shared, num_merge_workers, admit_null, pool, cancel).await
+}
+
 /// Mutable per-worker state passed through Pass-1 span decoding.
 struct Pass1SpanCtx<'a> {
     state: &'a mut Pass1WorkerState,
@@ -297,6 +375,233 @@ struct Pass1SpanCtx<'a> {
     ctx: &'a mut ExecutionCtx,
     cancel: Option<&'a CancellationToken>,
     diag: Option<&'a TwoPassDiagCounters>,
+}
+
+/// Constructs an empty [`CompactAdmitSet`] matching `family` when Pass 1 saw no
+/// scanned morsels.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation or memory exhaustion.
+fn empty_compact_admit_set(
+    family: ScalarKeyFamily,
+    pool: &Arc<dyn MemoryPool>,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<CompactAdmitSet> {
+    Ok(match family {
+        ScalarKeyFamily::I64 => CompactAdmitSet::I64(FlatU64AdmitSet::try_from_keys(
+            Vec::new(),
+            false,
+            0,
+            FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
+            cancel,
+        )?),
+        ScalarKeyFamily::U64 => CompactAdmitSet::U64(FlatU64AdmitSet::try_from_keys(
+            Vec::new(),
+            false,
+            0,
+            FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
+            cancel,
+        )?),
+        ScalarKeyFamily::Bool => CompactAdmitSet::Bool(FlatBoolAdmitSet::new(
+            false,
+            false,
+            false,
+            0,
+            FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
+        )),
+        ScalarKeyFamily::Bytes => CompactAdmitSet::Bytes(FlatBytesAdmitSet::try_from_owned_keys(
+            Vec::new(),
+            StringArena::default(),
+            false,
+            0,
+            FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
+            cancel,
+        )?),
+    })
+}
+
+/// Finalizes Pass-1 boolean worker states into [`CompactAdmitSet::Bool`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] on worker state family mismatch.
+fn finalize_pass1_bool_states(
+    worker_states: Vec<Pass1WorkerState>,
+    admission_spec: TwoPassAdmissionSpec,
+    pool: &Arc<dyn MemoryPool>,
+) -> DataFusionResult<CompactAdmitSet> {
+    let mut false_state = 0u8;
+    let mut true_state = 0u8;
+    let mut has_null = false;
+    for ws in worker_states {
+        let Pass1WorkerState::Bool {
+            false_state: sf,
+            true_state: st,
+            has_null: sn,
+            ..
+        } = ws
+        else {
+            return Err(DataFusionError::Internal(
+                "Pass-1 worker state family mismatch".to_owned(),
+            ));
+        };
+        false_state = false_state.saturating_add(sf).min(2);
+        true_state = true_state.saturating_add(st).min(2);
+        has_null |= sn;
+    }
+    let retention_bound = admission_spec
+        .limit()
+        .saturating_add(admission_spec.offset());
+    let mut admit_false = false_state >= 2;
+    let mut admit_true = true_state >= 2;
+    let mut singletons = Vec::new();
+    if false_state == 1 {
+        singletons.push(false);
+    }
+    if true_state == 1 {
+        singletons.push(true);
+    }
+    let singleton_count = singletons.len();
+    if matches!(
+        admission_spec.secondary_order(),
+        SecondaryScalarOrder::Desc { .. }
+    ) {
+        singletons.reverse();
+    }
+    let mut admitted_singletons = 0usize;
+    for b in singletons.into_iter().take(retention_bound) {
+        if b {
+            admit_true = true;
+        } else {
+            admit_false = true;
+        }
+        admitted_singletons += 1;
+    }
+    let eliminated_rows = (singleton_count - admitted_singletons) as u64;
+    Ok(CompactAdmitSet::Bool(FlatBoolAdmitSet::new(
+        admit_false,
+        admit_true,
+        has_null,
+        eliminated_rows,
+        FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
+    )))
+}
+
+/// Finalizes Pass-1 byte-key worker states through parallel partition owners
+/// into [`CompactAdmitSet::Bytes`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on state mismatch, cancellation, or memory
+/// exhaustion.
+async fn finalize_pass1_bytes_states(
+    worker_states: Vec<Pass1WorkerState>,
+    num_partitions: usize,
+    admission_spec: TwoPassAdmissionSpec,
+    target_partitions: usize,
+    pool: &Arc<dyn MemoryPool>,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<CompactAdmitSet> {
+    let mut buckets: Vec<Vec<Pass1BytesBare>> = (0..num_partitions).map(|_| Vec::new()).collect();
+    for ws in worker_states {
+        let Pass1WorkerState::Bytes { shards, .. } = ws else {
+            return Err(DataFusionError::Internal(
+                "Pass-1 worker state family mismatch".to_owned(),
+            ));
+        };
+        for (p, shard) in shards.into_iter().enumerate() {
+            if !shard.is_empty() {
+                buckets[p].push(shard);
+            }
+        }
+    }
+    let owner_tasks: Vec<_> = buckets
+        .into_iter()
+        .filter(|b| !b.is_empty())
+        .map(|shards| {
+            move |tok: CancellationToken| finalize_pass1_bytes_owner(shards, admission_spec, &tok)
+        })
+        .collect();
+    let owners = run_parallel_owner_tasks(owner_tasks, target_partitions, cancel).await?;
+    let set = combine_pass1_bytes_owners(owners, &admission_spec, pool, cancel)?;
+    Ok(CompactAdmitSet::Bytes(set))
+}
+
+/// Finalizes non-empty Pass-1 worker states for `family` into the final
+/// [`CompactAdmitSet`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on family mismatch, cancellation, or memory
+/// exhaustion.
+async fn finalize_pass1_worker_states(
+    family: ScalarKeyFamily,
+    worker_states: Vec<Pass1WorkerState>,
+    num_partitions: usize,
+    admission_spec: TwoPassAdmissionSpec,
+    target_partitions: usize,
+    pool: &Arc<dyn MemoryPool>,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<CompactAdmitSet> {
+    match family {
+        ScalarKeyFamily::I64 => {
+            let scatters = worker_states
+                .into_iter()
+                .map(|ws| match ws {
+                    Pass1WorkerState::I64(scatter) => Ok(scatter),
+                    _ => Err(DataFusionError::Internal(
+                        "Pass-1 worker state family mismatch".to_owned(),
+                    )),
+                })
+                .collect::<DataFusionResult<Vec<_>>>()?;
+            let set = finalize_pass1_prim_scatter(
+                scatters,
+                num_partitions,
+                admission_spec,
+                target_partitions,
+                pool,
+                cancel,
+                i64::cast_unsigned,
+            )
+            .await?;
+            Ok(CompactAdmitSet::I64(set))
+        }
+        ScalarKeyFamily::U64 => {
+            let scatters = worker_states
+                .into_iter()
+                .map(|ws| match ws {
+                    Pass1WorkerState::U64(scatter) => Ok(scatter),
+                    _ => Err(DataFusionError::Internal(
+                        "Pass-1 worker state family mismatch".to_owned(),
+                    )),
+                })
+                .collect::<DataFusionResult<Vec<_>>>()?;
+            let set = finalize_pass1_prim_scatter(
+                scatters,
+                num_partitions,
+                admission_spec,
+                target_partitions,
+                pool,
+                cancel,
+                |v| v,
+            )
+            .await?;
+            Ok(CompactAdmitSet::U64(set))
+        }
+        ScalarKeyFamily::Bool => finalize_pass1_bool_states(worker_states, admission_spec, pool),
+        ScalarKeyFamily::Bytes => {
+            finalize_pass1_bytes_states(
+                worker_states,
+                num_partitions,
+                admission_spec,
+                target_partitions,
+                pool,
+                cancel,
+            )
+            .await
+        }
+    }
 }
 
 /// Runs Pass 1 in parallel across [`MorselScheduler`] + `JoinSet` workers with
@@ -367,174 +672,19 @@ async fn run_pass1_parallel(
     .await?;
 
     if worker_states.is_empty() {
-        return Ok(match family {
-            ScalarKeyFamily::I64 => CompactAdmitSet::I64(FlatU64AdmitSet::try_from_keys(
-                Vec::new(),
-                false,
-                0,
-                FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
-                cancel.as_ref(),
-            )?),
-            ScalarKeyFamily::U64 => CompactAdmitSet::U64(FlatU64AdmitSet::try_from_keys(
-                Vec::new(),
-                false,
-                0,
-                FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
-                cancel.as_ref(),
-            )?),
-            ScalarKeyFamily::Bool => CompactAdmitSet::Bool(FlatBoolAdmitSet::new(
-                false,
-                false,
-                false,
-                0,
-                FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
-            )),
-            ScalarKeyFamily::Bytes => {
-                CompactAdmitSet::Bytes(FlatBytesAdmitSet::try_from_owned_keys(
-                    Vec::new(),
-                    StringArena::default(),
-                    false,
-                    0,
-                    FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
-                    cancel.as_ref(),
-                )?)
-            }
-        });
+        return empty_compact_admit_set(family, pool, cancel.as_ref());
     }
 
-    let admission_spec = spec.admission_spec;
-    match family {
-        ScalarKeyFamily::I64 => {
-            let mut scatters = Vec::with_capacity(worker_states.len());
-            for ws in worker_states {
-                let Pass1WorkerState::I64(scatter) = ws else {
-                    return Err(DataFusionError::Internal(
-                        "Pass-1 worker state family mismatch".to_owned(),
-                    ));
-                };
-                scatters.push(scatter);
-            }
-            let set = finalize_pass1_prim_scatter(
-                scatters,
-                num_partitions,
-                admission_spec,
-                target_partitions,
-                pool,
-                cancel.as_ref(),
-                i64::cast_unsigned,
-            )
-            .await?;
-            Ok(CompactAdmitSet::I64(set))
-        }
-        ScalarKeyFamily::U64 => {
-            let mut scatters = Vec::with_capacity(worker_states.len());
-            for ws in worker_states {
-                let Pass1WorkerState::U64(scatter) = ws else {
-                    return Err(DataFusionError::Internal(
-                        "Pass-1 worker state family mismatch".to_owned(),
-                    ));
-                };
-                scatters.push(scatter);
-            }
-            let set = finalize_pass1_prim_scatter(
-                scatters,
-                num_partitions,
-                admission_spec,
-                target_partitions,
-                pool,
-                cancel.as_ref(),
-                |v| v,
-            )
-            .await?;
-            Ok(CompactAdmitSet::U64(set))
-        }
-        ScalarKeyFamily::Bool => {
-            let mut false_state = 0u8;
-            let mut true_state = 0u8;
-            let mut has_null = false;
-            for ws in worker_states {
-                let Pass1WorkerState::Bool {
-                    false_state: sf,
-                    true_state: st,
-                    has_null: sn,
-                    ..
-                } = ws
-                else {
-                    return Err(DataFusionError::Internal(
-                        "Pass-1 worker state family mismatch".to_owned(),
-                    ));
-                };
-                false_state = false_state.saturating_add(sf).min(2);
-                true_state = true_state.saturating_add(st).min(2);
-                has_null |= sn;
-            }
-            let retention_bound = admission_spec
-                .limit()
-                .saturating_add(admission_spec.offset());
-            let mut admit_false = false_state >= 2;
-            let mut admit_true = true_state >= 2;
-            let mut singletons = Vec::new();
-            if false_state == 1 {
-                singletons.push(false);
-            }
-            if true_state == 1 {
-                singletons.push(true);
-            }
-            let singleton_count = singletons.len();
-            if matches!(
-                admission_spec.secondary_order(),
-                SecondaryScalarOrder::Desc { .. }
-            ) {
-                singletons.reverse();
-            }
-            let mut admitted_singletons = 0usize;
-            for b in singletons.into_iter().take(retention_bound) {
-                if b {
-                    admit_true = true;
-                } else {
-                    admit_false = true;
-                }
-                admitted_singletons += 1;
-            }
-            let eliminated_rows = (singleton_count - admitted_singletons) as u64;
-            Ok(CompactAdmitSet::Bool(FlatBoolAdmitSet::new(
-                admit_false,
-                admit_true,
-                has_null,
-                eliminated_rows,
-                FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
-            )))
-        }
-        ScalarKeyFamily::Bytes => {
-            let mut buckets: Vec<Vec<Pass1BytesBare>> =
-                (0..num_partitions).map(|_| Vec::new()).collect();
-            for ws in worker_states {
-                let Pass1WorkerState::Bytes { shards, .. } = ws else {
-                    return Err(DataFusionError::Internal(
-                        "Pass-1 worker state family mismatch".to_owned(),
-                    ));
-                };
-                for (p, shard) in shards.into_iter().enumerate() {
-                    if !shard.is_empty() {
-                        buckets[p].push(shard);
-                    }
-                }
-            }
-            let owner_tasks: Vec<_> = buckets
-                .into_iter()
-                .filter(|b| !b.is_empty())
-                .map(|shards| {
-                    move |tok: CancellationToken| {
-                        finalize_pass1_bytes_owner(shards, admission_spec, &tok)
-                    }
-                })
-                .collect();
-            let owners =
-                run_parallel_owner_tasks(owner_tasks, target_partitions, cancel.as_ref()).await?;
-            let set = combine_pass1_bytes_owners(owners, &admission_spec, pool, cancel.as_ref())?;
-            Ok(CompactAdmitSet::Bytes(set))
-        }
-    }
+    finalize_pass1_worker_states(
+        family,
+        worker_states,
+        num_partitions,
+        spec.admission_spec,
+        target_partitions,
+        pool,
+        cancel.as_ref(),
+    )
+    .await
 }
 
 /// Executes one Pass-1 worker starting from `seed` and draining remaining
@@ -575,6 +725,7 @@ async fn run_pass1_worker(
     let mut w_scans_built = 0usize;
     let mut w_segments_scanned = 0usize;
     let mut w_bytes_read = 0usize;
+    let mut w_input_rows = 0usize;
     let mut next_morsel = Some(seed);
     while let Some(morsel) = next_morsel {
         if cancel.is_cancelled() {
@@ -612,6 +763,11 @@ async fn run_pass1_worker(
             let scan_batch = item?;
             morsel_batches = morsel_batches.saturating_add(1);
             w_segments_scanned = w_segments_scanned.saturating_add(1);
+            let batch_rows = match &scan_batch {
+                VortexScanBatch::Vortex(arr) => arr.len(),
+                VortexScanBatch::Arrow(rb) => rb.num_rows(),
+            };
+            w_input_rows = w_input_rows.saturating_add(batch_rows);
             let mut span_ctx = Pass1SpanCtx {
                 state: &mut state,
                 scratch: &mut scratch,
@@ -632,6 +788,7 @@ async fn run_pass1_worker(
     cfg.substrate.scans_built.add(w_scans_built);
     cfg.substrate.segments_scanned.add(w_segments_scanned);
     cfg.substrate.bytes_read.add(w_bytes_read);
+    cfg.substrate.input_rows.add(w_input_rows);
 
     drop(scratch);
     drop(scratch_res);
@@ -703,6 +860,15 @@ fn consume_pass1_scan_batch(
                     } else {
                         slice_validity(&base_ancestor, local_start, span_len)?
                     };
+                    if try_pass1_prepared_prim_hot_loop(
+                        col_leaf,
+                        span_off,
+                        span_len,
+                        &span_ancestor,
+                        span_ctx,
+                    )? {
+                        continue;
+                    }
                     consume_pass1_column_span(
                         col_leaf.clone(),
                         span_off,
@@ -715,6 +881,219 @@ fn consume_pass1_scan_batch(
             Ok(())
         }
     }
+}
+
+/// Decodes one `<= FL_CHUNK_SIZE` tile of signed integers and collapses
+/// consecutive runs into stack-resident `out_runs` with zero heap allocation.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] if Vortex tile decoding fails.
+fn decode_pass1_signed_tile<T: FastLanesChunkUnpack + SignedTileInt>(
+    prepared: &PreparedPrimitive<T>,
+    range: std::ops::Range<usize>,
+    scratch: &mut PrimitiveTileScratch<T>,
+    prev: &mut Option<i64>,
+    run_dup: &mut bool,
+    out_runs: &mut [(i64, bool); FL_CHUNK_SIZE],
+) -> DataFusionResult<(usize, bool)> {
+    let tile = prepared
+        .decode_tile(range, scratch)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let mut out_len = 0usize;
+    let mut saw_null = false;
+    match tile.validity {
+        TileValidity::AllNull => {
+            if let Some(p) = prev.take() {
+                out_runs[out_len] = (p, *run_dup);
+                out_len += 1;
+                *run_dup = false;
+            }
+            if !tile.values.is_empty() {
+                saw_null = true;
+            }
+        }
+        TileValidity::AllValid => {
+            for &raw in tile.values {
+                let v = raw.into_i64();
+                if *prev == Some(v) {
+                    *run_dup = true;
+                } else {
+                    if let Some(p) = *prev {
+                        out_runs[out_len] = (p, *run_dup);
+                        out_len += 1;
+                    }
+                    *prev = Some(v);
+                    *run_dup = false;
+                }
+            }
+        }
+        TileValidity::Mask(mask) => {
+            for (&raw, &is_valid) in tile.values.iter().zip(mask.iter()) {
+                if !is_valid {
+                    if let Some(p) = prev.take() {
+                        out_runs[out_len] = (p, *run_dup);
+                        out_len += 1;
+                        *run_dup = false;
+                    }
+                    saw_null = true;
+                    continue;
+                }
+                let v = raw.into_i64();
+                if *prev == Some(v) {
+                    *run_dup = true;
+                } else {
+                    if let Some(p) = *prev {
+                        out_runs[out_len] = (p, *run_dup);
+                        out_len += 1;
+                    }
+                    *prev = Some(v);
+                    *run_dup = false;
+                }
+            }
+        }
+    }
+    Ok((out_len, saw_null))
+}
+
+/// Runs the prepared-tile Pass-1 signed-integer hot loop with zero heap
+/// allocations per tile while keeping setup and admitted scatter block growth
+/// outside the hot-loop scope.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, decode error, or memory
+/// exhaustion.
+fn run_pass1_prepared_signed_hot_loop<T: FastLanesChunkUnpack + SignedTileInt>(
+    sliced: &VortexArrayRef,
+    ancestor: &Validity,
+    scatter: &mut Pass1PrimScatter<i64>,
+    scratch: &mut PrimitiveTileScratch<T>,
+    ctx: &mut ExecutionCtx,
+    (cancel, diag): (Option<&CancellationToken>, Option<&TwoPassDiagCounters>),
+) -> DataFusionResult<bool> {
+    let ancestors = std::slice::from_ref(ancestor);
+    let Some(prepared) = PreparedPrimitive::<T>::try_new(sliced.clone(), ancestors, ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+    else {
+        return Ok(false);
+    };
+    let len = prepared.len();
+    let mut row = 0usize;
+    let mut prev: Option<i64> = None;
+    let mut run_dup = false;
+    let mut out_runs = [(0_i64, false); FL_CHUNK_SIZE];
+    while row < len {
+        check_cancelled(cancel)?;
+        let end = (row + FL_CHUNK_SIZE).min(len);
+        let mut run_tile = || {
+            decode_pass1_signed_tile(
+                &prepared,
+                row..end,
+                scratch,
+                &mut prev,
+                &mut run_dup,
+                &mut out_runs,
+            )
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        let (out_len, saw_null) =
+            crate::oracle::fused::worker_span::run_in_worker_hot_loop_scope(&mut run_tile)?;
+        #[cfg(not(any(test, feature = "test-support")))]
+        let (out_len, saw_null) = run_tile()?;
+        if let Some(d) = diag {
+            d.pass1_prepared_tiles.add(1);
+        }
+        for &(v, dup) in &out_runs[..out_len] {
+            scatter.record_run(v, v.cast_unsigned(), dup)?;
+        }
+        if saw_null {
+            scatter.record_null();
+        }
+        row = end;
+    }
+    if let Some(p) = prev {
+        scatter.record_run(p, p.cast_unsigned(), run_dup)?;
+    }
+    Ok(true)
+}
+
+/// Attempts zero-alloc prepared-tile Pass-1 ingestion for signed integer spans
+/// directly inside `pass1_workers.rs`, delegating all other encodings and types
+/// to `consume_pass1_column_span`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, decode error, or memory
+/// exhaustion.
+fn try_pass1_prepared_prim_hot_loop(
+    col_leaf: &VortexArrayRef,
+    span_off: usize,
+    span_len: usize,
+    ancestor: &Validity,
+    span_ctx: &mut Pass1SpanCtx<'_>,
+) -> DataFusionResult<bool> {
+    if !matches!(span_ctx.state, Pass1WorkerState::I64(_)) {
+        return Ok(false);
+    }
+    let raw = unwrap_prim_extension(unwrap_shared(col_leaf.clone()));
+    let DType::Primitive(ptype, _) = *raw.dtype() else {
+        return Ok(false);
+    };
+    if !matches!(ptype, PType::I8 | PType::I16 | PType::I32 | PType::I64) {
+        return Ok(false);
+    }
+    let sliced = if span_off == 0 && span_len == raw.len() {
+        raw
+    } else {
+        raw.slice(span_off..span_off + span_len)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+    };
+    let prev_reserved = span_ctx.scratch_res.reserved();
+    let scratch_before = span_ctx.scratch.allocated_bytes();
+    let aux_bytes = match ptype {
+        PType::I8 => prepared_primitive_aux_bytes::<i8>(sliced.len()),
+        PType::I16 => prepared_primitive_aux_bytes::<i16>(sliced.len()),
+        PType::I32 => prepared_primitive_aux_bytes::<i32>(sliced.len()),
+        PType::I64 => prepared_primitive_aux_bytes::<i64>(sliced.len()),
+        _ => return Ok(false),
+    };
+    let _ = reserve_temp_decode(span_ctx.scratch_res, aux_bytes)?;
+    let cur_scratch_bytes = span_ctx.scratch.allocated_bytes();
+    let Pass1WorkerState::I64(scatter) = &mut *span_ctx.state else {
+        return Ok(false);
+    };
+    macro_rules! run_signed_slot {
+        ($slot:ident) => {{
+            let s = ScalarTileScratch::get_or_alloc(
+                &mut span_ctx.scratch.$slot,
+                cur_scratch_bytes,
+                span_ctx.scratch_res,
+            )?;
+            run_pass1_prepared_signed_hot_loop(
+                &sliced,
+                ancestor,
+                scatter,
+                s,
+                span_ctx.ctx,
+                (span_ctx.cancel, span_ctx.diag),
+            )
+        }};
+    }
+    let res = match ptype {
+        PType::I8 => run_signed_slot!(i8),
+        PType::I16 => run_signed_slot!(i16),
+        PType::I32 => run_signed_slot!(i32),
+        PType::I64 => run_signed_slot!(i64),
+        _ => Ok(false),
+    };
+    release_temp_decode(
+        span_ctx.scratch_res,
+        prev_reserved,
+        scratch_before,
+        span_ctx.scratch.allocated_bytes(),
+    );
+    res
 }
 
 /// Unwraps a primitive-backed extension array (including composite encodings
@@ -873,6 +1252,346 @@ fn dict_code_oob_error(code: u64, dict_len: usize) -> DataFusionError {
     ))
 }
 
+/// Converts a raw unsigned dictionary code into a checked index within
+/// `0..dict_len`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `raw_u64` does not fit in `usize`
+/// or exceeds `dict_len`.
+#[inline]
+fn resolve_dict_prim_code(raw_u64: u64, dict_len: usize) -> DataFusionResult<usize> {
+    let code = usize::try_from(raw_u64).map_err(|_| dict_code_oob_error(raw_u64, dict_len))?;
+    if code >= dict_len {
+        return Err(dict_code_oob_error(raw_u64, dict_len));
+    }
+    Ok(code)
+}
+
+/// Accumulates collapsed signed integer runs from one decoded Pass-1 dictionary
+/// code tile into `out_runs`, returning `(out_len, saw_null, supported)`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on an out-of-bounds valid dictionary
+/// code.
+fn collapse_pass1_dict_signed_tile<C: UnsignedTileInt>(
+    values: &[C],
+    validity: TileValidity<'_>,
+    values_prim: &PrimitiveArray,
+    val_mask: &vortex::mask::Mask,
+    run: &mut (Option<i64>, bool),
+    out_runs: &mut [(i64, bool); FL_CHUNK_SIZE],
+) -> DataFusionResult<(usize, bool, bool)> {
+    let (prev, run_dup) = run;
+    let mut out_len = 0usize;
+    let mut saw_null = false;
+    let mut push_opt_code = |opt_code: Option<C>| -> DataFusionResult<bool> {
+        let Some(raw_code) = opt_code else {
+            if let Some(p) = prev.take() {
+                out_runs[out_len] = (p, *run_dup);
+                out_len += 1;
+                *run_dup = false;
+            }
+            saw_null = true;
+            return Ok(true);
+        };
+        let code = resolve_dict_prim_code(raw_code.into_u64(), values_prim.len())?;
+        if !val_mask.value(code) {
+            if let Some(p) = prev.take() {
+                out_runs[out_len] = (p, *run_dup);
+                out_len += 1;
+                *run_dup = false;
+            }
+            saw_null = true;
+            return Ok(true);
+        }
+        let Some(v) = prim_array_i64(values_prim, code) else {
+            return Ok(false);
+        };
+        if *prev == Some(v) {
+            *run_dup = true;
+        } else {
+            if let Some(p) = *prev {
+                out_runs[out_len] = (p, *run_dup);
+                out_len += 1;
+            }
+            *prev = Some(v);
+            *run_dup = false;
+        }
+        Ok(true)
+    };
+    match validity {
+        TileValidity::AllNull => {
+            if let Some(p) = prev.take() {
+                out_runs[out_len] = (p, *run_dup);
+                out_len += 1;
+                *run_dup = false;
+            }
+            if !values.is_empty() {
+                saw_null = true;
+            }
+        }
+        TileValidity::AllValid => {
+            for &raw_code in values {
+                if !push_opt_code(Some(raw_code))? {
+                    return Ok((0, false, false));
+                }
+            }
+        }
+        TileValidity::Mask(mask) => {
+            for (&raw_code, &is_valid) in values.iter().zip(mask.iter()) {
+                if !push_opt_code(is_valid.then_some(raw_code))? {
+                    return Ok((0, false, false));
+                }
+            }
+        }
+    }
+    Ok((out_len, saw_null, true))
+}
+
+/// Streams prepared signed-dictionary code tiles into a Pass-1 `i64` scatter.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, out-of-bounds code, decode
+/// error, or memory exhaustion.
+fn scan_pass1_dict_signed_codes<C: TileScratchSlot + UnsignedTileInt>(
+    codes: &VortexArrayRef,
+    ancestors: &[Validity],
+    values_prim: &PrimitiveArray,
+    val_mask: &vortex::mask::Mask,
+    span_ctx: &mut Pass1SpanCtx<'_>,
+) -> DataFusionResult<bool> {
+    let Some(prepared) =
+        prepare_dict_codes_unsigned::<C>(codes, ancestors, span_ctx.ctx, span_ctx.scratch_res)?
+    else {
+        return Ok(false);
+    };
+    let scratch = span_ctx
+        .scratch
+        .get_or_alloc_for::<C>(span_ctx.scratch_res)?;
+    let Pass1WorkerState::I64(scatter) = &mut *span_ctx.state else {
+        return Ok(false);
+    };
+    let len = prepared.len();
+    let mut row = 0usize;
+    let mut run = (None::<i64>, false);
+    while row < len {
+        check_cancelled(span_ctx.cancel)?;
+        let end = (row + FL_CHUNK_SIZE).min(len);
+        let mut out_runs = [(0_i64, false); FL_CHUNK_SIZE];
+        let mut run_tile = || -> DataFusionResult<(usize, bool, bool)> {
+            let tile = prepared
+                .decode_tile(row..end, scratch)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            collapse_pass1_dict_signed_tile(
+                tile.values,
+                tile.validity,
+                values_prim,
+                val_mask,
+                &mut run,
+                &mut out_runs,
+            )
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        let (out_len, saw_null, supported) =
+            crate::oracle::fused::worker_span::run_in_worker_hot_loop_scope(&mut run_tile)?;
+        #[cfg(not(any(test, feature = "test-support")))]
+        let (out_len, saw_null, supported) = run_tile()?;
+        if !supported {
+            return Ok(false);
+        }
+        if let Some(d) = span_ctx.diag {
+            d.pass1_prepared_tiles.add(1);
+        }
+        for &(v, dup) in &out_runs[..out_len] {
+            scatter.record_run(v, v.cast_unsigned(), dup)?;
+        }
+        if saw_null {
+            scatter.record_null();
+        }
+        row = end;
+    }
+    if let Some(p) = run.0 {
+        scatter.record_run(p, p.cast_unsigned(), run.1)?;
+    }
+    Ok(true)
+}
+
+/// Consumes one decoded unsigned-dictionary code tile into `scatter`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on out-of-bounds code or memory exhaustion.
+fn consume_pass1_dict_unsigned_tile<C: UnsignedTileInt>(
+    values: &[C],
+    validity: TileValidity<'_>,
+    values_prim: &PrimitiveArray,
+    val_mask: &vortex::mask::Mask,
+    run: &mut (Option<u64>, bool),
+    scatter: &mut Pass1PrimScatter<u64>,
+) -> DataFusionResult<bool> {
+    let (prev, run_dup) = run;
+    let mut record_opt_code = |opt_code: Option<C>| -> DataFusionResult<bool> {
+        let Some(raw_code) = opt_code else {
+            if let Some(p) = prev.take() {
+                scatter.record_run(p, p, *run_dup)?;
+                *run_dup = false;
+            }
+            scatter.record_null();
+            return Ok(true);
+        };
+        let code = resolve_dict_prim_code(raw_code.into_u64(), values_prim.len())?;
+        if !val_mask.value(code) {
+            if let Some(p) = prev.take() {
+                scatter.record_run(p, p, *run_dup)?;
+                *run_dup = false;
+            }
+            scatter.record_null();
+            return Ok(true);
+        }
+        let Some(v) = prim_array_u64(values_prim, code) else {
+            return Ok(false);
+        };
+        if *prev == Some(v) {
+            *run_dup = true;
+        } else {
+            if let Some(p) = *prev {
+                scatter.record_run(p, p, *run_dup)?;
+            }
+            *prev = Some(v);
+            *run_dup = false;
+        }
+        Ok(true)
+    };
+    match validity {
+        TileValidity::AllNull => {
+            if let Some(p) = prev.take() {
+                scatter.record_run(p, p, *run_dup)?;
+                *run_dup = false;
+            }
+            if !values.is_empty() {
+                scatter.record_null();
+            }
+        }
+        TileValidity::AllValid => {
+            for &raw_code in values {
+                if !record_opt_code(Some(raw_code))? {
+                    return Ok(false);
+                }
+            }
+        }
+        TileValidity::Mask(mask) => {
+            for (&raw_code, &is_valid) in values.iter().zip(mask.iter()) {
+                if !record_opt_code(is_valid.then_some(raw_code))? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Streams prepared unsigned-dictionary code tiles into a Pass-1 `u64` scatter.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, out-of-bounds code, decode
+/// error, or memory exhaustion.
+fn scan_pass1_dict_unsigned_codes<C: TileScratchSlot + UnsignedTileInt>(
+    codes: &VortexArrayRef,
+    ancestors: &[Validity],
+    values_prim: &PrimitiveArray,
+    val_mask: &vortex::mask::Mask,
+    span_ctx: &mut Pass1SpanCtx<'_>,
+) -> DataFusionResult<bool> {
+    let Some(prepared) =
+        prepare_dict_codes_unsigned::<C>(codes, ancestors, span_ctx.ctx, span_ctx.scratch_res)?
+    else {
+        return Ok(false);
+    };
+    let scratch = span_ctx
+        .scratch
+        .get_or_alloc_for::<C>(span_ctx.scratch_res)?;
+    let Pass1WorkerState::U64(scatter) = &mut *span_ctx.state else {
+        return Ok(false);
+    };
+    let len = prepared.len();
+    let mut row = 0usize;
+    let mut run = (None::<u64>, false);
+    while row < len {
+        check_cancelled(span_ctx.cancel)?;
+        let end = (row + FL_CHUNK_SIZE).min(len);
+        let tile = prepared
+            .decode_tile(row..end, scratch)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        if let Some(d) = span_ctx.diag {
+            d.pass1_prepared_tiles.add(1);
+        }
+        if !consume_pass1_dict_unsigned_tile(
+            tile.values,
+            tile.validity,
+            values_prim,
+            val_mask,
+            &mut run,
+            scatter,
+        )? {
+            return Ok(false);
+        }
+        row = end;
+    }
+    if let Some(p) = run.0 {
+        scatter.record_run(p, p, run.1)?;
+    }
+    Ok(true)
+}
+
+/// Dispatches Pass-1 primitive dictionary code scanning across unsigned code
+/// widths (`u8`/`u16`/`u32`/`u64`) and signed/unsigned value families.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, out-of-bounds code, decode
+/// error, or memory exhaustion.
+fn dispatch_pass1_dict_prim_codes(
+    code_ptype: PType,
+    is_signed: bool,
+    codes: &VortexArrayRef,
+    ancestors: &[Validity],
+    values_prim: &PrimitiveArray,
+    val_mask: &vortex::mask::Mask,
+    span_ctx: &mut Pass1SpanCtx<'_>,
+) -> DataFusionResult<bool> {
+    match (code_ptype, is_signed) {
+        (PType::U8, true) => {
+            scan_pass1_dict_signed_codes::<u8>(codes, ancestors, values_prim, val_mask, span_ctx)
+        }
+        (PType::U16, true) => {
+            scan_pass1_dict_signed_codes::<u16>(codes, ancestors, values_prim, val_mask, span_ctx)
+        }
+        (PType::U32, true) => {
+            scan_pass1_dict_signed_codes::<u32>(codes, ancestors, values_prim, val_mask, span_ctx)
+        }
+        (PType::U64, true) => {
+            scan_pass1_dict_signed_codes::<u64>(codes, ancestors, values_prim, val_mask, span_ctx)
+        }
+        (PType::U8, false) => {
+            scan_pass1_dict_unsigned_codes::<u8>(codes, ancestors, values_prim, val_mask, span_ctx)
+        }
+        (PType::U16, false) => {
+            scan_pass1_dict_unsigned_codes::<u16>(codes, ancestors, values_prim, val_mask, span_ctx)
+        }
+        (PType::U32, false) => {
+            scan_pass1_dict_unsigned_codes::<u32>(codes, ancestors, values_prim, val_mask, span_ctx)
+        }
+        (PType::U64, false) => {
+            scan_pass1_dict_unsigned_codes::<u64>(codes, ancestors, values_prim, val_mask, span_ctx)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Consumes a primitive-valued `Dict` span in Pass 1 by decoding its compact
 /// dictionary `values` once and scanning `codes` in `<= 1,024`-row tiles into
 /// `span_ctx.scratch`, with zero Arrow conversion.
@@ -920,241 +1639,6 @@ fn try_pass1_dict_primitive(
         .execute_mask(values_prim.len(), span_ctx.ctx)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let codes = dict_arr.codes().clone();
-    let DType::Primitive(code_ptype, _) = codes.dtype() else {
-        release_temp_decode(
-            span_ctx.scratch_res,
-            prev_reserved,
-            scratch_before,
-            span_ctx.scratch.allocated_bytes(),
-        );
-        return Ok(false);
-    };
-    let ancestors = std::slice::from_ref(ancestor);
-    let cur_scratch_bytes = span_ctx.scratch.allocated_bytes();
-
-    macro_rules! scan_dict_codes {
-        ($code_ty:ty, $slot:ident, $is_signed:expr) => {{
-            let Some(prepared) = prepare_dict_codes_unsigned::<$code_ty>(
-                &codes,
-                ancestors,
-                span_ctx.ctx,
-                span_ctx.scratch_res,
-            )?
-            else {
-                return Ok(false);
-            };
-            let scratch = ScalarTileScratch::get_or_alloc(
-                &mut span_ctx.scratch.$slot,
-                cur_scratch_bytes,
-                span_ctx.scratch_res,
-            )?;
-            let len = prepared.len();
-            if $is_signed {
-                let Pass1WorkerState::I64(scatter) = &mut *span_ctx.state else {
-                    return Ok(false);
-                };
-                let mut row = 0usize;
-                let mut prev: Option<i64> = None;
-                let mut run_dup = false;
-                while row < len {
-                    check_cancelled(span_ctx.cancel)?;
-                    let end = (row + FL_CHUNK_SIZE).min(len);
-                    let tile = prepared
-                        .decode_tile(row..end, scratch)
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    if let Some(d) = span_ctx.diag {
-                        d.pass1_prepared_tiles.add(1);
-                    }
-                    match tile.validity {
-                        TileValidity::AllNull => {
-                            if let Some(p) = prev.take() {
-                                scatter.record_run(p, p.cast_unsigned(), run_dup)?;
-                                run_dup = false;
-                            }
-                            if !tile.values.is_empty() {
-                                scatter.record_null();
-                            }
-                        }
-                        TileValidity::AllValid => {
-                            for &raw_code in tile.values {
-                                let raw_u64 = raw_code.into_u64();
-                                let code = usize::try_from(raw_u64)
-                                    .map_err(|_| dict_code_oob_error(raw_u64, values_prim.len()))?;
-                                if code >= values_prim.len() {
-                                    return Err(dict_code_oob_error(raw_u64, values_prim.len()));
-                                }
-                                if !val_mask.value(code) {
-                                    if let Some(p) = prev.take() {
-                                        scatter.record_run(p, p.cast_unsigned(), run_dup)?;
-                                        run_dup = false;
-                                    }
-                                    scatter.record_null();
-                                    continue;
-                                }
-                                let Some(v) = prim_array_i64(&values_prim, code) else {
-                                    return Ok(false);
-                                };
-                                if prev == Some(v) {
-                                    run_dup = true;
-                                } else {
-                                    if let Some(p) = prev {
-                                        scatter.record_run(p, p.cast_unsigned(), run_dup)?;
-                                    }
-                                    prev = Some(v);
-                                    run_dup = false;
-                                }
-                            }
-                        }
-                        TileValidity::Mask(mask) => {
-                            for (&raw_code, &is_valid) in tile.values.iter().zip(mask.iter()) {
-                                if !is_valid {
-                                    if let Some(p) = prev.take() {
-                                        scatter.record_run(p, p.cast_unsigned(), run_dup)?;
-                                        run_dup = false;
-                                    }
-                                    scatter.record_null();
-                                    continue;
-                                }
-                                let raw_u64 = raw_code.into_u64();
-                                let code = usize::try_from(raw_u64)
-                                    .map_err(|_| dict_code_oob_error(raw_u64, values_prim.len()))?;
-                                if code >= values_prim.len() {
-                                    return Err(dict_code_oob_error(raw_u64, values_prim.len()));
-                                }
-                                if !val_mask.value(code) {
-                                    if let Some(p) = prev.take() {
-                                        scatter.record_run(p, p.cast_unsigned(), run_dup)?;
-                                        run_dup = false;
-                                    }
-                                    scatter.record_null();
-                                    continue;
-                                }
-                                let Some(v) = prim_array_i64(&values_prim, code) else {
-                                    return Ok(false);
-                                };
-                                if prev == Some(v) {
-                                    run_dup = true;
-                                } else {
-                                    if let Some(p) = prev {
-                                        scatter.record_run(p, p.cast_unsigned(), run_dup)?;
-                                    }
-                                    prev = Some(v);
-                                    run_dup = false;
-                                }
-                            }
-                        }
-                    }
-                    row = end;
-                }
-                if let Some(p) = prev {
-                    scatter.record_run(p, p.cast_unsigned(), run_dup)?;
-                }
-                Ok(true)
-            } else {
-                let Pass1WorkerState::U64(scatter) = &mut *span_ctx.state else {
-                    return Ok(false);
-                };
-                let mut row = 0usize;
-                let mut prev: Option<u64> = None;
-                let mut run_dup = false;
-                while row < len {
-                    check_cancelled(span_ctx.cancel)?;
-                    let end = (row + FL_CHUNK_SIZE).min(len);
-                    let tile = prepared
-                        .decode_tile(row..end, scratch)
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    if let Some(d) = span_ctx.diag {
-                        d.pass1_prepared_tiles.add(1);
-                    }
-                    match tile.validity {
-                        TileValidity::AllNull => {
-                            if let Some(p) = prev.take() {
-                                scatter.record_run(p, p, run_dup)?;
-                                run_dup = false;
-                            }
-                            if !tile.values.is_empty() {
-                                scatter.record_null();
-                            }
-                        }
-                        TileValidity::AllValid => {
-                            for &raw_code in tile.values {
-                                let raw_u64 = raw_code.into_u64();
-                                let code = usize::try_from(raw_u64)
-                                    .map_err(|_| dict_code_oob_error(raw_u64, values_prim.len()))?;
-                                if code >= values_prim.len() {
-                                    return Err(dict_code_oob_error(raw_u64, values_prim.len()));
-                                }
-                                if !val_mask.value(code) {
-                                    if let Some(p) = prev.take() {
-                                        scatter.record_run(p, p, run_dup)?;
-                                        run_dup = false;
-                                    }
-                                    scatter.record_null();
-                                    continue;
-                                }
-                                let Some(v) = prim_array_u64(&values_prim, code) else {
-                                    return Ok(false);
-                                };
-                                if prev == Some(v) {
-                                    run_dup = true;
-                                } else {
-                                    if let Some(p) = prev {
-                                        scatter.record_run(p, p, run_dup)?;
-                                    }
-                                    prev = Some(v);
-                                    run_dup = false;
-                                }
-                            }
-                        }
-                        TileValidity::Mask(mask) => {
-                            for (&raw_code, &is_valid) in tile.values.iter().zip(mask.iter()) {
-                                if !is_valid {
-                                    if let Some(p) = prev.take() {
-                                        scatter.record_run(p, p, run_dup)?;
-                                        run_dup = false;
-                                    }
-                                    scatter.record_null();
-                                    continue;
-                                }
-                                let raw_u64 = raw_code.into_u64();
-                                let code = usize::try_from(raw_u64)
-                                    .map_err(|_| dict_code_oob_error(raw_u64, values_prim.len()))?;
-                                if code >= values_prim.len() {
-                                    return Err(dict_code_oob_error(raw_u64, values_prim.len()));
-                                }
-                                if !val_mask.value(code) {
-                                    if let Some(p) = prev.take() {
-                                        scatter.record_run(p, p, run_dup)?;
-                                        run_dup = false;
-                                    }
-                                    scatter.record_null();
-                                    continue;
-                                }
-                                let Some(v) = prim_array_u64(&values_prim, code) else {
-                                    return Ok(false);
-                                };
-                                if prev == Some(v) {
-                                    run_dup = true;
-                                } else {
-                                    if let Some(p) = prev {
-                                        scatter.record_run(p, p, run_dup)?;
-                                    }
-                                    prev = Some(v);
-                                    run_dup = false;
-                                }
-                            }
-                        }
-                    }
-                    row = end;
-                }
-                if let Some(p) = prev {
-                    scatter.record_run(p, p, run_dup)?;
-                }
-                Ok(true)
-            }
-        }};
-    }
-
     let is_signed = matches!(
         values_prim.ptype(),
         PType::I8 | PType::I16 | PType::I32 | PType::I64
@@ -1163,21 +1647,19 @@ fn try_pass1_dict_primitive(
         values_prim.ptype(),
         PType::U8 | PType::U16 | PType::U32 | PType::U64
     );
-    if !is_signed && !is_unsigned {
-        release_temp_decode(
-            span_ctx.scratch_res,
-            prev_reserved,
-            scratch_before,
-            span_ctx.scratch.allocated_bytes(),
-        );
-        return Ok(false);
-    }
-
-    let result = match code_ptype {
-        PType::U8 => scan_dict_codes!(u8, u8, is_signed),
-        PType::U16 => scan_dict_codes!(u16, u16, is_signed),
-        PType::U32 => scan_dict_codes!(u32, u32, is_signed),
-        PType::U64 => scan_dict_codes!(u64, u64, is_signed),
+    let result = match codes.dtype() {
+        DType::Primitive(code_ptype, _) if is_signed || is_unsigned => {
+            let ancestors = std::slice::from_ref(ancestor);
+            dispatch_pass1_dict_prim_codes(
+                *code_ptype,
+                is_signed,
+                &codes,
+                ancestors,
+                &values_prim,
+                &val_mask,
+                span_ctx,
+            )
+        }
         _ => Ok(false),
     };
     drop(values_prim);
@@ -1189,6 +1671,272 @@ fn try_pass1_dict_primitive(
         span_ctx.scratch.allocated_bytes(),
     );
     result
+}
+
+/// Decoded primitive `RunEnd` span buffers shared across Pass-1 ingestion and
+/// Pass-2 probing so both passes share pre-admission, binary search, and
+/// ancestor-validity handling.
+struct DecodedRunEndPrim {
+    ends: PrimitiveArray,
+    values: PrimitiveArray,
+    val_mask: vortex::mask::Mask,
+    ancestor_mask: Option<vortex::mask::Mask>,
+    base_offset: usize,
+    window_end: usize,
+}
+
+impl DecodedRunEndPrim {
+    /// Pre-admits and executes the `ends`, `values`, and validity masks of a
+    /// non-empty primitive `RunEnd` array, returning `Ok(None)` if `sliced` is
+    /// not a primitive `RunEnd` array.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on decode failure or memory exhaustion.
+    fn try_decode(
+        sliced: &VortexArrayRef,
+        ancestor: &Validity,
+        ctx: &mut ExecutionCtx,
+        res: &mut FusedReservation,
+    ) -> DataFusionResult<Option<Self>> {
+        let Some(ree) = sliced.as_opt::<RunEnd>() else {
+            return Ok(None);
+        };
+        let DType::Primitive(val_ptype, _) = *ree.values().dtype() else {
+            return Ok(None);
+        };
+        let span_len = ree.len();
+        let ends_width = match ree.ends().dtype() {
+            DType::Primitive(p, _) => p.byte_width(),
+            _ => size_of::<u64>(),
+        };
+        let num_runs_est = ree.ends().len();
+        let est_bytes = num_runs_est
+            .saturating_mul(ends_width.saturating_add(val_ptype.byte_width()))
+            .saturating_add(num_runs_est.div_ceil(8))
+            .saturating_add(span_len.div_ceil(8));
+        let _ = reserve_temp_decode(res, est_bytes)?;
+
+        let ends = ree
+            .ends()
+            .clone()
+            .execute::<PrimitiveArray>(ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let values = ree
+            .values()
+            .clone()
+            .execute::<PrimitiveArray>(ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let val_mask = values
+            .as_ref()
+            .validity()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+            .execute_mask(values.len(), ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let ancestor_mask = match ancestor {
+            Validity::NonNullable | Validity::AllValid => None,
+            _ => Some(
+                ancestor
+                    .execute_mask(span_len, ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            ),
+        };
+        let base_offset = ree.offset();
+        Ok(Some(Self {
+            ends,
+            values,
+            val_mask,
+            ancestor_mask,
+            base_offset,
+            window_end: base_offset.saturating_add(span_len),
+        }))
+    }
+
+    /// Binary-searches `self.ends` for the first run ending strictly past
+    /// `self.base_offset`, returning `None` if an end index is non-integer.
+    fn first_run_idx(&self) -> Option<usize> {
+        let mut lo = 0usize;
+        let mut hi = self.ends.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let end_val = run_end_usize(&self.ends, mid)?;
+            if end_val <= self.base_offset {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(lo)
+    }
+
+    /// Counts valid rows in `local_start..local_end` under `self.ancestor_mask`,
+    /// returning `(valid_count, saw_null)`.
+    fn count_valid_rows(&self, local_start: usize, local_end: usize) -> (usize, bool) {
+        match self.ancestor_mask.as_ref() {
+            None => (local_end - local_start, false),
+            Some(mask) => {
+                let mut cnt = 0usize;
+                let mut saw_null = false;
+                for r in local_start..local_end {
+                    if mask.value(r) {
+                        cnt += 1;
+                    } else {
+                        saw_null = true;
+                    }
+                }
+                (cnt, saw_null)
+            }
+        }
+    }
+
+    /// Consumes decoded runs into a Pass-1 typed scatter buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation or memory exhaustion.
+    fn consume_pass1<T: Pass1ScalarKey>(
+        &self,
+        scatter: &mut Pass1PrimScatter<T>,
+        cancel: Option<&CancellationToken>,
+        extract_val: impl Fn(&PrimitiveArray, usize) -> Option<T>,
+        to_u64: impl Fn(T) -> u64,
+    ) -> DataFusionResult<bool> {
+        let Some(mut run_idx) = self.first_run_idx() else {
+            return Ok(false);
+        };
+        let num_runs = self.ends.len();
+        let mut pos = self.base_offset;
+        while pos < self.window_end && run_idx < num_runs {
+            check_cancelled(cancel)?;
+            let Some(end_val) = run_end_usize(&self.ends, run_idx) else {
+                return Ok(false);
+            };
+            let run_hi = end_val.min(self.window_end);
+            if run_hi > pos {
+                let local_start = pos - self.base_offset;
+                let local_end = run_hi - self.base_offset;
+                if self.val_mask.value(run_idx) {
+                    let Some(v) = extract_val(&self.values, run_idx) else {
+                        return Ok(false);
+                    };
+                    let (valid_count, saw_null) = self.count_valid_rows(local_start, local_end);
+                    if saw_null {
+                        scatter.record_null();
+                    }
+                    if valid_count > 0 {
+                        scatter.record_run(v, to_u64(v), valid_count > 1)?;
+                    }
+                } else {
+                    scatter.record_null();
+                }
+                pos = run_hi;
+            }
+            run_idx += 1;
+        }
+        Ok(true)
+    }
+
+    /// Probes decoded runs in Pass 2 against `admission`, appending admitted
+    /// row indices offset by `local_start` into `admitted_rows`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+    fn probe_pass2(
+        &self,
+        local_start: usize,
+        admit_null: bool,
+        admission: &CompactAdmitSet,
+        admitted_rows: &mut Vec<u32>,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<bool> {
+        let Some(mut run_idx) = self.first_run_idx() else {
+            return Ok(false);
+        };
+        let num_runs = self.ends.len();
+        let mut pos = self.base_offset;
+        while pos < self.window_end && run_idx < num_runs {
+            check_cancelled(cancel)?;
+            let Some(end_val) = run_end_usize(&self.ends, run_idx) else {
+                return Ok(false);
+            };
+            let run_hi = end_val.min(self.window_end);
+            if run_hi > pos {
+                let Some(val_admitted) = self.run_value_admitted(run_idx, admit_null, admission)
+                else {
+                    return Ok(false);
+                };
+                self.emit_admitted_run_rows(
+                    local_start,
+                    pos - self.base_offset,
+                    run_hi - self.base_offset,
+                    val_admitted,
+                    admit_null,
+                    admitted_rows,
+                );
+                pos = run_hi;
+            }
+            run_idx += 1;
+        }
+        Ok(true)
+    }
+
+    /// Checks whether the run value at `run_idx` is admitted under `admission`.
+    fn run_value_admitted(
+        &self,
+        run_idx: usize,
+        admit_null: bool,
+        admission: &CompactAdmitSet,
+    ) -> Option<bool> {
+        if !self.val_mask.value(run_idx) {
+            return Some(admit_null);
+        }
+        match admission {
+            CompactAdmitSet::I64(set) => {
+                let v = prim_array_i64(&self.values, run_idx)?;
+                Some(set.is_admitted(v.cast_unsigned()))
+            }
+            CompactAdmitSet::U64(set) => {
+                let v = prim_array_u64(&self.values, run_idx)?;
+                Some(set.is_admitted(v))
+            }
+            _ => None,
+        }
+    }
+
+    /// Appends admitted row indices for `run_local_start..run_local_end` into
+    /// `admitted_rows`.
+    fn emit_admitted_run_rows(
+        &self,
+        local_start: usize,
+        run_local_start: usize,
+        run_local_end: usize,
+        val_admitted: bool,
+        admit_null: bool,
+        admitted_rows: &mut Vec<u32>,
+    ) {
+        match self.ancestor_mask.as_ref() {
+            None => {
+                if val_admitted {
+                    for r in run_local_start..run_local_end {
+                        admitted_rows.push(u32::try_from(local_start + r).unwrap_or(u32::MAX));
+                    }
+                }
+            }
+            Some(mask) => {
+                for r in run_local_start..run_local_end {
+                    let ok = if mask.value(r) {
+                        val_admitted
+                    } else {
+                        admit_null
+                    };
+                    if ok {
+                        admitted_rows.push(u32::try_from(local_start + r).unwrap_or(u32::MAX));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Consumes a primitive-valued `RunEnd` span in Pass 1 run-by-run without
@@ -1203,182 +1951,34 @@ fn try_pass1_run_end_primitive(
     ancestor: &Validity,
     span_ctx: &mut Pass1SpanCtx<'_>,
 ) -> DataFusionResult<bool> {
-    let Some(ree) = sliced.as_opt::<RunEnd>() else {
-        return Ok(false);
-    };
-    let DType::Primitive(val_ptype, _) = *ree.values().dtype() else {
-        return Ok(false);
-    };
-    let span_len = ree.len();
-    if span_len == 0 {
-        return Ok(true);
+    if sliced.is_empty() && sliced.as_opt::<RunEnd>().is_some() {
+        return Ok(matches!(
+            sliced.as_opt::<RunEnd>().map(|r| r.values().dtype()),
+            Some(DType::Primitive(_, _))
+        ));
     }
-    let ends_width = match ree.ends().dtype() {
-        DType::Primitive(p, _) => p.byte_width(),
-        _ => size_of::<u64>(),
-    };
-    let num_runs_est = ree.ends().len();
-    let est_bytes = num_runs_est
-        .saturating_mul(ends_width.saturating_add(val_ptype.byte_width()))
-        .saturating_add(num_runs_est.div_ceil(8))
-        .saturating_add(span_len.div_ceil(8));
-    let prev_reserved = reserve_temp_decode(span_ctx.scratch_res, est_bytes)?;
+    let prev_reserved = span_ctx.scratch_res.reserved();
     let scratch_before = span_ctx.scratch.allocated_bytes();
-
-    let ends = ree
-        .ends()
-        .clone()
-        .execute::<PrimitiveArray>(span_ctx.ctx)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let values = ree
-        .values()
-        .clone()
-        .execute::<PrimitiveArray>(span_ctx.ctx)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let val_mask = values
-        .as_ref()
-        .validity()
-        .map_err(|e| DataFusionError::External(Box::new(e)))?
-        .execute_mask(values.len(), span_ctx.ctx)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let ancestor_mask = match ancestor {
-        Validity::NonNullable | Validity::AllValid => None,
-        _ => Some(
-            ancestor
-                .execute_mask(span_len, span_ctx.ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?,
-        ),
+    let Some(decoded) =
+        DecodedRunEndPrim::try_decode(sliced, ancestor, span_ctx.ctx, span_ctx.scratch_res)?
+    else {
+        return Ok(false);
     };
-
-    let base_offset = ree.offset();
-    let window_end = base_offset.saturating_add(span_len);
-    let num_runs = ends.len();
-
-    let mut run_idx = {
-        let mut lo = 0usize;
-        let mut hi = num_runs;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let Some(end_val) = run_end_usize(&ends, mid) else {
-                release_temp_decode(
-                    span_ctx.scratch_res,
-                    prev_reserved,
-                    scratch_before,
-                    span_ctx.scratch.allocated_bytes(),
-                );
-                return Ok(false);
-            };
-            if end_val <= base_offset {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo
-    };
-
-    let mut pos = base_offset;
     let res = match &mut *span_ctx.state {
         Pass1WorkerState::I64(scatter) => {
-            while pos < window_end && run_idx < num_runs {
-                check_cancelled(span_ctx.cancel)?;
-                let Some(end_val) = run_end_usize(&ends, run_idx) else {
-                    return Ok(false);
-                };
-                let run_hi = end_val.min(window_end);
-                if run_hi > pos {
-                    let local_start = pos - base_offset;
-                    let local_end = run_hi - base_offset;
-                    if val_mask.value(run_idx) {
-                        let Some(v) = prim_array_i64(&values, run_idx) else {
-                            return Ok(false);
-                        };
-                        let valid_count = match ancestor_mask.as_ref() {
-                            None => local_end - local_start,
-                            Some(mask) => {
-                                let mut cnt = 0usize;
-                                let mut saw_null = false;
-                                for r in local_start..local_end {
-                                    if mask.value(r) {
-                                        cnt += 1;
-                                    } else {
-                                        saw_null = true;
-                                    }
-                                }
-                                if saw_null {
-                                    scatter.record_null();
-                                }
-                                cnt
-                            }
-                        };
-                        if valid_count > 0 {
-                            scatter.record_run(v, v.cast_unsigned(), valid_count > 1)?;
-                        }
-                    } else {
-                        scatter.record_null();
-                    }
-                    pos = run_hi;
-                }
-                run_idx += 1;
-            }
-            if let Some(d) = span_ctx.diag {
-                d.pass1_prepared_tiles.add(1);
-            }
-            Ok(true)
+            decoded.consume_pass1(scatter, span_ctx.cancel, prim_array_i64, i64::cast_unsigned)
         }
         Pass1WorkerState::U64(scatter) => {
-            while pos < window_end && run_idx < num_runs {
-                check_cancelled(span_ctx.cancel)?;
-                let Some(end_val) = run_end_usize(&ends, run_idx) else {
-                    return Ok(false);
-                };
-                let run_hi = end_val.min(window_end);
-                if run_hi > pos {
-                    let local_start = pos - base_offset;
-                    let local_end = run_hi - base_offset;
-                    if val_mask.value(run_idx) {
-                        let Some(v) = prim_array_u64(&values, run_idx) else {
-                            return Ok(false);
-                        };
-                        let valid_count = match ancestor_mask.as_ref() {
-                            None => local_end - local_start,
-                            Some(mask) => {
-                                let mut cnt = 0usize;
-                                let mut saw_null = false;
-                                for r in local_start..local_end {
-                                    if mask.value(r) {
-                                        cnt += 1;
-                                    } else {
-                                        saw_null = true;
-                                    }
-                                }
-                                if saw_null {
-                                    scatter.record_null();
-                                }
-                                cnt
-                            }
-                        };
-                        if valid_count > 0 {
-                            scatter.record_run(v, v, valid_count > 1)?;
-                        }
-                    } else {
-                        scatter.record_null();
-                    }
-                    pos = run_hi;
-                }
-                run_idx += 1;
-            }
-            if let Some(d) = span_ctx.diag {
-                d.pass1_prepared_tiles.add(1);
-            }
-            Ok(true)
+            decoded.consume_pass1(scatter, span_ctx.cancel, prim_array_u64, |v| v)
         }
         _ => Ok(false),
     };
-    drop(ends);
-    drop(values);
-    drop(val_mask);
-    drop(ancestor_mask);
+    if matches!(res, Ok(true))
+        && let Some(d) = span_ctx.diag
+    {
+        d.pass1_prepared_tiles.add(1);
+    }
+    drop(decoded);
     release_temp_decode(
         span_ctx.scratch_res,
         prev_reserved,
@@ -1386,6 +1986,130 @@ fn try_pass1_run_end_primitive(
         span_ctx.scratch.allocated_bytes(),
     );
     res
+}
+
+/// Consecutive-code run-collapsing state for Pass-1 byte-dictionary scanning.
+#[derive(Default)]
+struct Pass1DictBytesRun {
+    last_code: Option<u32>,
+    last_slot: Option<(usize, usize)>,
+}
+
+impl Pass1DictBytesRun {
+    /// Clears the active run when a null value interrupts consecutive codes.
+    #[inline]
+    fn reset(&mut self) {
+        self.last_code = None;
+        self.last_slot = None;
+    }
+
+    /// Records one valid dictionary code into the owning byte shard, collapsing
+    /// consecutive identical codes without rehashing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on out-of-bounds code or memory exhaustion.
+    fn record_code(
+        &mut self,
+        raw_u64: u64,
+        dict_slice: &DictValuesSlice,
+        shards: &mut [Pass1BytesBare],
+        part_mask: usize,
+        hasher: &LocalByteHasher,
+    ) -> DataFusionResult<()> {
+        let code =
+            u32::try_from(raw_u64).map_err(|_| dict_code_oob_error(raw_u64, dict_slice.len()))?;
+        if self.last_code == Some(code)
+            && let Some((part, slot)) = self.last_slot
+        {
+            shards[part].mark_slot_dup(slot);
+            return Ok(());
+        }
+        match dict_slice.get_opt_bytes(code)? {
+            None => {
+                self.reset();
+                shards[0].record_null();
+            }
+            Some(b) => {
+                let h = HashedStringKey::hash_bytes(b, hasher);
+                let part = partition_for_hash(h, part_mask);
+                let slot = shards[part].record_bytes_with_hash(b, h)?;
+                self.last_code = Some(code);
+                self.last_slot = Some((part, slot));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Streams prepared byte-dictionary code tiles of unsigned width `C` into
+/// Pass-1 byte shards.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, out-of-bounds code, decode
+/// error, or memory exhaustion.
+fn scan_pass1_dict_bytes_codes<C: TileScratchSlot + UnsignedTileInt>(
+    codes: &VortexArrayRef,
+    ancestors: &[Validity],
+    dict_slice: &DictValuesSlice,
+    span_ctx: &mut Pass1SpanCtx<'_>,
+) -> DataFusionResult<bool> {
+    let Some(prepared) =
+        prepare_dict_codes_unsigned::<C>(codes, ancestors, span_ctx.ctx, span_ctx.scratch_res)?
+    else {
+        return Ok(false);
+    };
+    let scratch = span_ctx
+        .scratch
+        .get_or_alloc_for::<C>(span_ctx.scratch_res)?;
+    let Pass1WorkerState::Bytes {
+        shards,
+        part_mask,
+        hasher,
+    } = &mut *span_ctx.state
+    else {
+        return Ok(false);
+    };
+    let mask = *part_mask;
+    let len = prepared.len();
+    let mut row = 0usize;
+    let mut run = Pass1DictBytesRun::default();
+    while row < len {
+        check_cancelled(span_ctx.cancel)?;
+        let end = (row + FL_CHUNK_SIZE).min(len);
+        let tile = prepared
+            .decode_tile(row..end, scratch)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        if let Some(d) = span_ctx.diag {
+            d.pass1_prepared_tiles.add(1);
+        }
+        match tile.validity {
+            TileValidity::AllNull => {
+                run.reset();
+                if !tile.values.is_empty() {
+                    shards[0].record_null();
+                }
+            }
+            TileValidity::AllValid => {
+                for &raw_code in tile.values {
+                    run.record_code(raw_code.into_u64(), dict_slice, shards, mask, hasher)?;
+                }
+            }
+            TileValidity::Mask(tile_mask) => {
+                for (&raw_code, &is_valid) in tile.values.iter().zip(tile_mask.iter()) {
+                    if is_valid {
+                        run.record_code(raw_code.into_u64(), dict_slice, shards, mask, hasher)?;
+                    } else {
+                        run.reset();
+                        shards[0].record_null();
+                    }
+                }
+            }
+        }
+        row = end;
+    }
+    Ok(true)
 }
 
 /// Consumes a string/binary `Dict` span in Pass 1 by resolving the dictionary
@@ -1414,126 +2138,11 @@ fn try_pass1_dict_bytes(
     let prev_reserved = span_ctx.scratch_res.reserved();
     let scratch_before = span_ctx.scratch.allocated_bytes();
     let ancestors = std::slice::from_ref(ancestor);
-    let cur_scratch_bytes = span_ctx.scratch.allocated_bytes();
-
-    macro_rules! scan_dict_bytes_codes {
-        ($code_ty:ty, $slot:ident) => {{
-            let Some(prepared) = prepare_dict_codes_unsigned::<$code_ty>(
-                &codes,
-                ancestors,
-                span_ctx.ctx,
-                span_ctx.scratch_res,
-            )?
-            else {
-                return Ok(false);
-            };
-            let scratch = ScalarTileScratch::get_or_alloc(
-                &mut span_ctx.scratch.$slot,
-                cur_scratch_bytes,
-                span_ctx.scratch_res,
-            )?;
-            let Pass1WorkerState::Bytes {
-                shards,
-                part_mask,
-                hasher,
-            } = &mut *span_ctx.state
-            else {
-                return Ok(false);
-            };
-            let mask = *part_mask;
-            let len = prepared.len();
-            let mut row = 0usize;
-            let mut last_code: Option<u32> = None;
-            let mut last_slot: Option<(usize, usize)> = None;
-            while row < len {
-                check_cancelled(span_ctx.cancel)?;
-                let end = (row + FL_CHUNK_SIZE).min(len);
-                let tile = prepared
-                    .decode_tile(row..end, scratch)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                if let Some(d) = span_ctx.diag {
-                    d.pass1_prepared_tiles.add(1);
-                }
-                match tile.validity {
-                    TileValidity::AllNull => {
-                        last_code = None;
-                        last_slot = None;
-                        if !tile.values.is_empty() {
-                            shards[0].record_null();
-                        }
-                    }
-                    TileValidity::AllValid => {
-                        for &raw_code in tile.values {
-                            let raw_u64 = raw_code.into_u64();
-                            let code = u32::try_from(raw_u64)
-                                .map_err(|_| dict_code_oob_error(raw_u64, dict_slice.len()))?;
-                            if last_code == Some(code)
-                                && let Some((part, slot)) = last_slot
-                            {
-                                shards[part].mark_slot_dup(slot);
-                                continue;
-                            }
-                            match dict_slice.get_opt_bytes(code)? {
-                                None => {
-                                    last_code = None;
-                                    last_slot = None;
-                                    shards[0].record_null();
-                                }
-                                Some(b) => {
-                                    let h = HashedStringKey::hash_bytes(b, hasher);
-                                    let part = partition_for_hash(h, mask);
-                                    let slot = shards[part].record_bytes_with_hash(b, h)?;
-                                    last_code = Some(code);
-                                    last_slot = Some((part, slot));
-                                }
-                            }
-                        }
-                    }
-                    TileValidity::Mask(tile_mask) => {
-                        for (&raw_code, &is_valid) in tile.values.iter().zip(tile_mask.iter()) {
-                            if !is_valid {
-                                last_code = None;
-                                last_slot = None;
-                                shards[0].record_null();
-                                continue;
-                            }
-                            let raw_u64 = raw_code.into_u64();
-                            let code = u32::try_from(raw_u64)
-                                .map_err(|_| dict_code_oob_error(raw_u64, dict_slice.len()))?;
-                            if last_code == Some(code)
-                                && let Some((part, slot)) = last_slot
-                            {
-                                shards[part].mark_slot_dup(slot);
-                                continue;
-                            }
-                            match dict_slice.get_opt_bytes(code)? {
-                                None => {
-                                    last_code = None;
-                                    last_slot = None;
-                                    shards[0].record_null();
-                                }
-                                Some(b) => {
-                                    let h = HashedStringKey::hash_bytes(b, hasher);
-                                    let part = partition_for_hash(h, mask);
-                                    let slot = shards[part].record_bytes_with_hash(b, h)?;
-                                    last_code = Some(code);
-                                    last_slot = Some((part, slot));
-                                }
-                            }
-                        }
-                    }
-                }
-                row = end;
-            }
-            Ok(true)
-        }};
-    }
-
     let res = match code_ptype {
-        PType::U8 => scan_dict_bytes_codes!(u8, u8),
-        PType::U16 => scan_dict_bytes_codes!(u16, u16),
-        PType::U32 => scan_dict_bytes_codes!(u32, u32),
-        PType::U64 => scan_dict_bytes_codes!(u64, u64),
+        PType::U8 => scan_pass1_dict_bytes_codes::<u8>(&codes, ancestors, &dict_slice, span_ctx),
+        PType::U16 => scan_pass1_dict_bytes_codes::<u16>(&codes, ancestors, &dict_slice, span_ctx),
+        PType::U32 => scan_pass1_dict_bytes_codes::<u32>(&codes, ancestors, &dict_slice, span_ctx),
+        PType::U64 => scan_pass1_dict_bytes_codes::<u64>(&codes, ancestors, &dict_slice, span_ctx),
         _ => Ok(false),
     };
     release_temp_decode(

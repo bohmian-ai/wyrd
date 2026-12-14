@@ -62,10 +62,10 @@ use super::merge::owner_runs::{
 use super::merge::table::MergeTable;
 use super::merge::{
     ArenaStr, BYTE_HASHER_SEED, BoundedTopKHeap, ByteArena, DistinctTopKOrderBy, FusedGroupKey,
-    GroupReservations, IngestReservationPool, Int64GroupKey, MergeGroupKey, MergedGroup,
-    NULL_KEY_HASH, PartitionMergeContext, RiderChunk, RiderKind, RiderState, TrackedReservation,
-    flat_tag_table_next_growth_peak, merge_partition, merged_groups_bytes, mix_u64,
-    release_rider_list, table_hash, vec_growth_bytes_for,
+    GroupReservations, IngestReservationPool, Int32GroupKey, Int64GroupKey, MergeGroupKey,
+    MergedGroup, NULL_KEY_HASH, PartitionMergeContext, RiderChunk, RiderKind, RiderState,
+    TrackedReservation, flat_tag_table_next_growth_peak, merge_partition, merged_groups_bytes,
+    mix_u64, release_rider_list, table_hash, vec_growth_bytes_for,
 };
 use super::spec::AggregateOutputMode;
 
@@ -123,16 +123,6 @@ fn acquire_distinct_merge_grant(
     MergePhaseGrant::acquire(pool, name, active_owners, 0, effective_requested)
 }
 
-/// Final scheduling decision and worker budgets for a grouped merge.
-struct GroupedMergePlan {
-    /// One phase reservation shared by all work items.
-    grant: Arc<MergePhaseGrant>,
-    /// Table and pair region after accounting for resident heaps.
-    share: OwnerRegionShare,
-    /// Initial entries for the worker heap.
-    heap_capacity: usize,
-}
-
 /// Admits the outer partition index and each row before constructing either.
 ///
 /// # Errors
@@ -159,56 +149,6 @@ fn schedule_vec<T>(charge: &mut TrackedReservation, capacity: usize) -> DataFusi
             .saturating_add(capacity.saturating_mul(size_of::<T>())),
     )?;
     Ok(Vec::with_capacity(capacity))
-}
-
-/// Funds one owner per populated partition up to the shared CPU budget.
-///
-/// # Errors
-///
-/// Propagates the pool's refusal to reserve the phase.
-fn grouped_merge_grant<T>(
-    pool: &Arc<dyn MemoryPool>,
-    parts: &[(usize, usize, T)],
-    cpu_budget: usize,
-    group_bytes: impl Fn(usize) -> usize,
-    (pair_bytes, retained_payload): (impl Fn(usize) -> usize, usize),
-    heap: Option<(DistinctTopKSpec, usize)>,
-) -> DataFusionResult<GroupedMergePlan> {
-    let records = parts.iter().fold(0usize, |sum, (pairs, rows, _)| {
-        sum.saturating_add(*pairs).saturating_add(*rows)
-    });
-    let width = cpu_budget.min(parts.len()).max(1);
-    let expected = records.div_ceil(width).max(1);
-    let working = group_bytes(expected)
-        .max(pair_bytes(expected))
-        .saturating_mul(2);
-    // A partition heap and its worker's running winners may coexist.
-    let (entries, entry_bytes) = heap.map_or((0, 1), |(tk, bytes)| {
-        (tk.keep_count().min(expected), bytes.saturating_mul(2))
-    });
-    let footprint = working
-        .saturating_add(entries.saturating_mul(entry_bytes))
-        .saturating_add(7)
-        & !7;
-    let grant = acquire_distinct_merge_grant(
-        pool,
-        "FusedDistinct::grouped_merge_grant",
-        width,
-        Some(
-            footprint
-                .saturating_mul(width)
-                .saturating_add(retained_payload),
-        ),
-    )?;
-    let owner = grant.owner_share();
-    let heap_capacity =
-        entries.min(owner.bytes().saturating_sub(working.min(owner.bytes() / 2)) / entry_bytes);
-    let share = owner.remaining(heap_capacity * entry_bytes);
-    Ok(GroupedMergePlan {
-        grant: Arc::new(grant),
-        share,
-        heap_capacity,
-    })
 }
 
 /// Returns `true` when `err` is the sibling cancellation sentinel emitted after
@@ -501,13 +441,16 @@ mod global_dict;
 mod group_counts;
 mod grouped_ingest;
 pub mod grouped_stream;
+mod ingest_scratch;
 mod key_ingest;
 mod merge_fold;
 mod merge_workers;
+pub(in crate::oracle::fused) mod metrics;
 mod output;
 pub mod owner_fold;
 mod partition;
 pub mod registry;
+mod schedule;
 mod specification;
 mod tile;
 mod worker;
@@ -516,8 +459,7 @@ pub(crate) use aggregator::FusedDistinctAggregator;
 use aggregator::{RetainedMergeGroups, RetainedMergeOutput};
 use bytes_and_values::{
     downcast, extract_bytes_value, extract_f64_value, extract_group_key, extract_i32_value,
-    extract_i64_value, extract_u64_value, ingest_global_bytes_distinct,
-    ingest_grouped_bytes_distinct, update_rider_from_tile_col,
+    extract_i64_value, extract_u64_value, update_rider_from_tile_col,
 };
 #[cfg(test)]
 use bytes_and_values::{intern_owned_group_key, own_group_key};
@@ -533,41 +475,43 @@ use dict_grouped::{
     DictMergedGroup, DictRiderChunk, DictTileRef, DictWorkerGroupTable, MergedGroupView,
     dict_merged_groups_bytes,
 };
-use dict_ingest::{
-    CompositeExtractState, extract_composite_group_keys, extract_tile_dict_ref_keys,
-    extract_tile_dict_ref_keys_with_slots, ingest_dict_grouped_single_prim_distinct,
-    ingest_dict_grouped_tile_for_keys,
-};
+use dict_ingest::{CompositeExtractState, extract_composite_group_keys};
 #[cfg(test)]
 use dict_merge::{
     DictMergeContext, DictMergeTable, fold_dict_partition_into_table, merge_dict_partition,
+    run_dict_grouped_merge,
 };
-use dict_merge::{GroupedMergeResources, GroupedMergeSpec, run_dict_grouped_merge};
-#[cfg(test)]
-use dict_stream::DictDistinctWorkerStream;
+use dict_merge::{GroupedMergeResources, GroupedMergeSpec, run_dict_grouped_merge_with_metrics};
 pub(crate) use dict_stream::{DictDistinctPair, DictDistinctPartitionChunks};
 use dict_stream::{
-    DictDistinctSwwcStage, PayloadStats, TypedDictDistinctStream, is_str_group_type,
+    DictDistinctSwwcStage, DictDistinctWorkerStream, PayloadStats, TypedDictDistinctStream,
+    is_str_group_type,
 };
+#[cfg(not(test))]
+use global_dict::append_scatter_burst;
 use global_dict::{
     ARC_OWNER_RUN_VEC_INNER_BYTES, GlobalDictEntry, GlobalDictStream, GlobalDictSwwcStage,
-    OwnerRunRef, append_blocks, append_scatter_burst, block_list_bytes,
-    count_owner_run_entries_for_partition, dedup_global_dict_with_owner_runs,
-    dedup_global_mixed_bytes, hashset_owner_run_key_bytes, release_blocks,
+    OwnerRunRef, append_blocks, block_list_bytes, count_owner_run_entries_for_partition,
+    dedup_global_dict_with_owner_runs, dedup_global_mixed_bytes, hashset_owner_run_key_bytes,
+    release_blocks,
 };
 #[cfg(test)]
 use global_dict::{BLOCK_WRITES, reset_thread_scatter_metrics, snapshot_thread_scatter_metrics};
 #[cfg(test)]
 use global_dict::{GlobalDictDedupScratch, visit_owner_run_entries_for_partition};
 #[cfg(test)]
+pub(in crate::oracle::fused) use global_dict::{MergeRescatterScope, append_scatter_burst};
+#[cfg(test)]
 pub(crate) use global_dict::{owner_run_raw_visits, reset_owner_run_raw_visits};
 #[cfg(test)]
 use group_counts::owner_region_partial_retained_bytes_for_sizes;
+#[cfg(test)]
+use group_counts::owner_region_retained_bytes_for_sizes;
 use group_counts::{
-    LocalGroupCounts, max_fitting_owner_entries,
-    owner_region_partial_leaf_retained_bytes_for_sizes, owner_region_retained_bytes_for_sizes,
-    split_dict_owner_region_pair_cap, split_dict_owner_region_partial_pair_cap,
-    split_owner_region_pair_cap, split_owner_region_partial_pair_cap,
+    LocalGroupCounts, dict_slot_cache_budget_bytes, max_fitting_owner_entries,
+    owner_region_partial_leaf_retained_bytes_for_sizes, split_dict_owner_region_pair_cap,
+    split_dict_owner_region_partial_pair_cap, split_owner_region_pair_cap,
+    split_owner_region_partial_pair_cap,
 };
 #[cfg(test)]
 use group_counts::{
@@ -576,8 +520,8 @@ use group_counts::{
     reset_owner_region_distinct_metrics,
 };
 use grouped_ingest::{
-    convert_int64_merged_groups_admitted, extend_admitted_merged_groups, extend_dict_groups,
-    fold_global_rider_tile, ingest_grouped_tile_for_keys,
+    convert_int_merged_groups_admitted, extend_admitted_merged_groups, extend_dict_groups,
+    fold_global_rider_tile,
 };
 #[cfg(test)]
 use grouped_ingest::{
@@ -589,9 +533,10 @@ use grouped_stream::{
 pub(crate) use grouped_stream::{
     DistinctPair, DistinctSwwcStage, DistinctWorkerStream, combine_pair_hash,
 };
+use ingest_scratch::{BytesInterner, GroupedScratchKey, TileScratch, WorkerStringCaches};
 use key_ingest::{
-    extract_tile_dict_group_keys_with_slots, extract_tile_group_keys, extract_tile_i64_group_keys,
-    ingest_dict_key_single_prim_distinct, ingest_int64_key_single_prim_distinct,
+    extract_tile_i32_group_keys, extract_tile_i64_group_keys,
+    ingest_int32_key_single_prim_distinct, ingest_int64_key_single_prim_distinct,
 };
 #[cfg(test)]
 pub(crate) use key_ingest::{int_key_scalar_fallback_rows, reset_int_key_scalar_fallback_rows};
@@ -606,13 +551,20 @@ use merge_fold::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use merge_workers::GroupedMergeDiagnostics;
+use merge_workers::MergeQueue;
+#[cfg(test)]
+use merge_workers::run_bounded_merge_workers_sync;
 #[cfg(test)]
 use merge_workers::{
     GlobalDistinctWorkItem, GlobalMergeWorkerOut, GroupedPartitionWork, merge_workers_to_retained,
     run_grouped_merge,
 };
-use merge_workers::{MergeQueue, run_bounded_merge_workers_sync};
-pub(crate) use merge_workers::{merge_workers_parallel, merge_workers_parallel_impl};
+pub(crate) use merge_workers::{
+    MergeParallelConfig, merge_workers_parallel, merge_workers_parallel_with_metrics,
+};
+pub(crate) use metrics::DistinctExecutionMetrics;
+#[cfg(test)]
+pub(crate) use metrics::DistinctMetricsSnapshot;
 use output::{emit_dict_merged_batch, emit_merged_batch};
 #[cfg(test)]
 use output::{estimate_dict_merged_batch_bytes, estimate_merged_batch_bytes};
@@ -621,6 +573,9 @@ use owner_fold::{
     fill_owner_region, fold_owner_region_subsplit, fold_owner_region_subsplit_ctrl,
     join_owner_producer, run_parallel_owner_region_dedup,
 };
+#[cfg(test)]
+pub(in crate::oracle::fused) use partition::GroupFoldScratch;
+#[cfg(not(test))]
 pub(super) use partition::GroupFoldScratch;
 pub(crate) use partition::{DedupContext, DistinctPartitionChunks, MixedColumn};
 use partition::{DictFoldScratch, PairScratch, PairSource};
@@ -629,13 +584,76 @@ use registry::{CompositeIdentity, CompositePart, RetainedDict, composite_group_h
 pub(crate) use registry::{
     DictCodeRef, DictRegistry, DistinctScalar, DistinctValKind, DistinctValue,
 };
+use schedule::{
+    OwnerAssignment, ScheduledMergePlan, SizedPartitionWork, acquire_scheduled_merge_plan,
+    assign_partitions_descending, run_assigned_merge_workers_sync,
+};
+#[cfg(test)]
+pub(crate) use schedule::{estimate_dict_pair_region_bytes, estimate_typed_pair_region_bytes};
+#[cfg(not(test))]
+use schedule::{estimate_dict_pair_region_bytes, estimate_typed_pair_region_bytes};
 use specification::{DictCodeCache, DistinctLayout, TypedDistinctStream};
 pub(crate) use specification::{DistinctColSpec, FusedDistinctSpec, RiderColSpec};
 pub(crate) use tile::TileColumn;
-use tile::{ContiguousIntSlice, ContiguousU64Slice, tile_validity_is_valid};
+use tile::{ContiguousIntSlice, ContiguousU64Slice, DictCodeTile, tile_validity_is_valid};
 #[cfg(test)]
 pub(crate) use tile::{OwnedGroupKey, PartialDistinctGroup, PartialDistinctState};
 use worker::{DistinctStreamSet, WorkerGroupTable, WorkerRiderCol};
+
+#[cfg(test)]
+struct GroupedMergePlan {
+    /// One phase reservation shared by all work items.
+    _grant: Arc<MergePhaseGrant>,
+    /// Table and pair region after accounting for resident heaps.
+    share: OwnerRegionShare,
+    /// Initial entries for the worker heap.
+    _heap_capacity: usize,
+}
+
+#[cfg(test)]
+fn grouped_merge_grant<T>(
+    pool: &Arc<dyn MemoryPool>,
+    parts: &[(usize, usize, T)],
+    cpu_budget: usize,
+    group_bytes: impl Fn(usize) -> usize,
+    (pair_bytes, retained_payload): (impl Fn(usize) -> usize, usize),
+    heap: Option<(DistinctTopKSpec, usize)>,
+) -> DataFusionResult<GroupedMergePlan> {
+    let records = parts.iter().fold(0usize, |sum, (pairs, rows, _)| {
+        sum.saturating_add(*pairs).saturating_add(*rows)
+    });
+    let width = cpu_budget.min(parts.len()).max(1);
+    let expected = records.div_ceil(width).max(1);
+    let working = group_bytes(expected)
+        .max(pair_bytes(expected))
+        .saturating_mul(2);
+    let (entries, entry_bytes) = heap.map_or((0, 1), |(tk, bytes)| {
+        (tk.keep_count().min(expected), bytes.saturating_mul(2))
+    });
+    let footprint = working
+        .saturating_add(entries.saturating_mul(entry_bytes))
+        .saturating_add(7)
+        & !7;
+    let grant = acquire_distinct_merge_grant(
+        pool,
+        "FusedDistinct::grouped_merge_grant",
+        width,
+        Some(
+            footprint
+                .saturating_mul(width)
+                .saturating_add(retained_payload),
+        ),
+    )?;
+    let owner = grant.owner_share();
+    let heap_capacity =
+        entries.min(owner.bytes().saturating_sub(working.min(owner.bytes() / 2)) / entry_bytes);
+    let share = owner.remaining(heap_capacity * entry_bytes);
+    Ok(GroupedMergePlan {
+        _grant: Arc::new(grant),
+        share,
+        _heap_capacity: heap_capacity,
+    })
+}
 
 #[cfg(test)]
 mod composite_distinct_tests;

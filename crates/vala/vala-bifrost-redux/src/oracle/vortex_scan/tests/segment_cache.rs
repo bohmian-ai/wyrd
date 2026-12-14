@@ -102,17 +102,29 @@ impl datafusion::execution::memory_pool::MemoryPool for RecordingMemoryPool {
     }
 }
 
-/// R3 proof for FIND-R12-02: cold range-backed and footer-seeded Zstd
-/// segment reads across V2, V1, and follower bindings carry canonical
-/// segment identity, decode once into Layer-1 `ImmutableFileCache`, retain
-/// reservations across eviction while a view is borrowed, isolate tenants,
-/// track concurrent distinct-key `resident + in_flight`, and charge query
-/// `MemoryPool` on namespace refusal.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let log = Arc::new(ReadLog::default());
-    let oracle = crate::resources::OracleResources::for_test();
+/// Production scan binding path exercised by `r3_real_segment_cache_charges_cold_and_borrowed_reads`.
+#[derive(Clone, Copy)]
+enum R3ScanBinding {
+    /// Standard V2 warehouse source (`scan_v2 = true`).
+    V2,
+    /// Legacy V1 warehouse source (`scan_v2 = false`).
+    V1,
+    /// Follower binding via `bind_warehouse_source_with_options` (`scan_v2 = true`).
+    Follower,
+}
+
+/// Builds a local [`BifrostIcebergStorage`] backed by `root`, wired to
+/// `oracle`'s metadata caches and wrapped with `LoggedStore`.
+///
+/// # Panics
+///
+/// Panics if policy resolution, local storage setup, or oracle cache wiring
+/// fails.
+fn build_r3_logged_warehouse(
+    root: &std::path::Path,
+    log: &Arc<ReadLog>,
+    oracle: &crate::resources::OracleResources,
+) -> Arc<BifrostIcebergStorage> {
     let managed_bytes = oracle
         .snapshot()
         .expect("snapshot")
@@ -126,7 +138,7 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
     .expect("storage policy");
     let storage = BifrostStorage::new(
         &wyrd_storage::BackendConfig::Local {
-            root: dir.path().to_path_buf(),
+            root: root.to_path_buf(),
         },
         policy,
     )
@@ -136,153 +148,204 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
     .with_objects_for_test(|inner| {
         Arc::new(LoggedStore {
             inner,
-            log: Arc::clone(&log),
+            log: Arc::clone(log),
         })
     });
-    let warehouse = Arc::new(BifrostIcebergStorage::new(
+    Arc::new(BifrostIcebergStorage::new(
         Arc::new(storage),
-        &format!("file://{}", dir.path().display()),
-    ));
-    let file_cache = warehouse
-        .storage()
-        .immutable_file_cache()
-        .expect("immutable file cache");
+        &format!("file://{}", root.display()),
+    ))
+}
 
-    let write_two_layer_sealed = |batch: &RecordBatch, name: &str| {
-        let mut writer = crate::vortex::BifrostVortexWriter::try_new_with_options(
-            Vec::new(),
-            batch.schema_ref(),
-            name,
-            crate::vortex::VortexWriterOptions {
-                two_layer_compact: true,
-                ..crate::vortex::VortexWriterOptions::default()
-            },
-        )
-        .expect("open two-layer writer");
-        writer.write(batch).expect("write two-layer batch");
-        Bytes::from(
-            writer
-                .finish(*FIXTURE_TENANT, None)
-                .expect("finish two-layer")
-                .2,
-        )
-    };
+/// Writes `batch` as a sealed two-layer compact Vortex buffer for `*FIXTURE_TENANT`.
+///
+/// # Panics
+///
+/// Panics if opening, writing, or finishing the Vortex writer fails.
+fn write_r3_two_layer_sealed(batch: &RecordBatch, name: &str) -> Bytes {
+    let mut writer = crate::vortex::BifrostVortexWriter::try_new_with_options(
+        Vec::new(),
+        batch.schema_ref(),
+        name,
+        crate::vortex::VortexWriterOptions {
+            two_layer_compact: true,
+            ..crate::vortex::VortexWriterOptions::default()
+        },
+    )
+    .expect("open two-layer writer");
+    writer.write(batch).expect("write two-layer batch");
+    Bytes::from(
+        writer
+            .finish(*FIXTURE_TENANT, None)
+            .expect("finish two-layer")
+            .2,
+    )
+}
 
-    // 1. Range-backed Zstd-wrapped file (> 64 KiB payload).
-    let big_batch = large_batch(20_000);
-    let big_bytes = write_two_layer_sealed(&big_batch, "test-r3-cold-range");
-    let big_path = Path::from("tenant/r3_cold_range.vortex");
-    warehouse
-        .storage()
-        .objects()
-        .put(&big_path, big_bytes.clone().into())
-        .await
-        .expect("put big vortex");
-
-    // 2. Footer-seeded Zstd-wrapped file (< 64 KiB total).
-    let small_batch = large_batch(300);
-    let small_bytes = write_two_layer_sealed(&small_batch, "test-r3-cold-footer");
-    assert!(small_bytes.len() < usize::try_from(FOOTER_WINDOW).expect("window fits usize"));
-    let small_path = Path::from("tenant/r3_cold_footer.vortex");
-    warehouse
-        .storage()
-        .objects()
-        .put(&small_path, small_bytes.clone().into())
-        .await
-        .expect("put small vortex");
-
-    let run_real_scan = |path: &Path,
-                         size: usize,
-                         schema: &SchemaRef,
-                         scan_v2: bool,
-                         follower: bool,
-                         cache_writes: bool,
-                         tenant: DataTenantId,
-                         pool: Arc<RecordingMemoryPool>| {
-        let warehouse = Arc::clone(&warehouse);
-        let schema = Arc::clone(schema);
-        let path = path.to_string();
-        async move {
-            let source: Arc<dyn FileSource> = if follower {
-                let mut base = VortexSource::new(
-                    TableSchema::from(Arc::clone(&schema)),
-                    oracle_vortex_session(),
-                );
-                let mut opts = vortex_datafusion::VortexTableOptions::default();
-                opts.scan_v2 = scan_v2;
-                base = base.with_options(opts).with_projection_pushdown(true);
-                bind_warehouse_source_with_options(&base, &warehouse, tenant, cache_writes)
-            } else if scan_v2 {
-                vortex_source_with_options(
-                    &HotObjects::Warehouse(Arc::clone(&warehouse)),
-                    tenant,
-                    &schema,
-                    cache_writes,
-                    None,
-                )
-            } else {
-                let mut opts = vortex_datafusion::VortexTableOptions::default();
-                opts.scan_v2 = false;
-                let src = VortexSource::new(
-                    TableSchema::from(Arc::clone(&schema)),
-                    oracle_vortex_session(),
-                )
-                .with_options(opts)
-                .with_projection_pushdown(true);
-                tenant_reads(
-                    src,
-                    &HotObjects::Warehouse(Arc::clone(&warehouse)),
-                    tenant,
-                    cache_writes,
-                )
-            };
-            let plan = super::super::exec::hot_file_scan(
-                source,
-                vec![super::super::exec::HotFileSource {
-                    location: path,
-                    size_bytes: size,
-                    row_count: None,
-                    event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
-                        crate::catalog::event_time::EventTimeBoundsDefect::Missing,
-                    ),
-                }],
-                &HotObjects::Warehouse(warehouse),
-                &schema,
-                None,
-                &Arc::new(crate::resources::OracleSessionShape::for_test().config_options()),
-                None,
+/// Builds a [`FileSource`] bound through the requested production `binding`
+/// path (`V2`, `V1`, or `Follower`).
+fn build_r3_scan_source(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    schema: &SchemaRef,
+    binding: R3ScanBinding,
+    cache_writes: bool,
+    tenant: DataTenantId,
+) -> Arc<dyn FileSource> {
+    match binding {
+        R3ScanBinding::Follower => {
+            let mut opts = vortex_datafusion::VortexTableOptions::default();
+            opts.scan_v2 = true;
+            let base = VortexSource::new(
+                TableSchema::from(Arc::clone(schema)),
+                oracle_vortex_session(),
             )
-            .expect("plan scan");
-            let grant = super::super::bindings::OracleExecutionGrant::for_test(
-                crate::oracle::QueryClass::Analytical,
-            );
-            bind_plan_attempt_context(
-                plan.as_ref(),
-                Some(grant.cancellation.clone()),
-                Some(Arc::clone(&pool) as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
-            );
-            let task_ctx = super::super::bindings::bind_test_session(
-                datafusion::prelude::SessionConfig::new(),
-                pool,
-                grant,
-            );
-            datafusion::physical_plan::collect(plan, task_ctx).await
+            .with_options(opts)
+            .with_projection_pushdown(true);
+            bind_warehouse_source_with_options(&base, warehouse, tenant, cache_writes)
         }
-    };
+        R3ScanBinding::V2 => vortex_source_with_options(
+            &HotObjects::Warehouse(Arc::clone(warehouse)),
+            tenant,
+            schema,
+            cache_writes,
+            None,
+        ),
+        R3ScanBinding::V1 => {
+            let mut opts = vortex_datafusion::VortexTableOptions::default();
+            opts.scan_v2 = false;
+            let src = VortexSource::new(
+                TableSchema::from(Arc::clone(schema)),
+                oracle_vortex_session(),
+            )
+            .with_options(opts)
+            .with_projection_pushdown(true);
+            tenant_reads(
+                src,
+                &HotObjects::Warehouse(Arc::clone(warehouse)),
+                tenant,
+                cache_writes,
+            )
+        }
+    }
+}
 
-    // Cold V2 read on range-backed file must admit Layer-1 unwrapped segments.
+/// Executes a single-file hot scan over `path` using `source` and `pool` with
+/// full attempt-context binding.
+///
+/// # Errors
+///
+/// Returns any DataFusion execution error produced while collecting the scan.
+///
+/// # Panics
+///
+/// Panics if constructing the physical `hot_file_scan` plan fails.
+async fn execute_r3_scan(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    source: Arc<dyn FileSource>,
+    path: &Path,
+    size: usize,
+    schema: &SchemaRef,
+    pool: Arc<RecordingMemoryPool>,
+) -> DataFusionResult<Vec<RecordBatch>> {
+    let plan = super::super::exec::hot_file_scan(
+        source,
+        vec![super::super::exec::HotFileSource {
+            location: path.to_string(),
+            size_bytes: size,
+            row_count: None,
+            event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
+                crate::catalog::event_time::EventTimeBoundsDefect::Missing,
+            ),
+        }],
+        &HotObjects::Warehouse(Arc::clone(warehouse)),
+        schema,
+        None,
+        &Arc::new(crate::resources::OracleSessionShape::for_test().config_options()),
+        None,
+    )
+    .expect("plan scan");
+    let grant = super::super::bindings::OracleExecutionGrant::for_test(
+        crate::oracle::QueryClass::Analytical,
+    );
+    bind_plan_attempt_context(
+        plan.as_ref(),
+        Some(grant.cancellation.clone()),
+        Some(Arc::clone(&pool) as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+    );
+    let task_ctx = super::super::bindings::bind_test_session(
+        datafusion::prelude::SessionConfig::new(),
+        pool,
+        grant,
+    );
+    datafusion::physical_plan::collect(plan, task_ctx).await
+}
+
+/// Verifies a cold footer-seeded read on a `< 64 KiB` file carries canonical
+/// segment identity and admits to the Layer-1 unwrapped segment cache.
+///
+/// # Panics
+///
+/// Panics if the scan fails, row count differs from 300, or Layer-1 misses do
+/// not advance.
+async fn verify_r3_cold_footer_seeded_read(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    file_cache: &Arc<ImmutableFileCache>,
+    schema: &SchemaRef,
+    small_path: &Path,
+    small_len: usize,
+) {
     warehouse.storage().clear_data_cache_for_test();
-    opened_vortex_file_cache().invalidate_and_sync(&big_path, *FIXTURE_TENANT);
-    let pool1 = RecordingMemoryPool::new(64 * 1024 * 1024);
-    let rows1: usize = run_real_scan(
-        &big_path,
-        big_bytes.len(),
-        &big_batch.schema(),
-        true,
-        false,
-        true,
-        *FIXTURE_TENANT,
-        Arc::clone(&pool1),
+    opened_vortex_file_cache().invalidate_and_sync(small_path, *FIXTURE_TENANT);
+    let misses_before_small = file_cache.stats()[0].misses;
+    let src_small =
+        build_r3_scan_source(warehouse, schema, R3ScanBinding::V2, true, *FIXTURE_TENANT);
+    let rows_small: usize = execute_r3_scan(
+        warehouse,
+        src_small,
+        small_path,
+        small_len,
+        schema,
+        RecordingMemoryPool::new(64 * 1024 * 1024),
+    )
+    .await
+    .expect("cold footer-seeded V2 scan")
+    .iter()
+    .map(RecordBatch::num_rows)
+    .sum();
+    assert_eq!(rows_small, 300);
+    assert!(
+        file_cache.stats()[0].misses > misses_before_small,
+        "footer-seeded segment read must carry identity and admit to Layer-1 cache"
+    );
+}
+
+/// Verifies cold V2 range-backed admission, warm Layer-1 cache hit after
+/// `RangeCache` eviction with `cache_writes = false`, and cold footer-seeded
+/// admission for a `< 64 KiB` file.
+///
+/// # Panics
+///
+/// Panics if row counts, Layer-1 hit/miss counters, or retained bytes diverge.
+async fn verify_r3_cold_and_warm_layer1_reads(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    file_cache: &Arc<ImmutableFileCache>,
+    schema: &SchemaRef,
+    big_path: &Path,
+    big_len: usize,
+    small_path: &Path,
+    small_len: usize,
+) {
+    warehouse.storage().clear_data_cache_for_test();
+    opened_vortex_file_cache().invalidate_and_sync(big_path, *FIXTURE_TENANT);
+    let src_cold =
+        build_r3_scan_source(warehouse, schema, R3ScanBinding::V2, true, *FIXTURE_TENANT);
+    let rows1: usize = execute_r3_scan(
+        warehouse,
+        src_cold,
+        big_path,
+        big_len,
+        schema,
+        RecordingMemoryPool::new(64 * 1024 * 1024),
     )
     .await
     .expect("cold V2 range scan")
@@ -301,20 +364,19 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
         "cold V2 scan must retain unwrapped segment bytes in ImmutableFileCache"
     );
 
-    // Repeat V2 scan with RangeCache cleared & cache_writes=false must hit Layer-1 without re-decoding.
     warehouse
         .storage()
         .data_cache()
         .expect("data cache")
         .clear_for_test();
-    let rows_hit: usize = run_real_scan(
-        &big_path,
-        big_bytes.len(),
-        &big_batch.schema(),
-        true,
-        false,
-        false,
-        *FIXTURE_TENANT,
+    let src_warm =
+        build_r3_scan_source(warehouse, schema, R3ScanBinding::V2, false, *FIXTURE_TENANT);
+    let rows_hit: usize = execute_r3_scan(
+        warehouse,
+        src_warm,
+        big_path,
+        big_len,
+        schema,
         RecordingMemoryPool::new(64 * 1024 * 1024),
     )
     .await
@@ -333,44 +395,36 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
         "eligible fragments must decode once across repeated reads"
     );
 
-    // Cold footer-seeded read on small file (< 64 KiB) must also admit Layer-1 segments.
-    warehouse.storage().clear_data_cache_for_test();
-    opened_vortex_file_cache().invalidate_and_sync(&small_path, *FIXTURE_TENANT);
-    let misses_before_small = file_cache.stats()[0].misses;
-    let rows_small: usize = run_real_scan(
-        &small_path,
-        small_bytes.len(),
-        &small_batch.schema(),
-        true,
-        false,
-        true,
-        *FIXTURE_TENANT,
-        RecordingMemoryPool::new(64 * 1024 * 1024),
-    )
-    .await
-    .expect("cold footer-seeded V2 scan")
-    .iter()
-    .map(RecordBatch::num_rows)
-    .sum();
-    assert_eq!(rows_small, 300);
-    assert!(
-        file_cache.stats()[0].misses > misses_before_small,
-        "footer-seeded segment read must carry identity and admit to Layer-1 cache"
-    );
+    verify_r3_cold_footer_seeded_read(warehouse, file_cache, schema, small_path, small_len).await;
+}
 
-    // Cold V1 (scan_v2 = false) and Follower binding (bind_warehouse_source) paths.
-    for (label, scan_v2, follower) in [("V1", false, false), ("follower", true, true)] {
+/// Verifies cold V1 and follower binding paths admit Layer-1 segments and that
+/// a foreign tenant cannot observe or scan `*FIXTURE_TENANT`'s cached object.
+///
+/// # Panics
+///
+/// Panics if V1/follower admission fails or tenant isolation is violated.
+async fn verify_r3_v1_follower_and_tenant_isolation(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    file_cache: &Arc<ImmutableFileCache>,
+    schema: &SchemaRef,
+    big_path: &Path,
+    big_len: usize,
+) {
+    for (label, binding) in [
+        ("V1", R3ScanBinding::V1),
+        ("follower", R3ScanBinding::Follower),
+    ] {
         warehouse.storage().clear_data_cache_for_test();
-        opened_vortex_file_cache().invalidate_and_sync(&big_path, *FIXTURE_TENANT);
+        opened_vortex_file_cache().invalidate_and_sync(big_path, *FIXTURE_TENANT);
         let before = file_cache.stats()[0].misses;
-        let rows: usize = run_real_scan(
-            &big_path,
-            big_bytes.len(),
-            &big_batch.schema(),
-            scan_v2,
-            follower,
-            true,
-            *FIXTURE_TENANT,
+        let src = build_r3_scan_source(warehouse, schema, binding, true, *FIXTURE_TENANT);
+        let rows: usize = execute_r3_scan(
+            warehouse,
+            src,
+            big_path,
+            big_len,
+            schema,
             RecordingMemoryPool::new(64 * 1024 * 1024),
         )
         .await
@@ -385,7 +439,6 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
         );
     }
 
-    // Two-tenant isolation control: another tenant cannot read FIXTURE_TENANT's key.
     let wrong_tenant = DataTenantId::new_v7();
     assert!(
         file_cache
@@ -396,21 +449,36 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
             })
             .is_none()
     );
-    let wrong_res = run_real_scan(
-        &big_path,
-        big_bytes.len(),
-        &big_batch.schema(),
-        true,
-        false,
-        true,
-        wrong_tenant,
+    let wrong_src = build_r3_scan_source(warehouse, schema, R3ScanBinding::V2, true, wrong_tenant);
+    let wrong_res = execute_r3_scan(
+        warehouse,
+        wrong_src,
+        big_path,
+        big_len,
+        schema,
         RecordingMemoryPool::new(64 * 1024 * 1024),
     )
     .await
     .expect_err("wrong tenant scan must fail");
     assert!(is_tenant_invariant_error(&wrong_res));
+}
 
-    // Eviction while a borrowed view is held retains the charge in OracleResources; dropping frees it.
+/// Verifies evicting `file_cache` while a borrowed unwrapped segment handle is
+/// live retains its reservation in `oracle`, and dropping the final handle
+/// releases the exact retained byte charge.
+///
+/// # Panics
+///
+/// Panics if no admitted segment is found, eviction drops the reservation
+/// early, or dropping the borrowed handle fails to release the exact charge.
+fn verify_r3_eviction_retains_borrowed_charge(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    oracle: &crate::resources::OracleResources,
+    file_cache: &Arc<ImmutableFileCache>,
+    big_path: &Path,
+    small_path: &Path,
+    big_bytes: &Bytes,
+) {
     let key_obj = ObjectIdentity::from_path(big_path.as_ref(), None);
     let admitted_seg = open(big_bytes.to_vec())
         .footer()
@@ -447,8 +515,8 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
         "eviction must retain shared reservation while borrowed handle lives"
     );
     warehouse.storage().clear_data_cache_for_test();
-    opened_vortex_file_cache().invalidate_and_sync(&big_path, *FIXTURE_TENANT);
-    opened_vortex_file_cache().invalidate_and_sync(&small_path, *FIXTURE_TENANT);
+    opened_vortex_file_cache().invalidate_and_sync(big_path, *FIXTURE_TENANT);
+    opened_vortex_file_cache().invalidate_and_sync(small_path, *FIXTURE_TENANT);
     let mem_while_borrowed = oracle
         .snapshot()
         .expect("snapshot")
@@ -467,20 +535,36 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
         borrowed_charge,
         "dropping final borrowed handle must release exact retained segment reservation"
     );
+}
 
-    // Concurrent distinct-key admission: resident (small_path) + in_flight (big_path)
-    // both remain live and bounded simultaneously.
+/// Verifies concurrent distinct-key admission keeps both resident (`small_path`)
+/// and in-flight (`big_path`) unwrapped segment bytes accounted before decode
+/// allocation and settles in-flight bytes to zero on completion.
+///
+/// # Panics
+///
+/// Panics if scans fail, concurrent resident/in-flight accounting is zero, or
+/// in-flight bytes leak after completion.
+async fn verify_r3_concurrent_resident_and_in_flight(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    file_cache: &Arc<ImmutableFileCache>,
+    schema: &SchemaRef,
+    big_path: &Path,
+    big_len: usize,
+    small_path: &Path,
+    small_len: usize,
+) {
     warehouse.storage().clear_data_cache_for_test();
-    opened_vortex_file_cache().invalidate_and_sync(&small_path, *FIXTURE_TENANT);
-    opened_vortex_file_cache().invalidate_and_sync(&big_path, *FIXTURE_TENANT);
-    let small_warm_rows: usize = run_real_scan(
-        &small_path,
-        small_bytes.len(),
-        &small_batch.schema(),
-        true,
-        false,
-        true,
-        *FIXTURE_TENANT,
+    opened_vortex_file_cache().invalidate_and_sync(small_path, *FIXTURE_TENANT);
+    opened_vortex_file_cache().invalidate_and_sync(big_path, *FIXTURE_TENANT);
+    let small_src =
+        build_r3_scan_source(warehouse, schema, R3ScanBinding::V2, true, *FIXTURE_TENANT);
+    let small_warm_rows: usize = execute_r3_scan(
+        warehouse,
+        small_src,
+        small_path,
+        small_len,
+        schema,
         RecordingMemoryPool::new(64 * 1024 * 1024),
     )
     .await
@@ -492,18 +576,23 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
 
     let pause = crate::storage::file_cache::TestFlightPause::new();
     file_cache.set_unwrapped_segment_pause(Some(Arc::clone(&pause)));
-    let pause_task_handle = tokio::spawn({
-        run_real_scan(
-            &big_path,
-            big_bytes.len(),
-            &big_batch.schema(),
-            true,
-            false,
-            true,
-            *FIXTURE_TENANT,
-            RecordingMemoryPool::new(64 * 1024 * 1024),
-        )
-    });
+    let big_src = build_r3_scan_source(warehouse, schema, R3ScanBinding::V2, true, *FIXTURE_TENANT);
+    let pause_task_handle = {
+        let wh = Arc::clone(warehouse);
+        let sc = Arc::clone(schema);
+        let bp = big_path.clone();
+        tokio::spawn(async move {
+            execute_r3_scan(
+                &wh,
+                big_src,
+                &bp,
+                big_len,
+                &sc,
+                RecordingMemoryPool::new(64 * 1024 * 1024),
+            )
+            .await
+        })
+    };
     pause.wait_leader_entered().await;
     let (resident_live, in_flight_live) = file_cache.unwrapped_segments_accounted_bytes();
     assert!(
@@ -522,14 +611,21 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
     assert_eq!(pause_rows, 20_000);
     let (_, in_flight_done) = file_cache.unwrapped_segments_accounted_bytes();
     assert_eq!(in_flight_done, 0);
+}
 
-    // R4 FIND-R12-02: Unified resident + in-flight admission bound under tight cap.
-    // Populate resident bytes, hold one admitted build live with resident
-    // bytes, start a distinct oversized key, and verify resident + in-flight
-    // stays strictly under cap with reconciled charge and full release.
+/// Clears `file_cache`, configures `tight_cap`, and seeds resident unwrapped
+/// segments so live resident bytes are non-zero before starting in-flight
+/// admission checks.
+///
+/// # Panics
+///
+/// Panics if no resident bytes are retained after seeding.
+fn seed_r3_tight_cap_resident_entries(
+    file_cache: &Arc<ImmutableFileCache>,
+    tight_cap: usize,
+    entry_bytes: usize,
+) {
     file_cache.clear();
-    let tight_cap = 5_120_usize;
-    let entry_bytes = 2_048_usize;
     file_cache.set_unwrapped_segments_cap_for_test(Some(tight_cap));
     for sid in 0..96_u32 {
         let k = UnwrappedSegmentKey {
@@ -548,6 +644,22 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
         res_before_flight > 0,
         "tight-cap fixture must hold live resident bytes"
     );
+}
+
+/// Verifies the unified `resident + in_flight` admission bound under a tight
+/// cap: refuses an oversized second distinct key while a first build is in
+/// flight, reconciles actual retained bytes on commit, and settles to `(0, 0)`
+/// on clear.
+///
+/// # Panics
+///
+/// Panics if resident + in-flight exceeds `tight_cap`, oversized keys admit,
+/// reconciliation mismatches, or clearing leaks accounted bytes.
+async fn verify_r3_tight_cap_resident_and_in_flight(file_cache: &Arc<ImmutableFileCache>) {
+    let tight_cap = 5_120_usize;
+    let entry_bytes = 2_048_usize;
+    seed_r3_tight_cap_resident_entries(file_cache, tight_cap, entry_bytes);
+
     let shard_pause = crate::storage::file_cache::TestFlightPause::new();
     file_cache.set_unwrapped_segment_pause(Some(Arc::clone(&shard_pause)));
     let flight_key = UnwrappedSegmentKey {
@@ -567,7 +679,6 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
         }
     });
     shard_pause.wait_leader_entered().await;
-    // Start a 2nd distinct oversized key while 1st build + resident bytes are live.
     let second_key = UnwrappedSegmentKey {
         tenant_id: *FIXTURE_TENANT,
         object: ObjectIdentity::from_path("tenant/r4_same_shard_second.vortex", None),
@@ -611,13 +722,16 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
         (0, 0),
         "clearing constrained shard must release all accounted bytes"
     );
+}
 
-    // R4 FIND-R12-02: Namespace refusal (ceiling = 0) with constrained execution pool
-    // (< decoded length) MUST refuse BEFORE decode allocation (zero decode start,
-    // zero retained allocation, expected refusal). Raising ONLY execution capacity
-    // succeeds across V1, V2, and follower bindings with execution charge held
-    // throughout live borrow and released on drop.
-    file_cache.set_unwrapped_segments_cap_for_test(Some(0));
+/// Extracts the largest Zstd-wrapped flat segment from `big_bytes` and returns
+/// its `(segment_id, uncompressed_len, raw_wrapped_bytes)`.
+///
+/// # Panics
+///
+/// Panics if no Zstd-wrapped flat segment > 256 bytes exists or fetching it
+/// fails.
+async fn extract_largest_zstd_flat_segment(big_bytes: &Bytes) -> (SegmentId, u64, ByteBuffer) {
     let opened_big = open(big_bytes.to_vec());
     let (real_seg_id, real_uncompressed_len) = opened_big
         .footer()
@@ -642,6 +756,25 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
         .await
         .expect("fetch real wrapped segment")
         .to_host_sync();
+    (real_seg_id, real_uncompressed_len, real_seg_bytes)
+}
+
+/// Sets the unwrapped-segment namespace cap to `0` and verifies that both sync
+/// and async unwrapping under a tight execution pool refuse BEFORE Zstd decode
+/// starts, returning the extracted segment details for follow-up checks.
+///
+/// # Panics
+///
+/// Panics if sync or async unwrap fails to return a memory-pool refusal or
+/// retains cache/pool bytes.
+async fn verify_r3_namespace_refusal_before_decode(
+    file_cache: &Arc<ImmutableFileCache>,
+    big_path: &Path,
+    big_bytes: &Bytes,
+) -> (ByteBuffer, SegmentIdentity, [u8; 32], u64) {
+    file_cache.set_unwrapped_segments_cap_for_test(Some(0));
+    let (real_seg_id, real_uncompressed_len, real_seg_bytes) =
+        extract_largest_zstd_flat_segment(big_bytes).await;
     let real_seg_identity = SegmentIdentity {
         tenant_id: *FIXTURE_TENANT,
         object: ObjectIdentity::from_path(big_path.as_ref(), None),
@@ -683,11 +816,7 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
             .contains("query memory pool exhausted"),
         "sync unwrap must refuse BEFORE starting Zstd decode (got: {sync_refusal_err})"
     );
-    assert_eq!(
-        file_cache.unwrapped_segments_accounted_bytes(),
-        (0, 0),
-        "refused sync unwrap must retain zero cache bytes"
-    );
+    assert_eq!(file_cache.unwrapped_segments_accounted_bytes(), (0, 0));
     assert_eq!(tight_exec_pool.reserved(), 0);
 
     let async_refusal_err =
@@ -704,36 +833,47 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
             .contains("query memory pool exhausted"),
         "async unwrap must refuse BEFORE starting Zstd decode (got: {async_refusal_err})"
     );
-    assert_eq!(
-        file_cache.unwrapped_segments_accounted_bytes(),
-        (0, 0),
-        "refused async unwrap must retain zero cache bytes"
-    );
+    assert_eq!(file_cache.unwrapped_segments_accounted_bytes(), (0, 0));
     assert_eq!(tight_exec_pool.reserved(), 0);
 
-    // Real cold footer (`small_path`) and range-backed (`big_path`) scans under
-    // namespace refusal + constrained execution pool (< decoded length) must fail
-    // with typed memory refusal and retain zero bytes.
-    for (label, target_path, target_bytes, target_schema) in [
-        ("cold-range", &big_path, &big_bytes, big_batch.schema()),
-        (
-            "cold-footer",
-            &small_path,
-            &small_bytes,
-            small_batch.schema(),
-        ),
+    (
+        real_seg_bytes,
+        real_seg_identity,
+        path_hash,
+        real_uncompressed_len,
+    )
+}
+
+/// Verifies cold range-backed and footer-seeded scans under namespace refusal
+/// and a constrained 16-byte execution pool fail with a memory refusal and
+/// retain zero cache or pool bytes.
+///
+/// # Panics
+///
+/// Panics if either scan succeeds, returns a non-memory error, or leaks bytes.
+async fn verify_r3_constrained_pool_scans_fail(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    file_cache: &Arc<ImmutableFileCache>,
+    schema: &SchemaRef,
+    big_path: &Path,
+    big_len: usize,
+    small_path: &Path,
+    small_len: usize,
+) {
+    for (label, target_path, target_len) in [
+        ("cold-range", big_path, big_len),
+        ("cold-footer", small_path, small_len),
     ] {
         warehouse.storage().clear_data_cache_for_test();
         opened_vortex_file_cache().invalidate_and_sync(target_path, *FIXTURE_TENANT);
         let constrained_pool = RecordingMemoryPool::new(16);
-        let err = run_real_scan(
+        let src = build_r3_scan_source(warehouse, schema, R3ScanBinding::V2, true, *FIXTURE_TENANT);
+        let err = execute_r3_scan(
+            warehouse,
+            src,
             target_path,
-            target_bytes.len(),
-            &target_schema,
-            true,
-            false,
-            true,
-            *FIXTURE_TENANT,
+            target_len,
+            schema,
             Arc::clone(&constrained_pool),
         )
         .await
@@ -755,10 +895,22 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
             "{label}: refused scan must release execution reservation"
         );
     }
+}
 
-    // Raise ONLY execution capacity (namespace cap still 0): live borrowed handle
-    // retains the admitted execution charge until dropped, and V1, V2, and follower
-    // bindings all return exact rows with execution charge observed.
+/// Verifies sync and async uncached unwrap under namespace refusal with an
+/// ample execution pool holds the execution charge while borrowed and releases
+/// it to zero on drop.
+///
+/// # Panics
+///
+/// Panics if unwrap fails, undercharges while borrowed, or leaks on drop.
+async fn verify_r3_ample_pool_borrowed_unwrap(
+    file_cache: &Arc<ImmutableFileCache>,
+    real_seg_bytes: ByteBuffer,
+    real_seg_identity: SegmentIdentity,
+    path_hash: [u8; 32],
+    real_uncompressed_len: u64,
+) {
     let ample_exec_pool = RecordingMemoryPool::new(64 * 1024 * 1024);
     let ample_attempt = VortexAttemptContext::new();
     ample_attempt.bind(
@@ -806,23 +958,37 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
         0,
         "dropping async borrowed handle must release execution charge"
     );
+}
 
-    for (label, scan_v2, follower) in [
-        ("V2-refusal-ok", true, false),
-        ("V1-refusal-ok", false, false),
-        ("follower-refusal-ok", true, true),
+/// Verifies V2, V1, and follower bindings all succeed under namespace refusal
+/// with an ample execution pool, record positive peak execution pool charging,
+/// and release reservations to zero on drop.
+///
+/// # Panics
+///
+/// Panics if any scan fails, row counts differ, peak execution charge is zero,
+/// or reserved bytes leak after scan completion.
+async fn verify_r3_ample_pool_refusal_scans(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    schema: &SchemaRef,
+    big_path: &Path,
+    big_len: usize,
+) {
+    for (label, binding) in [
+        ("V2-refusal-ok", R3ScanBinding::V2),
+        ("V1-refusal-ok", R3ScanBinding::V1),
+        ("follower-refusal-ok", R3ScanBinding::Follower),
     ] {
         warehouse.storage().clear_data_cache_for_test();
-        opened_vortex_file_cache().invalidate_and_sync(&big_path, *FIXTURE_TENANT);
+        opened_vortex_file_cache().invalidate_and_sync(big_path, *FIXTURE_TENANT);
         let refusal_pool = RecordingMemoryPool::new(64 * 1024 * 1024);
-        let rows_refused: usize = run_real_scan(
-            &big_path,
-            big_bytes.len(),
-            &big_batch.schema(),
-            scan_v2,
-            follower,
-            true,
-            *FIXTURE_TENANT,
+        let src = build_r3_scan_source(warehouse, schema, binding, true, *FIXTURE_TENANT);
+        let rows_refused: usize = execute_r3_scan(
+            warehouse,
+            src,
+            big_path,
+            big_len,
+            schema,
             Arc::clone(&refusal_pool),
         )
         .await
@@ -842,5 +1008,554 @@ async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
             "{label}: execution reservation must return to zero after scan drops"
         );
     }
+}
+
+/// Writes both the range-backed (`20_000` rows, > 64 KiB) and footer-seeded
+/// (`300` rows, < 64 KiB) two-layer compact Vortex fixtures into `warehouse`.
+///
+/// # Panics
+///
+/// Panics if putting objects fails or the small fixture exceeds `FOOTER_WINDOW`.
+async fn put_r3_test_fixtures(
+    warehouse: &Arc<BifrostIcebergStorage>,
+) -> (SchemaRef, Path, Bytes, Path, Bytes) {
+    let big_batch = large_batch(20_000);
+    let schema = big_batch.schema();
+    let big_bytes = write_r3_two_layer_sealed(&big_batch, "test-r3-cold-range");
+    let big_path = Path::from("tenant/r3_cold_range.vortex");
+    warehouse
+        .storage()
+        .objects()
+        .put(&big_path, big_bytes.clone().into())
+        .await
+        .expect("put big vortex");
+
+    let small_batch = large_batch(300);
+    let small_bytes = write_r3_two_layer_sealed(&small_batch, "test-r3-cold-footer");
+    assert!(small_bytes.len() < usize::try_from(FOOTER_WINDOW).expect("window fits usize"));
+    let small_path = Path::from("tenant/r3_cold_footer.vortex");
+    warehouse
+        .storage()
+        .objects()
+        .put(&small_path, small_bytes.clone().into())
+        .await
+        .expect("put small vortex");
+
+    (schema, big_path, big_bytes, small_path, small_bytes)
+}
+
+/// R3 proof for FIND-R12-02: cold range-backed and footer-seeded Zstd
+/// segment reads across V2, V1, and follower bindings carry canonical
+/// segment identity, decode once into Layer-1 `ImmutableFileCache`, retain
+/// reservations across eviction while a view is borrowed, isolate tenants,
+/// track concurrent distinct-key `resident + in_flight`, and charge query
+/// `MemoryPool` on namespace refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = Arc::new(ReadLog::default());
+    let oracle = crate::resources::OracleResources::for_test();
+    let warehouse = build_r3_logged_warehouse(dir.path(), &log, &oracle);
+    let file_cache = warehouse
+        .storage()
+        .immutable_file_cache()
+        .expect("immutable file cache");
+    let (schema, big_path, big_bytes, small_path, small_bytes) =
+        put_r3_test_fixtures(&warehouse).await;
+
+    verify_r3_cold_and_warm_layer1_reads(
+        &warehouse,
+        file_cache,
+        &schema,
+        &big_path,
+        big_bytes.len(),
+        &small_path,
+        small_bytes.len(),
+    )
+    .await;
+    verify_r3_v1_follower_and_tenant_isolation(
+        &warehouse,
+        file_cache,
+        &schema,
+        &big_path,
+        big_bytes.len(),
+    )
+    .await;
+    verify_r3_eviction_retains_borrowed_charge(
+        &warehouse,
+        &oracle,
+        file_cache,
+        &big_path,
+        &small_path,
+        &big_bytes,
+    );
+    verify_r3_concurrent_resident_and_in_flight(
+        &warehouse,
+        file_cache,
+        &schema,
+        &big_path,
+        big_bytes.len(),
+        &small_path,
+        small_bytes.len(),
+    )
+    .await;
+    verify_r3_tight_cap_resident_and_in_flight(file_cache).await;
+
+    let (real_seg_bytes, real_seg_identity, path_hash, real_uncompressed_len) =
+        verify_r3_namespace_refusal_before_decode(file_cache, &big_path, &big_bytes).await;
+    verify_r3_constrained_pool_scans_fail(
+        &warehouse,
+        file_cache,
+        &schema,
+        &big_path,
+        big_bytes.len(),
+        &small_path,
+        small_bytes.len(),
+    )
+    .await;
+    verify_r3_ample_pool_borrowed_unwrap(
+        file_cache,
+        real_seg_bytes,
+        real_seg_identity,
+        path_hash,
+        real_uncompressed_len,
+    )
+    .await;
+    verify_r3_ample_pool_refusal_scans(&warehouse, &schema, &big_path, big_bytes.len()).await;
     file_cache.set_unwrapped_segments_cap_for_test(None);
+}
+
+/// Collects all `id` values from `stream` in place so the caller can park the
+/// finished stream handle on [`LiveScanRangeOpener`] for resident rebinding.
+async fn collect_scan_batch_ids(
+    stream: &mut LiveScanBatchStream,
+    exec_ctx: &mut vortex::array::ExecutionCtx,
+) -> Vec<i64> {
+    use vortex::array::arrays::struct_::StructArrayExt as _;
+    use vortex::array::arrays::{PrimitiveArray, StructArray};
+
+    let mut ids = Vec::new();
+    while let Some(item) = stream.next().await {
+        match item.expect("scan batch ok") {
+            vortex_datafusion::VortexScanBatch::Vortex(arr) => {
+                let col = arr
+                    .execute::<StructArray>(exec_ctx)
+                    .expect("struct")
+                    .unmasked_field(0)
+                    .clone();
+                let prim = col.execute::<PrimitiveArray>(exec_ctx).expect("prim id");
+                ids.extend_from_slice(prim.as_slice::<i64>());
+            }
+            vortex_datafusion::VortexScanBatch::Arrow(batch) => {
+                let col = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("Int64Array");
+                ids.extend_from_slice(col.values());
+            }
+        }
+    }
+    ids
+}
+
+/// Verifies a cached sizing handle built with `ranges: None` attaches
+/// [`MetadataOnlySegments`] and never retains a live segment source.
+async fn verify_metadata_only_sizing_handle(
+    store: &Arc<dyn ObjectStore>,
+    meta_cache: &Arc<FileMetadataCache>,
+    path: &Path,
+    meta: &ObjectMeta,
+) {
+    let pf = PartitionedFile::from(meta.clone());
+    let opened = open_session_vortex_file_with_metadata(&oracle_vortex_session(), store, &pf)
+        .await
+        .expect("open raw vortex file with seal metadata");
+    let no_ranges_factory = TenantVortexReaderFactory {
+        store: Arc::clone(store),
+        metadata_cache: Some(Arc::clone(meta_cache)),
+        ranges: None,
+        immutable_file_cache: None,
+        decoded_onpair_cache: None,
+        dict_slices: Arc::new(RwLock::new(HashMap::new())),
+        attempt: VortexAttemptContext::new(),
+        metadata_resources: None,
+        counters: ScanLifecycleCounters::new(),
+        cache_writes: false,
+        tenant: *FIXTURE_TENANT,
+    };
+    opened_vortex_file_cache().invalidate_and_sync(path, *FIXTURE_TENANT);
+    no_ranges_factory
+        .validate_file(&pf, &opened, false)
+        .await
+        .expect("validate without ranges");
+    let cached = opened_vortex_file_cache()
+        .get_validated(meta_cache, store, meta, *FIXTURE_TENANT)
+        .expect("cached sizing entry");
+    let err = cached
+        .file()
+        .segment_source()
+        .request(SegmentId::from(0_u32))
+        .await
+        .expect_err("metadata-only sizing handle must reject segment reads");
+    assert!(
+        err.to_string().contains("metadata-only"),
+        "expected metadata-only rejection, got: {err}"
+    );
+    opened_vortex_file_cache().invalidate_and_sync(path, *FIXTURE_TENANT);
+}
+
+/// Writes a sealed single-column `id: Int64` Vortex object with base offset
+/// `id_offset` into `store` at `path` and returns its persisted `ObjectMeta`.
+async fn put_sealed_generation_file(
+    store: &Arc<dyn ObjectStore>,
+    path: &Path,
+    rows: usize,
+    id_offset: i64,
+    schema: &SchemaRef,
+) -> ObjectMeta {
+    let ids: Vec<i64> = (0..i64::try_from(rows).expect("rows fit i64"))
+        .map(|i| id_offset + i)
+        .collect();
+    let batch = RecordBatch::try_new(Arc::clone(schema), vec![Arc::new(Int64Array::from(ids))])
+        .expect("gen batch");
+    let bytes = Bytes::from(write_sealed(&batch, &[], *FIXTURE_TENANT));
+    store.put(path, bytes.into()).await.expect("put file");
+    store.head(path).await.expect("head persisted file")
+}
+
+/// Overwrites `path` with a new object generation (`gen-v2`) and asserts that
+/// `opener` rejects resident rebinding, triggers fresh seal validation, and
+/// reads only new-generation rows.
+async fn verify_changed_generation_revalidates(
+    opener: &mut LiveScanRangeOpener,
+    vortex_source: &VortexSource,
+    store: &Arc<dyn ObjectStore>,
+    fsc: &datafusion::datasource::physical_plan::FileScanConfig,
+    path: &Path,
+    schema: &SchemaRef,
+    exec_ctx: &mut vortex::array::ExecutionCtx,
+) {
+    use vortex_datafusion::VortexAccessPlan;
+
+    let mut meta_v2 = put_sealed_generation_file(store, path, 12_000, 100_000, schema).await;
+    meta_v2.e_tag = Some("gen-v2".to_owned());
+    let mut pf_v2 = PartitionedFile::from(meta_v2);
+    pf_v2
+        .extensions
+        .insert(VortexAccessPlan::default().with_row_range(0..1_000));
+    let (mut stream_v2, rebound_v2) = opener
+        .open_range(vortex_source, store, fsc, 0, pf_v2)
+        .await
+        .expect("open v2 range");
+    assert!(
+        !rebound_v2,
+        "changed generation must never reuse prior generation live source"
+    );
+    let collected_v2 = collect_scan_batch_ids(&mut stream_v2, exec_ctx).await;
+    let expected_v2: Vec<i64> = (100_000..101_000).collect();
+    assert_eq!(collected_v2, expected_v2);
+}
+
+/// Asserts lifecycle counter snapshots after the initial 3-range resident
+/// rebind pass (`s1`) and after the changed-generation revalidation pass (`s2`).
+fn assert_live_source_lifecycle_counts(s1: ScanLifecycleSnapshot, s2: ScanLifecycleSnapshot) {
+    assert_eq!(s1.reader_creations, 1);
+    assert_eq!(s1.validated_file_creations, 1);
+    assert_eq!(s1.source_creations, 1);
+    assert_eq!(s1.seal_validations, 1);
+    assert_eq!(s1.stream_creations, 4);
+    assert_eq!(s1.range_schedulings, 3);
+    assert_eq!(s1.resident_rebinds, 2);
+    assert!(s1.bytes_read > 0);
+    assert_eq!(s2.reader_creations, 2);
+    assert_eq!(s2.validated_file_creations, 2);
+    assert_eq!(s2.seal_validations, 2);
+    assert_eq!(s2.source_creations, 2);
+    assert_eq!(s2.stream_creations, 6);
+    assert_eq!(s2.range_schedulings, 4);
+}
+
+/// Shared scan environment passed to [`run_live_source_v1_ranges`] to verify
+/// resident rebind stream counts and zero metadata reads.
+struct LiveSourceRebindEnv<'a> {
+    /// Active `VortexSource` under test.
+    vortex_source: &'a VortexSource,
+    /// Logged object store backing the scan.
+    store: &'a Arc<dyn ObjectStore>,
+    /// File scan configuration for range opening.
+    fsc: &'a datafusion::datasource::physical_plan::FileScanConfig,
+    /// Object metadata for generation `v1`.
+    meta_v1: &'a ObjectMeta,
+    /// Lifecycle counters attached to `vortex_source`.
+    counters: &'a ScanLifecycleCounters,
+    /// Object-store read log verifying zero metadata reads on resident rebinds.
+    read_log: &'a ReadLog,
+}
+
+/// Scans three disjoint 4,000-row ranges of `meta_v1` through `opener`,
+/// asserting resident rebind and zero additional metadata reads on ranges 1
+/// and 2, and returning all collected IDs.
+///
+/// # Panics
+///
+/// Panics if opening ranges, resident rebinding, zero-metadata-read assertions,
+/// or active counter invariants fail.
+async fn run_live_source_v1_ranges(
+    opener: &mut LiveScanRangeOpener,
+    env: &LiveSourceRebindEnv<'_>,
+    exec_ctx: &mut vortex::array::ExecutionCtx,
+) -> Vec<i64> {
+    use vortex_datafusion::VortexAccessPlan;
+
+    let mut collected_v1 = Vec::with_capacity(12_000);
+    for (idx, range) in [0_u64..4_000, 4_000..8_000, 8_000..12_000]
+        .into_iter()
+        .enumerate()
+    {
+        let mut pf = PartitionedFile::from(env.meta_v1.clone());
+        pf.extensions
+            .insert(VortexAccessPlan::default().with_row_range(range));
+        let heads_before = env.read_log.head_count();
+        let reads_before = env.read_log.ranges(env.meta_v1.size).len();
+        let (mut stream, rebound) = opener
+            .open_range(env.vortex_source, env.store, env.fsc, 0, pf)
+            .await
+            .expect("open v1 range");
+        assert_eq!(rebound, idx > 0);
+        if rebound {
+            assert_eq!(
+                env.read_log.head_count(),
+                heads_before,
+                "resident rebind {idx} must perform 0 HEAD metadata reads"
+            );
+            assert_eq!(
+                env.read_log.ranges(env.meta_v1.size).len(),
+                reads_before,
+                "resident rebind {idx} must perform 0 footer/seal metadata reads"
+            );
+        }
+        assert!(opener.has_anchored_source());
+        assert!(opener.live_ownership_count() >= 2);
+        collected_v1.extend(collect_scan_batch_ids(&mut stream, exec_ctx).await);
+        if rebound {
+            assert_eq!(
+                env.read_log.head_count(),
+                heads_before,
+                "draining resident rebind {idx} must perform 0 HEAD metadata reads"
+            );
+        }
+        drop(stream);
+        assert_eq!(env.counters.active_range_streams(), 0);
+        assert_eq!(env.counters.active_live_sources(), 1);
+    }
+    collected_v1
+}
+
+/// Verifies execution-local live-source reuse across compatible successive
+/// ranges (zero new reader/source/validation opens and zero metadata reads on
+/// resident rebind), metadata-only sizing handles when no byte cache is
+/// attached, and full re-validation with fresh bytes when object generation
+/// changes at the same path.
+///
+/// # Panics
+///
+/// Panics if lifecycle counters, disjoint range coverage, metadata-only sizing
+/// isolation, or generation-change invalidation fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g4_live_source_rebind_and_release() {
+    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+    use datafusion::execution::object_store::ObjectStoreUrl;
+
+    const ROWS: usize = 12_000;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false).with_metadata(HashMap::from([(
+            crate::tables::fields::PARQUET_FIELD_ID.to_owned(),
+            "1".to_owned(),
+        )])),
+    ]));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = Arc::new(ReadLog::default());
+    let warehouse = logged_warehouse(dir.path(), &log);
+    let store = Arc::clone(warehouse.storage().objects());
+    let meta_cache = warehouse
+        .storage()
+        .metadata_cache()
+        .expect("metadata cache");
+    let path = Path::from("tenant/g4_live_rebind.vortex");
+
+    let mut meta_v1 = put_sealed_generation_file(&store, &path, ROWS, 0, &schema).await;
+    meta_v1.e_tag = Some("gen-v1".to_owned());
+    verify_metadata_only_sizing_handle(&store, meta_cache, &path, &meta_v1).await;
+
+    let source_arc = vortex_source_with_options(
+        &HotObjects::Warehouse(Arc::clone(&warehouse)),
+        *FIXTURE_TENANT,
+        &schema,
+        true,
+        Some(1),
+    );
+    let vortex_source = source_arc
+        .downcast_ref::<VortexSource>()
+        .expect("VortexSource");
+    let counters = scan_lifecycle_counters(vortex_source).expect("lifecycle counters");
+    let fsc =
+        FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::clone(&source_arc))
+            .with_file_group(FileGroup::new(vec![PartitionedFile::from(meta_v1.clone())]))
+            .build();
+
+    let mut opener = LiveScanRangeOpener::new();
+    let mut exec_ctx = vortex_source.vortex_session().create_execution_ctx();
+    let rebind_env = LiveSourceRebindEnv {
+        vortex_source,
+        store: &store,
+        fsc: &fsc,
+        meta_v1: &meta_v1,
+        counters: &counters,
+        read_log: &log,
+    };
+    let collected_v1 = run_live_source_v1_ranges(&mut opener, &rebind_env, &mut exec_ctx).await;
+    assert_eq!(
+        collected_v1,
+        (0..i64::try_from(ROWS).expect("fits i64")).collect::<Vec<_>>()
+    );
+    let s1 = counters.snapshot();
+    verify_changed_generation_revalidates(
+        &mut opener,
+        vortex_source,
+        &store,
+        &fsc,
+        &path,
+        &schema,
+        &mut exec_ctx,
+    )
+    .await;
+    assert_live_source_lifecycle_counts(s1, counters.snapshot());
+
+    opener.release();
+    assert!(!opener.has_anchored_source());
+    assert_eq!(opener.live_ownership_count(), 0);
+    assert_eq!(counters.snapshot().live_ownership_count(), 0);
+    drop(exec_ctx);
+    opened_vortex_file_cache().invalidate_and_sync(&path, *FIXTURE_TENANT);
+}
+
+/// Sums total byte length across logged object-store range reads.
+fn total_logged_read_bytes(ranges: &[Range<u64>]) -> u64 {
+    ranges
+        .iter()
+        .map(|b| b.end.saturating_sub(b.start))
+        .fold(0_u64, u64::saturating_add)
+}
+
+/// Verifies that lightweight footer-only opens (`open_session_footer` and
+/// `open_session_vortex_file`) do NOT issue extra object-store reads for
+/// out-of-tail user metadata segments, whereas
+/// `open_session_vortex_file_with_metadata` fetches the metadata segment.
+///
+/// # Panics
+///
+/// Panics if the metadata fixture is not out-of-tail or read counts/bytes
+/// violate lightweight footer-only vs explicit metadata-loading expectations.
+#[tokio::test]
+async fn footer_only_open_skips_out_of_tail_metadata_reads() {
+    use object_store::memory::InMemory;
+    use vortex::array::IntoArray as _;
+    use vortex::buffer::{Buffer, ByteBuffer, ByteBufferMut};
+    use vortex::file::WriteOptionsSessionExt as _;
+
+    // 256 KiB metadata payload lies strictly before Vortex's 64 KiB + 8 B initial tail read.
+    const META_LEN: usize = 256 * 1024;
+    const INITIAL_TAIL_WINDOW: u64 = 65_544;
+
+    let session = oracle_vortex_session();
+    let payload = ByteBuffer::copy_from(vec![0x5a_u8; META_LEN]);
+    let mut output = ByteBufferMut::empty();
+    let summary = session
+        .write_options()
+        .with_metadata_segment("outside", payload)
+        .write(
+            &mut output,
+            Buffer::from(vec![1_u32, 2, 3])
+                .into_array()
+                .to_array_stream(),
+        )
+        .await
+        .expect("write vortex with out-of-tail metadata");
+    let locator = *summary
+        .footer()
+        .metadata_segment("outside")
+        .expect("outside metadata locator");
+    let raw = Bytes::from(ByteBuffer::from(output).as_slice().to_vec());
+    let file_size = u64::try_from(raw.len()).expect("fits u64");
+    assert!(
+        locator.offset < file_size.saturating_sub(INITIAL_TAIL_WINDOW),
+        "metadata segment at offset {} must lie outside tail window for size {file_size}",
+        locator.offset
+    );
+
+    let mem: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let path = Path::from("tenant/out_of_tail_meta.vortex");
+    mem.put(&path, raw.into()).await.expect("put fixture");
+    let meta = mem.head(&path).await.expect("head fixture");
+    let pf = PartitionedFile::from(meta);
+    let log = Arc::new(ReadLog::default());
+    let store: Arc<dyn ObjectStore> = Arc::new(LoggedStore {
+        inner: mem,
+        log: Arc::clone(&log),
+    });
+
+    // 1. `open_session_footer`: single tail read, zero metadata fetches.
+    let footer = open_session_footer(&session, &store, &pf)
+        .await
+        .expect("footer-only open");
+    assert_eq!(footer.row_count(), 3);
+    let r1 = log.ranges(file_size);
+    assert_eq!(log.head_count(), 0);
+    assert_eq!(
+        r1.len(),
+        1,
+        "open_session_footer must issue strictly 1 tail read, got: {r1:?}"
+    );
+    assert!(
+        total_logged_read_bytes(&r1) < u64::try_from(META_LEN).expect("u64"),
+        "open_session_footer must not read out-of-tail metadata segment"
+    );
+
+    // 2. `open_session_vortex_file`: single tail read, metadata not loaded.
+    let lightweight = open_session_vortex_file(&session, &store, &pf)
+        .await
+        .expect("lightweight open");
+    assert!(lightweight.metadata_segment("outside").is_none());
+    let r2_all = log.ranges(file_size);
+    let r2 = &r2_all[r1.len()..];
+    assert_eq!(log.head_count(), 0);
+    assert_eq!(
+        r2.len(),
+        1,
+        "open_session_vortex_file must issue strictly 1 tail read, got: {r2:?}"
+    );
+    assert!(
+        total_logged_read_bytes(r2) < u64::try_from(META_LEN).expect("u64"),
+        "open_session_vortex_file must not read out-of-tail metadata segment"
+    );
+
+    // 3. `open_session_vortex_file_with_metadata`: explicitly fetches out-of-tail metadata.
+    let with_meta = open_session_vortex_file_with_metadata(&session, &store, &pf)
+        .await
+        .expect("metadata-loading open");
+    assert_eq!(
+        with_meta
+            .metadata_segment("outside")
+            .expect("loaded outside metadata")
+            .len(),
+        META_LEN
+    );
+    let r3_all = log.ranges(file_size);
+    let r3 = &r3_all[r2_all.len()..];
+    assert!(
+        r3.len() >= 2,
+        "explicit metadata open must issue extra read for out-of-tail metadata, got: {r3:?}"
+    );
+    assert!(total_logged_read_bytes(r3) >= u64::try_from(META_LEN).expect("u64"));
 }

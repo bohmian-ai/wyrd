@@ -315,6 +315,63 @@ fn build_dynamic_bound_expr(
     }
 }
 
+/// Attempts to pre-admit optional cross-worker partial bound buffers for
+/// fixed-width leading sort keys; gracefully declines under tight memory budgets.
+fn try_admit_cross_worker_partials(
+    primary_dt: &DataType,
+    worker_slots: usize,
+    heap_limit: usize,
+    pool: &Arc<dyn MemoryPool>,
+) -> (bool, Option<CrossWorkerPartials>) {
+    let fixed_width_primary = !matches!(
+        primary_dt,
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+    );
+    if !fixed_width_primary || worker_slots == 0 || heap_limit == 0 {
+        return (false, None);
+    }
+    let total_entries = worker_slots.saturating_mul(heap_limit);
+    let est_bytes = worker_slots
+        .saturating_mul(size_of::<Vec<SortVal>>())
+        .saturating_add(
+            total_entries
+                .saturating_mul(size_of::<SortVal>())
+                .saturating_mul(2),
+        );
+    let mut reservation = FusedReservation::new("VortexTopKScanExec[shared_bound_partials]", pool);
+    if reservation.sync_exact(est_bytes).is_err() {
+        return (false, None);
+    }
+    let slots: Vec<Vec<SortVal>> = (0..worker_slots)
+        .map(|_| Vec::with_capacity(heap_limit))
+        .collect();
+    let combined = Vec::with_capacity(total_entries);
+    let actual_bytes = slots
+        .capacity()
+        .saturating_mul(size_of::<Vec<SortVal>>())
+        .saturating_add(
+            slots
+                .iter()
+                .map(|s| s.capacity().saturating_mul(size_of::<SortVal>()))
+                .sum::<usize>(),
+        )
+        .saturating_add(combined.capacity().saturating_mul(size_of::<SortVal>()));
+    let _ = reservation.sync_exact(actual_bytes);
+    (
+        true,
+        Some(CrossWorkerPartials {
+            slots,
+            combined,
+            _reservation: reservation,
+        }),
+    )
+}
+
 /// Builds the execution-scoped [`Phase1ScanHandle`] and [`SharedTopKBound`],
 /// pushing a [`DynamicFilterPhysicalExpr`] on the leading sort column into a
 /// local clone of `spec.phase1_source` so subsequent waves and granules prune
@@ -367,59 +424,9 @@ fn build_phase1_scan_and_shared_bound(
         }
     }
 
-    let fixed_width_primary = !matches!(
-        primary_dt,
-        DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Utf8View
-            | DataType::Binary
-            | DataType::LargeBinary
-            | DataType::BinaryView
-    );
     let heap_limit = spec.heap_limit();
     let (track_cross_worker, partials) =
-        if fixed_width_primary && worker_slots > 0 && heap_limit > 0 {
-            let total_entries = worker_slots.saturating_mul(heap_limit);
-            let est_bytes = worker_slots
-                .saturating_mul(size_of::<Vec<SortVal>>())
-                .saturating_add(
-                    total_entries
-                        .saturating_mul(size_of::<SortVal>())
-                        .saturating_mul(2),
-                );
-            let mut reservation =
-                FusedReservation::new("VortexTopKScanExec[shared_bound_partials]", pool);
-            if reservation.sync_exact(est_bytes).is_ok() {
-                let slots: Vec<Vec<SortVal>> = (0..worker_slots)
-                    .map(|_| Vec::with_capacity(heap_limit))
-                    .collect();
-                let combined = Vec::with_capacity(total_entries);
-                let actual_bytes = slots
-                    .capacity()
-                    .saturating_mul(size_of::<Vec<SortVal>>())
-                    .saturating_add(
-                        slots
-                            .iter()
-                            .map(|s| s.capacity().saturating_mul(size_of::<SortVal>()))
-                            .sum::<usize>(),
-                    )
-                    .saturating_add(combined.capacity().saturating_mul(size_of::<SortVal>()));
-                let _ = reservation.sync_exact(actual_bytes);
-                (
-                    true,
-                    Some(CrossWorkerPartials {
-                        slots,
-                        combined,
-                        _reservation: reservation,
-                    }),
-                )
-            } else {
-                // Gracefully decline optional cross-worker arming under tight memory budgets.
-                (false, None)
-            }
-        } else {
-            (false, None)
-        };
+        try_admit_cross_worker_partials(&primary_dt, worker_slots, heap_limit, pool);
 
     let bound = Arc::new(SharedTopKBound {
         primary_opts,
@@ -793,7 +800,11 @@ pub(crate) fn merge_worker_run_into_global_heap<T: Ord>(
 fn merge_worker_entries_into_global_heap(
     worker_run: (Vec<HeapEntry>, usize, FusedReservation),
     heap_limit: usize,
-    global: (&mut BinaryHeap<HeapEntry>, &mut usize, &mut FusedReservation),
+    global: (
+        &mut BinaryHeap<HeapEntry>,
+        &mut usize,
+        &mut FusedReservation,
+    ),
     shared_bound: &SharedTopKBound,
 ) -> DataFusionResult<()> {
     let global_heap = &mut *global.0;

@@ -4,6 +4,12 @@
 //! source reconciliation in the Redux crate so later serving adapters cannot
 //! bypass the engine's invariants.  IO-backed execution is intentionally
 //! composed around these small owners.
+#![deny(
+    clippy::cognitive_complexity,
+    clippy::too_many_lines,
+    clippy::too_many_arguments
+)]
+
 use bindings::OracleExecutionLock;
 use datafusion::prelude::SessionConfig;
 use std::error::Error;
@@ -113,6 +119,123 @@ pub use profile::{
     lock_work_diagnostics_off_for_test,
 };
 
+/// Walks a Vortex layout subtree looking for the first `Dict` layout node.
+///
+/// # Errors
+///
+/// Returns an error string if child layout traversal fails.
+#[cfg(any(test, feature = "test-support"))]
+fn find_vortex_dict_layout(
+    layout: &vortex::layout::LayoutRef,
+) -> Result<Option<vortex::layout::LayoutRef>, String> {
+    if layout.is::<vortex::layout::layouts::dict::Dict>() {
+        return Ok(Some(layout.clone()));
+    }
+    for child in layout.children().map_err(|e| e.to_string())? {
+        if let Some(found) = find_vortex_dict_layout(&child)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// Collects every `Flat` data leaf under a Vortex layout subtree, descending
+/// only into the data child of `Zoned` layouts.
+///
+/// # Errors
+///
+/// Returns an error string if child layout traversal fails.
+#[cfg(any(test, feature = "test-support"))]
+fn collect_vortex_flat_leaves(
+    layout: &vortex::layout::LayoutRef,
+    flats: &mut Vec<vortex::layout::LayoutRef>,
+) -> Result<(), String> {
+    if layout.is::<vortex::layout::layouts::flat::Flat>() {
+        flats.push(layout.clone());
+        return Ok(());
+    }
+    let children = layout.children().map_err(|e| e.to_string())?;
+    if layout.is::<vortex::layout::layouts::zoned::Zoned>() {
+        if let Some(data_child) = children.first() {
+            collect_vortex_flat_leaves(data_child, flats)?;
+        }
+        return Ok(());
+    }
+    for child in children {
+        collect_vortex_flat_leaves(&child, flats)?;
+    }
+    Ok(())
+}
+
+/// Decodes one flat leaf of a front-coded UTF-8 dictionary values child and
+/// appends its optional UTF-8 strings in code order to `values`.
+///
+/// # Errors
+///
+/// Returns an error string if segment reading, decompression, array
+/// deserialization, front-coded UTF-8 decoding, validity masking, or UTF-8
+/// validation fails.
+#[cfg(any(test, feature = "test-support"))]
+async fn decode_vortex_dict_flat_leaf(
+    opened: &vortex::file::VortexFile,
+    node: &vortex::layout::LayoutRef,
+    exec_ctx: &mut vortex::array::ExecutionCtx,
+    values: &mut Vec<Option<String>>,
+) -> Result<(), String> {
+    use vortex::array::arrays::VarBinView;
+    use vortex::array::serde::SerializedArray;
+    use vortex::layout::layouts::dict::decode_front_coded_utf8_default;
+    use vortex::layout::layouts::flat::{Flat, unwrap_flat_segment};
+
+    let flat = node.as_::<Flat>();
+    let raw_segment = opened
+        .segment_source()
+        .request(flat.segment_id())
+        .await
+        .map_err(|e| format!("read dict values segment: {e}"))?;
+    let layer1_segment = if let Some(raw_len) = flat.zstd_uncompressed_len() {
+        unwrap_flat_segment(raw_segment, raw_len, opened.session())
+            .map_err(|e| format!("unwrap zstd dict values segment: {e}"))?
+    } else {
+        raw_segment
+    };
+    let parts = if let Some(array_tree) = flat.array_tree().cloned() {
+        SerializedArray::from_flatbuffer_and_segment(array_tree, layer1_segment)
+            .map_err(|e| format!("parse flatbuffer dict values: {e}"))?
+    } else {
+        SerializedArray::try_from(layer1_segment)
+            .map_err(|e| format!("parse serialized dict values: {e}"))?
+    };
+    let leaf = parts
+        .decode(
+            flat.dtype(),
+            usize::try_from(flat.row_count()).map_err(|e| e.to_string())?,
+            flat.array_ctx(),
+            opened.session(),
+        )
+        .map_err(|e| format!("decode dict values leaf: {e}"))?;
+    let decoded = decode_front_coded_utf8_default(leaf, exec_ctx)
+        .map_err(|e| format!("decode front-coded dict values: {e}"))?;
+    let vbv = decoded
+        .as_opt::<VarBinView>()
+        .ok_or_else(|| "decoded dict values must be VarBinView".to_owned())?;
+    let mask = vbv
+        .validity()
+        .and_then(|v| v.execute_mask(vbv.len(), exec_ctx))
+        .map_err(|e| format!("execute dict values validity mask: {e}"))?;
+    for i in 0..vbv.len() {
+        if mask.value(i) {
+            let s = std::str::from_utf8(vbv.bytes_at(i).as_slice())
+                .map_err(|e| format!("invalid UTF-8 dict entry: {e}"))?
+                .to_owned();
+            values.push(Some(s));
+        } else {
+            values.push(None);
+        }
+    }
+    Ok(())
+}
+
 /// Inspects a persisted Vortex file buffer's column named `col_name` and
 /// returns its decoded dictionary values in exact code order (`code 0, 1, ...`)
 /// when the column is persisted as a sorted front-coded `DictLayout` with
@@ -129,45 +252,10 @@ pub async fn inspect_persisted_vortex_dict_values(
     col_name: &str,
 ) -> Result<Vec<Option<String>>, String> {
     use vortex::array::VortexSessionExecute as _;
-    use vortex::array::arrays::VarBinView;
-    use vortex::array::serde::SerializedArray;
     use vortex::buffer::ByteBuffer;
     use vortex::dtype::{DType, PType};
     use vortex::file::OpenOptionsSessionExt as _;
-    use vortex::layout::LayoutRef;
-    use vortex::layout::layouts::dict::{Dict, decode_front_coded_utf8_default};
-    use vortex::layout::layouts::flat::{Flat, unwrap_flat_segment};
-    use vortex::layout::layouts::zoned::Zoned;
-
-    fn find_dict(layout: &LayoutRef) -> Result<Option<LayoutRef>, String> {
-        if layout.is::<Dict>() {
-            return Ok(Some(layout.clone()));
-        }
-        for child in layout.children().map_err(|e| e.to_string())? {
-            if let Some(found) = find_dict(&child)? {
-                return Ok(Some(found));
-            }
-        }
-        Ok(None)
-    }
-
-    fn collect_flats(layout: &LayoutRef, flats: &mut Vec<LayoutRef>) -> Result<(), String> {
-        if layout.is::<Flat>() {
-            flats.push(layout.clone());
-            return Ok(());
-        }
-        let children = layout.children().map_err(|e| e.to_string())?;
-        if layout.is::<Zoned>() {
-            if let Some(data_child) = children.first() {
-                collect_flats(data_child, flats)?;
-            }
-            return Ok(());
-        }
-        for child in children {
-            collect_flats(&child, flats)?;
-        }
-        Ok(())
-    }
+    use vortex::layout::layouts::dict::Dict;
 
     let opened = vortex_scan::oracle_vortex_session()
         .open_options()
@@ -190,7 +278,7 @@ pub async fn inspect_persisted_vortex_dict_values(
         .layout()
         .children()
         .map_err(|e| format!("read root layout children: {e}"))?;
-    let dict_layout = find_dict(&root_children[col_idx])?
+    let dict_layout = find_vortex_dict_layout(&root_children[col_idx])?
         .ok_or_else(|| format!("column {col_name:?} was not persisted as a DictLayout"))?;
     let dict = dict_layout.as_::<Dict>();
     if !dict.is_sorted() || !dict.is_front_coded() {
@@ -211,7 +299,7 @@ pub async fn inspect_persisted_vortex_dict_values(
     }
 
     let mut flats = Vec::new();
-    collect_flats(&dict_children[0], &mut flats)?;
+    collect_vortex_flat_leaves(&dict_children[0], &mut flats)?;
     if flats.is_empty() {
         return Err(format!(
             "column {col_name:?} DictLayout has zero persisted values leaves"
@@ -220,52 +308,7 @@ pub async fn inspect_persisted_vortex_dict_values(
     let mut exec_ctx = opened.session().create_execution_ctx();
     let mut values = Vec::new();
     for node in flats {
-        let flat = node.as_::<Flat>();
-        let raw_segment = opened
-            .segment_source()
-            .request(flat.segment_id())
-            .await
-            .map_err(|e| format!("read dict values segment: {e}"))?;
-        let layer1_segment = if let Some(raw_len) = flat.zstd_uncompressed_len() {
-            unwrap_flat_segment(raw_segment, raw_len, opened.session())
-                .map_err(|e| format!("unwrap zstd dict values segment: {e}"))?
-        } else {
-            raw_segment
-        };
-        let parts = if let Some(array_tree) = flat.array_tree().cloned() {
-            SerializedArray::from_flatbuffer_and_segment(array_tree, layer1_segment)
-                .map_err(|e| format!("parse flatbuffer dict values: {e}"))?
-        } else {
-            SerializedArray::try_from(layer1_segment)
-                .map_err(|e| format!("parse serialized dict values: {e}"))?
-        };
-        let leaf = parts
-            .decode(
-                flat.dtype(),
-                usize::try_from(flat.row_count()).map_err(|e| e.to_string())?,
-                flat.array_ctx(),
-                opened.session(),
-            )
-            .map_err(|e| format!("decode dict values leaf: {e}"))?;
-        let decoded = decode_front_coded_utf8_default(leaf, &mut exec_ctx)
-            .map_err(|e| format!("decode front-coded dict values: {e}"))?;
-        let vbv = decoded
-            .as_opt::<VarBinView>()
-            .ok_or_else(|| "decoded dict values must be VarBinView".to_owned())?;
-        let mask = vbv
-            .validity()
-            .and_then(|v| v.execute_mask(vbv.len(), &mut exec_ctx))
-            .map_err(|e| format!("execute dict values validity mask: {e}"))?;
-        for i in 0..vbv.len() {
-            if mask.value(i) {
-                let s = std::str::from_utf8(vbv.bytes_at(i).as_slice())
-                    .map_err(|e| format!("invalid UTF-8 dict entry: {e}"))?
-                    .to_owned();
-                values.push(Some(s));
-            } else {
-                values.push(None);
-            }
-        }
+        decode_vortex_dict_flat_leaf(&opened, &node, &mut exec_ctx, &mut values).await?;
     }
     Ok(values)
 }
@@ -302,7 +345,16 @@ mod two_pass_topk_tests;
 pub mod vortex_engine;
 #[cfg(not(feature = "test-support"))]
 pub(crate) mod vortex_engine;
+#[cfg(feature = "test-support")]
+pub mod vortex_scan;
+#[cfg(not(feature = "test-support"))]
 pub(crate) mod vortex_scan;
+pub use vortex_scan::{
+    ADAPTIVE_FRAME_ROWS, ADAPTIVE_GRANULE_ROWS, AdaptiveGranuleMode, AdaptiveGranuleSnapshot,
+    AdaptiveLaneReport, CrossPartGatherResult, CrossPartGatherStats, CrossPartPositionalGatherer,
+    GatherPartColumn, LiveScanBatchStream, LiveScanRangeOpener, PositionalGatherError,
+    PreparedDecodeLane, ScanLifecycleCounters,
+};
 
 use telemetry::{
     OracleAdmissionOutcome, OracleAdmissionReason, OracleCancellationReason, query_class_label,

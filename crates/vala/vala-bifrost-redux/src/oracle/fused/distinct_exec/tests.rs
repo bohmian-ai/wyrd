@@ -25,18 +25,89 @@ use crate::storage::file_cache::{
 };
 
 use super::{
-    ColTileScratch, FusedDistinctRidersExec, ParallelScanProbe, PreparedDistinctCol,
-    TileColsScratch, collect_needed_columns, consume_distinct_scan_batch,
-    estimate_tile_scratch_bytes, prepare_column_span,
+    ColTileScratch, DistinctBatchDriver, FusedDistinctRidersExec, ParallelScanProbe,
+    PreparedDistinctCol, SpanPrepareCtx, TileColsScratch, collect_needed_columns,
+    consume_distinct_scan_batch, estimate_tile_scratch_bytes, prepare_column_span,
 };
 
-#[test]
-fn prepared_tile_and_retained_flat_dict_consume_vortex_batch() {
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-    let vx_session = VortexSession::empty();
-    let mut ctx = vx_session.create_execution_ctx();
+/// Writes one Arrow [`RecordBatch`] as a Vortex file into `store` at `path`.
+async fn write_vortex_batch_to_store(
+    store: &Arc<dyn object_store::ObjectStore>,
+    session: &VortexSession,
+    path: &str,
+    batch: &RecordBatch,
+) {
+    use object_store::path::Path as ObjPath;
+    use vortex::arrow::ArrowSessionExt as _;
+    use vortex::io::object_store::ObjectStoreWrite;
 
-    // 1,500 rows (> FL_CHUNK_SIZE = 1,024) spanning 2 tiles.
+    let arr = session
+        .arrow()
+        .from_arrow_record_batch(batch.clone(), &batch.schema())
+        .expect("arrow to vortex");
+    let obj_path = ObjPath::from(path);
+    let mut writer = ObjectStoreWrite::new(Arc::clone(store), &obj_path)
+        .await
+        .expect("open writer");
+    session
+        .write_options()
+        .write(&mut writer, arr.to_array_stream())
+        .await
+        .expect("write vortex");
+    vortex::io::VortexWrite::shutdown(&mut writer)
+        .await
+        .expect("shutdown");
+}
+
+/// Registers a Vortex `ListingTable` named `"t"` over `store` at `table_url`
+/// inside a fresh `SessionContext` with `width` target partitions and `pool`.
+fn make_vortex_listing_ctx(
+    store: Arc<dyn object_store::ObjectStore>,
+    session: &VortexSession,
+    schema: arrow::datatypes::SchemaRef,
+    store_url: &str,
+    table_url: &str,
+    width: usize,
+    pool: Arc<dyn MemoryPool>,
+) -> datafusion::prelude::SessionContext {
+    use datafusion::datasource::listing::{
+        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+    };
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use url::Url;
+    use vortex_datafusion::VortexFormat;
+
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(pool)
+        .build_arc()
+        .expect("runtime");
+    runtime.register_object_store(&Url::parse(store_url).expect("url"), store);
+    let ctx = SessionContext::new_with_config_rt(
+        SessionConfig::new().with_target_partitions(width),
+        runtime,
+    );
+    let format = Arc::new(VortexFormat::new(session.clone()));
+    let opts = ListingOptions::new(format).with_file_extension(".vortex");
+    let url = ListingTableUrl::parse(table_url).expect("table url");
+    let table = Arc::new(
+        ListingTable::try_new(
+            ListingTableConfig::new(url)
+                .with_listing_options(opts)
+                .with_schema(schema),
+        )
+        .expect("table"),
+    );
+    ctx.register_table("t", table).expect("register");
+    ctx
+}
+
+/// Builds the 1,500-row `(grp, k, v)` Vortex `StructArray` with ancestor null
+/// at row 0 and asserts `prepare_column_span` selects native prepared variants.
+fn build_and_verify_prepared_struct_fixture(
+    pool: &Arc<dyn MemoryPool>,
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> (VortexStructArray, arrow::datatypes::SchemaRef) {
     let n = 1_500usize;
     let flat = FlatDict {
         offsets: Buffer::from_iter([0u32, 1, 2]),
@@ -58,24 +129,16 @@ fn prepared_tile_and_retained_flat_dict_consume_vortex_batch() {
     let grp_dict = DictArray::try_new(codes_arr.into_array(), dict_values)
         .expect("dict array")
         .into_array();
-
-    // Distinct key: i64 with 5 distinct values per group (0..5).
     let dist_vals: Vec<i64> = (0..n)
         .map(|i| i64::try_from((i / 2) % 5).expect("0..5"))
         .collect();
     let dist_arr =
         PrimitiveArray::new(Buffer::from_iter(dist_vals), Validity::NonNullable).into_array();
-
-    // Rider value: constant 10i32.
-    let rider_vals: Vec<i32> = vec![10i32; n];
     let rider_arr =
-        PrimitiveArray::new(Buffer::from_iter(rider_vals), Validity::NonNullable).into_array();
-
-    // Ancestor StructArray validity masks out row 0 (group "a").
+        PrimitiveArray::new(Buffer::from_iter(vec![10i32; n]), Validity::NonNullable).into_array();
     let mut struct_valid = vec![true; n];
     struct_valid[0] = false;
     let struct_validity = Validity::from_iter(struct_valid);
-
     let struct_arr = VortexStructArray::try_new(
         FieldNames::from(["grp", "k", "v"]),
         vec![grp_dict, dist_arr, rider_arr],
@@ -83,69 +146,55 @@ fn prepared_tile_and_retained_flat_dict_consume_vortex_batch() {
         struct_validity.clone(),
     )
     .expect("vortex struct array");
-
     let raw_schema = Arc::new(Schema::new(vec![
         Field::new("grp", DataType::Utf8, true),
         Field::new("k", DataType::Int64, true),
         Field::new("v", DataType::Int32, true),
     ]));
 
-    // Confirm prepare_column_span uses DictFlatU32 and PreparedPrimitive<i64>/<i32>
-    // (NOT Arrow fallback!).
-    let mut prep_res = FusedReservation::new("test_prep_check", &pool);
+    let mut prep_res = FusedReservation::new("test_prep_check", pool);
     let mut prep_aux = 0usize;
+    let mut prep_ctx = SpanPrepareCtx {
+        base_off: 0,
+        base_len: n,
+        ancestor: &struct_validity,
+        live_base_bytes: 0,
+        prepared_aux_total: &mut prep_aux,
+        scratch_res: &mut prep_res,
+        ctx,
+        cancel: None,
+    };
     let p_grp = prepare_column_span(
         struct_arr.unmasked_field(0),
-        0,
-        n,
-        &struct_validity,
         raw_schema.field(0),
-        0,
-        &mut prep_aux,
-        &mut prep_res,
-        &mut ctx,
+        &mut prep_ctx,
     )
     .expect("prepare grp");
-    assert!(
-        matches!(p_grp, PreparedDistinctCol::DictFlatU32 { .. }),
-        "dictionary-encoded string column must use RetainedFlatDict + PreparedPrimitive<u32>"
-    );
+    assert!(matches!(p_grp, PreparedDistinctCol::DictFlatU32 { .. }));
     let p_k = prepare_column_span(
         struct_arr.unmasked_field(1),
-        0,
-        n,
-        &struct_validity,
         raw_schema.field(1),
-        0,
-        &mut prep_aux,
-        &mut prep_res,
-        &mut ctx,
+        &mut prep_ctx,
     )
     .expect("prepare k");
-    assert!(
-        matches!(p_k, PreparedDistinctCol::I64(_)),
-        "i64 column must use PreparedPrimitive<i64>"
-    );
+    assert!(matches!(p_k, PreparedDistinctCol::I64(_)));
     let p_v = prepare_column_span(
         struct_arr.unmasked_field(2),
-        0,
-        n,
-        &struct_validity,
         raw_schema.field(2),
-        0,
-        &mut prep_aux,
-        &mut prep_res,
-        &mut ctx,
+        &mut prep_ctx,
     )
     .expect("prepare v");
-    assert!(
-        matches!(p_v, PreparedDistinctCol::I32(_)),
-        "i32 column must use PreparedPrimitive<i32>"
-    );
-    drop(p_grp);
-    drop(p_k);
-    drop(p_v);
-    drop(prep_res);
+    assert!(matches!(p_v, PreparedDistinctCol::I32(_)));
+    drop((p_grp, p_k, p_v, prep_res));
+    (struct_arr, raw_schema)
+}
+
+#[test]
+fn prepared_tile_and_retained_flat_dict_consume_vortex_batch() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let vx_session = VortexSession::empty();
+    let mut ctx = vx_session.create_execution_ctx();
+    let (struct_arr, raw_schema) = build_and_verify_prepared_struct_fixture(&pool, &mut ctx);
 
     let spec = FusedDistinctSpec {
         group_cols: vec![(0, DataType::Utf8)],
@@ -183,21 +232,24 @@ fn prepared_tile_and_retained_flat_dict_consume_vortex_batch() {
     let mut tile_cols = TileColsScratch::with_capacity(raw_schema.fields().len());
 
     let mut agg = FusedDistinctAggregator::new(spec, Arc::clone(&pool), None);
-    consume_distinct_scan_batch(
-        VortexScanBatch::Vortex(struct_arr.into_array()),
-        &raw_schema,
-        &needed_cols,
-        &mut col_scratches,
-        &mut tile_cols,
-        &mut scratch_res,
-        &mut agg,
-        &mut ctx,
-        None,
-    )
-    .expect("consume vortex scan batch");
-    drop(tile_cols);
-    drop(col_scratches);
-    drop(scratch_res);
+    {
+        let mut driver = DistinctBatchDriver {
+            col_scratches: &mut col_scratches,
+            tile_cols: &mut tile_cols,
+            scratch_res: &mut scratch_res,
+            aggregator: &mut agg,
+            ctx: &mut ctx,
+            cancel: None,
+        };
+        consume_distinct_scan_batch(
+            &mut driver,
+            VortexScanBatch::Vortex(struct_arr.into_array()),
+            &raw_schema,
+            &needed_cols,
+        )
+        .expect("consume vortex scan batch");
+    }
+    drop((tile_cols, col_scratches, scratch_res));
 
     let out = agg.finish_final().expect("finish");
     let grps = out
@@ -227,15 +279,11 @@ fn prepared_tile_and_retained_flat_dict_consume_vortex_batch() {
         let sum = (!sums.is_null(r)).then(|| sums.value(r));
         by_grp.insert(key, (dists.value(r), sum, cnts.value(r)));
     }
-
-    // Row 0 had ancestor StructArray null -> group NULL gets (0 distinct, NULL sum, 1 COUNT(*)).
     assert_eq!(by_grp.get(&None), Some(&(0, None, 1)));
-    // Group "a" gets 749 valid rows -> 5 distinct keys, sum = 7490, count = 749.
     assert_eq!(
         by_grp.get(&Some("a".to_owned())),
         Some(&(5, Some(7_490), 749))
     );
-    // Group "b" gets 750 valid rows -> 5 distinct keys, sum = 7500, count = 750.
     assert_eq!(
         by_grp.get(&Some("b".to_owned())),
         Some(&(5, Some(7_500), 750))
@@ -330,38 +378,15 @@ fn attach_scan_probe(
 /// Proves Class A admission/decline (`Q04`/`Q09`/`Q11` admitted, `Q22`
 /// declined), Class B genuine concurrent overlap (`peak_concurrent >= 2`)
 /// and exact worker bound (`W = min(target_partitions, morsels)`), width-
-/// invariance across `W = 1, 2, 4`, and real fused `Partial -> Final`
-/// execution parity with `Single` mode.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn plan_admission_and_live_parallel_morsel_scan_width_invariance() {
-    use arrow::array::Float64Array;
-    use datafusion::datasource::listing::{
-        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
-    };
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::physical_plan::collect;
-    use datafusion::prelude::{SessionConfig, SessionContext};
-    use object_store::ObjectStore;
-    use object_store::memory::InMemory;
-    use object_store::path::Path as ObjPath;
-    use url::Url;
-    use vortex::arrow::ArrowSessionExt as _;
-    use vortex::io::object_store::ObjectStoreWrite;
-    use vortex_datafusion::VortexFormat;
-
-    use crate::oracle::fused::planner::fuse_vortex_plans;
-
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("region", DataType::Int64, false),
-        Field::new("uid", DataType::Int64, true),
-        Field::new("val", DataType::Int64, false),
-        Field::new("phrase", DataType::Utf8, true),
-    ]));
-
-    // Write 4 separate Vortex files so MorselScheduler distributes >= 4 morsels.
+/// Writes the 4-part `(region, uid, val, phrase)` Vortex fixture and computes
+/// the independent per-region `(distinct, sum, count, avg_bits)` oracle.
+async fn write_width_invariance_fixture(
+    store: &Arc<dyn object_store::ObjectStore>,
+    session: &VortexSession,
+    schema: &arrow::datatypes::SchemaRef,
+) -> HashMap<i64, (i64, i64, i64, u64)> {
+    let mut distinct_sets: HashMap<i64, std::collections::HashSet<i64>> = HashMap::new();
+    let mut sums: HashMap<i64, (i64, i64)> = HashMap::new();
     for file_idx in 0..4usize {
         let n = 500usize;
         let mut regions = Vec::with_capacity(n);
@@ -370,17 +395,23 @@ async fn plan_admission_and_live_parallel_morsel_scan_width_invariance() {
         let mut phrases = Vec::with_capacity(n);
         for i in 0..n {
             let g = i64::try_from(i % 6).expect("0..6");
+            let v = i64::try_from((i % 11) + 1).expect("1..11");
             regions.push(g);
+            let entry = sums.entry(g).or_insert((0, 0));
+            entry.0 += v;
+            entry.1 += 1;
             if g == 5 {
                 uids.push(None);
             } else {
-                uids.push(Some(i64::try_from((file_idx * 17 + i) % 40).expect("fits")));
+                let u = i64::try_from((file_idx * 17 + i) % 40).expect("fits");
+                uids.push(Some(u));
+                distinct_sets.entry(g).or_default().insert(u);
             }
-            vals.push(i64::try_from((i % 11) + 1).expect("1..11"));
+            vals.push(v);
             phrases.push(Some(format!("p_{}", (file_idx + i) % 15)));
         }
         let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
+            Arc::clone(schema),
             vec![
                 Arc::new(Int64Array::from(regions)) as ArrayRef,
                 Arc::new(Int64Array::from(uids)) as ArrayRef,
@@ -389,247 +420,30 @@ async fn plan_admission_and_live_parallel_morsel_scan_width_invariance() {
             ],
         )
         .expect("batch");
-        let arr = session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &batch.schema())
-            .expect("arrow to vortex");
-        let path = ObjPath::from(format!("distinct_exec/part-{file_idx}.vortex"));
-        let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
-            .await
-            .expect("open writer");
-        session
-            .write_options()
-            .write(&mut writer, arr.to_array_stream())
-            .await
-            .expect("write vortex");
-        vortex::io::VortexWrite::shutdown(&mut writer)
-            .await
-            .expect("shutdown");
+        write_vortex_batch_to_store(
+            store,
+            session,
+            &format!("distinct_exec/part-{file_idx}.vortex"),
+            &batch,
+        )
+        .await;
     }
-
-    let make_ctx = |width: usize| {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&pool))
-            .build_arc()
-            .expect("runtime");
-        runtime.register_object_store(
-            &Url::parse("memory://dist-exec/").expect("url"),
-            Arc::clone(&store),
-        );
-        let ctx = SessionContext::new_with_config_rt(
-            SessionConfig::new().with_target_partitions(width),
-            runtime,
-        );
-        let format = Arc::new(VortexFormat::new(session.clone()));
-        let opts = ListingOptions::new(format).with_file_extension(".vortex");
-        let table_url = ListingTableUrl::parse("memory://dist-exec/distinct_exec/").expect("url");
-        let table = Arc::new(
-            ListingTable::try_new(
-                ListingTableConfig::new(table_url)
-                    .with_listing_options(opts)
-                    .with_schema(Arc::clone(&schema)),
-            )
-            .expect("table"),
-        );
-        ctx.register_table("t", table).expect("register");
-        (ctx, pool)
-    };
-
-    // Class A: Positive admission (Q04 global, Q09 grouped+riders, Q11 2-group-cols)
-    // AND negative rejection (Q22 string MIN rider).
-    let (ctx_a, _) = make_ctx(4);
-    let q04_plan = ctx_a
-        .sql("SELECT COUNT(DISTINCT uid) FROM t")
-        .await
-        .expect("q04 sql")
-        .create_physical_plan()
-        .await
-        .expect("q04 plan");
-    assert!(
-        plan_contains_fused_distinct(&fuse_vortex_plans(q04_plan)),
-        "Q04 global distinct must be admitted by FusedDistinctRidersExec"
-    );
-
-    let q09_plan = ctx_a
-        .sql("SELECT region, COUNT(DISTINCT uid), SUM(val), COUNT(*), AVG(val) FROM t GROUP BY region")
-        .await
-        .expect("q09 sql")
-        .create_physical_plan()
-        .await
-        .expect("q09 plan");
-    assert!(
-        plan_contains_fused_distinct(&fuse_vortex_plans(q09_plan)),
-        "Q09 grouped distinct with numeric riders must be admitted by FusedDistinctRidersExec"
-    );
-
-    let q11_plan = ctx_a
-        .sql("SELECT region, uid, COUNT(DISTINCT phrase) FROM t GROUP BY region, uid")
-        .await
-        .expect("q11 sql")
-        .create_physical_plan()
-        .await
-        .expect("q11 plan");
-    assert!(
-        plan_contains_fused_distinct(&fuse_vortex_plans(q11_plan)),
-        "two-column grouped distinct must use fused distinct"
-    );
-
-    let q22_plan = ctx_a
-        .sql("SELECT region, COUNT(DISTINCT uid), MIN(phrase) FROM t GROUP BY region")
-        .await
-        .expect("q22 sql")
-        .create_physical_plan()
-        .await
-        .expect("q22 plan");
-    assert!(
-        !plan_contains_fused_distinct(&fuse_vortex_plans(q22_plan)),
-        "Q22 string MIN rider must be declined by FusedDistinctRidersExec"
-    );
-
-    // Independent oracle computed directly from the 4 files' raw rows
-    // (never relying solely on W=1 self-comparison).
-    let mut expected_oracle: HashMap<i64, (i64, i64, i64, u64)> = HashMap::new();
-    {
-        let mut distinct_sets: HashMap<i64, std::collections::HashSet<i64>> = HashMap::new();
-        let mut sums: HashMap<i64, (i64, i64)> = HashMap::new();
-        for file_idx in 0..4usize {
-            for i in 0..500usize {
-                let g = i64::try_from(i % 6).expect("0..6");
-                let v = i64::try_from((i % 11) + 1).expect("1..11");
-                let entry = sums.entry(g).or_insert((0, 0));
-                entry.0 += v;
-                entry.1 += 1;
-                if g != 5 {
-                    distinct_sets
-                        .entry(g)
-                        .or_default()
-                        .insert(i64::try_from((file_idx * 17 + i) % 40).expect("fits"));
-                }
-            }
-        }
-        for (g, (sum, cnt)) in sums {
+    sums.into_iter()
+        .map(|(g, (sum, cnt))| {
             let d = distinct_sets
                 .get(&g)
                 .map_or(0, |s| i64::try_from(s.len()).expect("fits"));
-            let avg_bits = ((sum as f64) / (cnt as f64)).to_bits();
-            expected_oracle.insert(g, (d, sum, cnt, avg_bits));
-        }
-    }
+            (g, (d, sum, cnt, ((sum as f64) / (cnt as f64)).to_bits()))
+        })
+        .collect()
+}
 
-    // Class B: Live multi-worker concurrency (genuine overlap via barrier)
-    // & width-invariance across W = 1, 2, 4 against the independent oracle.
-    for width in [1usize, 2, 4] {
-        let (ctx, pool) = make_ctx(width);
-        let plan = ctx
-            .sql("SELECT region, COUNT(DISTINCT uid), SUM(val), COUNT(*), AVG(val) FROM t GROUP BY region")
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let fused = fuse_vortex_plans(plan);
-        assert!(plan_contains_fused_distinct(&fused));
-        let probe = ParallelScanProbe::with_overlap_barrier(if width == 4 { 2 } else { 0 });
-        let probed = attach_scan_probe(fused, &probe);
-        let batches = collect(probed, ctx.task_ctx())
-            .await
-            .expect("execute fused distinct");
-        assert_eq!(
-            pool.reserved(),
-            0,
-            "pool must settle to 0 for width={width}"
-        );
+/// Extracts `(region -> (distinct, sum, count, avg_bits))` rows from batches.
+fn extract_region_rider_results(batches: &[RecordBatch]) -> HashMap<i64, (i64, i64, i64, u64)> {
+    use arrow::array::Float64Array;
 
-        if width == 4 {
-            assert!(
-                probe.peak_concurrent() >= 2,
-                "W=4 over 4 Vortex files must prove genuine concurrent worker overlap (peak={})",
-                probe.peak_concurrent()
-            );
-        }
-
-        let mut results = HashMap::new();
-        for batch in batches {
-            let grp_col = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("region");
-            let dist_col = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("dist");
-            let sum_col = batch
-                .column(2)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("sum");
-            let cnt_col = batch
-                .column(3)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("cnt");
-            let avg_col = batch
-                .column(4)
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .expect("avg");
-            for row in 0..batch.num_rows() {
-                let avg_bits = avg_col.value(row).to_bits();
-                results.insert(
-                    grp_col.value(row),
-                    (
-                        dist_col.value(row),
-                        sum_col.value(row),
-                        cnt_col.value(row),
-                        avg_bits,
-                    ),
-                );
-            }
-        }
-        assert_eq!(results.len(), 6);
-        assert_eq!(
-            results.get(&5).map(|v| v.0),
-            Some(0),
-            "all-null distinct group 5 must be preserved with count 0"
-        );
-        assert_eq!(
-            results, expected_oracle,
-            "width={width} must match independent oracle"
-        );
-    }
-
-    // Real fused Partial -> Final execution: fuse ONLY the worker-stage
-    // subtree below DataFusion's top-level `AggregateExec(Final)` (just as
-    // distributed workers invoke `fuse_worker_vortex_plans`), then execute
-    // `AggregateExec(Final) -> ... -> FusedDistinctRidersExec(mode=Partial)`
-    // and assert exact parity with `Single` mode.
-    let (ctx_pf, pool_pf) = make_ctx(4);
-    let plan_pf = ctx_pf
-        .sql("SELECT region, COUNT(DISTINCT uid), SUM(val), COUNT(*), AVG(val) FROM t GROUP BY region")
-        .await
-        .expect("pf sql")
-        .create_physical_plan()
-        .await
-        .expect("pf plan");
-    let fused_pf = fuse_partial_worker_stages(plan_pf);
-    assert!(
-        plan_contains_fused_distinct_mode(&fused_pf, AggregateOutputMode::Partial),
-        "worker fusion must fuse Partial AggregateExec into FusedDistinctRidersExec(mode=Partial)"
-    );
-    assert!(
-        !plan_contains_fused_distinct_mode(&fused_pf, AggregateOutputMode::Final)
-            && !plan_contains_fused_distinct_mode(&fused_pf, AggregateOutputMode::Single),
-        "worker fusion must leave DataFusion Final AggregateExec above Partial FusedDistinctRidersExec"
-    );
-    let pf_batches = collect(fused_pf, ctx_pf.task_ctx())
-        .await
-        .expect("execute fused Partial->Final");
-    assert_eq!(pool_pf.reserved(), 0);
-    let mut pf_results = HashMap::new();
-    for batch in pf_batches {
+    let mut results = HashMap::new();
+    for batch in batches {
         let grp_col = batch
             .column(0)
             .as_any()
@@ -656,115 +470,227 @@ async fn plan_admission_and_live_parallel_morsel_scan_width_invariance() {
             .downcast_ref::<Float64Array>()
             .expect("avg");
         for row in 0..batch.num_rows() {
-            let avg_bits = avg_col.value(row).to_bits();
-            pf_results.insert(
+            results.insert(
                 grp_col.value(row),
                 (
                     dist_col.value(row),
                     sum_col.value(row),
                     cnt_col.value(row),
-                    avg_bits,
+                    avg_col.value(row).to_bits(),
                 ),
             );
         }
     }
-    assert_eq!(
-        pf_results, expected_oracle,
-        "fused Partial->Final execution must match independent oracle identically"
-    );
+    results
+}
 
-    // Class C: Q08/Q09 SQL with ORDER BY / LIMIT wrappers, Q11/Q22 fallback
-    // execution parity, and empty-input nested SUM(COUNT(...)) NULL semantics.
-    let (ctx_sql, pool_sql) = make_ctx(4);
-    let run_parity = |sql: &'static str, expect_fused: bool| {
-        let ctx_ref = &ctx_sql;
-        async move {
-            let base_plan = ctx_ref
-                .sql(sql)
-                .await
-                .expect("base sql")
-                .create_physical_plan()
-                .await
-                .expect("base plan");
-            let fused_plan = fuse_vortex_plans(Arc::clone(&base_plan));
-            assert_eq!(
-                plan_contains_fused_distinct(&fused_plan),
-                expect_fused,
-                "unexpected fusion admission for SQL: {sql}\nbase plan:\n{}",
-                datafusion::physical_plan::displayable(base_plan.as_ref()).indent(true)
-            );
-            let expected = collect(base_plan, ctx_ref.task_ctx())
-                .await
-                .expect("collect unfused");
-            let actual = collect(fused_plan, ctx_ref.task_ctx())
-                .await
-                .expect("collect fused");
-            let exp_fmt = arrow::util::pretty::pretty_format_batches(&expected)
-                .expect("format expected")
-                .to_string();
-            let act_fmt = arrow::util::pretty::pretty_format_batches(&actual)
-                .expect("format actual")
-                .to_string();
-            assert_eq!(act_fmt, exp_fmt, "exact ordered output mismatch for: {sql}");
-            actual
+/// Verifies Class A plan admission (positive Q04/Q09/Q11 and negative Q22).
+async fn assert_class_a_distinct_plan_admission(ctx: &datafusion::prelude::SessionContext) {
+    use crate::oracle::fused::planner::fuse_vortex_plans;
+
+    let cases = [
+        ("SELECT COUNT(DISTINCT uid) FROM t", true, "Q04 global"),
+        (
+            "SELECT region, COUNT(DISTINCT uid), SUM(val), COUNT(*), AVG(val) FROM t GROUP BY region",
+            true,
+            "Q09 grouped+riders",
+        ),
+        (
+            "SELECT region, uid, COUNT(DISTINCT phrase) FROM t GROUP BY region, uid",
+            true,
+            "Q11 composite",
+        ),
+        (
+            "SELECT region, COUNT(DISTINCT uid), MIN(phrase) FROM t GROUP BY region",
+            false,
+            "Q22 string MIN",
+        ),
+    ];
+    for (sql, expected, label) in cases {
+        let plan = ctx
+            .sql(sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        assert_eq!(
+            plan_contains_fused_distinct(&fuse_vortex_plans(plan)),
+            expected,
+            "unexpected admission for {label}"
+        );
+    }
+}
+
+/// Verifies Class B width invariance (`W = 1, 2, 4`), live concurrent worker
+/// overlap at `W = 4`, and real fused `Partial -> Final` parity against the
+/// independent oracle.
+async fn assert_class_b_width_invariance_and_partial_final(
+    store: &Arc<dyn object_store::ObjectStore>,
+    session: &VortexSession,
+    schema: &arrow::datatypes::SchemaRef,
+    expected_oracle: &HashMap<i64, (i64, i64, i64, u64)>,
+) {
+    use datafusion::physical_plan::collect;
+
+    use crate::oracle::fused::planner::fuse_vortex_plans;
+
+    let sql =
+        "SELECT region, COUNT(DISTINCT uid), SUM(val), COUNT(*), AVG(val) FROM t GROUP BY region";
+    for width in [1usize, 2, 4] {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+        let ctx = make_vortex_listing_ctx(
+            Arc::clone(store),
+            session,
+            Arc::clone(schema),
+            "memory://dist-exec/",
+            "memory://dist-exec/distinct_exec/",
+            width,
+            Arc::clone(&pool),
+        );
+        let plan = ctx
+            .sql(sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = fuse_vortex_plans(plan);
+        assert!(plan_contains_fused_distinct(&fused));
+        let probe = ParallelScanProbe::with_overlap_barrier(if width == 4 { 2 } else { 0 });
+        let batches = collect(attach_scan_probe(fused, &probe), ctx.task_ctx())
+            .await
+            .expect("execute fused distinct");
+        assert_eq!(pool.reserved(), 0);
+        if width == 4 {
+            assert!(probe.peak_concurrent() >= 2);
         }
-    };
+        let results = extract_region_rider_results(&batches);
+        assert_eq!(results.len(), 6);
+        assert_eq!(results.get(&5).map(|v| v.0), Some(0));
+        assert_eq!(&results, expected_oracle);
+    }
 
-    // Q08 with ORDER BY / LIMIT wrapper (admitted by FusedDistinctRidersExec).
-    let _ = run_parity(
+    let pool_pf: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+    let ctx_pf = make_vortex_listing_ctx(
+        Arc::clone(store),
+        session,
+        Arc::clone(schema),
+        "memory://dist-exec/",
+        "memory://dist-exec/distinct_exec/",
+        4,
+        Arc::clone(&pool_pf),
+    );
+    let plan_pf = ctx_pf
+        .sql(sql)
+        .await
+        .expect("pf sql")
+        .create_physical_plan()
+        .await
+        .expect("pf plan");
+    let fused_pf = fuse_partial_worker_stages(plan_pf);
+    assert!(plan_contains_fused_distinct_mode(
+        &fused_pf,
+        AggregateOutputMode::Partial
+    ));
+    assert!(
+        !plan_contains_fused_distinct_mode(&fused_pf, AggregateOutputMode::Final)
+            && !plan_contains_fused_distinct_mode(&fused_pf, AggregateOutputMode::Single)
+    );
+    let pf_batches = collect(fused_pf, ctx_pf.task_ctx())
+        .await
+        .expect("execute fused Partial->Final");
+    assert_eq!(pool_pf.reserved(), 0);
+    assert_eq!(&extract_region_rider_results(&pf_batches), expected_oracle);
+}
+
+/// Runs one SQL query both unfused and fused, asserting admission status and
+/// exact formatted output parity.
+async fn assert_sql_parity(
+    ctx: &datafusion::prelude::SessionContext,
+    sql: &str,
+    expect_fused: bool,
+) -> Vec<RecordBatch> {
+    use datafusion::physical_plan::collect;
+
+    use crate::oracle::fused::planner::fuse_vortex_plans;
+
+    let base_plan = ctx
+        .sql(sql)
+        .await
+        .expect("base sql")
+        .create_physical_plan()
+        .await
+        .expect("base plan");
+    let fused_plan = fuse_vortex_plans(Arc::clone(&base_plan));
+    assert_eq!(
+        plan_contains_fused_distinct(&fused_plan),
+        expect_fused,
+        "unexpected fusion admission for SQL: {sql}"
+    );
+    let expected = collect(base_plan, ctx.task_ctx())
+        .await
+        .expect("collect unfused");
+    let actual = collect(fused_plan, ctx.task_ctx())
+        .await
+        .expect("collect fused");
+    let exp_fmt = arrow::util::pretty::pretty_format_batches(&expected)
+        .expect("format expected")
+        .to_string();
+    let act_fmt = arrow::util::pretty::pretty_format_batches(&actual)
+        .expect("format actual")
+        .to_string();
+    assert_eq!(act_fmt, exp_fmt, "exact ordered output mismatch for: {sql}");
+    actual
+}
+
+/// Verifies Class C SQL parity (Q08/Q09/Q11/Q22 + empty nested SUM/COUNT).
+async fn assert_class_c_sql_parity(
+    ctx_sql: &datafusion::prelude::SessionContext,
+    pool_sql: &Arc<dyn MemoryPool>,
+) {
+    let _ = assert_sql_parity(
+        ctx_sql,
         "SELECT region, COUNT(DISTINCT uid) AS d FROM t GROUP BY region ORDER BY d DESC, region ASC LIMIT 3",
         true,
     )
     .await;
-
-    // Q09 with ORDER BY / LIMIT wrapper (admitted by FusedDistinctRidersExec).
-    let _ = run_parity(
+    let _ = assert_sql_parity(
+        ctx_sql,
         "SELECT region, SUM(val) AS s, COUNT(*) AS c, AVG(val) AS a, COUNT(DISTINCT uid) AS d FROM t GROUP BY region ORDER BY c DESC, region ASC LIMIT 4",
         true,
     )
     .await;
-
-    // Q11 two-column composite grouped distinct execution parity.
-    let _ = run_parity(
+    let _ = assert_sql_parity(
+        ctx_sql,
         "SELECT region, uid, COUNT(DISTINCT phrase) AS d FROM t GROUP BY region, uid ORDER BY region ASC, uid ASC",
         true,
     )
     .await;
-
-    // Q22 declined shape fallback execution parity.
-    let _ = run_parity(
+    let _ = assert_sql_parity(
+        ctx_sql,
         "SELECT region, COUNT(DISTINCT uid) AS d, MIN(phrase) AS m FROM t GROUP BY region ORDER BY region ASC",
         false,
     )
     .await;
 
-    // Empty-input nested SUM(COUNT(...)) (two-level SingleDistinctToGroupBy
-    // shape: outer COUNT(uid), SUM(count(*)) over inner GROUP BY uid, COUNT(*))
-    // must be admitted by FusedDistinctRidersExec and preserve SQL NULL
-    // (not 0), while direct COUNT(*) still emits 0.
-    let nested_empty = run_parity(
+    let nested_empty = assert_sql_parity(
+        ctx_sql,
         "SELECT COUNT(uid), SUM(\"count(*)\") FROM (SELECT uid, COUNT(*) FROM t WHERE region = 999 GROUP BY uid) sub",
         true,
     )
     .await;
     assert_eq!(nested_empty.len(), 1);
     assert_eq!(nested_empty[0].num_rows(), 1);
-    assert!(
-        !nested_empty[0].column(0).is_null(0),
-        "COUNT(DISTINCT uid) on empty input must be non-null 0"
-    );
-    assert!(
-        nested_empty[0].column(1).is_null(0),
-        "nested SUM(COUNT(*)) on empty input must be SQL NULL, not 0"
-    );
+    assert!(!nested_empty[0].column(0).is_null(0));
+    assert!(nested_empty[0].column(1).is_null(0));
 
-    let direct_empty = run_parity(
+    let direct_empty = assert_sql_parity(
+        ctx_sql,
         "SELECT COUNT(DISTINCT uid), COUNT(*) FROM t WHERE region = 999",
         true,
     )
     .await;
-    assert_eq!(direct_empty.len(), 1);
-    assert_eq!(direct_empty[0].num_rows(), 1);
     assert_eq!(
         direct_empty[0]
             .column(1)
@@ -775,11 +701,23 @@ async fn plan_admission_and_live_parallel_morsel_scan_width_invariance() {
         0
     );
     assert_eq!(pool_sql.reserved(), 0);
+}
 
-    // A small file can seed the full width. Its three rows must still count exactly once.
+/// Verifies a small single file can seed the full worker width while still
+/// counting its three rows exactly once.
+async fn assert_small_single_file_seeds_full_width(
+    session: &VortexSession,
+    schema: &arrow::datatypes::SchemaRef,
+) {
+    use datafusion::physical_plan::collect;
+    use object_store::ObjectStore;
+    use object_store::memory::InMemory;
+
+    use crate::oracle::fused::planner::fuse_vortex_plans;
+
     let single_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let single_batch = RecordBatch::try_new(
-        Arc::clone(&schema),
+        Arc::clone(schema),
         vec![
             Arc::new(Int64Array::from(vec![1_i64, 2, 1])) as ArrayRef,
             Arc::new(Int64Array::from(vec![Some(10_i64), Some(20), Some(10)])) as ArrayRef,
@@ -788,52 +726,23 @@ async fn plan_admission_and_live_parallel_morsel_scan_width_invariance() {
         ],
     )
     .expect("single batch");
-    let arr = session
-        .arrow()
-        .from_arrow_record_batch(single_batch.clone(), &single_batch.schema())
-        .expect("arrow to vortex");
-    let path = ObjPath::from("single_morsel/part-0.vortex");
-    let mut writer = ObjectStoreWrite::new(Arc::clone(&single_store), &path)
-        .await
-        .expect("open writer");
-    session
-        .write_options()
-        .write(&mut writer, arr.to_array_stream())
-        .await
-        .expect("write vortex");
-    vortex::io::VortexWrite::shutdown(&mut writer)
-        .await
-        .expect("shutdown");
-
+    write_vortex_batch_to_store(
+        &single_store,
+        session,
+        "single_morsel/part-0.vortex",
+        &single_batch,
+    )
+    .await;
     let single_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
-    let single_rt = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(&single_pool))
-        .build_arc()
-        .expect("rt");
-    single_rt.register_object_store(
-        &Url::parse("memory://single-morsel/").expect("url"),
-        Arc::clone(&single_store),
+    let single_ctx = make_vortex_listing_ctx(
+        single_store,
+        session,
+        Arc::clone(schema),
+        "memory://single-morsel/",
+        "memory://single-morsel/single_morsel/",
+        4,
+        Arc::clone(&single_pool),
     );
-    let single_ctx = SessionContext::new_with_config_rt(
-        SessionConfig::new().with_target_partitions(4),
-        single_rt,
-    );
-    let single_table = Arc::new(
-        ListingTable::try_new(
-            ListingTableConfig::new(
-                ListingTableUrl::parse("memory://single-morsel/single_morsel/").expect("url"),
-            )
-            .with_listing_options(
-                ListingOptions::new(Arc::new(VortexFormat::new(session)))
-                    .with_file_extension(".vortex"),
-            )
-            .with_schema(schema),
-        )
-        .expect("table"),
-    );
-    single_ctx
-        .register_table("t", single_table)
-        .expect("register");
     let single_plan = single_ctx
         .sql("SELECT COUNT(DISTINCT uid) FROM t")
         .await
@@ -841,12 +750,13 @@ async fn plan_admission_and_live_parallel_morsel_scan_width_invariance() {
         .create_physical_plan()
         .await
         .expect("plan");
-    let single_fused = fuse_vortex_plans(single_plan);
     let single_probe = ParallelScanProbe::with_overlap_barrier(0);
-    let single_probed = attach_scan_probe(single_fused, &single_probe);
-    let result = collect(single_probed, single_ctx.task_ctx())
-        .await
-        .expect("single file");
+    let result = collect(
+        attach_scan_probe(fuse_vortex_plans(single_plan), &single_probe),
+        single_ctx.task_ctx(),
+    )
+    .await
+    .expect("single file");
     assert_eq!(single_probe.workers_spawned(), 4);
     assert_eq!(
         result[0]
@@ -859,6 +769,52 @@ async fn plan_admission_and_live_parallel_morsel_scan_width_invariance() {
     );
     drop(result);
     assert_eq!(single_pool.reserved(), 0);
+}
+
+/// invariance across `W = 1, 2, 4`, and real fused `Partial -> Final`
+/// execution parity with `Single` mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plan_admission_and_live_parallel_morsel_scan_width_invariance() {
+    use object_store::ObjectStore;
+    use object_store::memory::InMemory;
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("region", DataType::Int64, false),
+        Field::new("uid", DataType::Int64, true),
+        Field::new("val", DataType::Int64, false),
+        Field::new("phrase", DataType::Utf8, true),
+    ]));
+    let expected_oracle = write_width_invariance_fixture(&store, &session, &schema).await;
+
+    let pool_a: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+    let ctx_a = make_vortex_listing_ctx(
+        Arc::clone(&store),
+        &session,
+        Arc::clone(&schema),
+        "memory://dist-exec/",
+        "memory://dist-exec/distinct_exec/",
+        4,
+        pool_a,
+    );
+    assert_class_a_distinct_plan_admission(&ctx_a).await;
+    assert_class_b_width_invariance_and_partial_final(&store, &session, &schema, &expected_oracle)
+        .await;
+
+    let pool_sql: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+    let ctx_sql = make_vortex_listing_ctx(
+        Arc::clone(&store),
+        &session,
+        Arc::clone(&schema),
+        "memory://dist-exec/",
+        "memory://dist-exec/distinct_exec/",
+        4,
+        Arc::clone(&pool_sql),
+    );
+    assert_class_c_sql_parity(&ctx_sql, &pool_sql).await;
+    assert_small_single_file_seeds_full_width(&session, &schema).await;
 }
 
 /// Finds the first [`FusedDistinctRidersExec`] node in `plan`.
@@ -880,22 +836,54 @@ fn find_fused_distinct(
 /// `top_k`, `spec`) emits `output_rows == limit` in exact ordering and
 /// tie-break order over real Vortex files (covering specialized primitive
 /// `Int32`/`Int64` keys, `COUNT(*)`/`SUM`/`AVG` riders, and `OFFSET`).
+/// Writes the 4-part Int32-grouped Top-K fixture covering 200 groups.
+async fn write_topk_int32_fixture(
+    store: &Arc<dyn object_store::ObjectStore>,
+    session: &VortexSession,
+    schema: &arrow::datatypes::SchemaRef,
+) {
+    use arrow::array::Int32Array;
+
+    for file_idx in 0..4usize {
+        let mut grps = Vec::new();
+        let mut uids = Vec::new();
+        let mut vals = Vec::new();
+        for g in (file_idx * 50)..((file_idx + 1) * 50) {
+            let uniq = (g % 13) + 1;
+            for u in 0..uniq {
+                grps.push(i32::try_from(g).expect("fits"));
+                uids.push(i64::try_from(u).expect("fits"));
+                vals.push(i64::try_from((g % 5) + 1).expect("fits"));
+            }
+            grps.push(i32::try_from(g).expect("fits"));
+            uids.push(0);
+            vals.push(10);
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(Int32Array::from(grps)) as ArrayRef,
+                Arc::new(Int64Array::from(uids)) as ArrayRef,
+                Arc::new(Int64Array::from(vals)) as ArrayRef,
+            ],
+        )
+        .expect("batch");
+        write_vortex_batch_to_store(
+            store,
+            session,
+            &format!("topk/part-{file_idx}.vortex"),
+            &batch,
+        )
+        .await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fused_distinct_riders_exec_with_top_k_emits_exact_limit_and_preserves_order() {
     use arrow::array::Int32Array;
-    use datafusion::datasource::listing::{
-        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
-    };
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::physical_plan::{ExecutionPlan, collect};
-    use datafusion::prelude::{SessionConfig, SessionContext};
     use object_store::ObjectStore;
     use object_store::memory::InMemory;
-    use object_store::path::Path as ObjPath;
-    use url::Url;
-    use vortex::arrow::ArrowSessionExt as _;
-    use vortex::io::object_store::ObjectStoreWrite;
-    use vortex_datafusion::VortexFormat;
 
     use crate::oracle::fused::merge::{DistinctTopKOrderBy, DistinctTopKSpec};
     use crate::oracle::fused::planner::fuse_vortex_plans;
@@ -909,80 +897,21 @@ async fn fused_distinct_riders_exec_with_top_k_emits_exact_limit_and_preserves_o
         Field::new("uid", DataType::Int64, false),
         Field::new("val", DataType::Int64, false),
     ]));
+    write_topk_int32_fixture(&store, &session, &schema).await;
 
-    // Write 4 Vortex files covering 200 primitive Int32 groups with known
-    // distinct counts and rider sums.
-    for file_idx in 0..4usize {
-        let mut grps = Vec::new();
-        let mut uids = Vec::new();
-        let mut vals = Vec::new();
-        for g in (file_idx * 50)..((file_idx + 1) * 50) {
-            let uniq = (g % 13) + 1;
-            for u in 0..uniq {
-                grps.push(i32::try_from(g).expect("fits"));
-                uids.push(i64::try_from(u).expect("fits"));
-                vals.push(i64::try_from((g % 5) + 1).expect("fits"));
-            }
-            // Duplicate distinct pair to verify rider multiplicity.
-            grps.push(i32::try_from(g).expect("fits"));
-            uids.push(0);
-            vals.push(10);
-        }
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int32Array::from(grps)) as ArrayRef,
-                Arc::new(Int64Array::from(uids)) as ArrayRef,
-                Arc::new(Int64Array::from(vals)) as ArrayRef,
-            ],
-        )
-        .expect("batch");
-        let arr = session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &batch.schema())
-            .expect("arrow to vortex");
-        let path = ObjPath::from(format!("topk/part-{file_idx}.vortex"));
-        let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
-            .await
-            .expect("writer");
-        session
-            .write_options()
-            .write(&mut writer, arr.to_array_stream())
-            .await
-            .expect("write");
-        vortex::io::VortexWrite::shutdown(&mut writer)
-            .await
-            .expect("shutdown");
-    }
-
-    let inner_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-    let tracker = Arc::new(PeakTrackingPool::new(inner_pool));
+    let tracker = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        64 * 1024 * 1024,
+    ))));
     let pool: Arc<dyn MemoryPool> = tracker.clone();
-    let rt = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(&pool))
-        .build_arc()
-        .expect("rt");
-    rt.register_object_store(
-        &Url::parse("memory://topk-exec/").expect("url"),
-        Arc::clone(&store),
+    let ctx = make_vortex_listing_ctx(
+        store,
+        &session,
+        schema,
+        "memory://topk-exec/",
+        "memory://topk-exec/topk/",
+        4,
+        Arc::clone(&pool),
     );
-    let ctx =
-        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(4), rt);
-    let table = Arc::new(
-        ListingTable::try_new(
-            ListingTableConfig::new(
-                ListingTableUrl::parse("memory://topk-exec/topk/").expect("url"),
-            )
-            .with_listing_options(
-                ListingOptions::new(Arc::new(VortexFormat::new(session)))
-                    .with_file_extension(".vortex"),
-            )
-            .with_schema(schema),
-        )
-        .expect("table"),
-    );
-    ctx.register_table("t", table).expect("register");
-
     let plan = ctx
         .sql("SELECT grp, COUNT(DISTINCT uid) AS d, SUM(val) AS s, COUNT(*) AS c, AVG(val) AS a FROM t GROUP BY grp")
         .await
@@ -1010,11 +939,8 @@ async fn fused_distinct_riders_exec_with_top_k_emits_exact_limit_and_preserves_o
     let batches = collect(exec_with_tk, ctx.task_ctx())
         .await
         .expect("execute with top_k");
-    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-    assert_eq!(total_rows, 5, "fused Top-K must emit exactly limit=5 rows");
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
 
-    // Groups with max distinct count (13) are g = 12, 25, 38, 51, 64, 77, 90, ...
-    // With OFFSET 2, LIMIT 5 and grp ASC tie-break, winners are 38, 51, 64, 77, 90.
     let batch = &batches[0];
     let g_col = batch
         .column(0)
@@ -1041,127 +967,60 @@ async fn fused_distinct_riders_exec_with_top_k_emits_exact_limit_and_preserves_o
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Proves live in-flight cancellation (while `>= 2` workers are actively
-/// overlapping inside [`ControlledObjectStore`] holding live reservations)
-/// and live boundary OOM under fused Top-K both settle `current_active == 0`
-/// and `pool.reserved() == 0`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fused_distinct_riders_exec_top_k_live_oom_and_in_flight_cancel_settle_to_zero() {
-    use datafusion::datasource::listing::{
-        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
-    };
-    use datafusion::error::DataFusionError;
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::physical_plan::{ExecutionPlan, collect};
-    use datafusion::prelude::{SessionConfig, SessionContext};
-    use object_store::ObjectStore;
-    use object_store::memory::InMemory;
-    use object_store::path::Path as ObjPath;
-    use tokio::sync::{Notify, watch};
-    use url::Url;
-    use vortex::arrow::ArrowSessionExt as _;
-    use vortex::io::object_store::ObjectStoreWrite;
-    use vortex_datafusion::VortexFormat;
-
-    use crate::oracle::fused::merge::{DistinctTopKOrderBy, DistinctTopKSpec};
+/// Plans a fused Top-K [`FusedDistinctRidersExec`] over `raw_store` at `url_root`.
+async fn plan_topk_exec_over_store(
+    raw_store: &Arc<dyn object_store::ObjectStore>,
+    session: &VortexSession,
+    schema: &arrow::datatypes::SchemaRef,
+    url_root: &str,
+    width: usize,
+    tk: crate::oracle::fused::merge::DistinctTopKSpec,
+) -> FusedDistinctRidersExec {
     use crate::oracle::fused::planner::fuse_vortex_plans;
-    use crate::oracle::fused::test_support::{ControlledObjectStore, PeakTrackingPool};
 
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-    let raw_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("grp", DataType::Utf8, false),
-        Field::new("uid", DataType::Int64, false),
-        Field::new("val", DataType::Int64, false),
-    ]));
-
-    for file_idx in 0..4usize {
-        let mut grps = Vec::new();
-        let mut uids = Vec::new();
-        let mut vals = Vec::new();
-        for i in 0..500usize {
-            grps.push(format!("g-{:04}", (file_idx * 100) + (i % 100)));
-            uids.push(i64::try_from(i).expect("fits"));
-            vals.push(i64::try_from(i % 17).expect("fits"));
-        }
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(StringArray::from(grps)) as ArrayRef,
-                Arc::new(Int64Array::from(uids)) as ArrayRef,
-                Arc::new(Int64Array::from(vals)) as ArrayRef,
-            ],
-        )
-        .expect("batch");
-        let arr = session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &batch.schema())
-            .expect("arrow to vortex");
-        let path = ObjPath::from(format!("live_cancel/part-{file_idx}.vortex"));
-        let mut writer = ObjectStoreWrite::new(Arc::clone(&raw_store), &path)
-            .await
-            .expect("writer");
-        session
-            .write_options()
-            .write(&mut writer, arr.to_array_stream())
-            .await
-            .expect("write");
-        vortex::io::VortexWrite::shutdown(&mut writer)
-            .await
-            .expect("shutdown");
-    }
-
-    let tk = DistinctTopKSpec {
-        limit: 10,
-        offset: 0,
-        order_by: DistinctTopKOrderBy::DistinctCount(0),
-        descending: true,
-        nulls_first: false,
-        key_tie_break: Some((false, false)),
-    };
-
-    // Plan against raw_store first so footer reads during planning never
-    // trip ControlledObjectStore's execution-time barrier or park gate.
-    let plan_rt = RuntimeEnvBuilder::new().build_arc().expect("plan rt");
-    plan_rt.register_object_store(
-        &Url::parse("memory://live-cancel/").expect("url"),
-        Arc::clone(&raw_store),
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let ctx = make_vortex_listing_ctx(
+        Arc::clone(raw_store),
+        session,
+        Arc::clone(schema),
+        url_root,
+        &format!("{url_root}live_cancel/"),
+        width,
+        pool,
     );
-    let plan_ctx =
-        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(4), plan_rt);
-    let table_plan = Arc::new(
-        ListingTable::try_new(
-            ListingTableConfig::new(
-                ListingTableUrl::parse("memory://live-cancel/live_cancel/").expect("url"),
-            )
-            .with_listing_options(
-                ListingOptions::new(Arc::new(VortexFormat::new(session.clone())))
-                    .with_file_extension(".vortex"),
-            )
-            .with_schema(Arc::clone(&schema)),
-        )
-        .expect("table"),
-    );
-    plan_ctx.register_table("t", table_plan).expect("register");
-    let plan_cancel = plan_ctx
+    let plan = ctx
         .sql("SELECT grp, COUNT(DISTINCT uid), SUM(val) FROM t GROUP BY grp")
         .await
         .expect("sql")
         .create_physical_plan()
         .await
         .expect("plan");
-    let fused_cancel = fuse_vortex_plans(plan_cancel);
-    let exec_cancel = find_fused_distinct(&fused_cancel)
+    let fused = fuse_vortex_plans(plan);
+    find_fused_distinct(&fused)
         .expect("FusedDistinctRidersExec")
-        .with_top_k_cloned(Some(tk));
-    let exec_cancel_arc: Arc<dyn ExecutionPlan> = Arc::new(exec_cancel);
+        .with_top_k_cloned(Some(tk))
+}
 
-    // --- Part 1: Live in-flight cancellation while >= 2 workers are parked inside I/O ---
+/// Asserts that aborting an in-flight fused Top-K execution while `>= 2`
+/// workers are parked inside `ControlledObjectStore` drains active reads and
+/// settles `pool.reserved() == 0` without releasing the park gate.
+async fn assert_topk_in_flight_cancel_settles(
+    raw_store: &Arc<dyn object_store::ObjectStore>,
+    exec_cancel_arc: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+) {
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::physical_plan::collect;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use object_store::ObjectStore;
+    use tokio::sync::{Notify, watch};
+    use url::Url;
+
+    use crate::oracle::fused::test_support::ControlledObjectStore;
+
     let park_ready = Arc::new(Notify::new());
     let (park_tx, park_rx) = watch::channel(false);
     let controlled = Arc::new(
-        ControlledObjectStore::with_overlap_barrier(Arc::clone(&raw_store), 2).with_park_gate(
+        ControlledObjectStore::with_overlap_barrier(Arc::clone(raw_store), 2).with_park_gate(
             2,
             Arc::clone(&park_ready),
             park_rx,
@@ -1186,86 +1045,40 @@ async fn fused_distinct_riders_exec_top_k_live_oom_and_in_flight_cancel_settle_t
     tokio::time::timeout(std::time::Duration::from_secs(5), park_ready.notified())
         .await
         .expect("at least 2 workers must overlap and park inside ControlledObjectStore");
-    assert!(
-        controlled.peak_active() >= 2,
-        "expected >= 2 overlapping workers, got {}",
-        controlled.peak_active()
-    );
-    assert!(
-        cancel_pool.reserved() > 0,
-        "parked workers must hold live reservations before cancellation"
-    );
+    assert!(controlled.peak_active() >= 2);
+    assert!(cancel_pool.reserved() > 0);
 
-    // Abort the running query task (simulating in-flight stream drop)
-    // WITHOUT releasing `park_tx` or cancelling any external parent token:
-    // inner workers must unwind and release all reservations solely from
-    // future drop while the parked object-store I/O gate stays closed.
     handle.abort();
     let _ = handle.await;
 
-    // Wait briefly for aborted worker Drop impls to finish unwinding while
-    // `park_tx` remains alive and closed.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     while (controlled.current_active() > 0 || cancel_pool.reserved() > 0)
         && tokio::time::Instant::now() < deadline
     {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    assert_eq!(
-        controlled.current_active(),
-        0,
-        "in-flight active drop must drain all parked store reads to 0 without releasing park_tx"
-    );
-    assert_eq!(
-        cancel_pool.reserved(),
-        0,
-        "in-flight active drop must settle memory pool to 0 without releasing park_tx"
-    );
+    assert_eq!(controlled.current_active(), 0);
+    assert_eq!(cancel_pool.reserved(), 0);
     drop(park_tx);
+}
 
-    // --- Part 2: Live boundary OOM under fused Top-K with proven concurrent overlap ---
-    let baseline_inner: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-    let baseline_tracker = Arc::new(PeakTrackingPool::new(baseline_inner));
-    let baseline_pool: Arc<dyn MemoryPool> = baseline_tracker.clone();
+/// Asserts that live boundary OOM under fused Top-K occurs after `>= 2`
+/// workers overlap in I/O and settles active reads and memory reservations to 0.
+async fn assert_topk_live_boundary_oom_settles(
+    raw_store: &Arc<dyn object_store::ObjectStore>,
+    oom_exec_template: &FusedDistinctRidersExec,
+    tk: crate::oracle::fused::merge::DistinctTopKSpec,
+) {
+    use datafusion::error::DataFusionError;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::physical_plan::{ExecutionPlan, collect};
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use object_store::ObjectStore;
+    use url::Url;
 
-    let oom_plan_rt = RuntimeEnvBuilder::new().build_arc().expect("oom plan rt");
-    oom_plan_rt.register_object_store(
-        &Url::parse("memory://live-oom/").expect("url"),
-        Arc::clone(&raw_store),
-    );
-    let oom_plan_ctx = SessionContext::new_with_config_rt(
-        SessionConfig::new().with_target_partitions(2),
-        oom_plan_rt,
-    );
-    let oom_table = Arc::new(
-        ListingTable::try_new(
-            ListingTableConfig::new(
-                ListingTableUrl::parse("memory://live-oom/live_cancel/").expect("url"),
-            )
-            .with_listing_options(
-                ListingOptions::new(Arc::new(VortexFormat::new(session)))
-                    .with_file_extension(".vortex"),
-            )
-            .with_schema(schema),
-        )
-        .expect("table"),
-    );
-    oom_plan_ctx
-        .register_table("t", oom_table)
-        .expect("register");
-    let oom_plan = oom_plan_ctx
-        .sql("SELECT grp, COUNT(DISTINCT uid), SUM(val) FROM t GROUP BY grp")
-        .await
-        .expect("sql")
-        .create_physical_plan()
-        .await
-        .expect("plan");
-    let oom_fused = fuse_vortex_plans(oom_plan);
-    let oom_exec_template = find_fused_distinct(&oom_fused)
-        .expect("FusedDistinctRidersExec")
-        .with_top_k_cloned(Some(tk));
+    use crate::oracle::fused::test_support::{ControlledObjectStore, PeakTrackingPool};
 
-    let run_topk_with_store_and_pool = |store: Arc<dyn ObjectStore>, pool: Arc<dyn MemoryPool>| {
+    let run_topk = |store: Arc<dyn ObjectStore>, pool: Arc<dyn MemoryPool>| {
         let exec: Arc<dyn ExecutionPlan> = Arc::new(oom_exec_template.with_top_k_cloned(Some(tk)));
         async move {
             let rt = RuntimeEnvBuilder::new()
@@ -1281,82 +1094,123 @@ async fn fused_distinct_riders_exec_top_k_live_oom_and_in_flight_cancel_settle_t
         }
     };
 
-    let ok_batches =
-        run_topk_with_store_and_pool(Arc::clone(&raw_store), Arc::clone(&baseline_pool))
-            .await
-            .expect("baseline top-k run");
+    let baseline_tracker = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        64 * 1024 * 1024,
+    ))));
+    let baseline_pool: Arc<dyn MemoryPool> = baseline_tracker.clone();
+    let ok_batches = run_topk(Arc::clone(raw_store), Arc::clone(&baseline_pool))
+        .await
+        .expect("baseline top-k run");
     assert_eq!(ok_batches[0].num_rows(), 10);
     assert_eq!(baseline_pool.reserved(), 0);
     let peak = baseline_tracker.peak_reserved();
-    assert!(
-        peak > 1024,
-        "expected non-trivial peak reservation, got {peak}"
-    );
+    assert!(peak > 1024);
 
-    // Wire ControlledObjectStore(overlap_barrier = 2) with a boundary pool
-    // (`peak * 3 / 4`) sized so both workers pass initial scratch admission
-    // and genuinely overlap inside I/O before hitting live ResourcesExhausted
-    // on dynamic growth / merge.
     let oom_controlled = Arc::new(ControlledObjectStore::with_overlap_barrier(
-        Arc::clone(&raw_store),
+        Arc::clone(raw_store),
         2,
     ));
-    let tight_inner: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new((peak * 3) / 4));
-    let oom_tracker = Arc::new(PeakTrackingPool::new(tight_inner));
+    let oom_tracker = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        (peak * 3) / 4,
+    ))));
     let tight_pool: Arc<dyn MemoryPool> = oom_tracker.clone();
-    let err = run_topk_with_store_and_pool(
+    let err = run_topk(
         Arc::clone(&oom_controlled) as Arc<dyn ObjectStore>,
         Arc::clone(&tight_pool),
     )
     .await
     .expect_err("tight pool must trigger ResourcesExhausted");
-    assert!(
-        matches!(err, DataFusionError::ResourcesExhausted(_)),
-        "expected ResourcesExhausted, got {err:?}"
-    );
-    assert!(
-        oom_controlled.peak_active() >= 2,
-        "live OOM must occur after >= 2 workers genuinely overlapped in I/O (got {})",
-        oom_controlled.peak_active()
-    );
-    assert!(
-        oom_tracker.peak_reserved() > 0,
-        "workers must have held live reservations before OOM"
-    );
-    assert_eq!(
-        oom_controlled.current_active(),
-        0,
-        "live OOM must drain all active store reads to 0"
-    );
-    assert_eq!(
-        tight_pool.reserved(),
-        0,
-        "live OOM must settle all reservations to 0"
-    );
+    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+    assert!(oom_controlled.peak_active() >= 2);
+    assert!(oom_tracker.peak_reserved() > 0);
+    assert_eq!(oom_controlled.current_active(), 0);
+    assert_eq!(tight_pool.reserved(), 0);
 }
 
-/// Proves:
-/// 1. [`TileColsScratch`] performs ZERO per-tile `Vec<Option<TileColumn>>`
-///    heap allocations across a multi-tile span (`reallocs() == 0` and
-///    identical backing pointer/capacity across all 1,024-row tiles).
-/// 2. Compressed [`vortex::encodings::fastlanes::BitPacked`] preparation
-///    pre-admits `prepared_aux_bytes` BEFORE `PreparedPrimitive::try_new`
-///    allocates, failing cleanly with `ResourcesExhausted` at a tight
-///    preparation boundary and settling `pool.reserved() == 0`.
-/// 3. High-water scratch reservation stays monotonically non-decreasing
-///    across repeated spans (zero per-span shrink+regrow thrash).
-#[test]
-fn zero_per_tile_alloc_and_compressed_preparation_boundary_oom() {
-    use datafusion::error::DataFusionError;
+/// Proves live in-flight cancellation (while `>= 2` workers are actively
+/// overlapping inside [`ControlledObjectStore`] holding live reservations)
+/// and live boundary OOM under fused Top-K both settle `current_active == 0`
+/// and `pool.reserved() == 0`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_distinct_riders_exec_top_k_live_oom_and_in_flight_cancel_settle_to_zero() {
+    use datafusion::physical_plan::ExecutionPlan;
+    use object_store::ObjectStore;
+    use object_store::memory::InMemory;
+
+    use crate::oracle::fused::merge::{DistinctTopKOrderBy, DistinctTopKSpec};
+
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let raw_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("grp", DataType::Utf8, false),
+        Field::new("uid", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    for file_idx in 0..4usize {
+        let mut grps = Vec::new();
+        let mut uids = Vec::new();
+        let mut vals = Vec::new();
+        for i in 0..500usize {
+            grps.push(format!("g-{:04}", (file_idx * 100) + (i % 100)));
+            uids.push(i64::try_from(i).expect("fits"));
+            vals.push(i64::try_from(i % 17).expect("fits"));
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(grps)) as ArrayRef,
+                Arc::new(Int64Array::from(uids)) as ArrayRef,
+                Arc::new(Int64Array::from(vals)) as ArrayRef,
+            ],
+        )
+        .expect("batch");
+        write_vortex_batch_to_store(
+            &raw_store,
+            &session,
+            &format!("live_cancel/part-{file_idx}.vortex"),
+            &batch,
+        )
+        .await;
+    }
+
+    let tk = DistinctTopKSpec {
+        limit: 10,
+        offset: 0,
+        order_by: DistinctTopKOrderBy::DistinctCount(0),
+        descending: true,
+        nulls_first: false,
+        key_tie_break: Some((false, false)),
+    };
+    let exec_cancel_arc: Arc<dyn ExecutionPlan> = Arc::new(
+        plan_topk_exec_over_store(
+            &raw_store,
+            &session,
+            &schema,
+            "memory://live-cancel/",
+            4,
+            tk,
+        )
+        .await,
+    );
+    assert_topk_in_flight_cancel_settles(&raw_store, exec_cancel_arc).await;
+
+    let oom_exec_template =
+        plan_topk_exec_over_store(&raw_store, &session, &schema, "memory://live-oom/", 2, tk).await;
+    assert_topk_live_boundary_oom_settles(&raw_store, &oom_exec_template, tk).await;
+}
+
+/// Builds a 65,536-row BitPacked `(grp, uid)` Vortex struct array with mixed
+/// ancestor validity for zero-per-tile-alloc and preparation-OOM testing.
+fn build_bitpacked_64k_fixture(
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> (
+    vortex::array::ArrayRef,
+    arrow::datatypes::SchemaRef,
+    FusedDistinctSpec,
+) {
     use vortex::encodings::fastlanes::bitpack_compress::bitpack_encode;
 
-    use crate::oracle::fused::test_support::PeakTrackingPool;
-
-    let vx_session = VortexSession::empty();
-    let mut ctx = vx_session.create_execution_ctx();
-
-    // 65,536 rows = 64 tiles of 1,024 rows, BitPacked compressed with mixed
-    // ancestor validity so `prepared_aux_bytes` is non-trivial (~25 KiB+).
     let n = 65_536usize;
     let grp_vals: Vec<i32> = (0..n)
         .map(|i| i32::try_from(i % 8).expect("fits"))
@@ -1366,15 +1220,13 @@ fn zero_per_tile_alloc_and_compressed_preparation_boundary_oom() {
         .collect();
     let grp_prim = PrimitiveArray::new(Buffer::from_iter(grp_vals), Validity::NonNullable);
     let uid_prim = PrimitiveArray::new(Buffer::from_iter(uid_vals), Validity::NonNullable);
-    let grp_bp = bitpack_encode(&grp_prim, 4, None, &mut ctx)
+    let grp_bp = bitpack_encode(&grp_prim, 4, None, ctx)
         .expect("bitpack grp")
         .into_array();
-    let uid_bp = bitpack_encode(&uid_prim, 6, None, &mut ctx)
+    let uid_bp = bitpack_encode(&uid_prim, 6, None, ctx)
         .expect("bitpack uid")
         .into_array();
-
-    let struct_valid: Vec<bool> = (0..n).map(|i| i % 16 != 0).collect();
-    let struct_validity = Validity::from_iter(struct_valid);
+    let struct_validity = Validity::from_iter((0..n).map(|i| i % 16 != 0));
     let struct_arr = VortexStructArray::try_new(
         FieldNames::from(["grp", "uid"]),
         vec![grp_bp, uid_bp],
@@ -1383,7 +1235,6 @@ fn zero_per_tile_alloc_and_compressed_preparation_boundary_oom() {
     )
     .expect("vortex struct")
     .into_array();
-
     let raw_schema = Arc::new(Schema::new(vec![
         Field::new("grp", DataType::Int32, true),
         Field::new("uid", DataType::Int64, true),
@@ -1401,10 +1252,87 @@ fn zero_per_tile_alloc_and_compressed_preparation_boundary_oom() {
         }],
         output_mode: AggregateOutputMode::Single,
     };
+    (struct_arr, raw_schema, spec)
+}
+
+/// Asserts Part 2 of compressed-preparation testing: a tight pool between
+/// `initial_scratch` and `high_water_after_span1` refuses with
+/// `ResourcesExhausted` strictly before `PreparedPrimitive::try_new` allocates.
+fn assert_compressed_prep_boundary_oom(
+    struct_arr: vortex::array::ArrayRef,
+    raw_schema: &arrow::datatypes::SchemaRef,
+    spec: FusedDistinctSpec,
+    needed_cols: &[usize],
+    initial_scratch: usize,
+    high_water_after_span1: usize,
+    ctx: &mut vortex::array::ExecutionCtx,
+) {
+    use datafusion::error::DataFusionError;
+
+    let tight_limit = initial_scratch + 64;
+    assert!(tight_limit < high_water_after_span1);
+    let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_limit));
+    let mut tight_scratch_res = FusedReservation::new("test_tight_prep", &tight_pool);
+    tight_scratch_res
+        .sync_exact(initial_scratch)
+        .expect("initial scratch fits in tight pool");
+    let mut tight_col_scratches: Vec<ColTileScratch> = needed_cols
+        .iter()
+        .map(|_| ColTileScratch::default())
+        .collect();
+    let mut tight_tile_cols = TileColsScratch::with_capacity(raw_schema.fields().len());
+    let mut tight_agg = FusedDistinctAggregator::new(spec, Arc::clone(&tight_pool), None);
+
+    super::reset_prepared_entries();
+    let err = {
+        let mut driver = DistinctBatchDriver {
+            col_scratches: &mut tight_col_scratches,
+            tile_cols: &mut tight_tile_cols,
+            scratch_res: &mut tight_scratch_res,
+            aggregator: &mut tight_agg,
+            ctx,
+            cancel: None,
+        };
+        consume_distinct_scan_batch(
+            &mut driver,
+            VortexScanBatch::Vortex(struct_arr),
+            raw_schema,
+            needed_cols,
+        )
+    }
+    .expect_err("compressed preparation exceeding tight pool must return ResourcesExhausted");
+    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+    assert_eq!(super::prepared_entries(), 0);
+    assert_eq!(tight_tile_cols.reuses(), 0);
+    drop((
+        tight_agg,
+        tight_tile_cols,
+        tight_col_scratches,
+        tight_scratch_res,
+    ));
+    assert_eq!(tight_pool.reserved(), 0);
+}
+
+/// Proves:
+/// 1. [`TileColsScratch`] performs ZERO per-tile `Vec<Option<TileColumn>>`
+///    heap allocations across a multi-tile span (`reallocs() == 0` and
+///    identical backing pointer/capacity across all 1,024-row tiles).
+/// 2. Compressed [`vortex::encodings::fastlanes::BitPacked`] preparation
+///    pre-admits `prepared_aux_bytes` BEFORE `PreparedPrimitive::try_new`
+///    allocates, failing cleanly with `ResourcesExhausted` at a tight
+///    preparation boundary and settling `pool.reserved() == 0`.
+/// 3. High-water scratch reservation stays monotonically non-decreasing
+///    across repeated spans (zero per-span shrink+regrow thrash).
+#[test]
+fn zero_per_tile_alloc_and_compressed_preparation_boundary_oom() {
+    use crate::oracle::fused::test_support::PeakTrackingPool;
+
+    let vx_session = VortexSession::empty();
+    let mut ctx = vx_session.create_execution_ctx();
+    let (struct_arr, raw_schema, spec) = build_bitpacked_64k_fixture(&mut ctx);
     let needed_cols = collect_needed_columns(&spec);
     let initial_scratch = estimate_tile_scratch_bytes(&needed_cols, &raw_schema);
 
-    // --- Part 1: Zero per-tile Vec<Option<TileColumn>> allocation + high-water ---
     let tracker = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
         32 * 1024 * 1024,
     ))));
@@ -1423,124 +1351,66 @@ fn zero_per_tile_alloc_and_compressed_preparation_boundary_oom() {
 
     let mut agg = FusedDistinctAggregator::new(spec.clone(), Arc::clone(&pool), None);
     super::reset_prepared_entries();
-    consume_distinct_scan_batch(
-        VortexScanBatch::Vortex(struct_arr.clone()),
-        &raw_schema,
-        &needed_cols,
-        &mut col_scratches,
-        &mut tile_cols,
-        &mut scratch_res,
-        &mut agg,
-        &mut ctx,
-        None,
-    )
-    .expect("consume compressed span 1");
-    assert!(
-        super::prepared_entries() > 0,
-        "Part 1 must enter PreparedPrimitive::try_new so prepared_entries counter is non-vacuous"
-    );
-
-    assert_eq!(tile_cols.reuses(), 64, "must serve all 64 1,024-row tiles");
-    assert_eq!(
-        tile_cols.reallocs(),
-        0,
-        "tile_cols must perform ZERO per-tile heap reallocations"
-    );
+    {
+        let mut driver = DistinctBatchDriver {
+            col_scratches: &mut col_scratches,
+            tile_cols: &mut tile_cols,
+            scratch_res: &mut scratch_res,
+            aggregator: &mut agg,
+            ctx: &mut ctx,
+            cancel: None,
+        };
+        consume_distinct_scan_batch(
+            &mut driver,
+            VortexScanBatch::Vortex(struct_arr.clone()),
+            &raw_schema,
+            &needed_cols,
+        )
+        .expect("consume compressed span 1");
+    }
+    assert!(super::prepared_entries() > 0);
+    assert_eq!(tile_cols.reuses(), 64);
+    assert_eq!(tile_cols.reallocs(), 0);
     assert_eq!(tile_cols.as_ptr(), ptr_before);
     assert_eq!(tile_cols.capacity(), cap_before);
 
-    // High-water reservation must exceed `initial_scratch` because
-    // `prepared_aux_bytes` was pre-admitted for the compressed BitPacked spans,
-    // and must NOT shrink after span 1 completes.
     let high_water_after_span1 = scratch_res.reserved();
-    assert!(
-        high_water_after_span1 > initial_scratch,
-        "compressed preparation must pre-admit prepared_aux_bytes above initial_scratch ({high_water_after_span1} <= {initial_scratch})"
-    );
+    assert!(high_water_after_span1 > initial_scratch);
 
-    // Consuming a second identical span must preserve high-water without shrink+regrow.
-    consume_distinct_scan_batch(
-        VortexScanBatch::Vortex(struct_arr.clone()),
-        &raw_schema,
-        &needed_cols,
-        &mut col_scratches,
-        &mut tile_cols,
-        &mut scratch_res,
-        &mut agg,
-        &mut ctx,
-        None,
-    )
-    .expect("consume compressed span 2");
+    {
+        let mut driver = DistinctBatchDriver {
+            col_scratches: &mut col_scratches,
+            tile_cols: &mut tile_cols,
+            scratch_res: &mut scratch_res,
+            aggregator: &mut agg,
+            ctx: &mut ctx,
+            cancel: None,
+        };
+        consume_distinct_scan_batch(
+            &mut driver,
+            VortexScanBatch::Vortex(struct_arr.clone()),
+            &raw_schema,
+            &needed_cols,
+        )
+        .expect("consume compressed span 2");
+    }
     assert_eq!(tile_cols.reuses(), 128);
     assert_eq!(tile_cols.reallocs(), 0);
-    assert_eq!(
-        scratch_res.reserved(),
-        high_water_after_span1,
-        "high-water scratch reservation must not shrink or thrash across spans"
-    );
+    assert_eq!(scratch_res.reserved(), high_water_after_span1);
 
-    drop(tile_cols);
-    drop(col_scratches);
-    drop(scratch_res);
+    drop((tile_cols, col_scratches, scratch_res));
     let out = agg.finish_final().expect("finish");
-    assert_eq!(out.num_rows(), 9, "8 valid groups + 1 ancestor-NULL group");
+    assert_eq!(out.num_rows(), 9);
     assert_eq!(pool.reserved(), 0);
 
-    // --- Part 2: Compressed-preparation boundary-OOM ---
-    // Budget admits `initial_scratch + 64 B` (so worker startup succeeds) but
-    // rejects `initial_scratch + prepared_aux_bytes` BEFORE `PreparedPrimitive::try_new`.
-    let tight_limit = initial_scratch + 64;
-    assert!(
-        tight_limit < high_water_after_span1,
-        "tight_limit {tight_limit} must lie strictly below prepared high-water {high_water_after_span1}"
-    );
-    let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_limit));
-    let mut tight_scratch_res = FusedReservation::new("test_tight_prep", &tight_pool);
-    tight_scratch_res
-        .sync_exact(initial_scratch)
-        .expect("initial scratch fits in tight pool");
-    let mut tight_col_scratches: Vec<ColTileScratch> = needed_cols
-        .iter()
-        .map(|_| ColTileScratch::default())
-        .collect();
-    let mut tight_tile_cols = TileColsScratch::with_capacity(raw_schema.fields().len());
-    let mut tight_agg = FusedDistinctAggregator::new(spec, Arc::clone(&tight_pool), None);
-
-    super::reset_prepared_entries();
-    let err = consume_distinct_scan_batch(
-        VortexScanBatch::Vortex(struct_arr),
+    assert_compressed_prep_boundary_oom(
+        struct_arr,
         &raw_schema,
+        spec,
         &needed_cols,
-        &mut tight_col_scratches,
-        &mut tight_tile_cols,
-        &mut tight_scratch_res,
-        &mut tight_agg,
+        initial_scratch,
+        high_water_after_span1,
         &mut ctx,
-        None,
-    )
-    .expect_err("compressed preparation exceeding tight pool must return ResourcesExhausted");
-    assert!(
-        matches!(err, DataFusionError::ResourcesExhausted(_)),
-        "expected ResourcesExhausted during preparation, got {err:?}"
-    );
-    assert_eq!(
-        super::prepared_entries(),
-        0,
-        "preparation boundary OOM must refuse strictly BEFORE PreparedPrimitive::try_new"
-    );
-    assert_eq!(
-        tight_tile_cols.reuses(),
-        0,
-        "OOM must fire during preparation BEFORE decoding any tile"
-    );
-    drop(tight_agg);
-    drop(tight_tile_cols);
-    drop(tight_col_scratches);
-    drop(tight_scratch_res);
-    assert_eq!(
-        tight_pool.reserved(),
-        0,
-        "all reservations must settle to 0 after preparation boundary OOM"
     );
 }
 
@@ -1979,3 +1849,21 @@ async fn composite_grouped_distinct_materializes_only_winners() {
 
 include!("tests/projection_and_domains.rs");
 mod composite_distinct_contracts;
+mod owner_reuse_and_riders;
+
+/// Verifies Q08/Q09 narrow and wide grouped `COUNT(DISTINCT)` owner sizing and
+/// scratch reuse, local duplicate suppression, zero redundant rehashes and
+/// rescatter, composite Q11 retention, and forced hash collision parity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn g4_q08_q09_owner_reuse() {
+    owner_reuse_and_riders::run_q08_q09_owner_reuse_suite().await;
+}
+
+/// Verifies rider multiplicity (`COUNT(*)`, `COUNT(x)`, `SUM`, `AVG`) before
+/// DISTINCT suppression, NULL-only groups, negative and large values, tight
+/// pool bounded subdivision without double-applying riders, and cancellation
+/// settlement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn g4_distinct_rider_multiplicity_and_pressure() {
+    owner_reuse_and_riders::run_rider_multiplicity_and_pressure_suite().await;
+}

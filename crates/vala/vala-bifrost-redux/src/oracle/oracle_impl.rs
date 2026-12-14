@@ -1108,6 +1108,24 @@ impl Oracle {
     /// [`Self::begin_shutdown`] has already synchronously rejected new work.
     pub async fn shutdown(&self, deadline: Instant) -> admission::OracleShutdownReport {
         self.begin_shutdown();
+        self.shutdown_analytical_and_grants().await;
+        let report = self.admission.shutdown(deadline).await;
+        if report.active_queries != 0 || report.queued_queries != 0 || report.peer_running != 0 {
+            tracing::warn!(
+                active_queries = report.active_queries,
+                queued_queries = report.queued_queries,
+                reserved_memory_bytes = report.reserved_memory_bytes,
+                peer_running = report.peer_running,
+                "Oracle shutdown reached deadline with residual local admission state"
+            );
+        }
+        self.await_maintenance_shutdown(deadline).await;
+        report
+    }
+
+    /// Releases analytical follower ownership and closes held peer grants
+    /// before admission reports residual capacity.
+    async fn shutdown_analytical_and_grants(&self) {
         // Before the capacity report, not after. A follower graph holds this
         // node's peer running permit through its lease, and a coordinator that
         // is itself shutting down will never send the message that would
@@ -1128,16 +1146,11 @@ impl Oracle {
         if closed != 0 {
             tracing::debug!(closed, "Oracle shutdown ended held peer grants");
         }
-        let report = self.admission.shutdown(deadline).await;
-        if report.active_queries != 0 || report.queued_queries != 0 || report.peer_running != 0 {
-            tracing::warn!(
-                active_queries = report.active_queries,
-                queued_queries = report.queued_queries,
-                reserved_memory_bytes = report.reserved_memory_bytes,
-                peer_running = report.peer_running,
-                "Oracle shutdown reached deadline with residual local admission state"
-            );
-        }
+    }
+
+    /// Waits for the background maintenance task to exit before `deadline`,
+    /// aborting it if the deadline expires first.
+    async fn await_maintenance_shutdown(&self, deadline: Instant) {
         let maintenance = self
             .maintenance
             .lock()
@@ -1154,7 +1167,6 @@ impl Oracle {
                 maintenance.abort();
             }
         }
-        report
     }
 
     /// Cancels Oracle lifecycle work without awaiting cleanup progress.
@@ -1301,145 +1313,9 @@ impl Oracle {
     /// captured Scribe proved stale by reporting a higher publication revision
     /// for its node: the stale cuts are evicted from the node's cut cache, the
     /// captures are released, and the caller repins from Postgres.
-    async fn build_physical_root(
-        &self,
-        context: &AuthorizedQueryContext,
-        request: &BifrostQueryRequest,
-        planned: &PlannedSqlCut,
-        roster: &mut OracleQueryAttemptRoster,
-        deadline: Instant,
-    ) -> Result<Option<RetainedPhysicalPlan>, BifrostError> {
-        let cuts = planned.cuts.as_slice();
-        let cap = self.admission.session_partitions(planned.local_ratio)?;
-        let explanation = Explanation::of(&planned.statement);
-        let template_eligible = |roster: &OracleQueryAttemptRoster| {
-            (self.analytical.is_none() || roster.oracles().len() <= 1)
-                && explanation.is_none()
-                && cuts.iter().all(|cut| cut.hot_files.is_empty())
-        };
-        let build_physical_key_parts = || {
-            (
-                planner::CacheableQueryParam::from_slice(&request.params),
-                cuts.iter()
-                    .map(|cut| {
-                        (
-                            cut.table_uid,
-                            cut.iceberg_table.metadata().current_schema_id(),
-                            cut.iceberg_table.metadata().current_snapshot_id(),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-                planner::VerificationRowScope::for_query(context, cuts),
-            )
-        };
-        let physical_key_parts = template_eligible(roster).then(build_physical_key_parts);
-        let mut probed_live = None;
-        if let Some((ref params, ref snapshots, ref verification_scope)) = physical_key_parts
-            && let Some(cached) =
-                self.planner
-                    .get_physical_plan_ref(&planner::PhysicalPlanCacheKeyRef {
-                        tenant_id: context.data_tenant_id,
-                        sql: &request.sql,
-                        params,
-                        snapshots,
-                        verification_scope,
-                        partition_cap: cap,
-                    })
-        {
-            // Every statement selects its own sources: a template hit still
-            // captures each frozen Scribe, so rows acknowledged since the
-            // template was built are never skipped.
-            let live = if self.tail_discovery.is_none() {
-                LiveDiscovery::default()
-            } else {
-                let listing = planned.profile.scribe_listing.timer();
-                let live = self
-                    .discover_live_routes(
-                        roster,
-                        cuts,
-                        LiveListingScopes::Cached(&cached.template.listing_scopes),
-                        deadline,
-                    )
-                    .await?;
-                listing.done();
-                live
-            };
-            if !live.stale.is_empty() {
-                for table in &live.stale {
-                    self.catalog.evict_cut(context.data_tenant_id, table);
-                }
-                tracing::debug!(
-                    tables = live.stale.len(),
-                    "Oracle discards a selection whose cut predates a Scribe's publication"
-                );
-                return Ok(None);
-            }
-            // Re-evaluate template eligibility against the final frozen roster:
-            // live discovery may have refrozen membership and introduced new
-            // Oracle workers, which must take the cold Analytical path rather
-            // than restoring an old single-Oracle local template.
-            let still_eligible = template_eligible(roster);
-            let no_live_routes = live.tables.values().all(|routes| routes.routes.is_empty());
-            if still_eligible && no_live_routes {
-                if cached.template.touches_gateway_payload
-                    && !context
-                        .principal
-                        .effective_permissions
-                        .contains(&Permission::gateway_payload_read())
-                {
-                    tracing::warn!(
-                        request_id = %context.request_id,
-                        "Oracle refused a cached query reaching gateway payload columns without payload-read authority"
-                    );
-                    return Err(BifrostError::QueryForbidden);
-                }
-                if let Ok(root) = restore_cached_physical_plan(
-                    &cached.template,
-                    self.catalog.objects(),
-                    context.data_tenant_id,
-                ) {
-                    metrics::counter!("oracle_query_row_groups_sized_total")
-                        .increment(cached.template.sized_row_groups);
-                    #[cfg(feature = "test-support")]
-                    record_physical_build(&roster.fingerprint());
-                    #[cfg(feature = "test-support")]
-                    PHYSICAL_TEMPLATE_RESTORES.fetch_add(1, Ordering::SeqCst);
-                    let shape = crate::resources::OracleSessionShape::new(cap);
-                    let mut config = shape
-                        .session_config()
-                        .with_extension(Arc::new(OracleExecutionLock::new()));
-                    if let Some(cache) = self.catalog.objects().storage().decoded_onpair_cache() {
-                        config = config.with_extension(Arc::clone(cache));
-                    }
-                    if let Some(cache) = self.catalog.objects().storage().immutable_file_cache() {
-                        config = config.with_extension(Arc::clone(cache));
-                    }
-                    config.options_mut().execution.target_partitions =
-                        cached.template.target_partitions;
-                    return Ok(Some(RetainedPhysicalPlan {
-                        config,
-                        root,
-                        analyze: false,
-                        live_listing_lost: live.listing_lost,
-                    }));
-                }
-            }
-            // Live routes appeared or restore failed: evict the persisted-only
-            // entry so subsequent queries during active ingest do not repeat
-            // this probe; carry the discovery and deadline into fresh planning.
-            if still_eligible || !no_live_routes {
-                self.planner
-                    .invalidate_physical_plan_ref(&planner::PhysicalPlanCacheKeyRef {
-                        tenant_id: context.data_tenant_id,
-                        sql: &request.sql,
-                        params,
-                        snapshots,
-                        verification_scope,
-                        partition_cap: cap,
-                    });
-            }
-            probed_live = Some((cached.template.listing_scopes.clone(), live));
-        }
+    /// Builds a `SessionConfig` for one query planning or cached restore with
+    /// an empty [`OracleExecutionLock`] and shared storage caches attached.
+    fn build_session_config(&self, cap: usize) -> SessionConfig {
         let shape = crate::resources::OracleSessionShape::new(cap);
         // Installed empty before any planning happens. The lock owns no runtime
         // and no memory; it is the one place a planned leaf's concrete source,
@@ -1453,43 +1329,185 @@ impl Oracle {
         if let Some(cache) = self.catalog.objects().storage().immutable_file_cache() {
             config = config.with_extension(Arc::clone(cache));
         }
-        let default_catalog = config.options().catalog.default_catalog.clone();
-        let default_schema = config.options().catalog.default_schema.clone();
-        let providers = planned.profile.provider_setup.timer();
-        let (registered, catalogs) = self
-            .build_cut_providers(context, cuts, &default_catalog, &default_schema)
-            .await?;
-        let state = session::OracleSessionTemplate::shared()
-            .session_with_catalog(config, Arc::new(catalogs));
-        // One session plans the query from its logical plan to its physical
-        // root, so the logical optimizer runs once, under the settings of the
-        // planner that builds the root.
-        let planning = SessionContext::new_with_state(match self.analytical.as_ref() {
-            Some(handle) => handle.planning_state(state)?,
-            None => state,
-        });
-        providers.done();
-        let logical_planning = planned.profile.physical_planning.timer();
-        let (logical, logical_cacheable) = Self::before_deadline(
-            deadline,
-            Self::plan_logical_cached(
-                &planning,
-                context,
-                &planned.statement,
-                &request.params,
-                Some(LogicalPlanCacheContext {
-                    planner: &self.planner,
-                    sql: &request.sql,
+        config
+    }
+
+    /// Returns whether a query against `cuts` and `roster` is eligible for the
+    /// persisted-only physical plan template cache.
+    fn is_physical_template_eligible(
+        &self,
+        roster: &OracleQueryAttemptRoster,
+        explanation: Option<Explanation>,
+        cuts: &[PinnedSealedTable],
+    ) -> bool {
+        (self.analytical.is_none() || roster.oracles().len() <= 1)
+            && explanation.is_none()
+            && cuts.iter().all(|cut| cut.hot_files.is_empty())
+    }
+
+    /// Evicts every stale table cut reported by live discovery and logs the
+    /// discard.
+    fn evict_stale_cuts(&self, tenant_id: DataTenantId, stale: &[TableRef]) {
+        for table in stale {
+            self.catalog.evict_cut(tenant_id, table);
+        }
+        tracing::debug!(
+            tables = stale.len(),
+            "Oracle discards a selection whose cut predates a Scribe's publication"
+        );
+    }
+
+    /// Attempts to satisfy `request` from the snapshot-pinned physical plan
+    /// template cache after verifying live-tail emptiness and payload-read
+    /// authorization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BifrostError::QueryForbidden`] when a cached template touches
+    /// gateway payload columns without permission, or any live-discovery error.
+    async fn try_restore_cached_physical_root(
+        &self,
+        context: &AuthorizedQueryContext,
+        request: &BifrostQueryRequest,
+        planned: &PlannedSqlCut,
+        roster: &mut OracleQueryAttemptRoster,
+        (key_parts, cap, explanation, deadline): (
+            &PhysicalPlanKeyParts,
+            usize,
+            Option<Explanation>,
+            Instant,
+        ),
+    ) -> Result<PhysicalTemplateProbe, BifrostError> {
+        let cuts = planned.cuts.as_slice();
+        let key_ref = planner::PhysicalPlanCacheKeyRef {
+            tenant_id: context.data_tenant_id,
+            sql: &request.sql,
+            params: &key_parts.params,
+            snapshots: &key_parts.snapshots,
+            verification_scope: &key_parts.verification_scope,
+            partition_cap: cap,
+        };
+        let Some(cached) = self.planner.get_physical_plan_ref(&key_ref) else {
+            return Ok(PhysicalTemplateProbe::Miss(None));
+        };
+        // Every statement selects its own sources: a template hit still
+        // captures each frozen Scribe, so rows acknowledged since the
+        // template was built are never skipped.
+        let live = if self.tail_discovery.is_none() {
+            LiveDiscovery::default()
+        } else {
+            let listing = planned.profile.scribe_listing.timer();
+            let live = self
+                .discover_live_routes(
+                    roster,
                     cuts,
-                    registered: &registered,
-                    is_distributed: self.analytical.is_some(),
-                }),
-            ),
-        )
-        .await?
-        .map_err(|OracleExecutionError::Public(error)| error)?;
-        logical_planning.done();
-        let scans = sizing::OracleScans::collect(&logical);
+                    LiveListingScopes::Cached(&cached.template.listing_scopes),
+                    deadline,
+                )
+                .await?;
+            listing.done();
+            live
+        };
+        if !live.stale.is_empty() {
+            self.evict_stale_cuts(context.data_tenant_id, &live.stale);
+            return Ok(PhysicalTemplateProbe::StaleCut);
+        }
+        // Re-evaluate template eligibility against the final frozen roster:
+        // live discovery may have refrozen membership and introduced new
+        // Oracle workers, which must take the cold Analytical path rather
+        // than restoring an old single-Oracle local template.
+        let still_eligible = self.is_physical_template_eligible(roster, explanation, cuts);
+        let no_live_routes = live.tables.values().all(|routes| routes.routes.is_empty());
+        if still_eligible
+            && no_live_routes
+            && let Some(restored) = self.restore_cached_template_for_context(
+                context,
+                &cached.template,
+                roster,
+                cap,
+                live.listing_lost,
+            )?
+        {
+            return Ok(PhysicalTemplateProbe::Restored(restored));
+        }
+        // Live routes appeared or restore failed: evict the persisted-only
+        // entry so subsequent queries during active ingest do not repeat
+        // this probe; carry the discovery and deadline into fresh planning.
+        if still_eligible || !no_live_routes {
+            self.planner.invalidate_physical_plan_ref(&key_ref);
+        }
+        Ok(PhysicalTemplateProbe::Miss(Some((
+            cached.template.listing_scopes.clone(),
+            live,
+        ))))
+    }
+
+    /// Authorizes gateway payload access and restores a fresh physical plan
+    /// from `template` when restoration succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BifrostError::QueryForbidden`] when `template` touches gateway
+    /// payload columns without the required permission.
+    fn restore_cached_template_for_context(
+        &self,
+        context: &AuthorizedQueryContext,
+        template: &planner::PhysicalPlanTemplate,
+        roster: &OracleQueryAttemptRoster,
+        cap: usize,
+        live_listing_lost: bool,
+    ) -> Result<Option<RetainedPhysicalPlan>, BifrostError> {
+        if template.touches_gateway_payload
+            && !context
+                .principal
+                .effective_permissions
+                .contains(&Permission::gateway_payload_read())
+        {
+            tracing::warn!(
+                request_id = %context.request_id,
+                "Oracle refused a cached query reaching gateway payload columns without payload-read authority"
+            );
+            return Err(BifrostError::QueryForbidden);
+        }
+        let Ok(root) =
+            restore_cached_physical_plan(template, self.catalog.objects(), context.data_tenant_id)
+        else {
+            return Ok(None);
+        };
+        metrics::counter!("oracle_query_row_groups_sized_total")
+            .increment(template.sized_row_groups);
+        #[cfg(feature = "test-support")]
+        record_physical_build(&roster.fingerprint());
+        #[cfg(feature = "test-support")]
+        PHYSICAL_TEMPLATE_RESTORES.fetch_add(1, Ordering::SeqCst);
+        let _ = roster;
+        let mut config = self.build_session_config(cap);
+        config.options_mut().execution.target_partitions = template.target_partitions;
+        Ok(Some(RetainedPhysicalPlan {
+            config,
+            root,
+            analyze: false,
+            live_listing_lost,
+        }))
+    }
+
+    /// Resolves live routes for `scans` (reusing `probed_live` when scopes
+    /// match), evicting stale cuts and attaching surviving routes to
+    /// `registered` providers.
+    ///
+    /// # Errors
+    ///
+    /// Propagates live-route discovery errors.
+    async fn resolve_and_attach_live_routes(
+        &self,
+        context: &AuthorizedQueryContext,
+        planned: &PlannedSqlCut,
+        roster: &mut OracleQueryAttemptRoster,
+        scans: &sizing::OracleScans,
+        registered: &[Arc<OracleTableProvider>],
+        (probed_live, deadline): (Option<ProbedLiveDiscovery>, Instant),
+    ) -> Result<Option<LiveDiscovery>, BifrostError> {
+        let cuts = planned.cuts.as_slice();
         let live = if let Some((probed_scopes, live)) = probed_live
             && scans.snapshot_listing_scopes(cuts) == probed_scopes
         {
@@ -1497,27 +1515,39 @@ impl Oracle {
         } else {
             let listing = planned.profile.scribe_listing.timer();
             let live = self
-                .discover_live_routes(roster, cuts, LiveListingScopes::Planned(&scans), deadline)
+                .discover_live_routes(roster, cuts, LiveListingScopes::Planned(scans), deadline)
                 .await?;
             listing.done();
             live
         };
         if !live.stale.is_empty() {
-            for table in &live.stale {
-                self.catalog.evict_cut(context.data_tenant_id, table);
-            }
-            tracing::debug!(
-                tables = live.stale.len(),
-                "Oracle discards a selection whose cut predates a Scribe's publication"
-            );
+            self.evict_stale_cuts(context.data_tenant_id, &live.stale);
             return Ok(None);
         }
-        for provider in &registered {
+        for provider in registered {
             if let Some(routes) = live.tables.get(provider.table()) {
                 provider.set_live(routes.clone());
             }
         }
-        let sizing = planned.profile.scan_sizing.timer();
+        Ok(Some(live))
+    }
+
+    /// Sizes `scans` under `deadline`, updates `planning`'s target partitions,
+    /// and returns `(target_partitions, sized_row_groups)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BifrostError::QueryTimeout`] on deadline expiry or the mapped
+    /// `DataFusion` sizing error.
+    async fn size_and_configure_partitions(
+        &self,
+        planning: &SessionContext,
+        scans: &sizing::OracleScans,
+        cap: usize,
+        deadline: Instant,
+        profile: &profile::QueryProfile,
+    ) -> Result<(usize, u64), BifrostError> {
+        let sizing = profile.scan_sizing.timer();
         let scanned = Self::before_deadline(deadline, scans.scan_size(&planning.state()))
             .await?
             .map_err(|error| map_datafusion_error(&error))?;
@@ -1544,55 +1574,253 @@ impl Oracle {
             cap,
             "Oracle sized the query's partitions from its scanned bytes"
         );
+        Ok((target_partitions, scanned.row_groups))
+    }
+
+    /// Caches `root` as a persisted-only physical plan template when eligible,
+    /// returning a freshly restored execution instance so cached templates
+    /// never retain mutable operator state.
+    fn maybe_cache_physical_plan(
+        &self,
+        context: &AuthorizedQueryContext,
+        request: &BifrostQueryRequest,
+        cuts: &[PinnedSealedTable],
+        logical: &datafusion::logical_expr::LogicalPlan,
+        scans: &sizing::OracleScans,
+        (root, physical_key_parts, cap, target_partitions, sized_row_groups): (
+            Arc<dyn ExecutionPlan>,
+            Option<PhysicalPlanKeyParts>,
+            usize,
+            usize,
+            u64,
+        ),
+    ) -> Arc<dyn ExecutionPlan> {
+        if let Some(template) = prepare_cached_physical_plan(
+            &root,
+            scans.snapshot_listing_scopes(cuts),
+            target_partitions,
+            sized_row_groups,
+            plan_reaches_gateway_payload(logical),
+        ) && let Ok(restored) =
+            restore_cached_physical_plan(&template, self.catalog.objects(), context.data_tenant_id)
+        {
+            // Never execute `template.plan`: run the freshly restored instance
+            // so cached templates never retain mutable operator state or
+            // per-query memory reservations.
+            let key_parts = physical_key_parts
+                .unwrap_or_else(|| PhysicalPlanKeyParts::build(context, request, cuts));
+            let phys_key = planner::PhysicalPlanCacheKey {
+                tenant_id: context.data_tenant_id,
+                sql: request.sql.clone(),
+                params: key_parts.params,
+                snapshots: key_parts.snapshots,
+                verification_scope: key_parts.verification_scope,
+                partition_cap: cap,
+            };
+            self.planner.put_physical_plan(phys_key, template);
+            return restored;
+        }
+        root
+    }
+
+    /// Builds the per-query planning [`SessionContext`] with cut providers
+    /// registered and optional Analytical planning hooks attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns any provider registration or analytical planning setup error.
+    async fn prepare_planning_session(
+        &self,
+        context: &AuthorizedQueryContext,
+        planned: &PlannedSqlCut,
+        cap: usize,
+    ) -> Result<(SessionContext, Vec<Arc<OracleTableProvider>>), BifrostError> {
+        let config = self.build_session_config(cap);
+        let default_catalog = config.options().catalog.default_catalog.clone();
+        let default_schema = config.options().catalog.default_schema.clone();
+        let providers = planned.profile.provider_setup.timer();
+        let (registered, catalogs) = self
+            .build_cut_providers(
+                context,
+                planned.cuts.as_slice(),
+                &default_catalog,
+                &default_schema,
+            )
+            .await?;
+        let state = session::OracleSessionTemplate::shared()
+            .session_with_catalog(config, Arc::new(catalogs));
+        // One session plans the query from its logical plan to its physical
+        // root, so the logical optimizer runs once, under the settings of the
+        // planner that builds the root.
+        let planning = SessionContext::new_with_state(match self.analytical.as_ref() {
+            Some(handle) => handle.planning_state(state)?,
+            None => state,
+        });
+        providers.done();
+        Ok((planning, registered))
+    }
+
+    /// Runs logical planning under the query deadline, returning the logical
+    /// plan and whether it is cacheable for template storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BifrostError::QueryTimeout`] or the mapped logical planning
+    /// error.
+    async fn plan_logical_under_deadline(
+        &self,
+        planning: &SessionContext,
+        context: &AuthorizedQueryContext,
+        request: &BifrostQueryRequest,
+        planned: &PlannedSqlCut,
+        registered: &[Arc<OracleTableProvider>],
+        deadline: Instant,
+    ) -> Result<(datafusion::logical_expr::LogicalPlan, bool), BifrostError> {
+        let logical_planning = planned.profile.physical_planning.timer();
+        let result = Self::before_deadline(
+            deadline,
+            Self::plan_logical_cached(
+                planning,
+                context,
+                &planned.statement,
+                &request.params,
+                Some(LogicalPlanCacheContext {
+                    planner: &self.planner,
+                    sql: &request.sql,
+                    cuts: planned.cuts.as_slice(),
+                    registered,
+                    is_distributed: self.analytical.is_some(),
+                }),
+            ),
+        )
+        .await?
+        .map_err(|OracleExecutionError::Public(error)| error)?;
+        logical_planning.done();
+        Ok(result)
+    }
+
+    /// Runs physical planning and Vortex plan fusion under `deadline`, binding
+    /// analytical planning workers beforehand when distributed execution is
+    /// configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns worker-binding, timeout, or mapped physical planning errors.
+    async fn plan_fused_physical_under_deadline(
+        &self,
+        planning: &SessionContext,
+        logical: &datafusion::logical_expr::LogicalPlan,
+        roster: &OracleQueryAttemptRoster,
+        deadline: Instant,
+        profile: &profile::QueryProfile,
+    ) -> Result<Arc<dyn ExecutionPlan>, BifrostError> {
         #[cfg(feature = "test-support")]
         record_physical_build(&roster.fingerprint());
         if let Some(handle) = self.analytical.as_ref() {
-            handle.bind_planning_workers(&planning, roster.oracles())?;
+            handle.bind_planning_workers(planning, roster.oracles())?;
         }
         #[cfg(feature = "test-support")]
         if self.take_analytical_plan_failure() {
             return Err(BifrostError::QueryExecutionFailed);
         }
-        let physical_planning = planned.profile.physical_planning.timer();
+        let physical_planning = profile.physical_planning.timer();
         // Planning reads manifests and Parquet footers, so it runs under the
         // query deadline like every other read.
-        let mut root = Self::before_deadline(deadline, Self::plan_physical(&planning, &logical))
+        let root = Self::before_deadline(deadline, Self::plan_physical(planning, logical))
             .await?
             .map_err(|error| map_query_planning_error(&error))?;
         physical_planning.done();
-        root = fused::fuse_vortex_plans(root);
-        if template_eligible(roster)
+        Ok(fused::fuse_vortex_plans(root))
+    }
+
+    async fn build_physical_root(
+        &self,
+        context: &AuthorizedQueryContext,
+        request: &BifrostQueryRequest,
+        planned: &PlannedSqlCut,
+        roster: &mut OracleQueryAttemptRoster,
+        deadline: Instant,
+    ) -> Result<Option<RetainedPhysicalPlan>, BifrostError> {
+        let cuts = planned.cuts.as_slice();
+        let cap = self.admission.session_partitions(planned.local_ratio)?;
+        let explanation = Explanation::of(&planned.statement);
+        let physical_key_parts = self
+            .is_physical_template_eligible(roster, explanation, cuts)
+            .then(|| PhysicalPlanKeyParts::build(context, request, cuts));
+        let probed_live = if let Some(ref key_parts) = physical_key_parts {
+            match self
+                .try_restore_cached_physical_root(
+                    context,
+                    request,
+                    planned,
+                    roster,
+                    (key_parts, cap, explanation, deadline),
+                )
+                .await?
+            {
+                PhysicalTemplateProbe::Restored(plan) => return Ok(Some(plan)),
+                PhysicalTemplateProbe::StaleCut => return Ok(None),
+                PhysicalTemplateProbe::Miss(probed) => probed,
+            }
+        } else {
+            None
+        };
+        let (planning, registered) = self.prepare_planning_session(context, planned, cap).await?;
+        let (logical, logical_cacheable) = self
+            .plan_logical_under_deadline(
+                &planning,
+                context,
+                request,
+                planned,
+                &registered,
+                deadline,
+            )
+            .await?;
+        let scans = sizing::OracleScans::collect(&logical);
+        let Some(live) = self
+            .resolve_and_attach_live_routes(
+                context,
+                planned,
+                roster,
+                &scans,
+                &registered,
+                (probed_live, deadline),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let (target_partitions, sized_row_groups) = self
+            .size_and_configure_partitions(&planning, &scans, cap, deadline, &planned.profile)
+            .await?;
+        let mut root = self
+            .plan_fused_physical_under_deadline(
+                &planning,
+                &logical,
+                roster,
+                deadline,
+                &planned.profile,
+            )
+            .await?;
+        if self.is_physical_template_eligible(roster, explanation, cuts)
             && logical_cacheable
             && !scans.had_cold_sizing()
             && live.tables.values().all(|routes| routes.routes.is_empty())
-            && let Some(template) = prepare_cached_physical_plan(
-                &root,
-                scans.snapshot_listing_scopes(cuts),
-                target_partitions,
-                scanned.row_groups,
-                plan_reaches_gateway_payload(&logical),
-            )
-            && let Ok(restored) = restore_cached_physical_plan(
-                &template,
-                self.catalog.objects(),
-                context.data_tenant_id,
-            )
         {
-            // Never execute `template.plan`: run the freshly restored instance
-            // so cached templates never retain mutable operator state or
-            // per-query memory reservations.
-            let (params, snapshots, verification_scope) =
-                physical_key_parts.unwrap_or_else(build_physical_key_parts);
-            let phys_key = planner::PhysicalPlanCacheKey {
-                tenant_id: context.data_tenant_id,
-                sql: request.sql.clone(),
-                params,
-                snapshots,
-                verification_scope,
-                partition_cap: cap,
-            };
-            self.planner.put_physical_plan(phys_key, template);
-            root = restored;
+            root = self.maybe_cache_physical_plan(
+                context,
+                request,
+                cuts,
+                &logical,
+                &scans,
+                (
+                    root,
+                    physical_key_parts,
+                    cap,
+                    target_partitions,
+                    sized_row_groups,
+                ),
+            );
         }
         Ok(Some(RetainedPhysicalPlan {
             config: planning.copied_config(),
@@ -1740,76 +1968,26 @@ impl Oracle {
                     discovered.listing_lost = true;
                     continue;
                 }
-                Err(error) => {
-                    tracing::warn!(
-                        table = %binding.table,
-                        ?error,
-                        "Oracle fails a query whose live stream listing was refused"
-                    );
-                    return Err(match error {
-                        TailReadError::DeadlineElapsed => BifrostError::QueryTimeout,
-                        TailReadError::Authorization { .. } | TailReadError::Binding => {
-                            BifrostError::QueryPeerSecurity
-                        }
-                        _ => BifrostError::QueryExecutionFailed,
-                    });
-                }
+                Err(error) => return Err(map_tail_listing_refusal(&binding.table, error)),
             };
             if discovered_tail.revisions.iter().any(|(node_id, revision)| {
                 *revision > cut.publication_revisions.get(node_id).copied().unwrap_or(0)
             }) {
                 discovered.stale.push(cut.binding.table_ref.clone());
             }
-            let routes = discovered_tail.routes;
-            if routes.is_empty() {
+            if discovered_tail.routes.is_empty() {
                 continue;
             }
-            let mut captures = Vec::<(OracleQueryParticipant, uuid::Uuid)>::new();
-            for route in &routes {
-                if !captures.iter().any(|(_, id)| *id == route.capture_id)
-                    && let Some(scribe) = roster
-                        .scribes()
-                        .iter()
-                        .find(|scribe| scribe.node_id == route.stream.node_id)
-                {
-                    captures.push((scribe.clone(), route.capture_id));
-                }
-            }
-            // Owned before any fallible step, so an error below releases them.
-            let captures = Arc::new(live::LiveCaptures::new(
-                Arc::clone(discovery),
-                binding.clone(),
-                roster.attempt_id().as_uuid(),
-                captures,
+            let table_routes = build_live_table_routes(
+                discovery,
+                roster,
+                binding,
+                discovered_tail.routes,
                 deadline,
-            ));
-            let routes = routes
-                .into_iter()
-                .map(|route| {
-                    let endpoint = roster
-                        .scribes()
-                        .iter()
-                        .find(|scribe| scribe.node_id == route.stream.node_id)
-                        .map(|scribe| scribe.endpoint.clone())
-                        .ok_or(BifrostError::QueryExecutionFailed)?;
-                    Ok(live::LiveScribeRoute {
-                        node_id: route.stream.node_id,
-                        writer_epoch: route.stream.writer_epoch,
-                        endpoint,
-                        time_partition: route.time_partition,
-                        bytes: route.bytes,
-                        capture_id: route.capture_id,
-                    })
-                })
-                .collect::<Result<Vec<_>, BifrostError>>()?;
-            discovered.tables.insert(
-                cut.binding.table_ref.fqn(),
-                live::LiveTableRoutes {
-                    binding,
-                    routes,
-                    captures,
-                },
-            );
+            )?;
+            discovered
+                .tables
+                .insert(cut.binding.table_ref.fqn(), table_routes);
         }
         Ok(Some(discovered))
     }
@@ -2175,196 +2353,3 @@ fn restore_pre_pruned_metrics(
         });
     }
 }
-
-/// Walks `plan` in post-order (matching `TreeNode::transform_up`), validating
-/// that no node prevents safe reset-and-reuse and encoding every `VortexSource`
-/// leaf for fresh per-execution decoding.
-fn collect_cacheable_vortex_leaves(
-    plan: &Arc<dyn ExecutionPlan>,
-    leaves: &mut Vec<planner::CachedVortexLeaf>,
-) -> bool {
-    for child in plan.children() {
-        if !collect_cacheable_vortex_leaves(child, leaves) {
-            return false;
-        }
-    }
-    let any = plan.as_ref() as &dyn std::any::Any;
-    if any.is::<live::LiveScribeExec>()
-        || any.is::<datafusion_distributed::DistributedExec>()
-        || any.is::<datafusion_distributed::DistributedLeafExec>()
-        || any.is::<datafusion::physical_plan::recursive_query::RecursiveQueryExec>()
-    {
-        return false;
-    }
-    if let Some(filter) = any.downcast_ref::<datafusion::physical_plan::filter::FilterExec>()
-        && physical_expr_has_dynamic_filter(filter.predicate())
-    {
-        return false;
-    }
-    if let Some(agg) = any.downcast_ref::<fused::FusedScalarAggregateExec>() {
-        let source = agg.vortex_source();
-        if source
-            .predicate()
-            .is_some_and(physical_expr_has_dynamic_filter)
-        {
-            return false;
-        }
-        let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
-            return false;
-        };
-        let (pruned_stats, pruned_bloom) =
-            extract_pre_pruned_metrics(agg.file_scan_config().file_source().metrics());
-        leaves.push(planner::CachedVortexLeaf {
-            cache_writes,
-            pruned_stats,
-            pruned_bloom,
-        });
-        return true;
-    }
-    if let Some(agg) = any.downcast_ref::<fused::FusedDictGroupExec>() {
-        let source = agg.vortex_source();
-        if source
-            .predicate()
-            .is_some_and(physical_expr_has_dynamic_filter)
-        {
-            return false;
-        }
-        let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
-            return false;
-        };
-        let (pruned_stats, pruned_bloom) =
-            extract_pre_pruned_metrics(agg.file_scan_config().file_source().metrics());
-        leaves.push(planner::CachedVortexLeaf {
-            cache_writes,
-            pruned_stats,
-            pruned_bloom,
-        });
-        return true;
-    }
-    if let Some(agg) = any.downcast_ref::<fused::FusedDistinctRidersExec>() {
-        let source = agg.vortex_source();
-        if source
-            .predicate()
-            .is_some_and(physical_expr_has_dynamic_filter)
-        {
-            return false;
-        }
-        let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
-            return false;
-        };
-        let (pruned_stats, pruned_bloom) =
-            extract_pre_pruned_metrics(agg.file_scan_config().file_source().metrics());
-        leaves.push(planner::CachedVortexLeaf {
-            cache_writes,
-            pruned_stats,
-            pruned_bloom,
-        });
-        return true;
-    }
-    if let Some(agg) = any.downcast_ref::<fused::FusedTwoPassTopKExec>() {
-        let source = agg.vortex_source();
-        if source
-            .predicate()
-            .is_some_and(physical_expr_has_dynamic_filter)
-        {
-            return false;
-        }
-        let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
-            return false;
-        };
-        let (pruned_stats, pruned_bloom) =
-            extract_pre_pruned_metrics(agg.file_scan_config().file_source().metrics());
-        leaves.push(planner::CachedVortexLeaf {
-            cache_writes,
-            pruned_stats,
-            pruned_bloom,
-        });
-        return true;
-    }
-    if let Some(agg) = any.downcast_ref::<fused::FusedUnorderedLimitExec>() {
-        let source = agg.vortex_source();
-        if source
-            .predicate()
-            .is_some_and(physical_expr_has_dynamic_filter)
-        {
-            return false;
-        }
-        let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
-            return false;
-        };
-        let (pruned_stats, pruned_bloom) =
-            extract_pre_pruned_metrics(agg.file_scan_config().file_source().metrics());
-        leaves.push(planner::CachedVortexLeaf {
-            cache_writes,
-            pruned_stats,
-            pruned_bloom,
-        });
-        return true;
-    }
-    if let Some(topk) = any.downcast_ref::<fused::VortexTopKScanExec>() {
-        let source = topk.phase1_vortex_source();
-        if source
-            .predicate()
-            .is_some_and(physical_expr_has_dynamic_filter)
-        {
-            return false;
-        }
-        let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
-            return false;
-        };
-        let (pruned_stats, pruned_bloom) =
-            extract_pre_pruned_metrics(topk.file_scan_config().file_source().metrics());
-        leaves.push(planner::CachedVortexLeaf {
-            cache_writes,
-            pruned_stats,
-            pruned_bloom,
-        });
-        return true;
-    }
-    if let Some(agg) = any.downcast_ref::<vortex_engine::VortexAggregateExec>() {
-        let source = agg.vortex_source();
-        if source
-            .predicate()
-            .is_some_and(physical_expr_has_dynamic_filter)
-        {
-            return false;
-        }
-        let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
-            return false;
-        };
-        let (pruned_stats, pruned_bloom) =
-            extract_pre_pruned_metrics(agg.file_scan_config().file_source().metrics());
-        leaves.push(planner::CachedVortexLeaf {
-            cache_writes,
-            pruned_stats,
-            pruned_bloom,
-        });
-        return true;
-    }
-    if let Some(exec) = any.downcast_ref::<datafusion::datasource::source::DataSourceExec>()
-        && let Some(config) = (exec.data_source().as_ref() as &dyn std::any::Any)
-            .downcast_ref::<datafusion::datasource::physical_plan::FileScanConfig>(
-        )
-        && let Some(source) = (config.file_source().as_ref() as &dyn std::any::Any)
-            .downcast_ref::<vortex_datafusion::VortexSource>()
-    {
-        if source
-            .predicate()
-            .is_some_and(physical_expr_has_dynamic_filter)
-        {
-            return false;
-        }
-        let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
-            return false;
-        };
-        let (pruned_stats, pruned_bloom) =
-            extract_pre_pruned_metrics(config.file_source().metrics());
-        leaves.push(planner::CachedVortexLeaf {
-            cache_writes,
-            pruned_stats,
-            pruned_bloom,
-        });
-    }
-    true
-}
-

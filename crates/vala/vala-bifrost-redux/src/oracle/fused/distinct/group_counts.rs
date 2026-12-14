@@ -122,6 +122,240 @@ impl<K: MergeGroupKey> LocalGroupCounts<K> {
         (table_peak, vec_peak)
     }
 
+    /// Lazily initializes `self.dense_slots` when eligible and resolves or
+    /// inserts small non-negative integer `key` at `idx < DENSE_INT_GROUP_LIMIT`.
+    /// Returns `Ok(true)` when handled directly, or `Ok(false)` when callers
+    /// should fall back to hash-table probing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if vector growth
+    /// admission fails before mutating `self`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of distinct groups in one partition exceeds `u32::MAX`.
+    #[inline]
+    fn try_add_dense_int(
+        &mut self,
+        key: K,
+        idx: usize,
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+    ) -> DataFusionResult<bool> {
+        const UNRESOLVED: u32 = u32::MAX;
+        if self.dense_slots.is_empty() && !self.dense_failed && self.keys.len() >= 2 {
+            let dense_bytes = DENSE_INT_GROUP_LIMIT.saturating_mul(size_of::<u32>());
+            if tracked
+                .try_grow_to(
+                    base_bytes
+                        .saturating_add(self.allocated_bytes())
+                        .saturating_add(dense_bytes),
+                )
+                .is_ok()
+            {
+                let mut dense = vec![UNRESOLVED; DENSE_INT_GROUP_LIMIT];
+                for (existing_slot, &existing_k) in self.keys.iter().enumerate() {
+                    if let Int64GroupKeyView::Value(ev) = as_int64_group_key(existing_k)
+                        && let Ok(ei) = usize::try_from(ev)
+                        && ei < DENSE_INT_GROUP_LIMIT
+                    {
+                        dense[ei] =
+                            u32::try_from(existing_slot).expect("local group count fits in u32");
+                    }
+                }
+                self.dense_slots = dense;
+            } else {
+                self.dense_failed = true;
+            }
+        }
+        if self.dense_slots.is_empty() {
+            return Ok(false);
+        }
+        let cached = self.dense_slots[idx];
+        if cached != UNRESOLVED {
+            let slot = cached as usize;
+            self.counts[slot] += 1;
+            self.last = Some((key, slot));
+            #[cfg(test)]
+            {
+                self.direct_slot_hits = self.direct_slot_hits.saturating_add(1);
+            }
+            return Ok(true);
+        }
+        let vec_peak = vec_realloc_peak_bytes_for(&self.keys, 1)
+            .saturating_add(vec_realloc_peak_bytes_for(&self.hashes, 1))
+            .saturating_add(vec_realloc_peak_bytes_for(&self.counts, 1));
+        if vec_peak > 0 {
+            tracked.try_grow_to(
+                base_bytes
+                    .saturating_add(self.allocated_bytes())
+                    .saturating_add(vec_peak),
+            )?;
+        }
+        let next_idx = u32::try_from(self.keys.len()).expect("local group count fits in u32");
+        let slot = next_idx as usize;
+        self.keys.push(key);
+        self.hashes.push(0);
+        self.counts.push(1);
+        self.dense_slots[idx] = next_idx;
+        if vec_peak > 0 {
+            tracked.sync_exact(base_bytes.saturating_add(self.allocated_bytes()))?;
+        }
+        self.last = Some((key, slot));
+        Ok(true)
+    }
+
+    /// Probes the direct-mapped sparse integer cache for `val`, incrementing
+    /// its count and returning `true` on hit.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the masked cache index does not fit in `usize`.
+    #[inline]
+    fn try_hit_sparse_int(&mut self, key: K, val: i64) -> bool {
+        if self.sparse_cache.is_empty() {
+            return false;
+        }
+        let cidx =
+            usize::try_from(val.cast_unsigned() & ((SPARSE_INT_SLOT_CACHE_SLOTS - 1) as u64))
+                .expect("sparse slot cache index fits in usize");
+        let cached = self.sparse_cache[cidx];
+        if cached.slot == u32::MAX || cached.key != val {
+            return false;
+        }
+        let slot = cached.slot as usize;
+        self.counts[slot] += 1;
+        self.last = Some((key, slot));
+        #[cfg(test)]
+        {
+            self.direct_slot_hits = self.direct_slot_hits.saturating_add(1);
+        }
+        true
+    }
+
+    /// Resolves or inserts `key` via [`FlatTagTable`], pre-admitting table and
+    /// vector reallocation peaks before mutating `self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of distinct groups in one partition exceeds `u32::MAX`.
+    #[inline]
+    fn add_via_hash_table(
+        &mut self,
+        key: K,
+        arena: &ByteArena,
+        hasher: &LocalByteHasher,
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+    ) -> DataFusionResult<usize> {
+        let h = key.hash_key(arena, hasher);
+        let th = table_hash(h);
+        let (table_peak, vec_peak) = self.next_insert_peak_growth_bytes();
+        let total_peak = table_peak.saturating_add(vec_peak);
+        if total_peak > 0 {
+            let keys_ref: &[K] = &self.keys;
+            let hashes_ref: &[u64] = &self.hashes;
+            if let Some(&existing) = self.table.find(th, |&s| {
+                let si = s as usize;
+                hashes_ref[si] == h && keys_ref[si].eq_key(key, arena)
+            }) {
+                let s = existing as usize;
+                self.counts[s] += 1;
+                return Ok(s);
+            }
+            tracked.try_grow_to(
+                base_bytes
+                    .saturating_add(self.allocated_bytes())
+                    .saturating_add(total_peak),
+            )?;
+        }
+        let next_idx = u32::try_from(self.keys.len()).expect("local group count fits in u32");
+        let keys_ref: &[K] = &self.keys;
+        let hashes_ref: &[u64] = &self.hashes;
+        let (&mut idx, inserted) = self.table.get_or_insert_with(
+            th,
+            |&s| {
+                let si = s as usize;
+                hashes_ref[si] == h && keys_ref[si].eq_key(key, arena)
+            },
+            |&s| table_hash(hashes_ref[s as usize]),
+            || next_idx,
+        );
+        let s = idx as usize;
+        if inserted {
+            self.keys.push(key);
+            self.hashes.push(h);
+            self.counts.push(1);
+            if total_peak > 0 {
+                tracked.sync_exact(base_bytes.saturating_add(self.allocated_bytes()))?;
+            }
+        } else {
+            self.counts[s] += 1;
+        }
+        Ok(s)
+    }
+
+    /// Updates `null_slot` or the lazily initialized sparse integer cache for
+    /// `int_view` after resolving `slot` via the hash table.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot` exceeds `u32::MAX` or the masked cache index does not
+    /// fit in `usize`.
+    #[inline]
+    fn record_int_slot_cache(
+        &mut self,
+        int_view: Int64GroupKeyView,
+        slot: usize,
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+    ) {
+        match int_view {
+            Int64GroupKeyView::NotInt => {}
+            Int64GroupKeyView::Null => {
+                self.null_slot = Some(u32::try_from(slot).expect("local group count fits in u32"));
+            }
+            Int64GroupKeyView::Value(v) => {
+                if matches!(usize::try_from(v), Ok(i) if i < DENSE_INT_GROUP_LIMIT) {
+                    return;
+                }
+                if self.sparse_cache.is_empty() && !self.sparse_cache_failed && self.keys.len() >= 2
+                {
+                    let cache_bytes =
+                        SPARSE_INT_SLOT_CACHE_SLOTS.saturating_mul(size_of::<IntSlotCacheEntry>());
+                    if tracked
+                        .try_grow_to(
+                            base_bytes
+                                .saturating_add(self.allocated_bytes())
+                                .saturating_add(cache_bytes),
+                        )
+                        .is_ok()
+                    {
+                        self.sparse_cache =
+                            vec![IntSlotCacheEntry::EMPTY; SPARSE_INT_SLOT_CACHE_SLOTS];
+                    } else {
+                        self.sparse_cache_failed = true;
+                    }
+                }
+                if !self.sparse_cache.is_empty() {
+                    let cidx = usize::try_from(
+                        v.cast_unsigned() & ((SPARSE_INT_SLOT_CACHE_SLOTS - 1) as u64),
+                    )
+                    .expect("sparse slot cache index fits in usize");
+                    self.sparse_cache[cidx] = IntSlotCacheEntry {
+                        key: v,
+                        slot: u32::try_from(slot).expect("local group count fits in u32"),
+                    };
+                }
+            }
+        }
+    }
+
     /// Increments the unique count for `key` by `1`, using direct dense/sparse
     /// slot indexing for integer group keys to avoid a second semantic hash
     /// and [`FlatTagTable`] probe on surviving deduplicated pairs. Pre-admits
@@ -145,8 +379,6 @@ impl<K: MergeGroupKey> LocalGroupCounts<K> {
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<()> {
-        const UNRESOLVED: u32 = u32::MAX;
-
         if let Some((last_k, last_slot)) = self.last
             && last_k.eq_key(key, arena)
         {
@@ -173,175 +405,17 @@ impl<K: MergeGroupKey> LocalGroupCounts<K> {
                 if let Ok(idx) = usize::try_from(v)
                     && idx < DENSE_INT_GROUP_LIMIT
                 {
-                    if self.dense_slots.is_empty() && !self.dense_failed && self.keys.len() >= 2 {
-                        let dense_bytes = DENSE_INT_GROUP_LIMIT.saturating_mul(size_of::<u32>());
-                        if tracked
-                            .try_grow_to(
-                                base_bytes
-                                    .saturating_add(self.allocated_bytes())
-                                    .saturating_add(dense_bytes),
-                            )
-                            .is_ok()
-                        {
-                            let mut dense = vec![UNRESOLVED; DENSE_INT_GROUP_LIMIT];
-                            for (existing_slot, &existing_k) in self.keys.iter().enumerate() {
-                                if let Int64GroupKeyView::Value(ev) = as_int64_group_key(existing_k)
-                                    && let Ok(ei) = usize::try_from(ev)
-                                    && ei < DENSE_INT_GROUP_LIMIT
-                                {
-                                    dense[ei] = u32::try_from(existing_slot)
-                                        .expect("local group count fits in u32");
-                                }
-                            }
-                            self.dense_slots = dense;
-                        } else {
-                            self.dense_failed = true;
-                        }
-                    }
-                    if !self.dense_slots.is_empty() {
-                        let cached = self.dense_slots[idx];
-                        if cached != UNRESOLVED {
-                            let slot = cached as usize;
-                            self.counts[slot] += 1;
-                            self.last = Some((key, slot));
-                            #[cfg(test)]
-                            {
-                                self.direct_slot_hits = self.direct_slot_hits.saturating_add(1);
-                            }
-                            return Ok(());
-                        }
-                        let vec_peak = vec_realloc_peak_bytes_for(&self.keys, 1)
-                            .saturating_add(vec_realloc_peak_bytes_for(&self.hashes, 1))
-                            .saturating_add(vec_realloc_peak_bytes_for(&self.counts, 1));
-                        if vec_peak > 0 {
-                            tracked.try_grow_to(
-                                base_bytes
-                                    .saturating_add(self.allocated_bytes())
-                                    .saturating_add(vec_peak),
-                            )?;
-                        }
-                        let next_idx =
-                            u32::try_from(self.keys.len()).expect("local group count fits in u32");
-                        let slot = next_idx as usize;
-                        self.keys.push(key);
-                        self.hashes.push(0);
-                        self.counts.push(1);
-                        self.dense_slots[idx] = next_idx;
-                        if vec_peak > 0 {
-                            tracked
-                                .sync_exact(base_bytes.saturating_add(self.allocated_bytes()))?;
-                        }
-                        self.last = Some((key, slot));
+                    if self.try_add_dense_int(key, idx, tracked, base_bytes)? {
                         return Ok(());
                     }
-                } else if !self.sparse_cache.is_empty() {
-                    let cidx = usize::try_from(
-                        v.cast_unsigned() & ((SPARSE_INT_SLOT_CACHE_SLOTS - 1) as u64),
-                    )
-                    .expect("sparse slot cache index fits in usize");
-                    let cached = self.sparse_cache[cidx];
-                    if cached.slot != UNRESOLVED && cached.key == v {
-                        let slot = cached.slot as usize;
-                        self.counts[slot] += 1;
-                        self.last = Some((key, slot));
-                        #[cfg(test)]
-                        {
-                            self.direct_slot_hits = self.direct_slot_hits.saturating_add(1);
-                        }
-                        return Ok(());
-                    }
+                } else if self.try_hit_sparse_int(key, v) {
+                    return Ok(());
                 }
             }
         }
 
-        let h = key.hash_key(arena, hasher);
-        let th = table_hash(h);
-        let (table_peak, vec_peak) = self.next_insert_peak_growth_bytes();
-        let total_peak = table_peak.saturating_add(vec_peak);
-        let slot = 'resolve: {
-            if total_peak > 0 {
-                let keys_ref: &[K] = &self.keys;
-                let hashes_ref: &[u64] = &self.hashes;
-                if let Some(&existing) = self.table.find(th, |&s| {
-                    let si = s as usize;
-                    hashes_ref[si] == h && keys_ref[si].eq_key(key, arena)
-                }) {
-                    let s = existing as usize;
-                    self.counts[s] += 1;
-                    break 'resolve s;
-                }
-                tracked.try_grow_to(
-                    base_bytes
-                        .saturating_add(self.allocated_bytes())
-                        .saturating_add(total_peak),
-                )?;
-            }
-            let next_idx = u32::try_from(self.keys.len()).expect("local group count fits in u32");
-            let keys_ref: &[K] = &self.keys;
-            let hashes_ref: &[u64] = &self.hashes;
-            let (&mut idx, inserted) = self.table.get_or_insert_with(
-                th,
-                |&s| {
-                    let si = s as usize;
-                    hashes_ref[si] == h && keys_ref[si].eq_key(key, arena)
-                },
-                |&s| table_hash(hashes_ref[s as usize]),
-                || next_idx,
-            );
-            let s = idx as usize;
-            if inserted {
-                self.keys.push(key);
-                self.hashes.push(h);
-                self.counts.push(1);
-                if total_peak > 0 {
-                    tracked.sync_exact(base_bytes.saturating_add(self.allocated_bytes()))?;
-                }
-            } else {
-                self.counts[s] += 1;
-            }
-            s
-        };
-
-        match int_view {
-            Int64GroupKeyView::NotInt => {}
-            Int64GroupKeyView::Null => {
-                self.null_slot = Some(u32::try_from(slot).expect("local group count fits in u32"));
-            }
-            Int64GroupKeyView::Value(v) => {
-                if !matches!(usize::try_from(v), Ok(i) if i < DENSE_INT_GROUP_LIMIT) {
-                    if self.sparse_cache.is_empty()
-                        && !self.sparse_cache_failed
-                        && self.keys.len() >= 2
-                    {
-                        let cache_bytes = SPARSE_INT_SLOT_CACHE_SLOTS
-                            .saturating_mul(size_of::<IntSlotCacheEntry>());
-                        if tracked
-                            .try_grow_to(
-                                base_bytes
-                                    .saturating_add(self.allocated_bytes())
-                                    .saturating_add(cache_bytes),
-                            )
-                            .is_ok()
-                        {
-                            self.sparse_cache =
-                                vec![IntSlotCacheEntry::EMPTY; SPARSE_INT_SLOT_CACHE_SLOTS];
-                        } else {
-                            self.sparse_cache_failed = true;
-                        }
-                    }
-                    if !self.sparse_cache.is_empty() {
-                        let cidx = usize::try_from(
-                            v.cast_unsigned() & ((SPARSE_INT_SLOT_CACHE_SLOTS - 1) as u64),
-                        )
-                        .expect("sparse slot cache index fits in usize");
-                        self.sparse_cache[cidx] = IntSlotCacheEntry {
-                            key: v,
-                            slot: u32::try_from(slot).expect("local group count fits in u32"),
-                        };
-                    }
-                }
-            }
-        }
+        let slot = self.add_via_hash_table(key, arena, hasher, tracked, base_bytes)?;
+        self.record_int_slot_cache(int_view, slot, tracked, base_bytes);
         self.last = Some((key, slot));
         Ok(())
     }
@@ -524,6 +598,21 @@ pub(super) fn split_owner_region_pair_cap<K: MergeGroupKey, V: DistinctValue>(
     })
 }
 
+/// Returns the optional dictionary code-slot cache byte budget eligible for
+/// `region_bytes`: full cache bytes when `region_bytes >= 2 * full_cache_bytes`,
+/// or `0` when the grant is too small to fund the optional cache.
+#[inline]
+#[must_use]
+pub(super) const fn dict_slot_cache_budget_bytes(region_bytes: usize) -> usize {
+    let full_cache_bytes =
+        DICT_LOCAL_SLOT_CACHE_SLOTS.saturating_mul(size_of::<DictCodeSlotEntry>());
+    if region_bytes >= full_cache_bytes.saturating_mul(2) {
+        full_cache_bytes
+    } else {
+        0
+    }
+}
+
 /// Dictionary-keyed counterpart to [`split_owner_region_pair_cap`], computing
 /// the largest pair-table capacity whose rounded `Vec` + [`FlatTagTable`] +
 /// slot-cache retained bytes fit strictly within `region_bytes`, or `None` when
@@ -533,13 +622,7 @@ pub(super) fn split_owner_region_pair_cap<K: MergeGroupKey, V: DistinctValue>(
 pub(super) fn split_dict_owner_region_pair_cap<V: DistinctValue>(
     region_bytes: usize,
 ) -> Option<usize> {
-    let full_cache_bytes =
-        DICT_LOCAL_SLOT_CACHE_SLOTS.saturating_mul(size_of::<DictCodeSlotEntry>());
-    let cache_bytes = if region_bytes >= full_cache_bytes.saturating_mul(2) {
-        full_cache_bytes
-    } else {
-        0
-    };
+    let cache_bytes = dict_slot_cache_budget_bytes(region_bytes);
     let hi = region_bytes / size_of::<DictDistinctPair<V>>().max(1);
     max_fitting_owner_entries(region_bytes, hi, |n| {
         owner_region_retained_bytes_for_sizes(
@@ -668,13 +751,7 @@ pub(super) fn split_owner_region_partial_pair_cap<K: MergeGroupKey, V: DistinctV
 pub(super) fn split_dict_owner_region_partial_pair_cap<V: DistinctValue>(
     region_bytes: usize,
 ) -> Option<usize> {
-    let full_cache_bytes =
-        DICT_LOCAL_SLOT_CACHE_SLOTS.saturating_mul(size_of::<DictCodeSlotEntry>());
-    let cache_bytes = if region_bytes >= full_cache_bytes.saturating_mul(2) {
-        full_cache_bytes
-    } else {
-        0
-    };
+    let cache_bytes = dict_slot_cache_budget_bytes(region_bytes);
     let hi = region_bytes / size_of::<DictDistinctPair<V>>().max(1);
     max_fitting_owner_entries(region_bytes, hi, |n| {
         owner_region_partial_retained_bytes_for_sizes(

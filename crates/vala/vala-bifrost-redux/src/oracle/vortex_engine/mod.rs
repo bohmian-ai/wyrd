@@ -382,23 +382,235 @@ impl VortexAggregateExec {
     ) -> Result<Arc<IngestOutput>, IngestError> {
         let diag_timings = work_diagnostics_enabled();
         let ingest_start = diag_timings.then(Instant::now);
-        let files_opened_metric = MetricBuilder::new(&metrics).counter(FILES_OPENED_METRIC, 0);
-        let scans_built_metric = MetricBuilder::new(&metrics).counter(SCANS_BUILT_METRIC, 0);
-        let segments_scanned_metric =
-            MetricBuilder::new(&metrics).counter(SEGMENTS_SCANNED_METRIC, 0);
-        let bytes_read_metric = MetricBuilder::new(&metrics).counter(BYTES_READ_METRIC, 0);
-        let hashes_computed_metric =
-            MetricBuilder::new(&metrics).counter(HASHES_COMPUTED_METRIC, 0);
-        let dict_slices_metric =
-            MetricBuilder::new(&metrics).counter(DICT_SLICES_MATERIALIZED_METRIC, 0);
-        let full_string_fallback_rows_metric =
-            MetricBuilder::new(&metrics).counter(FULL_STRING_FALLBACK_ROWS_METRIC, 0);
-        let ingest_ns_metric =
-            diag_timings.then(|| MetricBuilder::new(&metrics).counter(INGEST_NS_METRIC, 0));
-        if diag_timings {
-            let _ = MetricBuilder::new(&metrics).counter(GENERIC_DECODE_SPANS_METRIC, 0);
+        let ingest_metrics = IngestMetrics::new(&metrics, diag_timings);
+
+        let setup = IngestSetup::prepare(
+            Arc::clone(&spec),
+            &context,
+            ingest_metrics.full_string_fallback_rows.clone(),
+        )?;
+
+        // Optional adaptive semi-join pilot for unordered LIMIT K.
+        let (locked_keys, replay, mut remainder) =
+            setup.run_optional_pilot(&context, &ingest_metrics).await?;
+
+        // Short-circuit `LIMIT 0` without spawning any scan workers.
+        if let Some(locked) = &locked_keys
+            && matches!(locked.as_ref(), unordered_limit::LockedKeys::Empty)
+        {
+            return finish_empty_locked_ingest(
+                setup,
+                replay,
+                Arc::clone(locked),
+                &context,
+                aborted,
+            );
         }
 
+        let (query_depot, query_pool) =
+            crate::oracle::memory::RegionDepot::for_pool(Arc::clone(context.memory_pool()));
+        let worker_reservations =
+            IngestReservationPool::with_capacity(&query_pool, setup.worker_count)
+                .map_err(IngestError::from_df)?;
+        let shared_worker = Arc::new(IngestWorkerShared {
+            spec: Arc::clone(&setup.spec),
+            scheduler: Arc::clone(&setup.scheduler),
+            object_store: Arc::clone(&setup.object_store),
+            shared_dicts: Arc::clone(&setup.shared_dicts),
+            shared_eval: Arc::clone(&setup.shared_eval),
+            locked_keys: locked_keys.clone(),
+            query_pool,
+            query_depot,
+            disk_manager: Arc::clone(&setup.disk_manager),
+            attempt_cancel: setup.attempt_cancel.clone(),
+            vx_session: setup.vx_session.clone(),
+            partition_plan: setup.partition_plan,
+            worker_est_groups: setup.worker_est_groups,
+            metrics: ingest_metrics.clone(),
+        });
+
+        let mut handles = Vec::with_capacity(setup.worker_count);
+        for worker_idx in 0..setup.worker_count {
+            let shared = Arc::clone(&shared_worker);
+            let replay_w = replay.clone();
+            let tail = remainder.take();
+            handles.push(SpawnedTask::spawn(async move {
+                run_ingest_worker(worker_idx, shared, replay_w, tail).await
+            }));
+        }
+
+        drop(replay);
+        let collected = collect_worker_outputs(
+            handles,
+            worker_reservations,
+            ingest_start,
+            ingest_metrics.ingest_ns,
+        )
+        .await?;
+        // All replayed pilot batches, scheduler state, and shared dict-eval
+        // caches are no longer needed after Phase 1 ingest completes; drop them
+        // before Phase 2 merge so their memory reservations are returned to the
+        // pool immediately.
+        drop(shared_worker);
+        let IngestSetup {
+            spec,
+            partition_plan,
+            scheduler,
+            scheduler_res,
+            shared_dicts,
+            shared_eval,
+            ..
+        } = setup;
+        drop(scheduler);
+        drop(scheduler_res);
+        drop(shared_eval);
+
+        finalize_ingest_output(
+            spec,
+            &context,
+            aborted,
+            partition_plan,
+            shared_dicts,
+            locked_keys,
+            collected,
+        )
+        .await
+    }
+}
+
+/// Shared replay prefix buffered by the unordered `LIMIT K` pilot.
+type PilotReplayPrefix = Arc<(
+    Mutex<std::vec::IntoIter<vortex_datafusion::VortexScanBatch>>,
+    TrackedReservation,
+)>;
+
+/// Optional unread stream remainder handed from the pilot to worker 0.
+type PilotRemainder = Option<
+    futures_util::stream::BoxStream<'static, DataFusionResult<vortex_datafusion::VortexScanBatch>>,
+>;
+
+/// Awaits all spawned Phase-1 workers and gathers their states, arenas, and
+/// reservations into [`CollectedWorkers`].
+///
+/// # Errors
+///
+/// Propagates task join or worker execution errors.
+async fn collect_worker_outputs(
+    handles: Vec<SpawnedTask<Result<IngestWorkerOutput, IngestError>>>,
+    mut worker_reservations: IngestReservationPool,
+    ingest_start: Option<Instant>,
+    ingest_ns_metric: Option<datafusion::physical_plan::metrics::Count>,
+) -> Result<CollectedWorkers, IngestError> {
+    let worker_count = handles.len();
+    let mut worker_states = Vec::with_capacity(worker_count);
+    let mut worker_arenas = Vec::with_capacity(worker_count);
+    let mut worker_saw_compressed = Vec::with_capacity(worker_count);
+    let mut total_rows = 0u64;
+    for handle in handles {
+        let output = handle
+            .await
+            .map_err(|e| IngestError::Execution(format!("worker task join error: {e}")))??;
+        worker_states.push(output.state);
+        worker_arenas.push(output.arena);
+        worker_reservations.push_worker(output.tracked);
+        worker_saw_compressed.push(output.saw_compressed);
+        total_rows = total_rows.saturating_add(output.worker_rows);
+    }
+    Ok(CollectedWorkers {
+        worker_states,
+        worker_arenas,
+        worker_reservations,
+        worker_saw_compressed,
+        total_rows,
+        ingest_start,
+        ingest_ns_metric,
+    })
+}
+
+/// Phase-1 ingest counters shared across workers and the pilot.
+#[derive(Clone)]
+struct IngestMetrics {
+    /// Physical Vortex files opened across pilot and workers.
+    files_opened: datafusion::physical_plan::metrics::Count,
+    /// Per-range Vortex scan streams constructed.
+    scans_built: datafusion::physical_plan::metrics::Count,
+    /// Peeled segments scanned across workers.
+    segments_scanned: datafusion::physical_plan::metrics::Count,
+    /// File bytes read across pilot and workers.
+    bytes_read: datafusion::physical_plan::metrics::Count,
+    /// Group key hashes computed during ingest.
+    hashes_computed: datafusion::physical_plan::metrics::Count,
+    /// Dictionary slices materialized across pilot and workers.
+    dict_slices: datafusion::physical_plan::metrics::Count,
+    /// Rows that fell back to full string materialization during dict eval.
+    full_string_fallback_rows: datafusion::physical_plan::metrics::Count,
+    /// Optional wall-clock ingest nanoseconds when diagnostics are enabled.
+    ingest_ns: Option<datafusion::physical_plan::metrics::Count>,
+}
+
+impl IngestMetrics {
+    /// Registers all Phase-1 ingest counters on `metrics`.
+    fn new(metrics: &ExecutionPlanMetricsSet, diag_timings: bool) -> Self {
+        let ingest_ns =
+            diag_timings.then(|| MetricBuilder::new(metrics).counter(INGEST_NS_METRIC, 0));
+        if diag_timings {
+            let _ = MetricBuilder::new(metrics).counter(GENERIC_DECODE_SPANS_METRIC, 0);
+        }
+        Self {
+            files_opened: MetricBuilder::new(metrics).counter(FILES_OPENED_METRIC, 0),
+            scans_built: MetricBuilder::new(metrics).counter(SCANS_BUILT_METRIC, 0),
+            segments_scanned: MetricBuilder::new(metrics).counter(SEGMENTS_SCANNED_METRIC, 0),
+            bytes_read: MetricBuilder::new(metrics).counter(BYTES_READ_METRIC, 0),
+            hashes_computed: MetricBuilder::new(metrics).counter(HASHES_COMPUTED_METRIC, 0),
+            dict_slices: MetricBuilder::new(metrics).counter(DICT_SLICES_MATERIALIZED_METRIC, 0),
+            full_string_fallback_rows: MetricBuilder::new(metrics)
+                .counter(FULL_STRING_FALLBACK_ROWS_METRIC, 0),
+            ingest_ns,
+        }
+    }
+}
+
+/// Prepared Phase-1 ingest runtime resources owned by `run_ingest`.
+struct IngestSetup {
+    /// Immutable execution plan specification.
+    spec: Arc<VortexAggregateSpec>,
+    /// Number of parallel work-stealing ingest workers.
+    worker_count: usize,
+    /// Partition plan sized from scan row estimate and pool headroom.
+    partition_plan: PartitionPlan,
+    /// Object store backing the Vortex file scan.
+    object_store: Arc<dyn object_store::ObjectStore>,
+    /// Shared disk manager for optional ingest spilling.
+    disk_manager: Arc<datafusion::execution::disk_manager::DiskManager>,
+    /// Work-stealing morsel scheduler.
+    scheduler: Arc<MorselScheduler>,
+    /// Pool reservation backing `scheduler`.
+    scheduler_res: FusedReservation,
+    /// Shared query-scoped borrowed dictionary registry.
+    shared_dicts: Arc<SharedBorrowedDictRegistry>,
+    /// Shared query-scoped dictionary expression evaluation registry.
+    shared_eval: Arc<SharedDictEvalRegistry>,
+    /// Optional attempt-scoped cancellation token.
+    attempt_cancel: Option<tokio_util::sync::CancellationToken>,
+    /// Vortex session cloned for worker execution contexts.
+    vx_session: vortex::session::VortexSession,
+    /// Estimated groups per worker for spill sizing.
+    worker_est_groups: u64,
+}
+
+impl IngestSetup {
+    /// Initializes object store, partition plan, scheduler, and shared
+    /// dictionary/eval registries for Phase-1 ingest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IngestError`] if resolving the object store or reserving
+    /// scheduler memory fails.
+    fn prepare(
+        spec: Arc<VortexAggregateSpec>,
+        context: &Arc<TaskContext>,
+        full_string_fallback_rows_metric: datafusion::physical_plan::metrics::Count,
+    ) -> Result<Self, IngestError> {
         let pool = context.memory_pool();
         let object_store = context
             .runtime_env()
@@ -449,7 +661,7 @@ impl VortexAggregateExec {
         let decoded_onpair_cache = context
             .session_config()
             .get_extension::<crate::storage::DecodedOnPairCache>();
-        let attempt_cancel = super::bindings::bindings_for_task(&context)
+        let attempt_cancel = super::bindings::bindings_for_task(context)
             .ok()
             .and_then(|lock| lock.get().map(|b| b.grant().cancellation.clone()));
         let mut shared_dicts_reg = SharedBorrowedDictRegistry::with_onpair_cache(
@@ -476,402 +688,1086 @@ impl VortexAggregateExec {
         let disk_manager = Arc::clone(&context.runtime_env().disk_manager);
         let worker_est_groups = estimated_records / (worker_count.max(1) as u64);
         let vx_session = spec.vortex_source.vortex_session().clone();
+        Ok(Self {
+            spec,
+            worker_count,
+            partition_plan,
+            object_store,
+            disk_manager,
+            scheduler,
+            scheduler_res,
+            shared_dicts,
+            shared_eval,
+            attempt_cancel,
+            vx_session,
+            worker_est_groups,
+        })
+    }
 
-        // Optional adaptive semi-join pilot for unordered LIMIT K.
-        let (locked_keys, replay, mut remainder) = if let Some(limit) = spec.unordered_limit {
-            let pilot = run_unordered_limit_pilot(PilotContext {
-                limit,
-                layout: &spec.layout,
-                needed_cols: &spec.needed_scan_cols,
-                computed_cols: &spec.computed_cols,
-                scheduler: &scheduler,
-                vortex_source: &spec.vortex_source,
-                file_scan_config: &spec.file_scan_config,
-                object_store: &object_store,
-                shared_dicts: &shared_dicts,
-                shared_eval: &shared_eval,
-                session: &vx_session,
-                memory_pool: pool,
-            })
-            .await
-            .map_err(IngestError::from_df)?;
-            files_opened_metric.add(pilot.files_opened);
-            scans_built_metric.add(pilot.scans_built);
-            bytes_read_metric.add(pilot.bytes_read);
-            dict_slices_metric.add(pilot.dict_slices_materialized);
+    /// Runs the adaptive semi-join pilot when `unordered_limit` is configured.
+    ///
+    /// # Errors
+    ///
+    /// Propagates scan, cancellation, and memory-pool failures from the pilot.
+    async fn run_optional_pilot(
+        &self,
+        context: &Arc<TaskContext>,
+        metrics: &IngestMetrics,
+    ) -> Result<
+        (
+            Option<Arc<unordered_limit::LockedKeys>>,
+            Option<PilotReplayPrefix>,
+            PilotRemainder,
+        ),
+        IngestError,
+    > {
+        let Some(limit) = self.spec.unordered_limit else {
+            return Ok((None, None, None));
+        };
+        let pilot = run_unordered_limit_pilot(PilotContext {
+            limit,
+            layout: &self.spec.layout,
+            needed_cols: &self.spec.needed_scan_cols,
+            computed_cols: &self.spec.computed_cols,
+            scheduler: &self.scheduler,
+            vortex_source: &self.spec.vortex_source,
+            file_scan_config: &self.spec.file_scan_config,
+            object_store: &self.object_store,
+            shared_dicts: &self.shared_dicts,
+            shared_eval: &self.shared_eval,
+            session: &self.vx_session,
+            memory_pool: context.memory_pool(),
+        })
+        .await
+        .map_err(IngestError::from_df)?;
+        metrics.files_opened.add(pilot.files_opened);
+        metrics.scans_built.add(pilot.scans_built);
+        metrics.bytes_read.add(pilot.bytes_read);
+        metrics.dict_slices.add(pilot.dict_slices_materialized);
+        Ok((
+            pilot.locked,
+            Some(Arc::new((
+                Mutex::new(pilot.replayed_batches.into_iter()),
+                pilot.replayed_reservation,
+            ))),
+            pilot.remainder,
+        ))
+    }
+}
+
+/// Short-circuits `LIMIT 0` without spawning any scan workers.
+///
+/// # Errors
+///
+/// Reports dictionary finalization or merge-admission errors.
+fn finish_empty_locked_ingest(
+    setup: IngestSetup,
+    replay: Option<PilotReplayPrefix>,
+    locked: Arc<unordered_limit::LockedKeys>,
+    context: &Arc<TaskContext>,
+    aborted: &AtomicBool,
+) -> Result<Arc<IngestOutput>, IngestError> {
+    let IngestSetup {
+        spec,
+        partition_plan,
+        scheduler,
+        scheduler_res,
+        shared_dicts,
+        shared_eval,
+        ..
+    } = setup;
+    drop(scheduler);
+    drop(scheduler_res);
+    drop(shared_eval);
+    drop(replay);
+    let registry = Arc::try_unwrap(shared_dicts).map_err(|_| {
+        IngestError::Execution("SharedBorrowedDictRegistry still has active references".into())
+    })?;
+    let frozen_dicts = registry.freeze().map_err(IngestError::from_df)?;
+    let mut data = IngestPartitions::Locked {
+        locked,
+        layout: spec.layout.clone(),
+        accs: Vec::new(),
+        seen: Vec::new(),
+    };
+    let merge_grant = merge::MergeAdmission::acquire(
+        &mut data,
+        &spec.aggs,
+        spec.top_k.as_ref(),
+        context.memory_pool(),
+        spec.output_partitions.min(partition_plan.num_partitions()),
+    )
+    .map_err(IngestError::from_df)?;
+    if aborted.load(Ordering::Acquire) {
+        merge_grant.release_pending();
+    }
+    Ok(Arc::new(IngestOutput {
+        borrowed_dicts: frozen_dicts,
+        worker_arenas: Vec::new(),
+        partition_plan,
+        data,
+        total_rows: 0,
+        ingest_reservations: IngestReservationPool::default(),
+        merge_grant,
+    }))
+}
+
+/// Shared read-only handles cloned into every spawned Phase-1 ingest worker.
+struct IngestWorkerShared {
+    /// Execution plan specification.
+    spec: Arc<VortexAggregateSpec>,
+    /// Work-stealing morsel scheduler.
+    scheduler: Arc<MorselScheduler>,
+    /// Object store backing file reads.
+    object_store: Arc<dyn object_store::ObjectStore>,
+    /// Shared query-scoped borrowed dictionary registry.
+    shared_dicts: Arc<SharedBorrowedDictRegistry>,
+    /// Shared dictionary evaluation registry.
+    shared_eval: Arc<SharedDictEvalRegistry>,
+    /// Optional locked keys for unordered `LIMIT K`.
+    locked_keys: Option<Arc<unordered_limit::LockedKeys>>,
+    /// Query-scoped depot-backed memory pool.
+    query_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    /// Shared region depot for worker reservations.
+    query_depot: Arc<crate::oracle::memory::RegionDepot>,
+    /// Disk manager for optional ingest spilling.
+    disk_manager: Arc<datafusion::execution::disk_manager::DiskManager>,
+    /// Optional attempt cancellation token.
+    attempt_cancel: Option<tokio_util::sync::CancellationToken>,
+    /// Vortex session for execution contexts.
+    vx_session: vortex::session::VortexSession,
+    /// Runtime partition plan.
+    partition_plan: PartitionPlan,
+    /// Estimated groups per worker.
+    worker_est_groups: u64,
+    /// Shared metric counters.
+    metrics: IngestMetrics,
+}
+
+/// Output produced by one completed Phase-1 ingest worker.
+struct IngestWorkerOutput {
+    /// Final worker aggregation state.
+    state: WorkerState,
+    /// Worker-local string bump arena.
+    arena: StrArena,
+    /// Total rows ingested by this worker.
+    worker_rows: u64,
+    /// Tracked memory reservation for this worker's state and arena.
+    tracked: TrackedReservation,
+    /// Whether this worker observed any compressed `OnPair` dictionary.
+    saw_compressed: bool,
+}
+
+/// Per-column binding context passed to [`decode_column_with_prepared_lane`].
+struct PreparedLaneColumnCtx<'a> {
+    /// Immutable file identity for the currently active morsel, if known.
+    file_identity: Option<crate::storage::file_cache::ObjectIdentity>,
+    /// Projected column index within `needed_scan_cols`.
+    col_idx: usize,
+    /// Optional parent `StructArray` validity mask and starting row offset
+    /// within that mask when the parent struct carries nulls.
+    parent_validity: Option<(&'a vortex::mask::Mask, usize)>,
+}
+
+/// Returns `true` when `arr` (after peeling outer `Slice` wrappers) is a
+/// FastLanes `BitPacked` or `FoR` integer array eligible for streaming chunk
+/// unpack without prepared-lane materialization.
+fn is_streamable_packed_int_col(arr: &vortex::array::ArrayRef) -> bool {
+    use vortex::array::arrays::Slice;
+    use vortex::array::arrays::slice::SliceArraySlotsExt as _;
+    use vortex::dtype::{DType, PType};
+    use vortex::encodings::fastlanes::{BitPacked, FoR};
+
+    let DType::Primitive(ptype, _) = arr.dtype() else {
+        return false;
+    };
+    if !matches!(
+        ptype,
+        PType::I8
+            | PType::I16
+            | PType::I32
+            | PType::I64
+            | PType::U8
+            | PType::U16
+            | PType::U32
+            | PType::U64
+    ) {
+        return false;
+    }
+    let mut cur = arr;
+    while let Some(sliced) = cur.as_opt::<Slice>() {
+        cur = sliced.child();
+    }
+    cur.as_opt::<BitPacked>().is_some() || cur.as_opt::<FoR>().is_some()
+}
+
+/// Converts a Vortex error into a [`DataFusionError::External`].
+fn vx_err(err: vortex::error::VortexError) -> DataFusionError {
+    DataFusionError::External(Box::new(err))
+}
+
+/// Converts a native Vortex `Dict` leaf into [`vector::VortexColumn::Dict`]
+/// when its values are primitive or utf8/binary.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] if code or validity execution fails.
+fn try_build_dict_column_native(
+    arr: &vortex::array::ArrayRef,
+    offset: usize,
+    len: usize,
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<Option<vector::VortexColumn>> {
+    use vortex::array::arrays::dict::DictArraySlotsExt as _;
+    use vortex::array::arrays::runend::{RunEndArrayExt as _, RunEndArraySlotsExt as _};
+    use vortex::array::arrays::{Dict, PrimitiveArray, RunEnd};
+    use vortex::dtype::DType;
+
+    let Some(dict) = arr.as_opt::<Dict>() else {
+        return Ok(None);
+    };
+    let vals = vector::unwrap_prim_extension(vector::unwrap_shared(dict.values().clone()));
+    if !(vals.dtype().is_primitive() || matches!(vals.dtype(), DType::Utf8(_) | DType::Binary(_))) {
+        return Ok(None);
+    }
+    let raw_codes = dict.codes();
+    let codes_validity = raw_codes
+        .validity()
+        .map_err(vx_err)?
+        .execute_mask(raw_codes.len(), ctx)
+        .map_err(vx_err)?;
+    let codes = if is_streamable_packed_int_col(raw_codes) {
+        vector::DictCodes::Packed(raw_codes.clone())
+    } else if let Some(ree) = raw_codes.as_opt::<RunEnd>()
+        && ree.values().dtype().is_primitive()
+    {
+        vector::DictCodes::RunEnd {
+            ends: ree
+                .ends()
+                .clone()
+                .execute::<PrimitiveArray>(ctx)
+                .map_err(vx_err)?,
+            values: ree
+                .values()
+                .clone()
+                .execute::<PrimitiveArray>(ctx)
+                .map_err(vx_err)?,
+            ree_offset: ree.offset(),
+            source: raw_codes.clone(),
+        }
+    } else {
+        vector::DictCodes::Primitive(
+            raw_codes
+                .clone()
+                .execute::<PrimitiveArray>(ctx)
+                .map_err(vx_err)?,
+        )
+    };
+    Ok(Some(vector::VortexColumn::Dict {
+        codes,
+        codes_validity,
+        values: vals,
+        compacted: None,
+        offset,
+        len,
+    }))
+}
+
+/// Attempts to build a native non-lane [`vector::VortexColumn`] (`Constant`,
+/// `Dict`, `OnPair`, `RunEnd`, or FastLanes `PackedPrimitive`) when no parent
+/// validity mask must be intersected.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] if Vortex code or validity execution fails.
+fn try_build_native_column_without_lane(
+    arr: &vortex::array::ArrayRef,
+    offset: usize,
+    len: usize,
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<Option<vector::VortexColumn>> {
+    use vortex::array::arrays::runend::{RunEndArrayExt as _, RunEndArraySlotsExt as _};
+    use vortex::array::arrays::slice::SliceArraySlotsExt as _;
+    use vortex::array::arrays::{Constant, PrimitiveArray, RunEnd, Slice};
+
+    if let Some(constant) = arr.as_opt::<Constant>() {
+        let mut scalar = constant.scalar().clone();
+        while let Some(ext) = scalar.as_extension_opt() {
+            scalar = ext.to_storage_scalar();
+        }
+        return Ok(Some(vector::VortexColumn::Constant { scalar, len }));
+    }
+    if let Some(dict_col) = try_build_dict_column_native(arr, offset, len, ctx)? {
+        return Ok(Some(dict_col));
+    }
+    let mut unwrapped_arr = vector::unwrap_shared(arr.clone());
+    let mut unwrapped_off = offset;
+    while let Some(sliced) = unwrapped_arr.as_opt::<Slice>() {
+        unwrapped_off += sliced.slice_range().start;
+        unwrapped_arr = vector::unwrap_shared(sliced.child().clone());
+    }
+    if unwrapped_arr.as_opt::<vortex_onpair::OnPair>().is_some() {
+        return Ok(Some(vector::VortexColumn::OnPair {
+            array: unwrapped_arr,
+            offset: unwrapped_off,
+            len,
+        }));
+    }
+    let storage = vector::unwrap_prim_extension(unwrapped_arr);
+    if let Some(ree) = storage.as_opt::<RunEnd>()
+        && ree.values().dtype().is_primitive()
+    {
+        let ends = ree
+            .ends()
+            .clone()
+            .execute::<PrimitiveArray>(ctx)
+            .map_err(vx_err)?;
+        let values = ree
+            .values()
+            .clone()
+            .execute::<PrimitiveArray>(ctx)
+            .map_err(vx_err)?;
+        let values_validity = values
+            .as_ref()
+            .validity()
+            .map_err(vx_err)?
+            .execute_mask(values.len(), ctx)
+            .map_err(vx_err)?;
+        return Ok(Some(vector::VortexColumn::RunEnd {
+            ends,
+            values,
+            values_validity,
+            offset: ree.offset() + unwrapped_off,
+            len,
+            source: storage,
+            source_offset: unwrapped_off,
+        }));
+    }
+    if is_streamable_packed_int_col(&storage) {
+        let validity = storage
+            .validity()
+            .map_err(vx_err)?
+            .execute_mask(storage.len(), ctx)
+            .map_err(vx_err)?;
+        return Ok(Some(vector::VortexColumn::PackedPrimitive {
+            array: storage,
+            validity,
+            offset: unwrapped_off,
+            len,
+        }));
+    }
+    Ok(None)
+}
+
+/// Decodes one peeled column window through `lane`, preserving compatible
+/// preparation across windows while enforcing file, child, dictionary-slice,
+/// physical-type, and parent/child validity rebind boundaries.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] if lane binding, window decoding,
+/// validity execution, or Arrow conversion fails.
+fn decode_column_with_prepared_lane(
+    arr: &vortex::array::ArrayRef,
+    offset: usize,
+    len: usize,
+    lane_ctx: PreparedLaneColumnCtx<'_>,
+    lane: &mut crate::oracle::vortex_scan::PreparedDecodeLane,
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<vector::VortexColumn> {
+    use vortex::array::arrays::slice::SliceArraySlotsExt as _;
+    use vortex::array::arrays::{PrimitiveArray, Slice};
+    use vortex::arrow::ExecuteArrowExt as _;
+
+    if lane_ctx.parent_validity.is_none()
+        && let Some(native) = try_build_native_column_without_lane(arr, offset, len, ctx)?
+    {
+        return Ok(native);
+    }
+
+    let mut unwrapped_arr = vector::unwrap_shared(arr.clone());
+    let mut unwrapped_off = offset;
+    while let Some(sliced) = unwrapped_arr.as_opt::<Slice>() {
+        unwrapped_off += sliced.slice_range().start;
+        unwrapped_arr = vector::unwrap_shared(sliced.child().clone());
+    }
+    let storage = vector::unwrap_prim_extension(unwrapped_arr);
+    let dict_slice =
+        crate::oracle::vortex_scan::extract_segment_identity_from_array(&storage).map(|id| {
             (
-                pilot.locked,
-                Some(Arc::new((
-                    Mutex::new(pilot.replayed_batches.into_iter()),
-                    pilot.replayed_reservation,
-                ))),
-                pilot.remainder,
+                u32::try_from(lane_ctx.col_idx).unwrap_or(u32::MAX),
+                id.segment_id,
             )
-        } else {
-            (None, None, None)
-        };
+        });
 
-        // Short-circuit `LIMIT 0` without spawning any scan workers.
-        if let Some(locked) = &locked_keys
-            && matches!(locked.as_ref(), unordered_limit::LockedKeys::Empty)
-        {
-            drop(scheduler);
-            drop(scheduler_res);
-            drop(replay);
-            let registry = Arc::try_unwrap(shared_dicts).map_err(|_| {
-                IngestError::Execution(
-                    "SharedBorrowedDictRegistry still has active references".into(),
-                )
-            })?;
-            let frozen_dicts = registry.freeze().map_err(IngestError::from_df)?;
-            let mut data = IngestPartitions::Locked {
-                locked: Arc::clone(locked),
-                layout: spec.layout.clone(),
-                accs: Vec::new(),
-                seen: Vec::new(),
-            };
-            let merge_grant = merge::MergeAdmission::acquire(
-                &mut data,
-                &spec.aggs,
-                spec.top_k.as_ref(),
-                context.memory_pool(),
-                spec.output_partitions.min(partition_plan.num_partitions()),
-            )
-            .map_err(IngestError::from_df)?;
-            if aborted.load(Ordering::Acquire) {
-                merge_grant.release_pending();
-            }
-            return Ok(Arc::new(IngestOutput {
-                borrowed_dicts: frozen_dicts,
-                worker_arenas: Vec::new(),
-                partition_plan,
-                data,
-                total_rows: 0,
-                ingest_reservations: IngestReservationPool::default(),
-                merge_grant,
-            }));
-        }
-
-        let (query_depot, query_pool) =
-            crate::oracle::memory::RegionDepot::for_pool(Arc::clone(pool));
-        let mut worker_reservations =
-            IngestReservationPool::with_capacity(&query_pool, worker_count)
-                .map_err(IngestError::from_df)?;
-        // Spawn exactly `W` work-stealing workers (NO 32-task MPMC channel!).
-        let mut handles = Vec::with_capacity(worker_count);
-        for worker_idx in 0..worker_count {
-            let replay = replay.clone();
-            let tail = remainder.take();
-            let sched = Arc::clone(&scheduler);
-            let spec_w = Arc::clone(&spec);
-            let store = Arc::clone(&object_store);
-            let sdicts = Arc::clone(&shared_dicts);
-            let seval = Arc::clone(&shared_eval);
-            let locked_c = locked_keys.clone();
-            let pool_c = Arc::clone(&query_pool);
-            let depot_c = Arc::clone(&query_depot);
-            let dm_c = Arc::clone(&disk_manager);
-            let cancel_c = attempt_cancel.clone();
-            let sess = vx_session.clone();
-            let files_opened_w = files_opened_metric.clone();
-            let scans_built_w = scans_built_metric.clone();
-            let segments_scanned_w = segments_scanned_metric.clone();
-            let bytes_read_w = bytes_read_metric.clone();
-            let hashes_computed_w = hashes_computed_metric.clone();
-            let dict_slices_w = dict_slices_metric.clone();
-
-            handles.push(SpawnedTask::spawn(async move {
-                let mut tracked = TrackedReservation::new(
-                    format!("VortexAggregateExec[p1:{worker_idx}]"),
-                    &pool_c,
-                );
-                let mut state = WorkerState::new_with_plan_and_depot(
-                    &spec_w.layout,
-                    &spec_w.aggs,
-                    &spec_w.scatter_spec,
-                    locked_c.map(|locked| (locked, &mut tracked)),
-                    Some(&pool_c),
-                    Some(depot_c),
-                    partition_plan,
-                )
-                .map_err(IngestError::from_df)?
-                .with_spill_context(dm_c, cancel_c, worker_est_groups);
-                let mut dict_cache = DictValuesCache::new(&pool_c);
-                let mut eval_cache = DictEvalCache::default();
-                let mut local_dicts = sdicts.snapshot();
-                let mut arena = StrArena::new();
-                let mut bufs = SegmentScratchBufs::default();
-                let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-                let mut ctx = sess.create_execution_ctx();
-                let mut worker_rows = 0u64;
-                let mut w_files_opened = 0usize;
-                let mut w_scans_built = 0usize;
-                let mut w_segments_scanned = 0usize;
-                let mut w_bytes_read = 0usize;
-
-                // Workers share the charged prefix. Only the first worker inherits
-                // the open stream, which starts immediately after the last replay batch.
-                let mut pending = replay.map(|prefix| {
-                    let batches = std::iter::from_fn(move || {
-                        prefix
-                            .0
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .next()
-                            .map(Ok)
-                    });
-                    futures_util::stream::iter(batches)
-                        .chain(futures_util::stream::iter(tail).flatten())
-                        .boxed()
-                });
-                loop {
-                    let (mut stream, morsel_units) = if let Some(stream) = pending.take() {
-                        (stream, 0)
-                    } else {
-                        let Some(morsel) = sched.next_for_worker(worker_idx) else {
-                            break;
-                        };
-                        let units = morsel.units;
-                        w_files_opened = w_files_opened.saturating_add(1);
-                        w_scans_built = w_scans_built.saturating_add(1);
-                        w_bytes_read =
-                            w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
-                        let open_fut = spec_w
-                            .vortex_source
-                            .open_scan_batches(
-                                Arc::clone(&store),
-                                &spec_w.file_scan_config,
-                                morsel.group_idx,
-                                morsel.file,
-                            )
-                            .map_err(IngestError::from_df)?;
-                        (open_fut.await.map_err(IngestError::from_df)?, units)
-                    };
-                    let mut morsel_batches = 0usize;
-                    while let Some(item) = stream.next().await {
-                        morsel_batches = morsel_batches.saturating_add(1);
-                        let batch = item.map_err(IngestError::from_df)?;
-                        let segs = peel_scan_batch(batch, &spec_w.needed_scan_cols, &mut ctx)
-                            .map_err(IngestError::from_df)?;
-                        for mut seg in segs {
-                            w_segments_scanned = w_segments_scanned.saturating_add(1);
-                            let mut eval_ctx = DictEvalCtx {
-                                cache: &mut eval_cache,
-                                shared_eval: &seval,
-                                shared_dicts: Some(&sdicts),
-                                session: &sess,
-                                ctx: &mut ctx,
-                            };
-                            materialize_computed_cols(
-                                &mut seg,
-                                &spec_w.computed_cols,
-                                &mut eval_ctx,
-                            )
-                            .map_err(IngestError::from_df)?;
-                            let mut scratch = WorkerScratch {
-                                dict_cache: &mut dict_cache,
-                                shared_dicts: &sdicts,
-                                shared_eval: Some(&seval),
-                                local_dicts: &mut local_dicts,
-                                arena: &mut arena,
-                                hasher: &hasher,
-                                ctx: &mut ctx,
-                            };
-                            worker_rows = worker_rows.saturating_add(seg.len as u64);
-                            state
-                                .ingest_segment(
-                                    &seg,
-                                    &spec_w.aggs,
-                                    &spec_w.scatter_spec,
-                                    &mut scratch,
-                                    &mut bufs,
-                                )
-                                .map_err(IngestError::from_df)?;
-                            drop(seg);
-                            eval_cache.release_segment_reservations();
-                        }
-                        let bytes = state
-                            .allocated_bytes()
-                            .saturating_add(arena.unreserved_bytes())
-                            .saturating_add(bufs.unreserved_bytes());
-                        state
-                            .reconcile_scatter_preadmit(&mut tracked, bytes, false)
-                            .map_err(IngestError::from_df)?;
-                    }
-                    if morsel_batches == 0 && morsel_units > 0 {
-                        sched.record_skipped_for_worker(worker_idx, morsel_units);
-                    }
-                }
-
-                {
-                    let mut scratch = WorkerScratch {
-                        dict_cache: &mut dict_cache,
-                        shared_dicts: &sdicts,
-                        shared_eval: Some(&seval),
-                        local_dicts: &mut local_dicts,
-                        arena: &mut arena,
-                        hasher: &hasher,
-                        ctx: &mut ctx,
-                    };
-                    state
-                        .flush_pending_dict_pre_agg(&spec_w.aggs, &mut scratch)
-                        .map_err(IngestError::from_df)?;
-                }
-                let saw_compressed = dict_cache.saw_compressed();
-                let w_dict_slices = dict_cache.slices_materialized();
-                dict_cache.clear();
-                eval_cache.clear();
-                state.flush_l2();
-                state.take_oom_err().map_err(IngestError::from_df)?;
-                files_opened_w.add(w_files_opened);
-                scans_built_w.add(w_scans_built);
-                segments_scanned_w.add(w_segments_scanned);
-                bytes_read_w.add(w_bytes_read);
-                hashes_computed_w.add(bufs.hashes_computed);
-                drop(bufs);
-                dict_slices_w.add(w_dict_slices);
-                let final_bytes = state
-                    .allocated_bytes()
-                    .saturating_add(arena.unreserved_bytes());
-                state
-                    .reconcile_scatter_preadmit(&mut tracked, final_bytes, true)
-                    .map_err(IngestError::from_df)?;
-                Ok::<(WorkerState, StrArena, u64, TrackedReservation, bool), IngestError>((
-                    state,
-                    arena,
-                    worker_rows,
-                    tracked,
-                    saw_compressed,
-                ))
-            }));
-        }
-
-        drop(replay);
-        // Collect all workers' states, arenas, row counts, reservations, and
-        // whether each worker observed any compressed OnPair dictionary.
-        let mut worker_states = Vec::with_capacity(worker_count);
-        let mut worker_arenas = Vec::with_capacity(worker_count);
-        let mut worker_saw_compressed = Vec::with_capacity(worker_count);
-        let mut total_rows = 0u64;
-        for handle in handles {
-            let (st, arena, wrows, res, saw_comp) = handle
-                .await
-                .map_err(|e| IngestError::Execution(format!("worker task join error: {e}")))??;
-            worker_states.push(st);
-            worker_arenas.push(arena);
-            worker_reservations.push_worker(res);
-            worker_saw_compressed.push(saw_comp);
-            total_rows = total_rows.saturating_add(wrows);
-        }
-        // All replayed pilot batches, scheduler state, and shared dict-eval
-        // caches are no longer needed after Phase 1 ingest completes; drop them
-        // before Phase 2 merge so their memory reservations are returned to the
-        // pool immediately.
-        drop(scheduler);
-        drop(scheduler_res);
-        drop(shared_eval);
-
-        // Freeze shared borrowed dictionaries (single MemoryReservation for Phase 2).
-        let registry = Arc::try_unwrap(shared_dicts).map_err(|_| {
-            IngestError::Execution("SharedBorrowedDictRegistry still has active references".into())
-        })?;
-        let frozen_dicts = registry.freeze().map_err(IngestError::from_df)?;
-
-        // When Phase 1 observed mixed compressed OnPair dictionaries, re-decode
-        // ONLY the workers that actually saw a compressed dict (typically 1 worker
-        // on v2 files instead of scanning all 16 workers / 100M rows serially),
-        // offloaded to `spawn_blocking` so Tokio async worker threads never block.
-        let (worker_states, worker_arenas, mut ingest_res, frozen_dicts) =
-            if frozen_dicts.has_mixed_compressed() {
-                tokio::task::spawn_blocking(move || {
-                    redecode_dirty_workers(
-                        &mut worker_states,
-                        &mut worker_arenas,
-                        worker_reservations.workers_mut(),
-                        &worker_saw_compressed,
-                        &frozen_dicts,
-                    )?;
-                    Ok::<_, DataFusionError>((
-                        worker_states,
-                        worker_arenas,
-                        worker_reservations,
-                        frozen_dicts,
-                    ))
-                })
-                .await
-                .map_err(|e| IngestError::Execution(format!("redecode task join error: {e}")))?
-                .map_err(IngestError::from_df)?
-            } else {
+    let (bind_arr, win_range, owned_parent) =
+        if let Some((parent_mask, struct_win_start)) = lane_ctx.parent_validity {
+            if parent_mask.len() == storage.len() && struct_win_start == unwrapped_off {
                 (
-                    worker_states,
-                    worker_arenas,
-                    worker_reservations,
-                    frozen_dicts,
+                    storage,
+                    unwrapped_off..(unwrapped_off + len),
+                    Some(parent_mask.clone()),
                 )
-            };
-
-        let arenas = worker_arenas
-            .into_iter()
-            .map(|arena| arena.into_ingest_vec(&ingest_res))
-            .collect::<DataFusionResult<Vec<_>>>()
-            .map_err(IngestError::from_df)?;
-        let mut worker_states = worker_states;
-        for st in &mut worker_states {
-            st.take_scatter_reservations(&ingest_res)
-                .map_err(IngestError::from_df)?;
-        }
-        let store = StrStore::new(frozen_dicts.as_slice(), &arenas);
-        let mut data = if let Some(locked) = locked_keys {
-            assemble_locked_data(
-                locked,
-                &spec.layout,
-                worker_states,
-                ingest_res.workers_mut(),
-                &spec.aggs,
-                &store,
-            )
+            } else if parent_mask.len() == arr.len() && struct_win_start == offset {
+                (
+                    vector::unwrap_prim_extension(arr.clone()),
+                    offset..(offset + len),
+                    Some(parent_mask.clone()),
+                )
+            } else {
+                let sliced_storage = storage
+                    .slice(unwrapped_off..(unwrapped_off + len))
+                    .map_err(vx_err)?;
+                let sliced_parent = parent_mask.slice(struct_win_start..(struct_win_start + len));
+                (sliced_storage, 0..len, Some(sliced_parent))
+            }
         } else {
-            assemble_ingest_partitions(
-                worker_states,
-                &spec.layout,
-                &spec.aggs,
-                &store,
-                partition_plan.num_partitions(),
-                context.memory_pool(),
-                &ingest_res,
-            )
-            .map_err(IngestError::from_df)?
+            (storage, unwrapped_off..(unwrapped_off + len), None)
         };
+    lane.bind(
+        &bind_arr,
+        lane_ctx.file_identity,
+        dict_slice,
+        owned_parent.as_ref(),
+        ctx,
+    )
+    .map_err(vx_err)?;
+    let decoded = lane.decode_window(win_range, ctx).map_err(vx_err)?;
 
-        if let (Some(start), Some(counter)) = (ingest_start, ingest_ns_metric) {
-            counter.add(usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX));
+    if decoded.dtype().is_primitive() {
+        let prim = decoded.execute::<PrimitiveArray>(ctx).map_err(vx_err)?;
+        let validity = prim
+            .as_ref()
+            .validity()
+            .map_err(vx_err)?
+            .execute_mask(prim.len(), ctx)
+            .map_err(vx_err)?;
+        return Ok(vector::VortexColumn::Primitive {
+            array: prim,
+            validity,
+            offset: 0,
+            len,
+        });
+    }
+    Ok(vector::VortexColumn::ArrowFallback {
+        array: decoded.execute_arrow(None, ctx).map_err(vx_err)?,
+        offset: 0,
+        len,
+    })
+}
+
+/// Peels one struct leaf window `(leaf, base_off, base_len)` into
+/// common-refinement [`vector::DecodedSegment`]s using `lanes`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if struct execution or column decoding fails.
+fn peel_struct_leaf_with_prepared_lanes(
+    leaf: vortex::array::ArrayRef,
+    base_range: std::ops::Range<usize>,
+    needed_cols: &[usize],
+    file_identity: Option<crate::storage::file_cache::ObjectIdentity>,
+    lanes: &mut [crate::oracle::vortex_scan::PreparedDecodeLane],
+    ctx: &mut vortex::array::ExecutionCtx,
+    segments: &mut Vec<vector::DecodedSegment>,
+) -> DataFusionResult<()> {
+    use vortex::array::arrays::StructArray;
+    use vortex::array::arrays::struct_::StructArrayExt as _;
+
+    let (base_off, base_len) = (base_range.start, base_range.len());
+    let struct_arr = leaf.execute::<StructArray>(ctx).map_err(vx_err)?;
+    if needed_cols.is_empty() {
+        segments.push(vector::DecodedSegment {
+            len: base_len,
+            columns: Vec::new(),
+        });
+        return Ok(());
+    }
+    let struct_mask = struct_arr
+        .as_ref()
+        .validity()
+        .map_err(vx_err)?
+        .execute_mask(struct_arr.len(), ctx)
+        .map_err(vx_err)?;
+    let parent_mask = (!struct_mask.all_true()).then_some(struct_mask);
+
+    let mut col_runs: Vec<Vec<(vortex::array::ArrayRef, usize, usize, usize)>> =
+        Vec::with_capacity(needed_cols.len());
+    let mut boundaries = Vec::with_capacity(8);
+    boundaries.push(0_usize);
+    boundaries.push(base_len);
+    for &col_idx in needed_cols {
+        let mut runs = Vec::new();
+        let field = struct_arr.unmasked_field(col_idx);
+        let unwrapped_field = vector::unwrap_shared(field.clone());
+        if parent_mask.is_some()
+            && unwrapped_field.len() == struct_arr.len()
+            && unwrapped_field
+                .as_opt::<vortex::array::arrays::Chunked>()
+                .is_none()
+        {
+            runs.push((unwrapped_field, base_off, base_len, 0));
+        } else {
+            vector::peel_chunked_and_slice(field, base_off, base_len, 0, &mut runs);
         }
+        let mut pos = 0_usize;
+        for &(_, _, rlen, _) in &runs {
+            pos += rlen;
+            boundaries.push(pos);
+        }
+        col_runs.push(runs);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
 
-        let active_owners = spec
-            .output_partitions
-            .min(partition_plan.num_partitions())
-            .max(1);
-        let merge_grant = merge::MergeAdmission::acquire(
-            &mut data,
-            &spec.aggs,
-            spec.top_k.as_ref(),
-            context.memory_pool(),
-            active_owners,
+    let mut cursors: Vec<(usize, usize)> = vec![(0, 0); needed_cols.len()];
+    for win in boundaries.windows(2) {
+        let seg_len = win[1] - win[0];
+        if seg_len == 0 {
+            continue;
+        }
+        let struct_win_start = base_off + win[0];
+        let mut seg_cols = Vec::with_capacity(needed_cols.len());
+        for (ci, runs) in col_runs.iter().enumerate() {
+            let (run_idx, run_consumed) = &mut cursors[ci];
+            let (arr_ref, run_off, run_len, _) = &runs[*run_idx];
+            let col = decode_column_with_prepared_lane(
+                arr_ref,
+                *run_off + *run_consumed,
+                seg_len,
+                PreparedLaneColumnCtx {
+                    file_identity,
+                    col_idx: ci,
+                    parent_validity: parent_mask.as_ref().map(|m| (m, struct_win_start)),
+                },
+                &mut lanes[ci],
+                ctx,
+            )?;
+            seg_cols.push(col);
+            *run_consumed += seg_len;
+            if *run_consumed == *run_len {
+                *run_idx += 1;
+                *run_consumed = 0;
+            }
+        }
+        segments.push(vector::DecodedSegment {
+            len: seg_len,
+            columns: seg_cols,
+        });
+    }
+    Ok(())
+}
+
+/// Peels a [`vortex_datafusion::VortexScanBatch`] into common-refinement
+/// [`vector::DecodedSegment`]s while retaining per-column
+/// [`crate::oracle::vortex_scan::PreparedDecodeLane`]s across compatible
+/// windows using `ctx`'s allocator-equipped execution session.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if Vortex struct execution, prepared-lane
+/// decoding, or Arrow conversion fails.
+pub(crate) fn peel_scan_batch_with_prepared_lanes(
+    batch: vortex_datafusion::VortexScanBatch,
+    needed_cols: &[usize],
+    file_identity: Option<crate::storage::file_cache::ObjectIdentity>,
+    lanes: &mut Vec<crate::oracle::vortex_scan::PreparedDecodeLane>,
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<Vec<vector::DecodedSegment>> {
+    use vortex_datafusion::VortexScanBatch;
+
+    let chunk = match batch {
+        VortexScanBatch::Arrow(rb) => {
+            return peel_scan_batch(VortexScanBatch::Arrow(rb), needed_cols, ctx);
+        }
+        VortexScanBatch::Vortex(chunk) => chunk,
+    };
+    if chunk.is_empty() {
+        return Ok(Vec::new());
+    }
+    if lanes.len() < needed_cols.len() {
+        lanes.resize_with(
+            needed_cols.len(),
+            crate::oracle::vortex_scan::PreparedDecodeLane::new,
+        );
+    }
+
+    let mut outer_slices = Vec::new();
+    vector::peel_chunked_and_slice(&chunk, 0, chunk.len(), 0, &mut outer_slices);
+    let mut segments = Vec::with_capacity(outer_slices.len());
+    for (leaf, base_off, base_len, _) in outer_slices {
+        if base_len == 0 {
+            continue;
+        }
+        peel_struct_leaf_with_prepared_lanes(
+            leaf,
+            base_off..(base_off + base_len),
+            needed_cols,
+            file_identity,
+            lanes,
+            ctx,
+            &mut segments,
+        )?;
+    }
+    Ok(segments)
+}
+
+/// Mutable per-worker Phase-1 ingest state and scratch buffers.
+struct IngestWorkerRunner {
+    /// Worker aggregation state (hash tables, scatter buffers, or locked arrays).
+    state: WorkerState,
+    /// Tracked memory reservation covering `state`, `arena`, and `bufs`.
+    tracked: TrackedReservation,
+    /// Worker-local decoded dictionary cache.
+    dict_cache: DictValuesCache,
+    /// Worker-local dictionary expression evaluation cache.
+    eval_cache: DictEvalCache,
+    /// Worker-local snapshot of shared borrowed dictionaries.
+    local_dicts: Vec<german_str::BorrowedDict>,
+    /// Worker-local bump arena for non-dict strings.
+    arena: StrArena,
+    /// Reusable per-segment scratch buffers.
+    bufs: SegmentScratchBufs,
+    /// Fixed-seed byte hasher.
+    hasher: LocalByteHasher,
+    /// Vortex execution context.
+    ctx: vortex::array::ExecutionCtx,
+    /// Persistent per-column prepared decode lanes retained across compatible
+    /// windows within this worker's execution.
+    prepared_lanes: Vec<crate::oracle::vortex_scan::PreparedDecodeLane>,
+    /// Immutable file identity for the currently active morsel, if known.
+    current_file_identity: Option<crate::storage::file_cache::ObjectIdentity>,
+    /// Total rows ingested by this worker.
+    worker_rows: u64,
+    /// Total segments scanned by this worker.
+    segments_scanned: usize,
+}
+
+impl IngestWorkerRunner {
+    /// Initializes a worker runner for `worker_idx`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IngestError`] if reserving initial worker state fails.
+    fn new(worker_idx: usize, shared: &IngestWorkerShared) -> Result<Self, IngestError> {
+        let mut tracked = TrackedReservation::new(
+            format!("VortexAggregateExec[p1:{worker_idx}]"),
+            &shared.query_pool,
+        );
+        let state = WorkerState::new_with_plan_and_depot(
+            &shared.spec.layout,
+            &shared.spec.aggs,
+            &shared.spec.scatter_spec,
+            shared
+                .locked_keys
+                .clone()
+                .map(|locked| (locked, &mut tracked)),
+            Some(&shared.query_pool),
+            Some(Arc::clone(&shared.query_depot)),
+            shared.partition_plan,
+        )
+        .map_err(IngestError::from_df)?
+        .with_spill_context(
+            Arc::clone(&shared.disk_manager),
+            shared.attempt_cancel.clone(),
+            shared.worker_est_groups,
+        );
+        let prepared_lanes = (0..shared.spec.needed_scan_cols.len())
+            .map(|_| crate::oracle::vortex_scan::PreparedDecodeLane::new())
+            .collect();
+        Ok(Self {
+            state,
+            tracked,
+            dict_cache: DictValuesCache::new(&shared.query_pool),
+            eval_cache: DictEvalCache::default(),
+            local_dicts: shared.shared_dicts.snapshot(),
+            arena: StrArena::new(),
+            bufs: SegmentScratchBufs::default(),
+            hasher: LocalByteHasher::with_seed(BYTE_HASHER_SEED),
+            ctx: shared.vx_session.create_execution_ctx(),
+            prepared_lanes,
+            current_file_identity: None,
+            worker_rows: 0,
+            segments_scanned: 0,
+        })
+    }
+
+    /// Peels `batch` into segments through this worker's retained prepared
+    /// decode lanes, materializes computed columns, ingests each segment, and
+    /// reconciles the worker's memory reservation.
+    ///
+    /// # Errors
+    ///
+    /// Propagates decoding, computed-column evaluation, ingest, or OOM errors.
+    fn ingest_batch(
+        &mut self,
+        batch: vortex_datafusion::VortexScanBatch,
+        shared: &IngestWorkerShared,
+    ) -> Result<(), IngestError> {
+        let segs = peel_scan_batch_with_prepared_lanes(
+            batch,
+            &shared.spec.needed_scan_cols,
+            self.current_file_identity,
+            &mut self.prepared_lanes,
+            &mut self.ctx,
         )
         .map_err(IngestError::from_df)?;
-        if aborted.load(Ordering::Acquire) {
-            merge_grant.release_pending();
+        for mut seg in segs {
+            self.segments_scanned = self.segments_scanned.saturating_add(1);
+            let mut eval_ctx = DictEvalCtx {
+                cache: &mut self.eval_cache,
+                shared_eval: &shared.shared_eval,
+                shared_dicts: Some(&shared.shared_dicts),
+                session: &shared.vx_session,
+                ctx: &mut self.ctx,
+            };
+            materialize_computed_cols(&mut seg, &shared.spec.computed_cols, &mut eval_ctx)
+                .map_err(IngestError::from_df)?;
+            let mut scratch = WorkerScratch {
+                dict_cache: &mut self.dict_cache,
+                shared_dicts: &shared.shared_dicts,
+                shared_eval: Some(&shared.shared_eval),
+                local_dicts: &mut self.local_dicts,
+                arena: &mut self.arena,
+                hasher: &self.hasher,
+                ctx: &mut self.ctx,
+            };
+            self.worker_rows = self.worker_rows.saturating_add(seg.len as u64);
+            self.state
+                .ingest_segment(
+                    &seg,
+                    &shared.spec.aggs,
+                    &shared.spec.scatter_spec,
+                    &mut scratch,
+                    &mut self.bufs,
+                )
+                .map_err(IngestError::from_df)?;
+            drop(seg);
+            self.eval_cache.release_segment_reservations();
         }
-        Ok(Arc::new(IngestOutput {
-            borrowed_dicts: frozen_dicts,
-            worker_arenas: arenas,
-            partition_plan,
-            data,
-            total_rows,
-            ingest_reservations: ingest_res,
-            merge_grant,
-        }))
+        let bytes = self
+            .state
+            .allocated_bytes()
+            .saturating_add(self.arena.unreserved_bytes())
+            .saturating_add(self.bufs.unreserved_bytes());
+        self.state
+            .reconcile_scatter_preadmit(&mut self.tracked, bytes, false)
+            .map_err(IngestError::from_df)
     }
+
+    /// Flushes deferred dictionary pre-aggregation and L2 buffers, records
+    /// worker counters, and returns the finalized [`IngestWorkerOutput`].
+    ///
+    /// # Errors
+    ///
+    /// Reports deferred pre-aggregation flush, OOM, or final reconciliation errors.
+    fn finish(
+        mut self,
+        shared: &IngestWorkerShared,
+        files_opened: usize,
+        scans_built: usize,
+        bytes_read: usize,
+    ) -> Result<IngestWorkerOutput, IngestError> {
+        {
+            let mut scratch = WorkerScratch {
+                dict_cache: &mut self.dict_cache,
+                shared_dicts: &shared.shared_dicts,
+                shared_eval: Some(&shared.shared_eval),
+                local_dicts: &mut self.local_dicts,
+                arena: &mut self.arena,
+                hasher: &self.hasher,
+                ctx: &mut self.ctx,
+            };
+            self.state
+                .flush_pending_dict_pre_agg(&shared.spec.aggs, &mut scratch)
+                .map_err(IngestError::from_df)?;
+        }
+        let saw_compressed = self.dict_cache.saw_compressed();
+        let w_dict_slices = self.dict_cache.slices_materialized();
+        for lane in &mut self.prepared_lanes {
+            lane.clear();
+        }
+        self.dict_cache.clear();
+        self.eval_cache.clear();
+        self.state.flush_l2();
+        self.state.take_oom_err().map_err(IngestError::from_df)?;
+        shared.metrics.files_opened.add(files_opened);
+        shared.metrics.scans_built.add(scans_built);
+        shared.metrics.segments_scanned.add(self.segments_scanned);
+        shared.metrics.bytes_read.add(bytes_read);
+        shared
+            .metrics
+            .hashes_computed
+            .add(self.bufs.hashes_computed);
+        drop(self.bufs);
+        shared.metrics.dict_slices.add(w_dict_slices);
+        let final_bytes = self
+            .state
+            .allocated_bytes()
+            .saturating_add(self.arena.unreserved_bytes());
+        self.state
+            .reconcile_scatter_preadmit(&mut self.tracked, final_bytes, true)
+            .map_err(IngestError::from_df)?;
+        Ok(IngestWorkerOutput {
+            state: self.state,
+            arena: self.arena,
+            worker_rows: self.worker_rows,
+            tracked: self.tracked,
+            saw_compressed,
+        })
+    }
+}
+
+/// Runs one work-stealing Phase-1 ingest worker to completion.
+///
+/// # Errors
+///
+/// Propagates scan, decoding, aggregation, and memory-pool errors.
+async fn run_ingest_worker(
+    worker_idx: usize,
+    shared: Arc<IngestWorkerShared>,
+    replay: Option<PilotReplayPrefix>,
+    tail: PilotRemainder,
+) -> Result<IngestWorkerOutput, IngestError> {
+    let mut runner = IngestWorkerRunner::new(worker_idx, &shared)?;
+    let mut range_opener = crate::oracle::vortex_scan::LiveScanRangeOpener::new();
+    let mut w_files_opened = 0usize;
+    let mut w_scans_built = 0usize;
+    let mut w_bytes_read = 0usize;
+
+    // Workers share the charged prefix. Only the first worker inherits
+    // the open stream, which starts immediately after the last replay batch.
+    let mut pending = replay.map(|prefix| {
+        let batches = std::iter::from_fn(move || {
+            prefix
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .next()
+                .map(Ok)
+        });
+        futures_util::stream::iter(batches)
+            .chain(futures_util::stream::iter(tail).flatten())
+            .boxed()
+    });
+    loop {
+        let (mut stream, morsel_units) = if let Some(stream) = pending.take() {
+            runner.current_file_identity = None;
+            (
+                crate::oracle::vortex_scan::LiveScanBatchStream::untracked(stream),
+                0,
+            )
+        } else {
+            let Some(morsel) = shared.scheduler.next_for_worker(worker_idx) else {
+                range_opener.release();
+                break;
+            };
+            let units = morsel.units;
+            runner.current_file_identity =
+                Some(crate::storage::file_cache::ObjectIdentity::from_path(
+                    morsel.file.object_meta.location.as_ref(),
+                    morsel.file.object_meta.e_tag.as_deref(),
+                ));
+            w_scans_built = w_scans_built.saturating_add(1);
+            w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
+            let (stream, rebound) = range_opener
+                .open_range(
+                    &shared.spec.vortex_source,
+                    &shared.object_store,
+                    &shared.spec.file_scan_config,
+                    morsel.group_idx,
+                    morsel.file,
+                )
+                .await
+                .map_err(IngestError::from_df)?;
+            if !rebound {
+                w_files_opened = w_files_opened.saturating_add(1);
+            }
+            (stream, units)
+        };
+        let mut morsel_batches = 0usize;
+        while let Some(item) = stream.next().await {
+            morsel_batches = morsel_batches.saturating_add(1);
+            let batch = item.map_err(IngestError::from_df)?;
+            runner.ingest_batch(batch, &shared)?;
+        }
+        if morsel_batches == 0 && morsel_units > 0 {
+            shared
+                .scheduler
+                .record_skipped_for_worker(worker_idx, morsel_units);
+        }
+    }
+    range_opener.release();
+    runner.finish(&shared, w_files_opened, w_scans_built, w_bytes_read)
+}
+
+/// Collected Phase-1 worker states awaiting dictionary freeze and partitioning.
+struct CollectedWorkers {
+    /// Per-worker aggregation states.
+    worker_states: Vec<WorkerState>,
+    /// Per-worker string arenas.
+    worker_arenas: Vec<StrArena>,
+    /// Reservation pool holding per-worker tracked reservations.
+    worker_reservations: IngestReservationPool,
+    /// Whether each worker observed a compressed `OnPair` dictionary.
+    worker_saw_compressed: Vec<bool>,
+    /// Total ingested rows across all workers.
+    total_rows: u64,
+    /// Optional ingest start instant for timing diagnostics.
+    ingest_start: Option<Instant>,
+    /// Optional ingest nanoseconds metric counter.
+    ingest_ns_metric: Option<datafusion::physical_plan::metrics::Count>,
+}
+
+/// Offloads `redecode_dirty_workers` onto a blocking thread when Phase 1
+/// observed mixed compressed `OnPair` dictionaries.
+///
+/// # Errors
+///
+/// Reports task join or re-decoding errors.
+async fn redecode_mixed_compressed_if_needed(
+    mut worker_states: Vec<WorkerState>,
+    mut worker_arenas: Vec<StrArena>,
+    mut worker_reservations: IngestReservationPool,
+    worker_saw_compressed: Vec<bool>,
+    frozen_dicts: Arc<german_str::SharedBorrowedDicts>,
+) -> Result<
+    (
+        Vec<WorkerState>,
+        Vec<StrArena>,
+        IngestReservationPool,
+        Arc<german_str::SharedBorrowedDicts>,
+    ),
+    IngestError,
+> {
+    if !frozen_dicts.has_mixed_compressed() {
+        return Ok((
+            worker_states,
+            worker_arenas,
+            worker_reservations,
+            frozen_dicts,
+        ));
+    }
+    tokio::task::spawn_blocking(move || {
+        redecode_dirty_workers(
+            &mut worker_states,
+            &mut worker_arenas,
+            worker_reservations.workers_mut(),
+            &worker_saw_compressed,
+            &frozen_dicts,
+        )?;
+        Ok::<_, DataFusionError>((
+            worker_states,
+            worker_arenas,
+            worker_reservations,
+            frozen_dicts,
+        ))
+    })
+    .await
+    .map_err(|e| IngestError::Execution(format!("redecode task join error: {e}")))?
+    .map_err(IngestError::from_df)
+}
+
+/// Freezes shared dictionaries, re-decodes mixed compressed workers when needed,
+/// assembles partitioned ingest data, and acquires the Phase-2 merge grant.
+///
+/// # Errors
+///
+/// Reports dictionary freeze, re-decoding, partition assembly, or merge
+/// admission errors.
+async fn finalize_ingest_output(
+    spec: Arc<VortexAggregateSpec>,
+    context: &Arc<TaskContext>,
+    aborted: &AtomicBool,
+    partition_plan: PartitionPlan,
+    shared_dicts: Arc<SharedBorrowedDictRegistry>,
+    locked_keys: Option<Arc<unordered_limit::LockedKeys>>,
+    collected: CollectedWorkers,
+) -> Result<Arc<IngestOutput>, IngestError> {
+    let CollectedWorkers {
+        worker_states,
+        worker_arenas,
+        worker_reservations,
+        worker_saw_compressed,
+        total_rows,
+        ingest_start,
+        ingest_ns_metric,
+    } = collected;
+    let registry = Arc::try_unwrap(shared_dicts).map_err(|_| {
+        IngestError::Execution("SharedBorrowedDictRegistry still has active references".into())
+    })?;
+    let frozen_dicts = registry.freeze().map_err(IngestError::from_df)?;
+
+    let (mut worker_states, worker_arenas, mut ingest_res, frozen_dicts) =
+        redecode_mixed_compressed_if_needed(
+            worker_states,
+            worker_arenas,
+            worker_reservations,
+            worker_saw_compressed,
+            frozen_dicts,
+        )
+        .await?;
+
+    let arenas = worker_arenas
+        .into_iter()
+        .map(|arena| arena.into_ingest_vec(&ingest_res))
+        .collect::<DataFusionResult<Vec<_>>>()
+        .map_err(IngestError::from_df)?;
+    for st in &mut worker_states {
+        st.take_scatter_reservations(&ingest_res)
+            .map_err(IngestError::from_df)?;
+    }
+    let store = StrStore::new(frozen_dicts.as_slice(), &arenas);
+    let mut data = if let Some(locked) = locked_keys {
+        assemble_locked_data(
+            locked,
+            &spec.layout,
+            worker_states,
+            ingest_res.workers_mut(),
+            &spec.aggs,
+            &store,
+        )
+    } else {
+        assemble_ingest_partitions(
+            worker_states,
+            &spec.layout,
+            &spec.aggs,
+            &store,
+            partition_plan.num_partitions(),
+            context.memory_pool(),
+            &ingest_res,
+        )
+        .map_err(IngestError::from_df)?
+    };
+
+    if let (Some(start), Some(counter)) = (ingest_start, ingest_ns_metric) {
+        counter.add(usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX));
+    }
+
+    let active_owners = spec
+        .output_partitions
+        .min(partition_plan.num_partitions())
+        .max(1);
+    let merge_grant = merge::MergeAdmission::acquire(
+        &mut data,
+        &spec.aggs,
+        spec.top_k.as_ref(),
+        context.memory_pool(),
+        active_owners,
+    )
+    .map_err(IngestError::from_df)?;
+    if aborted.load(Ordering::Acquire) {
+        merge_grant.release_pending();
+    }
+    Ok(Arc::new(IngestOutput {
+        borrowed_dicts: frozen_dicts,
+        worker_arenas: arenas,
+        partition_plan,
+        data,
+        total_rows,
+        ingest_reservations: ingest_res,
+        merge_grant,
+    }))
 }
 
 /// Folds later workers into worker zero's already admitted buffers. Its
@@ -1069,6 +1965,154 @@ fn assemble_parts<K: GroupKey>(
     Ok(parts)
 }
 
+/// Collates `FixedPlusStr` worker states into narrow (`U64`) or wide (`U128`)
+/// main and empty-string partition slots.
+///
+/// # Errors
+///
+/// Refuses before constructing any directory that exceeds the query pool.
+fn assemble_fixed_plus_str_lanes(
+    narrow: bool,
+    worker_states: Vec<WorkerState>,
+    aggs: &[AggKind],
+    store: &StrStore<'_>,
+    num_partitions: usize,
+    charge: &mut TrackedReservation,
+    ingest: &IngestReservationPool,
+) -> DataFusionResult<FixedPlusStrPartitions> {
+    if narrow {
+        let mut main_parts = partition_slots(num_partitions, charge)?;
+        let mut empty_parts = partition_slots(num_partitions, charge)?;
+        for (w_idx, st) in worker_states.into_iter().enumerate() {
+            if let WorkerState::FixedPlusStr(fps) = st {
+                let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
+                match fps.lane {
+                    FixedPlusStrLane::U64 { main, empty_str } => {
+                        finish_into_parts(main, w16, aggs, store, &mut main_parts, charge, ingest)?;
+                        if let Some(s) = empty_str {
+                            finish_into_parts(
+                                *s,
+                                w16,
+                                aggs,
+                                store,
+                                &mut empty_parts,
+                                charge,
+                                ingest,
+                            )?;
+                        }
+                    }
+                    FixedPlusStrLane::U128 { .. } => {
+                        unreachable!("narrow FixedPlusStr always uses U64 lane")
+                    }
+                }
+            }
+        }
+        Ok(FixedPlusStrPartitions::U64 {
+            main: main_parts,
+            empty_str: empty_parts,
+        })
+    } else {
+        let mut main_parts = partition_slots(num_partitions, charge)?;
+        let mut empty_parts = partition_slots(num_partitions, charge)?;
+        for (w_idx, st) in worker_states.into_iter().enumerate() {
+            if let WorkerState::FixedPlusStr(fps) = st {
+                let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
+                match fps.lane {
+                    FixedPlusStrLane::U128 { main, empty_str } => {
+                        finish_into_parts(main, w16, aggs, store, &mut main_parts, charge, ingest)?;
+                        if let Some(s) = empty_str {
+                            finish_into_parts(
+                                *s,
+                                w16,
+                                aggs,
+                                store,
+                                &mut empty_parts,
+                                charge,
+                                ingest,
+                            )?;
+                        }
+                    }
+                    FixedPlusStrLane::U64 { .. } => {
+                        unreachable!("wide FixedPlusStr always uses U128 lane")
+                    }
+                }
+            }
+        }
+        Ok(FixedPlusStrPartitions::U128 {
+            main: main_parts,
+            empty_str: empty_parts,
+        })
+    }
+}
+
+/// Merges zero-key global accumulator states across all workers.
+fn assemble_empty_partitions(
+    worker_states: Vec<WorkerState>,
+    aggs: &[AggKind],
+    store: &StrStore<'_>,
+) -> IngestPartitions {
+    let mut merged_accs: Vec<AccSlot> = aggs.iter().map(AccSlot::init).collect();
+    for (w_idx, st) in worker_states.into_iter().enumerate() {
+        if let WorkerState::Empty { mut accs } = st {
+            let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
+            for (ai, kind) in aggs.iter().enumerate() {
+                accs[ai].tag_arena_id(kind, w16);
+                merged_accs[ai].merge(kind, accs[ai], store);
+            }
+        }
+    }
+    IngestPartitions::Empty { accs: merged_accs }
+}
+
+/// Extracts the `FixedU32` worker key state after flushing any active dense table.
+fn extract_fixed_u32_state(st: WorkerState) -> Option<WorkerKeyState<u32>> {
+    match st {
+        WorkerState::FixedU32 {
+            mut state, dense, ..
+        } => {
+            if let ingest::DenseU32Mode::Active(tbl) = dense {
+                tbl.flush_into_parts(&mut state);
+            }
+            Some(state)
+        }
+        _ => None,
+    }
+}
+
+/// Extracts the `FixedU64` worker key state.
+fn extract_fixed_u64_state(st: WorkerState) -> Option<WorkerKeyState<u64>> {
+    match st {
+        WorkerState::FixedU64 { state, .. } => Some(state),
+        _ => None,
+    }
+}
+
+/// Extracts the `FixedU128` worker key state.
+fn extract_fixed_u128_state(st: WorkerState) -> Option<WorkerKeyState<u128>> {
+    match st {
+        WorkerState::FixedU128 { state, .. } => Some(state),
+        _ => None,
+    }
+}
+
+/// Extracts the `GermanStr` worker key state.
+fn extract_german_str_state(
+    st: WorkerState,
+) -> Option<WorkerKeyState<german_str::HashedGermanStr>> {
+    match st {
+        WorkerState::GermanStr { state, .. } => Some(state),
+        _ => None,
+    }
+}
+
+/// Extracts the `RowBytes` worker key state.
+fn extract_row_bytes_state(st: WorkerState) -> Option<WorkerKeyState<german_str::HashedGermanStr>> {
+    match st {
+        WorkerState::RowBytes { state, .. } => Some(state),
+        _ => None,
+    }
+}
+
 /// Collates all workers' ingest states into the runtime-partitioned [`IngestPartitions`].
 ///
 /// # Errors
@@ -1087,19 +2131,7 @@ fn assemble_ingest_partitions(
 ) -> DataFusionResult<IngestPartitions> {
     let mut charge = TrackedReservation::new("VortexAggregateExec[partition slots]", pool);
     let data = match layout {
-        KeyLayout::Empty => {
-            let mut merged_accs: Vec<AccSlot> = aggs.iter().map(AccSlot::init).collect();
-            for (w_idx, st) in worker_states.into_iter().enumerate() {
-                if let WorkerState::Empty { mut accs } = st {
-                    let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
-                    for (ai, kind) in aggs.iter().enumerate() {
-                        accs[ai].tag_arena_id(kind, w16);
-                        merged_accs[ai].merge(kind, accs[ai], store);
-                    }
-                }
-            }
-            IngestPartitions::Empty { accs: merged_accs }
-        }
+        KeyLayout::Empty => assemble_empty_partitions(worker_states, aggs, store),
         KeyLayout::FixedU32(schema) => IngestPartitions::FixedU32 {
             schema: schema.clone(),
             parts: assemble_parts(
@@ -1109,17 +2141,7 @@ fn assemble_ingest_partitions(
                 num_partitions,
                 &mut charge,
                 ingest,
-                |st| match st {
-                    WorkerState::FixedU32 {
-                        mut state, dense, ..
-                    } => {
-                        if let ingest::DenseU32Mode::Active(tbl) = dense {
-                            tbl.flush_into_parts(&mut state);
-                        }
-                        Some(state)
-                    }
-                    _ => None,
-                },
+                extract_fixed_u32_state,
             )?,
         },
         KeyLayout::FixedU64(schema) => IngestPartitions::FixedU64 {
@@ -1131,10 +2153,7 @@ fn assemble_ingest_partitions(
                 num_partitions,
                 &mut charge,
                 ingest,
-                |st| match st {
-                    WorkerState::FixedU64 { state, .. } => Some(state),
-                    _ => None,
-                },
+                extract_fixed_u64_state,
             )?,
         },
         KeyLayout::FixedU128(schema) => IngestPartitions::FixedU128 {
@@ -1146,10 +2165,7 @@ fn assemble_ingest_partitions(
                 num_partitions,
                 &mut charge,
                 ingest,
-                |st| match st {
-                    WorkerState::FixedU128 { state, .. } => Some(state),
-                    _ => None,
-                },
+                extract_fixed_u128_state,
             )?,
         },
         KeyLayout::GermanStr(schema) => IngestPartitions::GermanStr {
@@ -1161,10 +2177,7 @@ fn assemble_ingest_partitions(
                 num_partitions,
                 &mut charge,
                 ingest,
-                |st| match st {
-                    WorkerState::GermanStr { state, .. } => Some(state),
-                    _ => None,
-                },
+                extract_german_str_state,
             )?,
         },
         KeyLayout::RowBytes(schema) => IngestPartitions::RowBytes {
@@ -1176,99 +2189,21 @@ fn assemble_ingest_partitions(
                 num_partitions,
                 &mut charge,
                 ingest,
-                |st| match st {
-                    WorkerState::RowBytes { state, .. } => Some(state),
-                    _ => None,
-                },
+                extract_row_bytes_state,
             )?,
         },
-        KeyLayout::FixedPlusStr(schema) => {
-            if schema.is_narrow_fixed() {
-                let mut main_parts = partition_slots(num_partitions, &mut charge)?;
-                let mut empty_parts = partition_slots(num_partitions, &mut charge)?;
-                for (w_idx, st) in worker_states.into_iter().enumerate() {
-                    if let WorkerState::FixedPlusStr(fps) = st {
-                        let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
-                        match fps.lane {
-                            FixedPlusStrLane::U64 { main, empty_str } => {
-                                finish_into_parts(
-                                    main,
-                                    w16,
-                                    aggs,
-                                    store,
-                                    &mut main_parts,
-                                    &mut charge,
-                                    ingest,
-                                )?;
-                                if let Some(s) = empty_str {
-                                    finish_into_parts(
-                                        *s,
-                                        w16,
-                                        aggs,
-                                        store,
-                                        &mut empty_parts,
-                                        &mut charge,
-                                        ingest,
-                                    )?;
-                                }
-                            }
-                            FixedPlusStrLane::U128 { .. } => {
-                                unreachable!("narrow FixedPlusStr always uses U64 lane")
-                            }
-                        }
-                    }
-                }
-                IngestPartitions::FixedPlusStr {
-                    schema: schema.clone(),
-                    lanes: FixedPlusStrPartitions::U64 {
-                        main: main_parts,
-                        empty_str: empty_parts,
-                    },
-                }
-            } else {
-                let mut main_parts = partition_slots(num_partitions, &mut charge)?;
-                let mut empty_parts = partition_slots(num_partitions, &mut charge)?;
-                for (w_idx, st) in worker_states.into_iter().enumerate() {
-                    if let WorkerState::FixedPlusStr(fps) = st {
-                        let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
-                        match fps.lane {
-                            FixedPlusStrLane::U128 { main, empty_str } => {
-                                finish_into_parts(
-                                    main,
-                                    w16,
-                                    aggs,
-                                    store,
-                                    &mut main_parts,
-                                    &mut charge,
-                                    ingest,
-                                )?;
-                                if let Some(s) = empty_str {
-                                    finish_into_parts(
-                                        *s,
-                                        w16,
-                                        aggs,
-                                        store,
-                                        &mut empty_parts,
-                                        &mut charge,
-                                        ingest,
-                                    )?;
-                                }
-                            }
-                            FixedPlusStrLane::U64 { .. } => {
-                                unreachable!("wide FixedPlusStr always uses U128 lane")
-                            }
-                        }
-                    }
-                }
-                IngestPartitions::FixedPlusStr {
-                    schema: schema.clone(),
-                    lanes: FixedPlusStrPartitions::U128 {
-                        main: main_parts,
-                        empty_str: empty_parts,
-                    },
-                }
-            }
-        }
+        KeyLayout::FixedPlusStr(schema) => IngestPartitions::FixedPlusStr {
+            schema: schema.clone(),
+            lanes: assemble_fixed_plus_str_lanes(
+                schema.is_narrow_fixed(),
+                worker_states,
+                aggs,
+                store,
+                num_partitions,
+                &mut charge,
+                ingest,
+            )?,
+        },
     };
     ingest.push_reservation(charge)?;
     Ok(data)

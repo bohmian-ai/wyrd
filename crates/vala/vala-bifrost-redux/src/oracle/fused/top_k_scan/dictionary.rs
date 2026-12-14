@@ -514,28 +514,53 @@ impl SharedProbeDictCache {
         }
     }
 
-    /// Returns a live [`Arc<RetiringProbeDict>`] for `source_values`, decoding
-    /// once under single-flight coordination and pre-admitting memory against
-    /// the shared query pool before allocating.
+    /// Estimates pre-admission bytes for decoding `source_values` before
+    /// touching optional caches or executing Vortex array decode.
+    fn estimate_decode_bytes(&self, source_values: &VortexArrayRef, has_retained: bool) -> usize {
+        // Admit the required decode before optional sharing. A retained
+        // flat dictionary already owns its payload. Other sources need
+        // 16-byte views and room for up to 8x compressed expansion.
+        let mut bytes = RetiringProbeDict::HANDLE_BYTES;
+        if source_values.dtype().is_nullable() {
+            bytes = bytes.saturating_add(source_values.len().div_ceil(8));
+        }
+        if has_retained || self.onpair_cache.is_some() {
+            bytes = bytes.saturating_add(RetiringProbeDict::SHARED_BYTES);
+        }
+        if self.onpair_cache.is_none() && source_values.is::<vortex::array::arrays::VarBinView>() {
+            bytes =
+                bytes.saturating_add(usize::try_from(source_values.nbytes()).unwrap_or(usize::MAX));
+        } else if !has_retained {
+            bytes = bytes
+                .saturating_add(source_values.len().saturating_mul(16))
+                .saturating_add(
+                    usize::try_from(source_values.nbytes())
+                        .unwrap_or(usize::MAX)
+                        .saturating_mul(8),
+                );
+        }
+        bytes
+    }
+
+    /// Acquires a cached probe dictionary entry or claims single-flight load
+    /// ownership with pre-admitted memory reservation.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] on cancellation, Vortex decoding failure,
-    /// lock poisoning, or memory-pool exhaustion.
-    fn get_or_decode_str(
-        self: &Arc<Self>,
+    /// Returns [`DataFusionError`] on cancellation, lock poisoning, or pool exhaustion.
+    fn acquire_probe_flight<'a>(
+        self: &'a Arc<Self>,
+        key: usize,
         source_values: &VortexArrayRef,
-        ctx: &mut ExecutionCtx,
-    ) -> DataFusionResult<Arc<RetiringProbeDict>> {
-        let key = source_values.addr();
-        let (reservation, retained_opt, flight) = loop {
+    ) -> DataFusionResult<ProbeFlightOutcome<'a>> {
+        loop {
             let mut guard = self.inner.lock().map_err(|_| {
                 DataFusionError::Execution("SharedProbeDictCache lock poisoned".to_owned())
             })?;
             match guard.get(&key) {
                 Some(ProbeSlot::Ready(entry)) => {
                     if let Some(dict) = entry.upgrade() {
-                        return Ok(dict);
+                        return Ok(ProbeFlightOutcome::Hit(dict));
                     }
                 }
                 Some(ProbeSlot::Loading(gate)) => {
@@ -550,35 +575,16 @@ impl SharedProbeDictCache {
             }
 
             check_cancelled(self.cancellation.as_ref())?;
-            // Admit the required decode before optional sharing. A retained
-            // flat dictionary already owns its payload. Other sources need
-            // 16-byte views and room for up to 8x compressed expansion.
             let retained = crate::storage::file_cache::extract_retained_flat_dict(source_values);
-            let mut bytes = RetiringProbeDict::HANDLE_BYTES;
-            if source_values.dtype().is_nullable() {
-                bytes = bytes.saturating_add(source_values.len().div_ceil(8));
-            }
-            if retained.is_some() || self.onpair_cache.is_some() {
-                bytes = bytes.saturating_add(RetiringProbeDict::SHARED_BYTES);
-            }
-            if self.onpair_cache.is_none()
-                && source_values.is::<vortex::array::arrays::VarBinView>()
-            {
-                bytes = bytes
-                    .saturating_add(usize::try_from(source_values.nbytes()).unwrap_or(usize::MAX));
-            } else if retained.is_none() {
-                bytes = bytes
-                    .saturating_add(source_values.len().saturating_mul(16))
-                    .saturating_add(
-                        usize::try_from(source_values.nbytes())
-                            .unwrap_or(usize::MAX)
-                            .saturating_mul(8),
-                    );
-            }
+            let bytes = self.estimate_decode_bytes(source_values, retained.is_some());
             let reservation = self.slots.new_empty();
             reservation.try_grow(bytes)?;
             let Some(gate) = optional_cache(DictFlight::new(&self.slots))? else {
-                break (reservation, retained, None);
+                return Ok(ProbeFlightOutcome::Load {
+                    reservation,
+                    retained,
+                    flight: None,
+                });
             };
             let loading = ProbeSlot::Loading(Arc::clone(&gate));
             if let Some(stale) = guard.get_mut(&key) {
@@ -586,18 +592,36 @@ impl SharedProbeDictCache {
             } else if optional_cache(guard.try_reserve_slot(&self.slots))?.is_some() {
                 guard.insert(key, loading);
             } else {
-                break (reservation, retained, None);
+                return Ok(ProbeFlightOutcome::Load {
+                    reservation,
+                    retained,
+                    flight: None,
+                });
             }
-            break (
+            return Ok(ProbeFlightOutcome::Load {
                 reservation,
                 retained,
-                Some(ProbeFlightGuard {
+                flight: Some(ProbeFlightGuard {
                     cache: self,
                     key,
                     gate,
                 }),
-            );
-        };
+            });
+        }
+    }
+
+    /// Decodes `source_values` into [`ProbeValues`] along with its validity
+    /// mask, sortedness cache owner handle, and retained payload byte count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if decoding or validity evaluation fails.
+    fn decode_probe_values(
+        &self,
+        source_values: &VortexArrayRef,
+        retained_opt: Option<RetainedFlatDict>,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<(ProbeValues, Mask, Option<SortednessOwnerHandle>, usize)> {
         let values = if let Some(retained) = retained_opt {
             ProbeValues::Shared(Arc::new(CachedDecodedVarBinView::from_retained_flat_dict(
                 retained,
@@ -631,35 +655,7 @@ impl SharedProbeDictCache {
                 )
             }
             ProbeValues::Shared(decoded_view) => {
-                let owner = match decoded_view.retained_flat_dict() {
-                    Some(RetainedFlatDict::Cached(entry)) => {
-                        Some(SortednessOwnerHandle::CachedFlatDict {
-                            ptr: Arc::as_ptr(entry) as usize,
-                            weak: Arc::downgrade(entry),
-                        })
-                    }
-                    Some(RetainedFlatDict::Uncached(entry)) => {
-                        Some(SortednessOwnerHandle::UncachedFlatDict {
-                            ptr: Arc::as_ptr(entry) as usize,
-                            weak: Arc::downgrade(entry),
-                        })
-                    }
-                    Some(
-                        RetainedFlatDict::CachedNullable(_) | RetainedFlatDict::UncachedNullable(_),
-                    ) => None,
-                    None => {
-                        if let Some(digest) = decoded_view.cache_key_digest() {
-                            Some(SortednessOwnerHandle::CacheDigest(digest))
-                        } else if decoded_view.is_cache_charged() {
-                            Some(SortednessOwnerHandle::DecodedVarBinView {
-                                ptr: Arc::as_ptr(decoded_view) as usize,
-                                weak: Arc::downgrade(decoded_view),
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                };
+                let owner = sortedness_owner_for_decoded_view(decoded_view);
                 let payload = if decoded_view.is_cache_charged() {
                     0
                 } else {
@@ -672,6 +668,34 @@ impl SharedProbeDictCache {
                 )
             }
         };
+        Ok((values, validity, sortedness_owner, payload_bytes))
+    }
+
+    /// Returns a live [`Arc<RetiringProbeDict>`] for `source_values`, decoding
+    /// once under single-flight coordination and pre-admitting memory against
+    /// the shared query pool before allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, Vortex decoding failure,
+    /// lock poisoning, or memory-pool exhaustion.
+    fn get_or_decode_str(
+        self: &Arc<Self>,
+        source_values: &VortexArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<Arc<RetiringProbeDict>> {
+        let key = source_values.addr();
+        let (reservation, retained_opt, flight) =
+            match self.acquire_probe_flight(key, source_values)? {
+                ProbeFlightOutcome::Hit(hit) => return Ok(hit),
+                ProbeFlightOutcome::Load {
+                    reservation,
+                    retained,
+                    flight,
+                } => (reservation, retained, flight),
+            };
+        let (values, validity, sortedness_owner, payload_bytes) =
+            self.decode_probe_values(source_values, retained_opt, ctx)?;
         let validity_bytes = match validity {
             Mask::Values(_) => validity.len().div_ceil(8),
             Mask::AllTrue(_) | Mask::AllFalse(_) => 0,
@@ -702,6 +726,50 @@ impl SharedProbeDictCache {
             *slot = ProbeSlot::Ready(Arc::downgrade(&entry));
         }
         Ok(entry)
+    }
+}
+
+/// Outcome of acquiring a probe dictionary single-flight slot.
+enum ProbeFlightOutcome<'a> {
+    /// Existing live decoded dictionary hit.
+    Hit(Arc<RetiringProbeDict>),
+    /// Caller owns decoding and publishing the new dictionary entry.
+    Load {
+        /// Pre-admitted decode memory reservation.
+        reservation: MemoryReservation,
+        /// Optional retained flat dictionary extracted directly from the source array.
+        retained: Option<RetainedFlatDict>,
+        /// Single-flight guard when shared publication was admitted.
+        flight: Option<ProbeFlightGuard<'a>>,
+    },
+}
+
+/// Derives the weak sortedness-cache owner handle for a shared decoded view.
+fn sortedness_owner_for_decoded_view(
+    decoded_view: &Arc<CachedDecodedVarBinView>,
+) -> Option<SortednessOwnerHandle> {
+    match decoded_view.retained_flat_dict() {
+        Some(RetainedFlatDict::Cached(entry)) => Some(SortednessOwnerHandle::CachedFlatDict {
+            ptr: Arc::as_ptr(entry) as usize,
+            weak: Arc::downgrade(entry),
+        }),
+        Some(RetainedFlatDict::Uncached(entry)) => Some(SortednessOwnerHandle::UncachedFlatDict {
+            ptr: Arc::as_ptr(entry) as usize,
+            weak: Arc::downgrade(entry),
+        }),
+        Some(RetainedFlatDict::CachedNullable(_) | RetainedFlatDict::UncachedNullable(_)) => None,
+        None => {
+            if let Some(digest) = decoded_view.cache_key_digest() {
+                Some(SortednessOwnerHandle::CacheDigest(digest))
+            } else if decoded_view.is_cache_charged() {
+                Some(SortednessOwnerHandle::DecodedVarBinView {
+                    ptr: Arc::as_ptr(decoded_view) as usize,
+                    weak: Arc::downgrade(decoded_view),
+                })
+            } else {
+                None
+            }
+        }
     }
 }
 

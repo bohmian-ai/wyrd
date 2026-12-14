@@ -13,6 +13,15 @@ enum ZonedScalarPlan {
         /// File-schema column name referenced by `col <> 0`.
         col_name: String,
     },
+    /// Single-column UTF-8 equality `SELECT COUNT(*) ... WHERE col = literal`
+    /// pruned directly from cached file-level `min`/`max`/`null_count` stats
+    /// when disjoint without opening a Vortex scan stream.
+    CountEqBytes {
+        /// Top-level physical column name referenced by `col = literal`.
+        col_name: String,
+        /// Target UTF-8 literal bytes.
+        literal: Vec<u8>,
+    },
 }
 
 /// Returns `true` when `dt` is a fixed-width integer Arrow type.
@@ -74,6 +83,37 @@ fn extract_int_col_name(expr: &Arc<dyn PhysicalExpr>) -> Option<String> {
         && is_int_data_type(cast.cast_type())
     {
         return extract_int_col_name(cast.expr());
+    }
+    None
+}
+
+/// Extracts non-null UTF-8 literal bytes from `expr`.
+fn extract_utf8_literal_bytes(expr: &Arc<dyn PhysicalExpr>) -> Option<Vec<u8>> {
+    let lit = (expr.as_ref() as &dyn Any).downcast_ref::<Literal>()?;
+    match lit.value() {
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => Some(s.as_bytes().to_vec()),
+        _ => None,
+    }
+}
+
+/// Matches a single-column UTF-8 equality `col = 'lit'` (or `'lit' = col`)
+/// predicate and returns `(col_name, literal_bytes)`.
+fn match_col_eq_utf8(pred: &Arc<dyn PhysicalExpr>) -> Option<(String, Vec<u8>)> {
+    let bin = (pred.as_ref() as &dyn Any).downcast_ref::<BinaryExpr>()?;
+    if *bin.op() != Operator::Eq {
+        return None;
+    }
+    if let Some(lit) = extract_utf8_literal_bytes(bin.right())
+        && let Some(col) = (bin.left().as_ref() as &dyn Any).downcast_ref::<Column>()
+    {
+        return Some((col.name().to_owned(), lit));
+    }
+    if let Some(lit) = extract_utf8_literal_bytes(bin.left())
+        && let Some(col) = (bin.right().as_ref() as &dyn Any).downcast_ref::<Column>()
+    {
+        return Some((col.name().to_owned(), lit));
     }
     None
 }
@@ -140,11 +180,22 @@ fn classify_zoned_scalar_plan(spec: &FusedScalarSpec) -> Option<ZonedScalarPlan>
         .iter()
         .all(|a| matches!(a, ScalarAggKind::CountStar))
         && let Some(pred) = spec.vortex_source.predicate()
-        && let Some(col_name) = match_col_not_eq_zero(pred)
-        && let Ok(file_idx) = file_schema.index_of(&col_name)
-        && is_int_data_type(file_schema.field(file_idx).data_type())
     {
-        return Some(ZonedScalarPlan::CountNotEqZero { col_name });
+        if let Some(col_name) = match_col_not_eq_zero(pred)
+            && let Ok(file_idx) = file_schema.index_of(&col_name)
+            && is_int_data_type(file_schema.field(file_idx).data_type())
+        {
+            return Some(ZonedScalarPlan::CountNotEqZero { col_name });
+        }
+        if let Some((col_name, literal)) = match_col_eq_utf8(pred)
+            && let Ok(file_col_idx) = file_schema.index_of(&col_name)
+            && matches!(
+                file_schema.field(file_col_idx).data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            )
+        {
+            return Some(ZonedScalarPlan::CountEqBytes { col_name, literal });
+        }
     }
 
     None
@@ -152,32 +203,43 @@ fn classify_zoned_scalar_plan(spec: &FusedScalarSpec) -> Option<ZonedScalarPlan>
 
 /// Extracts an integer value as `i128` from a non-null Vortex [`Scalar`]
 /// (unwrapping temporal/extension storage scalars when present).
+///
+/// Dispatches on [`DType`] first so non-matching probes never construct
+/// `VortexError` backtraces.
 fn scalar_to_i128(scalar: &Scalar) -> Option<i128> {
     if scalar.is_null() {
         return None;
     }
-    let unwrapped = scalar.as_extension_opt().map(|ext| ext.to_storage_scalar());
+    let unwrapped = matches!(scalar.dtype(), DType::Extension(_))
+        .then(|| scalar.as_extension_opt().map(|ext| ext.to_storage_scalar()))
+        .flatten();
     let scalar = unwrapped.as_ref().unwrap_or(scalar);
-    if let Some(dec) = scalar.as_decimal_opt() {
-        return match dec.decimal_value()? {
-            DecimalValue::I8(v) => Some(i128::from(v)),
-            DecimalValue::I16(v) => Some(i128::from(v)),
-            DecimalValue::I32(v) => Some(i128::from(v)),
-            DecimalValue::I64(v) => Some(i128::from(v)),
-            DecimalValue::I128(v) => Some(v),
-            DecimalValue::I256(_) => None,
-        };
-    }
-    let prim = scalar.as_primitive_opt()?;
-    match prim.ptype() {
-        PType::I8 => prim.as_::<i8>().map(i128::from),
-        PType::I16 => prim.as_::<i16>().map(i128::from),
-        PType::I32 => prim.as_::<i32>().map(i128::from),
-        PType::I64 => prim.as_::<i64>().map(i128::from),
-        PType::U8 => prim.as_::<u8>().map(i128::from),
-        PType::U16 => prim.as_::<u16>().map(i128::from),
-        PType::U32 => prim.as_::<u32>().map(i128::from),
-        PType::U64 => prim.as_::<u64>().map(i128::from),
+    match scalar.dtype() {
+        DType::Decimal(_, _) => {
+            let dec = scalar.as_decimal_opt()?;
+            match dec.decimal_value()? {
+                DecimalValue::I8(v) => Some(i128::from(v)),
+                DecimalValue::I16(v) => Some(i128::from(v)),
+                DecimalValue::I32(v) => Some(i128::from(v)),
+                DecimalValue::I64(v) => Some(i128::from(v)),
+                DecimalValue::I128(v) => Some(v),
+                DecimalValue::I256(_) => None,
+            }
+        }
+        DType::Primitive(_, _) => {
+            let prim = scalar.as_primitive_opt()?;
+            match prim.ptype() {
+                PType::I8 => prim.as_::<i8>().map(i128::from),
+                PType::I16 => prim.as_::<i16>().map(i128::from),
+                PType::I32 => prim.as_::<i32>().map(i128::from),
+                PType::I64 => prim.as_::<i64>().map(i128::from),
+                PType::U8 => prim.as_::<u8>().map(i128::from),
+                PType::U16 => prim.as_::<u16>().map(i128::from),
+                PType::U32 => prim.as_::<u32>().map(i128::from),
+                PType::U64 => prim.as_::<u64>().map(i128::from),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -189,7 +251,7 @@ fn scalar_to_u64(scalar: &Scalar) -> Option<u64> {
 
 /// Extracts an `f64` value from a non-null floating-point Vortex [`Scalar`].
 fn scalar_to_f64(scalar: &Scalar) -> Option<f64> {
-    if scalar.is_null() {
+    if scalar.is_null() || !matches!(scalar.dtype(), DType::Primitive(_, _)) {
         return None;
     }
     let prim = scalar.as_primitive_opt()?;
@@ -206,13 +268,17 @@ fn scalar_bytes_len(scalar: &Scalar) -> Option<usize> {
     if scalar.is_null() {
         return None;
     }
-    if let Some(u) = scalar.as_utf8_opt().and_then(|u| u.value()) {
-        return Some(u.len());
+    match scalar.dtype() {
+        DType::Utf8(_) => scalar
+            .as_utf8_opt()
+            .and_then(|u| u.value())
+            .map(|u| u.len()),
+        DType::Binary(_) => scalar
+            .as_binary_opt()
+            .and_then(|b| b.value())
+            .map(vortex::buffer::Buffer::len),
+        _ => None,
     }
-    if let Some(b) = scalar.as_binary_opt().and_then(|b| b.value()) {
-        return Some(b.len());
-    }
-    None
 }
 
 /// Extracts UTF-8 or binary bytes from a non-null Vortex [`Scalar`].
@@ -220,13 +286,17 @@ fn scalar_to_bytes(scalar: &Scalar) -> Option<Vec<u8>> {
     if scalar.is_null() {
         return None;
     }
-    if let Some(u) = scalar.as_utf8_opt().and_then(|u| u.value()) {
-        return Some(u.as_bytes().to_vec());
+    match scalar.dtype() {
+        DType::Utf8(_) => scalar
+            .as_utf8_opt()
+            .and_then(|u| u.value())
+            .map(|u| u.as_bytes().to_vec()),
+        DType::Binary(_) => scalar
+            .as_binary_opt()
+            .and_then(|b| b.value())
+            .map(|b| b.as_slice().to_vec()),
+        _ => None,
     }
-    if let Some(b) = scalar.as_binary_opt().and_then(|b| b.value()) {
-        return Some(b.as_slice().to_vec());
-    }
-    None
 }
 
 /// Reads an exact file-level statistic for `col_stats`, returning `None` if

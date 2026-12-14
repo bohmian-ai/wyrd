@@ -1309,6 +1309,63 @@ mod tests {
         }
     }
 
+    /// Exercises admission refusal on `planner` once the shared metadata ledger
+    /// is exhausted, verifying parse still succeeds uncached and neither cache
+    /// retains refused entries.
+    ///
+    /// # Panics
+    ///
+    /// Panics if ledger reservation fails or a refused entry enters either
+    /// cache.
+    async fn assert_ledger_refusal_keeps_caches_uncached(
+        oracle: &crate::resources::OracleResources,
+        planner: &super::OraclePlanner,
+        workloads: &wyrd_runtime::resources::WorkloadManager,
+        tenant: DataTenantId,
+        sql: &str,
+        plan: datafusion::logical_expr::LogicalPlan,
+    ) {
+        use std::time::{Duration, Instant};
+
+        let snapshot = oracle.snapshot().expect("snapshot");
+        let cap = snapshot.plan.managed_memory_bytes;
+        let idle = snapshot.oracle_memory_used_bytes;
+        let sql_key = sql.to_owned();
+        let key: super::LogicalPlanCacheKey = (sql_key.clone(), vec![]);
+        let fill = oracle
+            .metadata()
+            .try_reserve_metadata(cap.saturating_sub(idle))
+            .expect("exhaust ledger room");
+        let (_, uncached_parsed) = planner
+            .parse_query(
+                workloads,
+                tenant,
+                request(sql),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .expect("refusal must still parse query");
+        assert_eq!(uncached_parsed.tables.len(), 1);
+        assert!(
+            planner.parse_cache.get(&sql_key).is_none(),
+            "refused parse must not enter cache"
+        );
+        planner.put_logical_plan(key.clone(), plan);
+        assert!(
+            planner.get_logical_plan(&key).is_none(),
+            "refused logical plan must not enter cache"
+        );
+        drop(uncached_parsed);
+        drop(fill);
+        assert_eq!(
+            oracle
+                .snapshot()
+                .expect("snapshot")
+                .oracle_memory_used_bytes,
+            idle
+        );
+    }
+
     /// Parse and logical-template caches charge retained bytes on the shared
     /// Oracle ledger, continue uncached on admission refusal, and retain
     /// charges across cache eviction until the final borrower drops.
@@ -1325,13 +1382,7 @@ mod tests {
                 .expect("snapshot")
                 .oracle_memory_used_bytes
         };
-        let cap = oracle
-            .snapshot()
-            .expect("snapshot")
-            .plan
-            .managed_memory_bytes;
         let idle = used();
-
         let workloads = ProcessResources::new(std::num::NonZeroUsize::MIN, 1 << 30, 1 << 30)
             .workloads()
             .clone();
@@ -1404,32 +1455,124 @@ mod tests {
         );
 
         // 3. Admission refusal preserves valid uncached operation for both caches.
-        let fill = oracle
-            .metadata()
-            .try_reserve_metadata(cap.saturating_sub(idle))
-            .expect("exhaust ledger room");
-        let (_, uncached_parsed) = planner
-            .parse_query(
-                &workloads,
-                tenant,
-                request(sql),
-                Instant::now() + Duration::from_secs(5),
-            )
-            .await
-            .expect("refusal must still parse query");
-        assert_eq!(uncached_parsed.tables.len(), 1);
-        assert!(
-            planner.parse_cache.get(&sql_key).is_none(),
-            "refused parse must not enter cache"
+        assert_ledger_refusal_keeps_caches_uncached(
+            &oracle, &planner, &workloads, tenant, sql, plan,
+        )
+        .await;
+    }
+
+    /// Builds a minimal pinned cut fixture for `namespace`/`name` under
+    /// `tenant` for verification-scope cache tests.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the tenant table binding cannot be resolved.
+    fn make_scope_test_cut(
+        tenant: DataTenantId,
+        namespace: crate::namespaces::BifrostNamespace,
+        name: &str,
+    ) -> super::PinnedSealedTable {
+        let binding =
+            super::TenantTableBinding::resolve((tenant, super::TableRef::new(namespace, name)))
+                .expect("tenant table binding");
+        super::PinnedSealedTable {
+            binding,
+            table_uid: super::TableUid::from_bytes([11; 16]),
+            iceberg_table: super::super::exec::tests::projection_fixture_table(),
+            snapshot_id: Some(1),
+            snapshot_digest: "d1".to_owned(),
+            iceberg_file_paths: Arc::new(std::collections::BTreeSet::new()),
+            iceberg_files: Arc::new(Vec::new()),
+            cached_snapshot: Arc::new(crate::catalog::CachedPinnedSnapshot::empty_for_test()),
+            hot_files: Vec::new(),
+            hot_manifest_digest: "h1".to_owned(),
+            estimated_bytes: 0,
+            publication_revisions: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Asserts that `scope_wide` hits while `narrower_scopes` miss in both the
+    /// optimized logical and physical plan caches for `tenant` and `table_uid`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any narrower scope hits a tenant-wide cached plan.
+    fn assert_verification_scope_cache_isolation(
+        tenant: DataTenantId,
+        table_uid: super::TableUid,
+        scope_wide: super::VerificationRowScope,
+        narrower_scopes: &[super::VerificationRowScope],
+    ) {
+        use super::{
+            ExecutionPlan, OptimizedLogicalPlanCacheKey, OracleConfig, OraclePlanner,
+            PhysicalPlanCacheKey, PhysicalPlanTemplate,
+        };
+
+        let oracle = crate::resources::OracleResources::for_test();
+        let planner =
+            OraclePlanner::new(OracleConfig::default()).with_metadata_resources(oracle.metadata());
+        let sql = "SELECT * FROM bifrost.verification.results".to_owned();
+        let opt_key = |verification_scope| OptimizedLogicalPlanCacheKey {
+            tenant_id: tenant,
+            sql: sql.clone(),
+            params: Vec::new(),
+            tables: vec![(table_uid, 0)],
+            verification_scope,
+            is_distributed: false,
+        };
+        let empty_logical = datafusion::logical_expr::LogicalPlan::EmptyRelation(
+            datafusion::logical_expr::EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(datafusion::common::DFSchema::empty()),
+            },
         );
-        planner.put_logical_plan(key.clone(), plan);
+        planner.put_optimized_logical_plan(opt_key(scope_wide.clone()), empty_logical);
         assert!(
-            planner.get_logical_plan(&key).is_none(),
-            "refused logical plan must not enter cache"
+            planner
+                .get_optimized_logical_plan(&opt_key(scope_wide.clone()))
+                .is_some()
         );
-        drop(uncached_parsed);
-        drop(fill);
-        assert_eq!(used(), idle);
+        for narrower in narrower_scopes {
+            assert!(
+                planner
+                    .get_optimized_logical_plan(&opt_key(narrower.clone()))
+                    .is_none(),
+                "narrower verification principal must never hit tenant-wide optimized logical cache"
+            );
+        }
+
+        let phys_key = |verification_scope| PhysicalPlanCacheKey {
+            tenant_id: tenant,
+            sql: sql.clone(),
+            params: Vec::new(),
+            snapshots: vec![(table_uid, 0, Some(1))],
+            verification_scope,
+            partition_cap: 4,
+        };
+        let empty_phys: Arc<dyn ExecutionPlan> =
+            Arc::new(datafusion::physical_plan::empty::EmptyExec::new(Arc::new(
+                arrow::datatypes::Schema::empty(),
+            )));
+        planner.put_physical_plan(
+            phys_key(scope_wide.clone()),
+            PhysicalPlanTemplate {
+                plan: empty_phys,
+                vortex_leaves: Vec::new(),
+                listing_scopes: Vec::new(),
+                target_partitions: 1,
+                sized_row_groups: 0,
+                touches_gateway_payload: false,
+            },
+        );
+        assert!(planner.get_physical_plan(&phys_key(scope_wide)).is_some());
+        for narrower in narrower_scopes {
+            assert!(
+                planner
+                    .get_physical_plan(&phys_key(narrower.clone()))
+                    .is_none(),
+                "narrower verification principal must never hit tenant-wide physical cache"
+            );
+        }
     }
 
     /// Identical SQL queries on `bifrost.verification.*` across tenant-wide,
@@ -1443,11 +1586,7 @@ mod tests {
     /// across principals within the same tenant.
     #[tokio::test]
     async fn verification_row_scope_distinguishes_tenant_wide_family_version_and_revoked() {
-        use super::{
-            ExecutionPlan, OptimizedLogicalPlanCacheKey, OracleConfig, OraclePlanner,
-            PhysicalPlanCacheKey, PhysicalPlanTemplate, PinnedSealedTable, TableRef, TableUid,
-            TenantTableBinding, VerificationRowScope,
-        };
+        use super::VerificationRowScope;
         use crate::namespaces::BifrostNamespace;
         use wyrd_runtime::{CardPermissionScope, Permission, PermissionScope};
         use wyrd_spec::envelope::CardKind;
@@ -1460,27 +1599,10 @@ mod tests {
             ctx.data_tenant_id = tenant;
             ctx
         };
-        let make_cut = |namespace: BifrostNamespace, name: &str| {
-            let binding = TenantTableBinding::resolve((tenant, TableRef::new(namespace, name)))
-                .expect("tenant table binding");
-            PinnedSealedTable {
-                binding,
-                table_uid: TableUid::from_bytes([11; 16]),
-                iceberg_table: super::super::exec::tests::projection_fixture_table(),
-                snapshot_id: Some(1),
-                snapshot_digest: "d1".to_owned(),
-                iceberg_file_paths: Arc::new(std::collections::BTreeSet::new()),
-                iceberg_files: Arc::new(Vec::new()),
-                cached_snapshot: Arc::new(crate::catalog::CachedPinnedSnapshot::empty_for_test()),
-                hot_files: Vec::new(),
-                hot_manifest_digest: "h1".to_owned(),
-                estimated_bytes: 0,
-                publication_revisions: std::collections::HashMap::new(),
-            }
-        };
 
-        let verification_cut = make_cut(BifrostNamespace::Verification, "results");
-        let traces_cut = make_cut(BifrostNamespace::Traces, "spans");
+        let verification_cut =
+            make_scope_test_cut(tenant, BifrostNamespace::Verification, "results");
+        let traces_cut = make_scope_test_cut(tenant, BifrostNamespace::Traces, "spans");
 
         let tenant_wide_ctx = make_ctx(&[Permission::executions_read_any()]);
         let family_ctx = make_ctx(
@@ -1538,90 +1660,76 @@ mod tests {
             }
         }
 
-        // Verify both optimized logical and physical caches isolate these keys within the same tenant.
-        let oracle = crate::resources::OracleResources::for_test();
-        let planner =
-            OraclePlanner::new(OracleConfig::default()).with_metadata_resources(oracle.metadata());
-        let sql = "SELECT * FROM bifrost.verification.results".to_owned();
-        let table_uid = verification_cut.table_uid;
-        let opt_key = |verification_scope| OptimizedLogicalPlanCacheKey {
-            tenant_id: tenant,
-            sql: sql.clone(),
-            params: Vec::new(),
-            tables: vec![(table_uid, 0)],
-            verification_scope,
-            is_distributed: false,
-        };
-        let empty_logical = datafusion::logical_expr::LogicalPlan::EmptyRelation(
-            datafusion::logical_expr::EmptyRelation {
-                produce_one_row: false,
-                schema: Arc::new(datafusion::common::DFSchema::empty()),
-            },
+        assert_verification_scope_cache_isolation(
+            tenant,
+            verification_cut.table_uid,
+            scope_wide,
+            &[scope_family, scope_version, scope_revoked],
         );
-        planner.put_optimized_logical_plan(opt_key(scope_wide.clone()), empty_logical);
-        assert!(
-            planner
-                .get_optimized_logical_plan(&opt_key(scope_wide.clone()))
-                .is_some()
-        );
-        assert!(
-            planner
-                .get_optimized_logical_plan(&opt_key(scope_family.clone()))
-                .is_none(),
-            "family-scoped principal must never hit tenant-wide optimized logical cache"
-        );
-        assert!(
-            planner
-                .get_optimized_logical_plan(&opt_key(scope_version.clone()))
-                .is_none(),
-            "version-scoped principal must never hit tenant-wide optimized logical cache"
-        );
-        assert!(
-            planner
-                .get_optimized_logical_plan(&opt_key(scope_revoked.clone()))
-                .is_none(),
-            "revoked principal must never hit tenant-wide optimized logical cache"
-        );
+    }
 
-        let phys_key = |verification_scope| PhysicalPlanCacheKey {
-            tenant_id: tenant,
-            sql: sql.clone(),
+    /// Verifies that an oversized physical plan containing `big_scalar` is
+    /// weighed above `oversized_len` and rejected by the physical plan cache
+    /// without changing the shared memory ledger.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the physical plan estimator undercounts or admits the plan.
+    fn assert_oversized_physical_plan_rejected(
+        oracle: &crate::resources::OracleResources,
+        planner: &super::OraclePlanner,
+        big_scalar: datafusion::scalar::ScalarValue,
+        oversized_len: usize,
+        idle: usize,
+    ) {
+        use super::{
+            ExecutionPlan, PhysicalPlanCacheKey, PhysicalPlanTemplate, VerificationRowScope,
+            estimate_physical_plan_bytes,
+        };
+        use datafusion::physical_expr::expressions::Literal as PhysLiteral;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::projection::ProjectionExec;
+
+        let empty: Arc<dyn ExecutionPlan> =
+            Arc::new(EmptyExec::new(Arc::new(arrow::datatypes::Schema::empty())));
+        let phys_lit: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
+            Arc::new(PhysLiteral::new(big_scalar));
+        let proj: Arc<dyn ExecutionPlan> = Arc::new(
+            ProjectionExec::try_new(vec![(phys_lit, "huge".to_owned())], empty).expect("proj"),
+        );
+        let phys_template = PhysicalPlanTemplate {
+            plan: proj,
+            vortex_leaves: Vec::new(),
+            listing_scopes: Vec::new(),
+            target_partitions: 1,
+            sized_row_groups: 0,
+            touches_gateway_payload: false,
+        };
+        let phys_key = PhysicalPlanCacheKey {
+            tenant_id: DataTenantId::new_v7(),
+            sql: "SELECT repeat('x', 34603008)".to_owned(),
             params: Vec::new(),
-            snapshots: vec![(table_uid, 0, Some(1))],
-            verification_scope,
+            snapshots: Vec::new(),
+            verification_scope: VerificationRowScope::NotApplicable,
             partition_cap: 4,
         };
-        let empty_phys: Arc<dyn ExecutionPlan> =
-            Arc::new(datafusion::physical_plan::empty::EmptyExec::new(Arc::new(
-                arrow::datatypes::Schema::empty(),
-            )));
-        planner.put_physical_plan(
-            phys_key(scope_wide.clone()),
-            PhysicalPlanTemplate {
-                plan: empty_phys,
-                vortex_leaves: Vec::new(),
-                listing_scopes: Vec::new(),
-                target_partitions: 1,
-                sized_row_groups: 0,
-                touches_gateway_payload: false,
-            },
-        );
-        assert!(planner.get_physical_plan(&phys_key(scope_wide)).is_some());
+        let phys_bytes = estimate_physical_plan_bytes(&phys_key, &phys_template);
         assert!(
-            planner.get_physical_plan(&phys_key(scope_family)).is_none(),
-            "family-scoped principal must never hit tenant-wide physical cache"
+            phys_bytes >= oversized_len,
+            "physical estimator must account for folded literal bytes, got {phys_bytes}"
         );
+        planner.put_physical_plan(phys_key.clone(), phys_template);
         assert!(
-            planner
-                .get_physical_plan(&phys_key(scope_version))
-                .is_none(),
-            "version-scoped principal must never hit tenant-wide physical cache"
+            planner.get_physical_plan(&phys_key).is_none(),
+            "oversized physical plan must be rejected before admission"
         );
-        assert!(
-            planner
-                .get_physical_plan(&phys_key(scope_revoked))
-                .is_none(),
-            "revoked principal must never hit tenant-wide physical cache"
+        assert_eq!(
+            oracle
+                .snapshot()
+                .expect("snapshot")
+                .oracle_memory_used_bytes,
+            idle,
+            "rejected physical plan must not charge ledger"
         );
     }
 
@@ -1636,24 +1744,17 @@ mod tests {
     #[test]
     fn oversized_folded_literal_is_weighed_and_rejected_from_plan_caches() {
         use super::{
-            ExecutionPlan, LogicalPlanCacheKey, OptimizedLogicalPlanCacheKey, OracleConfig,
-            OraclePlanner, PhysicalPlanCacheKey, PhysicalPlanTemplate, VerificationRowScope,
-            estimate_logical_tree_bytes, estimate_physical_plan_bytes,
+            LogicalPlanCacheKey, OptimizedLogicalPlanCacheKey, OracleConfig, OraclePlanner,
+            VerificationRowScope, estimate_logical_tree_bytes,
         };
         use datafusion::logical_expr::{LogicalPlanBuilder, lit};
-        use datafusion::physical_expr::expressions::Literal as PhysLiteral;
-        use datafusion::physical_plan::empty::EmptyExec;
-        use datafusion::physical_plan::projection::ProjectionExec;
         use datafusion::scalar::ScalarValue;
 
         let oracle = crate::resources::OracleResources::for_test();
-        let used = || {
-            oracle
-                .snapshot()
-                .expect("snapshot")
-                .oracle_memory_used_bytes
-        };
-        let idle = used();
+        let idle = oracle
+            .snapshot()
+            .expect("snapshot")
+            .oracle_memory_used_bytes;
         let planner =
             OraclePlanner::new(OracleConfig::default()).with_metadata_resources(oracle.metadata());
 
@@ -1693,49 +1794,15 @@ mod tests {
             "oversized optimized logical plan must be rejected before admission"
         );
         assert_eq!(
-            used(),
+            oracle
+                .snapshot()
+                .expect("snapshot")
+                .oracle_memory_used_bytes,
             idle,
             "rejected logical plans must not charge ledger"
         );
 
         // 2. Physical plan with oversized folded literal.
-        let empty: Arc<dyn ExecutionPlan> =
-            Arc::new(EmptyExec::new(Arc::new(arrow::datatypes::Schema::empty())));
-        let phys_lit: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
-            Arc::new(PhysLiteral::new(big_scalar));
-        let proj: Arc<dyn ExecutionPlan> = Arc::new(
-            ProjectionExec::try_new(vec![(phys_lit, "huge".to_owned())], empty).expect("proj"),
-        );
-        let phys_template = PhysicalPlanTemplate {
-            plan: proj,
-            vortex_leaves: Vec::new(),
-            listing_scopes: Vec::new(),
-            target_partitions: 1,
-            sized_row_groups: 0,
-            touches_gateway_payload: false,
-        };
-        let phys_key = PhysicalPlanCacheKey {
-            tenant_id: DataTenantId::new_v7(),
-            sql: "SELECT repeat('x', 34603008)".to_owned(),
-            params: Vec::new(),
-            snapshots: Vec::new(),
-            verification_scope: VerificationRowScope::NotApplicable,
-            partition_cap: 4,
-        };
-        let phys_bytes = estimate_physical_plan_bytes(&phys_key, &phys_template);
-        assert!(
-            phys_bytes >= oversized_len,
-            "physical estimator must account for folded literal bytes, got {phys_bytes}"
-        );
-        planner.put_physical_plan(phys_key.clone(), phys_template);
-        assert!(
-            planner.get_physical_plan(&phys_key).is_none(),
-            "oversized physical plan must be rejected before admission"
-        );
-        assert_eq!(
-            used(),
-            idle,
-            "rejected physical plan must not charge ledger"
-        );
+        assert_oversized_physical_plan_rejected(&oracle, &planner, big_scalar, oversized_len, idle);
     }
 }

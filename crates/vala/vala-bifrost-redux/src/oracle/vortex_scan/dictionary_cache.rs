@@ -108,25 +108,29 @@ impl fmt::Debug for FrontCodedDictCache {
 }
 
 /// Outcome of cold-miss payload estimation for a front-coded dictionary.
+/// Ready-to-admit estimate produced by [`FrontCodedDictCache::estimate_cold_miss`].
+struct FrontCodedReadyEstimate {
+    /// Exact struct + offsets + validity + expanded payload byte charge.
+    estimated_bytes: usize,
+    /// Exact expanded UTF-8/binary payload bytes.
+    precomputed_payload_bytes: Option<usize>,
+    /// Precomputed validity mask reused during flat-dict expansion.
+    precomputed_validity: Option<vortex::mask::Mask>,
+    /// Whether the dictionary contains at least one NULL entry.
+    has_nulls: bool,
+    /// Canonical `VarBinView` array ready for direct expansion without
+    /// re-decompressing a compressed values leaf.
+    canonical_values: vortex::array::ArrayRef,
+    /// Temporary execution-pool reservation held while a newly
+    /// canonicalized values leaf lives on the stack.
+    staging_reservation: Option<MemoryReservation>,
+}
+
+/// Pre-allocation size estimate returned by [`FrontCodedDictCache::estimate_cold_miss`].
 enum FrontCodedEstimate {
     /// Ready to admit/build [`FlatDict`] or [`NullableFlatDict`] with exact
     /// pre-allocation `estimated_bytes` and canonicalized `canonical_values`.
-    Ready {
-        /// Exact struct + offsets + validity + expanded payload byte charge.
-        estimated_bytes: usize,
-        /// Exact expanded UTF-8/binary payload bytes.
-        precomputed_payload_bytes: Option<usize>,
-        /// Precomputed validity mask reused during flat-dict expansion.
-        precomputed_validity: Option<vortex::mask::Mask>,
-        /// Whether the dictionary contains at least one NULL entry.
-        has_nulls: bool,
-        /// Canonical `VarBinView` array ready for direct expansion without
-        /// re-decompressing a compressed values leaf.
-        canonical_values: vortex::array::ArrayRef,
-        /// Temporary execution-pool reservation held while a newly
-        /// canonicalized values leaf lives on the stack.
-        staging_reservation: Option<MemoryReservation>,
-    },
+    Ready(FrontCodedReadyEstimate),
     /// Dictionary exceeds `u32::MAX` bytes; fall back directly to Vortex's
     /// default front-coded decoder.
     FallbackToDefault,
@@ -340,6 +344,118 @@ impl FrontCodedDictCache {
             .map(Some)
     }
 
+    /// Looks up an already-allocated [`ChargedByteLengths`] owner for `key`
+    /// matching `expected_len` across session-local length caches so
+    /// fingerprint construction shares both the length array and its
+    /// independent reservation zero-copy.
+    fn existing_byte_lengths_from_lengths_cache(
+        &self,
+        key: FlatDictKey,
+        expected_len: usize,
+    ) -> Option<Arc<ChargedByteLengths>> {
+        let guard = self
+            .lengths_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for demand in [
+            FrontCodedLengthDemand::ByteLengthsAndEmptiness,
+            FrontCodedLengthDemand::CharLengthsAndEmptiness,
+        ] {
+            if let Some(entry) = guard.get(&(key, demand)).and_then(Weak::upgrade)
+                && entry.cached.charged_byte_lengths().len() == expected_len
+            {
+                return Some(Arc::clone(entry.cached.charged_byte_lengths()));
+            }
+        }
+        None
+    }
+
+    /// Looks up an already-allocated [`ChargedByteLengths`] owner for `key`
+    /// matching `expected_len` across resident and session-local fingerprint
+    /// caches so length-only consumers share both the length array and its
+    /// independent reservation zero-copy.
+    fn existing_byte_lengths_from_fingerprints(
+        &self,
+        key: FlatDictKey,
+        expected_len: usize,
+    ) -> Option<Arc<ChargedByteLengths>> {
+        if let Some(resident_lens) = self
+            .immutable_file_cache
+            .front_coded_fingerprints()
+            .get_charged_byte_lengths(key)
+            && resident_lens.len() == expected_len
+        {
+            return Some(resident_lens);
+        }
+        if let Some(entry) = self
+            .fingerprints_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .and_then(Weak::upgrade)
+            && entry.charged_byte_lengths().len() == expected_len
+        {
+            return Some(Arc::clone(entry.charged_byte_lengths()));
+        }
+        None
+    }
+
+    /// Wraps a process-wide resident front-coded fingerprint entry in a
+    /// query-scoped [`CachedFrontCodedFingerprintsEntry`] with a fresh
+    /// attempt-governed restart-block memo.
+    fn fingerprints_entry_from_resident(
+        &self,
+        resident: Arc<ResidentFrontCodedFingerprints>,
+    ) -> Arc<CachedFrontCodedFingerprintsEntry> {
+        let attempt_pool = self.attempt.memory_pool();
+        let memo_res = attempt_pool.as_ref().map(|pool| {
+            MemoryConsumer::new("bifrost-vortex-front-coded-restart-memo").register(pool)
+        });
+        Arc::new(CachedFrontCodedFingerprintsEntry {
+            table: Arc::clone(&resident.table),
+            byte_lengths: Arc::clone(&resident.byte_lengths),
+            raw_encoded: resident.raw_encoded.clone(),
+            empty_code: resident.empty_code,
+            extra_empty_codes: resident.extra_empty_codes.clone(),
+            block_memo: std::sync::Mutex::new(RestartBlockMemo::with_reservation(memo_res)),
+            pool: attempt_pool,
+            _reservation: None,
+            resident: Some(resident),
+            #[cfg(test)]
+            resolve_block_calls: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            decoded_compressed_views: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            max_decoded_compressed_views_per_call: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            streamed_entries_visited: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// Inserts `entry` into the session-scoped weak fingerprint cache for `key`,
+    /// returning an existing live strong handle if another caller won the race.
+    fn cache_fingerprints_entry(
+        &self,
+        key: FlatDictKey,
+        entry: Arc<CachedFrontCodedFingerprintsEntry>,
+    ) -> Arc<CachedFrontCodedFingerprintsEntry> {
+        let mut guard = self
+            .fingerprints_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_FINGERPRINT_CACHE_ENTRIES {
+            guard.retain(|_, weak| weak.strong_count() > 0);
+            if guard.len() >= MAX_FINGERPRINT_CACHE_ENTRIES {
+                guard.clear();
+            }
+        }
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        guard.insert(key, Arc::downgrade(&entry));
+        entry
+    }
+
     /// Synchronously retrieves or builds a governed
     /// [`CachedFrontCodedFingerprintsEntry`] directly from front-coded `values`
     /// without materializing an expanded [`FlatDict`] string payload buffer.
@@ -380,49 +496,17 @@ impl FrontCodedDictCache {
                 .front_coded_fingerprints()
                 .get(key)
         {
-            let attempt_pool = self.attempt.memory_pool();
-            let memo_res = attempt_pool.as_ref().map(|pool| {
-                MemoryConsumer::new("bifrost-vortex-front-coded-restart-memo").register(pool)
-            });
-            let entry = Arc::new(CachedFrontCodedFingerprintsEntry {
-                table: Arc::clone(&resident.table),
-                raw_encoded: resident.raw_encoded.clone(),
-                empty_code: resident.empty_code,
-                extra_empty_codes: resident.extra_empty_codes.clone(),
-                block_memo: std::sync::Mutex::new(RestartBlockMemo::with_reservation(memo_res)),
-                pool: attempt_pool,
-                _reservation: None,
-                _resident: Some(resident),
-                #[cfg(test)]
-                resolve_block_calls: std::sync::atomic::AtomicUsize::new(0),
-                #[cfg(test)]
-                decoded_compressed_views: std::sync::atomic::AtomicUsize::new(0),
-                #[cfg(test)]
-                max_decoded_compressed_views_per_call: std::sync::atomic::AtomicUsize::new(0),
-                #[cfg(test)]
-                streamed_entries_visited: std::sync::atomic::AtomicUsize::new(0),
-            });
-            let mut guard = self
-                .fingerprints_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.len() >= MAX_FINGERPRINT_CACHE_ENTRIES {
-                guard.retain(|_, weak| weak.strong_count() > 0);
-                if guard.len() >= MAX_FINGERPRINT_CACHE_ENTRIES {
-                    guard.clear();
-                }
-            }
-            if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
-                return Ok(existing);
-            }
-            guard.insert(key, Arc::downgrade(&entry));
-            return Ok(entry);
+            let entry = self.fingerprints_entry_from_resident(resident);
+            return Ok(self.cache_fingerprints_entry(key, entry));
         }
+        let shared_lengths = cache_key
+            .and_then(|key| self.existing_byte_lengths_from_lengths_cache(key, values.len()));
         let entry = match build_front_coded_fingerprints_direct(
             values,
             exec_ctx,
             &self.attempt,
             &self.immutable_file_cache,
+            shared_lengths,
         ) {
             Ok(entry) => Arc::new(entry),
             Err(FrontCodedDecodeErr::Vortex(err)) => return Err(err),
@@ -433,32 +517,17 @@ impl FrontCodedDictCache {
             }
         };
         if let Some(key) = cache_key {
-            if let Some(resources) = self.metadata_resources.as_ref() {
-                self.immutable_file_cache
+            if let Some(resources) = self.metadata_resources.as_ref()
+                && let Some(resident) = self
+                    .immutable_file_cache
                     .front_coded_fingerprints()
-                    .insert_governed(
-                        key,
-                        Arc::clone(&entry.table),
-                        entry.raw_encoded.clone(),
-                        entry.empty_code,
-                        entry.extra_empty_codes.clone(),
-                        resources,
-                    );
+                    .insert_governed(key, &entry, resources)
+            {
+                let wrapped = self.fingerprints_entry_from_resident(resident);
+                drop(entry);
+                return Ok(self.cache_fingerprints_entry(key, wrapped));
             }
-            let mut guard = self
-                .fingerprints_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.len() >= MAX_FINGERPRINT_CACHE_ENTRIES {
-                guard.retain(|_, weak| weak.strong_count() > 0);
-                if guard.len() >= MAX_FINGERPRINT_CACHE_ENTRIES {
-                    guard.clear();
-                }
-            }
-            if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
-                return Ok(existing);
-            }
-            guard.insert(key, Arc::downgrade(&entry));
+            return Ok(self.cache_fingerprints_entry(key, entry));
         }
         Ok(entry)
     }
@@ -625,8 +694,16 @@ impl FrontCodedDictCache {
             }
             LengthsFlightAcquire::Leader(guard) => guard,
         };
+        let existing_lengths = self.existing_byte_lengths_from_fingerprints(key, values.len());
         let entry = Arc::new(
-            match build_front_coded_lengths(&values, &dtype, demand, exec_ctx, &self.attempt) {
+            match build_front_coded_lengths(
+                &values,
+                &dtype,
+                demand,
+                exec_ctx,
+                &self.attempt,
+                existing_lengths,
+            ) {
                 Ok(entry) => entry,
                 Err(FrontCodedDecodeErr::FallbackToDefault) => {
                     self.immutable_file_cache.record_legacy_dict_fallback();
@@ -673,9 +750,17 @@ impl FrontCodedDictCache {
             }
             LengthsFlightAcquire::Leader(guard) => guard,
         };
+        let existing_lengths = self.existing_byte_lengths_from_fingerprints(key, values.len());
         let mut exec_ctx = session.create_execution_ctx();
         let entry = Arc::new(
-            match build_front_coded_lengths(&values, &dtype, demand, &mut exec_ctx, &self.attempt) {
+            match build_front_coded_lengths(
+                &values,
+                &dtype,
+                demand,
+                &mut exec_ctx,
+                &self.attempt,
+                existing_lengths,
+            ) {
                 Ok(entry) => entry,
                 Err(FrontCodedDecodeErr::FallbackToDefault) => {
                     self.immutable_file_cache.record_legacy_dict_fallback();
@@ -816,6 +901,65 @@ impl FrontCodedDictCache {
         )
     }
 
+    /// Borrows `values` directly or decompresses it into a canonical
+    /// `VarBinViewArray` under `self.attempt`'s memory pool before walking
+    /// front-coded prefixes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if staging memory admission or decompression
+    /// fails.
+    fn stage_encoded_values(
+        &self,
+        values: &vortex::array::ArrayRef,
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+    ) -> VortexResult<(
+        vortex::array::ArrayRef,
+        Option<MemoryReservation>,
+        FrontCodedEncodedSource,
+    )> {
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::VarBinViewArray;
+
+        if let Some(source) = FrontCodedEncodedSource::try_borrow(values, exec_ctx) {
+            return Ok((values.clone(), None, source));
+        }
+        // Compressed values leaf: reserve canonical staging bytes BEFORE
+        // decompressing so long-prefix compressed dictionaries cannot
+        // allocate canonical staging outside the execution memory pool.
+        let n = values.len();
+        let staging_est = usize::try_from(values.nbytes())
+            .unwrap_or(0)
+            .max(n.saturating_mul(std::mem::size_of::<u128>()));
+        let mut staging_res = reserve_execution_before_alloc(
+            &self.attempt,
+            "bifrost-vortex-front-coded-staging",
+            staging_est,
+            "staging compressed front-coded dictionary",
+        )?;
+        self.immutable_file_cache.record_staged_varbinview_copy();
+        let vbv = values.clone().execute::<VarBinViewArray>(exec_ctx)?;
+        let actual_staging = usize::try_from(vbv.nbytes()).unwrap_or(staging_est);
+        if let Some(ref mut res) = staging_res {
+            let current = res.size();
+            if actual_staging > current {
+                res.try_grow(actual_staging - current).map_err(|err| {
+                    vortex::error::vortex_err!(
+                        "query memory pool exhausted staging compressed front-coded dictionary: {err}"
+                    )
+                })?;
+            } else if actual_staging < current {
+                res.shrink(current - actual_staging);
+            }
+        }
+        let arr = vbv.clone().into_array();
+        Ok((
+            arr,
+            staging_res,
+            FrontCodedEncodedSource::VarBinView { vbv },
+        ))
+    }
+
     /// Computes exact pre-allocation expanded byte size `(offsets + payload)`
     /// once on a cold `flat_dicts` miss.
     ///
@@ -834,70 +978,12 @@ impl FrontCodedDictCache {
         values: &vortex::array::ArrayRef,
         exec_ctx: &mut vortex::array::ExecutionCtx,
     ) -> VortexResult<FrontCodedEstimate> {
-        use vortex::array::IntoArray as _;
-        use vortex::array::arrays::VarBinViewArray;
-
         let n = values.len();
         let offsets_bytes = n
             .saturating_add(1)
             .saturating_mul(std::mem::size_of::<u32>());
-        let (canonical_values, staging_reservation, borrowed_source) = if let Some(source) =
-            FrontCodedEncodedSource::try_borrow(values, exec_ctx)
-        {
-            (values.clone(), None, Some(source))
-        } else {
-            // Compressed values leaf: reserve canonical staging bytes BEFORE
-            // decompressing so long-prefix compressed dictionaries cannot
-            // allocate canonical staging outside the execution memory pool.
-            let staging_est = usize::try_from(values.nbytes())
-                .unwrap_or(0)
-                .max(n.saturating_mul(std::mem::size_of::<u128>()));
-            let mut staging_res = reserve_execution_before_alloc(
-                &self.attempt,
-                "bifrost-vortex-front-coded-staging",
-                staging_est,
-                "staging compressed front-coded dictionary",
-            )?;
-            self.immutable_file_cache.record_staged_varbinview_copy();
-            let vbv = values.clone().execute::<VarBinViewArray>(exec_ctx)?;
-            let actual_staging = usize::try_from(vbv.nbytes()).unwrap_or(staging_est);
-            if let Some(ref mut res) = staging_res {
-                let current = res.size();
-                if actual_staging > current {
-                    res.try_grow(actual_staging - current).map_err(|err| {
-                            vortex::error::vortex_err!(
-                                "query memory pool exhausted staging compressed front-coded dictionary: {err}"
-                            )
-                        })?;
-                } else if actual_staging < current {
-                    res.shrink(current - actual_staging);
-                }
-            }
-            let arr = vbv.clone().into_array();
-            (
-                arr,
-                staging_res,
-                Some(FrontCodedEncodedSource::VarBinView { vbv }),
-            )
-        };
-
-        let Some(source) = borrowed_source else {
-            let fallback_est = usize::try_from(canonical_values.nbytes())
-                .unwrap_or(0)
-                .saturating_mul(2)
-                .max(n.saturating_mul(16));
-            let estimated_bytes = std::mem::size_of::<FlatDict>()
-                .saturating_add(offsets_bytes)
-                .saturating_add(fallback_est);
-            return Ok(FrontCodedEstimate::Ready {
-                estimated_bytes,
-                precomputed_payload_bytes: None,
-                precomputed_validity: None,
-                has_nulls: false,
-                canonical_values,
-                staging_reservation,
-            });
-        };
+        let (canonical_values, staging_reservation, source) =
+            self.stage_encoded_values(values, exec_ctx)?;
 
         let (payload_bytes, precomputed_payload_bytes, precomputed_validity, has_nulls) =
             if let Ok(mask) = source.validity_mask(exec_ctx) {
@@ -937,14 +1023,348 @@ impl FrontCodedDictCache {
             .saturating_add(validity_bytes)
             .saturating_add(entry_hashes_bytes)
             .saturating_add(payload_bytes);
-        Ok(FrontCodedEstimate::Ready {
+        Ok(FrontCodedEstimate::Ready(FrontCodedReadyEstimate {
             estimated_bytes,
             precomputed_payload_bytes,
             precomputed_validity,
             has_nulls,
             canonical_values,
             staging_reservation,
-        })
+        }))
+    }
+
+    /// Maps a [`FrontCodedDecodeErr`] result onto either the decoded array, a
+    /// charged legacy fallback decode, or a propagated Vortex error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if decoding or legacy fallback fails.
+    fn resolve_front_coded_result(
+        &self,
+        result: Result<vortex::array::ArrayRef, FrontCodedDecodeErr>,
+        values: vortex::array::ArrayRef,
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+    ) -> VortexResult<vortex::array::ArrayRef> {
+        match result {
+            Ok(arr) => Ok(arr),
+            Err(FrontCodedDecodeErr::FallbackToDefault) => {
+                self.immutable_file_cache.record_legacy_dict_fallback();
+                decode_front_coded_default_charged(values, exec_ctx, &self.attempt)
+            }
+            Err(FrontCodedDecodeErr::Vortex(err)) => Err(err),
+        }
+    }
+
+    /// Synchronously admits and expands a nullable front-coded dictionary into
+    /// `self.immutable_file_cache`, falling back to charged execution decoding
+    /// on namespace refusal or `u32` overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error on cancellation, memory exhaustion, or corrupt
+    /// dictionary data.
+    fn admit_nullable_cold_miss_sync(
+        &self,
+        key: FlatDictKey,
+        dtype: vortex::array::dtype::DType,
+        values: vortex::array::ArrayRef,
+        est: FrontCodedReadyEstimate,
+        cancel: &CancellationToken,
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+    ) -> VortexResult<vortex::array::ArrayRef> {
+        let FrontCodedReadyEstimate {
+            estimated_bytes,
+            precomputed_payload_bytes,
+            precomputed_validity,
+            canonical_values,
+            staging_reservation,
+            ..
+        } = est;
+        let outcome = match self
+            .immutable_file_cache
+            .try_get_or_insert_nullable_flat_dict_cancellable(
+                key,
+                estimated_bytes,
+                Some(cancel),
+                || {
+                    let nullable = build_nullable_flat_dict_from_front_coded(
+                        &canonical_values,
+                        exec_ctx,
+                        precomputed_payload_bytes,
+                        precomputed_validity.as_ref(),
+                        &self.immutable_file_cache,
+                    )?;
+                    self.immutable_file_cache.record_flat_dict_build();
+                    self.immutable_file_cache
+                        .record_dictionary_build_for_key(key);
+                    Ok(nullable)
+                },
+            ) {
+            Ok(outcome) => outcome,
+            Err(CacheAdmissionError::Cancelled) => {
+                return Err(vortex::error::vortex_err!(
+                    "front-coded dictionary preparation cancelled"
+                ));
+            }
+            Err(CacheAdmissionError::Build(err)) => {
+                return self.resolve_front_coded_result(Err(err), values, exec_ctx);
+            }
+        };
+        let result = finish_nullable_front_coded_admission(
+            outcome,
+            estimated_bytes,
+            dtype,
+            &self.attempt,
+            || {
+                let nullable = build_nullable_flat_dict_from_front_coded(
+                    &canonical_values,
+                    exec_ctx,
+                    precomputed_payload_bytes,
+                    precomputed_validity.as_ref(),
+                    &self.immutable_file_cache,
+                )?;
+                self.immutable_file_cache.record_flat_dict_build();
+                self.immutable_file_cache
+                    .record_dictionary_build_for_key(key);
+                Ok(nullable)
+            },
+        );
+        drop(canonical_values);
+        drop(staging_reservation);
+        self.resolve_front_coded_result(result, values, exec_ctx)
+    }
+
+    /// Synchronously admits and expands a non-null front-coded dictionary into
+    /// `self.immutable_file_cache`, falling back to charged execution decoding
+    /// on namespace refusal or `u32` overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error on cancellation, memory exhaustion, or corrupt
+    /// dictionary data.
+    fn admit_flat_cold_miss_sync(
+        &self,
+        key: FlatDictKey,
+        dtype: vortex::array::dtype::DType,
+        values: vortex::array::ArrayRef,
+        est: FrontCodedReadyEstimate,
+        cancel: &CancellationToken,
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+    ) -> VortexResult<vortex::array::ArrayRef> {
+        let FrontCodedReadyEstimate {
+            estimated_bytes,
+            precomputed_payload_bytes,
+            precomputed_validity,
+            canonical_values,
+            staging_reservation,
+            ..
+        } = est;
+        let outcome = match self
+            .immutable_file_cache
+            .try_get_or_insert_flat_dict_cancellable(key, estimated_bytes, Some(cancel), || {
+                let flat = build_flat_dict_from_front_coded(
+                    &canonical_values,
+                    exec_ctx,
+                    precomputed_payload_bytes,
+                    precomputed_validity.as_ref(),
+                    &self.immutable_file_cache,
+                )?;
+                self.immutable_file_cache.record_flat_dict_build();
+                self.immutable_file_cache
+                    .record_dictionary_build_for_key(key);
+                Ok(flat)
+            }) {
+            Ok(outcome) => outcome,
+            Err(CacheAdmissionError::Cancelled) => {
+                return Err(vortex::error::vortex_err!(
+                    "front-coded dictionary preparation cancelled"
+                ));
+            }
+            Err(CacheAdmissionError::Build(err)) => {
+                return self.resolve_front_coded_result(Err(err), values, exec_ctx);
+            }
+        };
+        let result =
+            finish_front_coded_admission(outcome, estimated_bytes, dtype, &self.attempt, || {
+                let flat = build_flat_dict_from_front_coded(
+                    &canonical_values,
+                    exec_ctx,
+                    precomputed_payload_bytes,
+                    precomputed_validity.as_ref(),
+                    &self.immutable_file_cache,
+                )?;
+                self.immutable_file_cache.record_flat_dict_build();
+                self.immutable_file_cache
+                    .record_dictionary_build_for_key(key);
+                Ok(flat)
+            });
+        drop(canonical_values);
+        drop(staging_reservation);
+        self.resolve_front_coded_result(result, values, exec_ctx)
+    }
+
+    /// Asynchronously admits and expands a nullable front-coded dictionary into
+    /// `self.immutable_file_cache`, falling back to charged execution decoding
+    /// on namespace refusal or `u32` overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error on cancellation, memory exhaustion, or corrupt
+    /// dictionary data.
+    async fn admit_nullable_cold_miss_async(
+        &self,
+        key: FlatDictKey,
+        dtype: vortex::array::dtype::DType,
+        values: vortex::array::ArrayRef,
+        est: FrontCodedReadyEstimate,
+        cancel: &CancellationToken,
+        session: &VortexSession,
+    ) -> VortexResult<vortex::array::ArrayRef> {
+        use vortex::array::VortexSessionExecute as _;
+
+        let FrontCodedReadyEstimate {
+            estimated_bytes,
+            precomputed_payload_bytes,
+            precomputed_validity,
+            canonical_values,
+            staging_reservation,
+            ..
+        } = est;
+        let outcome = match self
+            .immutable_file_cache
+            .try_get_or_insert_nullable_flat_dict_async(
+                key,
+                estimated_bytes,
+                Some(cancel),
+                || async {
+                    let mut build_ctx = session.create_execution_ctx();
+                    let nullable = build_nullable_flat_dict_from_front_coded(
+                        &canonical_values,
+                        &mut build_ctx,
+                        precomputed_payload_bytes,
+                        precomputed_validity.as_ref(),
+                        &self.immutable_file_cache,
+                    )?;
+                    self.immutable_file_cache.record_flat_dict_build();
+                    self.immutable_file_cache
+                        .record_dictionary_build_for_key(key);
+                    Ok(nullable)
+                },
+            )
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(CacheAdmissionError::Cancelled) => {
+                return Err(vortex::error::vortex_err!(
+                    "front-coded dictionary preparation cancelled"
+                ));
+            }
+            Err(CacheAdmissionError::Build(err)) => {
+                let mut fallback_ctx = session.create_execution_ctx();
+                return self.resolve_front_coded_result(Err(err), values, &mut fallback_ctx);
+            }
+        };
+        let mut refused_ctx = session.create_execution_ctx();
+        let result = finish_nullable_front_coded_admission(
+            outcome,
+            estimated_bytes,
+            dtype,
+            &self.attempt,
+            || {
+                let nullable = build_nullable_flat_dict_from_front_coded(
+                    &canonical_values,
+                    &mut refused_ctx,
+                    precomputed_payload_bytes,
+                    precomputed_validity.as_ref(),
+                    &self.immutable_file_cache,
+                )?;
+                self.immutable_file_cache.record_flat_dict_build();
+                self.immutable_file_cache
+                    .record_dictionary_build_for_key(key);
+                Ok(nullable)
+            },
+        );
+        drop(canonical_values);
+        drop(staging_reservation);
+        let mut fallback_ctx = session.create_execution_ctx();
+        self.resolve_front_coded_result(result, values, &mut fallback_ctx)
+    }
+
+    /// Asynchronously admits and expands a non-null front-coded dictionary into
+    /// `self.immutable_file_cache`, falling back to charged execution decoding
+    /// on namespace refusal or `u32` overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error on cancellation, memory exhaustion, or corrupt
+    /// dictionary data.
+    async fn admit_flat_cold_miss_async(
+        &self,
+        key: FlatDictKey,
+        dtype: vortex::array::dtype::DType,
+        values: vortex::array::ArrayRef,
+        est: FrontCodedReadyEstimate,
+        cancel: &CancellationToken,
+        session: &VortexSession,
+    ) -> VortexResult<vortex::array::ArrayRef> {
+        use vortex::array::VortexSessionExecute as _;
+
+        let FrontCodedReadyEstimate {
+            estimated_bytes,
+            precomputed_payload_bytes,
+            precomputed_validity,
+            canonical_values,
+            staging_reservation,
+            ..
+        } = est;
+        let outcome = match self
+            .immutable_file_cache
+            .try_get_or_insert_flat_dict_async(key, estimated_bytes, Some(cancel), || async {
+                let mut build_ctx = session.create_execution_ctx();
+                let flat = build_flat_dict_from_front_coded(
+                    &canonical_values,
+                    &mut build_ctx,
+                    precomputed_payload_bytes,
+                    precomputed_validity.as_ref(),
+                    &self.immutable_file_cache,
+                )?;
+                self.immutable_file_cache.record_flat_dict_build();
+                self.immutable_file_cache
+                    .record_dictionary_build_for_key(key);
+                Ok(flat)
+            })
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(CacheAdmissionError::Cancelled) => {
+                return Err(vortex::error::vortex_err!(
+                    "front-coded dictionary preparation cancelled"
+                ));
+            }
+            Err(CacheAdmissionError::Build(err)) => {
+                let mut fallback_ctx = session.create_execution_ctx();
+                return self.resolve_front_coded_result(Err(err), values, &mut fallback_ctx);
+            }
+        };
+        let mut refused_ctx = session.create_execution_ctx();
+        let result =
+            finish_front_coded_admission(outcome, estimated_bytes, dtype, &self.attempt, || {
+                let flat = build_flat_dict_from_front_coded(
+                    &canonical_values,
+                    &mut refused_ctx,
+                    precomputed_payload_bytes,
+                    precomputed_validity.as_ref(),
+                    &self.immutable_file_cache,
+                )?;
+                self.immutable_file_cache.record_flat_dict_build();
+                self.immutable_file_cache
+                    .record_dictionary_build_for_key(key);
+                Ok(flat)
+            });
+        drop(canonical_values);
+        drop(staging_reservation);
+        let mut fallback_ctx = session.create_execution_ctx();
+        self.resolve_front_coded_result(result, values, &mut fallback_ctx)
     }
 }
 
@@ -991,148 +1411,17 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
             }
             ColdFlightAcquire::Leader(guard) => guard,
         };
-        let (
-            estimated,
-            precomputed_payload_bytes,
-            precomputed_validity,
-            has_nulls,
-            canonical_values,
-            staging_res,
-        ) = match self.estimate_cold_miss(&values, exec_ctx)? {
-            FrontCodedEstimate::Ready {
-                estimated_bytes,
-                precomputed_payload_bytes,
-                precomputed_validity,
-                has_nulls,
-                canonical_values,
-                staging_reservation,
-            } => (
-                estimated_bytes,
-                precomputed_payload_bytes,
-                precomputed_validity,
-                has_nulls,
-                canonical_values,
-                staging_reservation,
-            ),
+        let est = match self.estimate_cold_miss(&values, exec_ctx)? {
+            FrontCodedEstimate::Ready(est) => est,
             FrontCodedEstimate::FallbackToDefault => {
                 self.immutable_file_cache.record_legacy_dict_fallback();
                 return decode_front_coded_default_charged(values, exec_ctx, &self.attempt);
             }
         };
-        if has_nulls {
-            let outcome = match self
-                .immutable_file_cache
-                .try_get_or_insert_nullable_flat_dict_cancellable(
-                    key,
-                    estimated,
-                    Some(&cancel),
-                    || {
-                        let nullable = build_nullable_flat_dict_from_front_coded(
-                            &canonical_values,
-                            exec_ctx,
-                            precomputed_payload_bytes,
-                            precomputed_validity.as_ref(),
-                            &self.immutable_file_cache,
-                        )?;
-                        self.immutable_file_cache.record_flat_dict_build();
-                        self.immutable_file_cache
-                            .record_dictionary_build_for_key(key);
-                        Ok(nullable)
-                    },
-                ) {
-                Ok(outcome) => outcome,
-                Err(CacheAdmissionError::Cancelled) => {
-                    return Err(vortex::error::vortex_err!(
-                        "front-coded dictionary preparation cancelled"
-                    ));
-                }
-                Err(CacheAdmissionError::Build(FrontCodedDecodeErr::FallbackToDefault)) => {
-                    self.immutable_file_cache.record_legacy_dict_fallback();
-                    return decode_front_coded_default_charged(values, exec_ctx, &self.attempt);
-                }
-                Err(CacheAdmissionError::Build(FrontCodedDecodeErr::Vortex(err))) => {
-                    return Err(err);
-                }
-            };
-            let result = finish_nullable_front_coded_admission(
-                outcome,
-                estimated,
-                dtype,
-                &self.attempt,
-                || {
-                    let nullable = build_nullable_flat_dict_from_front_coded(
-                        &canonical_values,
-                        exec_ctx,
-                        precomputed_payload_bytes,
-                        precomputed_validity.as_ref(),
-                        &self.immutable_file_cache,
-                    )?;
-                    self.immutable_file_cache.record_flat_dict_build();
-                    self.immutable_file_cache
-                        .record_dictionary_build_for_key(key);
-                    Ok(nullable)
-                },
-            );
-            drop(canonical_values);
-            drop(staging_res);
-            return match result {
-                Ok(arr) => Ok(arr),
-                Err(FrontCodedDecodeErr::FallbackToDefault) => {
-                    self.immutable_file_cache.record_legacy_dict_fallback();
-                    decode_front_coded_default_charged(values, exec_ctx, &self.attempt)
-                }
-                Err(FrontCodedDecodeErr::Vortex(err)) => Err(err),
-            };
-        }
-        let outcome = match self
-            .immutable_file_cache
-            .try_get_or_insert_flat_dict_cancellable(key, estimated, Some(&cancel), || {
-                let flat = build_flat_dict_from_front_coded(
-                    &canonical_values,
-                    exec_ctx,
-                    precomputed_payload_bytes,
-                    precomputed_validity.as_ref(),
-                    &self.immutable_file_cache,
-                )?;
-                self.immutable_file_cache.record_flat_dict_build();
-                self.immutable_file_cache
-                    .record_dictionary_build_for_key(key);
-                Ok(flat)
-            }) {
-            Ok(outcome) => outcome,
-            Err(CacheAdmissionError::Cancelled) => {
-                return Err(vortex::error::vortex_err!(
-                    "front-coded dictionary preparation cancelled"
-                ));
-            }
-            Err(CacheAdmissionError::Build(FrontCodedDecodeErr::FallbackToDefault)) => {
-                self.immutable_file_cache.record_legacy_dict_fallback();
-                return decode_front_coded_default_charged(values, exec_ctx, &self.attempt);
-            }
-            Err(CacheAdmissionError::Build(FrontCodedDecodeErr::Vortex(err))) => return Err(err),
-        };
-        let result = finish_front_coded_admission(outcome, estimated, dtype, &self.attempt, || {
-            let flat = build_flat_dict_from_front_coded(
-                &canonical_values,
-                exec_ctx,
-                precomputed_payload_bytes,
-                precomputed_validity.as_ref(),
-                &self.immutable_file_cache,
-            )?;
-            self.immutable_file_cache.record_flat_dict_build();
-            self.immutable_file_cache
-                .record_dictionary_build_for_key(key);
-            Ok(flat)
-        });
-        drop(canonical_values);
-        drop(staging_res);
-        match result {
-            Ok(arr) => Ok(arr),
-            Err(FrontCodedDecodeErr::FallbackToDefault) => {
-                self.immutable_file_cache.record_legacy_dict_fallback();
-                decode_front_coded_default_charged(values, exec_ctx, &self.attempt)
-            }
-            Err(FrontCodedDecodeErr::Vortex(err)) => Err(err),
+        if est.has_nulls {
+            self.admit_nullable_cold_miss_sync(key, dtype, values, est, &cancel, exec_ctx)
+        } else {
+            self.admit_flat_cold_miss_sync(key, dtype, values, est, &cancel, exec_ctx)
         }
     }
 
@@ -1187,29 +1476,8 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                 ColdFlightAcquire::Leader(guard) => guard,
             };
             let mut exec_ctx = session.create_execution_ctx();
-            let (
-                estimated,
-                precomputed_payload_bytes,
-                precomputed_validity,
-                has_nulls,
-                canonical_values,
-                staging_res,
-            ) = match self.estimate_cold_miss(&values, &mut exec_ctx)? {
-                FrontCodedEstimate::Ready {
-                    estimated_bytes,
-                    precomputed_payload_bytes,
-                    precomputed_validity,
-                    has_nulls,
-                    canonical_values,
-                    staging_reservation,
-                } => (
-                    estimated_bytes,
-                    precomputed_payload_bytes,
-                    precomputed_validity,
-                    has_nulls,
-                    canonical_values,
-                    staging_reservation,
-                ),
+            let est = match self.estimate_cold_miss(&values, &mut exec_ctx)? {
+                FrontCodedEstimate::Ready(est) => est,
                 FrontCodedEstimate::FallbackToDefault => {
                     self.immutable_file_cache.record_legacy_dict_fallback();
                     return decode_front_coded_default_charged(
@@ -1219,143 +1487,12 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                     );
                 }
             };
-            if has_nulls {
-                let outcome = match self
-                    .immutable_file_cache
-                    .try_get_or_insert_nullable_flat_dict_async(
-                        key,
-                        estimated,
-                        Some(&cancel),
-                        || async {
-                            let mut build_ctx = session.create_execution_ctx();
-                            let nullable = build_nullable_flat_dict_from_front_coded(
-                                &canonical_values,
-                                &mut build_ctx,
-                                precomputed_payload_bytes,
-                                precomputed_validity.as_ref(),
-                                &self.immutable_file_cache,
-                            )?;
-                            self.immutable_file_cache.record_flat_dict_build();
-                            self.immutable_file_cache
-                                .record_dictionary_build_for_key(key);
-                            Ok(nullable)
-                        },
-                    )
+            if est.has_nulls {
+                self.admit_nullable_cold_miss_async(key, dtype, values, est, &cancel, session)
                     .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(CacheAdmissionError::Cancelled) => {
-                        return Err(vortex::error::vortex_err!(
-                            "front-coded dictionary preparation cancelled"
-                        ));
-                    }
-                    Err(CacheAdmissionError::Build(FrontCodedDecodeErr::FallbackToDefault)) => {
-                        self.immutable_file_cache.record_legacy_dict_fallback();
-                        let mut fallback_ctx = session.create_execution_ctx();
-                        return decode_front_coded_default_charged(
-                            values,
-                            &mut fallback_ctx,
-                            &self.attempt,
-                        );
-                    }
-                    Err(CacheAdmissionError::Build(FrontCodedDecodeErr::Vortex(err))) => {
-                        return Err(err);
-                    }
-                };
-                let mut refused_ctx = session.create_execution_ctx();
-                let result = finish_nullable_front_coded_admission(
-                    outcome,
-                    estimated,
-                    dtype,
-                    &self.attempt,
-                    || {
-                        let nullable = build_nullable_flat_dict_from_front_coded(
-                            &canonical_values,
-                            &mut refused_ctx,
-                            precomputed_payload_bytes,
-                            precomputed_validity.as_ref(),
-                            &self.immutable_file_cache,
-                        )?;
-                        self.immutable_file_cache.record_flat_dict_build();
-                        self.immutable_file_cache
-                            .record_dictionary_build_for_key(key);
-                        Ok(nullable)
-                    },
-                );
-                drop(canonical_values);
-                drop(staging_res);
-                return match result {
-                    Ok(arr) => Ok(arr),
-                    Err(FrontCodedDecodeErr::FallbackToDefault) => {
-                        self.immutable_file_cache.record_legacy_dict_fallback();
-                        let mut fallback_ctx = session.create_execution_ctx();
-                        decode_front_coded_default_charged(values, &mut fallback_ctx, &self.attempt)
-                    }
-                    Err(FrontCodedDecodeErr::Vortex(err)) => Err(err),
-                };
-            }
-            let outcome = match self
-                .immutable_file_cache
-                .try_get_or_insert_flat_dict_async(key, estimated, Some(&cancel), || async {
-                    let mut build_ctx = session.create_execution_ctx();
-                    let flat = build_flat_dict_from_front_coded(
-                        &canonical_values,
-                        &mut build_ctx,
-                        precomputed_payload_bytes,
-                        precomputed_validity.as_ref(),
-                        &self.immutable_file_cache,
-                    )?;
-                    self.immutable_file_cache.record_flat_dict_build();
-                    self.immutable_file_cache
-                        .record_dictionary_build_for_key(key);
-                    Ok(flat)
-                })
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(CacheAdmissionError::Cancelled) => {
-                    return Err(vortex::error::vortex_err!(
-                        "front-coded dictionary preparation cancelled"
-                    ));
-                }
-                Err(CacheAdmissionError::Build(FrontCodedDecodeErr::FallbackToDefault)) => {
-                    self.immutable_file_cache.record_legacy_dict_fallback();
-                    let mut fallback_ctx = session.create_execution_ctx();
-                    return decode_front_coded_default_charged(
-                        values,
-                        &mut fallback_ctx,
-                        &self.attempt,
-                    );
-                }
-                Err(CacheAdmissionError::Build(FrontCodedDecodeErr::Vortex(err))) => {
-                    return Err(err);
-                }
-            };
-            let mut refused_ctx = session.create_execution_ctx();
-            let result =
-                finish_front_coded_admission(outcome, estimated, dtype, &self.attempt, || {
-                    let flat = build_flat_dict_from_front_coded(
-                        &canonical_values,
-                        &mut refused_ctx,
-                        precomputed_payload_bytes,
-                        precomputed_validity.as_ref(),
-                        &self.immutable_file_cache,
-                    )?;
-                    self.immutable_file_cache.record_flat_dict_build();
-                    self.immutable_file_cache
-                        .record_dictionary_build_for_key(key);
-                    Ok(flat)
-                });
-            drop(canonical_values);
-            drop(staging_res);
-            match result {
-                Ok(arr) => Ok(arr),
-                Err(FrontCodedDecodeErr::FallbackToDefault) => {
-                    self.immutable_file_cache.record_legacy_dict_fallback();
-                    let mut fallback_ctx = session.create_execution_ctx();
-                    decode_front_coded_default_charged(values, &mut fallback_ctx, &self.attempt)
-                }
-                Err(FrontCodedDecodeErr::Vortex(err)) => Err(err),
+            } else {
+                self.admit_flat_cold_miss_async(key, dtype, values, est, &cancel, session)
+                    .await
             }
         })
     }

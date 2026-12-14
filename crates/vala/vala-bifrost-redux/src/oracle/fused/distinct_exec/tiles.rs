@@ -144,8 +144,10 @@ impl TileColsScratch {
     ///
     /// Under `#[cfg(test)]`, both lane setup ([`Self::take_lanes`]) and lane
     /// recycling ([`Self::recycle_lanes`]) execute inside
-    /// [`super::test_support::run_in_worker_hot_loop_scope`] while `f` owns
-    /// any legitimate aggregator state growth outside the scope.
+    /// [`crate::oracle::fused::test_support::run_in_worker_setup_scope`] so
+    /// setup/recycle allocations are caught without counting as kernel
+    /// activation or consuming kernel-only allocation injections, while `f`
+    /// owns any legitimate aggregator state growth outside the scope.
     fn with_lanes<'a, R>(
         &mut self,
         num_raw_cols: usize,
@@ -153,14 +155,16 @@ impl TileColsScratch {
     ) -> R {
         #[cfg(test)]
         let mut lanes: Vec<Option<TileColumn<'a>>> =
-            super::test_support::run_in_worker_hot_loop_scope(|| self.take_lanes(num_raw_cols));
+            crate::oracle::fused::test_support::run_in_worker_setup_scope(|| {
+                self.take_lanes(num_raw_cols)
+            });
         #[cfg(not(test))]
         let mut lanes: Vec<Option<TileColumn<'a>>> = self.take_lanes(num_raw_cols);
 
         let res = f(&mut lanes);
 
         #[cfg(test)]
-        super::test_support::run_in_worker_hot_loop_scope(|| self.recycle_lanes(lanes));
+        crate::oracle::fused::test_support::run_in_worker_setup_scope(|| self.recycle_lanes(lanes));
         #[cfg(not(test))]
         self.recycle_lanes(lanes);
 
@@ -387,6 +391,53 @@ impl PreparedDistinctCol {
         ancestor_mask: Option<&'a Mask>,
     ) -> DataFusionResult<TileColumn<'a>> {
         let range = tile_start..tile_start + tile_len;
+        match self {
+            Self::I8(_)
+            | Self::I16(_)
+            | Self::I32(_)
+            | Self::I64(_)
+            | Self::U8(_)
+            | Self::U16(_)
+            | Self::U32(_)
+            | Self::U64(_) => self.decode_primitive_tile(range, scratch),
+            Self::DictFlatU32 { .. }
+            | Self::DictFlatU16 { .. }
+            | Self::DictFlatU8 { .. }
+            | Self::DictFrontCodedU32 { .. }
+            | Self::DictFrontCodedU16 { .. }
+            | Self::DictFrontCodedU8 { .. } => {
+                self.decode_flat_or_front_coded_dict_tile(range, scratch)
+            }
+            Self::DictVarBinViewU32 { .. }
+            | Self::DictVarBinViewU16 { .. }
+            | Self::DictVarBinViewU8 { .. } => self.decode_varbin_dict_tile(range, scratch),
+            Self::ArrowFallback { .. } => {
+                let arr_ref: &'a ArrayRef = scratch.fallback_arrow.as_ref().ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "ArrowFallback chunk not materialized before decode_tile".to_owned(),
+                    )
+                })?;
+                Ok(TileColumn::Arrow {
+                    array: arr_ref.as_ref(),
+                    offset: tile_start - fallback_chunk_start,
+                    mask_offset: tile_start,
+                    ancestor_mask,
+                })
+            }
+        }
+    }
+
+    /// Decodes a primitive [`PreparedDistinctCol`] tile over `range` into `scratch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if Vortex tile decoding fails or `self` is
+    /// not a primitive prepared column.
+    fn decode_primitive_tile<'a>(
+        &'a self,
+        range: std::ops::Range<usize>,
+        scratch: &'a mut ColTileScratch,
+    ) -> DataFusionResult<TileColumn<'a>> {
         let map_err = |e: vortex::error::VortexError| DataFusionError::External(Box::new(e));
         match self {
             Self::I8(p) => {
@@ -421,6 +472,26 @@ impl PreparedDistinctCol {
                 let buf = scratch.u64.get_or_insert_with(Box::default);
                 Ok(TileColumn::U64(p.decode_tile(range, buf).map_err(map_err)?))
             }
+            _ => Err(DataFusionError::Internal(
+                "decode_primitive_tile called on non-primitive PreparedDistinctCol".to_owned(),
+            )),
+        }
+    }
+
+    /// Decodes a flat or front-coded dictionary [`PreparedDistinctCol`] tile over
+    /// `range` into `scratch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if Vortex tile decoding fails or `self` is
+    /// not a flat/front-coded dictionary column.
+    fn decode_flat_or_front_coded_dict_tile<'a>(
+        &'a self,
+        range: std::ops::Range<usize>,
+        scratch: &'a mut ColTileScratch,
+    ) -> DataFusionResult<TileColumn<'a>> {
+        let map_err = |e: vortex::error::VortexError| DataFusionError::External(Box::new(e));
+        match self {
             Self::DictFlatU32 { dict, codes } => {
                 let buf = scratch.u32.get_or_insert_with(Box::default);
                 Ok(TileColumn::DictFlatU32 {
@@ -442,6 +513,48 @@ impl PreparedDistinctCol {
                     codes: codes.decode_tile(range, buf).map_err(map_err)?,
                 })
             }
+            Self::DictFrontCodedU32 { dict, codes } => {
+                let buf = scratch.u32.get_or_insert_with(Box::default);
+                Ok(TileColumn::DictFrontCodedU32 {
+                    dict,
+                    codes: codes.decode_tile(range, buf).map_err(map_err)?,
+                })
+            }
+            Self::DictFrontCodedU16 { dict, codes } => {
+                let buf = scratch.u16.get_or_insert_with(Box::default);
+                Ok(TileColumn::DictFrontCodedU16 {
+                    dict,
+                    codes: codes.decode_tile(range, buf).map_err(map_err)?,
+                })
+            }
+            Self::DictFrontCodedU8 { dict, codes } => {
+                let buf = scratch.u8.get_or_insert_with(Box::default);
+                Ok(TileColumn::DictFrontCodedU8 {
+                    dict,
+                    codes: codes.decode_tile(range, buf).map_err(map_err)?,
+                })
+            }
+            _ => Err(DataFusionError::Internal(
+                "decode_flat_or_front_coded_dict_tile called on unexpected PreparedDistinctCol"
+                    .to_owned(),
+            )),
+        }
+    }
+
+    /// Decodes a `VarBinView`-backed dictionary [`PreparedDistinctCol`] tile over
+    /// `range` into `scratch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if Vortex tile decoding fails or `self` is
+    /// not a `VarBinView` dictionary column.
+    fn decode_varbin_dict_tile<'a>(
+        &'a self,
+        range: std::ops::Range<usize>,
+        scratch: &'a mut ColTileScratch,
+    ) -> DataFusionResult<TileColumn<'a>> {
+        let map_err = |e: vortex::error::VortexError| DataFusionError::External(Box::new(e));
+        match self {
             Self::DictVarBinViewU32 {
                 dict,
                 validity,
@@ -481,40 +594,9 @@ impl PreparedDistinctCol {
                     codes: codes.decode_tile(range, buf).map_err(map_err)?,
                 })
             }
-            Self::DictFrontCodedU32 { dict, codes } => {
-                let buf = scratch.u32.get_or_insert_with(Box::default);
-                Ok(TileColumn::DictFrontCodedU32 {
-                    dict,
-                    codes: codes.decode_tile(range, buf).map_err(map_err)?,
-                })
-            }
-            Self::DictFrontCodedU16 { dict, codes } => {
-                let buf = scratch.u16.get_or_insert_with(Box::default);
-                Ok(TileColumn::DictFrontCodedU16 {
-                    dict,
-                    codes: codes.decode_tile(range, buf).map_err(map_err)?,
-                })
-            }
-            Self::DictFrontCodedU8 { dict, codes } => {
-                let buf = scratch.u8.get_or_insert_with(Box::default);
-                Ok(TileColumn::DictFrontCodedU8 {
-                    dict,
-                    codes: codes.decode_tile(range, buf).map_err(map_err)?,
-                })
-            }
-            Self::ArrowFallback { .. } => {
-                let arr_ref: &'a ArrayRef = scratch.fallback_arrow.as_ref().ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "ArrowFallback chunk not materialized before decode_tile".to_owned(),
-                    )
-                })?;
-                Ok(TileColumn::Arrow {
-                    array: arr_ref.as_ref(),
-                    offset: tile_start - fallback_chunk_start,
-                    mask_offset: tile_start,
-                    ancestor_mask,
-                })
-            }
+            _ => Err(DataFusionError::Internal(
+                "decode_varbin_dict_tile called on non-VarBinView PreparedDistinctCol".to_owned(),
+            )),
         }
     }
 

@@ -61,12 +61,120 @@ impl DictGroupAccumulator {
             return match read_arrow_opt_bytes(key_array, row)? {
                 Some(bytes) => {
                     let fp = crate::oracle::vortex_scan::fp128_bytes(bytes);
-                    dfp.intern_owned_fp(fp, bytes)
+                    dfp.intern_owned_fp(fp, bytes, &self.registry)
                 }
                 None => Ok(dfp.intern_null()),
             };
         }
         self.keys.intern_arrow_value(key_array, row, &self.registry)
+    }
+
+    /// Updates all aggregate lanes for `group_id` from one fallback row's
+    /// optional source bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] if extremum comparison encounters
+    /// an out-of-bounds deferred dictionary code.
+    fn update_fallback_group_from_bytes(
+        &mut self,
+        group_id: usize,
+        src_bytes: Option<&[u8]>,
+    ) -> DataFusionResult<()> {
+        let (opt_blen, opt_clen) = if let Some(b) = src_bytes {
+            let blen = self
+                .has_byte_len_agg
+                .then(|| u64::try_from(b.len()).unwrap_or(u64::MAX));
+            let clen = self.has_char_len_agg.then(|| {
+                let c = crate::oracle::vortex_engine::dict_eval::utf8_char_len(b);
+                u64::try_from(c).unwrap_or(u64::MAX)
+            });
+            (blen, clen)
+        } else {
+            (None, None)
+        };
+        for (agg_idx, kind) in self.aggs.iter().enumerate() {
+            match (self.agg_slots[agg_idx], kind) {
+                (AggLaneSlot::Count(lane_idx), DictGroupAggKind::CountStar) => {
+                    let c = &mut self.count_lanes[lane_idx][group_id];
+                    *c = c.saturating_add(1);
+                }
+                (AggLaneSlot::Count(lane_idx), DictGroupAggKind::CountSameCol) => {
+                    if src_bytes.is_some() {
+                        let c = &mut self.count_lanes[lane_idx][group_id];
+                        *c = c.saturating_add(1);
+                    }
+                }
+                (
+                    AggLaneSlot::Extremum(lane_idx),
+                    DictGroupAggKind::MinSameCol { .. } | DictGroupAggKind::MaxSameCol { .. },
+                ) => {
+                    if let Some(b) = src_bytes {
+                        let is_min = matches!(kind, DictGroupAggKind::MinSameCol { .. });
+                        let ext = &mut self.extremum_lanes[lane_idx][group_id];
+                        let before = ext.allocated_bytes();
+                        ext.update_owned_bytes(b, &self.registry, is_min)?;
+                        let after = ext.allocated_bytes();
+                        self.owned_extremum_bytes = self
+                            .owned_extremum_bytes
+                            .saturating_sub(before)
+                            .saturating_add(after);
+                    }
+                }
+                (
+                    AggLaneSlot::LenSum(lane_idx),
+                    DictGroupAggKind::AvgLengthSameCol { metric }
+                    | DictGroupAggKind::SumLengthSameCol { metric, .. },
+                ) => {
+                    let opt_len = match metric {
+                        LengthMetric::ByteLength => opt_blen,
+                        LengthMetric::CharLength => opt_clen,
+                    };
+                    if let Some(l) = opt_len {
+                        let st = &mut self.len_sum_lanes[lane_idx][group_id];
+                        st.sum = st.sum.saturating_add(u128::from(l));
+                        st.count = st.count.saturating_add(1);
+                    }
+                }
+                (
+                    AggLaneSlot::LenMinMax(lane_idx),
+                    DictGroupAggKind::MinLengthSameCol { metric, .. }
+                    | DictGroupAggKind::MaxLengthSameCol { metric, .. },
+                ) => {
+                    let opt_len = match metric {
+                        LengthMetric::ByteLength => opt_blen,
+                        LengthMetric::CharLength => opt_clen,
+                    };
+                    if let Some(l) = opt_len {
+                        let is_min = matches!(kind, DictGroupAggKind::MinLengthSameCol { .. });
+                        let cur = &mut self.len_minmax_lanes[lane_idx][group_id];
+                        if *cur == LEN_MINMAX_EMPTY || (is_min && l < *cur) || (!is_min && l > *cur)
+                        {
+                            *cur = l;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates count-only aggregate lanes for `group_id` using only source
+    /// nullness without reading string payloads.
+    #[inline]
+    fn update_fallback_group_counts_only(&mut self, group_id: usize, is_valid: bool) {
+        for (agg_idx, kind) in self.aggs.iter().enumerate() {
+            if let AggLaneSlot::Count(lane_idx) = self.agg_slots[agg_idx] {
+                let inc = match kind {
+                    DictGroupAggKind::CountStar => 1,
+                    DictGroupAggKind::CountSameCol => u64::from(is_valid),
+                    _ => 0,
+                };
+                let c = &mut self.count_lanes[lane_idx][group_id];
+                *c = c.saturating_add(inc);
+            }
+        }
     }
 
     /// Interns fallback rows from `key_array` (already evaluated by `key_expr`
@@ -106,101 +214,11 @@ impl DictGroupAccumulator {
             }
             if needs_src_bytes {
                 let src_bytes = read_arrow_opt_bytes(source_slice, row)?;
-                let (opt_blen, opt_clen) = if let Some(b) = src_bytes {
-                    let blen = self
-                        .has_byte_len_agg
-                        .then(|| u64::try_from(b.len()).unwrap_or(u64::MAX));
-                    let clen = self.has_char_len_agg.then(|| {
-                        let c = crate::oracle::vortex_engine::dict_eval::utf8_char_len(b);
-                        u64::try_from(c).unwrap_or(u64::MAX)
-                    });
-                    (blen, clen)
-                } else {
-                    (None, None)
-                };
-                for (agg_idx, kind) in self.aggs.iter().enumerate() {
-                    match (self.agg_slots[agg_idx], kind) {
-                        (AggLaneSlot::Count(lane_idx), DictGroupAggKind::CountStar) => {
-                            let c = &mut self.count_lanes[lane_idx][group_id];
-                            *c = c.saturating_add(1);
-                        }
-                        (AggLaneSlot::Count(lane_idx), DictGroupAggKind::CountSameCol) => {
-                            if src_bytes.is_some() {
-                                let c = &mut self.count_lanes[lane_idx][group_id];
-                                *c = c.saturating_add(1);
-                            }
-                        }
-                        (
-                            AggLaneSlot::Extremum(lane_idx),
-                            DictGroupAggKind::MinSameCol { .. }
-                            | DictGroupAggKind::MaxSameCol { .. },
-                        ) => {
-                            if let Some(b) = src_bytes {
-                                let is_min = matches!(kind, DictGroupAggKind::MinSameCol { .. });
-                                let ext = &mut self.extremum_lanes[lane_idx][group_id];
-                                let before = ext.allocated_bytes();
-                                ext.update_owned_bytes(b, &self.registry, is_min)?;
-                                let after = ext.allocated_bytes();
-                                self.owned_extremum_bytes = self
-                                    .owned_extremum_bytes
-                                    .saturating_sub(before)
-                                    .saturating_add(after);
-                            }
-                        }
-                        (
-                            AggLaneSlot::LenSum(lane_idx),
-                            DictGroupAggKind::AvgLengthSameCol { metric }
-                            | DictGroupAggKind::SumLengthSameCol { metric, .. },
-                        ) => {
-                            let opt_len = match metric {
-                                LengthMetric::ByteLength => opt_blen,
-                                LengthMetric::CharLength => opt_clen,
-                            };
-                            if let Some(l) = opt_len {
-                                let st = &mut self.len_sum_lanes[lane_idx][group_id];
-                                st.sum = st.sum.saturating_add(u128::from(l));
-                                st.count = st.count.saturating_add(1);
-                            }
-                        }
-                        (
-                            AggLaneSlot::LenMinMax(lane_idx),
-                            DictGroupAggKind::MinLengthSameCol { metric, .. }
-                            | DictGroupAggKind::MaxLengthSameCol { metric, .. },
-                        ) => {
-                            let opt_len = match metric {
-                                LengthMetric::ByteLength => opt_blen,
-                                LengthMetric::CharLength => opt_clen,
-                            };
-                            if let Some(l) = opt_len {
-                                let is_min =
-                                    matches!(kind, DictGroupAggKind::MinLengthSameCol { .. });
-                                let cur = &mut self.len_minmax_lanes[lane_idx][group_id];
-                                if *cur == LEN_MINMAX_EMPTY
-                                    || (is_min && l < *cur)
-                                    || (!is_min && l > *cur)
-                                {
-                                    *cur = l;
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                self.update_fallback_group_from_bytes(group_id, src_bytes)?;
             } else {
                 // `CountSameCol` (and optional `CountStar`), no extremums:
                 // check validity bitmap only without reading string bytes.
-                let is_valid = !source_slice.is_null(row);
-                for (agg_idx, kind) in self.aggs.iter().enumerate() {
-                    if let AggLaneSlot::Count(lane_idx) = self.agg_slots[agg_idx] {
-                        let inc = match kind {
-                            DictGroupAggKind::CountStar => 1,
-                            DictGroupAggKind::CountSameCol => u64::from(is_valid),
-                            _ => 0,
-                        };
-                        let c = &mut self.count_lanes[lane_idx][group_id];
-                        *c = c.saturating_add(inc);
-                    }
-                }
+                self.update_fallback_group_counts_only(group_id, !source_slice.is_null(row));
             }
         }
         Ok(())
@@ -326,6 +344,81 @@ impl DictGroupAccumulator {
         self.intern_fallback_rows(masked_source.as_ref(), masked_source.as_ref())
     }
 
+    /// Interns one derived `Fp128` group entry from `src_dfp` at `src_gid`
+    /// into `self.derived_fp_keys`, remapping any dictionary slot through
+    /// `remap_slot`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates dictionary resolution errors on hash collision verification.
+    fn intern_derived_fp_from(
+        &mut self,
+        src_dfp: &DerivedFpGroupKeys,
+        src_gid: usize,
+        mut remap_slot: impl FnMut(u32, &mut DictRegistry) -> u32,
+    ) -> DataFusionResult<(usize, bool)> {
+        match src_dfp.reps[src_gid] {
+            DerivedFpRep::DictCode {
+                slot: src_slot,
+                code: rep_code,
+            } => {
+                let dst_slot = remap_slot(src_slot, &mut self.registry);
+                self.derived_fp_keys
+                    .as_mut()
+                    .expect("derived_fp_keys initialized")
+                    .intern_rep(
+                        src_dfp.fps[src_gid],
+                        DerivedFpRep::DictCode {
+                            slot: dst_slot,
+                            code: rep_code,
+                        },
+                        &self.registry,
+                    )
+            }
+            DerivedFpRep::Owned { offset, len } => self
+                .derived_fp_keys
+                .as_mut()
+                .expect("derived_fp_keys initialized")
+                .intern_owned_fp(
+                    src_dfp.fps[src_gid],
+                    src_dfp.owned_slice(offset, len),
+                    &self.registry,
+                ),
+            DerivedFpRep::Null => Ok(self
+                .derived_fp_keys
+                .as_mut()
+                .expect("derived_fp_keys initialized")
+                .intern_null()),
+        }
+    }
+
+    /// Folds count, length, and optional extremum lanes from `src` at `src_gid`
+    /// into `self` at `group_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] if extremum comparison encounters
+    /// an out-of-bounds deferred dictionary code.
+    fn merge_group_lanes_from(
+        &mut self,
+        group_id: usize,
+        src: &Self,
+        src_gid: usize,
+        needs_extremum: bool,
+        remap_slot: impl FnMut(u32, &mut DictRegistry) -> u32,
+    ) -> DataFusionResult<()> {
+        for (dst_lane, src_lane) in self.count_lanes.iter_mut().zip(src.count_lanes.iter()) {
+            dst_lane[group_id] = dst_lane[group_id].saturating_add(src_lane[src_gid]);
+        }
+        if self.has_length_agg() {
+            self.merge_group_lengths_from(group_id, src, src_gid);
+        }
+        if needs_extremum {
+            self.merge_group_extremums_from(group_id, src, src_gid, remap_slot)?;
+        }
+        Ok(())
+    }
+
     /// Merges another file's [`DictGroupAccumulator`] into `self` by cross-file
     /// key identity (`64-bit hash + exact byte equality`), reusing precomputed
     /// 64-bit hashes from [`GroupKeyTable`] without re-hashing strings and
@@ -345,56 +438,26 @@ impl DictGroupAccumulator {
                 self.derived_fp_keys = Some(DerivedFpGroupKeys::new(other_dfp.pattern));
             }
             for src_gid in 0..other_dfp.len() {
-                let (group_id, is_new) = match other_dfp.reps[src_gid] {
-                    DerivedFpRep::DictCode {
-                        slot: src_slot,
-                        code: rep_code,
-                    } => {
-                        let dst_slot = *slot_remap[src_slot as usize].get_or_insert_with(|| {
-                            self.registry.register(other.registry.get(src_slot).clone())
-                        });
-                        self.derived_fp_keys
-                            .as_mut()
-                            .expect("derived_fp_keys initialized")
-                            .intern_fp(other_dfp.fps[src_gid], dst_slot, rep_code)
-                    }
-                    DerivedFpRep::Owned { offset, len } => self
-                        .derived_fp_keys
-                        .as_mut()
-                        .expect("derived_fp_keys initialized")
-                        .intern_owned_fp(
-                            other_dfp.fps[src_gid],
-                            other_dfp.owned_slice(offset, len),
-                        )?,
-                    DerivedFpRep::Null => self
-                        .derived_fp_keys
-                        .as_mut()
-                        .expect("derived_fp_keys initialized")
-                        .intern_null(),
-                };
+                let (group_id, is_new) =
+                    self.intern_derived_fp_from(other_dfp, src_gid, |src_slot, dst_reg| {
+                        *slot_remap[src_slot as usize].get_or_insert_with(|| {
+                            dst_reg.register(other.registry.get(src_slot).clone())
+                        })
+                    })?;
                 if is_new {
                     self.push_new_group();
                 }
-                for (dst_lane, src_lane) in
-                    self.count_lanes.iter_mut().zip(other.count_lanes.iter())
-                {
-                    dst_lane[group_id] = dst_lane[group_id].saturating_add(src_lane[src_gid]);
-                }
-                if self.has_length_agg() {
-                    self.merge_group_lengths_from(group_id, &other, src_gid);
-                }
-                if needs_extremum {
-                    self.merge_group_extremums_from(
-                        group_id,
-                        &other,
-                        src_gid,
-                        |src_slot, dst_reg| {
-                            *slot_remap[src_slot as usize].get_or_insert_with(|| {
-                                dst_reg.register(other.registry.get(src_slot).clone())
-                            })
-                        },
-                    )?;
-                }
+                self.merge_group_lanes_from(
+                    group_id,
+                    &other,
+                    src_gid,
+                    needs_extremum,
+                    |src_slot, dst_reg| {
+                        *slot_remap[src_slot as usize].get_or_insert_with(|| {
+                            dst_reg.register(other.registry.get(src_slot).clone())
+                        })
+                    },
+                )?;
             }
             return Ok(());
         }
@@ -418,19 +481,17 @@ impl DictGroupAccumulator {
             if is_new {
                 self.push_new_group();
             }
-            for (dst_lane, src_lane) in self.count_lanes.iter_mut().zip(other.count_lanes.iter()) {
-                dst_lane[group_id] = dst_lane[group_id].saturating_add(src_lane[src_gid]);
-            }
-            if self.has_length_agg() {
-                self.merge_group_lengths_from(group_id, &other, src_gid);
-            }
-            if needs_extremum {
-                self.merge_group_extremums_from(group_id, &other, src_gid, |src_slot, dst_reg| {
+            self.merge_group_lanes_from(
+                group_id,
+                &other,
+                src_gid,
+                needs_extremum,
+                |src_slot, dst_reg| {
                     *slot_remap[src_slot as usize].get_or_insert_with(|| {
                         dst_reg.register(other.registry.get(src_slot).clone())
                     })
-                })?;
-            }
+                },
+            )?;
         }
         Ok(())
     }
@@ -457,6 +518,60 @@ impl DictGroupAccumulator {
             &mut remap_scratch,
             None,
         )
+    }
+
+    /// Merges selected `(source_idx, group_idx)` entries from derived-`Fp128`
+    /// accumulators into `self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cancellation or
+    /// [`DataFusionError::Internal`] if a source lacks `derived_fp_keys` or
+    /// references an out-of-bounds dictionary code.
+    fn merge_selected_derived_fp(
+        &mut self,
+        sources: &[Self],
+        selected: &[(u32, u32)],
+        needs_extremum: bool,
+        remap_scratch: &mut MergeSlotRemapScratch,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<()> {
+        for (idx, &(src_idx_u32, grp_idx_u32)) in selected.iter().enumerate() {
+            if (idx & RADIX_CANCEL_POLL_MASK) == 0
+                && cancel.is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            let src_idx = src_idx_u32 as usize;
+            let grp_idx = grp_idx_u32 as usize;
+            let src = &sources[src_idx];
+            let src_dfp = src.derived_fp_keys.as_ref().ok_or_else(|| {
+                DataFusionError::Internal(
+                    "mixed derived_fp_keys and generic keys in radix merge".to_owned(),
+                )
+            })?;
+            let (group_id, is_new) =
+                self.intern_derived_fp_from(src_dfp, grp_idx, |src_slot, dst_reg| {
+                    remap_scratch.get_or_insert(src_idx, src_slot, || {
+                        dst_reg.register(src.registry.get(src_slot).clone())
+                    })
+                })?;
+            if is_new {
+                self.push_new_group();
+            }
+            self.merge_group_lanes_from(
+                group_id,
+                src,
+                grp_idx,
+                needs_extremum,
+                |src_slot, dst_reg| {
+                    remap_scratch.get_or_insert(src_idx, src_slot, || {
+                        dst_reg.register(src.registry.get(src_slot).clone())
+                    })
+                },
+            )?;
+        }
+        Ok(())
     }
 
     /// Merges a radix-partitioned slice of `(source_idx, group_idx)` entries
@@ -490,68 +605,13 @@ impl DictGroupAccumulator {
             if self.derived_fp_keys.is_none() {
                 self.derived_fp_keys = Some(DerivedFpGroupKeys::new(pattern));
             }
-            for (idx, &(src_idx_u32, grp_idx_u32)) in selected.iter().enumerate() {
-                if (idx & RADIX_CANCEL_POLL_MASK) == 0
-                    && cancel.is_some_and(CancellationToken::is_cancelled)
-                {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                let src_idx = src_idx_u32 as usize;
-                let grp_idx = grp_idx_u32 as usize;
-                let src = &sources[src_idx];
-                let src_dfp = src.derived_fp_keys.as_ref().ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "mixed derived_fp_keys and generic keys in radix merge".to_owned(),
-                    )
-                })?;
-                let (group_id, is_new) = match src_dfp.reps[grp_idx] {
-                    DerivedFpRep::DictCode {
-                        slot: src_slot,
-                        code: rep_code,
-                    } => {
-                        let dst_slot = remap_scratch.get_or_insert(src_idx, src_slot, || {
-                            self.registry.register(src.registry.get(src_slot).clone())
-                        });
-                        self.derived_fp_keys
-                            .as_mut()
-                            .expect("derived_fp_keys initialized")
-                            .intern_fp(src_dfp.fps[grp_idx], dst_slot, rep_code)
-                    }
-                    DerivedFpRep::Owned { offset, len } => self
-                        .derived_fp_keys
-                        .as_mut()
-                        .expect("derived_fp_keys initialized")
-                        .intern_owned_fp(src_dfp.fps[grp_idx], src_dfp.owned_slice(offset, len))?,
-                    DerivedFpRep::Null => self
-                        .derived_fp_keys
-                        .as_mut()
-                        .expect("derived_fp_keys initialized")
-                        .intern_null(),
-                };
-                if is_new {
-                    self.push_new_group();
-                }
-                for (dst_lane, src_lane) in self.count_lanes.iter_mut().zip(src.count_lanes.iter())
-                {
-                    dst_lane[group_id] = dst_lane[group_id].saturating_add(src_lane[grp_idx]);
-                }
-                if self.has_length_agg() {
-                    self.merge_group_lengths_from(group_id, src, grp_idx);
-                }
-                if needs_extremum {
-                    self.merge_group_extremums_from(
-                        group_id,
-                        src,
-                        grp_idx,
-                        |src_slot, dst_reg| {
-                            remap_scratch.get_or_insert(src_idx, src_slot, || {
-                                dst_reg.register(src.registry.get(src_slot).clone())
-                            })
-                        },
-                    )?;
-                }
-            }
-            return Ok(());
+            return self.merge_selected_derived_fp(
+                sources,
+                selected,
+                needs_extremum,
+                remap_scratch,
+                cancel,
+            );
         }
 
         let sel_len = selected.len();
@@ -601,19 +661,17 @@ impl DictGroupAccumulator {
             if is_new {
                 self.push_new_group();
             }
-            for (dst_lane, src_lane) in self.count_lanes.iter_mut().zip(src.count_lanes.iter()) {
-                dst_lane[group_id] = dst_lane[group_id].saturating_add(src_lane[grp_idx]);
-            }
-            if self.has_length_agg() {
-                self.merge_group_lengths_from(group_id, src, grp_idx);
-            }
-            if needs_extremum {
-                self.merge_group_extremums_from(group_id, src, grp_idx, |src_slot, dst_reg| {
+            self.merge_group_lanes_from(
+                group_id,
+                src,
+                grp_idx,
+                needs_extremum,
+                |src_slot, dst_reg| {
                     remap_scratch.get_or_insert(src_idx, src_slot, || {
                         dst_reg.register(src.registry.get(src_slot).clone())
                     })
-                })?;
-            }
+                },
+            )?;
         }
         Ok(())
     }
@@ -698,40 +756,10 @@ impl DictGroupAccumulator {
         Ok(())
     }
 
-    /// Selects the exact `<= spec.limit` winning groups from `self` and copies
-    /// ONLY those winners (and any dictionaries referenced by their deferred
-    /// extremums or zero-copy dictionary keys) into a tiny compact
-    /// [`DictGroupAccumulator`], admitting and reconciling `compact`'s memory
-    /// exclusively on `compact_res` (zero uncharged gap and zero 2x
-    /// double-charge against the caller's reservation for `self`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if `pool` or
-    /// `compact_res` rejects the Top-K selection heap or compact destination
-    /// pre-admission, or [`DataFusionError::Internal`] if `spec.count_agg_idx`
-    /// is not a `COUNT` aggregate.
-    pub(crate) fn compact_to_top_k(
-        &self,
-        spec: DictTopKSpec,
-        having_count_floor: Option<DictHavingCountFloor>,
-        pool: Option<&Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
-        compact_res: &mut crate::oracle::fused::memory::FusedReservation,
-    ) -> DataFusionResult<Self> {
-        if !self.supports_top_k(spec) {
-            return Err(DataFusionError::Internal(format!(
-                "compact_to_top_k count_agg_idx={} is not a COUNT aggregate",
-                spec.count_agg_idx
-            )));
-        }
-        let single = std::slice::from_ref(self);
-        let winners = Self::select_top_k_from_partitions(single, spec, having_count_floor, pool)?;
-        if winners.is_empty() {
-            return Ok(Self::new(&self.aggs));
-        }
-
-        // Compute exact upper bound for the compact destination while `self`
-        // is still live, and pre-admit on `reservation` BEFORE allocating.
+    /// Estimates exact upper-bound heap bytes `(compact_est, payload_bytes)`
+    /// for a compact Top-K destination holding `winners`.
+    #[must_use]
+    fn estimate_compact_top_k_bytes(&self, winners: &[(usize, usize)]) -> (usize, usize) {
         let w = winners.len();
         let needs_extremum = self.has_extremum();
         let has_dicts = !self.registry.is_empty();
@@ -742,7 +770,7 @@ impl DictGroupAccumulator {
         let mut oversized_count = 0_usize;
         let mut owned_ext_bytes = 0_usize;
         let mut owned_derived_bytes = 0_usize;
-        for &(_, g) in &winners {
+        for &(_, g) in winners {
             let key_bytes = self.out_of_line_key_bytes_at(g);
             if self.derived_fp_keys.is_some() {
                 owned_derived_bytes = owned_derived_bytes.saturating_add(key_bytes);
@@ -806,13 +834,139 @@ impl DictGroupAccumulator {
         } else {
             0
         };
-        let winners_scratch = winners
-            .capacity()
-            .saturating_mul(size_of::<(usize, usize)>());
         let compact_est = table_meta
             .saturating_add(arena_est)
             .saturating_add(lane_bytes)
             .saturating_add(registry_bytes);
+        (compact_est, payload_bytes)
+    }
+
+    /// Copies one winning group `src_gid` from `self` into `compact`, lazily
+    /// remapping dictionary slots through `lazy_remap`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates dictionary resolution errors on derived-key hash verification.
+    fn copy_group_into_compact(
+        &self,
+        compact: &mut Self,
+        src_gid: usize,
+        needs_extremum: bool,
+        lazy_remap: &mut [Option<u32>],
+    ) -> DataFusionResult<()> {
+        let (dst_gid, is_new) = if let Some(ref src_dfp) = self.derived_fp_keys {
+            compact.intern_derived_fp_from(src_dfp, src_gid, |src_slot, dst_reg| {
+                *lazy_remap[src_slot as usize]
+                    .get_or_insert_with(|| dst_reg.register(self.registry.get(src_slot).clone()))
+            })?
+        } else {
+            let key = self.keys.keys()[src_gid];
+            let hash = self.keys.hashes()[src_gid];
+            compact.keys.intern_from_other(
+                key,
+                hash,
+                self.keys.arena(),
+                &self.registry,
+                &mut compact.registry,
+                |src_slot, dst_reg| {
+                    *lazy_remap[src_slot as usize].get_or_insert_with(|| {
+                        dst_reg.register(self.registry.get(src_slot).clone())
+                    })
+                },
+            )
+        };
+        if is_new {
+            compact.push_new_group();
+        }
+        for (dst_lane, src_lane) in compact.count_lanes.iter_mut().zip(self.count_lanes.iter()) {
+            dst_lane[dst_gid] = src_lane[src_gid];
+        }
+        for (dst_lane, src_lane) in compact
+            .len_sum_lanes
+            .iter_mut()
+            .zip(self.len_sum_lanes.iter())
+        {
+            dst_lane[dst_gid] = src_lane[src_gid];
+        }
+        for (dst_lane, src_lane) in compact
+            .len_minmax_lanes
+            .iter_mut()
+            .zip(self.len_minmax_lanes.iter())
+        {
+            dst_lane[dst_gid] = src_lane[src_gid];
+        }
+        if needs_extremum {
+            for (dst_lane, src_lane) in compact
+                .extremum_lanes
+                .iter_mut()
+                .zip(self.extremum_lanes.iter())
+            {
+                let copied = match &src_lane[src_gid] {
+                    DeferredStringExtremum::Empty => DeferredStringExtremum::Empty,
+                    DeferredStringExtremum::DictRef { dict_slot, code } => {
+                        let new_slot = *lazy_remap[*dict_slot as usize].get_or_insert_with(|| {
+                            compact
+                                .registry
+                                .register(self.registry.get(*dict_slot).clone())
+                        });
+                        DeferredStringExtremum::DictRef {
+                            dict_slot: new_slot,
+                            code: *code,
+                        }
+                    }
+                    DeferredStringExtremum::Owned(bytes) => {
+                        let owned = DeferredStringExtremum::Owned(bytes.clone());
+                        compact.owned_extremum_bytes = compact
+                            .owned_extremum_bytes
+                            .saturating_add(owned.allocated_bytes());
+                        owned
+                    }
+                };
+                dst_lane[dst_gid] = copied;
+            }
+        }
+        Ok(())
+    }
+
+    /// Selects the exact `<= spec.limit` winning groups from `self` and copies
+    /// ONLY those winners (and any dictionaries referenced by their deferred
+    /// extremums or zero-copy dictionary keys) into a tiny compact
+    /// [`DictGroupAccumulator`], admitting and reconciling `compact`'s memory
+    /// exclusively on `compact_res` (zero uncharged gap and zero 2x
+    /// double-charge against the caller's reservation for `self`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `pool` or
+    /// `compact_res` rejects the Top-K selection heap or compact destination
+    /// pre-admission, or [`DataFusionError::Internal`] if `spec.count_agg_idx`
+    /// is not a `COUNT` aggregate.
+    pub(crate) fn compact_to_top_k(
+        &self,
+        spec: DictTopKSpec,
+        having_count_floor: Option<DictHavingCountFloor>,
+        pool: Option<&Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+        compact_res: &mut crate::oracle::fused::memory::FusedReservation,
+    ) -> DataFusionResult<Self> {
+        if !self.supports_top_k(spec) {
+            return Err(DataFusionError::Internal(format!(
+                "compact_to_top_k count_agg_idx={} is not a COUNT aggregate",
+                spec.count_agg_idx
+            )));
+        }
+        let single = std::slice::from_ref(self);
+        let winners = Self::select_top_k_from_partitions(single, spec, having_count_floor, pool)?;
+        if winners.is_empty() {
+            return Ok(Self::new(&self.aggs));
+        }
+
+        let w = winners.len();
+        let needs_extremum = self.has_extremum();
+        let has_dicts = !self.registry.is_empty();
+        let (compact_est, payload_bytes) = self.estimate_compact_top_k_bytes(&winners);
+        let winners_scratch = winners
+            .capacity()
+            .saturating_mul(size_of::<(usize, usize)>());
         compact_res.sync_exact(compact_est.saturating_add(winners_scratch))?;
 
         let mut compact = if let Some(ref src_dfp) = self.derived_fp_keys {
@@ -829,102 +983,7 @@ impl DictGroupAccumulator {
         };
 
         for &(_, src_gid) in &winners {
-            let (dst_gid, is_new) = if let Some(ref src_dfp) = self.derived_fp_keys {
-                match src_dfp.reps[src_gid] {
-                    DerivedFpRep::DictCode {
-                        slot: src_slot,
-                        code: rep_code,
-                    } => {
-                        let dst_slot = *lazy_remap[src_slot as usize].get_or_insert_with(|| {
-                            compact
-                                .registry
-                                .register(self.registry.get(src_slot).clone())
-                        });
-                        compact
-                            .derived_fp_keys
-                            .as_mut()
-                            .expect("derived_fp_keys initialized")
-                            .intern_fp(src_dfp.fps[src_gid], dst_slot, rep_code)
-                    }
-                    DerivedFpRep::Owned { offset, len } => compact
-                        .derived_fp_keys
-                        .as_mut()
-                        .expect("derived_fp_keys initialized")
-                        .intern_owned_fp(src_dfp.fps[src_gid], src_dfp.owned_slice(offset, len))?,
-                    DerivedFpRep::Null => compact
-                        .derived_fp_keys
-                        .as_mut()
-                        .expect("derived_fp_keys initialized")
-                        .intern_null(),
-                }
-            } else {
-                let key = self.keys.keys()[src_gid];
-                let hash = self.keys.hashes()[src_gid];
-                compact.keys.intern_from_other(
-                    key,
-                    hash,
-                    self.keys.arena(),
-                    &self.registry,
-                    &mut compact.registry,
-                    |src_slot, dst_reg| {
-                        *lazy_remap[src_slot as usize].get_or_insert_with(|| {
-                            dst_reg.register(self.registry.get(src_slot).clone())
-                        })
-                    },
-                )
-            };
-            if is_new {
-                compact.push_new_group();
-            }
-            for (dst_lane, src_lane) in compact.count_lanes.iter_mut().zip(self.count_lanes.iter())
-            {
-                dst_lane[dst_gid] = src_lane[src_gid];
-            }
-            for (dst_lane, src_lane) in compact
-                .len_sum_lanes
-                .iter_mut()
-                .zip(self.len_sum_lanes.iter())
-            {
-                dst_lane[dst_gid] = src_lane[src_gid];
-            }
-            for (dst_lane, src_lane) in compact
-                .len_minmax_lanes
-                .iter_mut()
-                .zip(self.len_minmax_lanes.iter())
-            {
-                dst_lane[dst_gid] = src_lane[src_gid];
-            }
-            if needs_extremum {
-                for (dst_lane, src_lane) in compact
-                    .extremum_lanes
-                    .iter_mut()
-                    .zip(self.extremum_lanes.iter())
-                {
-                    let copied = match &src_lane[src_gid] {
-                        DeferredStringExtremum::Empty => DeferredStringExtremum::Empty,
-                        DeferredStringExtremum::DictRef { dict_slot, code } => {
-                            let new_slot =
-                                *lazy_remap[*dict_slot as usize].get_or_insert_with(|| {
-                                    compact
-                                        .registry
-                                        .register(self.registry.get(*dict_slot).clone())
-                                });
-                            DeferredStringExtremum::DictRef {
-                                dict_slot: new_slot,
-                                code: *code,
-                            }
-                        }
-                        DeferredStringExtremum::Owned(bytes) => {
-                            let owned = DeferredStringExtremum::Owned(bytes.clone());
-                            compact.owned_extremum_bytes = compact
-                                .owned_extremum_bytes
-                                .saturating_add(owned.allocated_bytes());
-                            owned
-                        }
-                    };
-                    dst_lane[dst_gid] = copied;
-                }
-            }
+            self.copy_group_into_compact(&mut compact, src_gid, needs_extremum, &mut lazy_remap)?;
         }
         drop(winners);
         drop(lazy_remap);

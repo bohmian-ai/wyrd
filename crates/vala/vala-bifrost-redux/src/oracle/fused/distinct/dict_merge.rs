@@ -1,17 +1,17 @@
 use super::{
-    AggregateOutputMode, Arc, ArenaStr, BYTE_HASHER_SEED, ByteArena, CancellationToken,
-    DICT_LOCAL_SLOT_CACHE_SLOTS, DataFusionError, DataFusionResult, DedupContext,
-    DictBoundedTopKHeap, DictCodeRef, DictCodeSlotEntry, DictComparisonScratch, DictDedupScratch,
-    DictDistinctPair, DictDistinctPartitionChunks, DictFoldScratch, DictLocalGroupValues,
-    DictMergedGroup, DictOwnerFoldConfig, DictRegistry, DictRiderChunk, DistinctOwnerFilter,
-    DistinctScalar, DistinctTopKSpec, DistinctValue, FlatTagTable, GroupReservations,
-    GroupedMergePlan, IngestReservationPool, LocalByteHasher, MemoryPool, MergePhaseGrant,
-    MergeQueue, OwnerFoldConfig, OwnerRegionShare, PairScratch, PartitionPlan, PayloadStats,
-    RiderKind, RiderState, SubSplitFilter, TrackedReservation, dedup_dict_partition_counts,
-    dict_merged_groups_bytes, estimate_flat_tag_table_bytes, extend_dict_groups,
-    flat_tag_table_next_growth_peak, fold_dict_owner_region_subsplit, grouped_merge_grant,
-    max_fitting_owner_entries, owner_region_retained_bytes_for_sizes, push_admitted_vec_with,
-    release_rider_list, run_bounded_merge_workers_sync, schedule_vec, table_hash,
+    AggregateOutputMode, Arc, BYTE_HASHER_SEED, ByteArena, CancellationToken, DataFusionError,
+    DataFusionResult, DedupContext, DictBoundedTopKHeap, DictCodeRef, DictComparisonScratch,
+    DictDedupScratch, DictDistinctPair, DictDistinctPartitionChunks, DictFoldScratch,
+    DictLocalGroupValues, DictMergedGroup, DictOwnerFoldConfig, DictRegistry, DictRiderChunk,
+    DistinctExecutionMetrics, DistinctOwnerFilter, DistinctScalar, DistinctTopKSpec, DistinctValue,
+    FlatTagTable, GroupReservations, IngestReservationPool, LocalByteHasher, MemoryPool,
+    MergePhaseGrant, MergeQueue, OwnerAssignment, OwnerFoldConfig, OwnerRegionShare, PairScratch,
+    PartitionPlan, PayloadStats, RiderKind, RiderState, ScheduledMergePlan, SizedPartitionWork,
+    SubSplitFilter, TrackedReservation, acquire_scheduled_merge_plan, assign_partitions_descending,
+    dedup_dict_partition_counts, dict_merged_groups_bytes, estimate_dict_pair_region_bytes,
+    estimate_flat_tag_table_bytes, extend_dict_groups, flat_tag_table_next_growth_peak,
+    fold_dict_owner_region_subsplit, max_fitting_owner_entries, push_admitted_vec_with,
+    release_rider_list, run_assigned_merge_workers_sync, schedule_vec, table_hash,
     vec_growth_bytes_for,
 };
 #[cfg(test)]
@@ -521,8 +521,26 @@ impl<'a> CompositeCountTopKHeap<'a> {
         dicts: &'a DictRegistry,
         res: &mut TrackedReservation,
     ) -> DataFusionResult<Self> {
+        Self::try_new_with_cap(spec, dicts, Self::INITIAL_PREALLOC_CAP, res)
+    }
+
+    /// Pre-admits and allocates up to
+    /// `(limit + offset).min(INITIAL_PREALLOC_CAP).min(cap_hint)` compact
+    /// winner slots so small partitions never over-allocate against a tightly
+    /// sized merge phase grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving the initial
+    /// heap exceeds `res`.
+    pub(super) fn try_new_with_cap(
+        spec: DistinctTopKSpec,
+        dicts: &'a DictRegistry,
+        cap_hint: usize,
+        res: &mut TrackedReservation,
+    ) -> DataFusionResult<Self> {
         let keep = spec.limit.saturating_add(spec.offset);
-        let init_cap = keep.min(Self::INITIAL_PREALLOC_CAP);
+        let init_cap = keep.min(Self::INITIAL_PREALLOC_CAP).min(cap_hint);
         let bytes = init_cap
             .checked_mul(size_of::<CompositeCountWinner>())
             .ok_or_else(|| {
@@ -900,6 +918,155 @@ impl DictMergeTable {
         self.clear();
         Ok(out)
     }
+    /// Derives the active [`DistinctOwnerFilter`] from this table's bounded
+    /// group prefix and `plan`.
+    #[inline]
+    fn owner_filter(&self, plan: PartitionPlan) -> DistinctOwnerFilter {
+        match self.prefix {
+            Some(prefix) if prefix.bits > 0 => {
+                DistinctOwnerFilter::with_group_and_root_pair(prefix, plan.radix_shift())
+            }
+            _ => DistinctOwnerFilter::root(plan.radix_shift()),
+        }
+    }
+
+    /// Folds deduplicated count deltas for distinct lane `d_idx` into `self`
+    /// when `self.collect_values` is `false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM,
+    /// [`DataFusionError::Execution`] on cancellation, or propagates
+    /// front-coded dictionary resolution errors.
+    fn fold_distinct_counts<V: DistinctValue>(
+        &mut self,
+        chunks: &[Vec<DictDistinctPair<V>>],
+        scratch: &mut PairScratch<DictDedupScratch<V>>,
+        d_idx: usize,
+        merge_ctx: &DictMergeContext<'_>,
+        ctx: &DedupContext<'_>,
+        table_tracked: &mut TrackedReservation,
+    ) -> DataFusionResult<()> {
+        let filter = self.owner_filter(ctx.partition_plan);
+        let inserted = dedup_dict_partition_counts(
+            chunks,
+            filter,
+            scratch,
+            merge_ctx.dicts,
+            ctx,
+            |gk, gh, delta| {
+                let Some(slot) = self.try_leaf_slot(
+                    gk,
+                    gh,
+                    merge_ctx.rider_kinds,
+                    merge_ctx.dicts,
+                    table_tracked,
+                )?
+                else {
+                    return Ok(());
+                };
+                self.add_distinct_count(slot, d_idx, delta);
+                #[cfg(test)]
+                DICT_EMITTED_GROUP_BATCHES.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )?;
+        #[cfg(test)]
+        {
+            self.prefix_unique_pairs = self.prefix_unique_pairs.saturating_add(inserted);
+        }
+        #[cfg(not(test))]
+        let _ = inserted;
+        Ok(())
+    }
+
+    /// Folds deduplicated scalar value lists for distinct lane `d_idx` into
+    /// `self` when `self.collect_values` is `true` (`Partial` mode).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM,
+    /// [`DataFusionError::Execution`] on cancellation, or propagates
+    /// front-coded dictionary resolution errors.
+    fn fold_distinct_values<V: DistinctValue>(
+        &mut self,
+        chunks: &[Vec<DictDistinctPair<V>>],
+        scratch: &mut PairScratch<DictDedupScratch<V>>,
+        d_idx: usize,
+        merge_ctx: &DictMergeContext<'_>,
+        ctx: &DedupContext<'_>,
+        table_tracked: &mut TrackedReservation,
+    ) -> DataFusionResult<()> {
+        let filter = self.owner_filter(ctx.partition_plan);
+        let owner_region_bytes = scratch.budget;
+        let slot_cache_bytes = scratch.slot_cache_bytes(true);
+        let (dedup, dedup_tracked) = scratch.dictionary(ctx.memory_pool, ctx.phase_grant, true)?;
+        #[cfg(test)]
+        let alloc_after_init = dedup.allocated_bytes();
+        let fold_cfg = OwnerFoldConfig {
+            arena: ctx.arena,
+            hasher: ctx.hasher,
+            cancel: ctx.cancel,
+            max_pair_slots: dedup.seen.capacity(),
+            filter_by_group_hash: false,
+            partial_region_bytes: Some(owner_region_bytes),
+        };
+        let dict_cfg = DictOwnerFoldConfig {
+            cfg: fold_cfg,
+            dicts: merge_ctx.dicts,
+            slot_cache_bytes,
+        };
+        let mut acc_bytes = 0usize;
+        let fold_res = fold_dict_owner_region_subsplit(
+            chunks,
+            filter,
+            &dict_cfg,
+            dedup,
+            dedup_tracked,
+            &mut acc_bytes,
+            &mut |pairs, cmp_scratch, tr, dedup_bytes| {
+                #[cfg(test)]
+                {
+                    self.prefix_unique_pairs = self.prefix_unique_pairs.saturating_add(pairs.len());
+                }
+                let mut leaf_values =
+                    DictLocalGroupValues::with_region_budget(owner_region_bytes, slot_cache_bytes);
+                for &entry in pairs {
+                    leaf_values.try_add_value(entry, &dict_cfg, cmp_scratch, tr, dedup_bytes)?;
+                }
+                leaf_values.release_cache();
+                leaf_values.emit_into(ctx.cancel, |gk, gh, scalars| {
+                    let Some(slot) = self.try_leaf_slot(
+                        gk,
+                        gh,
+                        merge_ctx.rider_kinds,
+                        merge_ctx.dicts,
+                        table_tracked,
+                    )?
+                    else {
+                        return Ok(());
+                    };
+                    #[cfg(test)]
+                    DICT_EMITTED_GROUP_BATCHES.fetch_add(1, Ordering::Relaxed);
+                    for scalar in scalars {
+                        let payload_bytes = scalar.extra_heap_bytes();
+                        self.try_add_distinct_value(slot, d_idx, scalar, table_tracked, 0)?;
+                        if payload_bytes > 0 {
+                            tr.shrink_up_to(payload_bytes);
+                        }
+                    }
+                    Ok(())
+                })?;
+                tr.sync_exact(dedup_bytes)?;
+                Ok(0)
+            },
+        );
+        #[cfg(test)]
+        if dedup.allocated_bytes() > alloc_after_init {
+            OWNER_TABLE_GROWTH_EVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        fold_res
+    }
 }
 
 /// Deduplicates one partition of [`DictDistinctPair<V>`] chunks, batches
@@ -914,19 +1081,12 @@ impl DictMergeTable {
 ///
 /// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
 /// [`DataFusionError::Execution`] on cancellation.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "batched dict fold passing chunks, distinct index, merge table, riders, dicts, dedup ctx, and table reservation"
-)]
 pub(super) fn fold_dict_partition_into_table<V: DistinctValue>(
     chunks: &[Vec<DictDistinctPair<V>>],
-    filter: DistinctOwnerFilter,
     scratch: &mut PairScratch<DictDedupScratch<V>>,
     d_idx: usize,
     table: &mut DictMergeTable,
-    rider_kinds: &[RiderKind],
-    collect_values: bool,
-    dicts: &DictRegistry,
+    merge_ctx: &DictMergeContext<'_>,
     ctx: &DedupContext<'_>,
     table_tracked: &mut TrackedReservation,
 ) -> DataFusionResult<()> {
@@ -941,98 +1101,11 @@ pub(super) fn fold_dict_partition_into_table<V: DistinctValue>(
     #[cfg(test)]
     let lookups_before = table.group_table_lookups();
 
-    if !collect_values {
-        let inserted =
-            dedup_dict_partition_counts(chunks, filter, scratch, dicts, ctx, |gk, gh, delta| {
-                let Some(slot) = table.try_leaf_slot(gk, gh, rider_kinds, dicts, table_tracked)?
-                else {
-                    return Ok(());
-                };
-                table.add_distinct_count(slot, d_idx, delta);
-                #[cfg(test)]
-                DICT_EMITTED_GROUP_BATCHES.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            })?;
-        #[cfg(test)]
-        {
-            table.prefix_unique_pairs = table.prefix_unique_pairs.saturating_add(inserted);
-            let fold_lookups = table.group_table_lookups().saturating_sub(lookups_before);
-            DICT_MERGE_TABLE_FOLD_LOOKUPS.fetch_add(fold_lookups, Ordering::Relaxed);
-        }
-        #[cfg(not(test))]
-        let _ = inserted;
-        return Ok(());
+    if table.collect_values {
+        table.fold_distinct_values(chunks, scratch, d_idx, merge_ctx, ctx, table_tracked)?;
+    } else {
+        table.fold_distinct_counts(chunks, scratch, d_idx, merge_ctx, ctx, table_tracked)?;
     }
-
-    let owner_region_bytes = scratch.budget;
-    let (dedup, dedup_tracked) = scratch.dictionary(ctx.memory_pool, ctx.phase_grant, true)?;
-    #[cfg(test)]
-    let alloc_after_init = dedup.allocated_bytes();
-    let fold_cfg = OwnerFoldConfig {
-        arena: ctx.arena,
-        hasher: ctx.hasher,
-        cancel: ctx.cancel,
-        max_pair_slots: dedup.seen.capacity(),
-        filter_by_group_hash: false,
-        partial_region_bytes: Some(owner_region_bytes),
-    };
-    let dict_cfg = DictOwnerFoldConfig {
-        cfg: fold_cfg,
-        dicts,
-    };
-    let mut acc_bytes = 0usize;
-    let fold_res = fold_dict_owner_region_subsplit(
-        chunks,
-        filter,
-        &dict_cfg,
-        dedup,
-        dedup_tracked,
-        &mut acc_bytes,
-        &mut |pairs, cmp_scratch, tr, dedup_bytes| {
-            #[cfg(test)]
-            {
-                table.prefix_unique_pairs = table.prefix_unique_pairs.saturating_add(pairs.len());
-            }
-            let mut leaf_values = DictLocalGroupValues::new();
-            for &entry in pairs {
-                let payload = entry.val.scalar_extra_heap_bytes(ctx.arena);
-                leaf_values.try_add_value(
-                    entry.key,
-                    payload,
-                    || entry.val.to_scalar(ctx.arena),
-                    dicts,
-                    ctx.hasher,
-                    cmp_scratch,
-                    tr,
-                    dedup_bytes,
-                )?;
-            }
-            leaf_values.release_cache();
-            leaf_values.emit_into(ctx.cancel, |gk, gh, scalars| {
-                let Some(slot) = table.try_leaf_slot(gk, gh, rider_kinds, dicts, table_tracked)?
-                else {
-                    return Ok(());
-                };
-                #[cfg(test)]
-                DICT_EMITTED_GROUP_BATCHES.fetch_add(1, Ordering::Relaxed);
-                for scalar in scalars {
-                    let payload_bytes = scalar.extra_heap_bytes();
-                    table.try_add_distinct_value(slot, d_idx, scalar, table_tracked, 0)?;
-                    if payload_bytes > 0 {
-                        tr.shrink_up_to(payload_bytes);
-                    }
-                }
-                Ok(())
-            })?;
-            tr.sync_exact(dedup_bytes)?;
-            Ok(0)
-        },
-    );
-    #[cfg(test)]
-    if dedup.allocated_bytes() > alloc_after_init {
-        OWNER_TABLE_GROWTH_EVENTS.fetch_add(1, Ordering::Relaxed);
-    }
-    fold_res?;
     #[cfg(test)]
     {
         let fold_lookups = table.group_table_lookups().saturating_sub(lookups_before);
@@ -1079,7 +1152,6 @@ pub(super) fn merge_dict_partition(
 /// front-coded dictionary resolution failure.
 fn fold_dict_prefix_once(
     prefix: super::SubSplitFilter,
-    plan: PartitionPlan,
     chunks: (&[DictRiderChunk], &[(usize, DictDistinctPartitionChunks)]),
     ctx: &DictMergeContext<'_>,
     dedup: &DedupContext<'_>,
@@ -1091,7 +1163,6 @@ fn fold_dict_prefix_once(
 ) -> DataFusionResult<()> {
     let (rider_chunks, distinct_chunks) = chunks;
     let (table, scratch, tracked) = state;
-    let partial = ctx.mode.is_partial();
     table.clear();
     table.prefix = Some(prefix);
     tracked.sync_exact(table.allocated_bytes())?;
@@ -1101,11 +1172,6 @@ fn fold_dict_prefix_once(
             return Ok(());
         }
     }
-    let filter = if prefix.bits == 0 {
-        DistinctOwnerFilter::root(plan.radix_shift())
-    } else {
-        DistinctOwnerFilter::with_group_and_root_pair(prefix, plan.radix_shift())
-    };
     for &(idx, ref chunks) in distinct_chunks {
         if table.overflowed {
             break;
@@ -1113,49 +1179,37 @@ fn fold_dict_prefix_once(
         match chunks {
             DictDistinctPartitionChunks::I32(runs) => fold_dict_partition_into_table(
                 runs,
-                filter,
                 &mut scratch.i32s,
                 idx,
                 table,
-                ctx.rider_kinds,
-                partial,
-                ctx.dicts,
+                ctx,
                 dedup,
                 tracked,
             )?,
             DictDistinctPartitionChunks::I64(runs) => fold_dict_partition_into_table(
                 runs,
-                filter,
                 &mut scratch.i64s,
                 idx,
                 table,
-                ctx.rider_kinds,
-                partial,
-                ctx.dicts,
+                ctx,
                 dedup,
                 tracked,
             )?,
             DictDistinctPartitionChunks::U64(runs) => fold_dict_partition_into_table(
                 runs,
-                filter,
                 &mut scratch.u64s,
                 idx,
                 table,
-                ctx.rider_kinds,
-                partial,
-                ctx.dicts,
+                ctx,
                 dedup,
                 tracked,
             )?,
             DictDistinctPartitionChunks::Bytes(runs) => fold_dict_partition_into_table(
                 runs,
-                filter,
                 &mut scratch.bytes,
                 idx,
                 table,
-                ctx.rider_kinds,
-                partial,
-                ctx.dicts,
+                ctx,
                 dedup,
                 tracked,
             )?,
@@ -1260,7 +1314,6 @@ fn merge_dict_partition_with_sink(
         }
         fold_dict_prefix_once(
             prefix,
-            plan,
             (&rider_chunks, &distinct_chunks),
             ctx,
             &dedup,
@@ -1364,18 +1417,16 @@ type DictGroupedPartitionWork = (
 /// Shared scheduling inputs passed from [`run_dict_grouped_merge`] into the
 /// compact Top-K or general dictionary merge execution lane.
 struct DictMergeLaunch<'a> {
-    /// Queued partition work sorted largest-first.
-    work_items: MergeQueue<DictGroupedPartitionWork>,
+    /// Per-owner partition assignments sorted descending by admitted payload.
+    owners: Vec<OwnerAssignment<DictGroupedPartitionWork>>,
+    /// Per-owner working-set region shares.
+    owner_shares: Vec<OwnerRegionShare>,
+    /// Per-owner initial Top-K heap entry capacities.
+    owner_heap_caps: Vec<usize>,
     /// Live schedule reservation dropped once workers finish.
     schedule: TrackedReservation,
-    /// Per-column layout counts for reusable [`DictFoldScratch`] sizing.
-    sizes: [usize; 4],
     /// Admitted merge phase grant and active worker count.
     phase_grant: Arc<MergePhaseGrant>,
-    /// Per-owner working-set share.
-    owner_share: OwnerRegionShare,
-    /// Initial per-worker Top-K heap capacity.
-    heap_capacity: usize,
     /// Aggregate spec for the merge.
     rider_kinds: Arc<Vec<RiderKind>>,
     /// Number of distinct columns.
@@ -1398,6 +1449,8 @@ struct DictMergeLaunch<'a> {
     ingest_pool: Arc<IngestReservationPool>,
     /// Optional cancellation token.
     cancel: Option<&'a CancellationToken>,
+    /// Optional execution telemetry sink.
+    metrics: Option<Arc<DistinctExecutionMetrics>>,
     /// Optional diagnostics (tests only).
     #[cfg(any(test, feature = "test-support"))]
     diagnostics: Option<Arc<GroupedMergeDiagnostics>>,
@@ -1406,10 +1459,7 @@ struct DictMergeLaunch<'a> {
 /// Immutable worker environment cloned once into each dictionary merge thread.
 #[derive(Clone)]
 struct DictWorkerEnv {
-    sizes: [usize; 4],
     phase_grant: Arc<MergePhaseGrant>,
-    owner_share: OwnerRegionShare,
-    heap_capacity: usize,
     rider_kinds: Arc<Vec<RiderKind>>,
     num_distincts: usize,
     mode: AggregateOutputMode,
@@ -1420,6 +1470,7 @@ struct DictWorkerEnv {
     dicts: Arc<DictRegistry>,
     memory_pool: Arc<dyn MemoryPool>,
     ingest_pool: Arc<IngestReservationPool>,
+    metrics: Option<Arc<DistinctExecutionMetrics>>,
     #[cfg(any(test, feature = "test-support"))]
     diagnostics: Option<Arc<GroupedMergeDiagnostics>>,
 }
@@ -1427,10 +1478,7 @@ struct DictWorkerEnv {
 impl DictWorkerEnv {
     fn from_launch(launch: &DictMergeLaunch<'_>) -> Self {
         Self {
-            sizes: launch.sizes,
             phase_grant: Arc::clone(&launch.phase_grant),
-            owner_share: launch.owner_share,
-            heap_capacity: launch.heap_capacity,
             rider_kinds: Arc::clone(&launch.rider_kinds),
             num_distincts: launch.num_distincts,
             mode: launch.mode,
@@ -1441,6 +1489,7 @@ impl DictWorkerEnv {
             dicts: Arc::clone(&launch.dicts),
             memory_pool: Arc::clone(&launch.memory_pool),
             ingest_pool: Arc::clone(&launch.ingest_pool),
+            metrics: launch.metrics.clone(),
             #[cfg(any(test, feature = "test-support"))]
             diagnostics: launch.diagnostics.clone(),
         }
@@ -1448,6 +1497,7 @@ impl DictWorkerEnv {
 
     fn merge_ctx<'a>(
         &'a self,
+        owner_share: OwnerRegionShare,
         hasher: &'a LocalByteHasher,
         cancel: &'a CancellationToken,
     ) -> DictMergeContext<'a> {
@@ -1461,7 +1511,7 @@ impl DictWorkerEnv {
             memory_pool: &self.memory_pool,
             ingest_res: Some(&self.ingest_pool),
             cancel: Some(cancel),
-            owner_share: self.owner_share,
+            owner_share,
             phase_grant: Some(&self.phase_grant),
             #[cfg(test)]
             diagnostics: self.diagnostics.as_deref(),
@@ -1477,26 +1527,28 @@ impl DictWorkerEnv {
 fn run_compact_count_worker(
     env: &DictWorkerEnv,
     tk: DistinctTopKSpec,
-    queue: &std::sync::Mutex<std::vec::IntoIter<DictGroupedPartitionWork>>,
+    owner: OwnerAssignment<DictGroupedPartitionWork>,
+    owner_share: OwnerRegionShare,
+    heap_capacity: usize,
     cancel_c: &CancellationToken,
 ) -> DataFusionResult<(Vec<CompositeCountWinner>, TrackedReservation)> {
     let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
     let mut topk_res = TrackedReservation::within_grant(Arc::clone(&env.phase_grant));
-    let mut topk_heap = CompositeCountTopKHeap::try_new(tk, &env.dicts, &mut topk_res)?;
+    let mut topk_heap =
+        CompositeCountTopKHeap::try_new_with_cap(tk, &env.dicts, heap_capacity, &mut topk_res)?;
+    let owner_payload = if owner.layout_sizes[3] > 0 {
+        env.payload_largest
+    } else {
+        0
+    };
+    let _rescatter_scope = super::global_dict::MergeRescatterScope::enter();
     let mut scratch =
-        DictFoldScratch::with_payload(env.sizes, env.owner_share.bytes() / 2, env.payload_largest);
-    loop {
+        DictFoldScratch::with_payload(owner.layout_sizes, owner_share.bytes() / 2, owner_payload);
+    for (rc, dc) in owner.partitions {
         if cancel_c.is_cancelled() {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
-        let Some((rc, dc)) = queue
-            .lock()
-            .map_err(|_| DataFusionError::Execution("merge queue lock poisoned".into()))?
-            .next()
-        else {
-            break;
-        };
-        let stream_ctx = env.merge_ctx(&hasher, cancel_c);
+        let stream_ctx = env.merge_ctx(owner_share, &hasher, cancel_c);
         #[cfg(test)]
         let before = SCRATCH_BUILDS.get();
         #[cfg(test)]
@@ -1537,6 +1589,9 @@ fn run_compact_count_worker(
                 .fetch_add(SCRATCH_BUILDS.get() - before, Ordering::Relaxed);
         }
     }
+    if let Some(ref m) = env.metrics {
+        scratch.flush_metrics(m);
+    }
     let winners = topk_heap.try_into_sorted_winners(Some(cancel_c))?;
     topk_res.transfer_retained_groups(
         winners
@@ -1559,15 +1614,18 @@ fn run_compact_count_top_k_merge(
     launch: DictMergeLaunch<'_>,
     tk: DistinctTopKSpec,
 ) -> DataFusionResult<(Vec<DictMergedGroup>, GroupReservations)> {
-    let num_merge_workers = launch.phase_grant.active_owners();
     let env = DictWorkerEnv::from_launch(&launch);
     let mut worker_winners: MergeQueue<(Vec<CompositeCountWinner>, TrackedReservation)> =
-        run_bounded_merge_workers_sync(
-            launch.work_items,
-            num_merge_workers,
+        run_assigned_merge_workers_sync(
+            launch.owners,
+            launch.owner_shares,
+            launch.owner_heap_caps,
             launch.cancel,
             "dict grouped distinct merge",
-            move |queue, cancel_c| run_compact_count_worker(&env, tk, queue, &cancel_c),
+            &launch.memory_pool,
+            move |owner, share, heap_cap, cancel_c| {
+                run_compact_count_worker(&env, tk, owner, share, heap_cap, &cancel_c)
+            },
         )?;
     drop(launch.schedule);
 
@@ -1609,7 +1667,9 @@ fn run_compact_count_top_k_merge(
 /// Returns [`DataFusionError`] on cancellation, OOM, or partition merge failure.
 fn run_general_dict_worker(
     env: &DictWorkerEnv,
-    queue: &std::sync::Mutex<std::vec::IntoIter<DictGroupedPartitionWork>>,
+    owner: OwnerAssignment<DictGroupedPartitionWork>,
+    owner_share: OwnerRegionShare,
+    heap_capacity: usize,
     cancel_c: &CancellationToken,
 ) -> DataFusionResult<(Vec<DictMergedGroup>, GroupReservations)> {
     let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
@@ -1626,27 +1686,26 @@ fn run_general_dict_worker(
             DictBoundedTopKHeap::try_new(
                 tk,
                 &env.dicts,
-                env.heap_capacity,
+                heap_capacity,
                 env.phase_grant.owner_share().bytes(),
                 res,
                 0,
             )
         })
         .transpose()?;
+    let owner_payload = if owner.layout_sizes[3] > 0 {
+        env.payload_largest
+    } else {
+        0
+    };
+    let _rescatter_scope = super::global_dict::MergeRescatterScope::enter();
     let mut scratch =
-        DictFoldScratch::with_payload(env.sizes, env.owner_share.bytes() / 2, env.payload_largest);
-    loop {
+        DictFoldScratch::with_payload(owner.layout_sizes, owner_share.bytes() / 2, owner_payload);
+    for (rc, dc) in owner.partitions {
         if cancel_c.is_cancelled() {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
-        let Some((rc, dc)) = queue
-            .lock()
-            .map_err(|_| DataFusionError::Execution("merge queue lock poisoned".into()))?
-            .next()
-        else {
-            break;
-        };
-        let stream_ctx = env.merge_ctx(&hasher, cancel_c);
+        let stream_ctx = env.merge_ctx(owner_share, &hasher, cancel_c);
         let emit = |merged_groups: Vec<DictMergedGroup>| -> DataFusionResult<()> {
             if let (Some(heap), Some(res)) = (topk_heap.as_mut(), topk_res.as_mut()) {
                 #[cfg(test)]
@@ -1671,6 +1730,9 @@ fn run_general_dict_worker(
             diag.scratch_builds
                 .fetch_add(SCRATCH_BUILDS.get() - before, Ordering::Relaxed);
         }
+    }
+    if let Some(ref m) = env.metrics {
+        scratch.flush_metrics(m);
     }
     if let (Some(heap), Some(mut res)) = (topk_heap, topk_res) {
         let winners = heap.try_into_sorted_groups(Some(cancel_c))?;
@@ -1728,16 +1790,21 @@ fn finalize_general_top_k_groups(
 fn run_general_dict_merge(
     launch: DictMergeLaunch<'_>,
 ) -> DataFusionResult<(Vec<DictMergedGroup>, GroupReservations)> {
-    let num_merge_workers = launch.phase_grant.active_owners();
+    let owner_share_bytes = launch.phase_grant.owner_share().bytes();
     let env = DictWorkerEnv::from_launch(&launch);
     let mut worker_outputs: MergeQueue<(Vec<DictMergedGroup>, GroupReservations)> =
-        run_bounded_merge_workers_sync(
-            launch.work_items,
-            num_merge_workers,
+        run_assigned_merge_workers_sync(
+            launch.owners,
+            launch.owner_shares,
+            launch.owner_heap_caps,
             launch.cancel,
             "dict grouped distinct merge",
-            move |queue, cancel_c| run_general_dict_worker(&env, queue, &cancel_c),
+            &launch.memory_pool,
+            move |owner, share, heap_cap, cancel_c| {
+                run_general_dict_worker(&env, owner, share, heap_cap, &cancel_c)
+            },
         )?;
+    drop(launch.phase_grant);
     drop(launch.schedule);
 
     if let Some(tk) = launch.effective_top_k {
@@ -1745,7 +1812,7 @@ fn run_general_dict_merge(
             tk,
             &mut worker_outputs,
             &launch.dicts,
-            launch.owner_share.bytes(),
+            owner_share_bytes,
             &launch.memory_pool,
             launch.cancel,
         );
@@ -1780,11 +1847,13 @@ fn run_general_dict_merge(
     Ok((all_groups, group_reservations))
 }
 
-/// Schedules whole dictionary partitions largest first. Only a full table refines a route.
+/// Schedules whole dictionary partitions in descending admitted payload order
+/// across least-loaded owners with exact per-layout scratch sizing.
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError`] on cancellation, OOM, or merge failure.
+#[cfg(test)]
 pub(super) fn run_dict_grouped_merge(
     part_riders: Vec<Vec<DictRiderChunk>>,
     part_distincts: Vec<Vec<Option<DictDistinctPartitionChunks>>>,
@@ -1793,6 +1862,106 @@ pub(super) fn run_dict_grouped_merge(
     merge_resources: GroupedMergeResources<'_>,
     dicts: Arc<DictRegistry>,
 ) -> DataFusionResult<(Vec<DictMergedGroup>, GroupReservations)> {
+    run_dict_grouped_merge_with_metrics(
+        part_riders,
+        part_distincts,
+        indices,
+        merge_spec,
+        merge_resources,
+        dicts,
+        None,
+    )
+}
+
+/// Sizes non-empty dictionary partitions and packs their admitted work items
+/// for descending payload scheduling.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if staging or schedule
+/// vector admission fails.
+fn build_sized_dict_partition_work(
+    part_riders: Vec<Vec<DictRiderChunk>>,
+    part_distincts: Vec<Vec<Option<DictDistinctPartitionChunks>>>,
+    merge_spec: &GroupedMergeSpec,
+    schedule: &mut TrackedReservation,
+    staging: &mut TrackedReservation,
+) -> DataFusionResult<Vec<SizedPartitionWork<DictGroupedPartitionWork>>> {
+    let mut sized_parts: Vec<SizedPartitionWork<DictGroupedPartitionWork>> =
+        schedule_vec(staging, part_riders.len())?;
+    for (rcs, dcs) in part_riders.into_iter().zip(part_distincts) {
+        let mut distinct_vec: Vec<(usize, DictDistinctPartitionChunks)> =
+            schedule_vec(schedule, dcs.iter().flatten().count())?;
+        distinct_vec.extend(
+            dcs.into_iter()
+                .enumerate()
+                .filter_map(|(i, c)| c.map(|v| (i, v))),
+        );
+        if rcs.is_empty() && distinct_vec.is_empty() {
+            continue;
+        }
+        let mut layout_sizes = [0usize; 4];
+        let mut pairs = 0usize;
+        let mut pair_bytes = 0usize;
+        for (_, column) in &distinct_vec {
+            column.include_layout(&mut layout_sizes);
+            pairs = pairs.saturating_add(column.total_pairs());
+            pair_bytes = pair_bytes.saturating_add(column.allocated_bytes());
+        }
+        let rows: usize = rcs.iter().map(DictRiderChunk::len).sum();
+        let rider_bytes: usize = rcs.iter().map(DictRiderChunk::allocated_bytes).sum();
+        let admitted_payload_bytes = pair_bytes.saturating_add(rider_bytes);
+        let group_bytes = DictMergeTable::working_bytes(
+            rows.max(pairs).max(1),
+            merge_spec.rider_kinds.len(),
+            merge_spec.num_distincts,
+            merge_spec.mode.is_partial(),
+        );
+        let pair_region = estimate_dict_pair_region_bytes(layout_sizes, merge_spec.payload.largest);
+        let simultaneous_bytes = group_bytes.max(pair_region).saturating_mul(2);
+        sized_parts.push(SizedPartitionWork {
+            admitted_payload_bytes,
+            pairs,
+            rows,
+            layout_sizes,
+            simultaneous_bytes,
+            work: (rcs, distinct_vec),
+        });
+    }
+    Ok(sized_parts)
+}
+
+/// Schedules whole dictionary partitions in descending admitted payload order
+/// across least-loaded owners with exact active-layout scratch sizing and
+/// optional [`DistinctExecutionMetrics`] recording.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, OOM, or merge failure.
+pub(super) fn run_dict_grouped_merge_with_metrics(
+    part_riders: Vec<Vec<DictRiderChunk>>,
+    part_distincts: Vec<Vec<Option<DictDistinctPartitionChunks>>>,
+    indices: TrackedReservation,
+    merge_spec: GroupedMergeSpec,
+    merge_resources: GroupedMergeResources<'_>,
+    dicts: Arc<DictRegistry>,
+    metrics: Option<&Arc<DistinctExecutionMetrics>>,
+) -> DataFusionResult<(Vec<DictMergedGroup>, GroupReservations)> {
+    let mut schedule =
+        TrackedReservation::new("FusedDistinct::schedule", &merge_resources.memory_pool);
+    let mut staging = TrackedReservation::new(
+        "FusedDistinct::schedule_staging",
+        &merge_resources.memory_pool,
+    );
+    let sized_parts = build_sized_dict_partition_work(
+        part_riders,
+        part_distincts,
+        &merge_spec,
+        &mut schedule,
+        &mut staging,
+    )?;
+    drop(indices);
+
     let GroupedMergeSpec {
         rider_kinds,
         num_distincts,
@@ -1810,50 +1979,25 @@ pub(super) fn run_dict_grouped_merge(
         #[cfg(any(test, feature = "test-support"))]
         diagnostics,
     } = merge_resources;
-    let mut schedule = TrackedReservation::new("FusedDistinct::schedule", &memory_pool);
-    let mut staging = TrackedReservation::new("FusedDistinct::schedule_staging", &memory_pool);
-    let mut sized_parts: Vec<(usize, usize, DictGroupedPartitionWork)> =
-        schedule_vec(&mut staging, part_riders.len())?;
-    for (rcs, dcs) in part_riders.into_iter().zip(part_distincts) {
-        let mut distinct_vec: Vec<(usize, DictDistinctPartitionChunks)> =
-            schedule_vec(&mut schedule, dcs.iter().flatten().count())?;
-        distinct_vec.extend(
-            dcs.into_iter()
-                .enumerate()
-                .filter_map(|(i, c)| c.map(|v| (i, v))),
-        );
-        if !rcs.is_empty() || !distinct_vec.is_empty() {
-            let pairs = distinct_vec.iter().map(|(_, c)| c.total_pairs()).sum();
-            let rows = rcs.iter().map(DictRiderChunk::len).sum();
-            sized_parts.push((pairs, rows, (rcs, distinct_vec)));
-        }
-    }
-    drop(indices);
-    sized_parts.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
-    let group_bytes =
-        |n| DictMergeTable::working_bytes(n, rider_kinds.len(), num_distincts, mode.is_partial());
-    let GroupedMergePlan {
-        grant: phase_grant,
-        share: owner_share,
-        heap_capacity,
-    } = grouped_merge_grant(
-        &memory_pool,
-        &sized_parts,
+    let owners = assign_partitions_descending(
+        sized_parts,
         cpu_budget,
-        group_bytes,
-        (
-            |n| {
-                owner_region_retained_bytes_for_sizes(
-                    n,
-                    size_of::<DictDistinctPair<ArenaStr>>(),
-                    size_of::<DictCodeRef>(),
-                    DICT_LOCAL_SLOT_CACHE_SLOTS * size_of::<DictCodeSlotEntry>(),
-                )
-                .saturating_add(payload.largest)
-            },
-            payload.total,
-        ),
+        &mut schedule,
+        metrics.map(Arc::as_ref),
+    )?;
+    drop(staging);
+    if owners.is_empty() {
+        return Ok((Vec::new(), GroupReservations::new(&memory_pool)));
+    }
+    let ScheduledMergePlan {
+        grant: phase_grant,
+        owner_shares,
+        owner_heap_caps,
+    } = acquire_scheduled_merge_plan(
+        &memory_pool,
+        &owners,
+        payload.total,
         effective_top_k.map(|tk| (tk, DictBoundedTopKHeap::entry_bytes())),
     )?;
     #[cfg(any(test, feature = "test-support"))]
@@ -1864,28 +2008,15 @@ pub(super) fn run_dict_grouped_merge(
         diag.owners
             .store(phase_grant.active_owners(), Ordering::Relaxed);
     }
-    let mut work_items = MergeQueue::new(&memory_pool, sized_parts.len())?;
-    let mut sizes = [0; 4];
-    for (_, _, part) in sized_parts {
-        for (_, column) in &part.1 {
-            column.include_layout(&mut sizes);
-        }
-        work_items.push(part)?;
-    }
-    drop(staging);
-    if work_items.items.is_empty() {
-        return Ok((Vec::new(), GroupReservations::new(&memory_pool)));
-    }
 
     let compact_count_top_k = effective_top_k
         .filter(|_| rider_kinds.is_empty() && num_distincts == 1 && !mode.is_partial());
     let launch = DictMergeLaunch {
-        work_items,
+        owners,
+        owner_shares,
+        owner_heap_caps,
         schedule,
-        sizes,
         phase_grant,
-        owner_share,
-        heap_capacity,
         rider_kinds,
         num_distincts,
         mode,
@@ -1897,6 +2028,7 @@ pub(super) fn run_dict_grouped_merge(
         memory_pool,
         ingest_pool,
         cancel,
+        metrics: metrics.cloned(),
         #[cfg(any(test, feature = "test-support"))]
         diagnostics,
     };

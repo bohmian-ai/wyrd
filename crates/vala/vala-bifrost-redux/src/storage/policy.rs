@@ -308,31 +308,9 @@ mod tests {
         }
     }
 
-    /// An unconfigured node resolves usable defaults, an Oracle node derives a
-    /// bounded share of managed memory, a non-Oracle node derives none, and
-    /// every out-of-bound or incoherent scalar is refused rather than clamped.
-    ///
-    /// Asserted as one scenario because these are one decision: what a node is
-    /// allowed to spend on storage I/O. Splitting the defaults from the refusals
-    /// would let an implementation that silently clamps an impossible value
-    /// still look correct from the defaults' side.
-    ///
-    /// # Panics
-    /// Panics when a resolution or refusal assertion fails.
-    #[test]
-    fn storage_policy_resolves_defaults_and_refuses_incoherent_configuration() {
-        let managed = 8 * 1024 * MIB;
-        let defaults =
-            BifrostStoragePolicy::resolve(BifrostStorageConfig::default(), managed, true)
-                .expect("an unconfigured Oracle node resolves");
-        assert_eq!(defaults.request_timeout(), Duration::from_secs(30));
-        assert_eq!(defaults.max_retries(), 3);
-        assert_eq!(defaults.max_retry_elapsed(), Duration::from_mins(1));
-        assert_eq!(defaults.max_concurrent_requests(), 128);
-        // A twentieth of 8GiB is 409MiB (metadata) and an eighth is 1GiB (data).
-        assert_eq!(defaults.metadata_cache_bytes(), managed / 20);
-        assert_eq!(defaults.data_cache_bytes(), managed / 8);
-
+    /// Verifies derived cache ceilings for default, 32 GiB, and 512 GiB Oracle
+    /// nodes plus explicit 7 GiB / 8 GiB data-cache bounds.
+    fn assert_oracle_cache_scaling(managed: u64) {
         let pod_32gib = 31 * 1024 * MIB;
         let medium =
             BifrostStoragePolicy::resolve(BifrostStorageConfig::default(), pod_32gib, true)
@@ -416,7 +394,11 @@ mod tests {
             0,
             "zero is an explicit disabled composition, not an absent value"
         );
+    }
 
+    /// Verifies out-of-bound and incoherent storage configurations are refused
+    /// with [`BifrostStorageError::InvalidConfiguration`].
+    fn assert_incoherent_configs_refused(managed: u64) {
         for refused in [
             cache_config(Some(MIB - 1)),
             cache_config(Some(2048 * MIB)),
@@ -463,5 +445,34 @@ mod tests {
                 BifrostStorageError::InvalidConfiguration { .. }
             ));
         }
+    }
+
+    /// An unconfigured node resolves usable defaults, an Oracle node derives a
+    /// bounded share of managed memory, a non-Oracle node derives none, and
+    /// every out-of-bound or incoherent scalar is refused rather than clamped.
+    ///
+    /// Asserted as one scenario because these are one decision: what a node is
+    /// allowed to spend on storage I/O. Splitting the defaults from the refusals
+    /// would let an implementation that silently clamps an impossible value
+    /// still look correct from the defaults' side.
+    ///
+    /// # Panics
+    /// Panics when a resolution or refusal assertion fails.
+    #[test]
+    fn storage_policy_resolves_defaults_and_refuses_incoherent_configuration() {
+        let managed = 8 * 1024 * MIB;
+        let defaults =
+            BifrostStoragePolicy::resolve(BifrostStorageConfig::default(), managed, true)
+                .expect("an unconfigured Oracle node resolves");
+        assert_eq!(defaults.request_timeout(), Duration::from_secs(30));
+        assert_eq!(defaults.max_retries(), 3);
+        assert_eq!(defaults.max_retry_elapsed(), Duration::from_mins(1));
+        assert_eq!(defaults.max_concurrent_requests(), 128);
+        // A twentieth of 8GiB is 409MiB (metadata) and an eighth is 1GiB (data).
+        assert_eq!(defaults.metadata_cache_bytes(), managed / 20);
+        assert_eq!(defaults.data_cache_bytes(), managed / 8);
+
+        assert_oracle_cache_scaling(managed);
+        assert_incoherent_configs_refused(managed);
     }
 }

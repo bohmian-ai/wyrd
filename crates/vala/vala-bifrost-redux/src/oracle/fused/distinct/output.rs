@@ -1487,8 +1487,161 @@ fn emit_partial_distinct_list<G: MergedGroupView>(
     }
 }
 
+/// Polls `cancel` every 4,096 rows during output column materialization.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] when `cancel` has fired.
+#[inline]
+fn poll_output_cancel(row_idx: usize, cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
+    if row_idx.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+    }
+    Ok(())
+}
+
+/// Emits one `SUM` rider Arrow array matching `output_type`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation or
+/// [`DataFusionError::Internal`] on mismatched rider state.
+fn emit_sum_rider_column<G: MergedGroupView>(
+    output_type: &DataType,
+    rider_idx: usize,
+    groups: &[G],
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<ArrayRef> {
+    match output_type {
+        DataType::UInt64 => {
+            let vals: Vec<Option<u64>> = groups
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    poll_output_cancel(i, cancel)?;
+                    match g.riders()[rider_idx] {
+                        RiderState::SumU64 { sum, has_value } => Ok(has_value.then_some(sum)),
+                        ref other => Err(DataFusionError::Internal(format!(
+                            "mismatched SumU64 state: {other:?}"
+                        ))),
+                    }
+                })
+                .collect::<DataFusionResult<_>>()?;
+            Ok(Arc::new(UInt64Array::from(vals)))
+        }
+        DataType::Float64 => {
+            let vals: Vec<Option<f64>> = groups
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    poll_output_cancel(i, cancel)?;
+                    match g.riders()[rider_idx] {
+                        RiderState::SumF64 { sum, has_value } => Ok(has_value.then_some(sum)),
+                        ref other => Err(DataFusionError::Internal(format!(
+                            "mismatched SumF64 state: {other:?}"
+                        ))),
+                    }
+                })
+                .collect::<DataFusionResult<_>>()?;
+            Ok(Arc::new(Float64Array::from(vals)))
+        }
+        _ => {
+            let vals: Vec<Option<i64>> = groups
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    poll_output_cancel(i, cancel)?;
+                    match g.riders()[rider_idx] {
+                        RiderState::SumI64 { sum, has_value } => Ok(has_value.then_some(sum)),
+                        ref other => Err(DataFusionError::Internal(format!(
+                            "mismatched SumI64 state: {other:?}"
+                        ))),
+                    }
+                })
+                .collect::<DataFusionResult<_>>()?;
+            Ok(Arc::new(Int64Array::from(vals)))
+        }
+    }
+}
+
+/// Emits one `AVG` rider column (or `[count, sum]` pair in `Partial` mode).
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation or
+/// [`DataFusionError::Internal`] on mismatched rider state.
+fn emit_avg_rider_columns<G: MergedGroupView>(
+    rider_idx: usize,
+    mode: AggregateOutputMode,
+    groups: &[G],
+    fields: &mut Vec<Field>,
+    columns: &mut Vec<ArrayRef>,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<()> {
+    if mode.is_partial() {
+        fields.push(Field::new(
+            format!("rider_{rider_idx}_count"),
+            DataType::UInt64,
+            true,
+        ));
+        fields.push(Field::new(
+            format!("rider_{rider_idx}_sum"),
+            DataType::Float64,
+            true,
+        ));
+        let mut counts = Vec::with_capacity(groups.len());
+        let mut sums = Vec::with_capacity(groups.len());
+        for (i, g) in groups.iter().enumerate() {
+            poll_output_cancel(i, cancel)?;
+            match g.riders()[rider_idx] {
+                RiderState::Avg { sum, count } if count > 0 => {
+                    counts.push(Some(count));
+                    sums.push(Some(sum));
+                }
+                RiderState::Avg { .. } => {
+                    counts.push(None);
+                    sums.push(None);
+                }
+                ref other => {
+                    return Err(DataFusionError::Internal(format!(
+                        "mismatched Avg state: {other:?}"
+                    )));
+                }
+            }
+        }
+        columns.push(Arc::new(UInt64Array::from(counts)));
+        columns.push(Arc::new(Float64Array::from(sums)));
+    } else {
+        fields.push(Field::new(
+            format!("rider_{rider_idx}"),
+            DataType::Float64,
+            true,
+        ));
+        let vals: Vec<Option<f64>> = groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                poll_output_cancel(i, cancel)?;
+                match g.riders()[rider_idx] {
+                    RiderState::Avg { sum, count } => Ok((count > 0).then(|| sum / (count as f64))),
+                    ref other => Err(DataFusionError::Internal(format!(
+                        "mismatched Avg state: {other:?}"
+                    ))),
+                }
+            })
+            .collect::<DataFusionResult<_>>()?;
+        columns.push(Arc::new(Float64Array::from(vals)));
+    }
+    Ok(())
+}
+
 /// Emits one ordinary rider column (or `[count, sum]` pair for `AVG` in
 /// `Partial` mode), polling `cancel` every 4,096 groups.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation or unsupported type,
+/// or [`DataFusionError::Internal`] on mismatched rider state.
 fn emit_rider_column<G: MergedGroupView>(
     kind: &RiderKind,
     rider_idx: usize,
@@ -1498,12 +1651,6 @@ fn emit_rider_column<G: MergedGroupView>(
     columns: &mut Vec<ArrayRef>,
     cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<()> {
-    let poll_cancel = |i: usize| -> DataFusionResult<()> {
-        if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        Ok(())
-    };
     match kind {
         RiderKind::CountStar | RiderKind::Count { .. } => {
             fields.push(Field::new(
@@ -1515,7 +1662,7 @@ fn emit_rider_column<G: MergedGroupView>(
                 .iter()
                 .enumerate()
                 .map(|(i, g)| {
-                    poll_cancel(i)?;
+                    poll_output_cancel(i, cancel)?;
                     match g.riders()[rider_idx] {
                         RiderState::Count(c) => Ok(c),
                         ref other => Err(DataFusionError::Internal(format!(
@@ -1532,120 +1679,15 @@ fn emit_rider_column<G: MergedGroupView>(
                 output_type.clone(),
                 true,
             ));
-            match output_type {
-                DataType::UInt64 => {
-                    let vals: Vec<Option<u64>> = groups
-                        .iter()
-                        .enumerate()
-                        .map(|(i, g)| {
-                            poll_cancel(i)?;
-                            match g.riders()[rider_idx] {
-                                RiderState::SumU64 { sum, has_value } => {
-                                    Ok(has_value.then_some(sum))
-                                }
-                                ref other => Err(DataFusionError::Internal(format!(
-                                    "mismatched SumU64 state: {other:?}"
-                                ))),
-                            }
-                        })
-                        .collect::<DataFusionResult<_>>()?;
-                    columns.push(Arc::new(UInt64Array::from(vals)));
-                }
-                DataType::Float64 => {
-                    let vals: Vec<Option<f64>> = groups
-                        .iter()
-                        .enumerate()
-                        .map(|(i, g)| {
-                            poll_cancel(i)?;
-                            match g.riders()[rider_idx] {
-                                RiderState::SumF64 { sum, has_value } => {
-                                    Ok(has_value.then_some(sum))
-                                }
-                                ref other => Err(DataFusionError::Internal(format!(
-                                    "mismatched SumF64 state: {other:?}"
-                                ))),
-                            }
-                        })
-                        .collect::<DataFusionResult<_>>()?;
-                    columns.push(Arc::new(Float64Array::from(vals)));
-                }
-                _ => {
-                    let vals: Vec<Option<i64>> = groups
-                        .iter()
-                        .enumerate()
-                        .map(|(i, g)| {
-                            poll_cancel(i)?;
-                            match g.riders()[rider_idx] {
-                                RiderState::SumI64 { sum, has_value } => {
-                                    Ok(has_value.then_some(sum))
-                                }
-                                ref other => Err(DataFusionError::Internal(format!(
-                                    "mismatched SumI64 state: {other:?}"
-                                ))),
-                            }
-                        })
-                        .collect::<DataFusionResult<_>>()?;
-                    columns.push(Arc::new(Int64Array::from(vals)));
-                }
-            }
+            columns.push(emit_sum_rider_column(
+                output_type,
+                rider_idx,
+                groups,
+                cancel,
+            )?);
         }
         RiderKind::Avg { .. } => {
-            if mode.is_partial() {
-                fields.push(Field::new(
-                    format!("rider_{rider_idx}_count"),
-                    DataType::UInt64,
-                    true,
-                ));
-                fields.push(Field::new(
-                    format!("rider_{rider_idx}_sum"),
-                    DataType::Float64,
-                    true,
-                ));
-                let mut counts = Vec::with_capacity(groups.len());
-                let mut sums = Vec::with_capacity(groups.len());
-                for (i, g) in groups.iter().enumerate() {
-                    poll_cancel(i)?;
-                    match g.riders()[rider_idx] {
-                        RiderState::Avg { sum, count } if count > 0 => {
-                            counts.push(Some(count));
-                            sums.push(Some(sum));
-                        }
-                        RiderState::Avg { .. } => {
-                            counts.push(None);
-                            sums.push(None);
-                        }
-                        ref other => {
-                            return Err(DataFusionError::Internal(format!(
-                                "mismatched Avg state: {other:?}"
-                            )));
-                        }
-                    }
-                }
-                columns.push(Arc::new(UInt64Array::from(counts)));
-                columns.push(Arc::new(Float64Array::from(sums)));
-            } else {
-                fields.push(Field::new(
-                    format!("rider_{rider_idx}"),
-                    DataType::Float64,
-                    true,
-                ));
-                let vals: Vec<Option<f64>> = groups
-                    .iter()
-                    .enumerate()
-                    .map(|(i, g)| {
-                        poll_cancel(i)?;
-                        match g.riders()[rider_idx] {
-                            RiderState::Avg { sum, count } => {
-                                Ok((count > 0).then(|| sum / (count as f64)))
-                            }
-                            ref other => Err(DataFusionError::Internal(format!(
-                                "mismatched Avg state: {other:?}"
-                            ))),
-                        }
-                    })
-                    .collect::<DataFusionResult<_>>()?;
-                columns.push(Arc::new(Float64Array::from(vals)));
-            }
+            emit_avg_rider_columns(rider_idx, mode, groups, fields, columns, cancel)?;
         }
         RiderKind::Min { data_type } | RiderKind::Max { data_type } => {
             fields.push(Field::new(
@@ -1661,241 +1703,228 @@ fn emit_rider_column<G: MergedGroupView>(
     Ok(())
 }
 
+/// Extracts signed 64-bit `MIN`/`MAX` rider values across `groups` and maps
+/// each present value via `convert`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation or
+/// [`DataFusionError::Internal`] on mismatched state or conversion overflow.
+fn collect_minmax_i64<G: MergedGroupView, T>(
+    groups: &[G],
+    rider_idx: usize,
+    dt: &DataType,
+    cancel: Option<&CancellationToken>,
+    convert: impl Fn(i64) -> DataFusionResult<T>,
+) -> DataFusionResult<Vec<Option<T>>> {
+    groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            poll_output_cancel(i, cancel)?;
+            match g.riders()[rider_idx] {
+                RiderState::MinI64 { value, has_value }
+                | RiderState::MaxI64 { value, has_value } => {
+                    has_value.then(|| convert(value)).transpose()
+                }
+                ref other => Err(DataFusionError::Internal(format!(
+                    "mismatched i64 minmax state for {dt:?}: {other:?}"
+                ))),
+            }
+        })
+        .collect()
+}
+
+/// Extracts unsigned 64-bit `MIN`/`MAX` rider values across `groups` and maps
+/// each present value via `convert`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation or
+/// [`DataFusionError::Internal`] on mismatched state or conversion overflow.
+fn collect_minmax_u64<G: MergedGroupView, T>(
+    groups: &[G],
+    rider_idx: usize,
+    dt: &DataType,
+    cancel: Option<&CancellationToken>,
+    convert: impl Fn(u64) -> DataFusionResult<T>,
+) -> DataFusionResult<Vec<Option<T>>> {
+    groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            poll_output_cancel(i, cancel)?;
+            match g.riders()[rider_idx] {
+                RiderState::MinU64 { value, has_value }
+                | RiderState::MaxU64 { value, has_value } => {
+                    has_value.then(|| convert(value)).transpose()
+                }
+                ref other => Err(DataFusionError::Internal(format!(
+                    "mismatched u64 minmax state for {dt:?}: {other:?}"
+                ))),
+            }
+        })
+        .collect()
+}
+
+/// Extracts 64-bit floating-point `MIN`/`MAX` rider values across `groups`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation or
+/// [`DataFusionError::Internal`] on mismatched state.
+fn collect_minmax_f64<G: MergedGroupView>(
+    groups: &[G],
+    rider_idx: usize,
+    dt: &DataType,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<Vec<Option<f64>>> {
+    groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            poll_output_cancel(i, cancel)?;
+            match g.riders()[rider_idx] {
+                RiderState::MinF64 { value, has_value }
+                | RiderState::MaxF64 { value, has_value } => Ok(has_value.then_some(value)),
+                ref other => Err(DataFusionError::Internal(format!(
+                    "mismatched f64 minmax state for {dt:?}: {other:?}"
+                ))),
+            }
+        })
+        .collect()
+}
+
+/// Emits an Arrow array for temporal `MIN`/`MAX` rider columns (`Date32`,
+/// `Date64`, or `Timestamp`).
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation or unsupported type,
+/// or [`DataFusionError::Internal`] on mismatched state or `Date32` overflow.
+fn emit_temporal_minmax_column<G: MergedGroupView>(
+    dt: &DataType,
+    rider_idx: usize,
+    groups: &[G],
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<ArrayRef> {
+    match dt {
+        DataType::Date32 => Ok(Arc::new(Date32Array::from(collect_minmax_i64(
+            groups,
+            rider_idx,
+            dt,
+            cancel,
+            |v| {
+                i32::try_from(v)
+                    .map_err(|_| DataFusionError::Internal("Date32 minmax overflow".to_owned()))
+            },
+        )?))),
+        DataType::Date64 => Ok(Arc::new(Date64Array::from(collect_minmax_i64(
+            groups, rider_idx, dt, cancel, Ok,
+        )?))),
+        DataType::Timestamp(unit, tz) => {
+            let vals = collect_minmax_i64(groups, rider_idx, dt, cancel, Ok)?;
+            Ok(match unit {
+                TimeUnit::Second => {
+                    Arc::new(TimestampSecondArray::from(vals).with_timezone_opt(tz.clone()))
+                }
+                TimeUnit::Millisecond => {
+                    Arc::new(TimestampMillisecondArray::from(vals).with_timezone_opt(tz.clone()))
+                }
+                TimeUnit::Microsecond => {
+                    Arc::new(TimestampMicrosecondArray::from(vals).with_timezone_opt(tz.clone()))
+                }
+                TimeUnit::Nanosecond => {
+                    Arc::new(TimestampNanosecondArray::from(vals).with_timezone_opt(tz.clone()))
+                }
+            })
+        }
+        other => Err(DataFusionError::Execution(format!(
+            "unsupported numeric/temporal minmax rider type: {other:?}"
+        ))),
+    }
+}
+
 /// Emits an exact Arrow array for a numeric or temporal `MIN`/`MAX` rider
 /// column matching the admitted input [`DataType`], polling `cancel` every
 /// 4,096 groups.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation or unsupported type,
+/// or [`DataFusionError::Internal`] on mismatched state or integer overflow.
 fn emit_numeric_minmax_column<G: MergedGroupView>(
     dt: &DataType,
     rider_idx: usize,
     groups: &[G],
     cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<ArrayRef> {
-    let idx = std::cell::Cell::new(0usize);
-    let poll_cancel = || -> DataFusionResult<()> {
-        let i = idx.get();
-        idx.set(i.wrapping_add(1));
-        if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        Ok(())
+    let narrow_err = |label: &'static str| {
+        move |_| DataFusionError::Internal(format!("{label} minmax overflow"))
     };
-    let extract_i64_opt = |g: &G| {
-        poll_cancel()?;
-        match g.riders()[rider_idx] {
-            RiderState::MinI64 { value, has_value } | RiderState::MaxI64 { value, has_value } => {
-                Ok(has_value.then_some(value))
-            }
-            ref other => Err(DataFusionError::Internal(format!(
-                "mismatched i64 minmax state for {dt:?}: {other:?}"
-            ))),
-        }
-    };
-    let extract_u64_opt = |g: &G| {
-        poll_cancel()?;
-        match g.riders()[rider_idx] {
-            RiderState::MinU64 { value, has_value } | RiderState::MaxU64 { value, has_value } => {
-                Ok(has_value.then_some(value))
-            }
-            ref other => Err(DataFusionError::Internal(format!(
-                "mismatched u64 minmax state for {dt:?}: {other:?}"
-            ))),
-        }
-    };
-    let extract_f64_opt = |g: &G| {
-        poll_cancel()?;
-        match g.riders()[rider_idx] {
-            RiderState::MinF64 { value, has_value } | RiderState::MaxF64 { value, has_value } => {
-                Ok(has_value.then_some(value))
-            }
-            ref other => Err(DataFusionError::Internal(format!(
-                "mismatched f64 minmax state for {dt:?}: {other:?}"
-            ))),
-        }
-    };
-
     match dt {
-        DataType::Int8 => {
-            let vals: Vec<Option<i8>> = groups
-                .iter()
-                .map(|g| {
-                    extract_i64_opt(g)?
-                        .map(|v| {
-                            i8::try_from(v).map_err(|_| {
-                                DataFusionError::Internal("i8 minmax overflow".to_owned())
-                            })
-                        })
-                        .transpose()
-                })
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(Int8Array::from(vals)))
-        }
-        DataType::Int16 => {
-            let vals: Vec<Option<i16>> = groups
-                .iter()
-                .map(|g| {
-                    extract_i64_opt(g)?
-                        .map(|v| {
-                            i16::try_from(v).map_err(|_| {
-                                DataFusionError::Internal("i16 minmax overflow".to_owned())
-                            })
-                        })
-                        .transpose()
-                })
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(Int16Array::from(vals)))
-        }
-        DataType::Int32 => {
-            let vals: Vec<Option<i32>> = groups
-                .iter()
-                .map(|g| {
-                    extract_i64_opt(g)?
-                        .map(|v| {
-                            i32::try_from(v).map_err(|_| {
-                                DataFusionError::Internal("i32 minmax overflow".to_owned())
-                            })
-                        })
-                        .transpose()
-                })
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(Int32Array::from(vals)))
-        }
-        DataType::Int64 => {
-            let vals: Vec<Option<i64>> = groups
-                .iter()
-                .map(extract_i64_opt)
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(Int64Array::from(vals)))
-        }
-        DataType::UInt8 => {
-            let vals: Vec<Option<u8>> = groups
-                .iter()
-                .map(|g| {
-                    extract_u64_opt(g)?
-                        .map(|v| {
-                            u8::try_from(v).map_err(|_| {
-                                DataFusionError::Internal("u8 minmax overflow".to_owned())
-                            })
-                        })
-                        .transpose()
-                })
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(UInt8Array::from(vals)))
-        }
-        DataType::UInt16 => {
-            let vals: Vec<Option<u16>> = groups
-                .iter()
-                .map(|g| {
-                    extract_u64_opt(g)?
-                        .map(|v| {
-                            u16::try_from(v).map_err(|_| {
-                                DataFusionError::Internal("u16 minmax overflow".to_owned())
-                            })
-                        })
-                        .transpose()
-                })
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(UInt16Array::from(vals)))
-        }
-        DataType::UInt32 => {
-            let vals: Vec<Option<u32>> = groups
-                .iter()
-                .map(|g| {
-                    extract_u64_opt(g)?
-                        .map(|v| {
-                            u32::try_from(v).map_err(|_| {
-                                DataFusionError::Internal("u32 minmax overflow".to_owned())
-                            })
-                        })
-                        .transpose()
-                })
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(UInt32Array::from(vals)))
-        }
-        DataType::UInt64 => {
-            let vals: Vec<Option<u64>> = groups
-                .iter()
-                .map(extract_u64_opt)
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(UInt64Array::from(vals)))
-        }
+        DataType::Int8 => Ok(Arc::new(Int8Array::from(collect_minmax_i64(
+            groups,
+            rider_idx,
+            dt,
+            cancel,
+            |v| i8::try_from(v).map_err(narrow_err("i8")),
+        )?))),
+        DataType::Int16 => Ok(Arc::new(Int16Array::from(collect_minmax_i64(
+            groups,
+            rider_idx,
+            dt,
+            cancel,
+            |v| i16::try_from(v).map_err(narrow_err("i16")),
+        )?))),
+        DataType::Int32 => Ok(Arc::new(Int32Array::from(collect_minmax_i64(
+            groups,
+            rider_idx,
+            dt,
+            cancel,
+            |v| i32::try_from(v).map_err(narrow_err("i32")),
+        )?))),
+        DataType::Int64 => Ok(Arc::new(Int64Array::from(collect_minmax_i64(
+            groups, rider_idx, dt, cancel, Ok,
+        )?))),
+        DataType::UInt8 => Ok(Arc::new(UInt8Array::from(collect_minmax_u64(
+            groups,
+            rider_idx,
+            dt,
+            cancel,
+            |v| u8::try_from(v).map_err(narrow_err("u8")),
+        )?))),
+        DataType::UInt16 => Ok(Arc::new(UInt16Array::from(collect_minmax_u64(
+            groups,
+            rider_idx,
+            dt,
+            cancel,
+            |v| u16::try_from(v).map_err(narrow_err("u16")),
+        )?))),
+        DataType::UInt32 => Ok(Arc::new(UInt32Array::from(collect_minmax_u64(
+            groups,
+            rider_idx,
+            dt,
+            cancel,
+            |v| u32::try_from(v).map_err(narrow_err("u32")),
+        )?))),
+        DataType::UInt64 => Ok(Arc::new(UInt64Array::from(collect_minmax_u64(
+            groups, rider_idx, dt, cancel, Ok,
+        )?))),
         DataType::Float32 => {
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "Float32 MIN/MAX values originated from lossless f64::from(f32)"
             )]
-            let vals: Vec<Option<f32>> = groups
-                .iter()
-                .map(|g| Ok(extract_f64_opt(g)?.map(|v| v as f32)))
-                .collect::<DataFusionResult<_>>()?;
+            let vals: Vec<Option<f32>> = collect_minmax_f64(groups, rider_idx, dt, cancel)?
+                .into_iter()
+                .map(|opt| opt.map(|v| v as f32))
+                .collect();
             Ok(Arc::new(Float32Array::from(vals)))
         }
-        DataType::Float64 => {
-            let vals: Vec<Option<f64>> = groups
-                .iter()
-                .map(extract_f64_opt)
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(Float64Array::from(vals)))
-        }
-        DataType::Date32 => {
-            let vals: Vec<Option<i32>> = groups
-                .iter()
-                .map(|g| {
-                    extract_i64_opt(g)?
-                        .map(|v| {
-                            i32::try_from(v).map_err(|_| {
-                                DataFusionError::Internal("Date32 minmax overflow".to_owned())
-                            })
-                        })
-                        .transpose()
-                })
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(Date32Array::from(vals)))
-        }
-        DataType::Date64 => {
-            let vals: Vec<Option<i64>> = groups
-                .iter()
-                .map(extract_i64_opt)
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(Date64Array::from(vals)))
-        }
-        DataType::Timestamp(TimeUnit::Second, tz) => {
-            let vals: Vec<Option<i64>> = groups
-                .iter()
-                .map(extract_i64_opt)
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(
-                TimestampSecondArray::from(vals).with_timezone_opt(tz.clone()),
-            ))
-        }
-        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
-            let vals: Vec<Option<i64>> = groups
-                .iter()
-                .map(extract_i64_opt)
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(
-                TimestampMillisecondArray::from(vals).with_timezone_opt(tz.clone()),
-            ))
-        }
-        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
-            let vals: Vec<Option<i64>> = groups
-                .iter()
-                .map(extract_i64_opt)
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(
-                TimestampMicrosecondArray::from(vals).with_timezone_opt(tz.clone()),
-            ))
-        }
-        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
-            let vals: Vec<Option<i64>> = groups
-                .iter()
-                .map(extract_i64_opt)
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(
-                TimestampNanosecondArray::from(vals).with_timezone_opt(tz.clone()),
-            ))
-        }
-        other => Err(DataFusionError::Execution(format!(
-            "unsupported numeric/temporal minmax rider type: {other:?}"
-        ))),
+        DataType::Float64 => Ok(Arc::new(Float64Array::from(collect_minmax_f64(
+            groups, rider_idx, dt, cancel,
+        )?))),
+        _ => emit_temporal_minmax_column(dt, rider_idx, groups, cancel),
     }
 }

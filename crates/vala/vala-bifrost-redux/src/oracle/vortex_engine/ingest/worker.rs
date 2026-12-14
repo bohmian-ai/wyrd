@@ -19,17 +19,11 @@ use crate::oracle::memory::{
 use super::super::agg_state::{
     AccSlot, AggKind, PreResolvedDictAgg, ResolvedSegment, RowSelection, ScatterSpec,
 };
-use super::super::german_str::{
-    BorrowedDict, HashedGermanStr, StrArena, StrStore, mix_u64, mix_u128, table_hash,
-};
+use super::super::german_str::{BorrowedDict, StrArena, StrStore, mix_u64, mix_u128, table_hash};
 use super::super::key_layout::GroupKey;
 use super::super::memory::TrackedReservation;
 use super::super::partitions::{FlushedPart, PartitionScatter};
 use super::super::vector::WorkerScratch;
-use super::composite::{
-    CompositeIngestStats, CompositeLayout, CompositeProbe, CompositeRows, FixedIngestPlan,
-};
-use super::dictionary::RedecodeCtx;
 use super::spill::{FRAME_INDEX_INIT_CAP, SPILL_IO_BUF_BYTES, SpillStore, spill_store_base_bytes};
 use super::swwc::{
     INGEST_SWWC_BURST, IngestRleSwwcStage, IngestSwwcRunStage, IngestSwwcStage, SwwcHeapScratch,
@@ -742,10 +736,14 @@ impl<K: GroupKey> WorkerKeyState<K> {
             counts[self.partition_plan.partition_for_hash(hash)] += 1;
         }
         let directory = parts * size_of::<FlushedPart<K>>();
-        let row_bytes = size_of::<K>() + self.num_aggs * size_of::<AccSlot>();
+        let has_depot = self.depot.is_some();
         let mut peak = directory;
         for (&count, list) in counts.iter().zip(&self.flushed_parts) {
-            peak = peak.saturating_add(count.saturating_mul(row_bytes));
+            peak = peak.saturating_add(FlushedPart::<K>::estimate_capacity_bytes_in(
+                count,
+                count.saturating_mul(self.num_aggs),
+                has_depot,
+            ));
             if count != 0 && list.len() == list.capacity() {
                 peak = peak.saturating_add(
                     list.len().saturating_mul(2).max(1) * size_of::<FlushedPart<K>>(),
@@ -770,9 +768,9 @@ impl<K: GroupKey> WorkerKeyState<K> {
                     res.shrink(old);
                 }
             }
-            by_part.push(FlushedPart::new(
-                Vec::with_capacity(count),
-                Vec::with_capacity(count * self.num_aggs),
+            by_part.push(FlushedPart::with_capacity_in(
+                count,
+                count.saturating_mul(self.num_aggs),
                 self.depot.clone(),
             ));
         }
@@ -1222,7 +1220,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
         let cancel = self.cancel.as_ref();
         let mut freed = 0usize;
         for p in 0..num_parts {
-            for mut chunk in self.flushed_parts[p].drain(..) {
+            for chunk in self.flushed_parts[p].drain(..) {
                 let bytes = chunk.allocated_bytes();
                 if let Some(store) = self.spill_store.as_mut()
                     && let Err(err) =
@@ -1231,8 +1229,11 @@ impl<K: GroupKey> WorkerKeyState<K> {
                     self.oom_err = Some(err);
                     return freed;
                 }
-                chunk.depot = None;
-                drop(chunk);
+                if let Some(depot) = chunk.depot.clone() {
+                    depot.parking_beside(bytes, || drop(chunk));
+                } else {
+                    drop(chunk);
+                }
                 if let Some(res) = self.scatter_res.as_mut()
                     && bytes > 0
                 {
@@ -1240,7 +1241,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 }
                 freed = freed.saturating_add(bytes);
             }
-            for mut block in self.completed_scatter_parts[p].drain(..) {
+            for block in self.completed_scatter_parts[p].drain(..) {
                 let bytes = block
                     .allocated_bytes()
                     .saturating_add(size_of_val(block.cols.as_slice()));
@@ -1251,8 +1252,11 @@ impl<K: GroupKey> WorkerKeyState<K> {
                     self.oom_err = Some(err);
                     return freed;
                 }
-                block.depot = None;
-                drop(block);
+                if let Some(depot) = block.depot.clone() {
+                    depot.parking_beside(bytes, || drop(block));
+                } else {
+                    drop(block);
+                }
                 if let Some(res) = self.scatter_res.as_mut()
                     && bytes > 0
                 {
@@ -1262,6 +1266,81 @@ impl<K: GroupKey> WorkerKeyState<K> {
             }
         }
         freed
+    }
+
+    /// Computes `(additional_slots, vec_overlap_bytes, total_need_bytes, spill_headroom_bytes)`
+    /// required to roll partition `p`'s active scatter block with capacity `cap`.
+    #[inline]
+    fn estimate_scatter_roll_bytes(
+        &self,
+        p: usize,
+        cur_empty: bool,
+        cap: usize,
+        with_rle: bool,
+    ) -> (usize, usize, usize, usize) {
+        let additional = 1 + usize::from(!cur_empty);
+        let growth = vec_growth_bytes_for(&self.completed_scatter_parts[p], additional);
+        let overlap = if growth > 0 {
+            self.completed_scatter_parts[p].capacity() * size_of::<PartitionScatter<K>>()
+        } else {
+            0
+        };
+        let descriptors = if cur_empty {
+            0
+        } else {
+            size_of_val(self.scatter_parts[p].cols.as_slice())
+        };
+        let need = PartitionScatter::<K>::estimate_capacity_bytes_in(
+            &self.scatter_parts[p],
+            cap,
+            with_rle,
+            self.depot.is_some(),
+        );
+        let total_need = need + descriptors + growth + overlap;
+        let spill_headroom = if self.disk_manager.is_some() {
+            if let Some(store) = self.spill_store.as_ref() {
+                store.next_offset_growth_bytes(p)
+            } else {
+                spill_store_base_bytes(self.partition_plan.num_partitions())
+                    .saturating_add(FRAME_INDEX_INIT_CAP * size_of::<(u64, u32)>())
+            }
+        } else {
+            0
+        };
+        (additional, overlap, total_need, spill_headroom)
+    }
+
+    /// Spills partition `p`'s active key-only scatter block (plain or RLE) to
+    /// disk and clears it in place so the existing buffer can be recycled.
+    /// Records any spill or cancellation error in [`Self::oom_err`].
+    fn spill_active_keys_in_place(&mut self, p: usize) -> bool {
+        if !self.ensure_spill_store() {
+            return false;
+        }
+        let cancel = self.cancel.as_ref();
+        let cur = &mut self.scatter_parts[p];
+        let write_res = if let Some(store) = self.spill_store.as_mut() {
+            if cur.run_lens.is_empty() {
+                store.write_scatter_keys(p, &cur.keys, cancel, self.scatter_res.as_mut())
+            } else {
+                store.write_scatter_rle(
+                    p,
+                    &cur.keys,
+                    &cur.run_lens,
+                    cancel,
+                    self.scatter_res.as_mut(),
+                )
+            }
+        } else {
+            Ok(())
+        };
+        if let Err(io_err) = write_res {
+            self.oom_err = Some(io_err);
+            return false;
+        }
+        cur.keys.clear();
+        cur.run_lens.clear();
+        true
     }
 
     /// Rolls the active scatter block for partition `p`, archiving the previous
@@ -1283,117 +1362,60 @@ impl<K: GroupKey> WorkerKeyState<K> {
         let cap = self.block_records[usize::from(with_rle)];
         let cur_len = self.scatter_parts[p].keys.len();
         let cur_cap = self.scatter_parts[p].keys.capacity();
-        if mode_mismatch || cur_len.saturating_add(needed) > cap.min(cur_cap) {
-            if let Some(cancel) = self.cancel.as_ref() {
-                #[cfg(any(test, feature = "test-support"))]
-                SCATTER_CANCEL_POLLS.with(|polls| polls.set(polls.get() + 1));
-                if cancel.is_cancelled() {
-                    self.oom_err = Some(DataFusionError::Execution("query cancelled".to_owned()));
-                    return false;
-                }
+        if !(mode_mismatch || cur_len.saturating_add(needed) > cap.min(cur_cap)) {
+            return true;
+        }
+        if let Some(cancel) = self.cancel.as_ref() {
+            #[cfg(any(test, feature = "test-support"))]
+            SCATTER_CANCEL_POLLS.with(|polls| polls.set(polls.get() + 1));
+            if cancel.is_cancelled() {
+                self.oom_err = Some(DataFusionError::Execution("query cancelled".to_owned()));
+                return false;
             }
-            let additional = 1 + usize::from(!cur_empty);
-            let growth = vec_growth_bytes_for(&self.completed_scatter_parts[p], additional);
-            let overlap = if growth > 0 {
-                self.completed_scatter_parts[p].capacity() * size_of::<PartitionScatter<K>>()
-            } else {
-                0
-            };
-            let descriptors = if cur_empty {
-                0
-            } else {
-                size_of_val(self.scatter_parts[p].cols.as_slice())
-            };
-            let need = PartitionScatter::<K>::estimate_capacity_bytes_in(
-                &self.scatter_parts[p],
-                cap,
-                with_rle,
-                self.depot.is_some(),
-            );
-            let total_need = need + descriptors + growth + overlap;
-            let spill_headroom = if self.disk_manager.is_some() {
-                if let Some(store) = self.spill_store.as_ref() {
-                    store.next_offset_growth_bytes(p)
-                } else {
-                    spill_store_base_bytes(self.partition_plan.num_partitions())
-                        .saturating_add(FRAME_INDEX_INIT_CAP * size_of::<(u64, u32)>())
-                }
-            } else {
-                0
-            };
-            let admitted = if let Some(res) = self.scatter_res.as_mut() {
-                let res_try = res.try_grow(total_need + spill_headroom);
-                if res_try.is_ok() && spill_headroom > 0 {
-                    res.shrink(spill_headroom);
-                }
-                res_try
-            } else {
-                Ok(())
-            };
-            if let Err(err) = admitted {
-                let freed = self.spill_completed_blocks();
-                if self.oom_err.is_some() {
-                    return false;
-                }
-                if !cur_empty && !mode_mismatch && self.scatter_parts[p].cols.is_empty() {
-                    if !self.ensure_spill_store() {
-                        return false;
-                    }
-                    let cancel = self.cancel.as_ref();
-                    let cur = &mut self.scatter_parts[p];
-                    let write_res = if let Some(store) = self.spill_store.as_mut() {
-                        if cur.run_lens.is_empty() {
-                            store.write_scatter_keys(
-                                p,
-                                &cur.keys,
-                                cancel,
-                                self.scatter_res.as_mut(),
-                            )
-                        } else {
-                            store.write_scatter_rle(
-                                p,
-                                &cur.keys,
-                                &cur.run_lens,
-                                cancel,
-                                self.scatter_res.as_mut(),
-                            )
-                        }
-                    } else {
-                        Ok(())
-                    };
-                    if let Err(io_err) = write_res {
-                        self.oom_err = Some(io_err);
-                        return false;
-                    }
-                    cur.keys.clear();
-                    cur.run_lens.clear();
-                    return true;
-                }
-                if freed == 0 {
-                    self.oom_err = Some(err);
-                    return false;
-                }
-                if let Some(res) = self.scatter_res.as_mut()
-                    && let Err(err2) = res.try_grow(total_need)
-                {
-                    self.oom_err = Some(err2);
-                    return false;
-                }
+        }
+        let (additional, overlap, total_need, spill_headroom) =
+            self.estimate_scatter_roll_bytes(p, cur_empty, cap, with_rle);
+        let admitted = if let Some(res) = self.scatter_res.as_mut() {
+            let res_try = res.try_grow(total_need + spill_headroom);
+            if res_try.is_ok() && spill_headroom > 0 {
+                res.shrink(spill_headroom);
             }
-            self.completed_scatter_parts[p].reserve(additional);
-            if overlap > 0
-                && let Some(res) = self.scatter_res.as_mut()
+            res_try
+        } else {
+            Ok(())
+        };
+        if let Err(err) = admitted {
+            let freed = self.spill_completed_blocks();
+            if self.oom_err.is_some() {
+                return false;
+            }
+            if !cur_empty && !mode_mismatch && self.scatter_parts[p].cols.is_empty() {
+                return self.spill_active_keys_in_place(p);
+            }
+            if freed == 0 {
+                self.oom_err = Some(err);
+                return false;
+            }
+            if let Some(res) = self.scatter_res.as_mut()
+                && let Err(err2) = res.try_grow(total_need)
             {
-                res.shrink(overlap);
+                self.oom_err = Some(err2);
+                return false;
             }
-            let depot = self.depot.clone();
-            let cur = &mut self.scatter_parts[p];
-            if cur.keys.is_empty() {
-                cur.allocate_buffers_in(cap, with_rle, depot);
-            } else {
-                let fresh = PartitionScatter::with_capacity_like_in(cur, cap, with_rle, depot);
-                self.completed_scatter_parts[p].push(std::mem::replace(cur, fresh));
-            }
+        }
+        self.completed_scatter_parts[p].reserve(additional);
+        if overlap > 0
+            && let Some(res) = self.scatter_res.as_mut()
+        {
+            res.shrink(overlap);
+        }
+        let depot = self.depot.clone();
+        let cur = &mut self.scatter_parts[p];
+        if cur.keys.is_empty() {
+            cur.allocate_buffers_in(cap, with_rle, depot);
+        } else {
+            let fresh = PartitionScatter::with_capacity_like_in(cur, cap, with_rle, depot);
+            self.completed_scatter_parts[p].push(std::mem::replace(cur, fresh));
         }
         true
     }
@@ -1946,176 +1968,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
         self.rle_last = None;
     }
 
-    /// Decodes any compressed `OnPair` [`super::super::german_str::GermanStr`]
-    /// keys or distinct values inside this worker's already-flushed state into
-    /// `ctx.arena` (tagged with `ctx.arena_id`) and re-routes moved rows to
-    /// their true UTF-8 radix partition `0..plan.num_partitions`, adding
-    /// `extra_base_bytes` to every reservation sync.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`datafusion::error::DataFusionError`] if `OnPair` decompression
-    /// or memory reservation fails.
-    pub(crate) fn redecode_compressed(
-        &mut self,
-        ctx: &mut RedecodeCtx<'_, '_>,
-        tracked: &mut TrackedReservation,
-        extra_base_bytes: usize,
-    ) -> DataFusionResult<()> {
-        let num_aggs = self.num_aggs;
-        let plan = self.partition_plan;
-        let num_parts = plan.num_partitions();
-        let mut retained = self.allocated_bytes().saturating_add(extra_base_bytes);
-        let stage_bytes = RedecodeStage::<FlushedPart<K>>::directory_bytes(num_parts);
-        self.sync_redecode_bytes(
-            tracked,
-            retained + ctx.arena.unreserved_bytes() + stage_bytes,
-            false,
-        )?;
-        let mut stage = RedecodeStage::new(num_parts);
-        // Append directly to final lists. Only the original prefix needs decoding.
-        let original: Vec<_> = self.flushed_parts.iter().map(Vec::len).collect();
-        for (p, count) in original.into_iter().enumerate() {
-            for i in 0..count {
-                let chunk = &mut self.flushed_parts[p][i];
-                let before = chunk.allocated_bytes();
-                let mut any_moved = false;
-                let mut kept_keys = Vec::new();
-                let mut kept_accs = Vec::new();
-                for i in 0..chunk.keys.len() {
-                    let k = chunk.keys[i];
-                    let (new_k, new_h, changed) = k.redecode_compressed(
-                        ctx.store,
-                        ctx.decoder,
-                        ctx.arena,
-                        ctx.arena_id,
-                        ctx.hasher,
-                    )?;
-                    let dst_p = if changed {
-                        plan.partition_for_hash(new_h)
-                    } else {
-                        p
-                    };
-                    if dst_p != p {
-                        if !any_moved {
-                            tracked.reserve_list(&mut kept_keys, chunk.keys.len())?;
-                            tracked.reserve_list(&mut kept_accs, chunk.accs.len())?;
-                            kept_keys.extend_from_slice(&chunk.keys[..i]);
-                            if num_aggs > 0 {
-                                kept_accs.extend_from_slice(&chunk.accs[..i * num_aggs]);
-                            }
-                            any_moved = true;
-                        }
-                        let dest = stage.destination(dst_p, || {
-                            FlushedPart::new(Vec::new(), Vec::new(), self.depot.clone())
-                        });
-                        tracked.reserve_list(&mut dest.keys, 1)?;
-                        tracked.reserve_list(&mut dest.accs, num_aggs)?;
-                        dest.keys.push(new_k);
-                        if num_aggs > 0 {
-                            let base = i * num_aggs;
-                            dest.accs
-                                .extend_from_slice(&chunk.accs[base..base + num_aggs]);
-                        }
-                    } else if any_moved {
-                        kept_keys.push(new_k);
-                        if num_aggs > 0 {
-                            let base = i * num_aggs;
-                            kept_accs.extend_from_slice(&chunk.accs[base..base + num_aggs]);
-                        }
-                    } else if changed {
-                        chunk.keys[i] = new_k;
-                    }
-                }
-                if any_moved {
-                    chunk.keys = kept_keys;
-                    chunk.accs = kept_accs;
-                    retained = retained - before + chunk.allocated_bytes();
-                    for (dst_p, fp) in stage.drain() {
-                        retained += fp.allocated_bytes();
-                        let dst = &mut self.flushed_parts[dst_p];
-                        retained += vec_growth_bytes_for(dst, 1);
-                        tracked.reserve_list(dst, 1)?;
-                        dst.push(fp);
-                    }
-                }
-                self.sync_redecode_bytes(
-                    tracked,
-                    retained + ctx.arena.unreserved_bytes() + stage_bytes,
-                    false,
-                )?;
-            }
-        }
-        drop(stage);
-        let stage_bytes = RedecodeStage::<PartitionScatter<K>>::directory_bytes(num_parts);
-        self.sync_redecode_bytes(
-            tracked,
-            retained + ctx.arena.unreserved_bytes() + stage_bytes,
-            false,
-        )?;
-        let mut stage = RedecodeStage::new(num_parts);
-        let original: Vec<_> = self.completed_scatter_parts.iter().map(Vec::len).collect();
-        for (p, completed) in original.into_iter().enumerate() {
-            for index in 0..=completed {
-                let block = if index == completed {
-                    &mut self.scatter_parts[p]
-                } else {
-                    &mut self.completed_scatter_parts[p][index]
-                };
-                if block.keys.is_empty() {
-                    continue;
-                }
-                let before = block.allocated_bytes();
-                ctx.redecode_scatter_block(p, plan, block, &mut stage, tracked)?;
-                retained = retained - before + block.allocated_bytes();
-                for (dst, moved) in stage.drain() {
-                    retained += moved.allocated_bytes() + size_of_val(moved.cols.as_slice());
-                    let list = &mut self.completed_scatter_parts[dst];
-                    let additional = 1 + usize::from(!self.scatter_parts[dst].keys.is_empty());
-                    retained += vec_growth_bytes_for(list, additional);
-                    tracked.reserve_list(list, additional)?;
-                    list.push(moved);
-                }
-                self.sync_redecode_bytes(
-                    tracked,
-                    retained + ctx.arena.unreserved_bytes() + stage_bytes,
-                    false,
-                )?;
-            }
-        }
-        drop(stage);
-        self.sync_redecode_bytes(tracked, retained + ctx.arena.unreserved_bytes(), true)
-    }
-
-    /// Reconciles `tracked` alongside [`Self::scatter_res`] during
-    /// mixed-dictionary redecoding so `tracked.reserved() + scatter_res.size() == target_bytes`
-    /// with zero double-charging.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if syncing `tracked`
-    /// exceeds the query memory pool.
-    fn sync_redecode_bytes(
-        &mut self,
-        tracked: &mut TrackedReservation,
-        target_bytes: usize,
-        exact: bool,
-    ) -> DataFusionResult<()> {
-        let pre = self.scatter_preadmit_bytes();
-        let remaining_pre = if pre > target_bytes {
-            let shrunk = self.shrink_scatter_preadmit(pre - target_bytes);
-            pre.saturating_sub(shrunk)
-        } else {
-            pre
-        };
-        let tracked_target = target_bytes.saturating_sub(remaining_pre);
-        if exact {
-            tracked.sync_exact(tracked_target)
-        } else {
-            tracked.sync(tracked_target)
-        }
-    }
-
     /// Flushes any remaining L2 entries, seals any active disk spill run into a
     /// read-only [`super::SealedSpillRun`] without materializing spilled frames
     /// in RAM, tags all arena-backed [`super::super::german_str::GermanStr`]s
@@ -2184,225 +2036,9 @@ impl<K: GroupKey> WorkerKeyState<K> {
     }
 }
 
+mod composite;
 mod fixed;
-
-impl WorkerKeyState<HashedGermanStr> {
-    /// Ingests one dense composite segment directly from resolved fixed words
-    /// and dictionary handles.
-    ///
-    /// Each row is probed once against the L2 table by `(hash, exact
-    /// cross-dictionary equality)`; adjacent identical rows reuse the previous
-    /// hash and slot. An owned arena record is allocated only when a probe
-    /// misses and inserts a new group. Supported aggregate states (`Empty`,
-    /// `CountStar`, `FixedOps`) are updated directly inside the single-probe
-    /// loop without staging slot indices; unsupported layouts (`MinBytes` /
-    /// `MaxBytes`) retain the exact columnar fallback. When the L2 table
-    /// overflows (high-cardinality input), the remaining rows bypass L2 into the
-    /// radix scatter buffers carrying their hashes.
-    ///
-    /// `tail_khs` is reusable scratch for the scattered tail keys.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "composite ingest threads the resolved rows, layout, ingest plan, key words, aggregate view, scratch, and counters of one segment"
-    )]
-    pub(crate) fn ingest_composite_segment(
-        &mut self,
-        rows: &CompositeRows,
-        layout: CompositeLayout,
-        plan: &FixedIngestPlan,
-        fixed_keys: &[u128],
-        resolved: ResolvedSegment<'_>,
-        aggs: &[AggKind],
-        dicts: &[BorrowedDict],
-        arena: &mut StrArena,
-        work: &mut SegmentWorkBufs,
-        tail_khs: &mut Vec<(HashedGermanStr, u64)>,
-        stats: &mut CompositeIngestStats,
-    ) {
-        let n = rows.len();
-        stats.rows = stats.rows.saturating_add(n);
-        if n == 0 {
-            return;
-        }
-        let mut start_pos = 0usize;
-        if !self.scattered_mode {
-            let mut overflowed = false;
-            let mut prev_slot = 0usize;
-            match plan {
-                FixedIngestPlan::Empty => {
-                    for r in 0..n {
-                        if !rows.same_as_prev(fixed_keys, r) {
-                            if self.l2_keys.len() >= self.l2_max_entries {
-                                overflowed = true;
-                                break;
-                            }
-                            let probe = rows.probe_at(fixed_keys, r);
-                            stats.hashes = stats.hashes.saturating_add(1);
-                            stats.probes = stats.probes.saturating_add(1);
-                            prev_slot = self.l2_probe_composite(
-                                rows, layout, probe, r, aggs, dicts, arena, stats,
-                            );
-                        }
-                        let _ = prev_slot;
-                        start_pos = r + 1;
-                    }
-                }
-                FixedIngestPlan::CountStar => {
-                    for r in 0..n {
-                        let slot = if rows.same_as_prev(fixed_keys, r) {
-                            prev_slot
-                        } else {
-                            if self.l2_keys.len() >= self.l2_max_entries {
-                                overflowed = true;
-                                break;
-                            }
-                            let probe = rows.probe_at(fixed_keys, r);
-                            stats.hashes = stats.hashes.saturating_add(1);
-                            stats.probes = stats.probes.saturating_add(1);
-                            let slot = self.l2_probe_composite(
-                                rows, layout, probe, r, aggs, dicts, arena, stats,
-                            );
-                            prev_slot = slot;
-                            slot
-                        };
-                        self.l2_accs[slot].lo = self.l2_accs[slot].lo.wrapping_add(1);
-                        start_pos = r + 1;
-                    }
-                }
-                FixedIngestPlan::FixedOps(ops) => {
-                    let num_aggs = self.num_aggs;
-                    for r in 0..n {
-                        let slot = if rows.same_as_prev(fixed_keys, r) {
-                            prev_slot
-                        } else {
-                            if self.l2_keys.len() >= self.l2_max_entries {
-                                overflowed = true;
-                                break;
-                            }
-                            let probe = rows.probe_at(fixed_keys, r);
-                            stats.hashes = stats.hashes.saturating_add(1);
-                            stats.probes = stats.probes.saturating_add(1);
-                            let slot = self.l2_probe_composite(
-                                rows, layout, probe, r, aggs, dicts, arena, stats,
-                            );
-                            prev_slot = slot;
-                            slot
-                        };
-                        let base = slot * num_aggs;
-                        let group_accs = &mut self.l2_accs[base..base + num_aggs];
-                        for &op in ops {
-                            op.update_row(group_accs, resolved, r);
-                        }
-                        start_pos = r + 1;
-                    }
-                }
-                FixedIngestPlan::Generic => {
-                    work.l2_slot_indices.clear();
-                    work.l2_slot_indices.reserve(n);
-                    for r in 0..n {
-                        let slot = if rows.same_as_prev(fixed_keys, r) {
-                            prev_slot
-                        } else {
-                            if self.l2_keys.len() >= self.l2_max_entries {
-                                overflowed = true;
-                                break;
-                            }
-                            let probe = rows.probe_at(fixed_keys, r);
-                            stats.hashes = stats.hashes.saturating_add(1);
-                            stats.probes = stats.probes.saturating_add(1);
-                            let slot = self.l2_probe_composite(
-                                rows, layout, probe, r, aggs, dicts, arena, stats,
-                            );
-                            prev_slot = slot;
-                            slot
-                        };
-                        work.l2_slot_indices
-                            .push(u32::try_from(slot).expect("L2 slot fits in u32"));
-                        start_pos = r + 1;
-                    }
-                    let store = StrStore::single(dicts, arena.as_slice());
-                    AccSlot::update_l2_from_resolved(
-                        &mut self.l2_accs,
-                        aggs,
-                        resolved,
-                        &work.l2_slot_indices,
-                        RowSelection::Dense.prefix_slice(start_pos),
-                        &store,
-                    );
-                }
-            }
-            if overflowed {
-                self.enter_scatter_mode();
-            }
-            if start_pos >= n {
-                return;
-            }
-        }
-        rows.materialize_tail(layout, fixed_keys, start_pos, arena, stats, tail_khs);
-        self.scatter_tail(
-            tail_khs,
-            start_pos,
-            RowSelection::Dense,
-            resolved,
-            (dicts, arena),
-            work,
-        );
-    }
-
-    /// Probes the L2 table for composite row `r` and returns its slot, building
-    /// the owned arena record only when the probe misses.
-    #[inline]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one probe threads rows, layout, identity, row index, aggregates, scratch, and counters"
-    )]
-    fn l2_probe_composite(
-        &mut self,
-        rows: &CompositeRows,
-        layout: CompositeLayout,
-        probe: CompositeProbe,
-        r: usize,
-        aggs: &[AggKind],
-        dicts: &[BorrowedDict],
-        arena: &mut StrArena,
-        stats: &mut CompositeIngestStats,
-    ) -> usize {
-        let hash = probe.hash();
-        let th = table_hash(hash);
-        let next_idx = u32::try_from(self.l2_keys.len()).expect("L2 keys fit in u32");
-        let (idx, inserted) = {
-            let store = StrStore::single(dicts, arena.as_slice());
-            let keys_ref: &[HashedGermanStr] = &self.l2_keys;
-            let hashes_ref: &[u64] = &self.l2_hashes;
-            let (&mut idx, inserted) = self.l2_table.get_or_insert_with(
-                th,
-                |&slot| {
-                    let s = slot as usize;
-                    hashes_ref[s] == hash
-                        && rows.eq_stored(layout, probe, r, keys_ref[s].str, &store)
-                },
-                |&slot| table_hash(hashes_ref[slot as usize]),
-                || next_idx,
-            );
-            (idx, inserted)
-        };
-        if inserted {
-            let key = rows.materialize(layout, probe, r, arena);
-            stats.arena_records = stats.arena_records.saturating_add(1);
-            self.l2_keys.push(key);
-            self.l2_hashes.push(hash);
-            if self.num_aggs > 0
-                && self.l2_accs.len().saturating_add(self.num_aggs) > self.l2_accs.capacity()
-            {
-                self.l2_accs.reserve(self.num_aggs);
-            }
-            for kind in aggs {
-                self.l2_accs.push(AccSlot::init(kind));
-            }
-        }
-        idx as usize
-    }
-}
+mod redecode;
 
 #[cfg(any(test, feature = "test-support"))]
 impl<K: GroupKey> WorkerKeyState<K> {

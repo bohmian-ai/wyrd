@@ -379,6 +379,228 @@ impl SliceCodeCounter {
         *live_code_count = live;
     }
 
+    /// Records a newly live dictionary code in `live_code_count` and appends
+    /// it to `touched` while the counter remains below the dense-walk
+    /// threshold.
+    #[inline]
+    fn record_newly_live(&mut self, code: u32, active_len: usize) {
+        self.live_code_count = self.live_code_count.saturating_add(1);
+        if self
+            .live_code_count
+            .saturating_mul(DENSE_WALK_DENSITY_DENOM)
+            < active_len
+        {
+            self.touched.push(code);
+        }
+    }
+
+    /// Validates that every code in `values` is strictly less than
+    /// `active_len`.
+    ///
+    /// Uses a single vectorizable max-code pass before returning the first
+    /// offending code on error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] when any code in `values` is out
+    /// of bounds for `active_len`.
+    #[inline]
+    fn validate_tile_bounds<T: Copy + Into<u32>>(
+        values: &[T],
+        active_len: usize,
+    ) -> DataFusionResult<()> {
+        let mut max_code = 0_u32;
+        for &raw_code in values {
+            max_code = max_code.max(raw_code.into());
+        }
+        if (max_code as usize) >= active_len {
+            let bad_code = values
+                .iter()
+                .map(|&raw_code| raw_code.into())
+                .find(|&code| (code as usize) >= active_len)
+                .unwrap_or(max_code);
+            return Err(DataFusionError::Internal(format!(
+                "dictionary code {bad_code} out of bounds for dict_len={active_len}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Consumes an all-valid tile using checked `u32` additions when
+    /// `selected_rows` can no longer guarantee overflow freedom.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] if a dictionary code count
+    /// overflows `u32`.
+    fn consume_all_valid_checked<T: Copy + Into<u32>>(
+        &mut self,
+        values: &[T],
+        active_len: usize,
+    ) -> DataFusionResult<()> {
+        for &raw_code in values {
+            let code: u32 = raw_code.into();
+            let slot = &mut self.cnt[code as usize];
+            let prev = *slot;
+            *slot = prev.checked_add(1).ok_or_else(|| {
+                DataFusionError::Internal("u32 slice code counter overflow".to_owned())
+            })?;
+            if prev == 0 {
+                self.record_newly_live(code, active_len);
+            }
+        }
+        Ok(())
+    }
+
+    /// Consumes a pre-validated, overflow-free all-valid tile in dense mode
+    /// without pushing onto `touched`.
+    #[inline]
+    fn consume_all_valid_dense<T: Copy + Into<u32>>(&mut self, values: &[T], active_len: usize) {
+        let cnt = &mut self.cnt[..active_len];
+        let max_idx = active_len - 1;
+        let mut newly_live = 0_usize;
+        let (chunks, remainder) = values.as_chunks::<4>();
+        for &[r0, r1, r2, r3] in chunks {
+            let c0 = (r0.into() as usize).min(max_idx);
+            let c1 = (r1.into() as usize).min(max_idx);
+            let c2 = (r2.into() as usize).min(max_idx);
+            let c3 = (r3.into() as usize).min(max_idx);
+
+            let p0 = cnt[c0];
+            cnt[c0] = p0.wrapping_add(1);
+            newly_live += usize::from(p0 == 0);
+
+            let p1 = cnt[c1];
+            cnt[c1] = p1.wrapping_add(1);
+            newly_live += usize::from(p1 == 0);
+
+            let p2 = cnt[c2];
+            cnt[c2] = p2.wrapping_add(1);
+            newly_live += usize::from(p2 == 0);
+
+            let p3 = cnt[c3];
+            cnt[c3] = p3.wrapping_add(1);
+            newly_live += usize::from(p3 == 0);
+        }
+        for &raw_code in remainder {
+            let c = (raw_code.into() as usize).min(max_idx);
+            let p = cnt[c];
+            cnt[c] = p.wrapping_add(1);
+            newly_live += usize::from(p == 0);
+        }
+        self.live_code_count = self.live_code_count.saturating_add(newly_live);
+    }
+
+    /// Consumes a pre-validated, overflow-free all-valid tile in sparse mode,
+    /// recording newly live codes in `touched`.
+    #[inline]
+    fn consume_all_valid_sparse<T: Copy + Into<u32>>(&mut self, values: &[T], active_len: usize) {
+        let max_idx = active_len - 1;
+        let (chunks, remainder) = values.as_chunks::<4>();
+        for &[r0, r1, r2, r3] in chunks {
+            for code in [r0.into(), r1.into(), r2.into(), r3.into()] {
+                let idx = (code as usize).min(max_idx);
+                let prev = self.cnt[idx];
+                self.cnt[idx] = prev.wrapping_add(1);
+                if prev == 0 {
+                    self.record_newly_live(code, active_len);
+                }
+            }
+        }
+        for &raw_code in remainder {
+            let code: u32 = raw_code.into();
+            let idx = (code as usize).min(max_idx);
+            let prev = self.cnt[idx];
+            self.cnt[idx] = prev.wrapping_add(1);
+            if prev == 0 {
+                self.record_newly_live(code, active_len);
+            }
+        }
+    }
+
+    /// Consumes an all-valid prepared code tile using the fastest valid kernel
+    /// for the active dictionary size, density, and overflow state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] if a code is out of bounds or
+    /// overflows `u32`.
+    fn consume_all_valid_tile<T: Copy + Into<u32>>(
+        &mut self,
+        values: &[T],
+        no_overflow: bool,
+        active_len: usize,
+        dense: bool,
+    ) -> DataFusionResult<()> {
+        Self::validate_tile_bounds(values, active_len)?;
+        if !no_overflow {
+            return self.consume_all_valid_checked(values, active_len);
+        }
+        let len = values.len();
+        if active_len <= Self::SMALL_DICT_4LANE_TINY_MAX
+            && len >= Self::SMALL_DICT_4LANE_TINY_MIN_TILE
+        {
+            Self::accumulate_4lane::<{ Self::SMALL_DICT_4LANE_TINY_MAX }, T>(
+                values,
+                &mut self.cnt[..active_len],
+                &mut self.touched,
+                &mut self.live_code_count,
+                active_len,
+            );
+        } else if active_len <= Self::SMALL_DICT_4LANE_MAX && len >= Self::SMALL_DICT_4LANE_MIN_TILE
+        {
+            Self::accumulate_4lane::<{ Self::SMALL_DICT_4LANE_MAX }, T>(
+                values,
+                &mut self.cnt[..active_len],
+                &mut self.touched,
+                &mut self.live_code_count,
+                active_len,
+            );
+        } else if dense {
+            self.consume_all_valid_dense(values, active_len);
+        } else {
+            self.consume_all_valid_sparse(values, active_len);
+        }
+        Ok(())
+    }
+
+    /// Consumes a masked prepared code tile, incrementing `null_count` for
+    /// invalid rows and checking bounds/overflow on valid rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] if a valid code is out of bounds
+    /// or overflows `u32`.
+    fn consume_masked_tile<T: Copy + Into<u32>>(
+        &mut self,
+        values: &[T],
+        mask: &[bool],
+        active_len: usize,
+    ) -> DataFusionResult<()> {
+        for (&raw_code, &is_valid) in values.iter().zip(mask.iter()) {
+            if is_valid {
+                let code: u32 = raw_code.into();
+                let slot = self.cnt[..active_len]
+                    .get_mut(code as usize)
+                    .ok_or_else(|| {
+                        DataFusionError::Internal(format!(
+                            "dictionary code {code} out of bounds for dict_len={active_len}"
+                        ))
+                    })?;
+                let prev = *slot;
+                *slot = prev.checked_add(1).ok_or_else(|| {
+                    DataFusionError::Internal("u32 slice code counter overflow".to_owned())
+                })?;
+                if prev == 0 {
+                    self.record_newly_live(code, active_len);
+                }
+            } else {
+                self.null_count = self.null_count.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
     /// Consumes one prepared unsigned code tile into this counter.
     ///
     /// # Errors
@@ -398,173 +620,16 @@ impl SliceCodeCounter {
         let no_overflow = u32::try_from(self.selected_rows).is_ok();
         let active_len = self.active_dict_len;
         let dense = self.is_dense();
-        let cnt = &mut self.cnt[..active_len];
         match tile.validity {
             TileValidity::AllNull => {
                 self.null_count = self.null_count.saturating_add(len_u64);
+                Ok(())
             }
             TileValidity::AllValid => {
-                // Single upfront max-code scan vectorizes cleanly and proves
-                // every code is in `0..active_len` before entering the hot loop.
-                let mut max_code = 0_u32;
-                for &raw_code in tile.values {
-                    max_code = max_code.max(raw_code.into());
-                }
-                if (max_code as usize) >= active_len {
-                    let bad_code = tile
-                        .values
-                        .iter()
-                        .map(|&raw_code| raw_code.into())
-                        .find(|&code| (code as usize) >= active_len)
-                        .unwrap_or(max_code);
-                    return Err(DataFusionError::Internal(format!(
-                        "dictionary code {bad_code} out of bounds for dict_len={active_len}"
-                    )));
-                }
-                if !no_overflow {
-                    for &raw_code in tile.values {
-                        let code: u32 = raw_code.into();
-                        let slot = &mut cnt[code as usize];
-                        let prev = *slot;
-                        *slot = prev.checked_add(1).ok_or_else(|| {
-                            DataFusionError::Internal("u32 slice code counter overflow".to_owned())
-                        })?;
-                        if prev == 0 {
-                            self.live_code_count = self.live_code_count.saturating_add(1);
-                            if self
-                                .live_code_count
-                                .saturating_mul(DENSE_WALK_DENSITY_DENOM)
-                                < active_len
-                            {
-                                self.touched.push(code);
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
-
-                if active_len <= Self::SMALL_DICT_4LANE_TINY_MAX
-                    && len >= Self::SMALL_DICT_4LANE_TINY_MIN_TILE
-                {
-                    Self::accumulate_4lane::<{ Self::SMALL_DICT_4LANE_TINY_MAX }, T>(
-                        tile.values,
-                        cnt,
-                        &mut self.touched,
-                        &mut self.live_code_count,
-                        active_len,
-                    );
-                } else if active_len <= Self::SMALL_DICT_4LANE_MAX
-                    && len >= Self::SMALL_DICT_4LANE_MIN_TILE
-                {
-                    Self::accumulate_4lane::<{ Self::SMALL_DICT_4LANE_MAX }, T>(
-                        tile.values,
-                        cnt,
-                        &mut self.touched,
-                        &mut self.live_code_count,
-                        active_len,
-                    );
-                } else if dense {
-                    let max_idx = active_len - 1;
-                    let mut newly_live = 0_usize;
-                    let (chunks, remainder) = tile.values.as_chunks::<4>();
-                    for &[r0, r1, r2, r3] in chunks {
-                        let c0 = (r0.into() as usize).min(max_idx);
-                        let c1 = (r1.into() as usize).min(max_idx);
-                        let c2 = (r2.into() as usize).min(max_idx);
-                        let c3 = (r3.into() as usize).min(max_idx);
-
-                        let p0 = cnt[c0];
-                        cnt[c0] = p0.wrapping_add(1);
-                        newly_live += usize::from(p0 == 0);
-
-                        let p1 = cnt[c1];
-                        cnt[c1] = p1.wrapping_add(1);
-                        newly_live += usize::from(p1 == 0);
-
-                        let p2 = cnt[c2];
-                        cnt[c2] = p2.wrapping_add(1);
-                        newly_live += usize::from(p2 == 0);
-
-                        let p3 = cnt[c3];
-                        cnt[c3] = p3.wrapping_add(1);
-                        newly_live += usize::from(p3 == 0);
-                    }
-                    for &raw_code in remainder {
-                        let c = (raw_code.into() as usize).min(max_idx);
-                        let p = cnt[c];
-                        cnt[c] = p.wrapping_add(1);
-                        newly_live += usize::from(p == 0);
-                    }
-                    self.live_code_count = self.live_code_count.saturating_add(newly_live);
-                } else {
-                    let max_idx = active_len - 1;
-                    let (chunks, remainder) = tile.values.as_chunks::<4>();
-                    for &[r0, r1, r2, r3] in chunks {
-                        let codes = [r0.into(), r1.into(), r2.into(), r3.into()];
-                        for code in codes {
-                            let idx = (code as usize).min(max_idx);
-                            let prev = cnt[idx];
-                            cnt[idx] = prev.wrapping_add(1);
-                            if prev == 0 {
-                                self.live_code_count = self.live_code_count.saturating_add(1);
-                                if self
-                                    .live_code_count
-                                    .saturating_mul(DENSE_WALK_DENSITY_DENOM)
-                                    < active_len
-                                {
-                                    self.touched.push(code);
-                                }
-                            }
-                        }
-                    }
-                    for &raw_code in remainder {
-                        let code: u32 = raw_code.into();
-                        let idx = (code as usize).min(max_idx);
-                        let prev = cnt[idx];
-                        cnt[idx] = prev.wrapping_add(1);
-                        if prev == 0 {
-                            self.live_code_count = self.live_code_count.saturating_add(1);
-                            if self
-                                .live_code_count
-                                .saturating_mul(DENSE_WALK_DENSITY_DENOM)
-                                < active_len
-                            {
-                                self.touched.push(code);
-                            }
-                        }
-                    }
-                }
+                self.consume_all_valid_tile(tile.values, no_overflow, active_len, dense)
             }
-            TileValidity::Mask(mask) => {
-                for (&raw_code, &is_valid) in tile.values.iter().zip(mask.iter()) {
-                    if is_valid {
-                        let code: u32 = raw_code.into();
-                        let slot = cnt.get_mut(code as usize).ok_or_else(|| {
-                            DataFusionError::Internal(format!(
-                                "dictionary code {code} out of bounds for dict_len={active_len}"
-                            ))
-                        })?;
-                        let prev = *slot;
-                        *slot = prev.checked_add(1).ok_or_else(|| {
-                            DataFusionError::Internal("u32 slice code counter overflow".to_owned())
-                        })?;
-                        if prev == 0 {
-                            self.live_code_count = self.live_code_count.saturating_add(1);
-                            if self
-                                .live_code_count
-                                .saturating_mul(DENSE_WALK_DENSITY_DENOM)
-                                < active_len
-                            {
-                                self.touched.push(code);
-                            }
-                        }
-                    } else {
-                        self.null_count = self.null_count.saturating_add(1);
-                    }
-                }
-            }
+            TileValidity::Mask(mask) => self.consume_masked_tile(tile.values, mask, active_len),
         }
-        Ok(())
     }
 
     /// Returns the duplicate-free list of live codes (`count > 0`) accumulated
@@ -627,6 +692,7 @@ pub(crate) struct CodeTileScratch {
 
 impl CodeTileScratch {
     /// Pre-allocates the standard `u32` dictionary code tile scratch buffer.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new_u32() -> Self {
         Self {
@@ -636,9 +702,10 @@ impl CodeTileScratch {
         }
     }
 
-    /// Returns total heap bytes reserved for code tile scratch buffers.
+    /// Returns exact live heap bytes allocated for currently populated width
+    /// scratch buffers without applying the minimum scratch floor.
     #[must_use]
-    pub(crate) fn reserved_bytes(&self) -> usize {
+    fn live_allocated_bytes(&self) -> usize {
         let mut bytes = 0_usize;
         if self.u32.is_some() {
             bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<u32>>());
@@ -649,7 +716,43 @@ impl CodeTileScratch {
         if self.u8.is_some() {
             bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<u8>>());
         }
+        bytes
+    }
+
+    /// Returns total heap bytes reserved for code tile scratch buffers.
+    #[must_use]
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self.live_allocated_bytes()
+            .max(super::super::scan::MIN_SCRATCH_RESERVATION_BYTES)
+    }
+
+    /// Returns prospective retained scratch bytes after lazily allocating the
+    /// width buffer for `codes_dtype` if not already populated.
+    #[must_use]
+    pub(crate) fn prospective_reserved_bytes(&self, codes_dtype: &DType) -> usize {
+        let mut bytes = self.live_allocated_bytes();
+        match codes_dtype {
+            DType::Primitive(PType::U32, _) if self.u32.is_none() => {
+                bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<u32>>());
+            }
+            DType::Primitive(PType::U16, _) if self.u16.is_none() => {
+                bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<u16>>());
+            }
+            DType::Primitive(PType::U8, _) if self.u8.is_none() => {
+                bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<u8>>());
+            }
+            _ => {}
+        }
         bytes.max(super::super::scan::MIN_SCRATCH_RESERVATION_BYTES)
+    }
+
+    /// Returns additional retained scratch bytes required beyond
+    /// [`Self::reserved_bytes`] to lazily allocate the missing width buffer for
+    /// `codes_dtype`, or `0` if already allocated or unsupported.
+    #[must_use]
+    pub(crate) fn missing_width_delta_bytes(&self, codes_dtype: &DType) -> usize {
+        self.prospective_reserved_bytes(codes_dtype)
+            .saturating_sub(self.reserved_bytes())
     }
 }
 
@@ -729,10 +832,19 @@ fn count_prepared_typed<T: FastLanesChunkUnpack + Into<u32>>(
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
         let end = (row + FL_CHUNK_SIZE).min(len);
-        let tile = prepared
-            .decode_tile(row..end, scratch)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        counter.consume_tile(tile)?;
+        let run_tile = || -> DataFusionResult<()> {
+            let tile = prepared
+                .decode_tile(row..end, scratch)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            counter.consume_tile(tile)
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        crate::oracle::fused::worker_span::run_in_worker_hot_loop_scope(run_tile)?;
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            let mut run_tile = run_tile;
+            run_tile()?;
+        }
         row = end;
     }
     Ok(true)

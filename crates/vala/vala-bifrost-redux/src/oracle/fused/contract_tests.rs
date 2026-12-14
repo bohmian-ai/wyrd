@@ -15,6 +15,7 @@
 //! 4. Worker-scoped zero-alloc prepared-tile hot-loop proof across spawned
 //!    worker threads.
 
+use std::any::TypeId;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,14 +43,17 @@ use vortex::io::object_store::ObjectStoreWrite;
 use vortex_datafusion::VortexFormat;
 
 use super::planner::fuse_vortex_plans;
-use super::test_support::{ControlledObjectStore, PeakTrackingPool, WorkerAllocScope};
+use super::test_support::{
+    ControlledObjectStore, ExecutionLifecycleObserver, ExecutionLifecycleScope, PeakTrackingPool,
+    WorkerAllocScope,
+};
 use super::{
     FusedDictGroupExec, FusedDistinctRidersExec, FusedScalarAggregateExec, FusedTwoPassTopKExec,
     FusedUnorderedLimitExec, VortexTopKScanExec,
 };
 use crate::oracle::profile::{
     FULL_STRING_FALLBACK_ROWS_METRIC, GENERIC_DECODE_SPANS_METRIC, QueryProfile,
-    enable_work_diagnostics_for_test,
+    SEGMENTS_SCANNED_METRIC, enable_work_diagnostics_for_test,
 };
 use crate::oracle::vortex_engine::VortexAggregateExec;
 
@@ -88,90 +92,130 @@ struct ContractFixture {
     plan_ctx: SessionContext,
 }
 
+/// Returns the shared 8-column schema used by [`ContractFixture`].
+fn contract_fixture_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("user_id", DataType::Int64, false),
+        Field::new("event_time", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+        Field::new("grp", DataType::Utf8, false),
+        Field::new("url", DataType::Utf8, false),
+        Field::new("phrase", DataType::Utf8, false),
+        Field::new("payload_a", DataType::Utf8, false),
+        Field::new("payload_b", DataType::Utf8, false),
+    ]))
+}
+
+/// Writes one [`ROWS_PER_FILE`]-row Vortex fixture file into `raw_store`.
+async fn write_contract_fixture_file(
+    session: &vortex::session::VortexSession,
+    raw_store: &Arc<dyn ObjectStore>,
+    schema: &SchemaRef,
+    file_idx: usize,
+    interleave_event_time: bool,
+) {
+    let mut user_ids = Vec::with_capacity(ROWS_PER_FILE);
+    let mut event_times = Vec::with_capacity(ROWS_PER_FILE);
+    let mut vals = Vec::with_capacity(ROWS_PER_FILE);
+    let mut grps = Vec::with_capacity(ROWS_PER_FILE);
+    let mut urls = Vec::with_capacity(ROWS_PER_FILE);
+    let mut phrases = Vec::with_capacity(ROWS_PER_FILE);
+    let mut payload_a = Vec::with_capacity(ROWS_PER_FILE);
+    let mut payload_b = Vec::with_capacity(ROWS_PER_FILE);
+
+    let base_row = file_idx * ROWS_PER_FILE;
+    for row in 0..ROWS_PER_FILE {
+        let ts_offset = if interleave_event_time {
+            // Interleave strictly unique timestamps across all fixture files so
+            // `VortexTopKScanExec` cannot prune sibling files from a single-worker
+            // startup wave and exercises real multi-worker Phase 1 parallelism.
+            ((row * 37) % ROWS_PER_FILE) * FIXTURE_FILES + file_idx
+        } else {
+            base_row + row
+        };
+        user_ids.push(i64::try_from(row % 64).expect("fits i64"));
+        event_times.push(1_700_000_000_i64 + i64::try_from(ts_offset).expect("fits i64"));
+        vals.push(i64::try_from(row % 97).expect("fits i64"));
+        grps.push(format!("grp-{:02}", row % 16));
+        urls.push(format!(
+            "https://example.invalid/path/{:04}/item/{:02}",
+            (file_idx * 32 + row) % 128,
+            row % 16
+        ));
+        phrases.push(format!("search-phrase-{:03}-seg-{file_idx}", row % 48));
+        payload_a.push(format!(
+            "payload-a-{file_idx:02}-{row:05}-padding-0123456789abcdef"
+        ));
+        payload_b.push(format!(
+            "payload-b-{file_idx:02}-{row:05}-padding-fedcba9876543210"
+        ));
+    }
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from(user_ids)) as ArrayRef,
+            Arc::new(Int64Array::from(event_times)) as ArrayRef,
+            Arc::new(Int64Array::from(vals)) as ArrayRef,
+            Arc::new(StringArray::from(grps)) as ArrayRef,
+            Arc::new(StringArray::from(urls)) as ArrayRef,
+            Arc::new(StringArray::from(phrases)) as ArrayRef,
+            Arc::new(StringArray::from(payload_a)) as ArrayRef,
+            Arc::new(StringArray::from(payload_b)) as ArrayRef,
+        ],
+    )
+    .expect("build contract fixture RecordBatch");
+
+    let vx_arr = session
+        .arrow()
+        .from_arrow_record_batch(batch.clone(), &batch.schema())
+        .expect("convert fixture batch to Vortex");
+    let path = ObjectPath::from(format!("parts/part-{file_idx}.vortex"));
+    let mut writer = ObjectStoreWrite::new(Arc::clone(raw_store), &path)
+        .await
+        .expect("open Vortex object-store writer");
+    session
+        .write_options()
+        .write(&mut writer, vx_arr.into_array().to_array_stream())
+        .await
+        .expect("write Vortex fixture file");
+    vortex::io::VortexWrite::shutdown(&mut writer)
+        .await
+        .expect("shutdown Vortex fixture writer");
+}
+
 impl ContractFixture {
     /// Writes [`FIXTURE_FILES`] real Vortex files (each with [`ROWS_PER_FILE`]
     /// rows covering FastLanes-compressible integer columns, low-cardinality
     /// dictionary strings, and wider payload strings) and registers table `t`
     /// on `plan_ctx`.
     async fn build() -> Self {
+        Self::build_with_layout(false).await
+    }
+
+    /// Writes [`FIXTURE_FILES`] real Vortex files with strictly unique
+    /// `event_time` values interleaved across every file so Top-K startup
+    /// bounds cannot prune sibling files before multi-worker Phase 1 execution.
+    async fn build_interleaved() -> Self {
+        Self::build_with_layout(true).await
+    }
+
+    /// Shared fixture builder parameterized by `interleave_event_time`.
+    async fn build_with_layout(interleave_event_time: bool) -> Self {
         let session =
             crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
         let raw_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let schema: SchemaRef = Arc::new(Schema::new(vec![
-            Field::new("user_id", DataType::Int64, false),
-            Field::new("event_time", DataType::Int64, false),
-            Field::new("val", DataType::Int64, false),
-            Field::new("grp", DataType::Utf8, false),
-            Field::new("url", DataType::Utf8, false),
-            Field::new("phrase", DataType::Utf8, false),
-            Field::new("payload_a", DataType::Utf8, false),
-            Field::new("payload_b", DataType::Utf8, false),
-        ]));
+        let schema = contract_fixture_schema();
 
         for file_idx in 0..FIXTURE_FILES {
-            let mut user_ids = Vec::with_capacity(ROWS_PER_FILE);
-            let mut event_times = Vec::with_capacity(ROWS_PER_FILE);
-            let mut vals = Vec::with_capacity(ROWS_PER_FILE);
-            let mut grps = Vec::with_capacity(ROWS_PER_FILE);
-            let mut urls = Vec::with_capacity(ROWS_PER_FILE);
-            let mut phrases = Vec::with_capacity(ROWS_PER_FILE);
-            let mut payload_a = Vec::with_capacity(ROWS_PER_FILE);
-            let mut payload_b = Vec::with_capacity(ROWS_PER_FILE);
-
-            for row in 0..ROWS_PER_FILE {
-                let jittered_row = file_idx * ROWS_PER_FILE + ((row * 37) % ROWS_PER_FILE);
-                // Keep overlapping `user_id` values across files so Phase-B
-                // `user_id IN (...)` pushdown legitimately scans all parts.
-                user_ids.push(i64::try_from(row % 64).expect("fits i64"));
-                event_times
-                    .push(1_700_000_000_i64 + i64::try_from(jittered_row).expect("fits i64"));
-                vals.push(i64::try_from(row % 97).expect("fits i64"));
-                grps.push(format!("grp-{:02}", row % 16));
-                urls.push(format!(
-                    "https://example.invalid/path/{:04}/item/{:02}",
-                    (file_idx * 32 + row) % 128,
-                    row % 16
-                ));
-                phrases.push(format!("search-phrase-{:03}-seg-{file_idx}", row % 48));
-                payload_a.push(format!(
-                    "payload-a-{file_idx:02}-{row:05}-padding-0123456789abcdef"
-                ));
-                payload_b.push(format!(
-                    "payload-b-{file_idx:02}-{row:05}-padding-fedcba9876543210"
-                ));
-            }
-
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int64Array::from(user_ids)) as ArrayRef,
-                    Arc::new(Int64Array::from(event_times)) as ArrayRef,
-                    Arc::new(Int64Array::from(vals)) as ArrayRef,
-                    Arc::new(StringArray::from(grps)) as ArrayRef,
-                    Arc::new(StringArray::from(urls)) as ArrayRef,
-                    Arc::new(StringArray::from(phrases)) as ArrayRef,
-                    Arc::new(StringArray::from(payload_a)) as ArrayRef,
-                    Arc::new(StringArray::from(payload_b)) as ArrayRef,
-                ],
+            write_contract_fixture_file(
+                &session,
+                &raw_store,
+                &schema,
+                file_idx,
+                interleave_event_time,
             )
-            .expect("build contract fixture RecordBatch");
-
-            let vx_arr = session
-                .arrow()
-                .from_arrow_record_batch(batch.clone(), &batch.schema())
-                .expect("convert fixture batch to Vortex");
-            let path = ObjectPath::from(format!("parts/part-{file_idx}.vortex"));
-            let mut writer = ObjectStoreWrite::new(Arc::clone(&raw_store), &path)
-                .await
-                .expect("open Vortex object-store writer");
-            session
-                .write_options()
-                .write(&mut writer, vx_arr.into_array().to_array_stream())
-                .await
-                .expect("write Vortex fixture file");
-            vortex::io::VortexWrite::shutdown(&mut writer)
-                .await
-                .expect("shutdown Vortex fixture writer");
+            .await;
         }
 
         let plan_rt = RuntimeEnvBuilder::new()
@@ -283,9 +327,6 @@ struct FusedOperatorContract {
     /// Extractor verifying that [`fuse_vortex_plans`] produced the exact
     /// concrete fused [`ExecutionPlan`] type and returning that node.
     extract: OperatorExtractor,
-    /// Whether this operator exercises prepared-tile scanning hot loops
-    /// instrumented for [`WorkerAllocScope`] zero-alloc verification.
-    exercises_prepared_tile_hot_loop: bool,
     /// Optional sequential Phase A pilot object path bypassed around
     /// [`ControlledObjectStore`]'s barrier/park gate so parallel Phase B
     /// workers can reach the barrier concurrently.
@@ -298,42 +339,36 @@ const FUSED_OPERATOR_CONTRACTS: &[FusedOperatorContract] = &[
         name: "FusedScalarAggregateExec",
         sql: "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM t WHERE val IS NULL OR val <> 999999",
         extract: find_operator::<FusedScalarAggregateExec>,
-        exercises_prepared_tile_hot_loop: true,
         bypass_pilot_path: None,
     },
     FusedOperatorContract {
         name: "FusedDictGroupExec",
         sql: "SELECT grp, COUNT(*) FROM t GROUP BY grp",
         extract: find_operator::<FusedDictGroupExec>,
-        exercises_prepared_tile_hot_loop: false,
         bypass_pilot_path: None,
     },
     FusedOperatorContract {
         name: "FusedDistinctRidersExec",
         sql: "SELECT grp, COUNT(DISTINCT user_id), SUM(val) FROM t GROUP BY grp",
         extract: find_operator::<FusedDistinctRidersExec>,
-        exercises_prepared_tile_hot_loop: true,
         bypass_pilot_path: None,
     },
     FusedOperatorContract {
         name: "FusedTwoPassTopKExec",
         sql: "SELECT user_id, url, phrase, COUNT(*) AS c FROM t GROUP BY user_id, url, phrase ORDER BY c DESC LIMIT 8",
         extract: find_operator::<FusedTwoPassTopKExec>,
-        exercises_prepared_tile_hot_loop: false,
         bypass_pilot_path: None,
     },
     FusedOperatorContract {
         name: "VortexTopKScanExec",
         sql: "SELECT event_time, payload_a, payload_b FROM t ORDER BY event_time ASC LIMIT 8",
         extract: find_operator::<VortexTopKScanExec>,
-        exercises_prepared_tile_hot_loop: true,
-        bypass_pilot_path: None,
+        bypass_pilot_path: Some("parts/part-0.vortex"),
     },
     FusedOperatorContract {
         name: "FusedUnorderedLimitExec",
         sql: "SELECT user_id, phrase, COUNT(*) FROM t GROUP BY user_id, phrase LIMIT 2",
         extract: find_operator::<FusedUnorderedLimitExec>,
-        exercises_prepared_tile_hot_loop: true,
         bypass_pilot_path: Some("parts/part-0.vortex"),
     },
 ];
@@ -356,6 +391,54 @@ fn controlled_store_for(
 /// [`DataFusionError::ResourcesExhausted`].
 fn is_resources_exhausted(err: &DataFusionError) -> bool {
     matches!(err.find_root(), DataFusionError::ResourcesExhausted(_))
+}
+
+/// Polls until `controlled.current_active() == 0`, `pool.reserved() == 0`,
+/// `observer.live_workers() == 0`, and `observer.live_claims() == 0`, or
+/// panics after 5 seconds.
+async fn wait_for_zero_lifecycle_settlement(
+    op_name: &str,
+    phase: &str,
+    controlled: &ControlledObjectStore,
+    pool: &PeakTrackingPool,
+    observer: &ExecutionLifecycleObserver,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while controlled.current_active() != 0
+        || pool.reserved() != 0
+        || observer.live_workers() != 0
+        || observer.live_claims() != 0
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{op_name} ({phase}): did not settle to zero within 5s (current_active={}, reserved={}, live_workers={}, live_claims={})",
+            controlled.current_active(),
+            pool.reserved(),
+            observer.live_workers(),
+            observer.live_claims()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        controlled.current_active(),
+        0,
+        "{op_name} ({phase}): current_active must settle to 0"
+    );
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "{op_name} ({phase}): pool.reserved() must settle to 0"
+    );
+    assert_eq!(
+        observer.live_workers(),
+        0,
+        "{op_name} ({phase}): live_workers must settle to 0"
+    );
+    assert_eq!(
+        observer.live_claims(),
+        0,
+        "{op_name} ({phase}): live_claims must settle to 0"
+    );
 }
 
 /// Polls until both `controlled.current_active() == 0` and
@@ -396,6 +479,119 @@ async fn wait_for_zero_settlement(
 /// `peak / 4`, `peak / 2`, `(peak * 3) / 4`, `peak - 1`), asserting that every
 /// failing budget returns [`DataFusionError::ResourcesExhausted`], never
 /// exceeds `limit`, and settles to `pool.reserved() == 0` on drop.
+/// Measures baseline peak memory and verifies concurrent worker overlap for one
+/// fused operator contract.
+async fn measure_contract_baseline_peak(
+    fixture: &ContractFixture,
+    contract: &FusedOperatorContract,
+    exec: &Arc<dyn ExecutionPlan>,
+) -> usize {
+    let baseline_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        GENEROUS_POOL_BYTES,
+    ))));
+    let baseline_store = Arc::new(controlled_store_for(
+        Arc::clone(&fixture.raw_store),
+        2,
+        contract,
+    ));
+    let baseline_ctx = ContractFixture::exec_context(
+        Arc::clone(&baseline_store) as Arc<dyn ObjectStore>,
+        Arc::clone(&baseline_pool) as Arc<dyn MemoryPool>,
+    );
+    let batches = collect(Arc::clone(exec), baseline_ctx.task_ctx())
+        .await
+        .unwrap_or_else(|e| panic!("{}: baseline run failed: {e}", contract.name));
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert!(
+        total_rows > 0,
+        "{}: baseline run must emit > 0 rows",
+        contract.name
+    );
+    drop(batches);
+    wait_for_zero_settlement(contract.name, "baseline", &baseline_store, &baseline_pool).await;
+
+    let peak = baseline_pool.peak_reserved();
+    assert!(
+        peak > 0,
+        "{}: baseline run must record peak_reserved > 0",
+        contract.name
+    );
+    assert!(
+        baseline_store.peak_active() >= 2,
+        "{}: baseline run must overlap >= 2 concurrent workers, got {}",
+        contract.name,
+        baseline_store.peak_active()
+    );
+    peak
+}
+
+/// Runs baseline peak measurement and stepped OOM boundary sweep for one
+/// registered fused operator contract.
+async fn verify_contract_stepped_oom_sweep(
+    fixture: &ContractFixture,
+    contract: &FusedOperatorContract,
+) {
+    let exec = fixture.plan_fused_operator(contract).await;
+    let peak = measure_contract_baseline_peak(fixture, contract, &exec).await;
+
+    let mut budgets = vec![
+        0_usize,
+        peak / 8,
+        peak / 4,
+        peak / 2,
+        (peak.saturating_mul(3)) / 4,
+        peak.saturating_sub(1),
+    ];
+    budgets.sort_unstable();
+    budgets.dedup();
+    budgets.retain(|&b| b < peak);
+
+    let mut observed_oom_count = 0_usize;
+    for limit in budgets {
+        let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+            limit,
+        ))));
+        let store = Arc::new(ControlledObjectStore::with_overlap_barrier(
+            Arc::clone(&fixture.raw_store),
+            0,
+        ));
+        let ctx = ContractFixture::exec_context(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            Arc::clone(&pool) as Arc<dyn MemoryPool>,
+        );
+        match collect(Arc::clone(&exec), ctx.task_ctx()).await {
+            Ok(out) => {
+                assert!(
+                    limit > 0,
+                    "{}: limit=0 must fail with ResourcesExhausted, but succeeded",
+                    contract.name
+                );
+                drop(out);
+            }
+            Err(err) => {
+                assert!(
+                    is_resources_exhausted(&err),
+                    "{}: budget={limit} (peak={peak}) must fail with ResourcesExhausted, got: {err}",
+                    contract.name
+                );
+                observed_oom_count += 1;
+            }
+        }
+        assert!(
+            pool.peak_reserved() <= limit,
+            "{}: peak_reserved ({}) exceeded budget limit ({limit})",
+            contract.name,
+            pool.peak_reserved()
+        );
+        wait_for_zero_settlement(contract.name, &format!("oom limit={limit}"), &store, &pool).await;
+    }
+    assert!(
+        observed_oom_count >= 1,
+        "{}: stepped OOM sweep must observe at least one ResourcesExhausted failure",
+        contract.name
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fused_operator_contract_stepped_oom_boundary_sweep() {
     let _iso = ZERO_ALLOC_ISOLATION.read().await;
@@ -413,108 +609,7 @@ async fn fused_operator_contract_stepped_oom_boundary_sweep() {
     let fixture = ContractFixture::build().await;
 
     for contract in FUSED_OPERATOR_CONTRACTS {
-        let exec = fixture.plan_fused_operator(contract).await;
-
-        // 1. Baseline run under a generous pool to observe true peak_reserved.
-        let baseline_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-            GENEROUS_POOL_BYTES,
-        ))));
-        let baseline_store = Arc::new(controlled_store_for(
-            Arc::clone(&fixture.raw_store),
-            2,
-            contract,
-        ));
-        let baseline_ctx = ContractFixture::exec_context(
-            Arc::clone(&baseline_store) as Arc<dyn ObjectStore>,
-            Arc::clone(&baseline_pool) as Arc<dyn MemoryPool>,
-        );
-        let batches = collect(Arc::clone(&exec), baseline_ctx.task_ctx())
-            .await
-            .unwrap_or_else(|e| panic!("{}: baseline run failed: {e}", contract.name));
-        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        assert!(
-            total_rows > 0,
-            "{}: baseline run must emit > 0 rows",
-            contract.name
-        );
-        drop(batches);
-        wait_for_zero_settlement(contract.name, "baseline", &baseline_store, &baseline_pool).await;
-
-        let peak = baseline_pool.peak_reserved();
-        assert!(
-            peak > 0,
-            "{}: baseline run must record peak_reserved > 0",
-            contract.name
-        );
-        assert!(
-            baseline_store.peak_active() >= 2,
-            "{}: baseline run must overlap >= 2 concurrent workers, got {}",
-            contract.name,
-            baseline_store.peak_active()
-        );
-
-        // 2. Stepped tight-budget OOM sweep.
-        let mut budgets = vec![
-            0_usize,
-            peak / 8,
-            peak / 4,
-            peak / 2,
-            (peak.saturating_mul(3)) / 4,
-            peak.saturating_sub(1),
-        ];
-        budgets.sort_unstable();
-        budgets.dedup();
-        budgets.retain(|&b| b < peak);
-
-        let mut observed_oom_count = 0_usize;
-        for limit in budgets {
-            let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-                limit,
-            ))));
-            // Disable overlap barrier during OOM sweep so early worker OOM
-            // never blocks a sibling worker on a barrier timeout.
-            let store = Arc::new(ControlledObjectStore::with_overlap_barrier(
-                Arc::clone(&fixture.raw_store),
-                0,
-            ));
-            let ctx = ContractFixture::exec_context(
-                Arc::clone(&store) as Arc<dyn ObjectStore>,
-                Arc::clone(&pool) as Arc<dyn MemoryPool>,
-            );
-
-            let run_result = collect(Arc::clone(&exec), ctx.task_ctx()).await;
-            match run_result {
-                Ok(out) => {
-                    assert!(
-                        limit > 0,
-                        "{}: limit=0 must fail with ResourcesExhausted, but succeeded",
-                        contract.name
-                    );
-                    drop(out);
-                }
-                Err(err) => {
-                    assert!(
-                        is_resources_exhausted(&err),
-                        "{}: budget={limit} (peak={peak}) must fail with ResourcesExhausted, got: {err}",
-                        contract.name
-                    );
-                    observed_oom_count += 1;
-                }
-            }
-            assert!(
-                pool.peak_reserved() <= limit,
-                "{}: peak_reserved ({}) exceeded budget limit ({limit})",
-                contract.name,
-                pool.peak_reserved()
-            );
-            wait_for_zero_settlement(contract.name, &format!("oom limit={limit}"), &store, &pool)
-                .await;
-        }
-        assert!(
-            observed_oom_count >= 1,
-            "{}: stepped OOM sweep must observe at least one ResourcesExhausted failure",
-            contract.name
-        );
+        verify_contract_stepped_oom_sweep(&fixture, contract).await;
     }
 }
 
@@ -681,26 +776,26 @@ async fn fused_operator_contract_live_output_batch_reservation_retention() {
     }
 }
 
-/// Parametric contract proof (d): worker-scoped zero-alloc prepared-tile
-/// hot-loop proof across operators exercising prepared-tile scanning
-/// (`FusedScalarAggregateExec`, `FusedDistinctRidersExec`, `VortexTopKScanExec`,
-/// and `FusedUnorderedLimitExec`).
+/// Parametric contract proof (d): worker-scoped zero-alloc steady hot-loop
+/// proof across all 6 registered fused operators (`FusedScalarAggregateExec`,
+/// `FusedDictGroupExec`, `FusedDistinctRidersExec`, `FusedTwoPassTopKExec`,
+/// `VortexTopKScanExec`, and `FusedUnorderedLimitExec`).
 ///
 /// Runs each operator end-to-end via [`ExecutionPlan::execute`] on a
 /// multi-threaded Tokio runtime inside [`WorkerAllocScope`], asserting that
-/// spawned worker threads entered the instrumented prepared-tile hot loops
-/// (`observed_spans > 0`) with zero heap allocations (`observed_allocs == 0`).
+/// spawned worker threads entered the instrumented worker hot loops
+/// (`observed_spans > 0`) with zero heap allocations (`observed_allocs == 0`)
+/// and 6 distinct concrete operator types.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fused_operator_contract_worker_scoped_zero_alloc_hot_loop() {
     let _iso = ZERO_ALLOC_ISOLATION.write().await;
     let fixture = ContractFixture::build().await;
 
     let mut tested_ops = 0_usize;
-    for contract in FUSED_OPERATOR_CONTRACTS
-        .iter()
-        .filter(|c| c.exercises_prepared_tile_hot_loop)
-    {
+    let mut exercised_types: HashSet<TypeId> = HashSet::new();
+    for contract in FUSED_OPERATOR_CONTRACTS {
         let exec = fixture.plan_fused_operator(contract).await;
+        exercised_types.insert(exec.as_ref().type_id());
 
         let controlled = Arc::new(controlled_store_for(
             Arc::clone(&fixture.raw_store),
@@ -731,12 +826,12 @@ async fn fused_operator_contract_worker_scoped_zero_alloc_hot_loop() {
         );
         assert!(
             observed_spans > 0,
-            "{}: expected spawned workers to execute prepared-tile hot loops (observed_spans=0)",
+            "{}: expected spawned workers to execute steady hot loops (observed_spans=0)",
             contract.name
         );
         assert_eq!(
             observed_allocs, 0,
-            "{}: steady-state prepared-tile hot loops across spawned workers must perform 0 heap allocations (observed_spans={observed_spans}, observed_allocs={observed_allocs})",
+            "{}: steady-state worker hot loops across spawned workers must perform 0 heap allocations (observed_spans={observed_spans}, observed_allocs={observed_allocs})",
             contract.name
         );
 
@@ -746,8 +841,13 @@ async fn fused_operator_contract_worker_scoped_zero_alloc_hot_loop() {
     }
 
     assert_eq!(
-        tested_ops, 4,
-        "expected FusedScalarAggregateExec, FusedDistinctRidersExec, VortexTopKScanExec, and FusedUnorderedLimitExec to run worker-scoped zero-alloc hot-loop proof"
+        tested_ops, 6,
+        "expected all 6 fused operators to run worker-scoped zero-alloc hot-loop proof"
+    );
+    assert_eq!(
+        exercised_types.len(),
+        6,
+        "expected 6 distinct concrete fused operator TypeIds"
     );
 }
 
@@ -772,48 +872,43 @@ fn plan_publishes_metric(plan: &dyn ExecutionPlan, metric_name: &str) -> bool {
 /// filtered/ordered Top-K, and unordered grouped `LIMIT`, folds each executed
 /// physical plan into [`QueryProfile`], and enforces exact fixture-derived
 /// substrate work, producer-presence, and memory budgets.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fused_operator_contract_work_budgets() {
-    use std::ops::RangeInclusive;
+/// Expected substrate work and memory budget for one fused operator query case.
+struct WorkBudgetCase {
+    /// Human-readable contract case identifier.
+    name: &'static str,
+    /// SQL query exercised against [`ContractFixture`].
+    sql: &'static str,
+    /// Extractor verifying the expected fused physical operator was selected.
+    expect_op: OperatorExtractor,
+    /// Expected total emitted output rows.
+    expected_out_rows: usize,
+    /// Expected `files_opened` range.
+    files_opened: std::ops::RangeInclusive<u64>,
+    /// Expected `scans_built` range.
+    scans_built: std::ops::RangeInclusive<u64>,
+    /// Expected `segments_scanned` range.
+    segments_scanned: std::ops::RangeInclusive<u64>,
+    /// Expected `bytes_read` range.
+    bytes_read: std::ops::RangeInclusive<u64>,
+    /// Expected `hashes_computed` range.
+    hashes_computed: std::ops::RangeInclusive<u64>,
+    /// Expected `dict_slices_materialized` range.
+    dict_slices: std::ops::RangeInclusive<u64>,
+    /// Whether `full_string_fallback_rows` must be published and equal `0`.
+    require_full_string_fallback_producer: bool,
+    /// Optional expected `topk_payload_rows_gathered` range.
+    topk_payload_rows: Option<std::ops::RangeInclusive<u64>>,
+    /// Upper bound on peak reserved memory bytes.
+    peak_reserved_ceiling: usize,
+}
 
-    struct WorkBudgetCase {
-        name: &'static str,
-        sql: &'static str,
-        expect_op: OperatorExtractor,
-        expected_out_rows: usize,
-        files_opened: RangeInclusive<u64>,
-        scans_built: RangeInclusive<u64>,
-        segments_scanned: RangeInclusive<u64>,
-        bytes_read: RangeInclusive<u64>,
-        hashes_computed: RangeInclusive<u64>,
-        dict_slices: RangeInclusive<u64>,
-        require_full_string_fallback_producer: bool,
-        topk_payload_rows: Option<RangeInclusive<u64>>,
-        peak_reserved_ceiling: usize,
-    }
-
-    let _iso = ZERO_ALLOC_ISOLATION.read().await;
-    let _work_diag = enable_work_diagnostics_for_test().await;
-    let fixture = ContractFixture::build().await;
-
-    let mut total_fixture_bytes = 0_u64;
-    for file_idx in 0..FIXTURE_FILES {
-        let meta = fixture
-            .raw_store
-            .head(&ObjectPath::from(format!("parts/part-{file_idx}.vortex")))
-            .await
-            .expect("head fixture vortex file");
-        total_fixture_bytes = total_fixture_bytes.saturating_add(meta.size);
-    }
-    assert!(
-        total_fixture_bytes > 0,
-        "fixture must have non-zero encoded byte size"
-    );
-
-    let total_rows = u64::try_from(FIXTURE_FILES * ROWS_PER_FILE).expect("fits u64");
-    let num_files = u64::try_from(FIXTURE_FILES).expect("fits u64");
-
-    let cases = [
+/// Builds grouped-aggregate and distinct [`WorkBudgetCase`] definitions.
+fn build_agg_and_distinct_budget_cases(
+    num_files: u64,
+    total_rows: u64,
+    total_fixture_bytes: u64,
+) -> Vec<WorkBudgetCase> {
+    vec![
         WorkBudgetCase {
             name: "fixed_key_agg",
             sql: "SELECT user_id, COUNT(*), SUM(val) FROM t GROUP BY user_id",
@@ -883,8 +978,6 @@ async fn fused_operator_contract_work_budgets() {
             scans_built: num_files..=num_files,
             segments_scanned: num_files..=num_files,
             bytes_read: total_fixture_bytes..=total_fixture_bytes,
-            // Direct composite ingest reuses adjacent identical CASE key runs and
-            // counts only actual hash evaluations (3,952 run heads << 8,192 rows).
             hashes_computed: 3_952..=3_952,
             dict_slices: 0..=num_files,
             require_full_string_fallback_producer: true,
@@ -900,14 +993,22 @@ async fn fused_operator_contract_work_budgets() {
             scans_built: num_files..=num_files,
             segments_scanned: num_files..=num_files,
             bytes_read: total_fixture_bytes..=total_fixture_bytes,
-            // 16 unique dict entries x 4 files (64) on zero-copy DictVarBinView
-            // + 1 primitive distinct-value hash/row (zero per-row string interning).
             hashes_computed: (total_rows + 64)..=(total_rows + 64),
             dict_slices: 0..=num_files,
             require_full_string_fallback_producer: true,
             topk_payload_rows: None,
             peak_reserved_ceiling: 28 * 1024 * 1024,
         },
+    ]
+}
+
+/// Builds global-distinct and scalar-aggregate [`WorkBudgetCase`] definitions.
+fn build_global_distinct_and_scalar_budget_cases(
+    num_files: u64,
+    total_rows: u64,
+    total_fixture_bytes: u64,
+) -> Vec<WorkBudgetCase> {
+    vec![
         WorkBudgetCase {
             name: "global_distinct_dict",
             sql: "SELECT COUNT(DISTINCT url) FROM t",
@@ -917,7 +1018,6 @@ async fn fused_operator_contract_work_budgets() {
             scans_built: num_files..=num_files,
             segments_scanned: num_files..=num_files,
             bytes_read: total_fixture_bytes..=total_fixture_bytes,
-            // Full-dict domain hashes only the 128 unique URLs per file (512 total << 8,192).
             hashes_computed: 512..=512,
             dict_slices: num_files..=num_files,
             require_full_string_fallback_producer: true,
@@ -961,7 +1061,6 @@ async fn fused_operator_contract_work_budgets() {
             expected_out_rows: 1,
             files_opened: 1..=num_files,
             scans_built: 1..=num_files,
-            // Only file 3 matches `event_time >= 1700006144`; files 0..2 are pruned.
             segments_scanned: 1..=1,
             bytes_read: 1..=total_fixture_bytes,
             hashes_computed: 0..=0,
@@ -970,16 +1069,22 @@ async fn fused_operator_contract_work_budgets() {
             topk_payload_rows: None,
             peak_reserved_ceiling: 512 * 1024,
         },
+    ]
+}
+
+/// Builds Top-K, unordered-limit, and two-pass [`WorkBudgetCase`] definitions.
+fn build_topk_and_limit_budget_cases(
+    num_files: u64,
+    total_fixture_bytes: u64,
+) -> Vec<WorkBudgetCase> {
+    vec![
         WorkBudgetCase {
             name: "filtered_topk",
             sql: "SELECT event_time, payload_a, payload_b FROM t WHERE event_time >= 1700004096 ORDER BY event_time ASC LIMIT 8",
             expect_op: find_operator::<VortexTopKScanExec>,
             expected_out_rows: 8,
-            // Phase 1 opens up to 4 files (only 2 survive filter) + Phase 2 gathers 1 winning file.
             files_opened: 3..=6,
             scans_built: 3..=6,
-            // Only files 2..3 match `event_time >= 1700004096`; if file 2 finishes
-            // first and tightens the shared Top-K bound, file 3 is also pruned.
             segments_scanned: 1..=2,
             bytes_read: 1..=(total_fixture_bytes * 2),
             hashes_computed: 0..=0,
@@ -993,8 +1098,6 @@ async fn fused_operator_contract_work_budgets() {
             sql: "SELECT event_time, payload_a, payload_b FROM t ORDER BY event_time ASC LIMIT 8",
             expect_op: find_operator::<VortexTopKScanExec>,
             expected_out_rows: 8,
-            // Phase 1 startup wave scans file 0 (pruning files 1..3); Phase 2
-            // reuses file 0 with zero redundant file opens (1 coalesced gather scan).
             files_opened: 1..=1,
             scans_built: 2..=2,
             segments_scanned: 1..=1,
@@ -1025,7 +1128,6 @@ async fn fused_operator_contract_work_budgets() {
             sql: "SELECT user_id, url, phrase, COUNT(*) AS c FROM t GROUP BY user_id, url, phrase ORDER BY c DESC LIMIT 8",
             expect_op: find_operator::<FusedTwoPassTopKExec>,
             expected_out_rows: 8,
-            // Two-pass scans all 4 files in Pass 1 (scalar-only) and all 4 files in Pass 2.
             files_opened: (num_files * 2)..=(num_files * 2),
             scans_built: (num_files * 2)..=(num_files * 2),
             segments_scanned: (num_files * 2)..=(num_files * 2),
@@ -1036,168 +1138,279 @@ async fn fused_operator_contract_work_budgets() {
             topk_payload_rows: None,
             peak_reserved_ceiling: 1024 * 1024,
         },
-    ];
+    ]
+}
+
+/// Asserts that observed substrate counters, diagnostics, and peak memory match `case`.
+fn assert_work_budget_snapshot(
+    case: &WorkBudgetCase,
+    snap: &crate::oracle::profile::SubstrateDiagnosticsSnapshot,
+    diag_counts: (u64, u64, u64),
+    peak_reserved: usize,
+) {
+    let (generic_decode_spans, full_string_fallback_rows, topk_payload_rows_gathered) = diag_counts;
+    assert!(
+        peak_reserved > 0 && peak_reserved <= case.peak_reserved_ceiling,
+        "{}: peak_reserved_bytes ({peak_reserved}) out of ceiling (1..={})",
+        case.name,
+        case.peak_reserved_ceiling
+    );
+    assert!(
+        case.files_opened.contains(&snap.files_opened),
+        "{}: files_opened={}",
+        case.name,
+        snap.files_opened
+    );
+    assert!(
+        case.scans_built.contains(&snap.scans_built),
+        "{}: scans_built={}",
+        case.name,
+        snap.scans_built
+    );
+    assert!(
+        case.segments_scanned.contains(&snap.segments_scanned),
+        "{}: segments_scanned={}",
+        case.name,
+        snap.segments_scanned
+    );
+    assert!(
+        case.bytes_read.contains(&snap.bytes_read),
+        "{}: bytes_read={}",
+        case.name,
+        snap.bytes_read
+    );
+    assert!(
+        case.hashes_computed.contains(&snap.hashes_computed),
+        "{}: hashes_computed={}",
+        case.name,
+        snap.hashes_computed
+    );
+    assert!(
+        case.dict_slices.contains(&snap.dict_slices_materialized),
+        "{}: dict_slices={}",
+        case.name,
+        snap.dict_slices_materialized
+    );
+    assert_eq!(
+        generic_decode_spans, 0,
+        "{}: generic_decode_spans must be 0",
+        case.name
+    );
+    if case.require_full_string_fallback_producer {
+        assert_eq!(
+            full_string_fallback_rows, 0,
+            "{}: full_string_fallback_rows must be 0",
+            case.name
+        );
+    }
+    if let Some(ref payload_range) = case.topk_payload_rows {
+        assert!(
+            payload_range.contains(&topk_payload_rows_gathered),
+            "{}: topk_payload_rows_gathered ({topk_payload_rows_gathered}) out of expected {:?}",
+            case.name,
+            payload_range
+        );
+    }
+}
+
+/// Executes one [`WorkBudgetCase`] and asserts its substrate metrics, diagnostic
+/// producer presence, zero generic decode spans, and peak memory ceiling.
+async fn verify_work_budget_case(fixture: &ContractFixture, case: &WorkBudgetCase) {
+    let plan = fixture
+        .plan_ctx
+        .sql(case.sql)
+        .await
+        .unwrap_or_else(|e| panic!("{}: sql failed: {e}", case.name))
+        .create_physical_plan()
+        .await
+        .unwrap_or_else(|e| panic!("{}: physical planning failed: {e}", case.name));
+    let fused = fuse_vortex_plans(plan);
+    assert!(
+        (case.expect_op)(&fused).is_some(),
+        "{}: fuse_vortex_plans did not produce expected operator for `{}`.\nPlan:\n{}",
+        case.name,
+        case.sql,
+        datafusion::physical_plan::displayable(fused.as_ref()).indent(true)
+    );
+
+    let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        GENEROUS_POOL_BYTES,
+    ))));
+    let ctx = ContractFixture::exec_context(
+        Arc::clone(&fixture.raw_store),
+        Arc::clone(&pool) as Arc<dyn MemoryPool>,
+    );
+    let batches = collect(Arc::clone(&fused), ctx.task_ctx())
+        .await
+        .unwrap_or_else(|e| panic!("{}: execution failed: {e}", case.name));
+    let out_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(
+        out_rows, case.expected_out_rows,
+        "{}: unexpected output row count",
+        case.name
+    );
+    assert!(
+        plan_publishes_metric(fused.as_ref(), GENERIC_DECODE_SPANS_METRIC),
+        "{}: operator must explicitly publish `{GENERIC_DECODE_SPANS_METRIC}` when work diagnostics are enabled",
+        case.name
+    );
+    if case.require_full_string_fallback_producer {
+        assert!(
+            plan_publishes_metric(fused.as_ref(), FULL_STRING_FALLBACK_ROWS_METRIC),
+            "{}: dictionary-encoded operator must explicitly publish `{FULL_STRING_FALLBACK_ROWS_METRIC}`",
+            case.name
+        );
+    }
+
+    let profile = QueryProfile::new();
+    profile.fold_root(fused.as_ref());
+    let snap = profile.substrate_snapshot();
+    let (generic_decode_spans, full_string_fallback_rows, topk_payload_rows_gathered, _) =
+        profile.work_diagnostic_counts();
+    drop(profile);
+    drop(fused);
+    drop(batches);
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "{}: post_drain_reserved_bytes must settle to 0",
+        case.name
+    );
+    assert_work_budget_snapshot(
+        case,
+        &snap,
+        (
+            generic_decode_spans,
+            full_string_fallback_rows,
+            topk_payload_rows_gathered,
+        ),
+        pool.peak_reserved(),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_operator_contract_work_budgets() {
+    let _iso = ZERO_ALLOC_ISOLATION.read().await;
+    let _work_diag = enable_work_diagnostics_for_test().await;
+    let fixture = ContractFixture::build().await;
+
+    let mut total_fixture_bytes = 0_u64;
+    for file_idx in 0..FIXTURE_FILES {
+        let meta = fixture
+            .raw_store
+            .head(&ObjectPath::from(format!("parts/part-{file_idx}.vortex")))
+            .await
+            .expect("head fixture vortex file");
+        total_fixture_bytes = total_fixture_bytes.saturating_add(meta.size);
+    }
+    assert!(
+        total_fixture_bytes > 0,
+        "fixture must have non-zero encoded byte size"
+    );
+
+    let total_rows = u64::try_from(FIXTURE_FILES * ROWS_PER_FILE).expect("fits u64");
+    let num_files = u64::try_from(FIXTURE_FILES).expect("fits u64");
+    let mut cases = build_agg_and_distinct_budget_cases(num_files, total_rows, total_fixture_bytes);
+    cases.extend(build_global_distinct_and_scalar_budget_cases(
+        num_files,
+        total_rows,
+        total_fixture_bytes,
+    ));
+    cases.extend(build_topk_and_limit_budget_cases(
+        num_files,
+        total_fixture_bytes,
+    ));
 
     for case in &cases {
-        let plan = fixture
-            .plan_ctx
-            .sql(case.sql)
-            .await
-            .unwrap_or_else(|e| panic!("{}: sql failed: {e}", case.name))
-            .create_physical_plan()
-            .await
-            .unwrap_or_else(|e| panic!("{}: physical planning failed: {e}", case.name));
-        let fused = fuse_vortex_plans(plan);
-        assert!(
-            (case.expect_op)(&fused).is_some(),
-            "{}: fuse_vortex_plans did not produce expected operator for `{}`.\nPlan:\n{}",
-            case.name,
-            case.sql,
-            datafusion::physical_plan::displayable(fused.as_ref()).indent(true)
-        );
-
-        let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-            GENEROUS_POOL_BYTES,
-        ))));
-        let ctx = ContractFixture::exec_context(
-            Arc::clone(&fixture.raw_store),
-            Arc::clone(&pool) as Arc<dyn MemoryPool>,
-        );
-
-        let batches = collect(Arc::clone(&fused), ctx.task_ctx())
-            .await
-            .unwrap_or_else(|e| panic!("{}: execution failed: {e}", case.name));
-        let out_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(
-            out_rows, case.expected_out_rows,
-            "{}: unexpected output row count",
-            case.name
-        );
-
-        assert!(
-            plan_publishes_metric(fused.as_ref(), GENERIC_DECODE_SPANS_METRIC),
-            "{}: operator must explicitly publish `{GENERIC_DECODE_SPANS_METRIC}` when work diagnostics are enabled",
-            case.name
-        );
-        if case.require_full_string_fallback_producer {
-            assert!(
-                plan_publishes_metric(fused.as_ref(), FULL_STRING_FALLBACK_ROWS_METRIC),
-                "{}: dictionary-encoded operator must explicitly publish `{FULL_STRING_FALLBACK_ROWS_METRIC}`",
-                case.name
-            );
-        }
-
-        let profile = QueryProfile::new();
-        profile.fold_root(fused.as_ref());
-        let snap = profile.substrate_snapshot();
-        let (
-            generic_decode_spans,
-            full_string_fallback_rows,
-            topk_payload_rows_gathered,
-            _code_rows,
-        ) = profile.work_diagnostic_counts();
-        drop(profile);
-        drop(fused);
-
-        drop(batches);
-        assert_eq!(
-            pool.reserved(),
-            0,
-            "{}: post_drain_reserved_bytes must settle to 0, got {}",
-            case.name,
-            pool.reserved()
-        );
-        let peak_reserved = pool.peak_reserved();
-
-        eprintln!(
-            "work_budget[{}]: out_rows={} files_opened={} scans_built={} segments_scanned={} bytes_read={} hashes_computed={} dict_slices={} generic_decode_spans={} full_string_fallback_rows={} topk_payload_rows_gathered={} peak_reserved={} ingest_ns={} merge_ns={} scan_schedule_ns={} decode_ns={}",
-            case.name,
-            out_rows,
-            snap.files_opened,
-            snap.scans_built,
-            snap.segments_scanned,
-            snap.bytes_read,
-            snap.hashes_computed,
-            snap.dict_slices_materialized,
-            generic_decode_spans,
-            full_string_fallback_rows,
-            topk_payload_rows_gathered,
-            peak_reserved,
-            snap.ingest_ns,
-            snap.merge_ns,
-            snap.scan_schedule_ns,
-            snap.decode_ns,
-        );
-
-        assert!(
-            peak_reserved > 0 && peak_reserved <= case.peak_reserved_ceiling,
-            "{}: peak_reserved_bytes ({peak_reserved}) out of ceiling (1..={})",
-            case.name,
-            case.peak_reserved_ceiling
-        );
-        assert!(
-            case.files_opened.contains(&snap.files_opened),
-            "{}: files_opened ({}) out of expected {:?}",
-            case.name,
-            snap.files_opened,
-            case.files_opened
-        );
-        assert!(
-            case.scans_built.contains(&snap.scans_built),
-            "{}: scans_built ({}) out of expected {:?}",
-            case.name,
-            snap.scans_built,
-            case.scans_built
-        );
-        assert!(
-            case.segments_scanned.contains(&snap.segments_scanned),
-            "{}: segments_scanned ({}) out of expected {:?}",
-            case.name,
-            snap.segments_scanned,
-            case.segments_scanned
-        );
-        assert!(
-            case.bytes_read.contains(&snap.bytes_read),
-            "{}: bytes_read ({}) out of expected {:?}",
-            case.name,
-            snap.bytes_read,
-            case.bytes_read
-        );
-        assert!(
-            case.hashes_computed.contains(&snap.hashes_computed),
-            "{}: hashes_computed ({}) out of expected {:?}",
-            case.name,
-            snap.hashes_computed,
-            case.hashes_computed
-        );
-        assert!(
-            case.dict_slices.contains(&snap.dict_slices_materialized),
-            "{}: dict_slices_materialized ({}) out of expected {:?}",
-            case.name,
-            snap.dict_slices_materialized,
-            case.dict_slices
-        );
-        assert_eq!(
-            generic_decode_spans, 0,
-            "{}: generic_decode_spans must be 0",
-            case.name
-        );
-        if case.require_full_string_fallback_producer {
-            assert_eq!(
-                full_string_fallback_rows, 0,
-                "{}: full_string_fallback_rows must be 0 on dictionary-encoded query",
-                case.name
-            );
-        }
-        if let Some(ref payload_range) = case.topk_payload_rows {
-            assert!(
-                payload_range.contains(&topk_payload_rows_gathered),
-                "{}: topk_payload_rows_gathered ({topk_payload_rows_gathered}) out of expected {:?}",
-                case.name,
-                payload_range
-            );
-        }
+        verify_work_budget_case(&fixture, case).await;
     }
+}
+
+/// Builds a split-partition planning [`SessionContext`] (`4x` more target
+/// partitions than files) wired to a shared [`crate::storage::DecodedOnPairCache`].
+fn build_split_cached_plan_ctx(raw_store: &Arc<dyn ObjectStore>) -> SessionContext {
+    let base_session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let shared_cache = Arc::new(crate::storage::DecodedOnPairCache::new(
+        64 * 1024 * 1024,
+        None,
+    ));
+    let cached_session =
+        crate::oracle::vortex_scan::with_session_decoded_onpair_cache(base_session, shared_cache);
+    let split_rt = RuntimeEnvBuilder::new()
+        .build_arc()
+        .expect("build split planning RuntimeEnv");
+    split_rt.register_object_store(
+        &Url::parse(CONTRACT_STORE_URL).expect("parse store url"),
+        Arc::clone(raw_store),
+    );
+    let split_ctx = SessionContext::new_with_config_rt(
+        SessionConfig::new().with_target_partitions(FIXTURE_FILES * 4),
+        split_rt,
+    );
+    let table = Arc::new(
+        ListingTable::try_new(
+            ListingTableConfig::new(
+                ListingTableUrl::parse(CONTRACT_TABLE_URL).expect("parse table url"),
+            )
+            .with_listing_options(
+                ListingOptions::new(Arc::new(VortexFormat::new(cached_session)))
+                    .with_file_extension(".vortex"),
+            )
+            .with_schema(contract_fixture_schema()),
+        )
+        .expect("create split ListingTable"),
+    );
+    split_ctx
+        .register_table("t", table)
+        .expect("register split table");
+    split_ctx
+}
+
+/// Executes `SELECT COUNT(DISTINCT url) FROM t` against `split_ctx` and returns
+/// `(distinct_count, substrate_snapshot)` after asserting zero memory leak.
+async fn run_split_distinct_once(
+    split_ctx: &SessionContext,
+    raw_store: &Arc<dyn ObjectStore>,
+    run_label: &'static str,
+) -> (i64, crate::oracle::profile::SubstrateDiagnosticsSnapshot) {
+    let plan = split_ctx
+        .sql("SELECT COUNT(DISTINCT url) FROM t")
+        .await
+        .unwrap_or_else(|e| panic!("{run_label}: sql failed: {e}"))
+        .create_physical_plan()
+        .await
+        .unwrap_or_else(|e| panic!("{run_label}: plan failed: {e}"));
+    let fused = fuse_vortex_plans(plan);
+    assert!(
+        find_operator::<FusedDistinctRidersExec>(&fused).is_some(),
+        "{run_label}: expected FusedDistinctRidersExec"
+    );
+
+    let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        GENEROUS_POOL_BYTES,
+    ))));
+    let exec_ctx = ContractFixture::exec_context(
+        Arc::clone(raw_store),
+        Arc::clone(&pool) as Arc<dyn MemoryPool>,
+    );
+    let batches = collect(Arc::clone(&fused), exec_ctx.task_ctx())
+        .await
+        .unwrap_or_else(|e| panic!("{run_label}: execute failed: {e}"));
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("COUNT(DISTINCT) Int64")
+        .value(0);
+    let profile = QueryProfile::new();
+    profile.fold_root(fused.as_ref());
+    let snap = profile.substrate_snapshot();
+    drop(profile);
+    drop(fused);
+    drop(batches);
+    assert_eq!(pool.reserved(), 0, "{run_label}: reservation leak");
+    (count, snap)
 }
 
 /// Pins fused operator plan selection for the primary high-impact ClickBench
@@ -1214,7 +1427,6 @@ async fn fused_operator_plan_pinning_and_split_file_warm_reuse() {
     let _diag_guard = enable_work_diagnostics_for_test().await;
     let fixture = ContractFixture::build().await;
 
-    // 1. Plan-pinning assertions for the three key fused operator families.
     let plan_cases: [(&str, &str, PlanFinder); 5] = [
         (
             "two_pass_with_scalar_rider",
@@ -1260,102 +1472,9 @@ async fn fused_operator_plan_pinning_and_split_file_warm_reuse() {
         );
     }
 
-    // 2. Split-file `FileRange` coalescing + warm-run `hashes_computed == 0`.
-    let base_session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-    let shared_cache = Arc::new(crate::storage::DecodedOnPairCache::new(
-        64 * 1024 * 1024,
-        None,
-    ));
-    let cached_session = crate::oracle::vortex_scan::with_session_decoded_onpair_cache(
-        base_session,
-        Arc::clone(&shared_cache),
-    );
-
-    let split_rt = RuntimeEnvBuilder::new()
-        .build_arc()
-        .expect("build split planning RuntimeEnv");
-    split_rt.register_object_store(
-        &Url::parse(CONTRACT_STORE_URL).expect("parse store url"),
-        Arc::clone(&fixture.raw_store),
-    );
-    // Request 4x more partitions than files so ListingTable splits files into
-    // byte-range FileRanges; FusedDistinctRidersExec must coalesce them back to
-    // whole-file scans.
-    let split_ctx = SessionContext::new_with_config_rt(
-        SessionConfig::new().with_target_partitions(FIXTURE_FILES * 4),
-        split_rt,
-    );
-    let schema: SchemaRef = Arc::new(Schema::new(vec![
-        Field::new("user_id", DataType::Int64, false),
-        Field::new("event_time", DataType::Int64, false),
-        Field::new("val", DataType::Int64, false),
-        Field::new("grp", DataType::Utf8, false),
-        Field::new("url", DataType::Utf8, false),
-        Field::new("phrase", DataType::Utf8, false),
-        Field::new("payload_a", DataType::Utf8, false),
-        Field::new("payload_b", DataType::Utf8, false),
-    ]));
-    let table = Arc::new(
-        ListingTable::try_new(
-            ListingTableConfig::new(
-                ListingTableUrl::parse(CONTRACT_TABLE_URL).expect("parse table url"),
-            )
-            .with_listing_options(
-                ListingOptions::new(Arc::new(VortexFormat::new(cached_session)))
-                    .with_file_extension(".vortex"),
-            )
-            .with_schema(schema),
-        )
-        .expect("create split ListingTable"),
-    );
-    split_ctx
-        .register_table("t", table)
-        .expect("register split table");
-
-    let run_once = |run_label: &'static str| {
-        let split_ctx = split_ctx.clone();
-        let raw_store = Arc::clone(&fixture.raw_store);
-        async move {
-            let plan = split_ctx
-                .sql("SELECT COUNT(DISTINCT url) FROM t")
-                .await
-                .unwrap_or_else(|e| panic!("{run_label}: sql failed: {e}"))
-                .create_physical_plan()
-                .await
-                .unwrap_or_else(|e| panic!("{run_label}: plan failed: {e}"));
-            let fused = fuse_vortex_plans(plan);
-            assert!(
-                find_operator::<FusedDistinctRidersExec>(&fused).is_some(),
-                "{run_label}: expected FusedDistinctRidersExec"
-            );
-
-            let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-                GENEROUS_POOL_BYTES,
-            ))));
-            let exec_ctx =
-                ContractFixture::exec_context(raw_store, Arc::clone(&pool) as Arc<dyn MemoryPool>);
-            let batches = collect(Arc::clone(&fused), exec_ctx.task_ctx())
-                .await
-                .unwrap_or_else(|e| panic!("{run_label}: execute failed: {e}"));
-            let count = batches[0]
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("COUNT(DISTINCT) Int64")
-                .value(0);
-            let profile = QueryProfile::new();
-            profile.fold_root(fused.as_ref());
-            let snap = profile.substrate_snapshot();
-            drop(profile);
-            drop(fused);
-            drop(batches);
-            assert_eq!(pool.reserved(), 0, "{run_label}: reservation leak");
-            (count, snap)
-        }
-    };
-
-    let (cold_count, cold_snap) = run_once("cold_split_distinct").await;
+    let split_ctx = build_split_cached_plan_ctx(&fixture.raw_store);
+    let (cold_count, cold_snap) =
+        run_split_distinct_once(&split_ctx, &fixture.raw_store, "cold_split_distinct").await;
     assert_eq!(cold_count, 128);
     assert_eq!(
         cold_snap.files_opened, FIXTURE_FILES as u64,
@@ -1375,23 +1494,13 @@ async fn fused_operator_plan_pinning_and_split_file_warm_reuse() {
     );
 }
 
-/// End-to-end SQL contract proof for skewed heavy-group `COUNT(DISTINCT)`
-/// queries on [`FusedDistinctRidersExec`]: writes a multi-file Vortex fixture
-/// where 80% of 100,000 rows belong to a single heavy group (exceeding the
-/// 65,536-pair heavy-partition threshold) alongside 32 small groups, verifies
-/// `FusedDistinctRidersExec` selection, exact SQL parity against ordinary
-/// DataFusion execution, and zero post-drain memory reservation.
-#[tokio::test]
-async fn fused_distinct_skew_heavy_group_sql_contract() {
-    let _iso = ZERO_ALLOC_ISOLATION.read().await;
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-    let raw_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let schema: SchemaRef = Arc::new(Schema::new(vec![
-        Field::new("grp", DataType::Utf8, false),
-        Field::new("user_id", DataType::Int64, false),
-    ]));
-
+/// Writes a 4-file, 100,000-row skewed Vortex fixture (80% heavy group + 32
+/// small groups) into `raw_store`.
+async fn write_skew_distinct_fixture(
+    session: &vortex::session::VortexSession,
+    raw_store: &Arc<dyn ObjectStore>,
+    schema: &SchemaRef,
+) {
     let files = 4usize;
     let rows_per_file = 25_000usize;
     for file_idx in 0..files {
@@ -1408,7 +1517,7 @@ async fn fused_distinct_skew_heavy_group_sql_contract() {
             }
         }
         let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
+            Arc::clone(schema),
             vec![
                 Arc::new(StringArray::from(grps)) as ArrayRef,
                 Arc::new(Int64Array::from(user_ids)) as ArrayRef,
@@ -1420,7 +1529,7 @@ async fn fused_distinct_skew_heavy_group_sql_contract() {
             .from_arrow_record_batch(batch.clone(), &batch.schema())
             .expect("convert skew batch to Vortex");
         let path = ObjectPath::from(format!("parts/skew-{file_idx}.vortex"));
-        let mut writer = ObjectStoreWrite::new(Arc::clone(&raw_store), &path)
+        let mut writer = ObjectStoreWrite::new(Arc::clone(raw_store), &path)
             .await
             .expect("open skew writer");
         session
@@ -1432,6 +1541,51 @@ async fn fused_distinct_skew_heavy_group_sql_contract() {
             .await
             .expect("shutdown skew writer");
     }
+}
+
+/// Extracts `(grp, distinct_count, row_count)` tuples from output batches.
+fn extract_skew_distinct_rows(batches: &[RecordBatch]) -> Vec<(String, i64, i64)> {
+    let mut out = Vec::new();
+    for b in batches {
+        let grps = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("grp StringArray");
+        let d = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("d Int64Array");
+        let c = b
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("c Int64Array");
+        for i in 0..b.num_rows() {
+            out.push((grps.value(i).to_string(), d.value(i), c.value(i)));
+        }
+    }
+    out
+}
+
+/// End-to-end SQL contract proof for skewed heavy-group `COUNT(DISTINCT)`
+/// queries on [`FusedDistinctRidersExec`]: writes a multi-file Vortex fixture
+/// where 80% of 100,000 rows belong to a single heavy group (exceeding the
+/// 65,536-pair heavy-partition threshold) alongside 32 small groups, verifies
+/// `FusedDistinctRidersExec` selection, exact SQL parity against ordinary
+/// DataFusion execution, and zero post-drain memory reservation.
+#[tokio::test]
+async fn fused_distinct_skew_heavy_group_sql_contract() {
+    let _iso = ZERO_ALLOC_ISOLATION.read().await;
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let raw_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("grp", DataType::Utf8, false),
+        Field::new("user_id", DataType::Int64, false),
+    ]));
+    write_skew_distinct_fixture(&session, &raw_store, &schema).await;
 
     let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
         256 * 1024 * 1024,
@@ -1476,33 +1630,8 @@ async fn fused_distinct_skew_heavy_group_sql_contract() {
         .await
         .expect("fused exec");
 
-    let extract_rows = |batches: &[RecordBatch]| -> Vec<(String, i64, i64)> {
-        let mut out = Vec::new();
-        for b in batches {
-            let grps = b
-                .column(0)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("grp StringArray");
-            let d = b
-                .column(1)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("d Int64Array");
-            let c = b
-                .column(2)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("c Int64Array");
-            for i in 0..b.num_rows() {
-                out.push((grps.value(i).to_string(), d.value(i), c.value(i)));
-            }
-        }
-        out
-    };
-
-    let expected = extract_rows(&baseline_batches);
-    let actual = extract_rows(&fused_batches);
+    let expected = extract_skew_distinct_rows(&baseline_batches);
+    let actual = extract_skew_distinct_rows(&fused_batches);
     assert_eq!(
         actual, expected,
         "skewed FusedDistinctRidersExec parity mismatch"
@@ -1515,4 +1644,546 @@ async fn fused_distinct_skew_heavy_group_sql_contract() {
     drop(baseline_batches);
     drop(fused_plan);
     assert_eq!(pool.reserved(), 0, "skew test reservation leak");
+}
+
+/// Sums all `Count` metric values named `metric_name` published by `plan` and
+/// its descendants.
+fn metric_counter_sum(plan: &dyn ExecutionPlan, metric_name: &str) -> usize {
+    let mut total = 0_usize;
+    if let Some(metrics) = plan.metrics() {
+        for metric in metrics.iter() {
+            if metric.value().name() == metric_name {
+                total = total.saturating_add(metric.value().as_usize());
+            }
+        }
+    }
+    for child in plan.children() {
+        total = total.saturating_add(metric_counter_sum(child.as_ref(), metric_name));
+    }
+    total
+}
+
+/// Formats every row in `batches` as a deterministic `|`-delimited string,
+/// preserving exact delivered row ordering.
+fn format_rows_in_order(batches: &[RecordBatch]) -> Vec<String> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        for row_idx in 0..batch.num_rows() {
+            let mut line = String::new();
+            for col_idx in 0..batch.num_columns() {
+                if col_idx > 0 {
+                    line.push('|');
+                }
+                let val =
+                    arrow::util::display::array_value_to_string(batch.column(col_idx), row_idx)
+                        .expect("format cell");
+                line.push_str(&val);
+            }
+            rows.push(line);
+        }
+    }
+    rows
+}
+
+/// Formats every row in `batches` as a deterministic `|`-delimited string and
+/// sorts the resulting rows lexicographically for order-independent comparison.
+fn format_rows_sorted(batches: &[RecordBatch]) -> Vec<String> {
+    let mut rows = format_rows_in_order(batches);
+    rows.sort();
+    rows
+}
+
+/// Computes the unfused DataFusion reference row set for `contract`,
+/// preserving delivered ordering for ordered scans (`VortexTopKScanExec`).
+async fn compute_reference_rows(
+    fixture: &ContractFixture,
+    contract: &FusedOperatorContract,
+) -> Vec<String> {
+    let ref_sql = match contract.name {
+        "FusedUnorderedLimitExec" => {
+            "SELECT user_id, phrase, COUNT(*) FROM t GROUP BY user_id, phrase"
+        }
+        "FusedTwoPassTopKExec" => {
+            "SELECT user_id, url, phrase, COUNT(*) AS c FROM t GROUP BY user_id, url, phrase"
+        }
+        _ => contract.sql,
+    };
+    let ref_plan = fixture
+        .plan_ctx
+        .sql(ref_sql)
+        .await
+        .unwrap_or_else(|e| panic!("{}: reference sql failed: {e}", contract.name))
+        .create_physical_plan()
+        .await
+        .unwrap_or_else(|e| panic!("{}: reference physical plan failed: {e}", contract.name));
+    let ref_batches = collect(ref_plan, fixture.plan_ctx.task_ctx())
+        .await
+        .unwrap_or_else(|e| panic!("{}: reference execution failed: {e}", contract.name));
+    if contract.name == "VortexTopKScanExec" {
+        format_rows_in_order(&ref_batches)
+    } else {
+        format_rows_sorted(&ref_batches)
+    }
+}
+
+/// Verifies `actual_batches` against `reference_rows`:
+/// - preserves exact delivered ordering for ordered scans (`VortexTopKScanExec`),
+/// - consumes each grouped reference row once via [`HashSet::remove`] for
+///   `FusedUnorderedLimitExec` and `FusedTwoPassTopKExec`,
+/// - compares delivered `FusedTwoPassTopKExec` counts directly against the
+///   descending reference prefix while allowing legitimate ties, and
+/// - asserts exact set equality for deterministic unordered operators.
+fn assert_contract_rows_match(
+    contract: &FusedOperatorContract,
+    actual_batches: &[RecordBatch],
+    reference_rows: &[String],
+    phase: &str,
+) {
+    if contract.name == "VortexTopKScanExec" {
+        let actual_rows = format_rows_in_order(actual_batches);
+        assert_eq!(
+            actual_rows, reference_rows,
+            "{} ({phase}): ordered scan delivered order/content mismatch",
+            contract.name
+        );
+    } else if contract.name == "FusedUnorderedLimitExec" {
+        let actual_rows = format_rows_in_order(actual_batches);
+        assert_eq!(
+            actual_rows.len(),
+            2,
+            "{} ({phase}): unordered LIMIT 2 must return exactly 2 groups",
+            contract.name
+        );
+        let mut remaining_ref: HashSet<&str> = reference_rows.iter().map(String::as_str).collect();
+        for row in &actual_rows {
+            assert!(
+                remaining_ref.remove(row.as_str()),
+                "{} ({phase}): unordered LIMIT row `{row}` missing or duplicated in reference groups",
+                contract.name
+            );
+        }
+    } else if contract.name == "FusedTwoPassTopKExec" {
+        let actual_rows = format_rows_in_order(actual_batches);
+        assert_eq!(
+            actual_rows.len(),
+            8,
+            "{} ({phase}): Top-K LIMIT 8 must return exactly 8 groups",
+            contract.name
+        );
+        let mut remaining_ref: HashSet<&str> = reference_rows.iter().map(String::as_str).collect();
+        let mut actual_counts: Vec<i64> = Vec::with_capacity(actual_rows.len());
+        for row in &actual_rows {
+            assert!(
+                remaining_ref.remove(row.as_str()),
+                "{} ({phase}): Top-K row `{row}` missing or duplicated in reference groups",
+                contract.name
+            );
+            let cnt: i64 = row
+                .rsplit('|')
+                .next()
+                .expect("count column")
+                .parse()
+                .expect("parse count");
+            actual_counts.push(cnt);
+        }
+        let mut ref_counts: Vec<i64> = reference_rows
+            .iter()
+            .map(|r| r.rsplit('|').next().expect("count").parse().expect("parse"))
+            .collect();
+        ref_counts.sort_unstable_by(|a, b| b.cmp(a));
+        ref_counts.truncate(8);
+        assert_eq!(
+            actual_counts, ref_counts,
+            "{} ({phase}): delivered Top-8 counts must match descending reference prefix",
+            contract.name
+        );
+    } else {
+        let actual_rows = format_rows_sorted(actual_batches);
+        assert_eq!(
+            actual_rows, reference_rows,
+            "{} ({phase}): output mismatch against DataFusion reference",
+            contract.name
+        );
+    }
+}
+
+/// Runs active-stream-drop cancellation without parent cancellation while
+/// proving simultaneous live workers and claims at the barrier and zero
+/// lifecycle/pool settlement on stream drop.
+async fn verify_cancel_at_barrier(fixture: &ContractFixture, contract: &FusedOperatorContract) {
+    let exec = fixture.plan_fused_operator(contract).await;
+    let lifecycle = ExecutionLifecycleScope::enter().await;
+    let park_ready = Arc::new(Notify::new());
+    let (_release_tx, release_rx) = watch::channel(false);
+    let controlled = Arc::new(
+        controlled_store_for(Arc::clone(&fixture.raw_store), 2, contract)
+            .with_worker_observer(lifecycle.observer().clone())
+            .with_park_gate(2, Arc::clone(&park_ready), release_rx),
+    );
+    let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        GENEROUS_POOL_BYTES,
+    ))));
+    let ctx = ContractFixture::exec_context(
+        Arc::clone(&controlled) as Arc<dyn ObjectStore>,
+        Arc::clone(&pool) as Arc<dyn MemoryPool>,
+    );
+    let mut stream = exec.execute(0, ctx.task_ctx()).expect("execute cancel");
+    {
+        let notified = park_ready.notified();
+        tokio::pin!(notified);
+        let next_fut = stream.next();
+        tokio::pin!(next_fut);
+        tokio::select! {
+            biased;
+            res = tokio::time::timeout(Duration::from_secs(5), &mut notified) => {
+                res.unwrap_or_else(|_| panic!("{}: workers did not park", contract.name));
+            }
+            item = &mut next_fut => {
+                panic!("{}: stream resolved with closed gate: {item:?}", contract.name);
+            }
+        }
+    }
+    let obs = lifecycle.observer();
+    assert!(
+        obs.live_workers() >= 2 && obs.peak_workers() >= 2,
+        "{}: expected >= 2 simultaneous live workers at barrier (live={}, peak={})",
+        contract.name,
+        obs.live_workers(),
+        obs.peak_workers()
+    );
+    assert!(
+        obs.live_claims() >= 2 && obs.total_claims() >= 2,
+        "{}: expected >= 2 live scheduler claims at barrier (live={}, total={})",
+        contract.name,
+        obs.live_claims(),
+        obs.total_claims()
+    );
+    assert!(controlled.peak_active() >= 2 && pool.reserved() > 0);
+    drop(stream);
+    wait_for_zero_lifecycle_settlement(contract.name, "g4-cancel", &controlled, &pool, obs).await;
+}
+
+/// Runs live output-batch reservation retention and post-drop lifecycle
+/// settlement checks for one fused operator.
+async fn verify_output_retention(fixture: &ContractFixture, contract: &FusedOperatorContract) {
+    let exec_out = fixture.plan_fused_operator(contract).await;
+    let lifecycle = ExecutionLifecycleScope::enter().await;
+    let store_out = Arc::new(
+        controlled_store_for(Arc::clone(&fixture.raw_store), 2, contract)
+            .with_worker_observer(lifecycle.observer().clone()),
+    );
+    let pool_out = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        GENEROUS_POOL_BYTES,
+    ))));
+    let ctx_out = ContractFixture::exec_context(
+        Arc::clone(&store_out) as Arc<dyn ObjectStore>,
+        Arc::clone(&pool_out) as Arc<dyn MemoryPool>,
+    );
+    let mut out_stream = exec_out
+        .execute(0, ctx_out.task_ctx())
+        .expect("execute out");
+    let mut first_batch = None;
+    while let Some(item) = out_stream.next().await {
+        let batch = item.expect("output batch");
+        if batch.num_rows() > 0 {
+            first_batch = Some(batch);
+            break;
+        }
+    }
+    let batch = first_batch.expect("non-empty output batch");
+    assert!(pool_out.reserved() >= batch.get_array_memory_size());
+    while let Some(item) = out_stream.next().await {
+        item.expect("drain");
+    }
+    drop(out_stream);
+    drop(batch);
+    let obs = lifecycle.observer();
+    assert!(
+        obs.peak_workers() >= 2 && obs.total_claims() > 0,
+        "{}: output run must execute >= 2 simultaneous workers with positive claims (peak_workers={}, total_claims={})",
+        contract.name,
+        obs.peak_workers(),
+        obs.total_claims()
+    );
+    wait_for_zero_lifecycle_settlement(contract.name, "g4-output", &store_out, &pool_out, obs)
+        .await;
+}
+
+/// Sweeps stepped memory limits `0, P/8, P/4, P/2, 3P/4, P-1, P` against
+/// `exec`, asserting exact correctness on every tight-budget success,
+/// `ResourcesExhausted` on every refusal, `peak_reserved <= limit`, and zero
+/// worker/claim/pool settlement after each step.
+async fn verify_stepped_oom_sweep(
+    fixture: &ContractFixture,
+    contract: &FusedOperatorContract,
+    exec: &Arc<dyn ExecutionPlan>,
+    reference_rows: &[String],
+    peak: usize,
+) {
+    let mut budgets = vec![
+        0_usize,
+        peak / 8,
+        peak / 4,
+        peak / 2,
+        (peak.saturating_mul(3)) / 4,
+        peak.saturating_sub(1),
+        peak,
+    ];
+    budgets.sort_unstable();
+    budgets.dedup();
+    let mut observed_oom = 0_usize;
+    for limit in budgets {
+        let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+            limit,
+        ))));
+        let store = Arc::new(ControlledObjectStore::with_overlap_barrier(
+            Arc::clone(&fixture.raw_store),
+            0,
+        ));
+        let ctx = ContractFixture::exec_context(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            Arc::clone(&pool) as Arc<dyn MemoryPool>,
+        );
+        let lifecycle = ExecutionLifecycleScope::enter().await;
+        match collect(Arc::clone(exec), ctx.task_ctx()).await {
+            Ok(out) => {
+                assert!(limit > 0, "{}: limit=0 must fail with OOM", contract.name);
+                assert!(
+                    lifecycle.observer().total_claims() > 0
+                        && lifecycle.observer().total_workers() > 0,
+                    "{}: tight-budget success at limit={limit} must record claims and workers",
+                    contract.name
+                );
+                assert_contract_rows_match(
+                    contract,
+                    &out,
+                    reference_rows,
+                    &format!("limit={limit}"),
+                );
+                drop(out);
+            }
+            Err(err) => {
+                assert!(
+                    is_resources_exhausted(&err),
+                    "{}: limit={limit} must fail with ResourcesExhausted, got {err}",
+                    contract.name
+                );
+                observed_oom += 1;
+            }
+        }
+        assert!(
+            pool.peak_reserved() <= limit,
+            "{}: peak {} exceeded limit {limit}",
+            contract.name,
+            pool.peak_reserved()
+        );
+        wait_for_zero_lifecycle_settlement(
+            contract.name,
+            &format!("g4-oom-{limit}"),
+            &store,
+            &pool,
+            lifecycle.observer(),
+        )
+        .await;
+    }
+    assert!(
+        observed_oom >= 1,
+        "{}: expected >= 1 OOM refusal",
+        contract.name
+    );
+}
+
+/// Runs the full W2.5 (`S17`) lifecycle matrix for one registered operator and
+/// returns its concrete runtime [`TypeId`].
+async fn verify_one_operator_all_six_contract(
+    fixture: &ContractFixture,
+    contract: &FusedOperatorContract,
+) -> TypeId {
+    let reference_rows = compute_reference_rows(fixture, contract).await;
+    let exec = fixture.plan_fused_operator(contract).await;
+    let type_id = exec.as_ref().type_id();
+
+    let lifecycle = ExecutionLifecycleScope::enter().await;
+    let base_store = Arc::new(
+        controlled_store_for(Arc::clone(&fixture.raw_store), 2, contract)
+            .with_worker_observer(lifecycle.observer().clone()),
+    );
+    let base_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        GENEROUS_POOL_BYTES,
+    ))));
+    let base_ctx = ContractFixture::exec_context(
+        Arc::clone(&base_store) as Arc<dyn ObjectStore>,
+        Arc::clone(&base_pool) as Arc<dyn MemoryPool>,
+    );
+    let scope = WorkerAllocScope::enter().await;
+    let base_batches = collect(Arc::clone(&exec), base_ctx.task_ctx())
+        .await
+        .unwrap_or_else(|e| panic!("{}: baseline failed: {e}", contract.name));
+    let spans = scope.observed_spans();
+    let kernel_injections = scope.observed_kernel_injections();
+    let allocs = scope.observed_allocs();
+    drop(scope);
+
+    let obs = lifecycle.observer();
+    assert!(
+        spans > 0,
+        "{}: expected separately observed kernel activation (observed_spans > 0)",
+        contract.name
+    );
+    assert_eq!(
+        kernel_injections, 0,
+        "{}: baseline must not trigger kernel injection",
+        contract.name
+    );
+    assert_eq!(
+        allocs, 0,
+        "{}: expected 0 steady worker allocs",
+        contract.name
+    );
+    assert!(
+        obs.total_claims() > 0,
+        "{}: expected positive scheduler claims",
+        contract.name
+    );
+    assert!(
+        obs.peak_workers() >= 2 && obs.total_workers() >= 2,
+        "{}: expected >= 2 simultaneous live workers at barrier (peak={}, total={})",
+        contract.name,
+        obs.peak_workers(),
+        obs.total_workers()
+    );
+    assert!(
+        base_store.peak_active() >= 2,
+        "{}: expected store overlap >= 2",
+        contract.name
+    );
+    assert!(
+        metric_counter_sum(exec.as_ref(), "input_rows") > 0,
+        "{}: expected positive input_rows metric",
+        contract.name
+    );
+    assert!(
+        metric_counter_sum(exec.as_ref(), SEGMENTS_SCANNED_METRIC) > 0,
+        "{}: expected positive segments_scanned metric",
+        contract.name
+    );
+    assert_contract_rows_match(contract, &base_batches, &reference_rows, "baseline");
+    drop(base_batches);
+    wait_for_zero_lifecycle_settlement(contract.name, "g4-baseline", &base_store, &base_pool, obs)
+        .await;
+    drop(lifecycle);
+
+    let peak = base_pool.peak_reserved();
+    assert!(peak > 0, "{}: peak_reserved must be > 0", contract.name);
+    verify_stepped_oom_sweep(fixture, contract, &exec, &reference_rows, peak).await;
+    verify_cancel_at_barrier(fixture, contract).await;
+    verify_output_retention(fixture, contract).await;
+    type_id
+}
+
+/// Full six-operator `FusedOperatorContract` lifecycle and stepped OOM proof:
+/// verifies all 6 concrete operator types (planning, exact DataFusion
+/// correctness / valid unordered semantics, positive `input_rows` + worker
+/// spans, simultaneous live workers >= 2, positive scheduler claims, stepped
+/// OOM `0, P/8, P/4, P/2, 3P/4, P-1, P` with exact results on every
+/// tight-budget success, active-stream-drop cancellation without parent
+/// cancel, output reservation retention, and zero eligible worker-loop
+/// allocations).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn g4_fused_operator_contract_all_six_and_oom() {
+    let _iso = ZERO_ALLOC_ISOLATION.write().await;
+    let fixture = ContractFixture::build_interleaved().await;
+    assert_eq!(FUSED_OPERATOR_CONTRACTS.len(), 6);
+
+    let mut exercised_types = HashSet::new();
+    for contract in FUSED_OPERATOR_CONTRACTS {
+        let tid = verify_one_operator_all_six_contract(&fixture, contract).await;
+        exercised_types.insert(tid);
+    }
+    assert_eq!(
+        exercised_types.len(),
+        6,
+        "all 6 distinct concrete fused operator types must be exercised"
+    );
+}
+
+/// Negative control across all 6 fused operators: arms one injected heap
+/// allocation inside [`WorkerAllocScope`] and proves every one of the 6
+/// operators executes on real simultaneous workers with positive claims
+/// (`observed_spans > 0`, `peak_workers >= 2`, `total_claims > 0`) and reports
+/// `observed_allocs >= 1`, confirming the zero-alloc gate cannot pass
+/// vacuously.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn g4_worker_allocation_injection_all_six() {
+    let _iso = ZERO_ALLOC_ISOLATION.write().await;
+    let fixture = ContractFixture::build_interleaved().await;
+
+    let mut exercised_types = HashSet::new();
+    for contract in FUSED_OPERATOR_CONTRACTS {
+        let exec = fixture.plan_fused_operator(contract).await;
+        exercised_types.insert(exec.as_ref().type_id());
+
+        let lifecycle = ExecutionLifecycleScope::enter().await;
+        let store = Arc::new(
+            controlled_store_for(Arc::clone(&fixture.raw_store), 2, contract)
+                .with_worker_observer(lifecycle.observer().clone()),
+        );
+        let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+            GENEROUS_POOL_BYTES,
+        ))));
+        let ctx = ContractFixture::exec_context(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            Arc::clone(&pool) as Arc<dyn MemoryPool>,
+        );
+
+        let scope = WorkerAllocScope::enter().await;
+        scope.arm_injected_worker_allocations(1);
+        let batches = collect(Arc::clone(&exec), ctx.task_ctx())
+            .await
+            .unwrap_or_else(|e| panic!("{}: injection run failed: {e}", contract.name));
+        let spans = scope.observed_spans();
+        let setup_spans = scope.observed_setup_spans();
+        let kernel_injections = scope.observed_kernel_injections();
+        let allocs = scope.observed_allocs();
+        drop(scope);
+
+        let obs = lifecycle.observer();
+        assert!(
+            spans > 0,
+            "{}: negative control expected separately observed kernel activation (observed_spans > 0, setup_spans={setup_spans})",
+            contract.name
+        );
+        assert_eq!(
+            kernel_injections, 1,
+            "{}: negative control armed 1 kernel-only injection; expected observed_kernel_injections == 1, got {kernel_injections} (spans={spans}, setup_spans={setup_spans})",
+            contract.name
+        );
+        assert!(
+            allocs >= 1,
+            "{}: negative control injected 1 kernel worker allocation but observed_allocs == 0 (spans={spans}, setup_spans={setup_spans})",
+            contract.name
+        );
+        if contract.name == "FusedDistinctRidersExec" {
+            assert!(
+                setup_spans > 0,
+                "FusedDistinctRidersExec must record setup_spans separately from kernel spans"
+            );
+        }
+        assert!(
+            obs.peak_workers() >= 2 && obs.total_claims() > 0,
+            "{}: negative control expected >= 2 simultaneous workers and positive claims (peak_workers={}, total_claims={})",
+            contract.name,
+            obs.peak_workers(),
+            obs.total_claims()
+        );
+
+        drop(batches);
+        wait_for_zero_lifecycle_settlement(contract.name, "g4-alloc-inject", &store, &pool, obs)
+            .await;
+    }
+    assert_eq!(
+        exercised_types.len(),
+        6,
+        "negative control must exercise all 6 distinct concrete fused operator types"
+    );
 }

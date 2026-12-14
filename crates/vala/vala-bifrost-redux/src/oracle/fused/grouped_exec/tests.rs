@@ -334,29 +334,33 @@ async fn top_k_bound_limits_emitted_rows_in_single_and_preserves_all_in_partial(
     assert_eq!(partial_map, full_map);
 }
 
-/// Class C + D proof: exercises the production `>= 16_384`-group parallel
-/// radix merge path end-to-end (full emission + Top-K pre-materialization),
-/// radix merge OOM pre-admission refusal, and in-flight worker cancellation
-/// settling all sibling reservations to `0`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn high_cardinality_radix_merge_success_oom_and_cancellation() {
-    // 1. High-cardinality (>= 16_384 groups) parallel radix merge success + Top-K.
-    let (store, file_groups, schema, session) =
-        build_multi_file_vortex_fixture(2, 10_000, 20_000).await;
+/// Verifies high-cardinality (`>= 16_384` groups) full radix merge parity and
+/// Top-15 pre-materialized ordering against an independent oracle.
+///
+/// # Panics
+///
+/// Panics if query execution fails or any count, ordering, byte-size, or
+/// memory-pool settlement assertion fails.
+async fn verify_high_card_radix_full_and_top_k(
+    store: &Arc<dyn ObjectStore>,
+    file_groups: &[FileGroup],
+    schema: &SchemaRef,
+    session: &VortexSession,
+) {
     let url = ObjectStoreUrl::parse("memory://test").expect("url");
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
     let rt = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::clone(&pool))
         .build_arc()
         .expect("runtime");
-    rt.register_object_store(url.as_ref(), Arc::clone(&store));
+    rt.register_object_store(url.as_ref(), Arc::clone(store));
     let ctx =
         SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), rt);
 
     let full_exec = Arc::new(make_exec(
-        &schema,
-        file_groups.clone(),
-        &session,
+        schema,
+        file_groups.to_vec(),
+        session,
         AggregateOutputMode::Single,
         None,
     ));
@@ -386,9 +390,9 @@ async fn high_cardinality_radix_merge_success_oom_and_cancellation() {
         key_tie_break: Some((false, false)),
     };
     let top_exec = Arc::new(make_exec(
-        &schema,
-        file_groups.clone(),
-        &session,
+        schema,
+        file_groups.to_vec(),
+        session,
         AggregateOutputMode::Single,
         Some(top_k),
     ));
@@ -425,58 +429,104 @@ async fn high_cardinality_radix_merge_success_oom_and_cancellation() {
         .sum();
     assert_eq!(top_key_col.value_data().len(), expected_bytes);
     assert_eq!(pool.reserved(), 0);
+}
 
-    // 1b. Immediate per-partition Top-K pruning drops each completed radix
-    //     partition's full destination memory before moving to the next
-    //     partition, keeping peak reserved memory strictly below full-merge
-    //     retention while producing exact oracle winners.
-    let spec_topk = Arc::new(make_spec(
-        &schema,
-        file_groups.clone(),
-        &session,
-        AggregateOutputMode::Single,
-    ));
-    let source_field_topk = Arc::clone(&schema.fields()[0]);
-    let build_skewed_partial = |worker_id: usize, mem_pool: &Arc<dyn MemoryPool>| {
-        let mut vals: Vec<String> = Vec::with_capacity(20_500);
-        // 10 hot keys with distinct cross-worker counts (worker 0 + worker 1).
-        for hot in 0..10_usize {
-            let repeats = 20 + hot + worker_id;
-            for _ in 0..repeats {
-                vals.push(format!(
-                    "https://example.com/radix/topk/hot-winner-payload/{hot:06}/{}",
-                    "h".repeat(80)
-                ));
-            }
-        }
-        // 20,000 disjoint cold long-URL keys per worker (40,000 cold total).
-        let base = worker_id * 20_000;
-        for cold in base..base + 20_000 {
+/// Builds one worker partial containing 10 skewed hot keys and 20,000 disjoint
+/// cold long-URL keys with its memory admitted to `mem_pool`.
+///
+/// # Panics
+///
+/// Panics if Arrow consumption or memory reservation fails.
+fn build_skewed_radix_partial(
+    worker_id: usize,
+    source_field: &Arc<Field>,
+    mem_pool: &Arc<dyn MemoryPool>,
+) -> (DictGroupAccumulator, FusedReservation) {
+    let mut vals: Vec<String> = Vec::with_capacity(20_500);
+    // 10 hot keys with distinct cross-worker counts (worker 0 + worker 1).
+    for hot in 0..10_usize {
+        let repeats = 20 + hot + worker_id;
+        for _ in 0..repeats {
             vals.push(format!(
-                "https://example.com/radix/topk/cold-loser-payload/{cold:06}/{}",
-                "c".repeat(80)
+                "https://example.com/radix/topk/hot-winner-payload/{hot:06}/{}",
+                "h".repeat(80)
             ));
         }
-        let arr: arrow::array::ArrayRef = Arc::new(StringArray::from(vals));
-        let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
-        acc.consume_fallback_arrow(&arr, None, &source_field_topk, None, None)
-            .expect("consume skewed");
-        let mut res = FusedReservation::new("test-radix-skewed-src", mem_pool);
-        res.sync_exact(acc.allocated_bytes())
-            .expect("admit skewed src");
-        (acc, res)
-    };
+    }
+    // 20,000 disjoint cold long-URL keys per worker (40,000 cold total).
+    let base = worker_id * 20_000;
+    for cold in base..base + 20_000 {
+        vals.push(format!(
+            "https://example.com/radix/topk/cold-loser-payload/{cold:06}/{}",
+            "c".repeat(80)
+        ));
+    }
+    let arr: arrow::array::ArrayRef = Arc::new(StringArray::from(vals));
+    let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+    acc.consume_fallback_arrow(&arr, None, source_field, None, None)
+        .expect("consume skewed");
+    let mut res = FusedReservation::new("test-radix-skewed-src", mem_pool);
+    res.sync_exact(acc.allocated_bytes())
+        .expect("admit skewed src");
+    (acc, res)
+}
 
+/// Asserts that `topk_merged` contains the exact 10 skewed hot winners in
+/// descending count order.
+///
+/// # Panics
+///
+/// Panics if batch count, row count, column types, or any ranked winner fails
+/// parity.
+fn assert_skewed_top_k_winners(topk_merged: &[RecordBatch]) {
+    assert_eq!(topk_merged.len(), 1);
+    assert_eq!(topk_merged[0].num_rows(), 10);
+    let win_keys = topk_merged[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("win keys");
+    let win_cnts = topk_merged[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("win cnts");
+    for rank in 0..10_usize {
+        let expected_hot = 9 - rank;
+        let expected_key = format!(
+            "https://example.com/radix/topk/hot-winner-payload/{expected_hot:06}/{}",
+            "h".repeat(80)
+        );
+        let expected_cnt =
+            i64::try_from((20 + expected_hot) + (20 + expected_hot + 1)).expect("count fits i64");
+        assert_eq!(win_keys.value(rank), expected_key);
+        assert_eq!(win_cnts.value(rank), expected_cnt);
+    }
+}
+
+/// Verifies that immediate per-partition Top-K pruning drops each completed
+/// radix partition's full destination memory before moving to the next
+/// partition, keeping peak reserved memory strictly below full-merge retention
+/// while producing exact oracle winners.
+///
+/// # Panics
+///
+/// Panics if either radix merge fails, peak reservation is not strictly lower
+/// under Top-K pruning, or reservations fail to settle to 0.
+async fn verify_radix_per_partition_top_k_peak_memory(
+    spec_topk: &Arc<FusedDictGroupSpec>,
+    source_field_topk: &Arc<Field>,
+) {
     let full_peak_pool = Arc::new(crate::oracle::fused::test_support::PeakTrackingPool::new(
         Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024)),
     ));
     let full_pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&full_peak_pool) as Arc<dyn MemoryPool>;
-    let fp0 = build_skewed_partial(0, &full_pool_dyn);
-    let fp1 = build_skewed_partial(1, &full_pool_dyn);
+    let fp0 = build_skewed_radix_partial(0, source_field_topk, &full_pool_dyn);
+    let fp1 = build_skewed_radix_partial(1, source_field_topk, &full_pool_dyn);
     let full_merged = merge_partials_parallel_radix(
         vec![fp0, fp1],
         RadixMergeCtx {
-            spec: &spec_topk,
+            spec: spec_topk,
             target_partitions: 1,
             top_k: None,
             having_count_floor: None,
@@ -501,12 +551,12 @@ async fn high_cardinality_radix_merge_success_oom_and_cancellation() {
         Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024)),
     ));
     let topk_pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&topk_peak_pool) as Arc<dyn MemoryPool>;
-    let tp0 = build_skewed_partial(0, &topk_pool_dyn);
-    let tp1 = build_skewed_partial(1, &topk_pool_dyn);
+    let tp0 = build_skewed_radix_partial(0, source_field_topk, &topk_pool_dyn);
+    let tp1 = build_skewed_radix_partial(1, source_field_topk, &topk_pool_dyn);
     let topk_merged = merge_partials_parallel_radix(
         vec![tp0, tp1],
         RadixMergeCtx {
-            spec: &spec_topk,
+            spec: spec_topk,
             target_partitions: 1,
             top_k: Some(DictTopKSpec {
                 limit: 10,
@@ -530,54 +580,46 @@ async fn high_cardinality_radix_merge_success_oom_and_cancellation() {
         topk_peak < full_peak,
         "immediate per-partition Top-K drop must keep peak reservation ({topk_peak}) strictly below full merge peak ({full_peak})"
     );
-    // Verify exact ordered winners against independent oracle.
-    assert_eq!(topk_merged.len(), 1);
-    assert_eq!(topk_merged[0].num_rows(), 10);
-    let win_keys = topk_merged[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .expect("win keys");
-    let win_cnts = topk_merged[0]
-        .column(1)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("win cnts");
-    for rank in 0..10_usize {
-        let expected_hot = 9 - rank;
-        let expected_key = format!(
-            "https://example.com/radix/topk/hot-winner-payload/{expected_hot:06}/{}",
-            "h".repeat(80)
-        );
-        let expected_cnt =
-            i64::try_from((20 + expected_hot) + (20 + expected_hot + 1)).expect("count fits i64");
-        assert_eq!(win_keys.value(rank), expected_key);
-        assert_eq!(win_cnts.value(rank), expected_cnt);
-    }
+    assert_skewed_top_k_winners(&topk_merged);
+}
 
-    // 2. Radix merge OOM pre-admission refusal settles all reservations to 0.
-    let spec = Arc::new(make_spec(
-        &schema,
-        file_groups.clone(),
-        &session,
-        AggregateOutputMode::Single,
-    ));
-    let source_field = Arc::clone(&schema.fields()[0]);
-    let build_partial = |offset: usize, mem_pool: &Arc<dyn MemoryPool>| {
-        let vals: Vec<String> = (offset..offset + 10_000)
-            .map(|i| format!("https://example.com/radix/oom/very-long-url-payload/{i:06}"))
-            .collect();
-        let arr: arrow::array::ArrayRef = Arc::new(StringArray::from(vals));
-        let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
-        acc.consume_fallback_arrow(&arr, None, &source_field, None, None)
-            .expect("consume");
-        let mut res = FusedReservation::new("test-radix-src", mem_pool);
-        res.sync_exact(acc.allocated_bytes()).expect("admit src");
-        (acc, res)
-    };
+/// Builds a 10,000-key partial accumulator starting at `offset` and admits its
+/// allocation to `mem_pool`.
+///
+/// # Panics
+///
+/// Panics if Arrow consumption or memory reservation fails.
+fn build_radix_oom_partial(
+    offset: usize,
+    source_field: &Arc<Field>,
+    mem_pool: &Arc<dyn MemoryPool>,
+) -> (DictGroupAccumulator, FusedReservation) {
+    let vals: Vec<String> = (offset..offset + 10_000)
+        .map(|i| format!("https://example.com/radix/oom/very-long-url-payload/{i:06}"))
+        .collect();
+    let arr: arrow::array::ArrayRef = Arc::new(StringArray::from(vals));
+    let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+    acc.consume_fallback_arrow(&arr, None, source_field, None, None)
+        .expect("consume");
+    let mut res = FusedReservation::new("test-radix-src", mem_pool);
+    res.sync_exact(acc.allocated_bytes()).expect("admit src");
+    (acc, res)
+}
+
+/// Verifies radix merge destination pre-admission OOM refusal settles all
+/// reservations back to `0`.
+///
+/// # Panics
+///
+/// Panics if radix merge does not fail with `ResourcesExhausted` or leaves any
+/// reserved bytes behind.
+async fn verify_radix_merge_oom_pre_admission_refusal(
+    spec: &Arc<FusedDictGroupSpec>,
+    source_field: &Arc<Field>,
+) {
     let tight_radix_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
-    let p0 = build_partial(0, &tight_radix_pool);
-    let p1 = build_partial(10_000, &tight_radix_pool);
+    let p0 = build_radix_oom_partial(0, source_field, &tight_radix_pool);
+    let p1 = build_radix_oom_partial(10_000, source_field, &tight_radix_pool);
     let src_bytes = tight_radix_pool.reserved();
     assert!(src_bytes > 0);
     // Size `oom_pool` so BOTH sources AND the ~160 KiB scatter buffer are
@@ -591,15 +633,15 @@ async fn high_cardinality_radix_merge_success_oom_and_cancellation() {
             .saturating_add(scatter_bytes)
             .saturating_add(2 * 1024),
     ));
-    let oom_p0 = build_partial(0, &oom_pool);
-    let oom_p1 = build_partial(10_000, &oom_pool);
+    let oom_p0 = build_radix_oom_partial(0, source_field, &oom_pool);
+    let oom_p1 = build_radix_oom_partial(10_000, source_field, &oom_pool);
     drop((p0, p1));
     assert_eq!(tight_radix_pool.reserved(), 0);
 
     let radix_err = merge_partials_parallel_radix(
         vec![oom_p0, oom_p1],
         RadixMergeCtx {
-            spec: &spec,
+            spec,
             target_partitions: 2,
             top_k: None,
             having_count_floor: None,
@@ -621,17 +663,30 @@ async fn high_cardinality_radix_merge_success_oom_and_cancellation() {
         0,
         "radix merge OOM must settle all reservations to 0"
     );
+}
 
-    // 2b. In-flight radix merge cancellation while merge workers hold
-    // admitted destination reservations aborts and drains all merge workers
-    // so `reserved() == 0` immediately upon return.
+/// Verifies that in-flight cancellation while radix merge workers hold
+/// admitted destination reservations aborts and drains all merge workers so
+/// `reserved() == 0` immediately upon return.
+///
+/// # Panics
+///
+/// Panics if merge workers fail to admit memory, cancellation does not return
+/// a cancellation error, or reserved bytes fail to settle to 0.
+async fn verify_radix_merge_in_flight_cancellation(
+    spec: &Arc<FusedDictGroupSpec>,
+    source_field: &Arc<Field>,
+) {
+    let scatter_bytes = 20_000_usize
+        .saturating_mul(size_of::<(u32, u32)>())
+        .saturating_add(2_usize.saturating_mul(size_of::<Vec<(u32, u32)>>()));
     let radix_cancel_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
-    let rc_p0 = build_partial(0, &radix_cancel_pool);
-    let rc_p1 = build_partial(10_000, &radix_cancel_pool);
+    let rc_p0 = build_radix_oom_partial(0, source_field, &radix_cancel_pool);
+    let rc_p1 = build_radix_oom_partial(10_000, source_field, &radix_cancel_pool);
     let pre_merge_bytes = radix_cancel_pool.reserved().saturating_add(scatter_bytes);
     let radix_cancel_token = CancellationToken::new();
     let radix_merge_barrier = Arc::new(Barrier::new(3));
-    let spec_rc = Arc::clone(&spec);
+    let spec_rc = Arc::clone(spec);
     let pool_rc = Arc::clone(&radix_cancel_pool);
     let token_rc = radix_cancel_token.clone();
     let barrier_rc = Arc::clone(&radix_merge_barrier);
@@ -673,9 +728,22 @@ async fn high_cardinality_radix_merge_success_oom_and_cancellation() {
         0,
         "cancelled radix merge must drain all merge workers and settle to 0"
     );
+}
 
-    // 3. In-flight cancellation while sibling workers hold admitted memory
-    // aborts and drains all siblings so reserved() == 0 on return.
+/// Verifies that in-flight cancellation while sibling scan workers hold
+/// admitted memory aborts and drains all siblings so `reserved() == 0`.
+///
+/// # Panics
+///
+/// Panics if workers fail to admit memory, cancellation does not return a
+/// cancellation error, or reservations fail to settle to 0.
+async fn verify_exec_in_flight_worker_cancellation(
+    store: Arc<dyn ObjectStore>,
+    file_groups: Vec<FileGroup>,
+    schema: &SchemaRef,
+    session: &VortexSession,
+) {
+    let url = ObjectStoreUrl::parse("memory://test").expect("url");
     let cancel_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
     let cancel_rt = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::clone(&cancel_pool))
@@ -695,9 +763,9 @@ async fn high_cardinality_radix_merge_success_oom_and_cancellation() {
     };
     let cancel_exec = Arc::new(
         make_exec(
-            &schema,
+            schema,
             file_groups,
-            &session,
+            session,
             AggregateOutputMode::Single,
             None,
         )
@@ -729,6 +797,29 @@ async fn high_cardinality_radix_merge_success_oom_and_cancellation() {
         0,
         "all sibling worker reservations must settle to 0 before cancellation returns"
     );
+}
+
+/// Class C + D proof: exercises the production `>= 16_384`-group parallel
+/// radix merge path end-to-end (full emission + Top-K pre-materialization),
+/// radix merge OOM pre-admission refusal, and in-flight worker cancellation
+/// settling all sibling reservations to `0`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn high_cardinality_radix_merge_success_oom_and_cancellation() {
+    let (store, file_groups, schema, session) =
+        build_multi_file_vortex_fixture(2, 10_000, 20_000).await;
+    verify_high_card_radix_full_and_top_k(&store, &file_groups, &schema, &session).await;
+
+    let spec = Arc::new(make_spec(
+        &schema,
+        file_groups.clone(),
+        &session,
+        AggregateOutputMode::Single,
+    ));
+    let source_field = Arc::clone(&schema.fields()[0]);
+    verify_radix_per_partition_top_k_peak_memory(&spec, &source_field).await;
+    verify_radix_merge_oom_pre_admission_refusal(&spec, &source_field).await;
+    verify_radix_merge_in_flight_cancellation(&spec, &source_field).await;
+    verify_exec_in_flight_worker_cancellation(store, file_groups, &schema, &session).await;
 }
 
 /// Class D proof: tight `MemoryPool` rejects execution with
@@ -768,20 +859,80 @@ async fn tight_memory_pool_rejects_before_allocation_and_releases_to_zero() {
     );
 }
 
+/// Builds a 20,000-group dictionary-origin worker partial backed by a
+/// `RetainedFlatDict` (allocating zero `StringArena` bytes) and admits its
+/// memory to `pool`.
+///
+/// # Panics
+///
+/// Panics if offset conversion, tile consumption, or reservation admission
+/// fails, or if the partial allocates any `StringArena` bytes.
+fn build_retained_flat_dict_partial(
+    start_id: usize,
+    aggs: &[DictGroupAggKind],
+    source_field: &Arc<Field>,
+    pool: &Arc<dyn MemoryPool>,
+) -> (DictGroupAccumulator, FusedReservation) {
+    use vortex::buffer::Buffer;
+    use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
+
+    use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
+
+    let n = 20_000_usize;
+    let mut offsets: Vec<u32> = Vec::with_capacity(n + 1);
+    let mut bytes: Vec<u8> = Vec::with_capacity(n * 64);
+    offsets.push(0);
+    for i in start_id..start_id + n {
+        let s = format!("https://bounded-merge.example.com/radix/subdiv/path/{i:08}");
+        bytes.extend_from_slice(s.as_bytes());
+        offsets.push(u32::try_from(bytes.len()).expect("offset fits u32"));
+    }
+    let flat = FlatDict {
+        offsets: Buffer::from(offsets),
+        bytes,
+        is_sorted: true,
+        empty_code: None,
+        is_binary: false,
+    };
+    let slice = DictValuesSlice::Flat(RetainedFlatDict::Uncached(Arc::new(
+        UncachedFlatDictReservation {
+            flat,
+            reservation: None,
+        },
+    )));
+    let mut counter = SliceCodeCounter::default();
+    counter.prepare_for_dict(n);
+    let codes: Vec<u32> = (0..n)
+        .map(|i| u32::try_from(i).expect("code fits u32"))
+        .collect();
+    counter
+        .consume_tile(PrimitiveTile {
+            values: &codes,
+            validity: TileValidity::AllValid,
+        })
+        .expect("consume tile");
+    let mut acc = DictGroupAccumulator::new(aggs);
+    acc.consume_live_codes(slice, &counter, source_field, None, None, None)
+        .expect("consume live codes");
+    assert_eq!(
+        acc.keys().arena().allocated_bytes(),
+        0,
+        "dictionary-origin partial must allocate ZERO StringArena bytes"
+    );
+    let mut res = FusedReservation::new("partial", pool);
+    res.sync_exact(acc.allocated_bytes())
+        .expect("admit partial");
+    (acc, res)
+}
+
 /// Non-cheatable proof (b): bounded merge workers reuse a single
 /// destination table across radix partitions and recursively subdivide
 /// in-place under a tight [`PeakTrackingPool`] budget while preserving
 /// exact SQL counts and zero `StringArena` bytes for dictionary-origin keys.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bounded_merge_reuses_table_and_recursively_subdivides_under_tight_peak_pool() {
-    use vortex::buffer::Buffer;
-    use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
-
     use super::RadixMergeStats;
-    use crate::oracle::fused::dictionary::countwalk::DictValuesSlice;
-    use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
     use crate::oracle::fused::test_support::PeakTrackingPool;
-    use crate::storage::file_cache::{FlatDict, RetainedFlatDict, UncachedFlatDictReservation};
 
     let (_, file_groups, schema, session) = build_multi_file_vortex_fixture(1, 10, 5).await;
     let spec = Arc::new(make_spec(
@@ -793,64 +944,14 @@ async fn bounded_merge_reuses_table_and_recursively_subdivides_under_tight_peak_
     let source_field = Arc::clone(&schema.fields()[0]);
     let aggs = vec![DictGroupAggKind::CountStar];
 
-    // Build two dictionary-origin worker partials backed by file-cache
-    // style `RetainedFlatDict` (20,000 long URLs each, 10,000 overlapping
-    // => 30,000 distinct groups, ZERO StringArena bytes).
-    let build_dict_partial =
-        |start_id: usize, pool: &Arc<dyn MemoryPool>| -> (DictGroupAccumulator, FusedReservation) {
-            let n = 20_000_usize;
-            let mut offsets: Vec<u32> = Vec::with_capacity(n + 1);
-            let mut bytes: Vec<u8> = Vec::with_capacity(n * 64);
-            offsets.push(0);
-            for i in start_id..start_id + n {
-                let s = format!("https://bounded-merge.example.com/radix/subdiv/path/{i:08}");
-                bytes.extend_from_slice(s.as_bytes());
-                offsets.push(u32::try_from(bytes.len()).expect("offset fits u32"));
-            }
-            let flat = FlatDict {
-                offsets: Buffer::from(offsets),
-                bytes,
-                is_sorted: true,
-                empty_code: None,
-                is_binary: false,
-            };
-            let slice = DictValuesSlice::Flat(RetainedFlatDict::Uncached(Arc::new(
-                UncachedFlatDictReservation {
-                    flat,
-                    reservation: None,
-                },
-            )));
-            let mut counter = SliceCodeCounter::default();
-            counter.prepare_for_dict(n);
-            let codes: Vec<u32> = (0..n)
-                .map(|i| u32::try_from(i).expect("code fits u32"))
-                .collect();
-            counter
-                .consume_tile(PrimitiveTile {
-                    values: &codes,
-                    validity: TileValidity::AllValid,
-                })
-                .expect("consume tile");
-            let mut acc = DictGroupAccumulator::new(&aggs);
-            acc.consume_live_codes(slice, &counter, &source_field, None, None, None)
-                .expect("consume live codes");
-            assert_eq!(
-                acc.keys().arena().allocated_bytes(),
-                0,
-                "dictionary-origin partial must allocate ZERO StringArena bytes"
-            );
-            let mut res = FusedReservation::new("partial", pool);
-            res.sync_exact(acc.allocated_bytes())
-                .expect("admit partial");
-            (acc, res)
-        };
-
     // Measure partial + scatter baseline to set a tight finite pool limit
     // that admits retained output batches (~2.2 MiB for 30,000 emitted
     // URLs) while forcing recursive subdivision and bounded table reuse.
     let probe_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-    let (p0_probe, r0_probe) = build_dict_partial(0, &probe_pool);
-    let (p1_probe, r1_probe) = build_dict_partial(10_000, &probe_pool);
+    let (p0_probe, r0_probe) =
+        build_retained_flat_dict_partial(0, &aggs, &source_field, &probe_pool);
+    let (p1_probe, r1_probe) =
+        build_retained_flat_dict_partial(10_000, &aggs, &source_field, &probe_pool);
     let base_bytes = p0_probe
         .allocated_bytes()
         .saturating_add(p1_probe.allocated_bytes());
@@ -871,8 +972,8 @@ async fn bounded_merge_reuses_table_and_recursively_subdivides_under_tight_peak_
         tight_limit,
     ))));
     let pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&peak_pool) as Arc<_>;
-    let p0 = build_dict_partial(0, &pool_dyn);
-    let p1 = build_dict_partial(10_000, &pool_dyn);
+    let p0 = build_retained_flat_dict_partial(0, &aggs, &source_field, &pool_dyn);
+    let p1 = build_retained_flat_dict_partial(10_000, &aggs, &source_field, &pool_dyn);
     let stats = Arc::new(RadixMergeStats::default());
 
     let batches = merge_partials_parallel_radix(
@@ -927,45 +1028,58 @@ async fn bounded_merge_reuses_table_and_recursively_subdivides_under_tight_peak_
     assert_eq!(merged_map.get(&key_twice).copied(), Some(2));
 }
 
-/// Non-cheatable proof (d): live multi-worker overlap proven through
-/// [`ControlledObjectStore::with_overlap_barrier`] and live in-flight
-/// cancellation while workers are parked inside object-store I/O settling
-/// both [`PeakTrackingPool::reserved`] and [`ControlledObjectStore::current_active`]
-/// to `0`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn live_multi_worker_overlap_and_in_flight_cancellation_via_controlled_object_store() {
-    use tokio::sync::{Notify, watch};
+/// Builds a [`SessionContext`] configured with `pool`, `target_partitions`,
+/// and `store` registered at `memory://test`.
+///
+/// # Panics
+///
+/// Panics if the static URL fails to parse or the DataFusion runtime fails to
+/// build.
+fn make_memory_test_session(
+    store: Arc<dyn ObjectStore>,
+    pool: Arc<dyn MemoryPool>,
+    target_partitions: usize,
+) -> SessionContext {
+    let url = ObjectStoreUrl::parse("memory://test").expect("url");
+    let rt = RuntimeEnvBuilder::new()
+        .with_memory_pool(pool)
+        .build_arc()
+        .expect("runtime");
+    rt.register_object_store(url.as_ref(), store);
+    SessionContext::new_with_config_rt(
+        SessionConfig::new().with_target_partitions(target_partitions),
+        rt,
+    )
+}
 
+/// Verifies live concurrent multi-worker overlap through a
+/// `ControlledObjectStore` overlap barrier and clean settlement of both active
+/// reads and memory reservations.
+///
+/// # Panics
+///
+/// Panics if execution fails or fewer than 2 workers overlap concurrently.
+async fn verify_controlled_store_live_overlap(
+    raw_store: Arc<dyn ObjectStore>,
+    file_groups: Vec<FileGroup>,
+    schema: &SchemaRef,
+    session: &VortexSession,
+) {
     use crate::oracle::fused::test_support::{ControlledObjectStore, PeakTrackingPool};
 
-    let (raw_store, file_groups, schema, session) =
-        build_multi_file_vortex_fixture(4, 1_000, 32).await;
-    let url = ObjectStoreUrl::parse("memory://test").expect("url");
-
-    // 1. Live concurrent overlap proof via ControlledObjectStore barrier.
-    let controlled_overlap = Arc::new(ControlledObjectStore::with_overlap_barrier(
-        Arc::clone(&raw_store),
-        2,
-    ));
+    let controlled_overlap = Arc::new(ControlledObjectStore::with_overlap_barrier(raw_store, 2));
     let overlap_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
         64 * 1024 * 1024,
     ))));
-    let overlap_rt = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(&overlap_pool) as Arc<dyn MemoryPool>)
-        .build_arc()
-        .expect("runtime");
-    overlap_rt.register_object_store(
-        url.as_ref(),
+    let overlap_ctx = make_memory_test_session(
         Arc::clone(&controlled_overlap) as Arc<dyn ObjectStore>,
-    );
-    let overlap_ctx = SessionContext::new_with_config_rt(
-        SessionConfig::new().with_target_partitions(4),
-        overlap_rt,
+        Arc::clone(&overlap_pool) as Arc<dyn MemoryPool>,
+        4,
     );
     let exec = Arc::new(make_exec(
-        &schema,
-        file_groups.clone(),
-        &session,
+        schema,
+        file_groups,
+        session,
         AggregateOutputMode::Single,
         None,
     ));
@@ -981,9 +1095,25 @@ async fn live_multi_worker_overlap_and_in_flight_cancellation_via_controlled_obj
     );
     assert_eq!(controlled_overlap.current_active(), 0);
     assert_eq!(overlap_pool.reserved(), 0);
+}
 
-    // 2. Live in-flight cancellation while 2 workers are parked inside I/O
-    //    and holding admitted FusedReservations.
+/// Verifies live in-flight cancellation while 2 workers are parked inside
+/// object-store I/O holding admitted `FusedReservation`s.
+///
+/// # Panics
+///
+/// Panics if workers do not park, cancellation fails to propagate, or active
+/// reads/reservations do not settle to 0.
+async fn verify_controlled_store_in_flight_cancellation(
+    raw_store: Arc<dyn ObjectStore>,
+    file_groups: Vec<FileGroup>,
+    schema: &SchemaRef,
+    session: &VortexSession,
+) {
+    use tokio::sync::{Notify, watch};
+
+    use crate::oracle::fused::test_support::{ControlledObjectStore, PeakTrackingPool};
+
     let park_ready = Arc::new(Notify::new());
     let (_release_tx, release_rx) = watch::channel(false);
     let controlled_park = Arc::new(
@@ -996,24 +1126,17 @@ async fn live_multi_worker_overlap_and_in_flight_cancellation_via_controlled_obj
     let cancel_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
         64 * 1024 * 1024,
     ))));
-    let cancel_rt = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(&cancel_pool) as Arc<dyn MemoryPool>)
-        .build_arc()
-        .expect("runtime");
-    cancel_rt.register_object_store(
-        url.as_ref(),
+    let cancel_ctx = make_memory_test_session(
         Arc::clone(&controlled_park) as Arc<dyn ObjectStore>,
-    );
-    let cancel_ctx = SessionContext::new_with_config_rt(
-        SessionConfig::new().with_target_partitions(4),
-        cancel_rt,
+        Arc::clone(&cancel_pool) as Arc<dyn MemoryPool>,
+        4,
     );
     let cancel_token = CancellationToken::new();
     let cancel_exec = Arc::new(
         make_exec(
-            &schema,
+            schema,
             file_groups,
-            &session,
+            session,
             AggregateOutputMode::Single,
             None,
         )
@@ -1052,6 +1175,25 @@ async fn live_multi_worker_overlap_and_in_flight_cancellation_via_controlled_obj
         0,
         "cancelled execution must drain all parked object-store reads to 0"
     );
+}
+
+/// Non-cheatable proof (d): live multi-worker overlap proven through
+/// [`ControlledObjectStore::with_overlap_barrier`] and live in-flight
+/// cancellation while workers are parked inside object-store I/O settling
+/// both [`PeakTrackingPool::reserved`] and [`ControlledObjectStore::current_active`]
+/// to `0`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_multi_worker_overlap_and_in_flight_cancellation_via_controlled_object_store() {
+    let (raw_store, file_groups, schema, session) =
+        build_multi_file_vortex_fixture(4, 1_000, 32).await;
+    verify_controlled_store_live_overlap(
+        Arc::clone(&raw_store),
+        file_groups.clone(),
+        &schema,
+        &session,
+    )
+    .await;
+    verify_controlled_store_in_flight_cancellation(raw_store, file_groups, &schema, &session).await;
 }
 
 /// Verifies that radix partition bucket selection and recursive subdivision
@@ -1303,36 +1445,23 @@ async fn live_output_reservation_retained_across_single_batch_yield_and_settles_
     );
 }
 
-/// Multi-partition `AggregateOutputMode::Partial` isolation proof: binds a
-/// REAL warehouse [`VortexSource`] carrying [`VortexAttemptSession`] /
-/// [`VortexAttemptContext`] (so `bind_source_attempt_context` mutates the
-/// live attempt token checked by `TenantVortexReaderFactory`,
-/// `ImmutableSegmentUnwrapCache`, and `FrontCodedDictCache`), keeps
-/// partition 1 deterministically parked inside active scan/preparation via
-/// [`ControlledObjectStore`] while partition 0 completes and drops its
-/// `CancelOnDropGuard`, then releases partition 1 and proves partition 1
-/// finishes cleanly with exact row parity and `0` pool/store settlement.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn partial_mode_concurrent_partitions_do_not_poison_siblings_on_completion() {
-    use datafusion::physical_plan::ExecutionPlan as _;
-    use futures_util::StreamExt as _;
-    use tokio::sync::{Notify, watch};
-
-    use crate::catalog::iceberg_storage::BifrostIcebergStorage;
-    use crate::oracle::exec::HotObjects;
-    use crate::oracle::fused::test_support::ControlledObjectStore;
-    use crate::storage::BifrostStorage;
-    use crate::vortex::BifrostVortexWriter;
-
-    let dir = tempfile::tempdir().expect("tempdir");
+/// Writes 2 sealed warehouse Vortex files (`part-0.vortex`, `part-1.vortex`)
+/// into `dir_path` and returns `(expected_p0, expected_p1, file_sizes)`.
+///
+/// # Panics
+///
+/// Panics if batch construction, Vortex sealing, or file writing fails.
+async fn write_partial_isolation_warehouse_files(
+    dir_path: &std::path::Path,
+    schema: &SchemaRef,
+) -> (
+    BTreeMap<Option<String>, i64>,
+    BTreeMap<Option<String>, i64>,
+    Vec<u64>,
+) {
     let tenant = *crate::oracle::exec::tests::FIXTURE_TENANT;
-    let schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
     let rows_per_file = 500_usize;
     let distinct_urls = 32_usize;
-
-    // Build 2 sealed warehouse Vortex files (part-0.vortex, part-1.vortex)
-    // on disk so TenantVortexReaderFactory + ImmutableSegmentUnwrapCache +
-    // FrontCodedDictCache execute the real production warehouse path.
     let mut expected_p0: BTreeMap<Option<String>, i64> = BTreeMap::new();
     let mut expected_p1: BTreeMap<Option<String>, i64> = BTreeMap::new();
     let mut file_sizes = Vec::with_capacity(2);
@@ -1351,7 +1480,7 @@ async fn partial_mode_concurrent_partitions_do_not_poison_siblings_on_completion
             vals.push(val);
         }
         let arr = Arc::new(StringArray::from(vals));
-        let rb = RecordBatch::try_new(Arc::clone(&schema), vec![arr]).expect("record batch");
+        let rb = RecordBatch::try_new(Arc::clone(schema), vec![arr]).expect("record batch");
         let rel_path = format!("part-{file_idx}.vortex");
         let rel_path_clone = rel_path.clone();
         let bytes = tokio::task::spawn_blocking(move || {
@@ -1363,22 +1492,39 @@ async fn partial_mode_concurrent_partitions_do_not_poison_siblings_on_completion
         })
         .await
         .expect("join blocking seal");
-        let file_path = dir.path().join(&rel_path);
-        std::fs::write(&file_path, &bytes).expect("write sealed file");
+        std::fs::write(dir_path.join(&rel_path), &bytes).expect("write sealed file");
         file_sizes.push(u64::try_from(bytes.len()).expect("size fits u64"));
     }
+    (expected_p0, expected_p1, file_sizes)
+}
 
-    // Bypass part-0.vortex so partition 0 completes freely while partition 1
-    // (part-1.vortex) parks deterministically inside ControlledObjectStore.
-    let park_ready = Arc::new(Notify::new());
-    let (release_tx, release_rx) = watch::channel(false);
+/// Constructs a real warehouse-backed [`FusedDictGroupExec`] in `Partial` mode
+/// paired with a [`ControlledObjectStore`] that bypasses `part-0.vortex` and
+/// parks `part-1.vortex` on `release_rx`.
+///
+/// # Panics
+///
+/// Panics if fixture storage cannot be unwrapped, the warehouse source is not
+/// a [`VortexSource`], or the controlled store fails to install.
+fn build_partial_isolation_exec(
+    dir_path: &std::path::Path,
+    schema: &SchemaRef,
+    file_sizes: &[u64],
+    park_ready: Arc<tokio::sync::Notify>,
+    release_rx: tokio::sync::watch::Receiver<bool>,
+) -> (
+    Arc<FusedDictGroupExec>,
+    Arc<crate::oracle::fused::test_support::ControlledObjectStore>,
+) {
+    use crate::oracle::fused::test_support::ControlledObjectStore;
+
+    let tenant = *crate::oracle::exec::tests::FIXTURE_TENANT;
     let controlled_holder: Arc<std::sync::OnceLock<Arc<ControlledObjectStore>>> =
         Arc::new(std::sync::OnceLock::new());
-    let Ok(raw_storage) = Arc::try_unwrap(BifrostStorage::for_test(dir.path(), true)) else {
+    let Ok(raw_storage) = Arc::try_unwrap(BifrostStorage::for_test(dir_path, true)) else {
         panic!("fresh fixture storage must be unshared");
     };
     let storage = raw_storage.with_objects_for_test({
-        let park_ready = Arc::clone(&park_ready);
         let controlled_holder = Arc::clone(&controlled_holder);
         move |inner| {
             let controlled = Arc::new(
@@ -1397,16 +1543,12 @@ async fn partial_mode_concurrent_partitions_do_not_poison_siblings_on_completion
     );
     let warehouse = Arc::new(BifrostIcebergStorage::new(
         Arc::new(storage),
-        &format!("file://{}", dir.path().display()),
+        &format!("file://{}", dir_path.display()),
     ));
-
-    // Construct a REAL warehouse VortexSource carrying VortexAttemptSession
-    // / VortexAttemptContext (NOT a plain VortexSource where
-    // bind_source_attempt_context is a no-op).
     let bound_file_source = crate::oracle::vortex_scan::vortex_source(
         &HotObjects::Warehouse(warehouse),
         tenant,
-        &schema,
+        schema,
     );
     let bound_vortex_source = Arc::new(
         (bound_file_source.as_ref() as &dyn std::any::Any)
@@ -1414,13 +1556,12 @@ async fn partial_mode_concurrent_partitions_do_not_poison_siblings_on_completion
             .expect("warehouse source must be VortexSource")
             .clone(),
     );
-
     let partitioned_groups = vec![
         FileGroup::new(vec![PartitionedFile::new("part-0.vortex", file_sizes[0])]),
         FileGroup::new(vec![PartitionedFile::new("part-1.vortex", file_sizes[1])]),
     ];
     let url = ObjectStoreUrl::parse("memory://test").expect("url");
-    let fsc = FileScanConfigBuilder::new(url.clone(), Arc::clone(&bound_vortex_source) as Arc<_>)
+    let fsc = FileScanConfigBuilder::new(url, Arc::clone(&bound_vortex_source) as Arc<_>)
         .with_file_groups(partitioned_groups)
         .build();
     let out_schema = Arc::new(Schema::new(vec![
@@ -1439,18 +1580,47 @@ async fn partial_mode_concurrent_partitions_do_not_poison_siblings_on_completion
         output_schema: out_schema,
         has_filter: false,
     }));
+    (exec, controlled_store)
+}
+
+/// Multi-partition `AggregateOutputMode::Partial` isolation proof: binds a
+/// REAL warehouse [`VortexSource`] carrying [`VortexAttemptSession`] /
+/// [`VortexAttemptContext`] (so `bind_source_attempt_context` mutates the
+/// live attempt token checked by `TenantVortexReaderFactory`,
+/// `ImmutableSegmentUnwrapCache`, and `FrontCodedDictCache`), keeps
+/// partition 1 deterministically parked inside active scan/preparation via
+/// [`ControlledObjectStore`] while partition 0 completes and drops its
+/// `CancelOnDropGuard`, then releases partition 1 and proves partition 1
+/// finishes cleanly with exact row parity and `0` pool/store settlement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partial_mode_concurrent_partitions_do_not_poison_siblings_on_completion() {
+    use datafusion::physical_plan::ExecutionPlan as _;
+    use futures_util::StreamExt as _;
+    use tokio::sync::{Notify, watch};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
+    let (expected_p0, expected_p1, file_sizes) =
+        write_partial_isolation_warehouse_files(dir.path(), &schema).await;
+
+    // Bypass part-0.vortex so partition 0 completes freely while partition 1
+    // (part-1.vortex) parks deterministically inside ControlledObjectStore.
+    let park_ready = Arc::new(Notify::new());
+    let (release_tx, release_rx) = watch::channel(false);
+    let (exec, controlled_store) = build_partial_isolation_exec(
+        dir.path(),
+        &schema,
+        &file_sizes,
+        Arc::clone(&park_ready),
+        release_rx,
+    );
 
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-    let rt = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(&pool))
-        .build_arc()
-        .expect("runtime");
-    rt.register_object_store(
-        url.as_ref(),
+    let ctx = make_memory_test_session(
         Arc::clone(&controlled_store) as Arc<dyn ObjectStore>,
+        Arc::clone(&pool),
+        2,
     );
-    let ctx =
-        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), rt);
 
     // 1. Start partition 1 FIRST and wait until it is deterministically
     //    parked inside ControlledObjectStore on part-1.vortex.
@@ -1532,8 +1702,6 @@ async fn live_active_stream_drop_cancels_in_flight_workers_with_closed_gate_and_
 
     let (raw_store, file_groups, schema, session) =
         build_multi_file_vortex_fixture(4, 1_000, 32).await;
-    let url = ObjectStoreUrl::parse("memory://test").expect("url");
-
     let park_ready = Arc::new(Notify::new());
     // Gate stays CLOSED for the entire test (never signaled).
     let (_release_tx, release_rx) = watch::channel(false);
@@ -1547,17 +1715,10 @@ async fn live_active_stream_drop_cancels_in_flight_workers_with_closed_gate_and_
     let cancel_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
         64 * 1024 * 1024,
     ))));
-    let cancel_rt = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(&cancel_pool) as Arc<dyn MemoryPool>)
-        .build_arc()
-        .expect("runtime");
-    cancel_rt.register_object_store(
-        url.as_ref(),
+    let cancel_ctx = make_memory_test_session(
         Arc::clone(&controlled_park) as Arc<dyn ObjectStore>,
-    );
-    let cancel_ctx = SessionContext::new_with_config_rt(
-        SessionConfig::new().with_target_partitions(4),
-        cancel_rt,
+        Arc::clone(&cancel_pool) as Arc<dyn MemoryPool>,
+        4,
     );
     // No `cancel_override` or external parent CancellationToken.
     let exec = Arc::new(make_exec(

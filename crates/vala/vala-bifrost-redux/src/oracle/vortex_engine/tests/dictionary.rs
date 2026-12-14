@@ -1,21 +1,146 @@
-/// Verifies direct run-aware `RunEnd` scanning across sliced windows
-/// (non-zero `ree.offset()` + segment slice offset), with and without NULL runs,
-/// and for `DictCodes::RunEnd` dictionary code iteration.
-#[test]
-fn runend_direct_scan_sliced_with_and_without_nulls_parity() {
-    use arrow::array::Array as _;
-    use vortex::array::IntoArray as _;
+/// Builds a `regexp_replace` [`super::dict_eval::ComputedColSpec`] targeting `col_name`,
+/// returning `(input_schema, physical_expr, spec)`.
+///
+/// # Panics
+///
+/// Panics if the `regexp_replace` scalar UDF is missing from [`SessionContext`].
+fn build_dict_regexp_replace_spec(
+    col_name: &str,
+    pattern: &str,
+    replacement: &str,
+    group_key: bool,
+) -> (
+    SchemaRef,
+    Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+    super::dict_eval::ComputedColSpec,
+) {
+    use datafusion::common::ScalarValue;
+    use datafusion::physical_expr::expressions::{Column, Literal};
+    use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+
+    let df_ctx = SessionContext::new();
+    let re_fn = df_ctx.state().scalar_functions()["regexp_replace"].clone();
+    let in_schema =
+        super::dict_eval::single_col_schema(&Field::new(col_name, DataType::Utf8, true));
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        "regexp_replace",
+        re_fn,
+        vec![
+            Arc::new(Column::new(col_name, 0)),
+            Arc::new(Literal::new(ScalarValue::Utf8(Some(pattern.to_owned())))),
+            Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                replacement.to_owned(),
+            )))),
+        ],
+        Arc::new(Field::new("host", DataType::Utf8, true)),
+        datafusion::config::ConfigOptions::default().into(),
+    ));
+    let mut spec = super::dict_eval::ComputedColSpec::new(
+        Arc::clone(&expr),
+        vec![0],
+        Arc::clone(&in_schema),
+        Arc::new(Field::new("host", DataType::Utf8, true)),
+    );
+    if group_key {
+        spec = spec.with_group_key(true);
+    }
+    (in_schema, expr, spec)
+}
+
+/// Fuses only `AggregateMode::Partial` nodes in `sql` into [`VortexAggregateExec`]
+/// and asserts exact sorted-row parity against baseline DataFusion.
+///
+/// # Panics
+///
+/// Panics if planning, Partial fusion, or output parity fails.
+async fn assert_partial_vortex_agg_parity(ctx: &SessionContext, sql: &str, mismatch_msg: &str) {
+    use datafusion::physical_plan::aggregates::AggregateMode;
+
+    let baseline_plan = ctx
+        .sql(sql)
+        .await
+        .expect("sql")
+        .create_physical_plan()
+        .await
+        .expect("plan");
+    let distributed_plan = Arc::clone(&baseline_plan)
+        .transform_down(|node| {
+            if let Some(agg) = node.downcast_ref::<AggregateExec>()
+                && *agg.mode() == AggregateMode::Partial
+            {
+                return Ok(Transformed::yes(fuse_vortex_plans(Arc::clone(&node))));
+            }
+            Ok(Transformed::no(node))
+        })
+        .expect("transform")
+        .data;
+    let explain = displayable(distributed_plan.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        explain.contains("VortexAggregateExec: mode=Partial")
+            || explain.contains("FusedDictGroupExec: mode=Partial"),
+        "expected follower Partial fusion:\n{explain}"
+    );
+    let baseline = collect(baseline_plan, ctx.task_ctx())
+        .await
+        .expect("baseline");
+    let distributed = collect(distributed_plan, ctx.task_ctx())
+        .await
+        .expect("distributed");
+    assert_eq!(
+        batches_to_sorted_lines(&baseline),
+        batches_to_sorted_lines(&distributed),
+        "{mismatch_msg}"
+    );
+}
+
+/// Builds a nullable `OnPair`-compressed URL dictionary of length `n`, returning
+/// `(raw_urls, onpair_array)`.
+///
+/// # Panics
+///
+/// Panics if `OnPair` compression fails.
+fn build_nullable_onpair_url_dict(
+    n: usize,
+    null_mod: usize,
+    host_mod: usize,
+    vx_ctx: &mut vortex::array::ExecutionCtx,
+) -> (Vec<Option<String>>, vortex::array::ArrayRef) {
+    let urls: Vec<Option<String>> = (0..n)
+        .map(|i| {
+            if i % null_mod == 0 {
+                None
+            } else {
+                Some(format!(
+                    "https://www.host-{:02}.example.com/shared/path/segment/{i:04}",
+                    i % host_mod
+                ))
+            }
+        })
+        .collect();
+    let vbv =
+        VarBinViewArray::from_iter_nullable_str(urls.iter().map(Option::as_deref)).into_array();
+    let onpair = vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), vx_ctx)
+        .expect("onpair");
+    (urls, onpair)
+}
+
+/// Builds a doubly-sliced nullable `VortexColumn::RunEnd` alongside its primitive
+/// `ends` array and expected logical window values.
+///
+/// # Panics
+///
+/// Panics if `RunEnd` array construction or mask execution fails.
+fn build_sliced_nullable_runend_col(
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> (
+    super::vector::VortexColumn,
+    PrimitiveArray,
+    Vec<Option<i64>>,
+) {
+    use vortex::array::arrays::RunEnd;
     use vortex::array::arrays::runend::RunEndArrayExt as _;
-    use vortex::array::arrays::{PrimitiveArray, RunEnd};
-    use vortex::array::validity::Validity;
-
-    use super::key_layout::vortex_col_to_arrow_slice;
-    use super::vector::{
-        DictCodes, DictValuesCache, VortexColumn, pack_fixed_col_into_u128, read_i64_col_row,
-        resolve_f64_segment, resolve_i64_segment, resolve_u64_segment, visit_dict_codes,
-    };
-
-    let mut ctx = vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
 
     // Runs: [10 x 5, NULL x 3, -7 x 4, 42 x 6] -> total 18 rows.
     let ends = PrimitiveArray::from_iter([5u32, 8, 12, 18]).into_array();
@@ -24,10 +149,8 @@ fn runend_direct_scan_sliced_with_and_without_nulls_parity() {
         Validity::from_iter([true, false, true, true]),
     )
     .into_array();
-    // Slice with non-zero ree.offset() = 3, length = 13 -> logical rows [3..16):
-    // [10, 10, NULL, NULL, NULL, -7, -7, -7, -7, 42, 42, 42, 42]
-    let ree =
-        RunEnd::try_new_offset_length(ends.clone(), vals.clone(), 3, 13, &mut ctx).expect("ree");
+    // Slice with non-zero ree.offset() = 3, length = 13 -> logical rows [3..16).
+    let ree = RunEnd::try_new_offset_length(ends.clone(), vals.clone(), 3, 13, ctx).expect("ree");
     let expected: Vec<Option<i64>> = vec![
         Some(10),
         Some(10),
@@ -43,21 +166,17 @@ fn runend_direct_scan_sliced_with_and_without_nulls_parity() {
         Some(42),
         Some(42),
     ];
-
-    // Further slice window inside VortexColumn::RunEnd (source_offset = 1, len = 10 -> expected[1..11]).
     let slice_off = 1usize;
     let slice_len = 10usize;
-    let expected_win = &expected[slice_off..slice_off + slice_len];
-
-    let ends_prim = ends.execute::<PrimitiveArray>(&mut ctx).expect("ends");
-    let vals_prim = vals.execute::<PrimitiveArray>(&mut ctx).expect("vals");
+    let ends_prim = ends.execute::<PrimitiveArray>(ctx).expect("ends");
+    let vals_prim = vals.execute::<PrimitiveArray>(ctx).expect("vals");
     let vals_validity = vals_prim
         .as_ref()
         .validity()
         .expect("validity")
-        .execute_mask(vals_prim.len(), &mut ctx)
+        .execute_mask(vals_prim.len(), ctx)
         .expect("mask");
-    let col = VortexColumn::RunEnd {
+    let col = super::vector::VortexColumn::RunEnd {
         ends: ends_prim.clone(),
         values: vals_prim,
         values_validity: vals_validity,
@@ -66,6 +185,166 @@ fn runend_direct_scan_sliced_with_and_without_nulls_parity() {
         source: ree.into_array(),
         source_offset: slice_off,
     };
+    (
+        col,
+        ends_prim,
+        expected[slice_off..slice_off + slice_len].to_vec(),
+    )
+}
+
+/// Verifies `pack_fixed_col_into_u128`, `resolve_f64_segment`, and
+/// `vortex_col_to_arrow_slice` parity on a sliced nullable `RunEnd` column.
+///
+/// # Panics
+///
+/// Panics if any packed key, float decode, or Arrow conversion mismatches `expected_win`.
+fn assert_runend_pack_f64_and_arrow_parity(
+    col: super::vector::VortexColumn,
+    expected_win: &[Option<i64>],
+    dict_cache: &mut DictValuesCache,
+    ctx: &mut vortex::array::ExecutionCtx,
+) {
+    use arrow::array::Array as _;
+
+    use super::key_layout::vortex_col_to_arrow_slice;
+    use super::vector::{pack_fixed_col_into_u128, resolve_f64_segment};
+
+    let slice_len = expected_win.len();
+    let mut packed = Vec::new();
+    let mut pack_valid = Vec::new();
+    let pack_seg = super::vector::DecodedSegment {
+        len: slice_len,
+        columns: vec![col],
+    };
+    let pack_key_col = super::key_layout::FixedKeyCol {
+        proj_col: 0,
+        data_type: DataType::Int64,
+        nullable: true,
+        bit_offset: 0,
+        bit_width: 64,
+        null_bit: Some(64),
+    };
+    let pack_nulls = pack_fixed_col_into_u128(
+        &pack_seg,
+        &pack_key_col,
+        super::vector::PackColMode {
+            is_first: true,
+            canonicalize_floats: true,
+        },
+        dict_cache,
+        ctx,
+        &mut packed,
+        Some(&mut pack_valid),
+    )
+    .expect("pack_fixed");
+    assert!(pack_nulls);
+    for (r, &exp) in expected_win.iter().enumerate() {
+        assert_eq!(pack_valid[r] != 0, exp.is_some());
+        if let Some(v) = exp {
+            let expected_word = (1u128 << 64) | u128::from(v.cast_unsigned());
+            assert_eq!(packed[r], expected_word, "packed mismatch at row {r}");
+        } else {
+            assert_eq!(packed[r], 0, "null packed word must be 0 at row {r}");
+        }
+    }
+
+    let mut out_f64 = Vec::new();
+    let mut out_valid = Vec::new();
+    let f64_nulls = resolve_f64_segment(
+        &pack_seg.columns[0],
+        slice_len,
+        dict_cache,
+        ctx,
+        &mut out_f64,
+        &mut out_valid,
+    )
+    .expect("resolve_f64");
+    assert!(f64_nulls);
+    for (r, &exp) in expected_win.iter().enumerate() {
+        let got = (out_valid[r] != 0).then_some(out_f64[r]);
+        assert_eq!(got, exp.map(|v| v as f64));
+    }
+    let arrow_arr =
+        vortex_col_to_arrow_slice(&pack_seg.columns[0], &DataType::Int64, ctx).expect("arrow");
+    let arrow_i64 = arrow_arr
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("Int64Array");
+    assert_eq!(arrow_i64.len(), slice_len);
+    for (r, &exp) in expected_win.iter().enumerate() {
+        let got = (!arrow_i64.is_null(r)).then(|| arrow_i64.value(r));
+        assert_eq!(got, exp);
+    }
+}
+
+/// Verifies non-null unsigned `RunEnd` scanning via `resolve_u64_segment` and
+/// `DictCodes::RunEnd` (`visit_dict_codes` and `read_at`).
+///
+/// # Panics
+///
+/// Panics if unsigned resolution or dictionary code visitation mismatches expected values.
+fn assert_runend_unsigned_and_dict_codes_parity(
+    ends_prim: PrimitiveArray,
+    dict_cache: &mut DictValuesCache,
+    ctx: &mut vortex::array::ExecutionCtx,
+) {
+    use vortex::array::arrays::RunEnd;
+    use vortex::array::arrays::runend::RunEndArrayExt as _;
+
+    use super::vector::{DictCodes, VortexColumn, resolve_u64_segment, visit_dict_codes};
+
+    let u_vals = PrimitiveArray::from_iter([1u32, 3, 2, 0]);
+    let u_ree = RunEnd::try_new_offset_length(
+        ends_prim.clone().into_array(),
+        u_vals.clone().into_array(),
+        2,
+        14,
+        ctx,
+    )
+    .expect("u_ree");
+    let u_col = VortexColumn::RunEnd {
+        ends: ends_prim.clone(),
+        values: u_vals.clone(),
+        values_validity: vortex::mask::Mask::new_true(u_vals.len()),
+        offset: u_ree.offset(),
+        len: 14,
+        source: u_ree.clone().into_array(),
+        source_offset: 0,
+    };
+    let mut out_u64 = Vec::new();
+    let mut out_valid = Vec::new();
+    let u_nulls = resolve_u64_segment(&u_col, 14, dict_cache, ctx, &mut out_u64, &mut out_valid)
+        .expect("resolve_u64");
+    assert!(!u_nulls);
+    let expected_codes = vec![1u64, 1, 1, 3, 3, 3, 2, 2, 2, 2, 0, 0, 0, 0];
+    assert_eq!(out_u64, expected_codes);
+
+    let dict_codes = DictCodes::RunEnd {
+        ends: ends_prim,
+        values: u_vals,
+        ree_offset: u_ree.offset(),
+        source: u_ree.into_array(),
+    };
+    let mut visited = Vec::new();
+    visit_dict_codes(&dict_codes, 1, 10, ctx, |r, c| {
+        assert_eq!(r, visited.len());
+        visited.push(u64::try_from(c).expect("u64"));
+    })
+    .expect("visit_dict_codes");
+    assert_eq!(visited, expected_codes[1..11]);
+    assert_eq!(dict_codes.read_at(4, ctx).expect("read_at"), 3);
+}
+
+/// Verifies direct run-aware `RunEnd` scanning across sliced windows
+/// (non-zero `ree.offset()` + segment slice offset), with and without NULL runs,
+/// and for `DictCodes::RunEnd` dictionary code iteration.
+#[test]
+fn runend_direct_scan_sliced_with_and_without_nulls_parity() {
+    use super::vector::{read_i64_col_row, resolve_i64_segment};
+
+    let mut ctx = vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
+    let (col, ends_prim, expected_win) = build_sliced_nullable_runend_col(&mut ctx);
+    let slice_len = expected_win.len();
 
     let mut dict_cache = DictValuesCache::default();
     let mut out_i64 = Vec::new();
@@ -90,132 +369,16 @@ fn runend_direct_scan_sliced_with_and_without_nulls_parity() {
         );
     }
 
-    // Verify pack_fixed_col_into_u128 parity against expected window.
-    let mut packed = Vec::new();
-    let mut pack_valid = Vec::new();
-    let pack_seg = super::vector::DecodedSegment {
-        len: slice_len,
-        columns: vec![col],
-    };
-    let pack_key_col = super::key_layout::FixedKeyCol {
-        proj_col: 0,
-        data_type: DataType::Int64,
-        nullable: true,
-        bit_offset: 0,
-        bit_width: 64,
-        null_bit: Some(64),
-    };
-    let pack_nulls = pack_fixed_col_into_u128(
-        &pack_seg,
-        &pack_key_col,
-        super::vector::PackColMode {
-            is_first: true,
-            canonicalize_floats: true,
-        },
-        &mut dict_cache,
-        &mut ctx,
-        &mut packed,
-        Some(&mut pack_valid),
-    )
-    .expect("pack_fixed");
-    assert!(pack_nulls);
-    for (r, &exp) in expected_win.iter().enumerate() {
-        assert_eq!(pack_valid[r] != 0, exp.is_some());
-        if let Some(v) = exp {
-            let expected_word = (1u128 << 64) | u128::from(v.cast_unsigned());
-            assert_eq!(packed[r], expected_word, "packed mismatch at row {r}");
-        } else {
-            assert_eq!(packed[r], 0, "null packed word must be 0 at row {r}");
-        }
-    }
-
-    // Verify resolve_f64_segment & vortex_col_to_arrow_slice parity.
-    let mut out_f64 = Vec::new();
-    let f64_nulls = resolve_f64_segment(
-        &pack_seg.columns[0],
-        slice_len,
-        &mut dict_cache,
-        &mut ctx,
-        &mut out_f64,
-        &mut out_valid,
-    )
-    .expect("resolve_f64");
-    assert!(f64_nulls);
-    for (r, &exp) in expected_win.iter().enumerate() {
-        let got = (out_valid[r] != 0).then_some(out_f64[r]);
-        assert_eq!(got, exp.map(|v| v as f64));
-    }
-    let arrow_arr =
-        vortex_col_to_arrow_slice(&pack_seg.columns[0], &DataType::Int64, &mut ctx).expect("arrow");
-    let arrow_i64 = arrow_arr
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("Int64Array");
-    assert_eq!(arrow_i64.len(), slice_len);
-    for (r, &exp) in expected_win.iter().enumerate() {
-        let got = (!arrow_i64.is_null(r)).then(|| arrow_i64.value(r));
-        assert_eq!(got, exp);
-    }
-
-    // Verify non-null unsigned RunEnd (`resolve_u64_segment`) + `DictCodes::RunEnd`.
-    let u_vals = PrimitiveArray::from_iter([1u32, 3, 2, 0]);
-    let u_ree = RunEnd::try_new_offset_length(
-        ends_prim.clone().into_array(),
-        u_vals.clone().into_array(),
-        2,
-        14,
-        &mut ctx,
-    )
-    .expect("u_ree");
-    let u_col = VortexColumn::RunEnd {
-        ends: ends_prim.clone(),
-        values: u_vals.clone(),
-        values_validity: vortex::mask::Mask::new_true(u_vals.len()),
-        offset: u_ree.offset(),
-        len: 14,
-        source: u_ree.clone().into_array(),
-        source_offset: 0,
-    };
-    let mut out_u64 = Vec::new();
-    let u_nulls = resolve_u64_segment(
-        &u_col,
-        14,
-        &mut dict_cache,
-        &mut ctx,
-        &mut out_u64,
-        &mut out_valid,
-    )
-    .expect("resolve_u64");
-    assert!(!u_nulls);
-    let expected_codes = vec![1u64, 1, 1, 3, 3, 3, 2, 2, 2, 2, 0, 0, 0, 0];
-    assert_eq!(out_u64, expected_codes);
-
-    let dict_codes = DictCodes::RunEnd {
-        ends: ends_prim,
-        values: u_vals,
-        ree_offset: u_ree.offset(),
-        source: u_ree.into_array(),
-    };
-    let mut visited = Vec::new();
-    visit_dict_codes(&dict_codes, 1, 10, &mut ctx, |r, c| {
-        assert_eq!(r, visited.len());
-        visited.push(u64::try_from(c).expect("u64"));
-    })
-    .expect("visit_dict_codes");
-    assert_eq!(visited, expected_codes[1..11]);
-    assert_eq!(dict_codes.read_at(4, &mut ctx).expect("read_at"), 3);
+    assert_runend_pack_f64_and_arrow_parity(col, &expected_win, &mut dict_cache, &mut ctx);
+    assert_runend_unsigned_and_dict_codes_parity(ends_prim, &mut dict_cache, &mut ctx);
 }
 
-/// Verifies agg-outer, row-inner L2 accumulator updates across
-/// mid-segment L2-to-scattered overflow (`> INGEST_L2_MAX_ENTRIES = 16,384`
-/// distinct keys in a single segment) with `SUM`, `COUNT(*)`, `AVG`, `MIN(str)`
-/// (exercising `StrStore::cmp_non_null` common-prefix register fast path), and
-/// `COUNT(DISTINCT)` in both `Final` and `Partial -> Final` modes.
-#[tokio::test]
-async fn columnar_l2_mid_segment_overflow_and_cmp_fast_path_parity() {
-    use super::german_str::{GermanStr, StrArena, StrStore};
-
-    // 1. Unit-verify `StrStore::cmp_non_null` across every prefix/length boundary.
+/// Unit-verifies `StrStore::cmp_non_null` across prefix and length boundaries.
+///
+/// # Panics
+///
+/// Panics if any pairwise comparison diverges from byte-slice ordering.
+fn verify_str_store_cmp_non_null_boundaries() {
     let mut arena = StrArena::default();
     let samples = [
         "",
@@ -242,9 +405,14 @@ async fn columnar_l2_mid_segment_overflow_and_cmp_fast_path_parity() {
             );
         }
     }
+}
 
-    // 2. Mid-segment L2-to-scattered overflow (> 16,384 distinct keys in one batch)
-    //    with SUM, COUNT(*), AVG, MIN(str), and COUNT(DISTINCT).
+/// Builds a 22,000-row batch with 18,000 distinct keys to trigger mid-segment L2 overflow.
+///
+/// # Panics
+///
+/// Panics if [`RecordBatch::try_new`] fails.
+fn build_mid_segment_overflow_batch() -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int32, true),
         Field::new("adv", DataType::Int32, true),
@@ -260,8 +428,6 @@ async fn columnar_l2_mid_segment_overflow_and_cmp_fast_path_parity() {
     let mut uid = Vec::with_capacity(cap);
     let mut url = Vec::with_capacity(cap);
     for i in 0..n {
-        // First 18,000 rows insert 18,000 distinct keys (triggering L2 overflow at 16,384
-        // mid-segment); remaining 4,000 rows hit existing keys across both L2 and scattered!
         let key = if i < 18_000 { i } else { i % 17_500 };
         k.push((i % 251 != 0).then_some(key));
         adv.push((i % 13 != 0).then_some(i % 7));
@@ -275,86 +441,53 @@ async fn columnar_l2_mid_segment_overflow_and_cmp_fast_path_parity() {
             }
         }));
     }
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
+    RecordBatch::try_new(
+        schema,
         vec![
             Arc::new(Int32Array::from(k)),
             Arc::new(Int32Array::from(adv)),
             Arc::new(Int32Array::from(res)),
             Arc::new(Int64Array::from(uid)),
-            Arc::new(arrow::array::StringViewArray::from(url)),
+            Arc::new(StringViewArray::from(url)),
         ],
     )
-    .expect("batch");
+    .expect("batch")
+}
+
+/// Verifies agg-outer, row-inner L2 accumulator updates across
+/// mid-segment L2-to-scattered overflow (`> INGEST_L2_MAX_ENTRIES = 16,384`
+/// distinct keys in a single segment) with `SUM`, `COUNT(*)`, `AVG`, `MIN(str)`
+/// (exercising `StrStore::cmp_non_null` common-prefix register fast path), and
+/// `COUNT(DISTINCT)` in both `Final` and `Partial -> Final` modes.
+#[tokio::test]
+async fn columnar_l2_mid_segment_overflow_and_cmp_fast_path_parity() {
+    verify_str_store_cmp_non_null_boundaries();
+    let batch = build_mid_segment_overflow_batch();
     let ctx = setup_vortex_table(&[batch.clone(), batch], 2, None).await;
-    // COUNT(DISTINCT) with a string MIN(url) rider declines to ordinary DataFusion
-    // execution now that `vortex_engine/count_distinct.rs` is retired; verify exact parity.
     assert_fallback_sql_parity(
         &ctx,
         "SELECT k, SUM(adv) AS s, COUNT(*) AS c, AVG(res) AS a, MIN(url) AS m, COUNT(DISTINCT uid) AS d \
          FROM t GROUP BY k ORDER BY c DESC, k ASC LIMIT 30",
     )
     .await;
-    // Also verify non-distinct Partial -> Final parity on the exact same mid-segment overflow table.
-    let partial_sql = "SELECT k, SUM(adv) AS s, COUNT(*) AS c, AVG(res) AS a, MIN(url) AS m \
-                       FROM t GROUP BY k ORDER BY c DESC, k ASC LIMIT 30";
-    let df = ctx.sql(partial_sql).await.expect("sql");
-    let baseline_plan = df.create_physical_plan().await.expect("plan");
-    let distributed_plan = Arc::clone(&baseline_plan)
-        .transform_down(|node| {
-            if let Some(agg) = node.downcast_ref::<AggregateExec>()
-                && *agg.mode() == datafusion::physical_plan::aggregates::AggregateMode::Partial
-            {
-                return Ok(Transformed::yes(fuse_vortex_plans(Arc::clone(&node))));
-            }
-            Ok(Transformed::no(node))
-        })
-        .expect("transform")
-        .data;
-    let explain = displayable(distributed_plan.as_ref())
-        .indent(true)
-        .to_string();
-    assert!(
-        explain.contains("VortexAggregateExec: mode=Partial"),
-        "expected follower Partial fusion:\n{explain}"
-    );
-    let baseline = collect(baseline_plan, ctx.task_ctx())
-        .await
-        .expect("baseline");
-    let distributed = collect(distributed_plan, ctx.task_ctx())
-        .await
-        .expect("distributed");
-    assert_eq!(
-        batches_to_sorted_lines(&baseline),
-        batches_to_sorted_lines(&distributed),
-        "L4 mid-segment overflow Partial -> Final parity mismatch"
-    );
+    assert_partial_vortex_agg_parity(
+        &ctx,
+        "SELECT k, SUM(adv) AS s, COUNT(*) AS c, AVG(res) AS a, MIN(url) AS m \
+         FROM t GROUP BY k ORDER BY c DESC, k ASC LIMIT 30",
+        "L4 mid-segment overflow Partial -> Final parity mismatch",
+    )
+    .await;
 }
 
-/// Verifies that `WorkerState::flush_pending_dict_pre_agg` retires
-/// `PendingDictPreAgg` scratch capacities before final reservation
-/// synchronization so freed dictionary scratch does not remain charged against
-/// a tight [`GreedyMemoryPool`] during merge.
-#[test]
-fn pending_dict_pre_agg_retires_reservation_before_merge_under_tight_pool() {
-    use datafusion::common::hash_utils::LocalByteHasher;
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    use vortex::VortexSessionDefault as _;
-    use vortex::array::IntoArray as _;
-    use vortex::array::arrays::{DictArray, PrimitiveArray, VarBinViewArray};
-    use vortex::session::VortexSession;
+/// Builds a 1,024-row dictionary segment backed by a `dict_len`-entry dictionary
+/// touching only 4 distinct codes.
+///
+/// # Panics
+///
+/// Panics if `DictArray::try_new` validation fails.
+fn build_sparse_large_dict_segment(dict_len: usize) -> super::vector::DecodedSegment {
+    use super::vector::{DecodedSegment, DictCodes, VortexColumn};
 
-    use super::agg_state::{AggKind, ScatterSpec};
-    use super::german_str::{BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena};
-    use super::ingest::{SegmentScratchBufs, WorkerState};
-    use super::key_layout::{KeyLayout, StrKeySchema};
-    use super::memory::TrackedReservation;
-    use super::vector::{DecodedSegment, DictCodes, DictValuesCache, VortexColumn, WorkerScratch};
-
-    // Build a large dictionary (65,536 entries => >= 512 KiB `dict_counts` vector)
-    // with only 4 distinct active codes touched so the flushed L2 output is tiny
-    // while `PendingDictPreAgg` temporarily allocates > 512 KiB.
-    let dict_len = 65_536usize;
     let dict_strs: Vec<String> = (0..dict_len).map(|i| format!("k{i:06}")).collect();
     let dict_refs: Vec<&str> = dict_strs.iter().map(String::as_str).collect();
     let dict_values = VarBinViewArray::from_iter_str(dict_refs).into_array();
@@ -362,7 +495,7 @@ fn pending_dict_pre_agg_retires_reservation_before_merge_under_tight_pool() {
     let _dict_check = DictArray::try_new(codes_arr.clone().into_array(), dict_values.clone())
         .expect("valid dict");
 
-    let seg = DecodedSegment {
+    DecodedSegment {
         len: 1_024,
         columns: vec![VortexColumn::Dict {
             codes: DictCodes::Primitive(codes_arr),
@@ -372,8 +505,47 @@ fn pending_dict_pre_agg_retires_reservation_before_merge_under_tight_pool() {
             offset: 0,
             len: 1_024,
         }],
-    };
+    }
+}
 
+/// Verifies reclaimed dictionary scratch headroom is genuinely available in `pool`
+/// while `shared_dicts` remains live for merge.
+///
+/// # Panics
+///
+/// Panics if the probe reservation fails to acquire the reclaimed headroom.
+fn assert_reclaimed_dict_scratch_headroom(
+    pool: &Arc<dyn MemoryPool>,
+    pool_limit: usize,
+    reserved_during_ingest: usize,
+    dict_len: usize,
+) {
+    use super::memory::TrackedReservation;
+
+    let reserved_after_sync = pool.reserved();
+    let headroom_without_reclaim =
+        pool_limit.saturating_sub(reserved_after_sync.saturating_add(reserved_during_ingest));
+    let merge_request = headroom_without_reclaim + dict_len * size_of::<u64>() / 2;
+    let mut merge_probe = TrackedReservation::new("test::merge_headroom", pool);
+    merge_probe
+        .sync_exact(merge_request)
+        .expect("reclaimed dict scratch headroom must be available during merge");
+}
+
+/// Verifies that `WorkerState::flush_pending_dict_pre_agg` retires
+/// `PendingDictPreAgg` scratch capacities before final reservation
+/// synchronization so freed dictionary scratch does not remain charged against
+/// a tight [`GreedyMemoryPool`] during merge.
+#[test]
+fn pending_dict_pre_agg_retires_reservation_before_merge_under_tight_pool() {
+    use vortex::VortexSessionDefault as _;
+    use vortex::session::VortexSession;
+
+    use super::key_layout::StrKeySchema;
+    use super::memory::TrackedReservation;
+
+    let dict_len = 65_536usize;
+    let seg = build_sparse_large_dict_segment(dict_len);
     let layout = KeyLayout::GermanStr(StrKeySchema {
         proj_col: 0,
         data_type: DataType::Utf8View,
@@ -396,23 +568,20 @@ fn pending_dict_pre_agg_retires_reservation_before_merge_under_tight_pool() {
     let mut bufs = SegmentScratchBufs::default();
     let mut tracked = TrackedReservation::new("test::ingest_dict_retire", &pool);
 
-    {
-        let mut scratch = WorkerScratch {
-            dict_cache: &mut dict_cache,
-            shared_dicts: &shared_dicts,
-            shared_eval: None,
-            local_dicts: &mut local_dicts,
-            arena: &mut arena,
-            hasher: &hasher,
-            ctx: &mut vx_ctx,
-        };
-        state
-            .ingest_segment(&seg, &aggs, &scatter_spec, &mut scratch, &mut bufs)
-            .expect("ingest dict segment");
-    }
-    let bytes_during_ingest = state.allocated_bytes();
+    let mut scratch = WorkerScratch {
+        dict_cache: &mut dict_cache,
+        shared_dicts: &shared_dicts,
+        shared_eval: None,
+        local_dicts: &mut local_dicts,
+        arena: &mut arena,
+        hasher: &hasher,
+        ctx: &mut vx_ctx,
+    };
+    state
+        .ingest_segment(&seg, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+        .expect("ingest dict segment");
     tracked
-        .sync_exact(bytes_during_ingest)
+        .sync_exact(state.allocated_bytes())
         .expect("reserve during ingest");
     let reserved_during_ingest = pool.reserved();
     assert!(
@@ -420,20 +589,9 @@ fn pending_dict_pre_agg_retires_reservation_before_merge_under_tight_pool() {
         "expected PendingDictPreAgg::dict_counts to be pre-reserved during ingest (got {reserved_during_ingest})"
     );
 
-    {
-        let mut scratch = WorkerScratch {
-            dict_cache: &mut dict_cache,
-            shared_dicts: &shared_dicts,
-            shared_eval: None,
-            local_dicts: &mut local_dicts,
-            arena: &mut arena,
-            hasher: &hasher,
-            ctx: &mut vx_ctx,
-        };
-        state
-            .flush_pending_dict_pre_agg(&aggs, &mut scratch)
-            .expect("flush and retire pending dict");
-    }
+    state
+        .flush_pending_dict_pre_agg(&aggs, &mut scratch)
+        .expect("flush and retire pending dict");
     state.flush_l2();
     let final_bytes = state.allocated_bytes();
     assert!(
@@ -444,27 +602,184 @@ fn pending_dict_pre_agg_retires_reservation_before_merge_under_tight_pool() {
         .sync_exact(final_bytes)
         .expect("shrink reservation to final handoff bytes");
 
-    let reserved_after_sync = pool.reserved();
-
-    // Verify the reclaimed headroom is genuinely available in the tight pool
-    // while `shared_dicts` remains live for merge: request strictly more than
-    // would have fit if the >= 512 KiB dict scratch had remained charged.
-    let headroom_without_reclaim =
-        pool_limit.saturating_sub(reserved_after_sync.saturating_add(reserved_during_ingest));
-    let merge_request = headroom_without_reclaim + dict_len * size_of::<u64>() / 2;
-    let mut merge_probe = TrackedReservation::new("test::merge_headroom", &pool);
-    merge_probe
-        .sync_exact(merge_request)
-        .expect("reclaimed dict scratch headroom must be available during merge");
-    drop(merge_probe);
-
-    // Dropping `shared_dicts` proves zero `PendingDictPreAgg` scratch remains
-    // charged (only `tracked`'s `final_bytes` remain).
+    assert_reclaimed_dict_scratch_headroom(&pool, pool_limit, reserved_during_ingest, dict_len);
     drop(shared_dicts);
     assert_eq!(
         pool.reserved(),
         final_bytes,
         "expected only final handoff bytes to remain reserved after retiring PendingDictPreAgg"
+    );
+}
+
+/// Compares a materialized `Utf8` column against DataFusion's direct evaluation
+/// of `expr` over `raw_vals`, asserting row-for-row null and string equality.
+///
+/// # Panics
+///
+/// Panics if Arrow conversion, DataFusion evaluation, or any row comparison fails.
+fn assert_utf8_col_matches_df_expr(
+    actual_col: &super::vector::VortexColumn,
+    raw_vals: &[Option<&str>],
+    in_schema: SchemaRef,
+    expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+    pattern: &str,
+    vx_ctx: &mut vortex::array::ExecutionCtx,
+) {
+    use arrow::array::Array as _;
+
+    let actual_arrow =
+        super::key_layout::vortex_col_to_arrow_slice(actual_col, &DataType::Utf8, vx_ctx)
+            .expect("actual arrow");
+    let actual = actual_arrow
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("Utf8 array");
+
+    let ref_input: ArrayRef = Arc::new(StringArray::from(raw_vals.to_vec()));
+    let ref_batch = RecordBatch::try_new(in_schema, vec![ref_input]).expect("ref batch");
+    let expected_arrow = expr
+        .evaluate(&ref_batch)
+        .expect("df eval")
+        .into_array(raw_vals.len())
+        .expect("into_array");
+    let expected = expected_arrow
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("expected Utf8");
+
+    assert_eq!(actual.len(), expected.len());
+    for (i, raw) in raw_vals.iter().enumerate() {
+        assert_eq!(
+            actual.is_null(i),
+            expected.is_null(i),
+            "null mismatch at row {i} ({raw:?}) for pattern {pattern}",
+        );
+        if !expected.is_null(i) {
+            assert_eq!(
+                actual.value(i),
+                expected.value(i),
+                "value mismatch at row {i} ({raw:?}) for pattern {pattern}",
+            );
+        }
+    }
+}
+
+/// Evaluates `PrefixDelimExtract` over a `Dict(Shared(OnPair))` built from
+/// `raw_vals`, asserting zero `Shared(OnPair)` decompression and exact DataFusion parity.
+///
+/// # Panics
+///
+/// Panics if kernel detection, zero-decompression, or parity assertions fail.
+fn assert_prefix_delim_onpair_case(
+    raw_vals: &[Option<&str>],
+    pattern: &str,
+    replacement: &str,
+    expected_strip_www: bool,
+    session: &vortex::session::VortexSession,
+    vx_ctx: &mut vortex::array::ExecutionCtx,
+) {
+    use vortex::layout::arrays::shared::SharedArrayExt as _;
+
+    let vbv = VarBinViewArray::from_iter_nullable_str(raw_vals.iter().copied()).into_array();
+    let onpair = vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), vx_ctx)
+        .expect("onpair");
+    let shared = Shared::new(onpair.into_array());
+    let n = raw_vals.len();
+    let codes =
+        PrimitiveArray::from_iter((0..n).map(|i| u16::try_from(i).expect("u16"))).into_array();
+    let dict_arr = DictArray::try_new(codes, shared.clone().into_array())
+        .expect("dict")
+        .into_array();
+    let struct_arr = StructArray::try_new(
+        FieldNames::from(["url"]),
+        vec![dict_arr],
+        n,
+        Validity::NonNullable,
+    )
+    .expect("struct")
+    .into_array();
+    let mut segs =
+        peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], vx_ctx).expect("peel");
+
+    let (in_schema, expr, spec) =
+        build_dict_regexp_replace_spec("url", pattern, replacement, false);
+    assert_eq!(
+        spec.native_kernel,
+        Some(super::dict_eval::NativeKernel::PrefixDelimExtract(
+            super::dict_eval::PrefixDelimPattern {
+                strip_www: expected_strip_www,
+            }
+        )),
+        "expected PrefixDelimExtract detection for pattern {pattern}"
+    );
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let shared_eval = super::dict_eval::SharedDictEvalRegistry::new(&pool);
+    let mut eval_cache = super::dict_eval::DictEvalCache::default();
+    let mut eval_ctx = super::dict_eval::DictEvalCtx {
+        cache: &mut eval_cache,
+        shared_eval: &shared_eval,
+        shared_dicts: None,
+        session,
+        ctx: &mut *vx_ctx,
+    };
+    super::dict_eval::materialize_computed_cols(&mut segs[0], &[spec], &mut eval_ctx)
+        .expect("materialize prefix_delim");
+    assert!(
+        !shared.is_cached(),
+        "PrefixDelimExtract over OnPair must not decompress Shared(OnPair)"
+    );
+    assert_utf8_col_matches_df_expr(
+        &segs[0].columns[1],
+        raw_vals,
+        in_schema,
+        &expr,
+        pattern,
+        vx_ctx,
+    );
+}
+
+/// Verifies `eval_native_prefix_delim_with_stats` takes the prefix-only early-stop
+/// path even when the production `OnPair` dictionary contains `b'\n'`.
+///
+/// # Panics
+///
+/// Panics if the dictionary lacks `b'\n'` or early-stop stats do not advance.
+fn assert_prefix_delim_early_stop_with_newline_dict(
+    newline_samples: &[Option<&str>],
+    vx_ctx: &mut vortex::array::ExecutionCtx,
+) {
+    let vbv_nl =
+        VarBinViewArray::from_iter_nullable_str(newline_samples.iter().copied()).into_array();
+    let onpair_nl =
+        vortex_onpair::onpair_compress(&vbv_nl, vortex_onpair::Config::default(), vx_ctx)
+            .expect("onpair with newline");
+    assert!(
+        onpair_nl
+            .as_opt::<vortex_onpair::OnPair>()
+            .expect("onpair array")
+            .dict_bytes()
+            .as_slice()
+            .contains(&b'\n'),
+        "expected OnPair dictionary to contain b'\\n' token"
+    );
+    let out_field = Field::new("host", DataType::Utf8, true);
+    let (_, stats) = super::dict_eval::eval_native_prefix_delim_with_stats(
+        &onpair_nl,
+        super::dict_eval::PrefixDelimPattern { strip_www: true },
+        &out_field,
+        false,
+        vx_ctx,
+    )
+    .expect("eval with stats")
+    .expect("onpair fast path");
+    assert!(
+        stats.early_stopped_rows >= 3,
+        "expected matching rows without tail newline to stop early at '/' even when OnPair dict contains b'\\n' (stats={stats:?})"
+    );
+    assert!(
+        stats.tail_tokens_skipped > 0,
+        "expected trailing URL tokens to be skipped without decoding (stats={stats:?})"
     );
 }
 
@@ -475,21 +790,9 @@ fn pending_dict_pre_agg_retires_reservation_before_merge_under_tight_pool() {
 /// and embedded newlines without decompressing the `Shared(OnPair)` array.
 #[tokio::test]
 async fn prefix_delim_extract_onpair_parity_with_datafusion() {
-    use arrow::array::Array as _;
-    use datafusion::common::ScalarValue;
-    use datafusion::physical_expr::expressions::{Column, Literal};
-    use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
-    use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
-    use vortex::array::validity::Validity;
-    use vortex::dtype::FieldNames;
-    use vortex::layout::arrays::shared::{Shared, SharedArrayExt as _};
-
     let session =
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
     let mut vx_ctx = session.create_execution_ctx();
-    let df_ctx = SessionContext::new();
-    let re_fn = df_ctx.state().scalar_functions()["regexp_replace"].clone();
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
 
     let samples: Vec<Option<&str>> = vec![
         Some("http://example.com/path/to/page?x=1&y=2"),
@@ -507,128 +810,22 @@ async fn prefix_delim_extract_onpair_parity_with_datafusion() {
         Some("http://sub.домен.рф/путь"),
     ];
 
-    let check_cases = |raw_vals: &[Option<&str>],
-                       pattern: &str,
-                       replacement: &str,
-                       expected_strip_www: bool,
-                       vx_ctx: &mut vortex::array::ExecutionCtx| {
-        let vbv = VarBinViewArray::from_iter_nullable_str(raw_vals.iter().copied()).into_array();
-        let onpair = vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), vx_ctx)
-            .expect("onpair");
-        let shared = Shared::new(onpair.into_array());
-        let n = raw_vals.len();
-        let codes =
-            PrimitiveArray::from_iter((0..n).map(|i| u16::try_from(i).expect("u16"))).into_array();
-        let dict_arr = DictArray::try_new(codes, shared.clone().into_array())
-            .expect("dict")
-            .into_array();
-        let struct_arr = StructArray::try_new(
-            FieldNames::from(["url"]),
-            vec![dict_arr],
-            n,
-            Validity::NonNullable,
-        )
-        .expect("struct")
-        .into_array();
-        let mut segs =
-            peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], vx_ctx).expect("peel");
-
-        let in_schema =
-            super::dict_eval::single_col_schema(&Field::new("url", DataType::Utf8, true));
-        let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
-            "regexp_replace",
-            Arc::clone(&re_fn),
-            vec![
-                Arc::new(Column::new("url", 0)),
-                Arc::new(Literal::new(ScalarValue::Utf8(Some(pattern.to_owned())))),
-                Arc::new(Literal::new(ScalarValue::Utf8(Some(
-                    replacement.to_owned(),
-                )))),
-            ],
-            Arc::new(Field::new("host", DataType::Utf8, true)),
-            datafusion::config::ConfigOptions::default().into(),
-        ));
-        let spec = super::dict_eval::ComputedColSpec::new(
-            Arc::clone(&expr),
-            vec![0],
-            Arc::clone(&in_schema),
-            Arc::new(Field::new("host", DataType::Utf8, true)),
-        );
-        assert_eq!(
-            spec.native_kernel,
-            Some(super::dict_eval::NativeKernel::PrefixDelimExtract(
-                super::dict_eval::PrefixDelimPattern {
-                    strip_www: expected_strip_www,
-                }
-            )),
-            "expected PrefixDelimExtract detection for pattern {pattern}"
-        );
-
-        let shared_eval = super::dict_eval::SharedDictEvalRegistry::new(&pool);
-        let mut eval_cache = super::dict_eval::DictEvalCache::default();
-        let mut eval_ctx = super::dict_eval::DictEvalCtx {
-            cache: &mut eval_cache,
-            shared_eval: &shared_eval,
-            shared_dicts: None,
-            session: &session,
-            ctx: vx_ctx,
-        };
-        super::dict_eval::materialize_computed_cols(&mut segs[0], &[spec], &mut eval_ctx)
-            .expect("materialize prefix_delim");
-        assert!(
-            !shared.is_cached(),
-            "PrefixDelimExtract over OnPair must not decompress Shared(OnPair)"
-        );
-
-        let actual_arrow = super::key_layout::vortex_col_to_arrow_slice(
-            &segs[0].columns[1],
-            &DataType::Utf8,
-            vx_ctx,
-        )
-        .expect("actual arrow");
-        let actual = actual_arrow
-            .as_any()
-            .downcast_ref::<arrow::array::StringArray>()
-            .expect("Utf8 array");
-
-        // Compare element-by-element against DataFusion's own regexp_replace.
-        let ref_input: ArrayRef = Arc::new(arrow::array::StringArray::from(raw_vals.to_vec()));
-        let ref_batch = RecordBatch::try_new(in_schema, vec![ref_input]).expect("ref batch");
-        let expected_arrow = expr
-            .evaluate(&ref_batch)
-            .expect("df eval")
-            .into_array(n)
-            .expect("into_array");
-        let expected = expected_arrow
-            .as_any()
-            .downcast_ref::<arrow::array::StringArray>()
-            .expect("expected Utf8");
-
-        assert_eq!(actual.len(), expected.len());
-        for (i, raw) in raw_vals.iter().enumerate() {
-            assert_eq!(
-                actual.is_null(i),
-                expected.is_null(i),
-                "null mismatch at row {i} ({raw:?}) for pattern {pattern}",
-            );
-            if !expected.is_null(i) {
-                assert_eq!(
-                    actual.value(i),
-                    expected.value(i),
-                    "value mismatch at row {i} ({raw:?}) for pattern {pattern}",
-                );
-            }
-        }
-    };
-
-    check_cases(
+    assert_prefix_delim_onpair_case(
         &samples,
         r"^https?://(?:www\.)?([^/]+)/.*$",
         r"\1",
         true,
+        &session,
         &mut vx_ctx,
     );
-    check_cases(&samples, r"^https?://([^/]+)/.*$", "$1", false, &mut vx_ctx);
+    assert_prefix_delim_onpair_case(
+        &samples,
+        r"^https?://([^/]+)/.*$",
+        "$1",
+        false,
+        &session,
+        &mut vx_ctx,
+    );
 
     let newline_samples: Vec<Option<&str>> = vec![
         Some("http://example.com/line1\nline2/very/long/tail/after/newline"),
@@ -637,48 +834,140 @@ async fn prefix_delim_extract_onpair_parity_with_datafusion() {
         Some("https://www.alpha.example.org/deep/nested/url/path/query?foo=bar&baz=qux"),
         None,
     ];
-    check_cases(
+    assert_prefix_delim_onpair_case(
         &newline_samples,
         r"^https?://(?:www\.)?([^/]+)/.*$",
         r"\1",
         true,
+        &session,
         &mut vx_ctx,
+    );
+    assert_prefix_delim_early_stop_with_newline_dict(&newline_samples, &mut vx_ctx);
+}
+
+/// Spawns a thread calling `SharedDictEvalRegistry::get_or_eval` for `expr_idx = 0`,
+/// tracking active/max/total build invocations and optionally synchronizing on
+/// `(entered, release)` barriers. Returns `Ok(true)` if `Some` was produced.
+fn spawn_gated_dict_eval_flight(
+    registry: Arc<super::dict_eval::SharedDictEvalRegistry>,
+    source_vals: vortex::array::ArrayRef,
+    result_arr: Option<vortex::array::ArrayRef>,
+    counters: [Arc<std::sync::atomic::AtomicUsize>; 3],
+    barriers: Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>,
+) -> std::thread::JoinHandle<datafusion::error::Result<bool>> {
+    use std::sync::atomic::Ordering;
+
+    let [active, max_c, att] = counters;
+    std::thread::spawn(move || {
+        registry
+            .get_or_eval(&source_vals, 0, |_| {
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_c.fetch_max(cur, Ordering::SeqCst);
+                att.fetch_add(1, Ordering::SeqCst);
+                if let Some((entered, release)) = &barriers {
+                    entered.wait();
+                    release.wait();
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(result_arr
+                    .clone()
+                    .map(|values| super::dict_eval::CachedEvalResult::Values {
+                        values,
+                        compacted: None,
+                    }))
+            })
+            .map(|opt| opt.is_some())
+    })
+}
+
+/// Drives three concurrent threads (A fallback -> B retry -> C waiter) against
+/// `registry` and asserts strict single-flight exclusion (`max_concurrent == 1`, `attempts == 2`).
+///
+/// # Panics
+///
+/// Panics if any thread fails or single-flight exclusion is violated.
+fn run_single_flight_fallback_and_retry_threads(
+    registry: &Arc<super::dict_eval::SharedDictEvalRegistry>,
+    source_vals: &vortex::array::ArrayRef,
+    result_arr_0: &vortex::array::ArrayRef,
+) {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let active_builders = Arc::new(AtomicUsize::new(0));
+    let max_concurrent = Arc::new(AtomicUsize::new(0));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counters = || {
+        [
+            Arc::clone(&active_builders),
+            Arc::clone(&max_concurrent),
+            Arc::clone(&attempts),
+        ]
+    };
+    let a_in_flight = Arc::new(Barrier::new(2));
+    let release_a = Arc::new(Barrier::new(2));
+    let b_in_flight = Arc::new(Barrier::new(2));
+    let release_b = Arc::new(Barrier::new(2));
+
+    let thread_a = spawn_gated_dict_eval_flight(
+        Arc::clone(registry),
+        source_vals.clone(),
+        None,
+        counters(),
+        Some((Arc::clone(&a_in_flight), Arc::clone(&release_a))),
+    );
+    a_in_flight.wait();
+
+    let thread_b = spawn_gated_dict_eval_flight(
+        Arc::clone(registry),
+        source_vals.clone(),
+        Some(result_arr_0.clone()),
+        counters(),
+        Some((Arc::clone(&b_in_flight), Arc::clone(&release_b))),
+    );
+    registry.wait_until_waiters(1);
+
+    release_a.wait();
+    assert!(
+        !thread_a
+            .join()
+            .expect("thread A join")
+            .expect("thread A ok")
+    );
+    b_in_flight.wait();
+
+    let thread_c = spawn_gated_dict_eval_flight(
+        Arc::clone(registry),
+        source_vals.clone(),
+        Some(result_arr_0.clone()),
+        counters(),
+        None,
+    );
+    registry.wait_until_waiters(1);
+
+    release_b.wait();
+    assert!(
+        thread_b
+            .join()
+            .expect("thread B join")
+            .expect("thread B ok")
+    );
+    assert!(
+        thread_c
+            .join()
+            .expect("thread C join")
+            .expect("thread C ok")
     );
 
-    // Explicitly verify that production OnPair dictionaries (which always seed
-    // all 256 single-byte tokens including `b'\n'`) still take the prefix-only
-    // early-stop path and skip decoding trailing tokens on matching rows.
-    let vbv_nl =
-        VarBinViewArray::from_iter_nullable_str(newline_samples.iter().copied()).into_array();
-    let onpair_nl =
-        vortex_onpair::onpair_compress(&vbv_nl, vortex_onpair::Config::default(), &mut vx_ctx)
-            .expect("onpair with newline");
-    assert!(
-        onpair_nl
-            .as_opt::<vortex_onpair::OnPair>()
-            .expect("onpair array")
-            .dict_bytes()
-            .as_slice()
-            .contains(&b'\n'),
-        "expected OnPair dictionary to contain b'\\n' token"
+    assert_eq!(
+        max_concurrent.load(Ordering::SeqCst),
+        1,
+        "single-flight must never run two concurrent evaluations for the same key"
     );
-    let out_field = Field::new("host", DataType::Utf8, true);
-    let (_, stats) = super::dict_eval::eval_native_prefix_delim_with_stats(
-        &onpair_nl,
-        super::dict_eval::PrefixDelimPattern { strip_www: true },
-        &out_field,
-        false,
-        &mut vx_ctx,
-    )
-    .expect("eval with stats")
-    .expect("onpair fast path");
-    assert!(
-        stats.early_stopped_rows >= 3,
-        "expected matching rows without tail newline to stop early at '/' even when OnPair dict contains b'\\n' (stats={stats:?})"
-    );
-    assert!(
-        stats.tail_tokens_skipped > 0,
-        "expected trailing URL tokens to be skipped without decoding (stats={stats:?})"
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "expected exactly 1 failed/fallback attempt + 1 successful retry"
     );
 }
 
@@ -688,11 +977,6 @@ async fn prefix_delim_extract_onpair_parity_with_datafusion() {
 /// `source_values` exactly once across multiple expressions on the same dict.
 #[test]
 fn shared_dict_eval_single_flight_fallback_retry_and_source_accounting() {
-    use std::sync::Barrier;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use vortex::array::arrays::VarBinViewArray;
-
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
     let registry = Arc::new(super::dict_eval::SharedDictEvalRegistry::new(&pool));
     let source_vals =
@@ -707,128 +991,7 @@ fn shared_dict_eval_single_flight_fallback_retry_and_source_accounting() {
         VarBinViewArray::from_iter_str((0..256).map(|i| format!("host-{i:03}"))).into_array();
     let result_0_bytes = usize::try_from(result_arr_0.nbytes()).expect("nbytes fits in usize");
 
-    let active_builders = Arc::new(AtomicUsize::new(0));
-    let max_concurrent = Arc::new(AtomicUsize::new(0));
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let a_in_flight = Arc::new(Barrier::new(2));
-    let release_a = Arc::new(Barrier::new(2));
-    let b_in_flight = Arc::new(Barrier::new(2));
-    let release_b = Arc::new(Barrier::new(2));
-
-    // 1. Thread A enters flight #1 and blocks inside `build`.
-    let thread_a = {
-        let reg = Arc::clone(&registry);
-        let src = source_vals.clone();
-        let active = Arc::clone(&active_builders);
-        let max_c = Arc::clone(&max_concurrent);
-        let att = Arc::clone(&attempts);
-        let entered = Arc::clone(&a_in_flight);
-        let release = Arc::clone(&release_a);
-        std::thread::spawn(move || {
-            reg.get_or_eval(&src, 0, |_| {
-                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
-                max_c.fetch_max(cur, Ordering::SeqCst);
-                att.fetch_add(1, Ordering::SeqCst);
-                entered.wait();
-                release.wait();
-                active.fetch_sub(1, Ordering::SeqCst);
-                Ok(None)
-            })
-        })
-    };
-    a_in_flight.wait();
-
-    // 2. Thread B joins and deterministically parks waiting on Thread A's flight.
-    let thread_b = {
-        let reg = Arc::clone(&registry);
-        let src = source_vals.clone();
-        let res_arr = result_arr_0.clone();
-        let active = Arc::clone(&active_builders);
-        let max_c = Arc::clone(&max_concurrent);
-        let att = Arc::clone(&attempts);
-        let entered = Arc::clone(&b_in_flight);
-        let release = Arc::clone(&release_b);
-        std::thread::spawn(move || {
-            reg.get_or_eval(&src, 0, |_| {
-                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
-                max_c.fetch_max(cur, Ordering::SeqCst);
-                att.fetch_add(1, Ordering::SeqCst);
-                entered.wait();
-                release.wait();
-                active.fetch_sub(1, Ordering::SeqCst);
-                Ok(Some(super::dict_eval::CachedEvalResult::Values {
-                    values: res_arr,
-                    compacted: None,
-                }))
-            })
-        })
-    };
-    registry.wait_until_waiters(1);
-
-    // 3. Release Thread A to return fallback (`Ok(None)`), waking Thread B to start flight #2.
-    release_a.wait();
-    assert!(
-        thread_a
-            .join()
-            .expect("thread A join")
-            .expect("thread A ok")
-            .is_none()
-    );
-
-    // 4. Wait until Thread B is actively inside flight #2.
-    b_in_flight.wait();
-
-    // 5. Spawn newcomer Thread C while Thread B is actively inside flight #2 and
-    //    verify Thread C deterministically parks waiting instead of starting flight #3.
-    let thread_c = {
-        let reg = Arc::clone(&registry);
-        let src = source_vals.clone();
-        let res_arr = result_arr_0.clone();
-        let active = Arc::clone(&active_builders);
-        let max_c = Arc::clone(&max_concurrent);
-        let att = Arc::clone(&attempts);
-        std::thread::spawn(move || {
-            reg.get_or_eval(&src, 0, |_| {
-                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
-                max_c.fetch_max(cur, Ordering::SeqCst);
-                att.fetch_add(1, Ordering::SeqCst);
-                active.fetch_sub(1, Ordering::SeqCst);
-                Ok(Some(super::dict_eval::CachedEvalResult::Values {
-                    values: res_arr,
-                    compacted: None,
-                }))
-            })
-        })
-    };
-    registry.wait_until_waiters(1);
-
-    // 6. Release Thread B to succeed; Thread C must wake and receive the cached entry.
-    release_b.wait();
-    assert!(
-        thread_b
-            .join()
-            .expect("thread B join")
-            .expect("thread B ok")
-            .is_some()
-    );
-    assert!(
-        thread_c
-            .join()
-            .expect("thread C join")
-            .expect("thread C ok")
-            .is_some()
-    );
-
-    assert_eq!(
-        max_concurrent.load(Ordering::SeqCst),
-        1,
-        "single-flight must never run two concurrent evaluations for the same key"
-    );
-    assert_eq!(
-        attempts.load(Ordering::SeqCst),
-        2,
-        "expected exactly 1 failed/fallback attempt + 1 successful retry"
-    );
+    run_single_flight_fallback_and_retry_threads(&registry, &source_vals, &result_arr_0);
     assert_eq!(registry.entry_count(), 1);
     assert_eq!(
         registry.reserved_bytes(),
@@ -836,8 +999,6 @@ fn shared_dict_eval_single_flight_fallback_retry_and_source_accounting() {
         "reservation must account for evaluated result + retained source_values once"
     );
 
-    // Evaluating a second expression (`expr_idx = 1`) over the SAME `source_values`
-    // must charge only the second result, never double-charging `source_values`.
     let result_arr_1 =
         VarBinViewArray::from_iter_str((0..256).map(|i| format!("alt-{i:03}"))).into_array();
     let result_1_bytes = usize::try_from(result_arr_1.nbytes()).expect("nbytes fits in usize");
@@ -866,46 +1027,19 @@ fn shared_dict_eval_single_flight_fallback_retry_and_source_accounting() {
     );
 }
 
-/// Verifies compacted `SharedDictEvalRegistry` evaluation, bounded-pool
-/// reservation accounting, and exact SQL parity in both `Final` and `Partial`
-/// aggregation modes with NULLs and low-cardinality extracted GROUP BY keys.
-#[tokio::test]
-async fn shared_dict_eval_compaction_parity_final_and_partial_modes() {
-    use datafusion::common::ScalarValue;
-    use datafusion::physical_expr::expressions::{Column, Literal};
-    use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
-    use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
-    use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
-    use vortex::array::validity::Validity;
-    use vortex::dtype::FieldNames;
-
-    // 1. Direct unit check of compaction + SharedDictEvalRegistry reservation lifecycle.
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-    let mut vx_ctx = session.create_execution_ctx();
-    let df_ctx = SessionContext::new();
-    let re_fn = df_ctx.state().scalar_functions()["regexp_replace"].clone();
+/// Unit-verifies automatic compaction (`512 -> 16` unique hosts) and reservation
+/// release on drop for [`super::dict_eval::SharedDictEvalRegistry`].
+///
+/// # Panics
+///
+/// Panics if compaction does not activate, NULL remap entries mismatch, or memory leaks.
+fn verify_compacted_dict_eval_unit_lifecycle(
+    session: &vortex::session::VortexSession,
+    vx_ctx: &mut vortex::array::ExecutionCtx,
+) {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-
     let dict_len = 512usize;
-    let urls: Vec<Option<String>> = (0..dict_len)
-        .map(|i| {
-            if i % 37 == 0 {
-                None
-            } else {
-                Some(format!(
-                    "https://www.host-{:02}.example.com/path/segment/{i}",
-                    i % 16
-                ))
-            }
-        })
-        .collect();
-    let url_refs: Vec<Option<&str>> = urls.iter().map(|s| s.as_deref()).collect();
-    let vbv = VarBinViewArray::from_iter_nullable_str(url_refs).into_array();
-    let onpair =
-        vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), &mut vx_ctx)
-            .expect("onpair")
-            .into_array();
+    let (_, onpair) = build_nullable_onpair_url_dict(dict_len, 37, 16, vx_ctx);
     let codes = PrimitiveArray::from_iter((0..1_024u16).map(|i| i % 512)).into_array();
     let dict_arr = DictArray::try_new(codes, onpair)
         .expect("dict")
@@ -919,31 +1053,10 @@ async fn shared_dict_eval_compaction_parity_final_and_partial_modes() {
     .expect("struct")
     .into_array();
     let mut segs =
-        peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], &mut vx_ctx).expect("peel");
+        peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], vx_ctx).expect("peel");
 
-    let in_schema =
-        super::dict_eval::single_col_schema(&Field::new("referer", DataType::Utf8, true));
-    let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
-        "regexp_replace",
-        re_fn,
-        vec![
-            Arc::new(Column::new("referer", 0)),
-            Arc::new(Literal::new(ScalarValue::Utf8(Some(
-                r"^https?://(?:www\.)?([^/]+)/.*$".to_owned(),
-            )))),
-            Arc::new(Literal::new(ScalarValue::Utf8(Some(r"\1".to_owned())))),
-        ],
-        Arc::new(Field::new("host", DataType::Utf8, true)),
-        datafusion::config::ConfigOptions::default().into(),
-    ));
-    let spec = super::dict_eval::ComputedColSpec::new(
-        expr,
-        vec![0],
-        in_schema,
-        Arc::new(Field::new("host", DataType::Utf8, true)),
-    )
-    .with_group_key(true);
-
+    let (_, _, spec) =
+        build_dict_regexp_replace_spec("referer", r"^https?://(?:www\.)?([^/]+)/.*$", r"\1", true);
     let shared_eval = super::dict_eval::SharedDictEvalRegistry::new(&pool);
     assert_eq!(shared_eval.reserved_bytes(), 0);
     let mut eval_cache = super::dict_eval::DictEvalCache::default();
@@ -951,8 +1064,8 @@ async fn shared_dict_eval_compaction_parity_final_and_partial_modes() {
         cache: &mut eval_cache,
         shared_eval: &shared_eval,
         shared_dicts: None,
-        session: &session,
-        ctx: &mut vx_ctx,
+        session,
+        ctx: vx_ctx,
     };
     super::dict_eval::materialize_computed_cols(&mut segs[0], &[spec], &mut eval_ctx)
         .expect("materialize compacted");
@@ -980,8 +1093,18 @@ async fn shared_dict_eval_compaction_parity_final_and_partial_modes() {
         0,
         "dropping SharedDictEvalRegistry must release all reserved memory"
     );
+}
 
-    // 2. End-to-end SQL parity in Final AND Partial modes over a Vortex file.
+/// Verifies compacted `SharedDictEvalRegistry` evaluation, bounded-pool
+/// reservation accounting, and exact SQL parity in both `Final` and `Partial`
+/// aggregation modes with NULLs and low-cardinality extracted GROUP BY keys.
+#[tokio::test]
+async fn shared_dict_eval_compaction_parity_final_and_partial_modes() {
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut vx_ctx = session.create_execution_ctx();
+    verify_compacted_dict_eval_unit_lifecycle(&session, &mut vx_ctx);
+
     let schema = Arc::new(Schema::new(vec![Field::new(
         "referer",
         DataType::Utf8View,
@@ -1001,11 +1124,8 @@ async fn shared_dict_eval_compaction_parity_final_and_partial_modes() {
             )));
         }
     }
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![Arc::new(arrow::array::StringViewArray::from(refs))],
-    )
-    .expect("batch");
+    let batch =
+        RecordBatch::try_new(schema, vec![Arc::new(StringViewArray::from(refs))]).expect("batch");
     let ctx = setup_vortex_table(&[batch], 4, None).await;
     let sql = "SELECT regexp_replace(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, \
                       COUNT(*) AS c, \
@@ -1016,75 +1136,29 @@ async fn shared_dict_eval_compaction_parity_final_and_partial_modes() {
                GROUP BY host \
                ORDER BY c DESC, host ASC";
 
-    // Final mode parity.
     assert_sql_parity(&ctx, sql, "layout=GermanStr").await;
-
-    // Partial mode parity: fuse the Partial AggregateExec inside a 2-phase plan.
-    let plan = ctx
-        .sql(sql)
-        .await
-        .expect("sql")
-        .create_physical_plan()
-        .await
-        .expect("plan");
-    let expected = datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx())
-        .await
-        .expect("ref");
-    let fused_partial = datafusion::common::tree_node::TreeNode::transform_down(plan, |node| {
-        if let Some(agg) = node.downcast_ref::<AggregateExec>()
-            && matches!(agg.mode(), AggregateMode::Partial)
-        {
-            let transformed = super::planner::fuse_vortex_plans(Arc::clone(&node));
-            return Ok(datafusion::common::tree_node::Transformed::yes(transformed));
-        }
-        Ok(datafusion::common::tree_node::Transformed::no(node))
-    })
-    .expect("transform")
-    .data;
-    let explain = datafusion::physical_plan::displayable(fused_partial.as_ref())
-        .indent(true)
-        .to_string();
-    assert!(
-        explain.contains("VortexAggregateExec: mode=Partial"),
-        "expected Partial AggregateExec to fuse:\n{explain}"
-    );
-    let actual = datafusion::physical_plan::collect(fused_partial, ctx.task_ctx())
-        .await
-        .expect("partial exec");
-    assert_eq!(
-        batches_to_sorted_lines(&actual),
-        batches_to_sorted_lines(&expected),
-        "Partial mode compacted SharedDictEvalRegistry mismatch"
-    );
+    assert_partial_vortex_agg_parity(
+        &ctx,
+        sql,
+        "Partial mode compacted SharedDictEvalRegistry mismatch",
+    )
+    .await;
 }
 
-/// Verifies lazy prefix-first `MIN`/`MAX` (`OnPairCompressedView::cmp_rows_lazy`)
-/// over a compressed `OnPair` dictionary inside `PendingDictPreAgg` with shared
-/// URL prefixes and NULLs, matching full decompressed `MIN`/`MAX` without
-/// registering the full `OnPair` dictionary in `SharedBorrowedDictRegistry`.
-#[tokio::test]
-async fn lazy_onpair_minmax_compacted_preagg_parity() {
-    use std::collections::BTreeMap;
-
-    use datafusion::common::ScalarValue;
-    use datafusion::physical_expr::expressions::{Column, Literal};
-    use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
-    use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
-    use vortex::array::validity::Validity;
-    use vortex::dtype::FieldNames;
-
-    use super::agg_state::{AggKind, ScatterSpec};
-    use super::german_str::{BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena, StrStore};
-    use super::ingest::{SegmentScratchBufs, WorkerState};
-    use super::key_layout::{KeyLayout, StrKeySchema};
-    use super::vector::{DictValuesCache, WorkerScratch};
-
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-    let mut vx_ctx = session.create_execution_ctx();
-    let df_ctx = SessionContext::new();
-    let re_fn = df_ctx.state().scalar_functions()["regexp_replace"].clone();
-
+/// Builds a 2,048-row `Dict(OnPair)` segment with nullable codes and nullable
+/// dictionary entries for lazy `MIN`/`MAX` pre-aggregation parity testing.
+///
+/// # Panics
+///
+/// Panics if compression, dictionary creation, or peeling fails.
+fn build_lazy_minmax_onpair_segment(
+    vx_ctx: &mut vortex::array::ExecutionCtx,
+) -> (
+    Vec<Option<String>>,
+    Vec<u16>,
+    vortex::array::ArrayRef,
+    super::vector::DecodedSegment,
+) {
     let dict_len = 512usize;
     let raw_urls: Vec<Option<String>> = (0..dict_len)
         .map(|i| {
@@ -1099,12 +1173,11 @@ async fn lazy_onpair_minmax_compacted_preagg_parity() {
             }
         })
         .collect();
-    let raw_refs: Vec<Option<&str>> = raw_urls.iter().map(|s| s.as_deref()).collect();
-    let vbv = VarBinViewArray::from_iter_nullable_str(raw_refs).into_array();
-    let onpair =
-        vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), &mut vx_ctx)
-            .expect("onpair")
-            .into_array();
+    let vbv =
+        VarBinViewArray::from_iter_nullable_str(raw_urls.iter().map(Option::as_deref)).into_array();
+    let onpair = vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), vx_ctx)
+        .expect("onpair")
+        .into_array();
 
     let n_rows = 2_048usize;
     let row_codes: Vec<u16> = (0..n_rows)
@@ -1128,30 +1201,109 @@ async fn lazy_onpair_minmax_compacted_preagg_parity() {
     .expect("struct")
     .into_array();
     let mut segs =
-        peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], &mut vx_ctx).expect("peel");
+        peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], vx_ctx).expect("peel");
+    (raw_urls, row_codes, onpair, segs.remove(0))
+}
 
-    let in_schema =
-        super::dict_eval::single_col_schema(&Field::new("referer", DataType::Utf8, true));
-    let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
-        "regexp_replace",
-        re_fn,
-        vec![
-            Arc::new(Column::new("referer", 0)),
-            Arc::new(Literal::new(ScalarValue::Utf8(Some(
-                r"^https?://(?:www\.)?([^/]+)/.*$".to_owned(),
-            )))),
-            Arc::new(Literal::new(ScalarValue::Utf8(Some(r"\1".to_owned())))),
-        ],
-        Arc::new(Field::new("host", DataType::Utf8, true)),
-        datafusion::config::ConfigOptions::default().into(),
-    ));
-    let spec = super::dict_eval::ComputedColSpec::new(
-        expr,
-        vec![0],
-        in_schema,
-        Arc::new(Field::new("host", DataType::Utf8, true)),
-    )
-    .with_group_key(true);
+/// Extracts `(count, min_url, max_url)` per host group from a flushed
+/// `WorkerState::GermanStr` instance.
+///
+/// # Panics
+///
+/// Panics if `state` is not `WorkerState::GermanStr`, finishing fails, or UTF-8 is invalid.
+fn collect_german_str_minmax_groups(
+    state: WorkerState,
+    aggs: &[AggKind],
+    store: &StrStore<'_>,
+) -> std::collections::BTreeMap<Option<String>, (u64, Option<String>, Option<String>)> {
+    let mut actual = std::collections::BTreeMap::new();
+    let WorkerState::GermanStr { state: ks, .. } = state else {
+        panic!("expected GermanStr worker state");
+    };
+    let finished = ks.finish(0, aggs).expect("finish");
+    for part_flushed in finished.flushed {
+        for chunk in part_flushed {
+            for (gi, hk) in chunk.keys.iter().enumerate() {
+                let k_str = store.resolve_resident_bytes(hk.str, |opt| {
+                    opt.map(|b| std::str::from_utf8(b).expect("utf8").to_owned())
+                });
+                let base = gi * aggs.len();
+                let cnt = chunk.accs[base].lo;
+                let min_gs =
+                    GermanStr::from_u64_pair(chunk.accs[base + 1].lo, chunk.accs[base + 1].hi);
+                let max_gs =
+                    GermanStr::from_u64_pair(chunk.accs[base + 2].lo, chunk.accs[base + 2].hi);
+                let min_s = store.resolve_resident_bytes(min_gs, |opt| {
+                    opt.map(|b| std::str::from_utf8(b).expect("utf8").to_owned())
+                });
+                let max_s = store.resolve_resident_bytes(max_gs, |opt| {
+                    opt.map(|b| std::str::from_utf8(b).expect("utf8").to_owned())
+                });
+                actual.insert(k_str, (cnt, min_s, max_s));
+            }
+        }
+    }
+    actual
+}
+
+/// Computes ground-truth `(count, min_url, max_url)` grouped by extracted host
+/// from `raw_urls` and `row_codes`.
+///
+/// # Panics
+///
+/// Panics if a non-null URL does not start with `http://` or `https://`.
+fn compute_expected_host_minmax(
+    raw_urls: &[Option<String>],
+    row_codes: &[u16],
+) -> std::collections::BTreeMap<Option<String>, (u64, Option<String>, Option<String>)> {
+    let mut expected: std::collections::BTreeMap<
+        Option<String>,
+        (u64, Option<String>, Option<String>),
+    > = std::collections::BTreeMap::new();
+    for (r, &code) in row_codes.iter().enumerate() {
+        let url = if r % 31 == 0 {
+            None
+        } else {
+            raw_urls[code as usize].as_deref()
+        };
+        let host = url.map(|u| {
+            let after_scheme = u
+                .strip_prefix("https://")
+                .or_else(|| u.strip_prefix("http://"))
+                .expect("scheme");
+            let after_www = after_scheme.strip_prefix("www.").unwrap_or(after_scheme);
+            after_www.split('/').next().expect("host").to_owned()
+        });
+        let entry = expected.entry(host).or_insert((0, None, None));
+        entry.0 += 1;
+        if let Some(u) = url {
+            entry.1 = Some(match entry.1.take() {
+                Some(prev) => prev.min(u.to_owned()),
+                None => u.to_owned(),
+            });
+            entry.2 = Some(match entry.2.take() {
+                Some(prev) => prev.max(u.to_owned()),
+                None => u.to_owned(),
+            });
+        }
+    }
+    expected
+}
+
+/// Verifies lazy prefix-first `MIN`/`MAX` (`OnPairCompressedView::cmp_rows_lazy`)
+/// over a compressed `OnPair` dictionary inside `PendingDictPreAgg` with shared
+/// URL prefixes and NULLs, matching full decompressed `MIN`/`MAX` without
+/// registering the full `OnPair` dictionary in `SharedBorrowedDictRegistry`.
+#[tokio::test]
+async fn lazy_onpair_minmax_compacted_preagg_parity() {
+    use super::key_layout::StrKeySchema;
+
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut vx_ctx = session.create_execution_ctx();
+    let (raw_urls, row_codes, onpair, mut seg) = build_lazy_minmax_onpair_segment(&mut vx_ctx);
+    let (_, _, spec) =
+        build_dict_regexp_replace_spec("referer", r"^https?://(?:www\.)?([^/]+)/.*$", r"\1", true);
 
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
     let shared_eval = super::dict_eval::SharedDictEvalRegistry::new(&pool);
@@ -1165,7 +1317,7 @@ async fn lazy_onpair_minmax_compacted_preagg_parity() {
             session: &session,
             ctx: &mut vx_ctx,
         };
-        super::dict_eval::materialize_computed_cols(&mut segs[0], &[spec], &mut eval_ctx)
+        super::dict_eval::materialize_computed_cols(&mut seg, &[spec], &mut eval_ctx)
             .expect("materialize host");
     }
 
@@ -1203,121 +1355,35 @@ async fn lazy_onpair_minmax_compacted_preagg_parity() {
             ctx: &mut vx_ctx,
         };
         state
-            .ingest_segment(&segs[0], &aggs, &scatter_spec, &mut scratch, &mut bufs)
+            .ingest_segment(&seg, &aggs, &scatter_spec, &mut scratch, &mut bufs)
             .expect("ingest segment");
         state
             .flush_pending_dict_pre_agg(&aggs, &mut scratch)
             .expect("flush pending dict");
     }
     state.flush_l2();
-
     assert!(
         !shared_dicts.contains(&onpair).expect("contains"),
         "lazy OnPair MIN/MAX must never register/decompress the full OnPair Referer dictionary"
     );
 
-    // Collect actual flushed groups from WorkerState::GermanStr.
     let frozen = shared_dicts.freeze().expect("freeze");
     let arena_bytes = arena.into_vec();
     let store = StrStore::single(frozen.as_slice(), &arena_bytes);
-    let mut actual: BTreeMap<Option<String>, (u64, Option<String>, Option<String>)> =
-        BTreeMap::new();
-    let WorkerState::GermanStr { state: ks, .. } = state else {
-        panic!("expected GermanStr worker state");
-    };
-    let finished = ks.finish(0, &aggs).expect("finish");
-    for part_flushed in finished.flushed {
-        for chunk in part_flushed {
-            for (gi, hk) in chunk.keys.iter().enumerate() {
-                let k_str = store.resolve_resident_bytes(hk.str, |opt| {
-                    opt.map(|b| std::str::from_utf8(b).expect("utf8").to_owned())
-                });
-                let base = gi * aggs.len();
-                let cnt = chunk.accs[base].lo;
-                let min_gs = super::german_str::GermanStr::from_u64_pair(
-                    chunk.accs[base + 1].lo,
-                    chunk.accs[base + 1].hi,
-                );
-                let max_gs = super::german_str::GermanStr::from_u64_pair(
-                    chunk.accs[base + 2].lo,
-                    chunk.accs[base + 2].hi,
-                );
-                let min_s = store.resolve_resident_bytes(min_gs, |opt| {
-                    opt.map(|b| std::str::from_utf8(b).expect("utf8").to_owned())
-                });
-                let max_s = store.resolve_resident_bytes(max_gs, |opt| {
-                    opt.map(|b| std::str::from_utf8(b).expect("utf8").to_owned())
-                });
-                actual.insert(k_str, (cnt, min_s, max_s));
-            }
-        }
-    }
-
-    // Compute exact ground-truth reference from raw_urls.
-    let mut expected: BTreeMap<Option<String>, (u64, Option<String>, Option<String>)> =
-        BTreeMap::new();
-    for (r, &code) in row_codes.iter().enumerate() {
-        let url = if r % 31 == 0 {
-            None
-        } else {
-            raw_urls[code as usize].as_deref()
-        };
-        let host = url.map(|u| {
-            let after_scheme = u
-                .strip_prefix("https://")
-                .or_else(|| u.strip_prefix("http://"))
-                .expect("scheme");
-            let after_www = after_scheme.strip_prefix("www.").unwrap_or(after_scheme);
-            after_www.split('/').next().expect("host").to_owned()
-        });
-        let entry = expected.entry(host).or_insert((0, None, None));
-        entry.0 += 1;
-        if let Some(u) = url {
-            entry.1 = Some(match entry.1.take() {
-                Some(prev) => prev.min(u.to_owned()),
-                None => u.to_owned(),
-            });
-            entry.2 = Some(match entry.2.take() {
-                Some(prev) => prev.max(u.to_owned()),
-                None => u.to_owned(),
-            });
-        }
-    }
-
+    let actual = collect_german_str_minmax_groups(state, &aggs, &store);
+    let expected = compute_expected_host_minmax(&raw_urls, &row_codes);
     assert_eq!(actual, expected);
 }
 
-/// Verifies (1) fused `FlatTagTable` compaction abort fallback when
-/// `unique_len > n / 2` (reconstructing `0..row` cleanly and producing an
-/// exact full `N`-entry `VarBinViewArray` matching DataFusion) and (2) safe
-/// consumption of compacted `VortexColumn::Dict` (where `values.len() == unique_len`)
-/// across non-pre-agg consumers (`resolve_str_segment`, `read_str_col_row`,
-/// `col_is_valid_row`, `resolve_valid_segment`, `vortex_col_to_arrow_slice`,
-/// `FixedPlusStr`, and `COUNT(DISTINCT)`).
-#[tokio::test]
-async fn fused_compaction_abort_and_non_preagg_compacted_consumers_parity() {
+/// Verifies high-cardinality `OnPair` dictionaries (`unique_len > N/2`) abort
+/// fused `FlatTagTable` compaction cleanly and match DataFusion row-for-row.
+///
+/// # Panics
+///
+/// Panics if compaction fails to abort or output values diverge from DataFusion.
+fn verify_fused_compaction_abort_parity(vx_ctx: &mut vortex::array::ExecutionCtx) {
     use arrow::array::Array as _;
-    use datafusion::common::ScalarValue;
-    use datafusion::physical_expr::expressions::{Column, Literal};
-    use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
-    use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
-    use vortex::array::validity::Validity;
-    use vortex::dtype::FieldNames;
 
-    use super::german_str::{BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena, StrStore};
-    use super::vector::{
-        DictValuesCache, WorkerScratch, col_is_valid_row, read_str_col_row, resolve_str_segment,
-        resolve_valid_segment,
-    };
-
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-    let mut vx_ctx = session.create_execution_ctx();
-    let df_ctx = SessionContext::new();
-    let re_fn = df_ctx.state().scalar_functions()["regexp_replace"].clone();
-
-    // 1. High-cardinality OnPair dict (N = 300, 250 distinct hosts > N/2) ->
-    //    must abort fused compaction cleanly and match DataFusion row-for-row.
     let n_abort = 300usize;
     let abort_urls: Vec<Option<String>> = (0..n_abort)
         .map(|i| {
@@ -1330,10 +1396,10 @@ async fn fused_compaction_abort_and_non_preagg_compacted_consumers_parity() {
             }
         })
         .collect();
-    let abort_refs: Vec<Option<&str>> = abort_urls.iter().map(|s| s.as_deref()).collect();
+    let abort_refs: Vec<Option<&str>> = abort_urls.iter().map(Option::as_deref).collect();
     let vbv_abort = VarBinViewArray::from_iter_nullable_str(abort_refs.clone()).into_array();
     let onpair_abort =
-        vortex_onpair::onpair_compress(&vbv_abort, vortex_onpair::Config::default(), &mut vx_ctx)
+        vortex_onpair::onpair_compress(&vbv_abort, vortex_onpair::Config::default(), vx_ctx)
             .expect("onpair abort");
     let out_field = Field::new("host", DataType::Utf8, true);
     let (res_abort, stats_abort) = super::dict_eval::eval_native_prefix_delim_with_stats(
@@ -1341,7 +1407,7 @@ async fn fused_compaction_abort_and_non_preagg_compacted_consumers_parity() {
         super::dict_eval::PrefixDelimPattern { strip_www: true },
         &out_field,
         true,
-        &mut vx_ctx,
+        vx_ctx,
     )
     .expect("eval abort")
     .expect("onpair fast path");
@@ -1360,24 +1426,12 @@ async fn fused_compaction_abort_and_non_preagg_compacted_consumers_parity() {
         }
         super::dict_eval::CachedEvalResult::Constant(_) => panic!("expected Values"),
     };
-    let in_schema =
-        super::dict_eval::single_col_schema(&Field::new("referer", DataType::Utf8, true));
-    let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
-        "regexp_replace",
-        Arc::clone(&re_fn),
-        vec![
-            Arc::new(Column::new("referer", 0)),
-            Arc::new(Literal::new(ScalarValue::Utf8(Some(
-                r"^https?://(?:www\.)?([^/]+)/.*$".to_owned(),
-            )))),
-            Arc::new(Literal::new(ScalarValue::Utf8(Some(r"\1".to_owned())))),
-        ],
-        Arc::new(Field::new("host", DataType::Utf8, true)),
-        datafusion::config::ConfigOptions::default().into(),
-    ));
+
+    let (in_schema, expr, _) =
+        build_dict_regexp_replace_spec("referer", r"^https?://(?:www\.)?([^/]+)/.*$", r"\1", false);
     let ref_batch = RecordBatch::try_new(
-        Arc::clone(&in_schema),
-        vec![Arc::new(arrow::array::StringArray::from(abort_refs)) as ArrayRef],
+        in_schema,
+        vec![Arc::new(StringArray::from(abort_refs)) as ArrayRef],
     )
     .expect("ref batch");
     let expected_arr = expr
@@ -1387,14 +1441,14 @@ async fn fused_compaction_abort_and_non_preagg_compacted_consumers_parity() {
         .expect("into_array");
     let expected_utf8 = expected_arr
         .as_any()
-        .downcast_ref::<arrow::array::StringArray>()
+        .downcast_ref::<StringArray>()
         .expect("expected Utf8");
     let actual_arr =
-        vortex::arrow::ExecuteArrowExt::execute_arrow(abort_vals, Some(&out_field), &mut vx_ctx)
+        vortex::arrow::ExecuteArrowExt::execute_arrow(abort_vals, Some(&out_field), vx_ctx)
             .expect("actual arrow");
     let actual_utf8 = actual_arr
         .as_any()
-        .downcast_ref::<arrow::array::StringArray>()
+        .downcast_ref::<StringArray>()
         .expect("actual Utf8");
     for i in 0..n_abort {
         assert_eq!(actual_utf8.is_null(i), expected_utf8.is_null(i));
@@ -1402,9 +1456,24 @@ async fn fused_compaction_abort_and_non_preagg_compacted_consumers_parity() {
             assert_eq!(actual_utf8.value(i), expected_utf8.value(i));
         }
     }
+}
 
-    // 2. Low-cardinality compacted dict (`values.len() == 8 < raw_dict_len == 512`):
-    //    exercise every non-pre-agg VortexColumn::Dict consumer directly!
+/// Builds a 64-row peeled segment with a materialized compacted `Dict` column
+/// (`values.len() == 8 < raw_dict_len == 512`) and returns `(seg_codes, seg, shared_eval, shared_dicts)`.
+///
+/// # Panics
+///
+/// Panics if compression, materialization, or compaction assertions fail.
+fn build_compacted_consumer_segment(
+    session: &vortex::session::VortexSession,
+    pool: &Arc<dyn MemoryPool>,
+    vx_ctx: &mut vortex::array::ExecutionCtx,
+) -> (
+    Vec<u16>,
+    super::vector::DecodedSegment,
+    super::dict_eval::SharedDictEvalRegistry,
+    SharedBorrowedDictRegistry,
+) {
     let n_comp = 512usize;
     let comp_urls: Vec<Option<String>> = (0..n_comp)
         .map(|i| {
@@ -1418,10 +1487,10 @@ async fn fused_compaction_abort_and_non_preagg_compacted_consumers_parity() {
             }
         })
         .collect();
-    let comp_refs: Vec<Option<&str>> = comp_urls.iter().map(|s| s.as_deref()).collect();
-    let vbv_comp = VarBinViewArray::from_iter_nullable_str(comp_refs).into_array();
+    let vbv_comp = VarBinViewArray::from_iter_nullable_str(comp_urls.iter().map(Option::as_deref))
+        .into_array();
     let onpair_comp =
-        vortex_onpair::onpair_compress(&vbv_comp, vortex_onpair::Config::default(), &mut vx_ctx)
+        vortex_onpair::onpair_compress(&vbv_comp, vortex_onpair::Config::default(), vx_ctx)
             .expect("onpair comp");
     let seg_rows = 64usize;
     let seg_codes: Vec<u16> = (0..seg_rows)
@@ -1444,32 +1513,23 @@ async fn fused_compaction_abort_and_non_preagg_compacted_consumers_parity() {
     .expect("struct")
     .into_array();
     let mut segs =
-        peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], &mut vx_ctx).expect("peel");
+        peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], vx_ctx).expect("peel");
 
-    let spec = super::dict_eval::ComputedColSpec::new(
-        expr,
-        vec![0],
-        in_schema,
-        Arc::new(Field::new("host", DataType::Utf8, true)),
-    )
-    .with_group_key(true);
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-    let shared_eval = super::dict_eval::SharedDictEvalRegistry::new(&pool);
-    let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
+    let (_, _, spec) =
+        build_dict_regexp_replace_spec("referer", r"^https?://(?:www\.)?([^/]+)/.*$", r"\1", true);
+    let shared_eval = super::dict_eval::SharedDictEvalRegistry::new(pool);
+    let shared_dicts = SharedBorrowedDictRegistry::new(pool, false);
     let mut eval_cache = super::dict_eval::DictEvalCache::default();
-    {
-        let mut eval_ctx = super::dict_eval::DictEvalCtx {
-            cache: &mut eval_cache,
-            shared_eval: &shared_eval,
-            shared_dicts: Some(&shared_dicts),
-            session: &session,
-            ctx: &mut vx_ctx,
-        };
-        super::dict_eval::materialize_computed_cols(&mut segs[0], &[spec], &mut eval_ctx)
-            .expect("materialize compacted");
-    }
-    let comp_col = &segs[0].columns[1];
-    match comp_col {
+    let mut eval_ctx = super::dict_eval::DictEvalCtx {
+        cache: &mut eval_cache,
+        shared_eval: &shared_eval,
+        shared_dicts: Some(&shared_dicts),
+        session,
+        ctx: vx_ctx,
+    };
+    super::dict_eval::materialize_computed_cols(&mut segs[0], &[spec], &mut eval_ctx)
+        .expect("materialize compacted");
+    match &segs[0].columns[1] {
         super::vector::VortexColumn::Dict {
             values, compacted, ..
         } => {
@@ -1482,6 +1542,30 @@ async fn fused_compaction_abort_and_non_preagg_compacted_consumers_parity() {
         }
         _ => panic!("expected Dict column"),
     }
+    (seg_codes, segs.remove(0), shared_eval, shared_dicts)
+}
+
+/// Exercises every non-pre-agg `VortexColumn::Dict` consumer directly over a
+/// compacted dictionary column and verifies exact row-for-row parity.
+///
+/// # Panics
+///
+/// Panics if any consumer returns an unexpected string or validity value.
+fn verify_non_preagg_compacted_dict_consumers(
+    session: &vortex::session::VortexSession,
+    vx_ctx: &mut vortex::array::ExecutionCtx,
+) {
+    use arrow::array::Array as _;
+
+    use super::vector::{
+        col_is_valid_row, read_str_col_row, resolve_str_segment, resolve_valid_segment,
+    };
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let (seg_codes, seg, shared_eval, shared_dicts) =
+        build_compacted_consumer_segment(session, &pool, vx_ctx);
+    let comp_col = &seg.columns[1];
+    let seg_rows = seg_codes.len();
 
     let mut dict_cache = DictValuesCache::default();
     let mut local_dicts = shared_dicts.snapshot();
@@ -1499,7 +1583,7 @@ async fn fused_compaction_abort_and_non_preagg_compacted_consumers_parity() {
             local_dicts: &mut local_dicts,
             arena: &mut arena,
             hasher: &hasher,
-            ctx: &mut vx_ctx,
+            ctx: &mut *vx_ctx,
         };
         resolve_str_segment(comp_col, seg_rows, &mut scratch, &mut resolved)
             .expect("resolve_str_segment");
@@ -1511,11 +1595,11 @@ async fn fused_compaction_abort_and_non_preagg_compacted_consumers_parity() {
         }
     }
     let arrow_slice =
-        super::key_layout::vortex_col_to_arrow_slice(comp_col, &DataType::Utf8, &mut vx_ctx)
+        super::key_layout::vortex_col_to_arrow_slice(comp_col, &DataType::Utf8, vx_ctx)
             .expect("vortex_col_to_arrow_slice");
     let arrow_utf8 = arrow_slice
         .as_any()
-        .downcast_ref::<arrow::array::StringArray>()
+        .downcast_ref::<StringArray>()
         .expect("Utf8");
 
     let frozen = shared_dicts.freeze().expect("freeze");
@@ -1540,9 +1624,15 @@ async fn fused_compaction_abort_and_non_preagg_compacted_consumers_parity() {
         assert_eq!(valid_vec[r] != 0, exp.is_some());
         assert_eq!(row_valids[r], exp.is_some());
     }
+}
 
-    // 3. End-to-end SQL parity for FixedPlusStr and COUNT(DISTINCT) over a
-    //    compacted GROUP BY key expression.
+/// Verifies end-to-end SQL parity for `FixedPlusStr` and `COUNT(DISTINCT)` over
+/// a compacted `GROUP BY` key expression.
+///
+/// # Panics
+///
+/// Panics if batch construction or SQL parity assertions fail.
+async fn verify_compacted_fixed_plus_str_and_distinct_sql_parity() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("grp", DataType::Int32, false),
         Field::new("referer", DataType::Utf8View, true),
@@ -1565,11 +1655,11 @@ async fn fused_compaction_abort_and_non_preagg_compacted_consumers_parity() {
         }
     }
     let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
+        schema,
         vec![
-            Arc::new(arrow::array::Int32Array::from(grps)),
-            Arc::new(arrow::array::StringViewArray::from(refs)),
-            Arc::new(arrow::array::Int32Array::from(uids)),
+            Arc::new(Int32Array::from(grps)),
+            Arc::new(StringViewArray::from(refs)),
+            Arc::new(Int32Array::from(uids)),
         ],
     )
     .expect("batch");
@@ -1597,6 +1687,50 @@ async fn fused_compaction_abort_and_non_preagg_compacted_consumers_parity() {
     .await;
 }
 
+/// Verifies (1) fused `FlatTagTable` compaction abort fallback when
+/// `unique_len > n / 2` (reconstructing `0..row` cleanly and producing an
+/// exact full `N`-entry `VarBinViewArray` matching DataFusion) and (2) safe
+/// consumption of compacted `VortexColumn::Dict` (where `values.len() == unique_len`)
+/// across non-pre-agg consumers (`resolve_str_segment`, `read_str_col_row`,
+/// `col_is_valid_row`, `resolve_valid_segment`, `vortex_col_to_arrow_slice`,
+/// `FixedPlusStr`, and `COUNT(DISTINCT)`).
+#[tokio::test]
+async fn fused_compaction_abort_and_non_preagg_compacted_consumers_parity() {
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut vx_ctx = session.create_execution_ctx();
+
+    verify_fused_compaction_abort_parity(&mut vx_ctx);
+    verify_non_preagg_compacted_dict_consumers(&session, &mut vx_ctx);
+    verify_compacted_fixed_plus_str_and_distinct_sql_parity().await;
+}
+
+/// Asserts `SharedDictEvalRegistry::get_or_build_onpair_view` rejects under a
+/// tight memory pool of `limit` bytes and rolls back all reservations cleanly.
+///
+/// # Panics
+///
+/// Panics if the call succeeds, returns a non-OOM error, or leaks reservations.
+fn assert_tight_pool_onpair_view_oom(
+    onpair: &vortex::array::ArrayRef,
+    limit: usize,
+    vx_ctx: &mut vortex::array::ExecutionCtx,
+) {
+    let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+    let tight_reg = super::dict_eval::SharedDictEvalRegistry::new(&tight_pool);
+    let err = tight_reg
+        .get_or_build_onpair_view(onpair, vx_ctx)
+        .err()
+        .expect("tight pool must reject SharedOnPairView reservation");
+    assert!(
+        matches!(err, DataFusionError::ResourcesExhausted(_)),
+        "expected ResourcesExhausted, got {err:?}"
+    );
+    assert_eq!(tight_reg.onpair_view_count(), 0);
+    assert_eq!(tight_reg.reserved_bytes(), 0);
+    assert_eq!(tight_pool.reserved(), 0);
+}
+
 /// Verifies `SharedDictEvalRegistry::get_or_build_onpair_view` single-flight
 /// concurrent reuse (one unpacked `SharedOnPairView` shared across threads),
 /// exact `MemoryReservation` accounting (including nullable `Mask::Values`
@@ -1606,34 +1740,12 @@ async fn fused_compaction_abort_and_non_preagg_compacted_consumers_parity() {
 async fn shared_onpair_view_single_flight_reuse_oom_and_release() {
     use std::sync::Barrier;
 
-    use vortex::array::arrays::VarBinViewArray;
-
     let session =
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
     let mut vx_ctx = session.create_execution_ctx();
-
-    // Build a nullable OnPair dictionary so `Mask::Values` bytes are non-zero.
-    let urls: Vec<Option<String>> = (0..512usize)
-        .map(|i| {
-            if i % 17 == 0 {
-                None
-            } else {
-                Some(format!(
-                    "https://www.host-{:02}.example.com/shared/path/segment/{i:04}",
-                    i % 16
-                ))
-            }
-        })
-        .collect();
-    let url_refs: Vec<Option<&str>> = urls.iter().map(|s| s.as_deref()).collect();
-    let vbv = VarBinViewArray::from_iter_nullable_str(url_refs).into_array();
-    let onpair =
-        vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), &mut vx_ctx)
-            .expect("onpair");
+    let (_, onpair) = build_nullable_onpair_url_dict(512, 17, 16, &mut vx_ctx);
     let source_bytes = usize::try_from(onpair.nbytes()).expect("nbytes fits in usize");
 
-    // 1. Concurrent callers share a single unpacked `SharedOnPairView` (`Arc::ptr_eq`)
-    //    with exact reservation accounting (`view.allocated_bytes() + source_bytes`).
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
     let registry = Arc::new(super::dict_eval::SharedDictEvalRegistry::new(&pool));
     let n_threads = 4usize;
@@ -1677,21 +1789,7 @@ async fn shared_onpair_view_single_flight_reuse_oom_and_release() {
         "dropping SharedDictEvalRegistry must release all SharedOnPairView reservations"
     );
 
-    // 2. Tight-pool OOM rejection must roll back cleanly (0 cached views, 0 reserved bytes).
-    let tight_pool: Arc<dyn MemoryPool> =
-        Arc::new(GreedyMemoryPool::new(expected_reserved.saturating_sub(1)));
-    let tight_reg = super::dict_eval::SharedDictEvalRegistry::new(&tight_pool);
-    let err = tight_reg
-        .get_or_build_onpair_view(&onpair, &mut vx_ctx)
-        .err()
-        .expect("tight pool must reject SharedOnPairView reservation");
-    assert!(
-        matches!(err, DataFusionError::ResourcesExhausted(_)),
-        "expected ResourcesExhausted, got {err:?}"
-    );
-    assert_eq!(tight_reg.onpair_view_count(), 0);
-    assert_eq!(tight_reg.reserved_bytes(), 0);
-    assert_eq!(tight_pool.reserved(), 0);
+    assert_tight_pool_onpair_view_oom(&onpair, expected_reserved.saturating_sub(1), &mut vx_ctx);
 }
 
 /// Verifies [`crate::storage::DecodedOnPairCache`] shares the exact same
@@ -1700,29 +1798,10 @@ async fn shared_onpair_view_single_flight_reuse_oom_and_release() {
 /// `cmp_rows_lazy` / `decode_row_into` match canonical UTF-8 on nullable `OnPair`.
 #[tokio::test]
 async fn decoded_onpair_cache_shared_across_borrowed_and_eval_registries() {
-    use vortex::array::arrays::VarBinViewArray;
-
     let session =
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
     let mut vx_ctx = session.create_execution_ctx();
-
-    let urls: Vec<Option<String>> = (0..256usize)
-        .map(|i| {
-            if i % 13 == 0 {
-                None
-            } else {
-                Some(format!(
-                    "https://www.site-{:02}.example.com/path/segment/{i:04}",
-                    i % 12
-                ))
-            }
-        })
-        .collect();
-    let vbv =
-        VarBinViewArray::from_iter_nullable_str(urls.iter().map(|s| s.as_deref())).into_array();
-    let onpair =
-        vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), &mut vx_ctx)
-            .expect("onpair");
+    let (urls, onpair) = build_nullable_onpair_url_dict(256, 13, 12, &mut vx_ctx);
 
     let oracle = crate::resources::OracleResources::for_test();
     let cache = Arc::new(crate::storage::DecodedOnPairCache::new(
@@ -1730,11 +1809,8 @@ async fn decoded_onpair_cache_shared_across_borrowed_and_eval_registries() {
         Some(oracle.metadata()),
     ));
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-    let borrowed_reg = super::german_str::SharedBorrowedDictRegistry::with_onpair_cache(
-        &pool,
-        true,
-        Some(Arc::clone(&cache)),
-    );
+    let borrowed_reg =
+        SharedBorrowedDictRegistry::with_onpair_cache(&pool, true, Some(Arc::clone(&cache)));
     let eval_reg = super::dict_eval::SharedDictEvalRegistry::with_onpair_cache(
         &pool,
         Some(Arc::clone(&cache)),
@@ -1765,7 +1841,6 @@ async fn decoded_onpair_cache_shared_across_borrowed_and_eval_registries() {
     );
     assert_eq!(cache.entry_count(), 1);
 
-    // Verify lazy comparison and single-row decode parity on nullable OnPair.
     let mut scratch = Vec::new();
     for i in 1..40usize {
         if let (Some(a), Some(b)) = (&urls[i], &urls[i + 1]) {
@@ -1782,33 +1857,25 @@ async fn decoded_onpair_cache_shared_across_borrowed_and_eval_registries() {
     }
 }
 
-/// Returns the shared hot keys after checking every decoded group count.
-pub(super) fn mixed_dictionary_counts(
-    plan: crate::oracle::hash_partition::PartitionPlan,
-) -> Vec<String> {
-    use std::collections::HashMap;
+/// Registers one compressed `OnPair` dictionary (32 hot + 17,000 tail URLs) and
+/// one decoded dictionary sharing those 32 hot URLs so `reg` enters mixed mode.
+///
+/// # Panics
+///
+/// Panics if compression or dictionary registration fails.
+fn register_mixed_hot_and_tail_dicts(
+    reg: &SharedBorrowedDictRegistry,
+    vx_ctx: &mut vortex::array::ExecutionCtx,
+) -> (
+    Vec<String>,
+    Vec<String>,
+    u32,
+    Arc<super::german_str::CompressedOnPairDict>,
+    u32,
+    Arc<crate::storage::CachedDecodedVarBinView>,
+) {
+    use super::german_str::CompressedOnPairDict;
 
-    use datafusion::common::hash_utils::LocalByteHasher;
-    use vortex::array::arrays::VarBinViewArray;
-
-    use super::agg_state::{AggKind, ScatterSpec};
-    use super::german_str::{
-        BYTE_HASHER_SEED, CompressedOnPairDict, GermanStr, HashedGermanStr,
-        SharedBorrowedDictRegistry, StrArena, StrOutputDecoder, StrStore, hash_opt_bytes,
-    };
-    use super::ingest::{RedecodeCtx, WorkerKeyState};
-    use super::memory::TrackedReservation;
-
-    // --- Part 1: Direct WorkerKeyState<HashedGermanStr> heavy-hitter + redecode proof ---
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-    let mut vx_ctx = session.create_execution_ctx();
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
-    let reg = SharedBorrowedDictRegistry::new(&pool, true);
-    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-
-    // Build two distinct OnPair dictionaries sharing 32 hot Zipfian URLs plus
-    // 17,000 unique tail URLs (> INGEST_L2_MAX_ENTRIES = 16,384) to force scatter mode.
     let hot_urls: Vec<String> = (0..32usize)
         .map(|i| format!("https://hot-portal-{i:02}.example.com/landing/index.html?src=top"))
         .collect();
@@ -1820,18 +1887,15 @@ pub(super) fn mixed_dictionary_counts(
         ));
     }
     let vbv1 = VarBinViewArray::from_iter_str(dict1_strs.iter().map(String::as_str)).into_array();
-    let onpair1 =
-        vortex_onpair::onpair_compress(&vbv1, vortex_onpair::Config::default(), &mut vx_ctx)
-            .expect("onpair1");
+    let onpair1 = vortex_onpair::onpair_compress(&vbv1, vortex_onpair::Config::default(), vx_ctx)
+        .expect("onpair1");
     let (slot1, comp1) = reg
         .get_or_try_register_compressed(&onpair1, || {
-            CompressedOnPairDict::try_new(&onpair1, &mut vx_ctx).map(|o| o.map(Arc::new))
+            CompressedOnPairDict::try_new(&onpair1, &mut *vx_ctx).map(|o| o.map(Arc::new))
         })
         .expect("reg1")
         .expect("comp1");
 
-    // Second dictionary uses a distinct vocabulary (triggering mixed mode) while
-    // repeating the exact same 32 hot URLs.
     let mut dict2_strs: Vec<String> = hot_urls.clone();
     for i in 0..256usize {
         dict2_strs.push(format!(
@@ -1843,105 +1907,27 @@ pub(super) fn mixed_dictionary_counts(
         .get_or_register_decoded(&vbv2, || {
             let v = vbv2
                 .clone()
-                .execute::<VarBinViewArray>(&mut vx_ctx)
+                .execute::<VarBinViewArray>(&mut *vx_ctx)
                 .expect("vbv2");
             Ok(Arc::new(
                 crate::storage::CachedDecodedVarBinView::new_uncached_with_bytes(v, 65_536),
             ))
         })
         .expect("reg2");
+    (hot_urls, dict1_strs, slot1, comp1, slot2, dec2)
+}
 
-    let local_dicts = reg.snapshot();
-    let mut arena = StrArena::new();
-    let aggs = vec![AggKind::CountStar];
-    let scatter_spec = ScatterSpec::build(&aggs);
-    let mut state: WorkerKeyState<HashedGermanStr> =
-        WorkerKeyState::new_with_plan(&aggs, &scatter_spec, None, plan)
-            .expect("worker")
-            .with_l2_budget_bytes(3 << 20);
-    let mut expected_counts: HashMap<String, u64> = HashMap::new();
-
-    // 1a. Ingest all 17,032 entries from dict1 to overflow L2 into scattered_mode.
-    for (i, s) in dict1_strs.iter().enumerate() {
-        let tok = comp1.token_bytes_at(i);
-        let gs = GermanStr::from_compressed_dict_entry(tok, slot1, u32::try_from(i).expect("u32"));
-        let h = hash_opt_bytes(&hasher, Some(tok));
-        state.ingest_count_run(
-            HashedGermanStr::new(gs, h),
-            h,
-            1,
-            &aggs,
-            &local_dicts,
-            &arena,
-        );
-        *expected_counts.entry(s.clone()).or_insert(0) += 1;
-    }
-    assert!(
-        state.is_scattered(),
-        "17,032 distinct keys must overflow L2 into scattered_mode"
-    );
-
-    // 1b. Repeat the 32 hot compressed URLs 50 times each in scattered_mode.
-    for _round in 0..50usize {
-        for (i, s) in hot_urls.iter().enumerate() {
-            let tok = comp1.token_bytes_at(i);
-            let gs =
-                GermanStr::from_compressed_dict_entry(tok, slot1, u32::try_from(i).expect("u32"));
-            let h = hash_opt_bytes(&hasher, Some(tok));
-            state.ingest_count_run(
-                HashedGermanStr::new(gs, h),
-                h,
-                3,
-                &aggs,
-                &local_dicts,
-                &arena,
-            );
-            *expected_counts.entry(s.clone()).or_insert(0) += 3;
-        }
-    }
-    // Also ingest the decoded hot URLs from dict2 in scattered_mode.
-    for _round in 0..20usize {
-        for (i, s) in hot_urls.iter().enumerate() {
-            let bytes = super::german_str::varbinview_bytes_at(&dec2, i);
-            let gs = GermanStr::from_dict_entry(bytes, slot2, u32::try_from(i).expect("u32"));
-            let h = hash_opt_bytes(&hasher, Some(bytes));
-            state.ingest_count_run(
-                HashedGermanStr::new(gs, h),
-                h,
-                2,
-                &aggs,
-                &local_dicts,
-                &arena,
-            );
-            *expected_counts.entry(s.clone()).or_insert(0) += 2;
-        }
-    }
-
-    // 1c. Redecode compressed keys, finish worker, and verify exact total counts.
-    let frozen_dicts = reg.freeze().expect("freeze");
-    assert!(frozen_dicts.has_mixed_compressed());
-    let dict_only_store = StrStore::new(frozen_dicts.as_slice(), &[]);
-    let mut decoder = StrOutputDecoder::new();
-    let mut tracked = TrackedReservation::new("test_hh_redecode", &pool);
-    let mut rctx = RedecodeCtx {
-        store: &dict_only_store,
-        decoder: &mut decoder,
-        arena: &mut arena,
-        arena_id: 0,
-        hasher: &hasher,
-    };
-    state
-        .redecode_compressed(&mut rctx, &mut tracked, 0)
-        .expect("redecode_compressed");
-    assert_eq!(
-        tracked.reserved(),
-        state.allocated_bytes() + arena.allocated_bytes()
-    );
-    let finished = state.finish(0, &aggs).expect("finish");
-    let arenas = vec![arena.into_vec()];
-    let final_store = StrStore::new(frozen_dicts.as_slice(), &arenas);
-
-    let mut actual_counts: HashMap<String, u64> = HashMap::new();
+/// Collects decoded group counts from flushed and scattered worker partitions,
+/// asserting every key has been redecoded out of compressed form.
+///
+/// # Panics
+///
+/// Panics if any key remains compressed or contains invalid UTF-8.
+fn collect_redecoded_worker_counts(
+    finished: &super::ingest::FinishedWorkerParts<super::german_str::HashedGermanStr>,
+    final_store: &StrStore<'_>,
+) -> std::collections::HashMap<String, u64> {
+    let mut actual_counts = std::collections::HashMap::new();
     for part in &finished.flushed {
         for fp in part {
             for (i, k) in fp.keys.iter().enumerate() {
@@ -1971,7 +1957,141 @@ pub(super) fn mixed_dictionary_counts(
             }
         }
     }
-    assert_eq!(actual_counts, expected_counts);
+    actual_counts
+}
 
+/// Freezes `reg`, redecodes compressed keys in `state`, checks exact reservation
+/// accounting, and asserts final group counts match `expected_counts`.
+///
+/// # Panics
+///
+/// Panics if mixed mode is not set, redecoding fails, reservations mismatch, or counts diverge.
+fn redecode_and_assert_mixed_counts(
+    mut state: super::ingest::WorkerKeyState<super::german_str::HashedGermanStr>,
+    reg: SharedBorrowedDictRegistry,
+    mut arena: StrArena,
+    expected_counts: &std::collections::HashMap<String, u64>,
+    pool: &Arc<dyn MemoryPool>,
+) {
+    use super::german_str::StrOutputDecoder;
+    use super::ingest::RedecodeCtx;
+    use super::memory::TrackedReservation;
+
+    let aggs = vec![AggKind::CountStar];
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let frozen_dicts = reg.freeze().expect("freeze");
+    assert!(frozen_dicts.has_mixed_compressed());
+    let dict_only_store = StrStore::new(frozen_dicts.as_slice(), &[]);
+    let mut decoder = StrOutputDecoder::new();
+    let mut tracked = TrackedReservation::new("test_hh_redecode", pool);
+    let mut rctx = RedecodeCtx {
+        store: &dict_only_store,
+        decoder: &mut decoder,
+        arena: &mut arena,
+        arena_id: 0,
+        hasher: &hasher,
+    };
+    state
+        .redecode_compressed(&mut rctx, &mut tracked, 0)
+        .expect("redecode_compressed");
+    assert_eq!(
+        tracked.reserved(),
+        state.allocated_bytes() + arena.allocated_bytes()
+    );
+    let finished = state.finish(0, &aggs).expect("finish");
+    let arenas = vec![arena.into_vec()];
+    let final_store = StrStore::new(frozen_dicts.as_slice(), &arenas);
+    assert_eq!(
+        collect_redecoded_worker_counts(&finished, &final_store),
+        *expected_counts
+    );
+}
+
+/// Returns the shared hot keys after checking every decoded group count.
+///
+/// # Panics
+///
+/// Panics if setup, L2 overflow, redecode accounting, or count parity fails.
+pub(super) fn mixed_dictionary_counts(
+    plan: crate::oracle::hash_partition::PartitionPlan,
+) -> Vec<String> {
+    use std::collections::HashMap;
+
+    use super::german_str::{HashedGermanStr, hash_opt_bytes};
+    use super::ingest::WorkerKeyState;
+
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut vx_ctx = session.create_execution_ctx();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+    let reg = SharedBorrowedDictRegistry::new(&pool, true);
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let (hot_urls, dict1_strs, slot1, comp1, slot2, dec2) =
+        register_mixed_hot_and_tail_dicts(&reg, &mut vx_ctx);
+
+    let local_dicts = reg.snapshot();
+    let arena = StrArena::new();
+    let aggs = vec![AggKind::CountStar];
+    let scatter_spec = ScatterSpec::build(&aggs);
+    let mut state: WorkerKeyState<HashedGermanStr> =
+        WorkerKeyState::new_with_plan(&aggs, &scatter_spec, None, plan)
+            .expect("worker")
+            .with_l2_budget_bytes(1 << 20);
+    let mut expected_counts: HashMap<String, u64> = HashMap::new();
+
+    for (i, s) in dict1_strs.iter().enumerate() {
+        let tok = comp1.token_bytes_at(i);
+        let gs = GermanStr::from_compressed_dict_entry(tok, slot1, u32::try_from(i).expect("u32"));
+        let h = hash_opt_bytes(&hasher, Some(tok));
+        state.ingest_count_run(
+            HashedGermanStr::new(gs, h),
+            h,
+            1,
+            &aggs,
+            &local_dicts,
+            &arena,
+        );
+        *expected_counts.entry(s.clone()).or_insert(0) += 1;
+    }
+    assert!(
+        state.is_scattered(),
+        "17,032 distinct keys must overflow L2 into scattered_mode"
+    );
+
+    for _round in 0..50usize {
+        for (i, s) in hot_urls.iter().enumerate() {
+            let tok = comp1.token_bytes_at(i);
+            let gs =
+                GermanStr::from_compressed_dict_entry(tok, slot1, u32::try_from(i).expect("u32"));
+            let h = hash_opt_bytes(&hasher, Some(tok));
+            state.ingest_count_run(
+                HashedGermanStr::new(gs, h),
+                h,
+                3,
+                &aggs,
+                &local_dicts,
+                &arena,
+            );
+            *expected_counts.entry(s.clone()).or_insert(0) += 3;
+        }
+    }
+    for _round in 0..20usize {
+        for (i, s) in hot_urls.iter().enumerate() {
+            let bytes = super::german_str::varbinview_bytes_at(&dec2, i);
+            let gs = GermanStr::from_dict_entry(bytes, slot2, u32::try_from(i).expect("u32"));
+            let h = hash_opt_bytes(&hasher, Some(bytes));
+            state.ingest_count_run(
+                HashedGermanStr::new(gs, h),
+                h,
+                2,
+                &aggs,
+                &local_dicts,
+                &arena,
+            );
+            *expected_counts.entry(s.clone()).or_insert(0) += 2;
+        }
+    }
+
+    redecode_and_assert_mixed_counts(state, reg, arena, &expected_counts, &pool);
     hot_urls
 }

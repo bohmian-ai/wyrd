@@ -967,3 +967,496 @@ pub(super) fn run_distinct_scatter_amortizes_backing_across_streams() {
     assert_short_peak_scatter_refusal_is_atomic(plan);
     assert_typed_owner_dedup_scratch_bounds();
 }
+
+/// Verifies wide-fanout progressive scatter slabs start compact (`4 KiB` for
+/// 24-byte pairs), ramp geometrically (`4 -> 8 -> 16 -> 32 -> 64 -> 128 ->
+/// 256 KiB`) without jumping straight from 32 KiB to 256 KiB, preserve exact
+/// values with zero `finish()` allocations, and settle pool reservations to
+/// zero on drop and OOM.
+///
+/// # Panics
+///
+/// Panics if progressive opening capacities, geometric ramp progression, value
+/// preservation, or pool settlement invariants are violated.
+pub(super) fn run_progressive_scatter_ramps_geometrically() {
+    use crate::oracle::fused::test_support::count_thread_allocation_stats;
+    type Rec = DistinctPair<Int32GroupKey, i64>;
+    let plan = PartitionPlan::with_bits(7); // 128 > 64 partitions -> progressive ramp
+    let full = plan.block_records(size_of::<Rec>()); // 1,365 (32 KiB)
+    let init = (4 << 10) / size_of::<Rec>(); // 170 (4 KiB)
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let arena = ByteArena::for_worker(0);
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let gk = Int32GroupKey(Some(42));
+    let gh = gk.hash_key(&arena, &hasher);
+    let target_part = plan.partition_for_hash(gh);
+
+    let run_once = |n: usize| -> Vec<Vec<Rec>> {
+        let mut res = TrackedReservation::new("prog_scatter", &pool);
+        let mut stream = DistinctWorkerStream::<Int32GroupKey, i64>::new(plan, false);
+        let accounted = stream.allocated_bytes();
+        let mut budget = IngestBudget::new(&mut res, accounted);
+        let mut stage =
+            DistinctSwwcStage::from_stream(stream.prepare_stage(&mut budget).expect("stage"));
+        budget
+            .reservation
+            .try_grow_to(budget.accounted + (8 << 20))
+            .expect("headroom");
+        for i in 0..n {
+            let v = i64::try_from(i).expect("i64");
+            stage
+                .try_push(
+                    (gk, gh),
+                    (v, mix_u64(v.cast_unsigned())),
+                    &arena,
+                    &mut stream,
+                    &mut budget,
+                )
+                .expect("push");
+        }
+        stage.try_flush(&mut stream, &mut budget).expect("flush");
+        let (mut parts, finish_stats) = count_thread_allocation_stats(|| stream.finish());
+        assert_eq!(finish_stats.total_calls(), 0);
+        let blocks = std::mem::take(&mut parts[target_part]);
+        drop(parts);
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+        blocks
+    };
+
+    // 1. Sparse partition (100 pairs): stays at one 4 KiB block (not 32 KiB).
+    let sparse = run_once(100);
+    assert_eq!(sparse.len(), 1);
+    assert_eq!(sparse[0].capacity(), init);
+    assert_eq!(sparse[0].len(), 100);
+
+    // 2. Medium partition (2,600 pairs): ramps 170 -> 340 -> 680 -> 1360 -> 1365
+    //    without jumping to an 8-block (256 KiB) slab.
+    let medium = run_once(2_600);
+    let caps: Vec<usize> = medium.iter().map(Vec::capacity).collect();
+    assert_eq!(caps, vec![init, init * 2, init * 4, init * 8, full]);
+    let flat: Vec<i64> = medium
+        .iter()
+        .flat_map(|b| b.iter().map(|r| r.val))
+        .collect();
+    assert_eq!(flat.len(), 2_600);
+    for (idx, &v) in flat.iter().enumerate() {
+        assert_eq!(v, i64::try_from(idx).expect("i64"));
+    }
+
+    // 3. Hot skewed partition: ramps past full into 2*full -> 4*full -> 8*full.
+    let hot = run_once(init * 15 + full * 16);
+    assert!(
+        hot.iter().any(|b| b.capacity() == full * 2)
+            && hot.iter().any(|b| b.capacity() == full * 4)
+            && hot.iter().any(|b| b.capacity() == full * 8),
+        "hot partition must ramp through 2x, 4x, and 8x slabs; got {:?}",
+        hot.iter().map(Vec::capacity).collect::<Vec<_>>()
+    );
+
+    // 4. Tight OOM refusal must settle pool to 0.
+    let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4_096));
+    let mut res = TrackedReservation::new("tiny_prog", &tiny_pool);
+    let mut stream = DistinctWorkerStream::<Int32GroupKey, i64>::new(plan, false);
+    let accounted = stream.allocated_bytes();
+    let mut budget = IngestBudget::new(&mut res, accounted);
+    let err = stream.prepare_stage(&mut budget);
+    assert!(matches!(err, Err(DataFusionError::ResourcesExhausted(_))));
+    drop(res);
+    assert_eq!(tiny_pool.reserved(), 0);
+}
+
+/// Verifies one admitted [`DictMergeTable`] and reusable
+/// [`DictLocalGroupCounts`] / [`DictLocalGroupValues`] span multiple
+/// dictionary partitions with exact results and zero leaked grant/pool bytes.
+///
+/// # Panics
+///
+/// Panics if merged counts/values disagree, cached scratch tables are not
+/// retained across partitions, or reservations leak on drop.
+pub(super) fn run_reusable_dict_owner_table_and_local_counts() {
+    let arena = ByteArena::new();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let plan = PartitionPlan::with_bits(4);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    let mut dicts = DictRegistry::for_worker(0);
+    let mut setup_res = TrackedReservation::new("dict_setup", &pool);
+    let mut setup_budget = IngestBudget::new(&mut setup_res, 0);
+    let dict_id = dicts
+        .register_owned_bytes_dict(&mut setup_budget)
+        .expect("dict");
+    let mut keys = Vec::new();
+    for g in 0..8 {
+        let k = dicts
+            .try_register_owned_bytes(dict_id, format!("group-{g}").as_bytes(), &mut setup_budget)
+            .expect("key");
+        keys.push(k);
+    }
+    drop(setup_res);
+
+    for mode in [AggregateOutputMode::Single, AggregateOutputMode::Partial] {
+        let grant = Arc::new(
+            MergePhaseGrant::acquire(&pool, "dict_reuse", 1, 0, Some(8 << 20)).expect("grant"),
+        );
+        let ctx = DictMergeContext {
+            rider_kinds: &[],
+            num_distincts: 1,
+            mode,
+            arena: &arena,
+            dicts: &dicts,
+            hasher: &hasher,
+            memory_pool: &pool,
+            ingest_res: None,
+            cancel: None,
+            owner_share: grant.owner_share(),
+            phase_grant: Some(&grant),
+            diagnostics: None,
+        };
+        let mut scratch =
+            DictFoldScratch::from_sizes([0, 2_000, 0, 0], ctx.owner_share.bytes() / 2);
+        for p in 0..3 {
+            let mut pairs = Vec::with_capacity(1_000);
+            for (gi, &gk) in keys.iter().enumerate() {
+                let gh = dicts
+                    .try_hash_ref(gk, &hasher, &mut DictComparisonScratch::default())
+                    .expect("hash");
+                for v in 0_i64..125 {
+                    let val = i64::from(p * 1_000) + v + i64::try_from(gi).expect("i64");
+                    let ph = combine_pair_hash(gh, mix_u64(val.cast_unsigned()));
+                    pairs.push(DictDistinctPair::new(gk, val, ph));
+                }
+            }
+            let mut emitted = Vec::new();
+            merge_dict_partition(
+                Vec::new(),
+                vec![(0, DictDistinctPartitionChunks::I64(vec![pairs]))],
+                &ctx,
+                plan,
+                &mut scratch,
+                |groups| {
+                    emitted.extend(groups);
+                    Ok(())
+                },
+            )
+            .expect("merge dict partition");
+            assert_eq!(emitted.len(), keys.len());
+            for g in &emitted {
+                if mode.is_partial() {
+                    assert_eq!(g.distinct_values[0].len(), 125);
+                } else {
+                    assert_eq!(g.distinct_counts, [125]);
+                }
+            }
+            assert!(scratch.owner_table.is_some());
+            if mode.is_partial() {
+                assert!(scratch.local_values.is_some());
+            } else {
+                assert!(scratch.local_counts.is_some());
+            }
+        }
+        assert_eq!(
+            scratch.owner_table_control_clears(),
+            Some(3),
+            "reusable dict table must clear retained control storage once per partition"
+        );
+        drop(scratch);
+        assert_eq!(grant.charged_bytes(), 0);
+        drop(grant);
+        assert_eq!(pool.reserved(), 0);
+    }
+}
+
+/// Seeds a single-distinct [`super::DictMergeTable`] at full initial capacity
+/// against `pool`.
+fn seed_full_lazy_dict_merge_table(
+    init_cap: usize,
+    vbv: &Arc<crate::storage::CachedDecodedVarBinView>,
+    hashes: &[u64],
+    pool: &Arc<dyn MemoryPool>,
+) -> (
+    super::DictRegistry,
+    TrackedReservation,
+    u32,
+    super::DictMergeTable,
+    TrackedReservation,
+) {
+    use super::{DictCodeRef, DictMergeTable, DictRegistry, IngestBudget};
+
+    let mut reg_res = TrackedReservation::new("dict_peak_reg", pool);
+    let mut dicts = DictRegistry::for_worker(0);
+    let dict_id = {
+        let mut budget = IngestBudget::new(&mut reg_res, 0);
+        dicts
+            .register_cached_vbv(vbv, &mut budget)
+            .expect("register dict")
+    };
+    let mut table = DictMergeTable::with_capacity(init_cap, 0, 1, false);
+    let mut tracked = TrackedReservation::new("dict_peak_table", pool);
+    tracked
+        .sync_exact(table.allocated_bytes())
+        .expect("initial table reserve");
+    for (i, &h) in hashes.iter().enumerate().take(init_cap) {
+        let code = u32::try_from(i).expect("u32");
+        let _ = table
+            .try_probe_or_insert(
+                DictCodeRef::new(dict_id, code),
+                h,
+                &[],
+                &dicts,
+                &mut tracked,
+                0,
+            )
+            .expect("seed group fits initial capacity");
+    }
+    (dicts, reg_res, dict_id, table, tracked)
+}
+
+/// Verifies [`super::DictMergeTable::try_probe_or_insert`] pre-admits the full
+/// replacement overlap peak (`old + next` buffer bytes) when growing past the
+/// 4,096-group lazy floor, refusing immediately below the required peak with
+/// zero leak or state mutation, and succeeding at the exact peak before
+/// settling back to retained capacity.
+///
+/// # Panics
+///
+/// Panics if admission peak, OOM refusal, post-growth settlement, or zero-leak
+/// cleanup disagrees with the replacement-peak contract.
+pub(super) fn run_dict_merge_table_growth_enforces_replacement_peak_and_settles() {
+    use super::DictCodeRef;
+    use crate::storage::CachedDecodedVarBinView;
+    use vortex::array::arrays::VarBinViewArray;
+
+    const INIT_CAP: usize = 4_096;
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let labels: Vec<String> = (0..=INIT_CAP).map(|i| format!("grp_{i:05}")).collect();
+    let hashes: Vec<u64> = labels
+        .iter()
+        .map(|s| hasher.hash_bytes(s.as_bytes()))
+        .collect();
+    let vbv = Arc::new(CachedDecodedVarBinView::new_uncached(
+        VarBinViewArray::from_iter_str(labels),
+    ));
+
+    let probe_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let (probe_dicts, probe_reg_res, _id, probe_table, probe_tracked) =
+        seed_full_lazy_dict_merge_table(INIT_CAP, &vbv, &hashes, &probe_pool);
+    let reg_bytes = probe_reg_res.reserved_bytes();
+    let alloc_before = probe_table.allocated_bytes();
+    let peak_delta = probe_table.next_insert_peak_growth_bytes();
+    let net_vec_growth =
+        INIT_CAP * (size_of::<DictCodeRef>() + size_of::<u64>() + size_of::<u64>());
+    let count_overlap = INIT_CAP * size_of::<u64>();
+    assert_eq!(
+        peak_delta,
+        net_vec_growth + count_overlap,
+        "group 4097 peak must include the 32 KiB live count-vector overlap"
+    );
+    let required_total = reg_bytes + alloc_before + peak_delta;
+    drop((probe_table, probe_tracked, probe_dicts, probe_reg_res));
+    assert_eq!(probe_pool.reserved(), 0);
+
+    let overflow_code = u32::try_from(INIT_CAP).expect("u32");
+    let overflow_hash = hashes[INIT_CAP];
+
+    let short_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(required_total - 1));
+    let (short_dicts, short_reg_res, short_dict_id, mut short_table, mut short_tracked) =
+        seed_full_lazy_dict_merge_table(INIT_CAP, &vbv, &hashes, &short_pool);
+    let err = short_table
+        .try_probe_or_insert(
+            DictCodeRef::new(short_dict_id, overflow_code),
+            overflow_hash,
+            &[],
+            &short_dicts,
+            &mut short_tracked,
+            0,
+        )
+        .expect_err("pool 1 byte below replacement peak must refuse");
+    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+    assert_eq!(short_table.len(), INIT_CAP);
+    assert_eq!(short_table.allocated_bytes(), alloc_before);
+    assert_eq!(short_tracked.reserved_bytes(), alloc_before);
+    drop((short_table, short_tracked, short_dicts, short_reg_res));
+    assert_eq!(short_pool.reserved(), 0);
+
+    let exact_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(required_total));
+    let (exact_dicts, exact_reg_res, exact_dict_id, mut exact_table, mut exact_tracked) =
+        seed_full_lazy_dict_merge_table(INIT_CAP, &vbv, &hashes, &exact_pool);
+    let slot = exact_table
+        .try_probe_or_insert(
+            DictCodeRef::new(exact_dict_id, overflow_code),
+            overflow_hash,
+            &[],
+            &exact_dicts,
+            &mut exact_tracked,
+            0,
+        )
+        .expect("pool at exact replacement peak must succeed");
+    assert_eq!(slot, INIT_CAP);
+    assert_eq!(exact_table.len(), INIT_CAP + 1);
+    assert_eq!(
+        exact_tracked.reserved_bytes(),
+        exact_table.allocated_bytes()
+    );
+    assert_eq!(
+        exact_tracked.reserved_bytes(),
+        alloc_before + net_vec_growth,
+        "post-growth reservation must settle back by the freed 32 KiB overlap"
+    );
+    drop((exact_table, exact_tracked, exact_dicts, exact_reg_res));
+    assert_eq!(exact_pool.reserved(), 0);
+}
+
+/// Outputs returned by [`run_partial_dict_payload_fold_once`].
+type PartialDictFoldOutcome = (
+    super::DictMergeTable,
+    TrackedReservation,
+    super::PairScratch<super::DictDedupScratch<super::ArenaStr>>,
+    super::DictRegistry,
+    TrackedReservation,
+);
+
+/// Runs one `Partial` dictionary byte-payload fold into a fresh
+/// [`super::DictMergeTable`] against `pool`.
+fn run_partial_dict_payload_fold_once(
+    arena: &ByteArena,
+    arena_val: super::ArenaStr,
+    vbv: &Arc<crate::storage::CachedDecodedVarBinView>,
+    hasher: &LocalByteHasher,
+    plan: PartitionPlan,
+    pool: &Arc<dyn MemoryPool>,
+) -> DataFusionResult<PartialDictFoldOutcome> {
+    use super::{
+        ArenaStr, DedupContext, DictCodeRef, DictComparisonScratch, DictDistinctPair,
+        DictMergeContext, DictMergeTable, DictRegistry, IngestBudget, PairScratch,
+        combine_pair_hash, fold_dict_partition_into_table,
+    };
+
+    let mut reg_res = TrackedReservation::new("partial_xfer_reg", pool);
+    let mut dicts = DictRegistry::for_worker(0);
+    let dict_id = {
+        let mut budget = IngestBudget::new(&mut reg_res, 0);
+        dicts
+            .register_cached_vbv(vbv, &mut budget)
+            .expect("register dict")
+    };
+    let gk = DictCodeRef::new(dict_id, 0);
+    let gh = dicts
+        .try_hash_ref(gk, hasher, &mut DictComparisonScratch::default())
+        .expect("hash group");
+    let ph = combine_pair_hash(gh, arena_val.hash_val(arena, hasher));
+    let chunks = vec![vec![DictDistinctPair::<ArenaStr>::new(gk, arena_val, ph)]];
+
+    let mut table = DictMergeTable::with_capacity(4, 0, 1, true);
+    let mut table_tracked = TrackedReservation::new("partial_xfer_table", pool);
+    table_tracked.sync_exact(table.allocated_bytes())?;
+
+    let merge_ctx = DictMergeContext {
+        rider_kinds: &[],
+        num_distincts: 1,
+        mode: AggregateOutputMode::Partial,
+        arena,
+        dicts: &dicts,
+        hasher,
+        memory_pool: pool,
+        ingest_res: None,
+        cancel: None,
+        owner_share: OwnerRegionShare::with_budget(4 << 20, 1),
+        phase_grant: None,
+        diagnostics: None,
+    };
+    let dedup_ctx = DedupContext {
+        arena,
+        hasher,
+        memory_pool: pool,
+        ingest_res: None,
+        max_dedup_threads: 1,
+        cancel: None,
+        partition_plan: plan,
+        owner_share: OwnerRegionShare::with_budget(2 << 20, 1),
+        phase_grant: None,
+        workers_probe: None,
+    };
+    let mut pair_scratch = PairScratch::new(1, 2 << 20);
+    fold_dict_partition_into_table(
+        &chunks,
+        &mut pair_scratch,
+        0,
+        &mut table,
+        &merge_ctx,
+        &dedup_ctx,
+        &mut table_tracked,
+    )?;
+    Ok((table, table_tracked, pair_scratch, dicts, reg_res))
+}
+
+/// Verifies `Partial` dictionary distinct folding transfers large byte-payload
+/// ownership from [`super::DictLocalGroupValues`] into [`super::DictMergeTable`]
+/// without transient double-charging, succeeding under a tight pool strictly
+/// below `2 * payload_bytes` and refusing cleanly 1 byte below peak with 0 leak.
+///
+/// # Panics
+///
+/// Panics if peak reservation exhibits double-charging, tight-budget transfer
+/// fails, drained scalar payload disagrees, or reservations leak on drop.
+pub(super) fn run_partial_dict_payload_transfer_avoids_transient_double_charge() {
+    use crate::oracle::prepared_scalar_tests::PeakTrackingMemoryPool;
+    use crate::storage::CachedDecodedVarBinView;
+    use vortex::array::arrays::VarBinViewArray;
+
+    const PAYLOAD_BYTES: usize = 512 * 1024;
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let plan = PartitionPlan::with_bits(4);
+    let mut arena = ByteArena::new();
+    let payload_str = "x".repeat(PAYLOAD_BYTES);
+    let arena_val = arena
+        .push_bytes(payload_str.as_bytes(), &hasher)
+        .expect("intern 512 KiB payload");
+    let vbv = Arc::new(CachedDecodedVarBinView::new_uncached(
+        VarBinViewArray::from_iter_str(["grp_0"]),
+    ));
+
+    let tracker = Arc::new(PeakTrackingMemoryPool::new(8 << 20));
+    let track_pool: Arc<dyn MemoryPool> = Arc::clone(&tracker) as Arc<dyn MemoryPool>;
+    let (mut table, mut table_tracked, pair_scratch, dicts, reg_res) =
+        run_partial_dict_payload_fold_once(&arena, arena_val, &vbv, &hasher, plan, &track_pool)
+            .expect("generous fold succeeds");
+    let peak = tracker.peak_reserved();
+    assert!(
+        peak < PAYLOAD_BYTES * 2,
+        "peak reservation ({peak}) must be strictly below 2x payload ({}) — no transient double-charge",
+        PAYLOAD_BYTES * 2
+    );
+    let drained = table
+        .try_drain_groups(&mut table_tracked, None)
+        .expect("drain group");
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].distinct_values[0].len(), 1);
+    assert_eq!(
+        drained[0].distinct_values[0][0].extra_heap_bytes(),
+        PAYLOAD_BYTES
+    );
+    drop((drained, table, table_tracked, pair_scratch, dicts, reg_res));
+    assert_eq!(track_pool.reserved(), 0);
+
+    let tight_ok_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(peak));
+    let (mut ok_table, mut ok_tracked, ok_scratch, ok_dicts, ok_reg) =
+        run_partial_dict_payload_fold_once(&arena, arena_val, &vbv, &hasher, plan, &tight_ok_pool)
+            .expect("tight pool at exact 1x-payload peak must succeed");
+    assert_eq!(ok_tracked.reserved_bytes(), ok_table.allocated_bytes());
+    let ok_groups = ok_table
+        .try_drain_groups(&mut ok_tracked, None)
+        .expect("drain ok group");
+    assert_eq!(ok_groups[0].distinct_values[0].len(), 1);
+    drop((
+        ok_groups, ok_table, ok_tracked, ok_scratch, ok_dicts, ok_reg,
+    ));
+    assert_eq!(tight_ok_pool.reserved(), 0);
+
+    let tight_oom_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(peak - 1));
+    let err =
+        run_partial_dict_payload_fold_once(&arena, arena_val, &vbv, &hasher, plan, &tight_oom_pool)
+            .err()
+            .expect("pool 1 byte below exact peak must refuse");
+    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+    assert_eq!(tight_oom_pool.reserved(), 0);
+}

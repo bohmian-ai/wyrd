@@ -51,8 +51,8 @@ pub fn oracle_region_depot() -> &'static RegionDepot {
     DEPOT.get_or_init(RegionDepot::new)
 }
 
-/// Mutex-protected internal queues, depot pool reservation, and monotonic LRU
-/// clock for [`RegionDepot`].
+/// Mutex-protected internal size-class queues, depot pool reservation, and
+/// monotonic LRU clock for [`RegionDepot`].
 struct RegionDepotState {
     /// Monotonic logical timestamp incremented on each park operation for
     /// global oldest-first LRU eviction across all classes.
@@ -65,12 +65,13 @@ struct RegionDepotState {
     buckets: [VecDeque<(u64, Vec<u8>, usize)>; REGION_CLASSES],
     /// Bitmask of non-empty byte-buffer buckets (`bit k` set iff `!buckets[k].is_empty()`).
     byte_nonempty_mask: u32,
-    /// Alignment- and size-class-indexed compatible backing pools shared across
-    /// distinct `TypeId`s (`align_bucket ∈ 0..ALIGN_BUCKETS`, `class ∈ 0..REGION_CLASSES`).
-    aligned_buckets: [[VecDeque<(u64, ParkedAlignedBuf)>; REGION_CLASSES]; ALIGN_BUCKETS],
-    /// Count of entries parked across `aligned_buckets` so byte-only paths skip
-    /// scanning all `ALIGN_BUCKETS * REGION_CLASSES` queues.
-    aligned_entries: usize,
+    /// Carrier-kind- and size-class-indexed compatible backing pools shared
+    /// across distinct `TypeId`s (`kind ∈ 0..ALIGNED_CARRIER_KINDS`, `class ∈ 0..REGION_CLASSES`).
+    aligned_buckets: [[VecDeque<(u64, ParkedAlignedBuf)>; REGION_CLASSES]; ALIGNED_CARRIER_KINDS],
+    /// Per-carrier bitmask of non-empty size classes (`bit k` set iff `!aligned_buckets[kind][k].is_empty()`).
+    aligned_nonempty_mask: [u32; ALIGNED_CARRIER_KINDS],
+    /// Bitmask of non-empty canonical carriers (`bit kind` set iff `aligned_nonempty_mask[kind] != 0`).
+    aligned_kind_mask: u16,
     /// Fallback size-classed typed `Vec<T>` buckets for exotic alignments/sizes.
     typed_buckets: HashMap<(TypeId, usize), VecDeque<(u64, TypedParkedBuf)>>,
 }
@@ -84,7 +85,8 @@ impl RegionDepotState {
             buckets: std::array::from_fn(|_| VecDeque::new()),
             byte_nonempty_mask: 0,
             aligned_buckets: std::array::from_fn(|_| std::array::from_fn(|_| VecDeque::new())),
-            aligned_entries: 0,
+            aligned_nonempty_mask: [0; ALIGNED_CARRIER_KINDS],
+            aligned_kind_mask: 0,
             typed_buckets: HashMap::new(),
         }
     }
@@ -96,6 +98,42 @@ impl RegionDepotState {
             && let Some(res) = &mut self.reservation
         {
             res.shrink(freed.min(res.size()));
+        }
+    }
+
+    /// Advances and returns the next monotonic park timestamp.
+    #[inline]
+    fn next_stamp(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    /// Parks a cleared `Vec<u8>` in floor class `class` and marks it non-empty.
+    #[inline]
+    fn push_byte_buf(&mut self, class: usize, buf: Vec<u8>, cap: usize) {
+        let stamp = self.next_stamp();
+        self.buckets[class].push_back((stamp, buf, cap));
+        self.byte_nonempty_mask |= 1u32 << class;
+    }
+
+    /// Parks a canonical alignment carrier in `(kind, class)` and updates
+    /// carrier and class non-empty bitmasks.
+    #[inline]
+    fn push_aligned_buf(&mut self, kind: usize, class: usize, carrier: ParkedAlignedBuf) {
+        let stamp = self.next_stamp();
+        self.aligned_buckets[kind][class].push_back((stamp, carrier));
+        self.aligned_nonempty_mask[kind] |= 1u32 << class;
+        self.aligned_kind_mask |= 1u16 << kind;
+    }
+
+    /// Clears empty class/carrier bits for `aligned_buckets[kind][class]`.
+    #[inline]
+    fn sync_aligned_empty(&mut self, kind: usize, class: usize) {
+        if self.aligned_buckets[kind][class].is_empty() {
+            self.aligned_nonempty_mask[kind] &= !(1u32 << class);
+            if self.aligned_nonempty_mask[kind] == 0 {
+                self.aligned_kind_mask &= !(1u16 << kind);
+            }
         }
     }
 }
@@ -300,7 +338,11 @@ pub struct RegionDepot {
     /// High-water mark of governed pool `reserved()` bytes observed through
     /// the paired reclaiming pool handle.
     peak_reserved: AtomicUsize,
-    /// Protected size-class deques, depot reservation, and monotonic LRU clock.
+    /// Test-only counter of exact-capacity bin probes performed during
+    /// checkouts to verify bounded lookup complexity.
+    #[cfg(test)]
+    lookup_probes: AtomicU64,
+    /// Protected exact-capacity bins, depot reservation, and monotonic LRU clock.
     state: Mutex<RegionDepotState>,
 }
 
@@ -349,6 +391,8 @@ impl RegionDepot {
             evictions: AtomicU64::new(0),
             trims: AtomicU64::new(0),
             peak_reserved: AtomicUsize::new(0),
+            #[cfg(test)]
+            lookup_probes: AtomicU64::new(0),
             state: Mutex::new(RegionDepotState::new(None)),
         }
     }
@@ -384,6 +428,8 @@ impl RegionDepot {
             evictions: AtomicU64::new(0),
             trims: AtomicU64::new(0),
             peak_reserved: AtomicUsize::new(0),
+            #[cfg(test)]
+            lookup_probes: AtomicU64::new(0),
             state: Mutex::new(RegionDepotState::new(Some(reservation))),
         });
         let reclaiming: Arc<dyn MemoryPool> = Arc::new(ReclaimingMemoryPool {
@@ -484,6 +530,21 @@ impl RegionDepot {
     #[must_use]
     pub fn trims(&self) -> u64 {
         self.trims.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Returns cumulative exact-capacity bin probes performed across checkouts.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn lookup_probes(&self) -> u64 {
+        self.lookup_probes.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Records one bin probe during a test checkout.
+    #[cfg(test)]
+    #[inline]
+    fn record_lookup_probe(&self) {
+        self.lookup_probes.fetch_add(1, AtomicOrdering::Relaxed);
     }
 
     /// Returns the number of checkout requests that bypassed depot lookup
@@ -636,48 +697,50 @@ impl RegionDepot {
         }
     }
 
-    /// Computes the floor power-of-two size-class index for [`Self::put_vec`]
-    /// when `elem_size > 0` and `cap_bytes >= REGION_MIN`.
+    /// Returns the inclusive minimum byte capacity belonging to floor size
+    /// class `class`.
     #[inline]
-    #[must_use]
-    const fn park_typed_class_of<T>(cap_bytes: usize) -> Option<usize> {
-        if size_of::<T>() == 0 || cap_bytes < REGION_MIN {
-            return None;
-        }
-        Some(Self::park_class_of(cap_bytes))
+    const fn class_min_bytes(class: usize) -> usize {
+        REGION_MIN << class
     }
 
     /// Computes `(lo, hi, upper_bytes)` class search bounds for a checkout
     /// requiring at least `min_bytes` and at most `max_bytes` bytes.
     #[inline]
-    const fn checkout_bounds(want: usize, max_bytes: usize) -> (usize, usize, usize) {
-        let c = Self::take_class_of(want);
-        let lo = c.saturating_sub(1);
+    const fn checkout_bounds(min_bytes: usize, max_bytes: usize) -> (usize, usize, usize) {
+        let lo = Self::park_class_of(min_bytes);
         if max_bytes == usize::MAX {
             (lo, REGION_CLASSES - 1, usize::MAX)
         } else {
-            let max_c = Self::park_class_of(max_bytes);
-            let hi = if max_c > c + 1 { max_c } else { c + 1 };
-            let hi = if hi < REGION_CLASSES {
-                hi
-            } else {
-                REGION_CLASSES - 1
-            };
+            let hi = Self::park_class_of(max_bytes);
             (lo, hi, max_bytes)
         }
     }
 
+    /// Pops entry `idx` from `queue` in `O(1)` when `idx` is at the back,
+    /// falling back to `VecDeque::remove` for interior indices.
+    #[inline]
+    fn pop_deque_at<T>(queue: &mut VecDeque<T>, idx: usize) -> Option<T> {
+        if idx + 1 == queue.len() {
+            queue.pop_back()
+        } else {
+            queue.remove(idx)
+        }
+    }
+
     /// Pops the smallest parked `Vec<u8>` satisfying `min_bytes` and `policy`
-    /// without releasing the depot's pool reservation yet (unless
-    /// `release_immediately`), filtering before removal so oversized entries
-    /// stay parked for larger future requests.
+    /// (breaking equal-capacity ties LIFO and short-circuiting immediately on
+    /// an exact floor-capacity match or non-empty lower class) without
+    /// releasing the depot's pool reservation yet (unless `release_immediately`),
+    /// filtering before removal so oversized entries stay parked for larger
+    /// future requests.
     fn pop_parked_bytes_deferred(
         &self,
         min_bytes: usize,
         policy: ByteCheckoutPolicy,
         release_immediately: bool,
     ) -> Option<(Vec<u8>, usize)> {
-        if min_bytes == 0 {
+        if min_bytes == 0 || self.entries.load(AtomicOrdering::Acquire) == 0 {
             return None;
         }
         let want = Self::region_bytes(min_bytes);
@@ -685,7 +748,7 @@ impl RegionDepot {
             ByteCheckoutPolicy::RawCovering => {
                 let c = Self::take_class_of(want);
                 (
-                    c.saturating_sub(1),
+                    Self::park_class_of(min_bytes),
                     (c + 1).min(REGION_CLASSES - 1),
                     want.saturating_mul(4),
                 )
@@ -694,7 +757,7 @@ impl RegionDepot {
                 if min_bytes > max_bytes {
                     return None;
                 }
-                Self::checkout_bounds(want, max_bytes)
+                Self::checkout_bounds(min_bytes, max_bytes)
             }
         };
         #[cfg(test)]
@@ -702,19 +765,28 @@ impl RegionDepot {
         let taken = {
             let mut state = self.state.lock().ok()?;
             let mut best: Option<(usize, usize, usize)> = None;
-            for k in lo..=hi {
+            'search: for k in lo..=hi {
                 if (state.byte_nonempty_mask & (1u32 << k)) == 0 {
                     continue;
                 }
+                let floor_cap = min_bytes.max(Self::class_min_bytes(k));
                 for (i, (_, b, _)) in state.buckets[k].iter().enumerate().rev() {
+                    #[cfg(test)]
+                    self.record_lookup_probe();
                     let cap = b.capacity();
                     if cap >= min_bytes && cap <= upper && best.is_none_or(|prev| cap < prev.0) {
                         best = Some((cap, k, i));
+                        if cap == floor_cap {
+                            break 'search;
+                        }
                     }
+                }
+                if best.is_some() {
+                    break;
                 }
             }
             let (_, k, i) = best?;
-            let (_, b, charged) = state.buckets[k].remove(i)?;
+            let (_, b, charged) = Self::pop_deque_at(&mut state.buckets[k], i)?;
             if state.buckets[k].is_empty() {
                 state.byte_nonempty_mask &= !(1u32 << k);
             }
@@ -740,6 +812,7 @@ impl RegionDepot {
     #[inline]
     fn release_checkout_charge(&self, charged: usize) {
         if charged > 0
+            && self.pool.is_some()
             && let Ok(mut state) = self.state.lock()
         {
             state.shrink_reservation(charged);
@@ -793,8 +866,7 @@ impl RegionDepot {
         } else {
             ByteCheckoutPolicy::MaxBytes(max_bytes)
         };
-        if let Some((buf, charged)) = self.pop_parked_bytes_deferred(min_bytes, policy, false) {
-            self.release_checkout_charge(charged);
+        if let Some((buf, _)) = self.pop_parked_bytes_deferred(min_bytes, policy, true) {
             return buf;
         }
         self.record_miss(want);
@@ -943,10 +1015,7 @@ impl RegionDepot {
         let parked = if let Ok(mut state) = self.state.lock()
             && self.admit_park_locked(&mut state, cap, &mut evicted)
         {
-            state.clock = state.clock.wrapping_add(1);
-            let stamp = state.clock;
-            state.buckets[class].push_back((stamp, buf, cap));
-            state.byte_nonempty_mask |= 1u32 << class;
+            state.push_byte_buf(class, buf, cap);
             self.parked_bytes.fetch_add(cap, AtomicOrdering::Relaxed);
             self.returned_bytes.fetch_add(
                 u64::try_from(cap).unwrap_or(u64::MAX),
@@ -1029,18 +1098,24 @@ impl RegionDepot {
                 queue.clear();
             }
             state.byte_nonempty_mask = 0;
-            if state.aligned_entries > 0 {
-                for classes in &mut state.aligned_buckets {
-                    for queue in classes {
-                        for (_, buf) in queue.iter() {
-                            freed = freed.saturating_add(buf.capacity_bytes());
-                            removed += 1;
-                        }
-                        queue.clear();
+            let mut kind_mask = state.aligned_kind_mask;
+            while kind_mask != 0 {
+                let kind = kind_mask.trailing_zeros() as usize;
+                kind_mask &= kind_mask - 1;
+                let mut class_mask = state.aligned_nonempty_mask[kind];
+                while class_mask != 0 {
+                    let k = class_mask.trailing_zeros() as usize;
+                    class_mask &= class_mask - 1;
+                    let queue = &mut state.aligned_buckets[kind][k];
+                    for (_, buf) in queue.iter() {
+                        freed = freed.saturating_add(buf.capacity_bytes());
+                        removed += 1;
                     }
+                    queue.clear();
                 }
-                state.aligned_entries = 0;
+                state.aligned_nonempty_mask[kind] = 0;
             }
+            state.aligned_kind_mask = 0;
             if !state.typed_buckets.is_empty() {
                 for queue in state.typed_buckets.values_mut() {
                     for (_, entry) in queue.iter() {
@@ -1060,72 +1135,111 @@ impl RegionDepot {
         }
     }
 
-    /// Pops the smallest compatible aligned buffer from `state.aligned_buckets[ab]`
-    /// across `lo..=hi` satisfying `capacity >= min_elems` and
-    /// `capacity * size_of::<T>() <= upper`, filtering before removal so oversized
-    /// allocations stay parked for larger future requests.
-    fn pop_aligned_vec_locked<T: Send + 'static>(
+    /// Scans compatible carrier queues across classes `lo..=hi` (ordered by
+    /// ascending size class, then ascending carrier `elem_size`, then LIFO)
+    /// and returns `(capacity_bytes, kind, class, idx)` for the smallest
+    /// compatible entry, short-circuiting immediately on an exact floor match
+    /// or after the lowest non-empty matching class.
+    fn find_smallest_aligned_locked(
         &self,
-        state: &mut RegionDepotState,
-        ab: usize,
+        state: &RegionDepotState,
+        kinds: &[usize],
         (lo, hi): (usize, usize),
-        min_elems: usize,
-        upper: usize,
-    ) -> Option<(ParkedAlignedBuf, usize)> {
-        let elem_size = size_of::<T>();
+        (min_bytes, upper): (usize, usize),
+    ) -> Option<(usize, usize, usize, usize)> {
         let mut best: Option<(usize, usize, usize, usize)> = None;
-        for k in lo..=hi {
-            for (i, (_, b)) in state.aligned_buckets[ab][k].iter().enumerate().rev() {
-                let cap = b.capacity_bytes();
-                let fits = b.compatible_with::<T>()
-                    && cap / elem_size >= min_elems
-                    && (cap / elem_size)
-                        .checked_mul(elem_size)
-                        .is_some_and(|bytes| bytes <= upper);
-                let rank = (cap, b.elem_size());
-                if fits && best.is_none_or(|prev| rank < (prev.0, prev.1)) {
-                    best = Some((cap, b.elem_size(), k, i));
+        'search: for k in lo..=hi {
+            let bit = 1u32 << k;
+            let floor_cap = min_bytes.max(Self::class_min_bytes(k));
+            for &kind in kinds {
+                if (state.aligned_nonempty_mask[kind] & bit) == 0 {
+                    continue;
+                }
+                for (i, (_, b)) in state.aligned_buckets[kind][k].iter().enumerate().rev() {
+                    #[cfg(test)]
+                    self.record_lookup_probe();
+                    let cap = b.capacity_bytes();
+                    if cap >= min_bytes && cap <= upper && best.is_none_or(|prev| cap < prev.0) {
+                        best = Some((cap, kind, k, i));
+                        if cap == floor_cap {
+                            break 'search;
+                        }
+                    }
                 }
             }
+            if best.is_some() {
+                break;
+            }
         }
-        let (_, _, k, i) = best?;
-        let (_, b) = state.aligned_buckets[ab][k].remove(i)?;
-        let charged = b.capacity_bytes();
-        state.aligned_entries = state.aligned_entries.saturating_sub(1);
+        best
+    }
+
+    /// Pops the smallest compatible aligned buffer across `kinds` and `lo..=hi`
+    /// satisfying `min_bytes <= capacity_bytes <= upper`, preferring the
+    /// smallest `(capacity_bytes, elem_size)` rank with LIFO tie-breaking and
+    /// `O(1)` exact-floor short-circuiting.
+    fn pop_aligned_vec_locked(
+        &self,
+        state: &mut RegionDepotState,
+        kinds: &[usize],
+        classes: (usize, usize),
+        bounds: (usize, usize),
+        release_immediately: bool,
+    ) -> Option<(ParkedAlignedBuf, usize)> {
+        if state.aligned_kind_mask == 0 {
+            return None;
+        }
+        let (_, kind, k, i) = self.find_smallest_aligned_locked(state, kinds, classes, bounds)?;
+        let (_, buf) = Self::pop_deque_at(&mut state.aligned_buckets[kind][k], i)?;
+        state.sync_aligned_empty(kind, k);
+        let charged = buf.capacity_bytes();
         self.parked_bytes
             .fetch_sub(charged, AtomicOrdering::Relaxed);
         self.entries.fetch_sub(1, AtomicOrdering::Release);
+        if release_immediately {
+            state.shrink_reservation(charged);
+        }
         self.takes.fetch_add(1, AtomicOrdering::Relaxed);
-        Some((b, charged))
+        Some((buf, charged))
     }
 
     /// Pops the smallest compatible typed fallback buffer from
     /// `state.typed_buckets` across `lo..=hi` satisfying
-    /// `min_bytes <= entry.bytes <= upper`, filtering before removal.
+    /// `min_bytes <= entry.bytes <= upper`, filtering before removal with LIFO
+    /// tie-breaking and exact-floor short-circuiting.
     fn pop_typed_vec_locked(
         &self,
         state: &mut RegionDepotState,
         type_id: TypeId,
         (lo, hi): (usize, usize),
-        min_bytes: usize,
-        upper: usize,
+        (min_bytes, upper): (usize, usize),
+        release_immediately: bool,
     ) -> Option<(Box<dyn Any + Send>, usize)> {
         let mut best: Option<(usize, usize, usize)> = None;
-        for k in lo..=hi {
+        'search: for k in lo..=hi {
             if let Some(queue) = state.typed_buckets.get(&(type_id, k)) {
+                let floor_cap = min_bytes.max(Self::class_min_bytes(k));
                 for (i, (_, e)) in queue.iter().enumerate().rev() {
+                    #[cfg(test)]
+                    self.record_lookup_probe();
                     if e.bytes >= min_bytes
                         && e.bytes <= upper
                         && best.is_none_or(|prev| e.bytes < prev.0)
                     {
                         best = Some((e.bytes, k, i));
+                        if e.bytes == floor_cap {
+                            break 'search;
+                        }
                     }
+                }
+                if best.is_some() {
+                    break;
                 }
             }
         }
         let (_, k, i) = best?;
         let key = (type_id, k);
-        let (_, entry) = state.typed_buckets.get_mut(&key)?.remove(i)?;
+        let (_, entry) = Self::pop_deque_at(state.typed_buckets.get_mut(&key)?, i)?;
         if state
             .typed_buckets
             .get(&key)
@@ -1136,14 +1250,18 @@ impl RegionDepot {
         let charged = entry.bytes;
         self.parked_bytes
             .fetch_sub(charged, AtomicOrdering::Relaxed);
-        self.entries.fetch_sub(1, AtomicOrdering::Relaxed);
+        self.entries.fetch_sub(1, AtomicOrdering::Release);
+        if release_immediately {
+            state.shrink_reservation(charged);
+        }
         self.takes.fetch_add(1, AtomicOrdering::Relaxed);
         Some((entry.buf, charged))
     }
 
     /// Pops the smallest parked `Vec<T>` satisfying `capacity >= min_elems`
-    /// and `capacity * size_of::<T>() <= max_bytes` without releasing the
-    /// depot's pool reservation yet, returning `(vec, charged_bytes)`.
+    /// and `capacity * size_of::<T>() <= max_bytes`, releasing the depot's
+    /// pool reservation immediately when `release_immediately` is `true` or
+    /// deferring release until [`Self::release_checkout_charge`] otherwise.
     ///
     /// Oversized allocations are filtered out before removal so they remain
     /// parked for future requests.
@@ -1151,9 +1269,10 @@ impl RegionDepot {
         &self,
         min_elems: usize,
         max_bytes: usize,
+        release_immediately: bool,
     ) -> Option<(Vec<T>, usize)> {
         let elem_size = size_of::<T>();
-        if min_elems == 0 || elem_size == 0 {
+        if min_elems == 0 || elem_size == 0 || self.entries.load(AtomicOrdering::Acquire) == 0 {
             return None;
         }
         let min_bytes = min_elems.checked_mul(elem_size)?;
@@ -1164,7 +1283,7 @@ impl RegionDepot {
             let (buf, charged) = self.pop_parked_bytes_deferred(
                 min_bytes,
                 ByteCheckoutPolicy::MaxBytes(max_bytes),
-                false,
+                release_immediately,
             )?;
             let mut slot = Some(buf);
             let vec = (&mut slot as &mut dyn Any)
@@ -1174,15 +1293,18 @@ impl RegionDepot {
                 .expect("slot populated");
             return Some((vec, charged));
         }
-        let want = Self::region_bytes(min_bytes);
-        let (lo, hi, upper) = Self::checkout_bounds(want, max_bytes);
-        if ParkedAlignedBuf::supports_type::<T>()
-            && let Some(ab) = ParkedAlignedBuf::align_bucket(align_of::<T>())
-        {
+        let (lo, hi, upper) = Self::checkout_bounds(min_bytes, max_bytes);
+        if let Some(kinds) = ParkedAlignedBuf::compatible_kinds::<T>() {
             #[cfg(test)]
             reservation_counters::note_lock_acquire();
             let popped = self.state.lock().ok().and_then(|mut s| {
-                self.pop_aligned_vec_locked::<T>(&mut s, ab, (lo, hi), min_elems, upper)
+                self.pop_aligned_vec_locked(
+                    &mut s,
+                    kinds,
+                    (lo, hi),
+                    (min_bytes, upper),
+                    release_immediately,
+                )
             });
             if let Some((carrier, charged)) = popped {
                 let mut vec: Vec<T> = carrier.into_vec();
@@ -1194,14 +1316,22 @@ impl RegionDepot {
             #[cfg(test)]
             reservation_counters::note_lock_acquire();
             let popped = self.state.lock().ok().and_then(|mut s| {
-                self.pop_typed_vec_locked(&mut s, type_id, (lo, hi), min_bytes, upper)
+                self.pop_typed_vec_locked(
+                    &mut s,
+                    type_id,
+                    (lo, hi),
+                    (min_bytes, upper),
+                    release_immediately,
+                )
             });
             if let Some((boxed, charged)) = popped {
                 if let Ok(mut vec) = boxed.downcast::<Vec<T>>() {
                     vec.clear();
                     return Some((*vec, charged));
                 }
-                self.release_checkout_charge(charged);
+                if !release_immediately {
+                    self.release_checkout_charge(charged);
+                }
             }
         }
         None
@@ -1237,7 +1367,9 @@ impl RegionDepot {
         let want = Self::region_bytes(min_bytes);
         let target_elems = want.div_ceil(elem_size).max(min_elems);
         let target_bytes = target_elems.saturating_mul(elem_size);
-        if let Some((vec, charged)) = self.pop_parked_vec_deferred::<T>(min_elems, target_bytes) {
+        if let Some((vec, charged)) =
+            self.pop_parked_vec_deferred::<T>(min_elems, target_bytes, false)
+        {
             let actual = vec.capacity().saturating_mul(elem_size);
             if let Err(err) = reservation.sync_exact(actual) {
                 drop(vec);
@@ -1273,8 +1405,7 @@ impl RegionDepot {
         }
         let want = Self::region_bytes(min_bytes);
         let target_elems = want.div_ceil(elem_size).max(min_elems);
-        if let Some((vec, charged)) = self.pop_parked_vec_deferred::<T>(min_elems, usize::MAX) {
-            self.release_checkout_charge(charged);
+        if let Some((vec, _)) = self.pop_parked_vec_deferred::<T>(min_elems, usize::MAX, true) {
             return vec;
         }
         self.record_miss(want);
@@ -1305,8 +1436,7 @@ impl RegionDepot {
         }
         let want = Self::region_bytes(min_bytes);
         let target_elems = want.div_ceil(elem_size).max(min_elems);
-        if let Some((vec, charged)) = self.pop_parked_vec_deferred::<T>(min_elems, max_bytes) {
-            self.release_checkout_charge(charged);
+        if let Some((vec, _)) = self.pop_parked_vec_deferred::<T>(min_elems, max_bytes, true) {
             return vec;
         }
         self.record_miss(want);
@@ -1336,28 +1466,22 @@ impl RegionDepot {
         if cap_bytes < REGION_MIN {
             return;
         }
-        let Some(class) = Self::park_typed_class_of::<T>(cap_bytes) else {
-            return;
-        };
         vec.clear();
         let mut evicted = EvictedBuffers::default();
         let parked = match ParkedAlignedBuf::try_from_empty_vec(vec) {
             Ok(carrier) => {
-                let ab = ParkedAlignedBuf::align_bucket(align_of::<T>())
-                    .expect("canonical carrier has valid alignment bucket");
+                let kind = carrier.kind_index();
                 let actual_bytes = carrier.capacity_bytes();
                 if actual_bytes < REGION_MIN {
                     return;
                 }
+                let class = Self::park_class_of(actual_bytes);
                 #[cfg(test)]
                 reservation_counters::note_lock_acquire();
                 if let Ok(mut state) = self.state.lock()
                     && self.admit_park_locked(&mut state, actual_bytes, &mut evicted)
                 {
-                    state.clock = state.clock.wrapping_add(1);
-                    let stamp = state.clock;
-                    state.aligned_buckets[ab][class].push_back((stamp, carrier));
-                    state.aligned_entries += 1;
+                    state.push_aligned_buf(kind, class, carrier);
                     self.parked_bytes
                         .fetch_add(actual_bytes, AtomicOrdering::Relaxed);
                     self.returned_bytes.fetch_add(
@@ -1372,6 +1496,7 @@ impl RegionDepot {
                 }
             }
             Err(vec) => {
+                let class = Self::park_class_of(cap_bytes);
                 let key = (TypeId::of::<T>(), class);
                 let entry = TypedParkedBuf {
                     bytes: cap_bytes,
@@ -1382,8 +1507,7 @@ impl RegionDepot {
                 if let Ok(mut state) = self.state.lock()
                     && self.admit_park_locked(&mut state, cap_bytes, &mut evicted)
                 {
-                    state.clock = state.clock.wrapping_add(1);
-                    let stamp = state.clock;
+                    let stamp = state.next_stamp();
                     state
                         .typed_buckets
                         .entry(key)
@@ -1395,7 +1519,7 @@ impl RegionDepot {
                         u64::try_from(cap_bytes).unwrap_or(u64::MAX),
                         AtomicOrdering::Relaxed,
                     );
-                    self.entries.fetch_add(1, AtomicOrdering::Relaxed);
+                    self.entries.fetch_add(1, AtomicOrdering::Release);
                     self.enforce_soft_cap_locked(&mut state, &mut evicted);
                     true
                 } else {
@@ -1446,9 +1570,8 @@ impl RegionDepot {
             if cap < REGION_MIN {
                 continue;
             }
-            let class = Self::park_class_of(cap);
             buf.clear();
-            staged.push((class, buf));
+            staged.push((cap, buf));
         }
         if staged.is_empty() {
             return;
@@ -1457,13 +1580,10 @@ impl RegionDepot {
         #[cfg(test)]
         reservation_counters::note_lock_acquire();
         if let Ok(mut state) = self.state.lock() {
-            for (class, buf) in staged {
-                let cap = buf.capacity();
+            for (cap, buf) in staged {
+                let class = Self::park_class_of(cap);
                 if self.admit_park_locked(&mut state, cap, &mut evicted) {
-                    state.clock = state.clock.wrapping_add(1);
-                    let stamp = state.clock;
-                    state.buckets[class].push_back((stamp, buf, cap));
-                    state.byte_nonempty_mask |= 1u32 << class;
+                    state.push_byte_buf(class, buf, cap);
                     self.parked_bytes.fetch_add(cap, AtomicOrdering::Relaxed);
                     self.returned_bytes.fetch_add(
                         u64::try_from(cap).unwrap_or(u64::MAX),
@@ -1494,20 +1614,19 @@ impl RegionDepot {
             if cap_bytes < REGION_MIN {
                 continue;
             }
-            let Some(class) = Self::park_typed_class_of::<T>(cap_bytes) else {
-                continue;
-            };
             vec.clear();
             match ParkedAlignedBuf::try_from_empty_vec(vec) {
                 Ok(carrier) => {
-                    let ab = ParkedAlignedBuf::align_bucket(align_of::<T>())
-                        .expect("canonical carrier has valid alignment bucket");
-                    if carrier.capacity_bytes() < REGION_MIN {
+                    let kind = carrier.kind_index();
+                    let actual_bytes = carrier.capacity_bytes();
+                    if actual_bytes < REGION_MIN {
                         continue;
                     }
-                    staged_aligned.push((ab, class, carrier));
+                    let class = Self::park_class_of(actual_bytes);
+                    staged_aligned.push((kind, class, carrier));
                 }
                 Err(vec) => {
+                    let class = Self::park_class_of(cap_bytes);
                     staged_typed.push((
                         class,
                         TypedParkedBuf {
@@ -1539,13 +1658,10 @@ impl RegionDepot {
         staged_aligned: Vec<(usize, usize, ParkedAlignedBuf)>,
         evicted: &mut EvictedBuffers,
     ) {
-        for (ab, class, carrier) in staged_aligned {
+        for (kind, class, carrier) in staged_aligned {
             let actual_bytes = carrier.capacity_bytes();
             if self.admit_park_locked(state, actual_bytes, evicted) {
-                state.clock = state.clock.wrapping_add(1);
-                let stamp = state.clock;
-                state.aligned_buckets[ab][class].push_back((stamp, carrier));
-                state.aligned_entries += 1;
+                state.push_aligned_buf(kind, class, carrier);
                 self.parked_bytes
                     .fetch_add(actual_bytes, AtomicOrdering::Relaxed);
                 self.returned_bytes.fetch_add(
@@ -1572,8 +1688,7 @@ impl RegionDepot {
         for (class, entry) in staged_typed {
             let cap_bytes = entry.bytes;
             if self.admit_park_locked(state, cap_bytes, evicted) {
-                state.clock = state.clock.wrapping_add(1);
-                let stamp = state.clock;
+                let stamp = state.next_stamp();
                 state
                     .typed_buckets
                     .entry((type_id, class))
@@ -1585,7 +1700,7 @@ impl RegionDepot {
                     u64::try_from(cap_bytes).unwrap_or(u64::MAX),
                     AtomicOrdering::Relaxed,
                 );
-                self.entries.fetch_add(1, AtomicOrdering::Relaxed);
+                self.entries.fetch_add(1, AtomicOrdering::Release);
                 self.enforce_soft_cap_locked(state, evicted);
             } else {
                 self.evictions.fetch_add(1, AtomicOrdering::Relaxed);
@@ -1594,7 +1709,7 @@ impl RegionDepot {
         }
     }
 
-    /// Pops the single globally oldest parked entry across all queues,
+    /// Pops the single globally oldest parked entry across all non-empty queues,
     /// updating `parked_bytes`, `entries`, and the depot's pool reservation.
     fn evict_oldest_one_locked(
         &self,
@@ -1606,7 +1721,7 @@ impl RegionDepot {
         enum OldestEntry {
             /// Oldest entry lives in a byte-buffer class queue.
             Bytes(usize, u64),
-            /// Oldest entry lives in an alignment-bucketed class queue.
+            /// Oldest entry lives in a carrier-kind aligned class queue.
             Aligned(usize, usize, u64),
             /// Oldest entry lives in a fallback typed `Vec<T>` class queue.
             Typed((TypeId, usize), u64),
@@ -1628,14 +1743,18 @@ impl RegionDepot {
                 oldest = Some(OldestEntry::Bytes(class, stamp));
             }
         }
-        if state.aligned_entries > 0 {
-            for (ab, classes) in state.aligned_buckets.iter().enumerate() {
-                for (class, queue) in classes.iter().enumerate() {
-                    if let Some(&(stamp, _)) = queue.front()
-                        && oldest.as_ref().is_none_or(|prev| stamp < stamp_of(prev))
-                    {
-                        oldest = Some(OldestEntry::Aligned(ab, class, stamp));
-                    }
+        let mut kind_mask = state.aligned_kind_mask;
+        while kind_mask != 0 {
+            let kind = kind_mask.trailing_zeros() as usize;
+            kind_mask &= kind_mask - 1;
+            let mut class_mask = state.aligned_nonempty_mask[kind];
+            while class_mask != 0 {
+                let class = class_mask.trailing_zeros() as usize;
+                class_mask &= class_mask - 1;
+                if let Some(&(stamp, _)) = state.aligned_buckets[kind][class].front()
+                    && oldest.as_ref().is_none_or(|prev| stamp < stamp_of(prev))
+                {
+                    oldest = Some(OldestEntry::Aligned(kind, class, stamp));
                 }
             }
         }
@@ -1655,9 +1774,9 @@ impl RegionDepot {
                 evicted.push_bytes(buf);
                 charged
             }
-            OldestEntry::Aligned(ab, class, _) => {
-                let (_, buf) = state.aligned_buckets[ab][class].pop_front()?;
-                state.aligned_entries = state.aligned_entries.saturating_sub(1);
+            OldestEntry::Aligned(kind, class, _) => {
+                let (_, buf) = state.aligned_buckets[kind][class].pop_front()?;
+                state.sync_aligned_empty(kind, class);
                 let freed = buf.capacity_bytes();
                 evicted.push_aligned(buf);
                 freed
@@ -2057,7 +2176,7 @@ mod stream;
 pub use stream::TrackedReservation;
 #[cfg(test)]
 pub(crate) use stream::try_estimate_flat_tag_table_bytes;
-use stream::{ALIGN_BUCKETS, EvictedBuffers, ParkedAlignedBuf, TypedParkedBuf};
+use stream::{ALIGNED_CARRIER_KINDS, EvictedBuffers, ParkedAlignedBuf, TypedParkedBuf};
 pub(crate) use stream::{
     CancelOnDropGuard, IngestReservationPool, RetainedBatchStream, RetainedBatches,
     abort_and_drain_join_set, estimate_flat_tag_table_bytes, flat_tag_table_next_growth_peak,

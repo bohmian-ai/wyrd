@@ -2,6 +2,12 @@
 /// refinement.
 const CHILD_ROUTES: usize = 8;
 
+/// Initial slot floor for lazy-growing reusable direct merge tables when
+/// incoming distinct-pair counts exceed likely group cardinality. Keeps the
+/// opening table L2-resident and lets rare high-cardinality partitions grow
+/// lazily once and stay warm for subsequent partitions on the same owner.
+const DIRECT_OWNER_TABLE_INIT_CAP: usize = 4_096;
+
 /// Admitted capacity and budget parameters for one partition merge.
 struct PartitionMergeAdmission {
     /// Total incoming rider rows across all chunks.
@@ -20,8 +26,10 @@ struct PartitionMergeAdmission {
     max_groups: usize,
     /// Conservative upper bound on distinct groups in this partition.
     group_bound: usize,
-    /// Direct-path initial table capacity.
+    /// Direct-path upper group bound.
     direct_init_cap: usize,
+    /// Direct-path opening table capacity when allocating a fresh owner table.
+    direct_start_cap: usize,
     /// Direct-path estimated table allocation in bytes.
     direct_est_bytes: usize,
 }
@@ -102,6 +110,13 @@ fn admit_partition_merge<K: MergeGroupKey>(
 
     let group_bound = total_rows.saturating_add(total_pairs);
     let direct_init_cap = group_bound.min(max_groups);
+    let direct_start_cap = if direct_threshold.is_some() {
+        direct_init_cap
+    } else {
+        total_rows
+            .max(DIRECT_OWNER_TABLE_INIT_CAP)
+            .min(direct_init_cap)
+    };
     let direct_est_bytes = MergeTable::<K>::estimate_capacity_bytes(
         direct_init_cap,
         ctx.rider_kinds.len(),
@@ -118,12 +133,43 @@ fn admit_partition_merge<K: MergeGroupKey>(
         max_groups,
         group_bound,
         direct_init_cap,
+        direct_start_cap,
         direct_est_bytes,
     }))
 }
 
-/// Phase 2 (direct fold): folds a partition that fits in one [`MergeTable`]
-/// directly without radix sub-splitting, then applies optional Top-K pruning.
+/// Transfers retained direct-path group output reservations into
+/// [`GroupReservations`] without double-charging `Partial` scalar payloads.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if pool admission fails.
+fn settle_direct_output_reservations<K: MergeGroupKey>(
+    final_groups: &Vec<MergedGroup<K>>,
+    mut tracked: TrackedReservation,
+    val_res: Option<TrackedReservation>,
+    ctx: &PartitionMergeContext<'_>,
+) -> DataFusionResult<GroupReservations> {
+    let retained_bytes = merged_groups_bytes(final_groups);
+    if ctx.phase_grant.is_some() || val_res.is_none() {
+        tracked.transfer_retained_groups(retained_bytes, ctx.memory_pool)?;
+        drop(val_res);
+        return GroupReservations::single(ctx.memory_pool, tracked);
+    }
+    let Some(vr) = val_res else {
+        return GroupReservations::single(ctx.memory_pool, tracked);
+    };
+    let rest = retained_bytes.saturating_sub(vr.reserved_bytes());
+    tracked.sync_exact(rest)?;
+    let mut reservations = GroupReservations::with_capacity(ctx.memory_pool, 2)?;
+    reservations.push(tracked)?;
+    reservations.push(vr)?;
+    Ok(reservations)
+}
+
+/// Phase 2 (direct fold): folds a partition that fits in one reusable owner
+/// [`MergeTable`] directly without radix sub-splitting, then applies optional
+/// Top-K pruning.
 ///
 /// # Errors
 ///
@@ -138,23 +184,20 @@ fn merge_partition_direct<K: MergeGroupKey>(
     scratch: &mut GroupFoldScratch<K>,
 ) -> DataFusionResult<MergedPartition<K>> {
     let init_cap = admission.direct_init_cap;
-    tracked.sync_exact(admission.direct_est_bytes)?;
-
-    let mut table = MergeTable::with_capacity(
-        init_cap,
-        ctx.rider_kinds,
-        ctx.num_distincts,
-        admission.collect_values,
-    );
+    let (mut table, mut table_tracked) = scratch.take_or_admit_owner_table(
+        admission.direct_start_cap,
+        admission.table_budget,
+        None,
+        ctx,
+    )?;
     let mut prev_alloc = table.allocated_bytes();
-    tracked.sync_exact(prev_alloc)?;
 
     for chunk in rider_chunks.drain(..) {
         if ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
         let freed = chunk.allocated_bytes();
-        table.merge_rider_chunk(&chunk, ctx, &mut tracked, 0, &mut prev_alloc)?;
+        table.merge_rider_chunk(&chunk, ctx, &mut table_tracked, 0, &mut prev_alloc)?;
         drop(chunk);
         if let Some(ingest) = ctx.ingest_res {
             ingest.release(freed);
@@ -167,7 +210,7 @@ fn merge_partition_direct<K: MergeGroupKey>(
         init_cap,
         &mut table,
         ctx,
-        (&mut tracked, scratch),
+        (&mut table_tracked, scratch),
     )?;
     #[cfg(test)]
     let direct_diag = MergeSplitDiagnostics {
@@ -179,8 +222,9 @@ fn merge_partition_direct<K: MergeGroupKey>(
         post_dedup_group_reprobes: table.post_dedup_group_reprobes(),
         group_table_lookups: table.group_table_lookups(),
     };
-    let out = table.try_drain_groups(&mut tracked, 0, ctx.cancel)?;
-    drop(table);
+    let (out, val_res) =
+        table.try_drain_groups_transfer(&mut table_tracked, &mut tracked, 0, ctx.cancel)?;
+    scratch.return_owner_table(table, table_tracked);
     let final_groups = if let Some(tk) = admission.effective_top_k {
         let out_bytes = merged_groups_bytes(&out);
         let mut heap = BoundedTopKHeap::try_new(
@@ -196,8 +240,7 @@ fn merge_partition_direct<K: MergeGroupKey>(
     } else {
         out
     };
-    tracked.transfer_retained_groups(merged_groups_bytes(&final_groups), ctx.memory_pool)?;
-    let reservations = GroupReservations::single(ctx.memory_pool, tracked)?;
+    let reservations = settle_direct_output_reservations(&final_groups, tracked, val_res, ctx)?;
     Ok(MergedPartition {
         groups: final_groups,
         reservations,
@@ -288,8 +331,8 @@ fn try_root_fold<'arena, K: MergeGroupKey>(
     distinct_chunks: &[(usize, DistinctPartitionChunks<K>)],
     ctx: &PartitionMergeContext<'arena>,
     admission: &PartitionMergeAdmission,
-    tracked: &mut TrackedReservation,
-    scratch: &mut GroupFoldScratch<K>,
+    table: MergeTable<K>,
+    (tracked, scratch): (&mut TrackedReservation, &mut GroupFoldScratch<K>),
 ) -> DataFusionResult<(RootFoldState<'arena, K>, bool)> {
     let root_filter = ctx.partition_plan.root_sub_split();
     let fold_ctx = PartitionMergeContext {
@@ -308,7 +351,6 @@ fn try_root_fold<'arena, K: MergeGroupKey>(
         phase_grant: ctx.phase_grant,
     };
 
-    let table = admitted_table(admission.max_groups, ctx, tracked)?;
     let serial_heap = admission
         .effective_top_k
         .map(|tk| {
@@ -700,7 +742,13 @@ fn finish_serial_partition_merge<K: MergeGroupKey>(
         )?;
     }
     release_partition_source_chunks(rider_chunks, distinct_chunks, ctx.ingest_res);
-    drop(root_state.table);
+    let table_bytes = root_state.table.allocated_bytes();
+    if table_bytes <= tracked.reserved_bytes() {
+        let table_res = tracked.split(table_bytes);
+        scratch.return_owner_table(root_state.table, table_res);
+    } else {
+        drop(root_state.table);
+    }
     let all_groups = match root_state.serial_heap {
         Some(heap) => heap.try_into_sorted_groups(&mut tracked, root_state.fold_ctx.cancel)?,
         None => root_state.all_groups,
@@ -740,12 +788,12 @@ fn merge_partition_impl<K: MergeGroupKey>(
             PartitionAdmissionOutcome::Ready(admission) => admission,
         };
 
-    let mut tracked = TrackedReservation::for_merge_work(
-        "FusedDistinct::merge_partition",
-        ctx.memory_pool,
-        ctx.phase_grant,
-    );
     if admission.fits_direct() {
+        let tracked = TrackedReservation::for_merge_work(
+            "FusedDistinct::merge_partition",
+            ctx.memory_pool,
+            ctx.phase_grant,
+        );
         return merge_partition_direct(
             rider_chunks,
             distinct_chunks,
@@ -758,14 +806,20 @@ fn merge_partition_impl<K: MergeGroupKey>(
 
     // Bounded source-run owner folding via progressive 8-way `SubSplitFilter`
     // refinement over the immutable ingest chunks — zero physical pair or
-    // rider scatter.
+    // rider scatter. Reuse this owner's admitted merge table when compatible.
+    let (table, mut tracked) = scratch.take_or_admit_owner_table(
+        admission.max_groups,
+        admission.table_budget,
+        Some(admission.max_groups),
+        ctx,
+    )?;
     let (root_state, complete) = try_root_fold(
         &rider_chunks,
         &distinct_chunks,
         ctx,
         &admission,
-        &mut tracked,
-        scratch,
+        table,
+        (&mut tracked, scratch),
     )?;
     let root_filter = ctx.partition_plan.root_sub_split();
     if !complete

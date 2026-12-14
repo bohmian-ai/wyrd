@@ -1399,7 +1399,7 @@ impl PreparedDecodeLane {
         self.update_adaptive_granules(positions, len, ctx)?;
 
         let has_parent = self.parent_validity.is_some();
-        let mut probe = vortex::array::RepeatedArrayProbe::new(array);
+        let mut probe: Option<vortex::array::RepeatedArrayProbe> = None;
         for &pos in positions {
             let g_idx = pos / ADAPTIVE_GRANULE_ROWS;
             let local = pos % ADAPTIVE_GRANULE_ROWS;
@@ -1413,7 +1413,9 @@ impl PreparedDecodeLane {
                 out.push(Scalar::null(out_dtype.clone()));
                 continue;
             }
-            let scalar = probe.execute_scalar(pos, ctx)?;
+            let scalar = probe
+                .get_or_insert_with(|| vortex::array::RepeatedArrayProbe::new(array.clone()))
+                .execute_scalar(pos, ctx)?;
             if has_parent && !scalar.dtype().is_nullable() {
                 out.push(scalar.into_nullable());
             } else {

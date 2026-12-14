@@ -291,6 +291,27 @@ impl RestartBlockMemo {
         }
         self.shrink_reservation_to_exact();
     }
+
+    /// Evicts unborrowed committed restart blocks (`Arc::strong_count == 1`),
+    /// shrinks collection allocations when empty and idle, and reconciles the
+    /// durable memo reservation.
+    fn reclaim_unborrowed(&mut self) {
+        self.order.retain(|block_idx| {
+            let keep = self
+                .blocks
+                .get(block_idx)
+                .is_some_and(|block| Arc::strong_count(block) > 1);
+            if !keep && let Some(evicted) = self.blocks.remove(block_idx) {
+                self.total_block_bytes = self.total_block_bytes.saturating_sub(evicted.block_bytes);
+            }
+            keep
+        });
+        if self.blocks.is_empty() && self.pending_slots == 0 {
+            self.blocks.shrink_to_fit();
+            self.order.shrink_to_fit();
+        }
+        self.shrink_reservation_to_exact();
+    }
 }
 
 /// RAII guard for one in-flight [`RestartBlockMemo`] reservation, ensuring
@@ -407,28 +428,368 @@ pub(crate) fn snapshot_front_coded_resolve_metrics() -> FrontCodedResolveMetrics
     FRONT_CODED_RESOLVE_METRICS.with(std::cell::Cell::get)
 }
 
+/// Conservative heap byte reservation for one session-local
+/// [`vortex::encodings::pco::PcoScratchPool`] retaining a single
+/// `PcoDecodeWorkspace` (`pco::DecompressorScratch` ~12.5 KiB plus vector/Arc
+/// overhead).
+const PCO_SCRATCH_POOL_RETAINED_BYTES: usize = 16 * 1024;
+
+/// Fixed, zero-allocation capacity of live scratches tracked in
+/// [`POOL_OPTIONAL_SCRATCHES`] for shared-[`MemoryPool`] optional retention
+/// reclamation. A scratch refuses optional retention if the registry is full so
+/// no scratch can ever hold un-reclaimable optional credit.
+const MAX_POOL_OPTIONAL_SCRATCHES: usize = 256;
+
+/// One weak registration tying an [`OptionalScratchRetention`] handle to the
+/// [`MemoryPool`] admission domain against which it holds optional credit.
+struct PoolOptionalSlot {
+    /// Weak handle to the owning query [`MemoryPool`] (prevents address reuse
+    /// while registered).
+    pool: std::sync::Weak<dyn MemoryPool>,
+    /// Weak handle to the reclaimable optional retention state.
+    optional: std::sync::Weak<OptionalScratchRetention>,
+}
+
+/// Process-wide fixed-capacity, zero-allocation registry of live scratches
+/// holding optional retention credit, keyed by shared [`MemoryPool`] identity
+/// so mandatory decodes on any entry can reclaim active or idle optional credit
+/// from any scratch sharing the same pool before returning OOM.
+static POOL_OPTIONAL_SCRATCHES: std::sync::Mutex<
+    [Option<PoolOptionalSlot>; MAX_POOL_OPTIONAL_SCRATCHES],
+> = std::sync::Mutex::new([const { None }; MAX_POOL_OPTIONAL_SCRATCHES]);
+
+/// Registers `optional` under `pool` in [`POOL_OPTIONAL_SCRATCHES`] while
+/// pruning dead handles, returning `false` if all slots are occupied by live
+/// scratches.
+fn register_pool_optional_scratch(
+    pool: &Arc<dyn MemoryPool>,
+    optional: &Arc<OptionalScratchRetention>,
+) -> bool {
+    let mut slots = POOL_OPTIONAL_SCRATCHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut free_idx: Option<usize> = None;
+    for (idx, slot) in slots.iter_mut().enumerate() {
+        match slot.as_ref() {
+            None => {
+                if free_idx.is_none() {
+                    free_idx = Some(idx);
+                }
+            }
+            Some(entry) => {
+                if entry.pool.strong_count() == 0 || entry.optional.strong_count() == 0 {
+                    *slot = None;
+                    if free_idx.is_none() {
+                        free_idx = Some(idx);
+                    }
+                } else if std::ptr::addr_eq(entry.optional.as_ptr(), Arc::as_ptr(optional)) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(idx) = free_idx {
+        slots[idx] = Some(PoolOptionalSlot {
+            pool: Arc::downgrade(pool),
+            optional: Arc::downgrade(optional),
+        });
+        true
+    } else {
+        false
+    }
+}
+
+/// Removes `optional` (and any dead handles) from [`POOL_OPTIONAL_SCRATCHES`].
+fn unregister_pool_optional_scratch(optional: &Arc<OptionalScratchRetention>) {
+    let mut slots = POOL_OPTIONAL_SCRATCHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for slot in slots.iter_mut() {
+        if let Some(entry) = slot.as_ref()
+            && (entry.pool.strong_count() == 0
+                || entry.optional.strong_count() == 0
+                || std::ptr::addr_eq(entry.optional.as_ptr(), Arc::as_ptr(optional)))
+        {
+            *slot = None;
+        }
+    }
+}
+
+/// Reclaims optional recycler and `PcoScratchPool` retention from every live
+/// scratch registered against `pool`, without holding
+/// [`POOL_OPTIONAL_SCRATCHES`] during reclamation.
+fn reclaim_pool_optional_scratches(pool: &Arc<dyn MemoryPool>) {
+    let mut targets = [const { None }; MAX_POOL_OPTIONAL_SCRATCHES];
+    let mut count = 0_usize;
+    {
+        let mut slots = POOL_OPTIONAL_SCRATCHES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for slot in slots.iter_mut() {
+            let Some(entry) = slot.as_ref() else {
+                continue;
+            };
+            if entry.pool.strong_count() == 0 || entry.optional.strong_count() == 0 {
+                *slot = None;
+                continue;
+            }
+            if std::ptr::addr_eq(entry.pool.as_ptr(), Arc::as_ptr(pool)) {
+                if let Some(opt) = entry.optional.upgrade() {
+                    targets[count] = Some(opt);
+                    count += 1;
+                } else {
+                    *slot = None;
+                }
+            }
+        }
+    }
+    for opt in targets.into_iter().take(count).flatten() {
+        opt.reclaim();
+    }
+}
+
+/// Mutable optional decode retention state (`pco_pool` and `recycler` declared
+/// before `reservation` so pooled buffers drop before releasing pool bytes).
+struct OptionalScratchRetentionState {
+    /// Admitted session-local PCO codec workspace pool, or `None` when disabled.
+    pco_pool: Option<vortex::encodings::pco::PcoScratchPool>,
+    /// Execution-local recycling allocator for transient `OnPair`/`Pco` buffers.
+    recycler: vortex::array::memory::RecyclingBufferAllocator,
+    /// Bytes reserved for [`Self::recycler`] parked buffers.
+    recycler_reserved_bytes: usize,
+    /// Bytes reserved for [`Self::pco_pool`] codec workspace retention.
+    pco_pool_reserved_bytes: usize,
+    /// Query memory reservation governing optional recycler + PCO pool bytes.
+    reservation: Option<MemoryReservation>,
+}
+
+/// Thread-safe reclaimable handle for one [`FrontCodedResolveScratch`]'s
+/// optional recycler and `PcoScratchPool` retention.
+struct OptionalScratchRetention {
+    /// Lock-free mirror of `recycler_reserved_bytes + pco_pool_reserved_bytes`.
+    reserved_bytes: std::sync::atomic::AtomicUsize,
+    /// Set by [`Self::reclaim`] when a live `PcoScratchPool` was cleared so
+    /// the owning scratch detaches it from `ExecutionCtx` before next decode.
+    pco_detach_pending: std::sync::atomic::AtomicBool,
+    /// Whether this handle is currently registered in
+    /// [`POOL_OPTIONAL_SCRATCHES`] (mutated exclusively by the owning scratch).
+    registered: std::sync::atomic::AtomicBool,
+    /// Mutex-protected optional retention state.
+    state: std::sync::Mutex<OptionalScratchRetentionState>,
+}
+
+impl std::fmt::Debug for OptionalScratchRetention {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OptionalScratchRetention")
+            .field("reserved_bytes", &self.reserved_bytes())
+            .finish_non_exhaustive()
+    }
+}
+
+impl OptionalScratchRetention {
+    /// Creates an empty optional retention controller bound to `recycler`.
+    fn new(recycler: vortex::array::memory::RecyclingBufferAllocator) -> Self {
+        Self {
+            reserved_bytes: std::sync::atomic::AtomicUsize::new(0),
+            pco_detach_pending: std::sync::atomic::AtomicBool::new(false),
+            registered: std::sync::atomic::AtomicBool::new(false),
+            state: std::sync::Mutex::new(OptionalScratchRetentionState {
+                pco_pool: None,
+                recycler,
+                recycler_reserved_bytes: 0,
+                pco_pool_reserved_bytes: 0,
+                reservation: None,
+            }),
+        }
+    }
+
+    /// Returns total bytes currently reserved for optional retention.
+    #[inline]
+    fn reserved_bytes(&self) -> usize {
+        self.reserved_bytes
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Returns `true` when this handle is registered in
+    /// [`POOL_OPTIONAL_SCRATCHES`].
+    #[inline]
+    fn is_registered(&self) -> bool {
+        self.registered.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Consumes and returns whether a reclaimed `PcoScratchPool` must be
+    /// detached from the owning scratch's `ExecutionCtx`.
+    #[inline]
+    fn take_pco_detach_pending(&self) -> bool {
+        self.pco_detach_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self
+                .pco_detach_pending
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Immediately frees parked recycler buffers and PCO codec workspaces,
+    /// releases all optional pool reservations, and marks `PcoScratchPool` for
+    /// session detachment.
+    fn reclaim(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.recycler.set_max_retained_bytes(0);
+        if let Some(pco_pool) = state.pco_pool.take() {
+            pco_pool.clear();
+            self.pco_detach_pending
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        let optional_bytes = state
+            .recycler_reserved_bytes
+            .saturating_add(state.pco_pool_reserved_bytes);
+        state.recycler_reserved_bytes = 0;
+        state.pco_pool_reserved_bytes = 0;
+        self.reserved_bytes
+            .store(0, std::sync::atomic::Ordering::Release);
+        if let Some(res) = state.reservation.as_mut()
+            && optional_bytes > 0
+        {
+            res.shrink(optional_bytes.min(res.size()));
+        }
+    }
+
+    /// Opportunistically admits `desired_recycler` plus
+    /// [`PCO_SCRATCH_POOL_RETAINED_BYTES`] against `pool`, returning any newly
+    /// created `PcoScratchPool` to attach to `ExecutionCtx`.
+    ///
+    /// Registers `self` in [`POOL_OPTIONAL_SCRATCHES`] BEFORE reserving optional
+    /// bytes against `pool` so concurrent or subsequent mandatory decodes on any
+    /// entry sharing `pool` can always reclaim this credit; refuses optional
+    /// retention if the bounded registry is full.
+    fn try_grow(
+        self: &Arc<Self>,
+        pool: Option<&Arc<dyn MemoryPool>>,
+        desired_recycler: usize,
+    ) -> Option<vortex::encodings::pco::PcoScratchPool> {
+        let mut newly_registered = false;
+        if let Some(p) = pool
+            && !self.is_registered()
+        {
+            if !register_pool_optional_scratch(p, self) {
+                return None;
+            }
+            self.registered
+                .store(true, std::sync::atomic::Ordering::Release);
+            newly_registered = true;
+        }
+        let (new_pco, active) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let target_recycler = state.recycler_reserved_bytes.max(desired_recycler);
+            let target_pco = PCO_SCRATCH_POOL_RETAINED_BYTES;
+            if target_recycler == state.recycler_reserved_bytes && state.pco_pool.is_some() {
+                return None;
+            }
+            let grow_by = target_recycler
+                .saturating_sub(state.recycler_reserved_bytes)
+                .saturating_add(target_pco.saturating_sub(state.pco_pool_reserved_bytes));
+            let admitted = match pool {
+                Some(p) => {
+                    let res = state.reservation.get_or_insert_with(|| {
+                        MemoryConsumer::new("bifrost-vortex-front-coded-resolve-optional")
+                            .register(p)
+                    });
+                    grow_by == 0 || res.try_grow(grow_by).is_ok()
+                }
+                None => true,
+            };
+            if admitted {
+                state.recycler_reserved_bytes = target_recycler;
+                state.recycler.set_max_retained_bytes(target_recycler);
+                state.pco_pool_reserved_bytes = target_pco;
+                self.reserved_bytes.store(
+                    target_recycler.saturating_add(target_pco),
+                    std::sync::atomic::Ordering::Release,
+                );
+                let new_pco = state.pco_pool.is_none().then(|| {
+                    let pco_pool = vortex::encodings::pco::PcoScratchPool::new();
+                    state.pco_pool = Some(pco_pool.clone());
+                    self.pco_detach_pending
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    pco_pool
+                });
+                (new_pco, true)
+            } else {
+                (
+                    None,
+                    state.recycler_reserved_bytes > 0 || state.pco_pool.is_some(),
+                )
+            }
+        };
+        if newly_registered && !active {
+            unregister_pool_optional_scratch(self);
+            self.registered
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        new_pco
+    }
+}
+
 /// Caller-owned reusable scratch buffer, Vortex execution context, and
-/// grow-only query memory reservation for repeated deferred front-coded
+/// governed query memory reservations for repeated deferred front-coded
 /// dictionary entry resolution.
 pub(crate) struct FrontCodedResolveScratch {
     /// Reusable decoded entry byte buffer retained at high-water capacity.
     output: Vec<u8>,
-    /// Reusable Vortex execution context bound to the shared Oracle session.
+    /// Forked Vortex execution context backed by [`Self::recycler`] (and an
+    /// admitted `PcoScratchPool` only while charged in [`Self::optional`]).
     exec: vortex::array::ExecutionCtx,
-    /// Grow-only query memory reservation governing `output` and transient decode.
+    /// Execution-local recycling allocator for transient `OnPair`/`Pco` buffers.
+    recycler: vortex::array::memory::RecyclingBufferAllocator,
+    /// Reclaimable optional retention controller; declared after `exec` and
+    /// `recycler` so pooled buffers drop before releasing optional pool bytes.
+    optional: Arc<OptionalScratchRetention>,
+    /// Query memory pool for lazy optional retention registration.
+    pool: Option<Arc<dyn MemoryPool>>,
+    /// Mandatory query memory reservation governing `output` and transient
+    /// decode peak; declared last so `output` drops before releasing the pool.
     reservation: Option<MemoryReservation>,
     /// Test-only marker set after this scratch completes its first valid miss.
     #[cfg(test)]
     resolved_any_miss: bool,
 }
 
+impl Drop for FrontCodedResolveScratch {
+    fn drop(&mut self) {
+        if self.optional.is_registered() {
+            unregister_pool_optional_scratch(&self.optional);
+        }
+    }
+}
+
 impl FrontCodedResolveScratch {
+    /// Builds a forked Vortex execution context backed by `recycler` and an
+    /// optional admitted [`vortex::encodings::pco::PcoScratchPool`].
+    fn build_exec(
+        recycler: &vortex::array::memory::RecyclingBufferAllocator,
+        pco_pool: Option<vortex::encodings::pco::PcoScratchPool>,
+    ) -> vortex::array::ExecutionCtx {
+        use vortex::array::VortexSessionExecute as _;
+
+        let session = ORACLE_VORTEX_SESSION
+            .fork()
+            .with_allocator(recycler.as_allocator_ref());
+        match pco_pool {
+            Some(pool) => session.with_some(pool).create_execution_ctx(),
+            None => session.create_execution_ctx(),
+        }
+    }
+
     /// Constructs one reusable front-coded resolution scratch bound to `pool`,
-    /// creating a single Vortex execution context and registering one memory
-    /// consumer when `pool` is present.
+    /// without pre-attaching `PcoScratchPool` until optional retention is
+    /// admitted.
     #[must_use]
     pub(crate) fn new(pool: Option<&Arc<dyn MemoryPool>>) -> Self {
-        use vortex::array::VortexSessionExecute as _;
         #[cfg(test)]
         FRONT_CODED_RESOLVE_METRICS.with(|cell| {
             let mut m = cell.get();
@@ -438,14 +799,87 @@ impl FrontCodedResolveScratch {
             }
             cell.set(m);
         });
+        let recycler = vortex::array::memory::RecyclingBufferAllocator::new(0);
+        let exec = Self::build_exec(&recycler, None);
+        let optional = Arc::new(OptionalScratchRetention::new(recycler.clone()));
         Self {
             output: Vec::new(),
-            exec: ORACLE_VORTEX_SESSION.create_execution_ctx(),
+            exec,
+            recycler,
+            optional,
+            pool: pool.map(Arc::clone),
             reservation: pool.map(|p| {
                 MemoryConsumer::new("bifrost-vortex-front-coded-lazy-resolve").register(p)
             }),
             #[cfg(test)]
             resolved_any_miss: false,
+        }
+    }
+
+    /// Detaches any reclaimed `PcoScratchPool` from [`Self::exec`].
+    #[inline]
+    fn detach_pco_pool_if_reclaimed(&mut self) {
+        if self.optional.take_pco_detach_pending() {
+            self.exec = Self::build_exec(&self.recycler, None);
+        }
+    }
+
+    /// Settles [`Self::reservation`] down to [`Self::output`]'s exact capacity.
+    #[inline]
+    fn settle_mandatory_reservation(&mut self) {
+        let live = self.output.capacity();
+        if let Some(res) = self.reservation.as_mut()
+            && res.size() > live
+        {
+            res.shrink(res.size() - live);
+        }
+    }
+
+    /// Admits `peak_bytes` of mandatory scratch capacity in `reservation`,
+    /// reclaiming optional retention (self, every active or idle scratch
+    /// registered against `pool`, and unborrowed memo entries on `entry`)
+    /// before returning OOM.
+    fn admit_mandatory_reservation(
+        reservation: Option<&mut MemoryReservation>,
+        pool: Option<&Arc<dyn MemoryPool>>,
+        optional: &OptionalScratchRetention,
+        entry: &CachedFrontCodedFingerprintsEntry,
+        peak_bytes: usize,
+    ) -> Result<(), DataFusionError> {
+        let Some(res) = reservation else {
+            return Ok(());
+        };
+        if peak_bytes <= res.size() || res.try_grow(peak_bytes - res.size()).is_ok() {
+            return Ok(());
+        }
+        optional.reclaim();
+        if let Some(p) = pool {
+            reclaim_pool_optional_scratches(p);
+        }
+        entry.reclaim_optional_memory();
+        if peak_bytes > res.size() {
+            res.try_grow(peak_bytes - res.size())?;
+        }
+        Ok(())
+    }
+
+    /// Expands optional recycler retention and attaches a charged session-local
+    /// `PcoScratchPool` after consumer completion when the pool admits both.
+    fn grow_optional_retention_if_admitted(&mut self, before_req: u64) {
+        let delta_req = usize::try_from(
+            self.recycler
+                .stats()
+                .requested_bytes
+                .saturating_sub(before_req),
+        )
+        .unwrap_or(0);
+        if delta_req == 0 {
+            return;
+        }
+        let desired_recycler = delta_req.checked_next_power_of_two().unwrap_or(delta_req);
+        if let Some(pco_pool) = self.optional.try_grow(self.pool.as_ref(), desired_recycler) {
+            self.exec = Self::build_exec(&self.recycler, Some(pco_pool));
+            self.detach_pco_pool_if_reclaimed();
         }
     }
 
@@ -514,11 +948,15 @@ impl FrontCodedResolveScratch {
     /// cached restart block on memo hit) and invokes `f` with the resolved
     /// `Option<&[u8]>`.
     ///
+    /// Optional recycler and `PcoScratchPool` retention is never reserved
+    /// before `f` completes, and any held optional retention is reclaimable by
+    /// nested or sibling mandatory decodes before returning OOM.
+    ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool
-    /// refuses grow-only scratch admission, or [`DataFusionError::External`] if
-    /// decoding the enclosing front-coded restart block fails.
+    /// refuses mandatory scratch admission even after reclaiming optional
+    /// retention, or [`DataFusionError::External`] if decoding fails.
     pub(crate) fn with_entry<R>(
         &mut self,
         entry: &CachedFrontCodedFingerprintsEntry,
@@ -527,12 +965,14 @@ impl FrontCodedResolveScratch {
     ) -> DataFusionResult<R> {
         use vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
 
-        let Ok(target_idx) = usize::try_from(code) else {
-            return Ok(f(None));
+        let target_idx = usize::try_from(code).ok();
+        let Some(target_idx) =
+            target_idx.filter(|&i| entry.table.is_valid(code) && i < entry.raw_encoded.len())
+        else {
+            let result = f(None);
+            self.detach_pco_pool_if_reclaimed();
+            return Ok(result);
         };
-        if !entry.table.is_valid(code) || target_idx >= entry.raw_encoded.len() {
-            return Ok(f(None));
-        }
         let block_idx_usize = target_idx / FRONT_CODE_BLOCK_SIZE;
         let offset_in_block = target_idx - block_idx_usize * FRONT_CODE_BLOCK_SIZE;
         if let Ok(block_idx) = u32::try_from(block_idx_usize) {
@@ -554,17 +994,26 @@ impl FrontCodedResolveScratch {
             if let Some(block) = cached_block {
                 #[cfg(test)]
                 Self::record_memo_hit_metrics(entry, memo_stats);
-                return Ok(f(block.entry(offset_in_block)));
+                let result = f(block.entry(offset_in_block));
+                self.detach_pco_pool_if_reclaimed();
+                return Ok(result);
             }
         }
 
+        self.detach_pco_pool_if_reclaimed();
         let before_cap = self.allocated_bytes();
+        let before_req = self.recycler.stats().requested_bytes;
+        let optional = &self.optional;
+        let pool = self.pool.as_ref();
         let mut admit_err: Option<DataFusionError> = None;
         let mut admit = |peak_bytes: usize| -> VortexResult<()> {
-            if let Some(ref mut res) = self.reservation
-                && peak_bytes > res.size()
-                && let Err(err) = res.try_grow(peak_bytes.saturating_sub(res.size()))
-            {
+            if let Err(err) = Self::admit_mandatory_reservation(
+                self.reservation.as_mut(),
+                pool,
+                optional,
+                entry,
+                peak_bytes,
+            ) {
                 admit_err = Some(err);
                 return Err(vortex::error::vortex_err!(
                     "query memory pool exhausted growing lazy front-coded resolve scratch"
@@ -582,6 +1031,8 @@ impl FrontCodedResolveScratch {
         let resolved =
             entry.resolve_entry_bytes_into(code, &mut self.output, &mut self.exec, &mut admit);
 
+        self.detach_pco_pool_if_reclaimed();
+        self.settle_mandatory_reservation();
         if let Some(err) = admit_err {
             return Err(err);
         }
@@ -589,13 +1040,48 @@ impl FrontCodedResolveScratch {
         #[cfg(test)]
         self.record_miss_metrics(before_cap, miss_stats);
         let _ = before_cap;
-        Ok(f(valid.then_some(self.output.as_slice())))
+        let result = f(valid.then_some(self.output.as_slice()));
+        self.detach_pco_pool_if_reclaimed();
+        if valid {
+            self.grow_optional_retention_if_admitted(before_req);
+        }
+        Ok(result)
     }
 
     /// Returns the retained byte capacity of the reusable output buffer.
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.output.capacity()
+    }
+
+    /// Returns `true` when this scratch's execution session currently attaches
+    /// a `PcoScratchPool`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn has_pco_scratch_pool(&self) -> bool {
+        use vortex::session::SessionExt as _;
+        self.exec
+            .session()
+            .get_opt::<vortex::encodings::pco::PcoScratchPool>()
+            .is_some()
+    }
+
+    /// Returns bytes currently reserved for optional retention on this scratch.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn optional_reserved_bytes(&self) -> usize {
+        self.optional.reserved_bytes()
+    }
+
+    /// Returns `(retained_bytes, requested_bytes)` from [`Self::recycler`].
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn recycler_bytes(&self) -> (usize, usize) {
+        let s = self.recycler.stats();
+        (
+            s.retained_bytes,
+            usize::try_from(s.requested_bytes).unwrap_or(0),
+        )
     }
 }
 
@@ -859,6 +1345,13 @@ impl CachedFrontCodedFingerprintsEntry {
     #[must_use]
     pub(crate) fn resolution_scratch(&self) -> FrontCodedResolveScratch {
         FrontCodedResolveScratch::new(self.pool.as_ref())
+    }
+
+    /// Reclaims unborrowed committed restart-block memo entries on this entry.
+    fn reclaim_optional_memory(&self) {
+        if let Ok(mut memo) = self.block_memo.lock() {
+            memo.reclaim_unborrowed();
+        }
     }
 
     /// Resolves the exact UTF-8/binary bytes of dictionary entry `code` using

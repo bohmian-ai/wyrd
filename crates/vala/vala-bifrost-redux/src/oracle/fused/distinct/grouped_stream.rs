@@ -3,8 +3,8 @@ use super::{
     InlineOrHeap, LOCAL_DEDUP_BYPASS_MISS_STREAK, LOCAL_DEDUP_DIRECT_SLOTS,
     LOCAL_DEDUP_REPROBE_INTERVAL, LOCAL_DEDUP_REPROBE_WINDOW, LocalByteHasher, MergeGroupKey,
     PartitionPlan, PayloadStats, STRING_INTERNER_MAX_ENTRIES, SWWC_STACK_PARTITIONS,
-    TrackedReservation, append_scatter_burst, flat_tag_table_next_growth_peak, mix_u64, table_hash,
-    vec_growth_bytes_for,
+    ScatterBlockPolicy, TrackedReservation, append_scatter_burst_with_policy,
+    flat_tag_table_next_growth_peak, mix_u64, table_hash, vec_growth_bytes_for,
 };
 #[cfg(test)]
 use super::{FIRST_SCATTER_INPUT_RECORDS, Ordering, pair_hash};
@@ -410,6 +410,53 @@ impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
         }
     }
 
+    /// Fast warm-path probe/update once `self.slots` is already initialized.
+    #[inline]
+    fn try_absorb_warm(&mut self, pair: DistinctPair<K, V>, arena: &ByteArena) -> bool {
+        if self.bypass_remaining > 0 {
+            self.bypass_remaining -= 1;
+            #[cfg(test)]
+            {
+                self.probes_skipped = self.probes_skipped.saturating_add(1);
+            }
+            if self.bypass_remaining == 0 {
+                self.miss_streak = LOCAL_DEDUP_BYPASS_MISS_STREAK - LOCAL_DEDUP_REPROBE_WINDOW;
+            }
+            return false;
+        }
+        let group_key = pair.key;
+        let val = pair.val;
+        let ph = pair.pair_hash;
+        let nz_hash = if ph == 0 { 1 } else { ph };
+        let slot_idx = usize::try_from(nz_hash & ((LOCAL_DEDUP_DIRECT_SLOTS - 1) as u64))
+            .expect("direct dedup slot index fits in usize");
+        let slot = &mut self.slots[slot_idx];
+        if slot.hash == nz_hash && slot.key.eq_key(group_key, arena) && slot.val.eq_val(val, arena)
+        {
+            self.miss_streak = 0;
+            self.hits = self.hits.saturating_add(1);
+            return true;
+        }
+        #[cfg(test)]
+        {
+            if slot.hash == 0 {
+                self.occupied = self.occupied.saturating_add(1);
+            } else {
+                self.evictions = self.evictions.saturating_add(1);
+            }
+        }
+        *slot = DirectDedupSlot {
+            hash: nz_hash,
+            key: group_key,
+            val,
+        };
+        self.miss_streak = self.miss_streak.saturating_add(1);
+        if self.miss_streak >= LOCAL_DEDUP_BYPASS_MISS_STREAK {
+            self.bypass_remaining = LOCAL_DEDUP_REPROBE_INTERVAL;
+        }
+        false
+    }
+
     /// Checks whether `(group_key, val)` is currently resident in its direct-mapped
     /// slot, lazily pre-admitting [`LOCAL_DEDUP_DIRECT_SLOTS`] plus any imminent
     /// `pending_block_bytes` against `budget` BEFORE allocating so a boundary OOM
@@ -441,85 +488,46 @@ impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
         budget: Option<&mut IngestBudget<'_>>,
         pending_block_bytes: usize,
     ) -> DataFusionResult<bool> {
-        if self.bypass_remaining > 0 {
-            self.bypass_remaining -= 1;
-            #[cfg(test)]
-            {
-                self.probes_skipped = self.probes_skipped.saturating_add(1);
-            }
-            if self.bypass_remaining == 0 {
-                self.miss_streak = LOCAL_DEDUP_BYPASS_MISS_STREAK - LOCAL_DEDUP_REPROBE_WINDOW;
-            }
-            return Ok(false);
+        if !self.slots.is_empty() {
+            return Ok(self.try_absorb_warm(pair, arena));
         }
-
         let group_key = pair.key;
         let val = pair.val;
         let ph = pair.pair_hash;
         let nz_hash = if ph == 0 { 1 } else { ph };
         let slot_idx = usize::try_from(nz_hash & ((LOCAL_DEDUP_DIRECT_SLOTS - 1) as u64))
             .expect("direct dedup slot index fits in usize");
-
-        if self.slots.is_empty() {
-            let front_bytes =
-                LOCAL_DEDUP_DIRECT_SLOTS.saturating_mul(size_of::<DirectDedupSlot<K, V>>());
-            if let Some(b) = budget {
-                if pending_block_bytes > 0 {
-                    // Verify imminent downstream block roll fits BEFORE allocating `self.slots`,
-                    // without advancing `b.accounted` for the block until `try_push_burst`.
-                    b.reservation.try_grow_to(
-                        b.accounted
-                            .saturating_add(front_bytes)
-                            .saturating_add(pending_block_bytes),
-                    )?;
-                }
-                b.pre_admit(front_bytes)?;
+        let front_bytes =
+            LOCAL_DEDUP_DIRECT_SLOTS.saturating_mul(size_of::<DirectDedupSlot<K, V>>());
+        if let Some(b) = budget {
+            if pending_block_bytes > 0 {
+                // Verify imminent downstream block roll fits BEFORE allocating `self.slots`,
+                // without advancing `b.accounted` for the block until `try_push_burst`.
+                b.reservation.try_grow_to(
+                    b.accounted
+                        .saturating_add(front_bytes)
+                        .saturating_add(pending_block_bytes),
+                )?;
             }
-            self.slots = vec![
-                DirectDedupSlot {
-                    hash: 0,
-                    key: K::ZERO,
-                    val: V::ZERO,
-                };
-                LOCAL_DEDUP_DIRECT_SLOTS
-            ];
-            self.slots[slot_idx] = DirectDedupSlot {
-                hash: nz_hash,
-                key: group_key,
-                val,
+            b.pre_admit(front_bytes)?;
+        }
+        self.slots = vec![
+            DirectDedupSlot {
+                hash: 0,
+                key: K::ZERO,
+                val: V::ZERO,
             };
-            self.miss_streak = 1;
-            #[cfg(test)]
-            {
-                self.occupied = 1;
-            }
-            return Ok(false);
-        }
-
-        let slot = &mut self.slots[slot_idx];
-        if slot.hash == nz_hash && slot.key.eq_key(group_key, arena) && slot.val.eq_val(val, arena)
-        {
-            self.miss_streak = 0;
-            self.hits = self.hits.saturating_add(1);
-            return Ok(true);
-        }
-
-        #[cfg(test)]
-        {
-            if slot.hash == 0 {
-                self.occupied = self.occupied.saturating_add(1);
-            } else {
-                self.evictions = self.evictions.saturating_add(1);
-            }
-        }
-        *slot = DirectDedupSlot {
+            LOCAL_DEDUP_DIRECT_SLOTS
+        ];
+        self.slots[slot_idx] = DirectDedupSlot {
             hash: nz_hash,
             key: group_key,
             val,
         };
-        self.miss_streak = self.miss_streak.saturating_add(1);
-        if self.miss_streak >= LOCAL_DEDUP_BYPASS_MISS_STREAK {
-            self.bypass_remaining = LOCAL_DEDUP_REPROBE_INTERVAL;
+        self.miss_streak = 1;
+        #[cfg(test)]
+        {
+            self.occupied = 1;
         }
         Ok(false)
     }
@@ -705,40 +713,50 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctSwwcStage<K, V> {
     ) -> DataFusionResult<()> {
         let (group_key, group_hash) = group;
         let (val, val_hash) = value;
+        let pair = DistinctPair::new(group_key, val, combine_pair_hash(group_hash, val_hash));
+        if stream.dedup_front.slots.is_empty() {
+            // Cold first-row path: pre-check any imminent block roll BEFORE
+            // growing `dedup_front` so a boundary OOM leaves both unallocated.
+            let part_hash = if stream.is_global {
+                val_hash
+            } else {
+                group_hash
+            };
+            let part_idx = self.plan.partition_for_hash(part_hash);
+            let cur = usize::from(self.lens[part_idx]);
+            let active = &stream.active_parts[part_idx];
+            let pending_block_bytes = ScatterBlockPolicy::for_plan::<DistinctPair<K, V>>(self.plan)
+                .pending_block_bytes::<DistinctPair<K, V>>(
+                    active.len(),
+                    active.capacity(),
+                    cur + 1,
+                );
+            if stream.dedup_front.try_absorb_with_reserve_hint(
+                pair,
+                arena,
+                Some(budget),
+                pending_block_bytes,
+            )? {
+                return Ok(());
+            }
+        } else if stream.dedup_front.try_absorb_warm(pair, arena) {
+            return Ok(());
+        }
+
         let part_hash = if stream.is_global {
             val_hash
         } else {
             group_hash
         };
-        let pair = DistinctPair::new(group_key, val, combine_pair_hash(group_hash, val_hash));
         let part_idx = self.plan.partition_for_hash(part_hash);
         let cur = usize::from(self.lens[part_idx]);
-
-        // Pre-check any imminent block roll BEFORE growing `dedup_front` so a
-        // boundary OOM leaves both `dedup_front` and partition blocks unallocated.
-        let active = &stream.active_parts[part_idx];
-        let pending_block_bytes = if active.len().saturating_add(cur + 1) > active.capacity() {
-            self.plan
-                .block_records(size_of::<DistinctPair<K, V>>())
-                .max(cur + 1)
-                .saturating_mul(size_of::<DistinctPair<K, V>>())
-        } else {
-            0
-        };
-        if stream.dedup_front.try_absorb_with_reserve_hint(
-            pair,
-            arena,
-            Some(budget),
-            pending_block_bytes,
-        )? {
-            return Ok(());
-        }
-
         let bytes = val.scalar_extra_heap_bytes(arena);
-        stream.payload.include(PayloadStats {
-            largest: bytes,
-            total: bytes,
-        });
+        if bytes > 0 {
+            stream.payload.include(PayloadStats {
+                largest: bytes,
+                total: bytes,
+            });
+        }
         self.buf[part_idx][cur] = pair;
         if cur + 1 == DISTINCT_SWWC_BURST {
             stream.try_push_burst(part_idx, &self.buf[part_idx], Some(budget))?;
@@ -897,10 +915,10 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
         pairs: &[DistinctPair<K, V>],
         budget: Option<&mut IngestBudget<'_>>,
     ) -> DataFusionResult<()> {
-        self.completed_bytes += append_scatter_burst(
+        self.completed_bytes += append_scatter_burst_with_policy(
             &mut self.active_parts[part_idx],
             &mut self.completed_parts[part_idx],
-            self.plan.block_records(size_of::<DistinctPair<K, V>>()),
+            ScatterBlockPolicy::for_plan::<DistinctPair<K, V>>(self.plan),
             pairs,
             budget,
         )?;

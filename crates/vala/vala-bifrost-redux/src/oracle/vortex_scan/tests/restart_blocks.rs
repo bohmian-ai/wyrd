@@ -2121,3 +2121,361 @@ fn verify_shared_lengths_tight_budget_handoff_no_double_charge(
         exec_ctx,
     );
 }
+
+/// Builds a 256-entry `OnPair`+`Pco` front-coded dictionary (8 restart blocks,
+/// with larger 512-byte payloads in block 7) and a matching fingerprint table
+/// bound to `pool` with governed `RestartBlockMemo`.
+fn make_governed_onpair_pco_entry(
+    persisted: &vortex::array::ArrayRef,
+    owned: &[String],
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> CachedFrontCodedFingerprintsEntry {
+    use datafusion::execution::memory_pool::MemoryConsumer;
+
+    let fps: Vec<[u64; 2]> = owned.iter().map(|s| fp128_bytes(s.as_bytes())).collect();
+    let entry = CachedFrontCodedFingerprintsEntry::new_for_test(
+        crate::storage::file_cache::DictFingerprintTable {
+            fingerprints: fps.into_boxed_slice(),
+            validity: None,
+        },
+        persisted.clone(),
+    )
+    .with_pool_for_test(Arc::clone(pool));
+    let memo_res =
+        MemoryConsumer::new("bifrost-vortex-front-coded-restart-memo-test").register(pool);
+    *entry.block_memo.lock().expect("memo lock") = RestartBlockMemo::with_reservation(Some(memo_res));
+    entry
+}
+
+/// Persists a 256-entry `OnPair`+`Pco` front-coded dictionary whose first 7
+/// blocks hold ~72-byte strings and whose 8th block holds ~512-byte strings.
+async fn build_optional_retention_onpair_fixture(
+    session: &VortexSession,
+    path: &'static str,
+    seg_id: u32,
+    tag: &str,
+) -> (Vec<String>, vortex::array::ArrayRef) {
+    let owned: Vec<String> = (0..256_usize)
+        .map(|i| {
+            if i >= 224 {
+                format!(
+                    "https://evict.example.test/{tag}/wide-{i:04}-{}",
+                    "x".repeat(480)
+                )
+            } else {
+                format!("https://ret.example.test/{tag}/blk-{:02}/item-{i:04}-payload", i / 32)
+            }
+        })
+        .collect();
+    let refs: Vec<Option<&[u8]>> = owned.iter().map(|s| Some(s.as_bytes())).collect();
+    let persisted = persist_front_coded_onpair_pco(session, &refs, false, path, seg_id).await;
+    (owned, persisted)
+}
+
+/// Pins all but `leave_free` bytes of `pool` (capacity `pool_cap`) in a single
+/// external [`MemoryReservation`].
+fn pin_pool_headroom(
+    pool: &Arc<RecordingMemoryPool>,
+    pool_cap: usize,
+    leave_free: usize,
+) -> datafusion::execution::memory_pool::MemoryReservation {
+    use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
+
+    let pool_dyn: Arc<dyn MemoryPool> = Arc::clone(pool) as Arc<dyn MemoryPool>;
+    let pin = MemoryConsumer::new("test-headroom-pin").register(&pool_dyn);
+    let free = pool_cap.saturating_sub(pool.reserved());
+    let to_pin = free.saturating_sub(leave_free);
+    pin.try_grow(to_pin).expect("pin pool headroom");
+    pin
+}
+
+/// Resolves `code` from `entry` via `scratch` and asserts it matches `owned[code]`.
+fn assert_resolve_eq(
+    entry: &CachedFrontCodedFingerprintsEntry,
+    owned: &[String],
+    code: u32,
+    scratch: &mut FrontCodedResolveScratch,
+) {
+    entry
+        .with_resolved_entry_bytes(code, scratch, |opt| {
+            assert_eq!(opt, Some(owned[code as usize].as_bytes()));
+        })
+        .unwrap_or_else(|e| panic!("resolve code {code} failed: {e}"));
+}
+
+/// Verifies `PcoScratchPool` retention is explicitly charged under the query
+/// memory pool when admitted, never pre-attached before consumer completion,
+/// and completely detached/released on both admission refusal and eviction so
+/// zero uncharged live memory survives.
+#[tokio::test]
+async fn front_coded_pco_scratch_pool_charged_and_released_on_refusal_and_eviction() {
+    use datafusion::execution::memory_pool::MemoryPool;
+
+    let session = oracle_vortex_session();
+    let (owned, persisted) = build_optional_retention_onpair_fixture(
+        &session,
+        "warehouse/fc_restart/pco_pool_accounting.vortex",
+        81,
+        "pco-acct",
+    )
+    .await;
+
+    // 1. Generous pool: no PcoScratchPool before/during first consumer; admitted
+    //    after return with exact recycler + PCO_SCRATCH_POOL_RETAINED_BYTES charge.
+    let gen_pool = RecordingMemoryPool::new(64 << 20);
+    let gen_dyn: Arc<dyn MemoryPool> = Arc::clone(&gen_pool) as Arc<dyn MemoryPool>;
+    let entry = make_governed_onpair_pco_entry(&persisted, &owned, &gen_dyn);
+    let mut scratch = entry.resolution_scratch();
+    assert!(!scratch.has_pco_scratch_pool());
+    assert_eq!(scratch.optional_reserved_bytes(), 0);
+    assert_eq!(scratch.recycler_bytes(), (0, 0));
+
+    let mut reserved_during_consumer = 0_usize;
+    entry
+        .with_resolved_entry_bytes(10, &mut scratch, |opt| {
+            assert_eq!(opt, Some(owned[10].as_bytes()));
+            reserved_during_consumer = gen_pool.reserved();
+        })
+        .expect("cold resolve on generous pool");
+    assert!(
+        reserved_during_consumer < PCO_SCRATCH_POOL_RETAINED_BYTES,
+        "optional PCO + recycler credit must not be reserved before consumer completes (got {reserved_during_consumer})"
+    );
+    let (_, delta_req) = scratch.recycler_bytes();
+    assert!(delta_req > 0, "compressed OnPair+PCO decode must exercise recycler");
+    let expected_opt = delta_req.next_power_of_two() + PCO_SCRATCH_POOL_RETAINED_BYTES;
+    assert!(scratch.has_pco_scratch_pool());
+    assert_eq!(scratch.optional_reserved_bytes(), expected_opt);
+    assert!(gen_pool.reserved() >= expected_opt + scratch.allocated_bytes());
+
+    assert_resolve_eq(&entry, &owned, 42, &mut scratch);
+    let (parked_warm, _) = scratch.recycler_bytes();
+    assert!(parked_warm > 0, "admitted recycler must retain parked decode buffers");
+    assert!(scratch.optional_reserved_bytes() >= parked_warm + PCO_SCRATCH_POOL_RETAINED_BYTES);
+    drop((scratch, entry));
+    assert_eq!(gen_pool.reserved(), 0);
+
+    // 2. Optional refusal + mandatory refusal: ZERO PcoScratchPool & ZERO parked buffers.
+    let tight_ok = RecordingMemoryPool::new(1_024);
+    let tight_ok_dyn: Arc<dyn MemoryPool> = Arc::clone(&tight_ok) as Arc<dyn MemoryPool>;
+    let tight_entry = make_governed_onpair_pco_entry(&persisted, &owned, &tight_ok_dyn);
+    let mut tight_scratch = tight_entry.resolution_scratch();
+    for &code in &[10_u32, 42_u32] {
+        assert_resolve_eq(&tight_entry, &owned, code, &mut tight_scratch);
+        assert!(!tight_scratch.has_pco_scratch_pool());
+        assert_eq!(tight_scratch.optional_reserved_bytes(), 0);
+        assert_eq!(tight_scratch.recycler_bytes().0, 0);
+    }
+    drop((tight_scratch, tight_entry));
+    assert_eq!(tight_ok.reserved(), 0);
+
+    let tiny_pool = RecordingMemoryPool::new(256);
+    let tiny_dyn: Arc<dyn MemoryPool> = Arc::clone(&tiny_pool) as Arc<dyn MemoryPool>;
+    let tiny_entry = make_governed_onpair_pco_entry(&persisted, &owned, &tiny_dyn);
+    let mut tiny_scratch = tiny_entry.resolution_scratch();
+    let err = tiny_entry
+        .with_resolved_entry_bytes(10, &mut tiny_scratch, |_| ())
+        .expect_err("256-byte pool must refuse 512-byte transient view decode");
+    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+    assert!(!tiny_scratch.has_pco_scratch_pool());
+    assert_eq!(tiny_scratch.optional_reserved_bytes(), 0);
+    assert_eq!(tiny_scratch.recycler_bytes().0, 0);
+    assert_eq!(tiny_pool.reserved(), 0);
+    drop((tiny_scratch, tiny_entry));
+    assert_eq!(tiny_pool.reserved(), 0);
+
+    // 3. Eviction of warm scratch releases BOTH recycler AND PcoScratchPool completely.
+    let evict_cap = expected_opt + 16 * 1024;
+    let evict_pool = RecordingMemoryPool::new(evict_cap);
+    let evict_dyn: Arc<dyn MemoryPool> = Arc::clone(&evict_pool) as Arc<dyn MemoryPool>;
+    let evict_entry = make_governed_onpair_pco_entry(&persisted, &owned, &evict_dyn);
+    let mut evict_scratch = evict_entry.resolution_scratch();
+    for &code in &[10_u32, 42_u32] {
+        assert_resolve_eq(&evict_entry, &owned, code, &mut evict_scratch);
+    }
+    assert!(evict_scratch.has_pco_scratch_pool());
+    assert!(evict_scratch.recycler_bytes().0 > 0);
+    let pin = pin_pool_headroom(&evict_pool, evict_cap, 200);
+    assert_resolve_eq(&evict_entry, &owned, 224, &mut evict_scratch);
+    assert!(!evict_scratch.has_pco_scratch_pool());
+    assert_eq!(evict_scratch.optional_reserved_bytes(), 0);
+    assert_eq!(evict_scratch.recycler_bytes().0, 0);
+    drop((pin, evict_scratch, evict_entry));
+    assert_eq!(evict_pool.reserved(), 0);
+}
+
+/// Verifies that warm optional retention on an active enclosing scratch, an
+/// idle sibling scratch, a nested cross-entry scratch, or an idle cross-entry
+/// scratch is reclaimed before any mandatory decode fails with OOM, settling
+/// cleanly to zero on drop.
+fn verify_warm_optional_reclaim_across_nested_and_sibling_scratches(
+    persisted_a: &vortex::array::ArrayRef,
+    owned_a: &[String],
+    persisted_b: &vortex::array::ArrayRef,
+    owned_b: &[String],
+    optional_reserve: usize,
+) {
+    use datafusion::execution::memory_pool::MemoryPool;
+
+    let pool_cap = optional_reserve.saturating_mul(2).saturating_add(64 * 1024);
+    let pool = RecordingMemoryPool::new(pool_cap);
+    let pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+    let entry_a = make_governed_onpair_pco_entry(persisted_a, owned_a, &pool_dyn);
+    let entry_b = make_governed_onpair_pco_entry(persisted_b, owned_b, &pool_dyn);
+    let mut scratch_a = entry_a.resolution_scratch();
+    let mut scratch_b = entry_a.resolution_scratch();
+
+    // A. Warm `scratch_a` nested with cold `scratch_b` on same entry.
+    assert_resolve_eq(&entry_a, owned_a, 10, &mut scratch_a);
+    assert!(scratch_a.has_pco_scratch_pool());
+    assert!(scratch_a.optional_reserved_bytes() >= optional_reserve);
+    let pin = pin_pool_headroom(&pool, pool_cap, 128);
+    let nested_ok = entry_a
+        .with_resolved_entry_bytes(10, &mut scratch_a, |opt_a| {
+            assert_eq!(opt_a, Some(owned_a[10].as_bytes()));
+            entry_a.with_resolved_entry_bytes(74, &mut scratch_b, |opt_b| {
+                assert_eq!(opt_b, Some(owned_a[74].as_bytes()));
+                opt_a != opt_b
+            })
+        })
+        .expect("outer warm resolve")
+        .expect("nested cold resolve must reclaim outer scratch optional credit");
+    assert!(nested_ok);
+    assert!(!scratch_a.has_pco_scratch_pool());
+    assert_eq!(scratch_a.optional_reserved_bytes(), 0);
+    assert_eq!(scratch_a.recycler_bytes().0, 0);
+    drop(pin);
+
+    // B. Idle warm sibling `scratch_b` reclaimed by fresh `scratch_c` (countwalk pattern).
+    assert_resolve_eq(&entry_a, owned_a, 100, &mut scratch_b);
+    assert!(scratch_b.has_pco_scratch_pool());
+    let pin_b = pin_pool_headroom(&pool, pool_cap, 128);
+    let mut scratch_c = entry_a.resolution_scratch();
+    assert_resolve_eq(&entry_a, owned_a, 135, &mut scratch_c);
+    assert_eq!(scratch_b.optional_reserved_bytes(), 0);
+    assert_eq!(scratch_b.recycler_bytes().0, 0);
+    drop((pin_b, scratch_c));
+    assert_resolve_eq(&entry_a, owned_a, 100, &mut scratch_b);
+
+    // C. Cross-entry nested warm `scratch_a` (entry_a) -> cold `scratch_d` (entry_b).
+    assert_resolve_eq(&entry_a, owned_a, 165, &mut scratch_a);
+    assert!(scratch_a.has_pco_scratch_pool());
+    let pin_c = pin_pool_headroom(&pool, pool_cap, 128);
+    let mut scratch_d = entry_b.resolution_scratch();
+    let cross_ok = entry_a
+        .with_resolved_entry_bytes(165, &mut scratch_a, |opt_a| {
+            assert_eq!(opt_a, Some(owned_a[165].as_bytes()));
+            entry_b.with_resolved_entry_bytes(74, &mut scratch_d, |opt_b| {
+                assert_eq!(opt_b, Some(owned_b[74].as_bytes()));
+                opt_a != opt_b
+            })
+        })
+        .expect("outer cross-entry resolve")
+        .expect("nested cross-entry cold resolve must reclaim enclosing frame optional credit");
+    assert!(cross_ok);
+    assert!(!scratch_a.has_pco_scratch_pool());
+    assert_eq!(scratch_a.optional_reserved_bytes(), 0);
+    drop((pin_c, scratch_b, scratch_a, entry_a));
+
+    // D. Idle cross-entry warm `scratch_d` (entry_b) -> cold `scratch_e` (fresh entry_a).
+    let entry_a_cold = make_governed_onpair_pco_entry(persisted_a, owned_a, &pool_dyn);
+    assert_eq!(entry_a_cold.memo_charged_bytes(), 0);
+    assert_resolve_eq(&entry_b, owned_b, 135, &mut scratch_d);
+    assert_resolve_eq(&entry_b, owned_b, 165, &mut scratch_d);
+    assert!(scratch_d.has_pco_scratch_pool());
+    assert!(scratch_d.optional_reserved_bytes() >= optional_reserve);
+    assert!(scratch_d.recycler_bytes().0 > 0);
+    let pin_d = pin_pool_headroom(&pool, pool_cap, 128);
+    let mut scratch_e = entry_a_cold.resolution_scratch();
+    assert_resolve_eq(&entry_a_cold, owned_a, 195, &mut scratch_e);
+    assert_eq!(scratch_d.optional_reserved_bytes(), 0);
+    assert_eq!(scratch_d.recycler_bytes().0, 0);
+    drop((pin_d, scratch_e, scratch_d, entry_b, entry_a_cold));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Verifies TWO simultaneous cold front-coded resolutions succeed cleanly
+/// under a tight grant that fits both mandatory decode peaks while excluding
+/// optional recycler/PCO reserves, and that warm optional retention is
+/// reclaimable across nested, idle-sibling, and cross-entry mandatory decodes.
+#[tokio::test]
+async fn front_coded_simultaneous_cold_resolutions_reclaim_optional_retention() {
+    use datafusion::execution::memory_pool::MemoryPool;
+    use vortex::array::arrays::varbinview::BinaryView;
+    use vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
+
+    let session = oracle_vortex_session();
+    let (owned_a, persisted_a) = build_optional_retention_onpair_fixture(
+        &session,
+        "warehouse/fc_restart/simultaneous_cold_a.vortex",
+        82,
+        "sim-a",
+    )
+    .await;
+    let (owned_b, persisted_b) = build_optional_retention_onpair_fixture(
+        &session,
+        "warehouse/fc_restart/simultaneous_cold_b.vortex",
+        83,
+        "sim-b",
+    )
+    .await;
+
+    // Measure optional reserve requirement so the tight grant strictly excludes it.
+    let probe_pool = RecordingMemoryPool::new(64 << 20);
+    let probe_dyn: Arc<dyn MemoryPool> = Arc::clone(&probe_pool) as Arc<dyn MemoryPool>;
+    let probe_entry = make_governed_onpair_pco_entry(&persisted_a, &owned_a, &probe_dyn);
+    let mut probe_scratch = probe_entry.resolution_scratch();
+    probe_entry
+        .with_resolved_entry_bytes(10, &mut probe_scratch, |_| ())
+        .expect("probe resolve");
+    let optional_reserve = probe_scratch.optional_reserved_bytes();
+    drop((probe_scratch, probe_entry));
+    assert_eq!(probe_pool.reserved(), 0);
+
+    // Grant fits both mandatory decode peaks (transient views + entry bytes)
+    // while strictly excluding optional recycler + PCO pool reserve.
+    let mandatory_peak_a = FRONT_CODE_BLOCK_SIZE * std::mem::size_of::<BinaryView>()
+        + owned_a[10].len();
+    let mandatory_peak_b = FRONT_CODE_BLOCK_SIZE * std::mem::size_of::<BinaryView>()
+        + owned_a[74].len();
+    let tight_grant = mandatory_peak_a + mandatory_peak_b + 128;
+    assert!(
+        tight_grant < optional_reserve,
+        "tight grant ({tight_grant}) must strictly exclude optional reserve ({optional_reserve})"
+    );
+
+    let tight_pool = RecordingMemoryPool::new(tight_grant);
+    let tight_dyn: Arc<dyn MemoryPool> = Arc::clone(&tight_pool) as Arc<dyn MemoryPool>;
+    let entry = make_governed_onpair_pco_entry(&persisted_a, &owned_a, &tight_dyn);
+    let mut scratch_a = entry.resolution_scratch();
+    let mut scratch_b = entry.resolution_scratch();
+    let both_distinct = entry
+        .with_resolved_entry_bytes(10, &mut scratch_a, |opt_a| {
+            let bytes_a = opt_a.expect("code 10 valid");
+            assert_eq!(bytes_a, owned_a[10].as_bytes());
+            entry.with_resolved_entry_bytes(74, &mut scratch_b, |opt_b| {
+                let bytes_b = opt_b.expect("code 74 valid");
+                assert_eq!(bytes_b, owned_a[74].as_bytes());
+                bytes_a != bytes_b
+            })
+        })
+        .expect("outer simultaneous cold resolve must succeed")
+        .expect("inner simultaneous cold resolve must succeed without false OOM");
+    assert!(both_distinct);
+    assert!(!scratch_a.has_pco_scratch_pool());
+    assert!(!scratch_b.has_pco_scratch_pool());
+    assert_eq!(scratch_a.optional_reserved_bytes(), 0);
+    assert_eq!(scratch_b.optional_reserved_bytes(), 0);
+    assert_eq!(scratch_a.recycler_bytes().0, 0);
+    assert_eq!(scratch_b.recycler_bytes().0, 0);
+    drop((scratch_a, scratch_b, entry));
+    assert_eq!(tight_pool.reserved(), 0);
+
+    verify_warm_optional_reclaim_across_nested_and_sibling_scratches(
+        &persisted_a,
+        &owned_a,
+        &persisted_b,
+        &owned_b,
+        optional_reserve,
+    );
+}

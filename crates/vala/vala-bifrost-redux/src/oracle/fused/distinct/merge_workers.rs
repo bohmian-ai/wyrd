@@ -421,6 +421,7 @@ fn run_grouped_merge_owner<K: MergeGroupKey>(
     if let Some(ref m) = shared.metrics {
         scratch.flush_metrics(m);
     }
+    drop(scratch);
     if let (Some(heap), Some(mut res)) = (topk_heap, topk_res) {
         let kept = heap.try_into_sorted_groups(&mut res, Some(&cancel_c))?;
         res.transfer_retained_groups(merged_groups_bytes(&kept), &shared.memory_pool)?;

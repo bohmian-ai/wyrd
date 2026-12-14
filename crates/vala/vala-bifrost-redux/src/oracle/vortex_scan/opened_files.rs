@@ -1529,16 +1529,23 @@ pub(crate) struct LiveFileIdentity {
     projected_schema: Option<SchemaRef>,
     /// Partition column literal values attached to the file.
     partition_values: Vec<datafusion::scalar::ScalarValue>,
+    /// Partition index attached to the retained `VortexOpener` metrics context.
+    partition: usize,
+    /// Advisory row limit captured on the retained `VortexOpener`.
+    limit: Option<usize>,
+    /// Whether the scan config requests output ordering preservation.
+    has_output_ordering: bool,
 }
 
 impl LiveFileIdentity {
     /// Builds a [`LiveFileIdentity`] from the active `source`, `store`,
-    /// `file_scan_config`, and `file`.
+    /// `file_scan_config`, `partition`, and `file`.
     #[must_use]
     pub(crate) fn from_scan(
         source: &VortexSource,
         store: &Arc<dyn ObjectStore>,
         file_scan_config: &datafusion::datasource::physical_plan::FileScanConfig,
+        partition: usize,
         file: &PartitionedFile,
     ) -> Self {
         let tenant = source
@@ -1565,17 +1572,21 @@ impl LiveFileIdentity {
             file_schema: Arc::clone(file_scan_config.file_schema()),
             projected_schema,
             partition_values: file.partition_values.clone(),
+            partition,
+            limit: file_scan_config.limit,
+            has_output_ordering: !file_scan_config.output_ordering.is_empty(),
         }
     }
 
-    /// Returns `true` when `(source, store, file_scan_config, file)` matches
-    /// this identity without allocating on the hot rebind path.
+    /// Returns `true` when `(source, store, file_scan_config, partition, file)`
+    /// matches this identity without allocating on the hot rebind path.
     #[must_use]
     fn matches_scan(
         &self,
         source: &VortexSource,
         store: &Arc<dyn ObjectStore>,
         file_scan_config: &datafusion::datasource::physical_plan::FileScanConfig,
+        partition: usize,
         file: &PartitionedFile,
     ) -> bool {
         let same_store = self
@@ -1589,8 +1600,12 @@ impl LiveFileIdentity {
             .vortex_session()
             .get_opt::<VortexScanLifecycleSession>()
             .map(|s| s.tenant);
+        let has_output_ordering = !file_scan_config.output_ordering.is_empty();
         if self.tenant != tenant
             || self.source_addr != std::ptr::from_ref(source).addr()
+            || self.partition != partition
+            || self.limit != file_scan_config.limit
+            || self.has_output_ordering != has_output_ordering
             || self.size != file.object_meta.size
             || self.last_modified_secs != file.object_meta.last_modified.timestamp()
             || self.last_modified_nanos != file.object_meta.last_modified.timestamp_subsec_nanos()
@@ -1688,26 +1703,22 @@ impl Drop for LiveScanBatchStream {
     }
 }
 
-/// Execution-local owner that holds an un-polled lazy anchor stream across
-/// compatible consecutive morsels so `VortexSource`'s execution-local
-/// `OpenedScanFile` stays resident with zero new reader/source opens or
+/// Execution-local owner that retains a [`vortex_datafusion::RetainedVortexFileScan`]
+/// handle across compatible consecutive morsels so the opened file, validated
+/// seal, compiled schema plan, reusable scan driver, and cached V2 scan template
+/// stay resident with zero new reader/source opens, opener rebuilds, or
 /// metadata reads.
 ///
-/// Drops the anchored stream immediately on identity mismatch, on
+/// Drops the retained scan handle immediately on identity mismatch, on
 /// [`Self::release`], or when the worker drops.
 pub struct LiveScanRangeOpener {
-    /// Full identity of the file anchored by [`Self::anchor_stream`].
+    /// Full identity of the file retained by [`Self::retained_scan`].
     anchored_identity: Option<LiveFileIdentity>,
-    /// Un-polled lazy anchor stream retaining `VortexSource`'s live
-    /// `OpenedScanFile` across consecutive compatible ranges without executing
-    /// any chunk IO or decode.
-    anchor_stream: Option<
-        futures_util::stream::BoxStream<
-            'static,
-            DataFusionResult<vortex_datafusion::VortexScanBatch>,
-        >,
-    >,
-    /// Lifecycle counters tracking the anchored live source pin until release.
+    /// Execution-local retained file scan handle enabling direct synchronous
+    /// range rebinding across consecutive compatible morsels without spawning
+    /// dummy anchor streams or reconstructing openers.
+    retained_scan: Option<vortex_datafusion::RetainedVortexFileScan>,
+    /// Lifecycle counters tracking the retained live source pin until release.
     anchor_counters: Option<Arc<ScanLifecycleCounters>>,
 }
 
@@ -1723,21 +1734,24 @@ impl LiveScanRangeOpener {
     pub const fn new() -> Self {
         Self {
             anchored_identity: None,
-            anchor_stream: None,
+            retained_scan: None,
             anchor_counters: None,
         }
     }
 
-    /// Opens the next morsel `file`, keeping any compatible prior file live in
-    /// `VortexSource`'s execution-local `OpenedScanFile` slot so consecutive
-    /// ranges rebind without reopening or re-validating.
+    /// Opens the next morsel `file`, keeping any compatible prior file live via
+    /// [`vortex_datafusion::RetainedVortexFileScan`] so consecutive ranges
+    /// rebind synchronously without reopening, re-validating, or rebuilding
+    /// openers.
     ///
     /// Returns `(stream, rebound)` where `rebound` is `true` when `file`
-    /// rebound onto an already-live anchored file.
+    /// rebound onto an already-live retained file scan.
     ///
     /// # Errors
     ///
-    /// Propagates any error returned by `VortexSource::open_scan_batches`.
+    /// Propagates any error returned by `VortexSource::open_retained_scan_batches`,
+    /// `RetainedVortexFileScan::try_open_range_sync`, or
+    /// `RetainedVortexFileScan::open_range`.
     pub async fn open_range(
         &mut self,
         source: &VortexSource,
@@ -1753,77 +1767,66 @@ impl LiveScanRangeOpener {
         if let Some(counters) = counters.as_ref() {
             counters.record_range_scheduled();
         }
-        let rebound = self.anchor_stream.is_some()
-            && self.anchored_identity.as_ref().is_some_and(|anchored| {
-                anchored.matches_scan(source, store, file_scan_config, &file)
-            });
-        if !rebound {
-            self.release();
-        }
-        let anchor_plan = (!rebound).then(|| {
-            let identity = LiveFileIdentity::from_scan(source, store, file_scan_config, &file);
-            let mut f = file.clone();
-            f.range = None;
-            f.extensions
-                .insert(vortex_datafusion::VortexAccessPlan::default().with_row_range(0..1));
-            (identity, f)
+        let matches_retained = self.anchored_identity.as_ref().is_some_and(|anchored| {
+            anchored.matches_scan(source, store, file_scan_config, partition, &file)
         });
-        let raw_stream = source
-            .open_scan_batches(Arc::clone(store), file_scan_config, partition, file)?
-            .await?;
+        let (raw_stream, rebound) = if matches_retained
+            && let Some(retained) = self.retained_scan.as_ref()
+        {
+            let stream = match retained.try_open_range_sync(&file)? {
+                Some(sync_stream) => sync_stream,
+                None => retained.open_range(file)?.await?,
+            };
+            (stream, true)
+        } else {
+            self.release();
+            let identity =
+                LiveFileIdentity::from_scan(source, store, file_scan_config, partition, &file);
+            let (retained, stream) = source
+                .open_retained_scan_batches(Arc::clone(store), file_scan_config, partition, file)?
+                .await?;
+            if let Some(retained) = retained {
+                self.anchored_identity = Some(identity);
+                self.retained_scan = Some(retained);
+                if let Some(c) = counters.as_ref() {
+                    c.record_live_source_acquired();
+                    self.anchor_counters = Some(Arc::clone(c));
+                }
+            }
+            (stream, false)
+        };
         if let Some(counters) = counters.as_ref() {
             counters.record_stream_creation();
-        }
-        let stream = LiveScanBatchStream::tracked(raw_stream, counters.clone());
-        // While `stream` is still un-polled (holding `Arc<OpenedScanFile>`),
-        // establish an un-polled anchor stream that rebinds onto the same live
-        // `OpenedScanFile` with zero reader/source/validation opens and never
-        // executes chunk IO.
-        if let Some((identity, anchor_file)) = anchor_plan
-            && let Ok(anchor_fut) = source.open_scan_batches(
-                Arc::clone(store),
-                file_scan_config,
-                partition,
-                anchor_file,
-            )
-            && let Ok(anchor) = anchor_fut.await
-        {
-            self.anchored_identity = Some(identity);
-            self.anchor_stream = Some(anchor);
-            if let Some(c) = counters.as_ref() {
-                c.record_stream_creation();
-                c.record_live_source_acquired();
-                self.anchor_counters = Some(Arc::clone(c));
+            if rebound {
+                counters.record_resident_rebind();
             }
         }
-        if rebound && let Some(counters) = counters.as_ref() {
-            counters.record_resident_rebind();
-        }
+        let stream = LiveScanBatchStream::tracked(raw_stream, counters);
         Ok((stream, rebound))
     }
 
-    /// Drops any anchored stream and its retained live-file handle immediately.
+    /// Drops any retained file scan handle immediately.
     pub fn release(&mut self) {
         self.anchored_identity = None;
-        self.anchor_stream = None;
+        self.retained_scan = None;
         if let Some(counters) = self.anchor_counters.take() {
             counters.record_live_source_released();
         }
     }
 
-    /// Returns `true` while this opener holds a live anchored source handle.
+    /// Returns `true` while this opener holds a live retained file scan handle.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn has_anchored_source(&self) -> bool {
-        self.anchor_stream.is_some()
+        self.retained_scan.is_some()
     }
 
-    /// Returns the number of live anchored sources currently owned by this
-    /// opener (`1` while anchored, `0` after [`Self::release`]).
+    /// Returns the number of live retained sources currently owned by this
+    /// opener (`1` while retained, `0` after [`Self::release`]).
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn live_source_count(&self) -> usize {
-        if self.anchor_stream.is_some() { 1 } else { 0 }
+        if self.retained_scan.is_some() { 1 } else { 0 }
     }
 
     /// Returns the total live ownership pins currently held on the anchored

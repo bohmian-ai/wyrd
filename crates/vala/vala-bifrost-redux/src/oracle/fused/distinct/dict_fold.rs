@@ -42,6 +42,39 @@ pub(super) fn vec_realloc_peak_bytes_for<T>(vec: &Vec<T>, add: usize) -> usize {
     next_cap.saturating_mul(size_of::<T>())
 }
 
+/// Advances `(running_net, peak_delta)` for one `Vec<T>` that will grow by
+/// `add` elements sequentially after earlier containers have already finished
+/// reallocating and freed their old buffers.
+///
+/// While `vec` reallocates, its old buffer and incoming `next_cap` buffer
+/// coexist simultaneously (`running_net + new_bytes`), after which the old
+/// buffer is freed and `running_net` advances by `new_bytes - old_bytes`.
+#[inline]
+pub(in crate::oracle::fused) fn accumulate_vec_realloc_peak<T>(
+    vec: &Vec<T>,
+    add: usize,
+    running_net: &mut usize,
+    peak_delta: &mut usize,
+) {
+    let new_bytes = vec_realloc_peak_bytes_for(vec, add);
+    if new_bytes == 0 {
+        return;
+    }
+    let old_bytes = vec.capacity().saturating_mul(size_of::<T>());
+    *peak_delta = (*peak_delta).max(running_net.saturating_add(new_bytes));
+    *running_net = running_net.saturating_add(new_bytes.saturating_sub(old_bytes));
+}
+
+/// Returns the maximum entries an empty `table` accepts before its next
+/// reallocation, mirroring `flat_tag_table_insert_headroom` at `len == 0`.
+#[inline]
+fn flat_tag_table_empty_headroom(table: &FlatTagTable<u32>) -> usize {
+    const GROUP_WIDTH: usize = 16;
+    const BYTES_PER_SLOT: usize = size_of::<u8>() + size_of::<u32>();
+    let cap = table.allocation_size().saturating_sub(GROUP_WIDTH) / BYTES_PER_SLOT;
+    cap.saturating_sub(cap >> 2)
+}
+
 /// Returns how many further entries `table` accepts before its next
 /// reallocation, mirroring the growth threshold used by
 /// `flat_tag_table_next_growth_peak`.
@@ -51,11 +84,7 @@ pub(super) fn vec_realloc_peak_bytes_for<T>(vec: &Vec<T>, add: usize) -> usize {
 /// and needs no memory-pool admission.
 #[inline]
 pub(super) fn flat_tag_table_insert_headroom(table: &FlatTagTable<u32>) -> usize {
-    const GROUP_WIDTH: usize = 16;
-    const BYTES_PER_SLOT: usize = size_of::<u8>() + size_of::<u32>();
-    let cap = table.allocation_size().saturating_sub(GROUP_WIDTH) / BYTES_PER_SLOT;
-    let growth_limit = cap.saturating_sub(cap >> 2);
-    growth_limit.saturating_sub(table.len())
+    flat_tag_table_empty_headroom(table).saturating_sub(table.len())
 }
 
 /// Reusable scratch table deduplicating [`DictDistinctPair<V>`] entries by
@@ -112,6 +141,16 @@ impl<V: DistinctValue> DictDedupScratch<V> {
             #[cfg(test)]
             inserted_pairs: 0,
         }
+    }
+
+    /// Maximum distinct pairs that fit without growing either `self.table` or
+    /// `self.seen`.
+    #[inline]
+    #[must_use]
+    pub(super) fn bounded_capacity(&self) -> usize {
+        self.seen
+            .capacity()
+            .min(flat_tag_table_empty_headroom(&self.table))
     }
 
     /// Drains accumulated telemetry counters from this dedup table into an
@@ -419,8 +458,62 @@ impl DictLocalGroupCounts {
 
     /// Releases the transient `(DictCodeRef -> local_slot)` lookup cache once
     /// sub-bucket accumulation finishes and before handing counts off to merge.
+    #[cfg(test)]
     pub(super) fn release_cache(&mut self) {
         self.code_slot_cache = Vec::new();
+    }
+
+    /// Clears logical entries while retaining hash-table, vector, and optional
+    /// direct-mapped slot-cache allocations for reuse across leaves.
+    fn clear_entries(&mut self) {
+        if self.keys.is_empty() {
+            debug_assert!(self.table.is_empty());
+            debug_assert!(self.last.is_none());
+            debug_assert!(self.null_slot.is_none());
+            return;
+        }
+        self.table.clear();
+        self.keys.clear();
+        self.hashes.clear();
+        self.counts.clear();
+        self.last = None;
+        self.null_slot = None;
+        if !self.code_slot_cache.is_empty() {
+            self.code_slot_cache.fill(DictCodeSlotEntry::EMPTY);
+        }
+    }
+
+    /// Prepares this reusable count accumulator for a new leaf bounded by
+    /// `region_budget` and `slot_cache_bytes`, reconciling its `tracked`
+    /// reservation and dropping oversized backing if a tighter lane requires it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reconciling `tracked`
+    /// fails.
+    pub(super) fn prepare_for_leaf(
+        &mut self,
+        region_budget: usize,
+        slot_cache_bytes: usize,
+        dedup_bytes: usize,
+        tracked: &mut TrackedReservation,
+    ) -> DataFusionResult<()> {
+        if !self.keys.is_empty() {
+            self.clear_entries();
+        }
+        let remaining_budget = region_budget.saturating_sub(dedup_bytes);
+        if !self.code_slot_cache.is_empty()
+            && (slot_cache_bytes == 0 || self.allocated_bytes() > remaining_budget)
+        {
+            self.code_slot_cache = Vec::new();
+        }
+        if self.allocated_bytes() > remaining_budget {
+            *self = Self::with_region_budget(remaining_budget, slot_cache_bytes);
+        } else {
+            self.region_budget = remaining_budget;
+            self.cache_failed = slot_cache_bytes == 0;
+        }
+        tracked.sync_exact(self.allocated_bytes())
     }
 
     /// Returns heap bytes currently retained by this accumulator.
@@ -629,6 +722,7 @@ impl DictLocalGroupCounts {
     ///
     /// Returns [`DataFusionError::Execution`] on cancellation or propagates
     /// errors from `on_group`.
+    #[cfg(test)]
     pub(super) fn emit_into(
         self,
         cancel: Option<&CancellationToken>,
@@ -648,6 +742,29 @@ impl DictLocalGroupCounts {
         }
         Ok(())
     }
+
+    /// Emits all accumulated `(key, hash, count)` entries into `on_group` and
+    /// clears logical entries while retaining allocated backing for reuse.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cancellation or propagates
+    /// errors from `on_group`.
+    pub(super) fn emit_and_clear(
+        &mut self,
+        cancel: Option<&CancellationToken>,
+        mut on_group: impl FnMut(DictCodeRef, u64, u64) -> DataFusionResult<()>,
+    ) -> DataFusionResult<()> {
+        let len = self.keys.len();
+        for i in 0..len {
+            if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            on_group(self.keys[i], self.hashes[i], self.counts[i])?;
+        }
+        self.clear_entries();
+        Ok(())
+    }
 }
 
 /// Partition-local accumulator batching deduplicated [`DistinctScalar`] lists
@@ -662,8 +779,12 @@ pub(super) struct DictLocalGroupValues {
     hashes: Vec<u64>,
     /// Deduplicated scalar lists parallel to `keys`.
     values: Vec<Vec<DistinctScalar>>,
-    /// Running heap bytes for inner `values` vectors and scalar payloads.
+    /// Running heap bytes for inner `values` vectors and any payloads charged
+    /// directly to this accumulator's reservation.
     inner_bytes: usize,
+    /// Running heap bytes for owned [`DistinctScalar`] payloads charged on an
+    /// external destination reservation during zero-double-charge transfer.
+    external_payload_bytes: usize,
     /// 1-slot MRU cache `(last_key, last_slot)`.
     last: Option<(DictCodeRef, usize)>,
     /// Dedicated slot index for SQL `NULL` (`DictCodeRef::NULL`).
@@ -698,6 +819,7 @@ impl DictLocalGroupValues {
             hashes: Vec::new(),
             values: Vec::new(),
             inner_bytes: 0,
+            external_payload_bytes: 0,
             last: None,
             null_slot: None,
             code_slot_cache: Vec::new(),
@@ -706,10 +828,61 @@ impl DictLocalGroupValues {
         }
     }
 
-    /// Releases the transient `(DictCodeRef -> local_slot)` lookup cache once
-    /// accumulation finishes and before emitting into [`DictMergeTable`].
-    pub(super) fn release_cache(&mut self) {
-        self.code_slot_cache = Vec::new();
+    /// Clears logical entries and resets `inner_bytes` while retaining outer
+    /// hash-table, vector, and optional slot-cache capacities for reuse.
+    pub(super) fn clear_entries(&mut self) {
+        if self.keys.is_empty() {
+            debug_assert!(self.table.is_empty());
+            debug_assert_eq!(self.inner_bytes, 0);
+            debug_assert_eq!(self.external_payload_bytes, 0);
+            debug_assert!(self.last.is_none());
+            debug_assert!(self.null_slot.is_none());
+            return;
+        }
+        self.table.clear();
+        self.keys.clear();
+        self.hashes.clear();
+        self.values.clear();
+        self.inner_bytes = 0;
+        self.external_payload_bytes = 0;
+        self.last = None;
+        self.null_slot = None;
+        if !self.code_slot_cache.is_empty() {
+            self.code_slot_cache.fill(DictCodeSlotEntry::EMPTY);
+        }
+    }
+
+    /// Prepares this reusable `Partial` value accumulator for a new leaf
+    /// bounded by `region_budget` and `slot_cache_bytes`, reconciling its
+    /// `tracked` reservation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reconciling `tracked`
+    /// fails.
+    pub(super) fn prepare_for_leaf(
+        &mut self,
+        region_budget: usize,
+        slot_cache_bytes: usize,
+        dedup_bytes: usize,
+        tracked: &mut TrackedReservation,
+    ) -> DataFusionResult<()> {
+        if !self.keys.is_empty() {
+            self.clear_entries();
+        }
+        let remaining_budget = region_budget.saturating_sub(dedup_bytes);
+        if !self.code_slot_cache.is_empty()
+            && (slot_cache_bytes == 0 || self.allocated_bytes() > remaining_budget)
+        {
+            self.code_slot_cache = Vec::new();
+        }
+        if self.allocated_bytes() > remaining_budget {
+            *self = Self::with_region_budget(remaining_budget, slot_cache_bytes);
+        } else {
+            self.region_budget = remaining_budget;
+            self.cache_failed = slot_cache_bytes == 0;
+        }
+        tracked.sync_exact(self.allocated_bytes())
     }
 
     /// Returns heap bytes currently retained by this accumulator.
@@ -843,10 +1016,11 @@ impl DictLocalGroupValues {
         if self.code_slot_cache.is_empty() && !self.cache_failed && self.keys.len() >= 2 {
             let cache_bytes =
                 DICT_LOCAL_SLOT_CACHE_SLOTS.saturating_mul(size_of::<DictCodeSlotEntry>());
-            let target = base_bytes
+            let local_target = base_bytes
                 .saturating_add(self.allocated_bytes())
                 .saturating_add(cache_bytes);
-            if target <= self.region_budget && tracked.try_grow_to(target).is_ok() {
+            let region_target = local_target.saturating_add(self.external_payload_bytes);
+            if region_target <= self.region_budget && tracked.try_grow_to(local_target).is_ok() {
                 self.code_slot_cache = populate_code_slot_cache(&self.keys);
             } else {
                 self.cache_failed = true;
@@ -926,6 +1100,7 @@ impl DictLocalGroupValues {
     ///
     /// Panics if the number of distinct groups in one partition exceeds
     /// `u32::MAX`.
+    #[cfg(test)]
     pub(super) fn try_add_value<V: DistinctValue>(
         &mut self,
         entry: DictDistinctPair<V>,
@@ -957,30 +1132,96 @@ impl DictLocalGroupValues {
         Ok(())
     }
 
+    /// Appends one deduplicated `entry` into its local group bucket, admitting
+    /// outer/inner container growth against `values_tracked` and owned
+    /// [`DistinctScalar`] heap payload bytes directly against `payload_tracked`
+    /// so subsequent transfer into [`super::DictMergeTable`] moves ownership
+    /// without transient double-charging.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM (rolling back any
+    /// uncommitted inner-vector reservation growth before returning) or
+    /// propagates front-coded dictionary resolution errors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of distinct groups in one partition exceeds
+    /// `u32::MAX`.
+    pub(super) fn try_add_value_transfer<V: DistinctValue>(
+        &mut self,
+        entry: DictDistinctPair<V>,
+        dict_cfg: &DictOwnerFoldConfig<'_>,
+        scratch: &mut DictComparisonScratch,
+        (values_tracked, values_base): (&mut TrackedReservation, usize),
+        (payload_tracked, payload_base, pending_payload_bytes): (
+            &mut TrackedReservation,
+            usize,
+            &mut usize,
+        ),
+    ) -> DataFusionResult<()> {
+        let slot = self.resolve_slot(entry.key, dict_cfg, scratch, values_tracked, values_base)?;
+        let payload_bytes = entry.val.scalar_extra_heap_bytes(dict_cfg.cfg.arena);
+        let cur_alloc = self.allocated_bytes();
+        let dst = &mut self.values[slot];
+        let cap_before = dst.capacity();
+        let inner_peak = vec_realloc_peak_bytes_for(dst, 1);
+        if inner_peak > 0 {
+            values_tracked.try_grow_to(
+                values_base
+                    .saturating_add(cur_alloc)
+                    .saturating_add(inner_peak),
+            )?;
+        }
+        if payload_bytes > 0 {
+            let target = payload_base
+                .saturating_add(*pending_payload_bytes)
+                .saturating_add(payload_bytes);
+            if let Err(err) = payload_tracked.try_grow_to(target) {
+                if inner_peak > 0 {
+                    let _ = values_tracked.sync_exact(values_base.saturating_add(cur_alloc));
+                }
+                return Err(err);
+            }
+        }
+        let scalar = entry.val.to_scalar(dict_cfg.cfg.arena);
+        dst.push(scalar);
+        let cap_delta = dst.capacity().saturating_sub(cap_before);
+        self.inner_bytes = self
+            .inner_bytes
+            .saturating_add(cap_delta.saturating_mul(size_of::<DistinctScalar>()));
+        *pending_payload_bytes = pending_payload_bytes.saturating_add(payload_bytes);
+        self.external_payload_bytes = self.external_payload_bytes.saturating_add(payload_bytes);
+        if inner_peak > 0 && cap_before > 0 {
+            values_tracked.sync_exact(values_base.saturating_add(self.allocated_bytes()))?;
+        }
+        Ok(())
+    }
+
     /// Emits all accumulated `(key, hash, scalars)` group batches into
-    /// `on_group`.
+    /// `on_group` by moving each scalar vector out, then clears logical entries
+    /// while retaining outer table and vector capacities for reuse.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::Execution`] on cancellation or propagates
     /// errors from `on_group`.
-    pub(super) fn emit_into(
-        self,
+    pub(super) fn emit_and_clear(
+        &mut self,
         cancel: Option<&CancellationToken>,
         mut on_group: impl FnMut(DictCodeRef, u64, Vec<DistinctScalar>) -> DataFusionResult<()>,
     ) -> DataFusionResult<()> {
-        for (i, ((key, hash), scalars)) in self
-            .keys
-            .into_iter()
-            .zip(self.hashes)
-            .zip(self.values)
-            .enumerate()
-        {
+        let len = self.keys.len();
+        for i in 0..len {
             if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
+            let key = self.keys[i];
+            let hash = self.hashes[i];
+            let scalars = std::mem::take(&mut self.values[i]);
             on_group(key, hash, scalars)?;
         }
+        self.clear_entries();
         Ok(())
     }
 }
@@ -1319,10 +1560,15 @@ impl<V: DistinctValue> PairScratch<DictDedupScratch<V>> {
             self.reuses = self.reuses.saturating_add(1);
             return Ok(storage);
         }
-        let slots = if partial {
-            split_dict_owner_region_partial_pair_cap::<V>(self.budget.saturating_sub(self.payload))
+        let sizing_budget = if partial {
+            self.budget.saturating_sub(self.payload)
         } else {
-            split_dict_owner_region_pair_cap::<V>(self.budget)
+            self.budget
+        };
+        let slots = if partial {
+            split_dict_owner_region_partial_pair_cap::<V>(sizing_budget)
+        } else {
+            split_dict_owner_region_pair_cap::<V>(sizing_budget)
         }
         .ok_or_else(|| {
             DataFusionError::ResourcesExhausted(format!(
@@ -1349,10 +1595,41 @@ impl<V: DistinctValue> PairScratch<DictDedupScratch<V>> {
 ///
 /// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
 /// [`DataFusionError::Execution`] on cancellation.
+#[cfg(test)]
 pub(super) fn dedup_dict_partition_counts<V: DistinctValue>(
     chunks: &[Vec<DictDistinctPair<V>>],
     filter: DistinctOwnerFilter,
     scratch: &mut PairScratch<DictDedupScratch<V>>,
+    dicts: &DictRegistry,
+    ctx: &DedupContext<'_>,
+    on_unique_count: impl FnMut(DictCodeRef, u64, u64) -> DataFusionResult<()>,
+) -> DataFusionResult<usize> {
+    let mut local_counts = None;
+    dedup_dict_partition_counts_reusing(
+        chunks,
+        filter,
+        (scratch, &mut local_counts),
+        dicts,
+        ctx,
+        on_unique_count,
+    )
+}
+
+/// Deduplicates one partition of [`DictDistinctPair<V>`] chunks using a
+/// caller-owned reusable [`DictLocalGroupCounts`] slot to batch unique counts
+/// per [`DictCodeRef`] group key without per-leaf table/cache churn.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
+/// [`DataFusionError::Execution`] on cancellation.
+pub(super) fn dedup_dict_partition_counts_reusing<V: DistinctValue>(
+    chunks: &[Vec<DictDistinctPair<V>>],
+    filter: DistinctOwnerFilter,
+    (scratch, local_counts_slot): (
+        &mut PairScratch<DictDedupScratch<V>>,
+        &mut Option<(DictLocalGroupCounts, TrackedReservation)>,
+    ),
     dicts: &DictRegistry,
     ctx: &DedupContext<'_>,
     on_unique_count: impl FnMut(DictCodeRef, u64, u64) -> DataFusionResult<()>,
@@ -1375,7 +1652,7 @@ pub(super) fn dedup_dict_partition_counts<V: DistinctValue>(
         arena: ctx.arena,
         hasher: ctx.hasher,
         cancel: ctx.cancel,
-        max_pair_slots: dedup.seen.capacity(),
+        max_pair_slots: dedup.bounded_capacity(),
         filter_by_group_hash: false,
         partial_region_bytes: None,
     };
@@ -1393,23 +1670,39 @@ pub(super) fn dedup_dict_partition_counts<V: DistinctValue>(
         dedup,
         tracked,
         &mut acc_bytes,
-        &mut |pairs, cmp_scratch, tr, dedup_bytes| {
+        &mut |pairs, cmp_scratch, _tr, dedup_bytes| {
             completed_pairs = completed_pairs.saturating_add(pairs.len());
-            let mut leaf_counts =
-                DictLocalGroupCounts::with_region_budget(owner_region_bytes, slot_cache_bytes);
+            let (leaf_counts, counts_tracked) = local_counts_slot.get_or_insert_with(|| {
+                (
+                    DictLocalGroupCounts::with_region_budget(
+                        owner_region_bytes.saturating_sub(dedup_bytes),
+                        slot_cache_bytes,
+                    ),
+                    TrackedReservation::for_merge_work(
+                        "FusedDistinct::dict_local_group_counts",
+                        ctx.memory_pool,
+                        ctx.phase_grant,
+                    ),
+                )
+            });
+            leaf_counts.prepare_for_leaf(
+                owner_region_bytes,
+                slot_cache_bytes,
+                dedup_bytes,
+                counts_tracked,
+            )?;
             for &entry in pairs {
                 leaf_counts.try_add_one(
                     entry.key,
                     dicts,
                     ctx.hasher,
                     cmp_scratch,
-                    tr,
-                    dedup_bytes,
+                    counts_tracked,
+                    0,
                 )?;
             }
-            leaf_counts.release_cache();
-            leaf_counts.emit_into(ctx.cancel, &mut on_unique_count)?;
-            tr.sync_exact(dedup_bytes)?;
+            leaf_counts.emit_and_clear(ctx.cancel, &mut on_unique_count)?;
+            counts_tracked.sync_exact(leaf_counts.allocated_bytes())?;
             Ok(0)
         },
     );

@@ -147,21 +147,40 @@ impl<K: GroupKey> IngestSwwcStage<K> {
         }
     }
 
-    /// Flushes all partial-burst remainders into `state`, returning any heap
-    /// staging buffer back to `state` for zero-allocation reuse.
+    /// Flushes all partial-burst remainders into `state`, pre-admitting
+    /// rollover bytes in one batch and returning any heap staging buffer back
+    /// to `state` for zero-allocation reuse.
     #[inline]
     pub(crate) fn flush(self, state: &mut WorkerKeyState<K>) {
         let num_parts = self.plan.num_partitions();
         match self.storage {
             SwwcKeyStorage::Stack { buf, lens } => {
+                state.preadmit_swwc_flush(
+                    lens.iter()
+                        .copied()
+                        .enumerate()
+                        .take(num_parts)
+                        .map(|(p, cnt)| (p, usize::from(cnt))),
+                    false,
+                );
                 for (p, &cnt) in lens.iter().enumerate().take(num_parts) {
                     let n = usize::from(cnt);
                     if n > 0 {
                         state.push_scatter_keys_burst(p, &buf[p][..n]);
                     }
                 }
+                state.release_scatter_credit();
             }
             SwwcKeyStorage::Heap(mut h) => {
+                state.preadmit_swwc_flush(
+                    h.lens
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .take(num_parts)
+                        .map(|(p, cnt)| (p, usize::from(cnt))),
+                    false,
+                );
                 for (p, cnt) in h.lens.iter_mut().enumerate().take(num_parts) {
                     let n = usize::from(*cnt);
                     if n > 0 {
@@ -169,6 +188,7 @@ impl<K: GroupKey> IngestSwwcStage<K> {
                         *cnt = 0;
                     }
                 }
+                state.release_scatter_credit();
                 state.return_swwc_heap(h);
             }
         }
@@ -263,34 +283,52 @@ impl<K: GroupKey> IngestSwwcRunStage<K> {
         }
     }
 
-    /// Flushes all partial-burst remainders into `state`, returning any heap
-    /// staging buffer back to `state` for zero-allocation reuse.
+    /// Flushes all partial-burst remainders into `state`, pre-admitting
+    /// rollover bytes in one batch and returning any heap staging buffer back
+    /// to `state` for zero-allocation reuse.
     #[inline]
     pub(crate) fn flush(self, state: &mut WorkerKeyState<K>) {
         let num_parts = self.plan.num_partitions();
-        match self.heap {
-            Some(mut h) => {
-                for (p, cnt) in h.lens.iter_mut().enumerate().take(num_parts) {
-                    let n = usize::from(*cnt);
-                    if n > 0 {
-                        state.push_scatter_rle_burst(p, &h.buf[p][..n], &h.rle_lens[p][..n]);
-                        *cnt = 0;
-                    }
-                }
-                state.return_swwc_heap(h);
-            }
-            None => {
-                for (p, &cnt) in self.stack_lens.iter().enumerate().take(num_parts) {
-                    let n = usize::from(cnt);
-                    if n > 0 {
-                        state.push_scatter_rle_burst(
-                            p,
-                            &self.stack_buf[p][..n],
-                            &self.stack_rle[p][..n],
-                        );
-                    }
+        if let Some(mut h) = self.heap {
+            state.preadmit_swwc_flush(
+                h.lens
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .take(num_parts)
+                    .map(|(p, cnt)| (p, usize::from(cnt))),
+                true,
+            );
+            for (p, cnt) in h.lens.iter_mut().enumerate().take(num_parts) {
+                let n = usize::from(*cnt);
+                if n > 0 {
+                    state.push_scatter_rle_burst(p, &h.buf[p][..n], &h.rle_lens[p][..n]);
+                    *cnt = 0;
                 }
             }
+            state.release_scatter_credit();
+            state.return_swwc_heap(h);
+        } else {
+            state.preadmit_swwc_flush(
+                self.stack_lens
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .take(num_parts)
+                    .map(|(p, cnt)| (p, usize::from(cnt))),
+                true,
+            );
+            for (p, &cnt) in self.stack_lens.iter().enumerate().take(num_parts) {
+                let n = usize::from(cnt);
+                if n > 0 {
+                    state.push_scatter_rle_burst(
+                        p,
+                        &self.stack_buf[p][..n],
+                        &self.stack_rle[p][..n],
+                    );
+                }
+            }
+            state.release_scatter_credit();
         }
     }
 }
@@ -395,34 +433,52 @@ impl<K: GroupKey> IngestRleSwwcStage<K> {
         }
     }
 
-    /// Flushes all partial-burst remainders into `state`, returning any heap
-    /// staging buffer back to `state` for zero-allocation reuse.
+    /// Flushes all partial-burst remainders into `state`, pre-admitting
+    /// rollover bytes in one batch and returning any heap staging buffer back
+    /// to `state` for zero-allocation reuse.
     #[inline]
     pub(crate) fn flush(self, state: &mut WorkerKeyState<K>) {
         let num_parts = self.plan.num_partitions();
-        match self.heap {
-            Some(mut h) => {
-                for (p, cnt) in h.lens.iter_mut().enumerate().take(num_parts) {
-                    let n = usize::from(*cnt);
-                    if n > 0 {
-                        state.push_scatter_rle_burst(p, &h.buf[p][..n], &h.rle_lens[p][..n]);
-                        *cnt = 0;
-                    }
-                }
-                state.return_swwc_heap(h);
-            }
-            None => {
-                for (p, &cnt) in self.stack_lens.iter().enumerate().take(num_parts) {
-                    let n = usize::from(cnt);
-                    if n > 0 {
-                        state.push_scatter_rle_burst(
-                            p,
-                            &self.stack_buf[p][..n],
-                            &self.stack_rle[p][..n],
-                        );
-                    }
+        if let Some(mut h) = self.heap {
+            state.preadmit_swwc_flush(
+                h.lens
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .take(num_parts)
+                    .map(|(p, cnt)| (p, usize::from(cnt))),
+                true,
+            );
+            for (p, cnt) in h.lens.iter_mut().enumerate().take(num_parts) {
+                let n = usize::from(*cnt);
+                if n > 0 {
+                    state.push_scatter_rle_burst(p, &h.buf[p][..n], &h.rle_lens[p][..n]);
+                    *cnt = 0;
                 }
             }
+            state.release_scatter_credit();
+            state.return_swwc_heap(h);
+        } else {
+            state.preadmit_swwc_flush(
+                self.stack_lens
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .take(num_parts)
+                    .map(|(p, cnt)| (p, usize::from(cnt))),
+                true,
+            );
+            for (p, &cnt) in self.stack_lens.iter().enumerate().take(num_parts) {
+                let n = usize::from(cnt);
+                if n > 0 {
+                    state.push_scatter_rle_burst(
+                        p,
+                        &self.stack_buf[p][..n],
+                        &self.stack_rle[p][..n],
+                    );
+                }
+            }
+            state.release_scatter_credit();
         }
     }
 }

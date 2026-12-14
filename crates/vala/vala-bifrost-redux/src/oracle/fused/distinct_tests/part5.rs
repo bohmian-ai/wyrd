@@ -1339,9 +1339,7 @@ fn assert_mid_fold_cancel_and_swwc_oom(hasher: &LocalByteHasher) {
     drop(grant);
     assert_eq!(mid_pool.reserved(), 0);
 
-    let directory = 128
-        * (2 * size_of::<Vec<u8>>()
-            + size_of::<crate::oracle::vortex_engine::partitions::PartitionScatter<u64>>());
+    let directory = WorkerKeyState::<u64>::directory_bytes(128, 0);
     let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(directory + 128));
     let aggs = [AggKind::CountStar];
     let scatter_spec = ScatterSpec::build(&aggs);

@@ -463,12 +463,13 @@ use bytes_and_values::{
 };
 #[cfg(test)]
 use bytes_and_values::{intern_owned_group_key, own_group_key};
+pub(in crate::oracle::fused) use dict_fold::accumulate_vec_realloc_peak;
 #[cfg(test)]
-use dict_fold::DictLocalGroupCounts;
+use dict_fold::dedup_dict_partition_counts;
 use dict_fold::{
-    DictCodeSlotEntry, DictDedupScratch, DictLocalGroupValues, DictOwnerFoldConfig,
-    dedup_dict_partition_counts, flat_tag_table_insert_headroom, fold_dict_owner_region_subsplit,
-    vec_realloc_peak_bytes_for,
+    DictCodeSlotEntry, DictDedupScratch, DictLocalGroupCounts, DictLocalGroupValues,
+    DictOwnerFoldConfig, dedup_dict_partition_counts_reusing, flat_tag_table_insert_headroom,
+    fold_dict_owner_region_subsplit, vec_realloc_peak_bytes_for,
 };
 use dict_grouped::{
     BorrowedCompositePart, CompositeInternState, DictBoundedTopKHeap, DictGroupCodeCache,
@@ -478,22 +479,21 @@ use dict_grouped::{
 use dict_ingest::{CompositeExtractState, extract_composite_group_keys};
 #[cfg(test)]
 use dict_merge::{
-    DictMergeContext, DictMergeTable, fold_dict_partition_into_table, merge_dict_partition,
-    run_dict_grouped_merge,
+    DictMergeContext, fold_dict_partition_into_table, merge_dict_partition, run_dict_grouped_merge,
 };
-use dict_merge::{GroupedMergeResources, GroupedMergeSpec, run_dict_grouped_merge_with_metrics};
+use dict_merge::{
+    DictMergeTable, GroupedMergeResources, GroupedMergeSpec, run_dict_grouped_merge_with_metrics,
+};
 pub(crate) use dict_stream::{DictDistinctPair, DictDistinctPartitionChunks};
 use dict_stream::{
     DictDistinctSwwcStage, DictDistinctWorkerStream, PayloadStats, TypedDictDistinctStream,
     is_str_group_type,
 };
-#[cfg(not(test))]
-use global_dict::append_scatter_burst;
 use global_dict::{
     ARC_OWNER_RUN_VEC_INNER_BYTES, GlobalDictEntry, GlobalDictStream, GlobalDictSwwcStage,
-    OwnerRunRef, append_blocks, block_list_bytes, count_owner_run_entries_for_partition,
-    dedup_global_dict_with_owner_runs, dedup_global_mixed_bytes, hashset_owner_run_key_bytes,
-    release_blocks,
+    OwnerRunRef, ScatterBlockPolicy, append_blocks, append_scatter_burst_with_policy,
+    block_list_bytes, count_owner_run_entries_for_partition, dedup_global_dict_with_owner_runs,
+    dedup_global_mixed_bytes, hashset_owner_run_key_bytes, release_blocks,
 };
 #[cfg(test)]
 use global_dict::{BLOCK_WRITES, reset_thread_scatter_metrics, snapshot_thread_scatter_metrics};

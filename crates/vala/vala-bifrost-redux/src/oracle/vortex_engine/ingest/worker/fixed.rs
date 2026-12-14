@@ -238,6 +238,116 @@ impl<K: FixedIntKey> WorkerKeyState<K> {
         hashes
     }
 
+    /// Attempts a single-pass wide-fanout (`> 256` partitions) scatter over
+    /// `keys`, hashing the segment once into `work.part_indices_u16`.
+    ///
+    /// When every partition receives at most `records` rows, scatters the whole
+    /// segment in one rollover batch. On skew (`max_cnt > records`), reuses the
+    /// already-computed `work.part_indices_u16` in `records`-sized chunks so
+    /// skewed segments never hash keys twice.
+    ///
+    /// Returns `Some(hashes)` if handled or `None` when wide routing does not
+    /// apply or tight-pool speculation is declined before hashing.
+    fn try_scatter_wide_fixed_single_pass(
+        &mut self,
+        keys: &[K],
+        selection: RowSelection<'_>,
+        start_offset: usize,
+        resolved: ResolvedSegment<'_>,
+        work: &mut SegmentWorkBufs,
+    ) -> Option<usize> {
+        let records = self.block_records[0];
+        if self.partition_plan.num_partitions() <= 256
+            || records < 64
+            || keys.len() <= records
+            || keys.len() > 8_192
+            || !self.try_prepare_wide_routes(work, keys.len())
+        {
+            return None;
+        }
+        let mut hashes = 0usize;
+        let mut prev: Option<(K, u16)> = None;
+        let mut max_cnt = 0usize;
+        for &key in keys {
+            let p = if let Some((prev_k, prev_p)) = prev
+                && prev_k == key
+            {
+                prev_p
+            } else {
+                let h = key.hash_fixed();
+                hashes += 1;
+                let p = u16::try_from(self.partition_plan.partition_for_hash(h))
+                    .expect("partition index fits in u16");
+                prev = Some((key, p));
+                p
+            };
+            work.part_indices_u16.push(p);
+            let slot = &mut work.part_counts[usize::from(p)];
+            *slot += 1;
+            max_cnt = max_cnt.max(*slot);
+        }
+        if max_cnt <= records {
+            if self.roll_payload_chunk(&work.part_counts, resolved) {
+                for (&key, &p) in keys.iter().zip(work.part_indices_u16.iter()) {
+                    self.scatter_parts[usize::from(p)].keys.push(key);
+                }
+                self.scatter_cols_wide_banks(
+                    start_offset,
+                    0..work.part_indices_u16.len(),
+                    selection,
+                    resolved,
+                    work,
+                );
+            }
+            return Some(hashes);
+        }
+        self.scatter_wide_precomputed_chunks(
+            keys,
+            records,
+            selection,
+            start_offset,
+            resolved,
+            work,
+        );
+        Some(hashes)
+    }
+
+    /// Scatters a skewed wide-fanout segment in `records`-sized chunks directly
+    /// from already-computed `work.part_indices_u16` without re-hashing keys.
+    fn scatter_wide_precomputed_chunks(
+        &mut self,
+        keys: &[K],
+        records: usize,
+        selection: RowSelection<'_>,
+        start_offset: usize,
+        resolved: ResolvedSegment<'_>,
+        work: &mut SegmentWorkBufs,
+    ) {
+        for offset in (0..keys.len()).step_by(records) {
+            let end = (offset + records).min(keys.len());
+            work.part_counts.fill(0);
+            for &p in &work.part_indices_u16[offset..end] {
+                work.part_counts[usize::from(p)] += 1;
+            }
+            if !self.roll_payload_chunk(&work.part_counts, resolved) {
+                return;
+            }
+            for (&key, &p) in keys[offset..end]
+                .iter()
+                .zip(&work.part_indices_u16[offset..end])
+            {
+                self.scatter_parts[usize::from(p)].keys.push(key);
+            }
+            self.scatter_cols_wide_banks(
+                start_offset + offset,
+                offset..end,
+                selection,
+                resolved,
+                work,
+            );
+        }
+    }
+
     /// Scattered-mode ingestion with aggregate columns over fixed-width `keys`,
     /// reusing the partition index across consecutive identical keys to avoid
     /// redundant hashing.
@@ -258,6 +368,11 @@ impl<K: FixedIntKey> WorkerKeyState<K> {
     ) -> usize {
         if keys.is_empty() {
             return 0;
+        }
+        if let Some(hashes) =
+            self.try_scatter_wide_fixed_single_pass(keys, selection, start_offset, resolved, work)
+        {
+            return hashes;
         }
         let num_parts = self.partition_plan.num_partitions();
         let mut hashes = 0usize;
@@ -288,10 +403,8 @@ impl<K: FixedIntKey> WorkerKeyState<K> {
                     work.part_indices.push(p);
                     work.part_counts[usize::from(p)] += 1;
                 }
-                for (p, &cnt) in work.part_counts.iter().enumerate() {
-                    if cnt > 0 && !self.roll_payload_block(p, cnt, resolved) {
-                        return hashes;
-                    }
+                if !self.roll_payload_chunk(&work.part_counts, resolved) {
+                    return hashes;
                 }
                 for (&key, &p) in keys.iter().zip(work.part_indices.iter()) {
                     self.scatter_parts[usize::from(p)].keys.push(key);
@@ -330,15 +443,19 @@ impl<K: FixedIntKey> WorkerKeyState<K> {
                     work.part_indices_u16.push(p);
                     work.part_counts[usize::from(p)] += 1;
                 }
-                for (p, &cnt) in work.part_counts.iter().enumerate() {
-                    if cnt > 0 && !self.roll_payload_block(p, cnt, resolved) {
-                        return hashes;
-                    }
+                if !self.roll_payload_chunk(&work.part_counts, resolved) {
+                    return hashes;
                 }
                 for (&key, &p) in keys.iter().zip(work.part_indices_u16.iter()) {
                     self.scatter_parts[usize::from(p)].keys.push(key);
                 }
-                self.scatter_cols_wide_banks(start_offset, selection, resolved, work);
+                self.scatter_cols_wide_banks(
+                    start_offset,
+                    0..work.part_indices_u16.len(),
+                    selection,
+                    resolved,
+                    work,
+                );
             }
         }
         hashes

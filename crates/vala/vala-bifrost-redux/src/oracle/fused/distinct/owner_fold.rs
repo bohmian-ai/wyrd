@@ -311,6 +311,14 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
         }
     }
 
+    /// Maximum distinct pairs that fit without growing either `self.table` or
+    /// `self.seen`.
+    #[inline]
+    #[must_use]
+    pub(super) fn bounded_capacity(&self) -> usize {
+        self.seen.capacity().min(self.table.headroom(0))
+    }
+
     /// Drains accumulated telemetry counters from this dedup table into an
     /// [`super::metrics::OwnerFoldTelemetry`] delta and resets monotonic
     /// counters so repeated drains never double-count.

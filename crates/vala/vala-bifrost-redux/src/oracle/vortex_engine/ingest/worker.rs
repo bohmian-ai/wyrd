@@ -11,7 +11,7 @@ use datafusion::execution::memory_pool::{
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 use tokio_util::sync::CancellationToken;
 
-use crate::oracle::hash_partition::{PartitionPlan, t1_open_bytes};
+use crate::oracle::hash_partition::{PartitionPlan, SCATTER_BLOCK_BYTES, t1_open_bytes};
 use crate::oracle::memory::{
     REGION_MIN, RegionDepot, estimate_flat_tag_table_bytes, vec_growth_bytes_for,
 };
@@ -22,7 +22,7 @@ use super::super::agg_state::{
 use super::super::german_str::{BorrowedDict, StrArena, StrStore, mix_u64, mix_u128, table_hash};
 use super::super::key_layout::GroupKey;
 use super::super::memory::TrackedReservation;
-use super::super::partitions::{FlushedPart, PartitionScatter};
+use super::super::partitions::{FlushedPart, PartitionScatter, SWWC_MAX_BUCKETS};
 use super::super::vector::WorkerScratch;
 use super::spill::{FRAME_INDEX_INIT_CAP, SPILL_IO_BUF_BYTES, SpillStore, spill_store_base_bytes};
 use super::swwc::{
@@ -163,6 +163,8 @@ pub struct WorkerKeyState<K: GroupKey> {
     completed_scatter_parts: Vec<Vec<PartitionScatter<K>>>,
     /// Active scatter block per radix partition.
     scatter_parts: Vec<PartitionScatter<K>>,
+    /// Admitted logical record limit for each partition's active scatter block (`0` when unallocated).
+    active_block_limits: Vec<usize>,
     /// Lazily allocated reusable heap SWWC staging when `num_partitions > 64`.
     swwc_heap: Option<SwwcHeapScratch<K>>,
     /// Dedicated 1-slot `NULL` side accumulator for single-column nullable fixed keys.
@@ -195,6 +197,10 @@ pub struct WorkerKeyState<K: GroupKey> {
     /// Optional per-worker pre-admission reservation charged BEFORE checking
     /// out new scatter blocks and released once reconciled.
     scatter_res: Option<MemoryReservation>,
+    /// Batch-admitted headroom bytes currently held inside [`Self::scatter_res`]
+    /// for an active SWWC flush or payload scatter chunk; always drained back to
+    /// `0` when the batch finishes, aborts, or reconciles.
+    scatter_credit: usize,
     /// Deferred `ResourcesExhausted` or cancellation error recorded when
     /// spill or scatter admission fails inside an infallible inner row loop.
     oom_err: Option<DataFusionError>,
@@ -342,6 +348,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
             completed_scatter_parts: (0..num_parts).map(|_| Vec::new()).collect(),
             block_records,
             scatter_parts,
+            active_block_limits: vec![0; num_parts * usize::from(num_parts > SWWC_MAX_BUCKETS)],
             swwc_heap: None,
             null_acc: None,
             num_aggs: aggs.len(),
@@ -355,6 +362,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
             cancel: None,
             spill_store: None,
             scatter_res,
+            scatter_credit: 0,
             oom_err: None,
             cmp_scratch: super::super::german_str::StrComparisonScratch::default(),
         })
@@ -415,18 +423,53 @@ impl<K: GroupKey> WorkerKeyState<K> {
     }
 
     /// Includes the active column descriptors owned by each directory entry.
-    pub(super) fn directory_bytes(parts: usize, columns: usize) -> usize {
+    pub(crate) fn directory_bytes(parts: usize, columns: usize) -> usize {
+        let active_limits_slot = usize::from(parts > SWWC_MAX_BUCKETS) * size_of::<usize>();
         parts
             * (size_of::<Vec<FlushedPart<K>>>()
                 + size_of::<Vec<PartitionScatter<K>>>()
                 + size_of::<PartitionScatter<K>>()
+                + active_limits_slot
                 + columns * size_of::<super::super::agg_state::TypedScatterCol>())
+    }
+
+    /// Creates the optional empty-string lane only after successful admission,
+    /// inheriting the query-owned depot, spill disk manager, and cancellation
+    /// token from `main_lane` so both lanes share one [`RegionDepot`].
+    ///
+    /// # Errors
+    /// Propagates refusal without publishing a partially allocated lane.
+    pub(super) fn empty_lane_like<'a, M: GroupKey>(
+        lane: &'a mut Option<Box<Self>>,
+        main_lane: &WorkerKeyState<M>,
+        aggs: &[AggKind],
+        spec: &ScatterSpec,
+        pool: Option<&std::sync::Arc<dyn MemoryPool>>,
+    ) -> DataFusionResult<&'a mut Self> {
+        if let Some(state) = lane {
+            return Ok(state);
+        }
+        let mut created = Self::new_with_plan_and_depot(
+            aggs,
+            spec,
+            pool,
+            main_lane.depot.clone(),
+            main_lane.partition_plan,
+        )?;
+        if let Some(dm) = main_lane.disk_manager.as_ref() {
+            created = created.with_disk_manager(Arc::clone(dm));
+        }
+        if let Some(cancel) = main_lane.cancel.as_ref() {
+            created = created.with_cancel(cancel.clone());
+        }
+        Ok(lane.insert(Box::new(created)))
     }
 
     /// Creates the optional empty-string lane only after successful admission.
     ///
     /// # Errors
     /// Propagates refusal without publishing a partially allocated lane.
+    #[cfg(test)]
     pub(super) fn empty_lane<'a>(
         lane: &'a mut Option<Box<Self>>,
         aggs: &[AggKind],
@@ -438,6 +481,138 @@ impl<K: GroupKey> WorkerKeyState<K> {
             Some(state) => state,
             None => lane.insert(Box::new(Self::new_with_plan(aggs, spec, pool, plan)?)),
         })
+    }
+
+    /// Returns the progressive wide-fanout scaling shift (`0` for `<= 64`
+    /// partitions, `1..=5` for `128..=2,048` partitions) that keeps each
+    /// worker's initial active scatter footprint bounded to `2 MiB` while
+    /// doubling per completed block up to the planned `32 KiB` ceiling.
+    #[inline]
+    const fn fanout_shift(&self) -> usize {
+        let parts = self.partition_plan.num_partitions();
+        if parts <= SWWC_MAX_BUCKETS {
+            0
+        } else {
+            (parts / SWWC_MAX_BUCKETS).ilog2() as usize
+        }
+    }
+
+    /// Returns the logical record capacity for scatter block index `block_idx`
+    /// (`0` for a partition's first block, doubling per completed block up to
+    /// `self.block_records[with_rle]` at high partition fanout).
+    #[inline]
+    pub(super) fn block_records_for_index(&self, block_idx: usize, with_rle: bool) -> usize {
+        let full_cap = self.block_records[usize::from(with_rle)];
+        let shift = self.fanout_shift();
+        if shift == 0 {
+            return full_cap;
+        }
+        let row_w = PartitionScatter::row_width_bytes(&self.scatter_parts[0], with_rle);
+        let initial_bytes = (SCATTER_BLOCK_BYTES >> shift).max(1);
+        let base_cap = (initial_bytes / row_w).max(1).min(full_cap);
+        let step = u32::try_from(block_idx.min(shift)).unwrap_or(0);
+        base_cap.saturating_mul(1usize << step).min(full_cap)
+    }
+
+    /// Returns the admitted logical record limit of partition `p`'s currently
+    /// active scatter block (`0` when unallocated), never exceeding its backing
+    /// key or RLE capacities.
+    #[inline]
+    pub(super) fn active_block_limit(&self, p: usize, with_rle: bool) -> usize {
+        let part = &self.scatter_parts[p];
+        let key_cap = part.keys.capacity();
+        if key_cap == 0 {
+            return 0;
+        }
+        let admitted = if self.active_block_limits.is_empty() {
+            self.block_records[usize::from(with_rle)]
+        } else {
+            self.active_block_limits[p]
+        };
+        if with_rle && part.cols.is_empty() {
+            admitted.min(key_cap).min(part.run_lens.capacity())
+        } else {
+            admitted.min(key_cap)
+        }
+    }
+
+    /// Computes the logical record capacity for the next scatter block rolled
+    /// on partition `p`, guaranteeing space for at least `needed` rows up to
+    /// `self.block_records[with_rle]`.
+    #[inline]
+    fn next_block_records(&self, p: usize, needed: usize, with_rle: bool) -> usize {
+        let full_cap = self.block_records[usize::from(with_rle)];
+        let next_idx = self.completed_scatter_parts[p].len()
+            + usize::from(!self.scatter_parts[p].keys.is_empty());
+        self.block_records_for_index(next_idx, with_rle)
+            .max(needed)
+            .min(full_cap)
+    }
+
+    /// Pre-admits `total_commit + max_peak_extra` bytes into
+    /// [`Self::scatter_res`] in one shared pool operation so subsequent
+    /// rollovers within a flush or chunk draw locally from
+    /// [`Self::scatter_credit`].
+    ///
+    /// Leaves [`Self::scatter_credit`] unchanged on pool refusal so individual
+    /// rollovers fall back to exact spilling or stepped OOM.
+    #[inline]
+    pub(super) fn preadmit_scatter_batch(&mut self, total_commit: usize, max_peak_extra: usize) {
+        if self.oom_err.is_some() || total_commit == 0 {
+            return;
+        }
+        let Some(res) = self.scatter_res.as_mut() else {
+            return;
+        };
+        let batch_bytes = total_commit.saturating_add(max_peak_extra);
+        if res.try_grow(batch_bytes).is_ok() {
+            self.scatter_credit = self.scatter_credit.saturating_add(batch_bytes);
+        }
+    }
+
+    /// Returns any unused batch-admitted [`Self::scatter_credit`] back to
+    /// [`Self::scatter_res`] in one shared pool operation.
+    #[inline]
+    pub(super) fn release_scatter_credit(&mut self) {
+        let credit = std::mem::take(&mut self.scatter_credit);
+        if credit > 0
+            && let Some(res) = self.scatter_res.as_mut()
+        {
+            res.shrink(credit.min(res.size()));
+        }
+    }
+
+    /// Pre-admits rollover bytes for all pending SWWC flush partitions in a
+    /// single shared pool operation before flushing bursts.
+    pub(super) fn preadmit_swwc_flush(
+        &mut self,
+        counts: impl Iterator<Item = (usize, usize)>,
+        with_rle: bool,
+    ) {
+        if self.scatter_res.is_none() || self.oom_err.is_some() {
+            return;
+        }
+        let mut total_commit = 0usize;
+        let mut max_peak_extra = 0usize;
+        for (p, cnt) in counts {
+            if cnt == 0 {
+                continue;
+            }
+            let cur_empty = self.scatter_parts[p].keys.is_empty();
+            let mode_mismatch =
+                !cur_empty && (self.scatter_parts[p].run_lens.is_empty() == with_rle);
+            let cur_limit = self.active_block_limit(p, with_rle);
+            if !(mode_mismatch || self.scatter_parts[p].keys.len().saturating_add(cnt) > cur_limit)
+            {
+                continue;
+            }
+            let cap = self.next_block_records(p, 1, with_rle);
+            let (_, overlap, total_need, spill_headroom) =
+                self.estimate_scatter_roll_bytes(p, cur_empty, cap, with_rle);
+            total_commit = total_commit.saturating_add(total_need.saturating_sub(overlap));
+            max_peak_extra = max_peak_extra.max(overlap.saturating_add(spill_headroom));
+        }
+        self.preadmit_scatter_batch(total_commit, max_peak_extra);
     }
 
     /// Returns the runtime [`PartitionPlan`] governing this worker's partitions.
@@ -600,6 +775,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
     /// ownership through Phase 2 merge with zero transfer peak or gap.
     #[inline]
     pub(crate) fn take_scatter_reservation(&mut self) -> Option<TrackedReservation> {
+        self.release_scatter_credit();
         let res = self.scatter_res.as_ref()?;
         if let Some(scratch) = self.swwc_heap.take() {
             let bytes = scratch.allocated_bytes();
@@ -897,9 +1073,9 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 }
             }
         }
+        let cur_limit = self.active_block_limit(p, true);
         let part = &self.scatter_parts[p];
-        if (part.keys.len() == self.block_records[1].min(part.keys.capacity())
-            || (!part.keys.is_empty() && part.run_lens.is_empty()))
+        if (part.keys.len() >= cur_limit || (!part.keys.is_empty() && part.run_lens.is_empty()))
             && !self.roll_scatter_block(p, 1, true)
         {
             return;
@@ -928,14 +1104,15 @@ impl<K: GroupKey> WorkerKeyState<K> {
     /// even when a burst straddles a logical block boundary.
     #[inline]
     fn push_scatter_burst(&mut self, p: usize, keys: &[K], runs: Option<&[u16]>) {
-        let records = self.block_records[usize::from(runs.is_some())];
+        let with_rle = runs.is_some();
         let mut start = 0;
         while start < keys.len() {
-            if !self.roll_scatter_block(p, 1, runs.is_some()) {
+            if !self.roll_scatter_block(p, 1, with_rle) {
                 return;
             }
+            let limit = self.active_block_limit(p, with_rle);
             let part = &mut self.scatter_parts[p];
-            let end = keys.len().min(start + (records - part.keys.len()));
+            let end = keys.len().min(start + (limit - part.keys.len()));
             part.keys.extend_from_slice(&keys[start..end]);
             if let Some(lengths) = runs {
                 part.run_lens.extend_from_slice(&lengths[start..end]);
@@ -1077,9 +1254,9 @@ impl<K: GroupKey> WorkerKeyState<K> {
         }
         while run_len > 0 {
             let chunk = u16::try_from(run_len.min(u64::from(u16::MAX))).expect("clamped to u16");
+            let cur_limit = self.active_block_limit(p, true);
             let part = &self.scatter_parts[p];
-            if (part.keys.len() == self.block_records[1].min(part.keys.capacity())
-                || (!part.keys.is_empty() && part.run_lens.is_empty()))
+            if (part.keys.len() >= cur_limit || (!part.keys.is_empty() && part.run_lens.is_empty()))
                 && !self.roll_scatter_block(p, 1, true)
             {
                 return;
@@ -1091,16 +1268,77 @@ impl<K: GroupKey> WorkerKeyState<K> {
         }
     }
 
+    /// Batch-admits and rolls every touched payload partition in `part_counts`,
+    /// releasing any remaining [`Self::scatter_credit`] before returning.
+    pub(super) fn roll_payload_chunk(
+        &mut self,
+        part_counts: &[usize],
+        resolved: ResolvedSegment<'_>,
+    ) -> bool {
+        if self.scatter_res.is_some() && self.oom_err.is_none() {
+            use super::super::agg_state::validity_bytes;
+            let mut total_commit = 0usize;
+            let mut max_peak_extra = 0usize;
+            for (p, &cnt) in part_counts.iter().enumerate() {
+                if cnt == 0 {
+                    continue;
+                }
+                let cur_limit = self.active_block_limit(p, false);
+                let cur_empty = self.scatter_parts[p].keys.is_empty();
+                let fresh = self.scatter_parts[p].keys.len().saturating_add(cnt) > cur_limit;
+                let target_cap = if fresh {
+                    self.next_block_records(p, cnt, false)
+                } else {
+                    cur_limit
+                };
+                let val_bytes = validity_bytes(target_cap);
+                let needed_val: usize = self.scatter_parts[p]
+                    .cols
+                    .iter_mut()
+                    .zip(resolved.cols)
+                    .filter_map(|(col, input)| {
+                        if input.needs_validity() && (fresh || col.validity_mut()?.is_none()) {
+                            Some(val_bytes)
+                        } else {
+                            None
+                        }
+                    })
+                    .sum();
+                total_commit = total_commit.saturating_add(needed_val);
+                if fresh {
+                    let (_, overlap, total_need, spill_headroom) =
+                        self.estimate_scatter_roll_bytes(p, cur_empty, target_cap, false);
+                    total_commit = total_commit.saturating_add(total_need.saturating_sub(overlap));
+                    max_peak_extra = max_peak_extra.max(overlap.saturating_add(spill_headroom));
+                }
+            }
+            self.preadmit_scatter_batch(total_commit, max_peak_extra);
+        }
+        let mut ok = true;
+        for (p, &cnt) in part_counts.iter().enumerate() {
+            if cnt > 0 && !self.roll_payload_block(p, cnt, resolved) {
+                ok = false;
+                break;
+            }
+        }
+        self.release_scatter_credit();
+        ok
+    }
+
     /// Admits validity with the block before publishing keys. A nullable segment
     /// funds the entire logical block so later appends cannot grow its bitmap.
     fn roll_payload_block(&mut self, p: usize, rows: usize, resolved: ResolvedSegment<'_>) -> bool {
         use super::super::agg_state::validity_bytes;
         use arrow::{array::NullBufferBuilder, buffer::MutableBuffer};
-        let cap = self.block_records[0];
-        let block = &mut self.scatter_parts[p];
-        let fresh = block.keys.len() + rows > cap.min(block.keys.capacity());
-        let bytes = validity_bytes(cap);
-        let needed = block
+        let cur_limit = self.active_block_limit(p, false);
+        let fresh = self.scatter_parts[p].keys.len().saturating_add(rows) > cur_limit;
+        let target_cap = if fresh {
+            self.next_block_records(p, rows, false)
+        } else {
+            cur_limit
+        };
+        let bytes = validity_bytes(target_cap);
+        let needed = self.scatter_parts[p]
             .cols
             .iter_mut()
             .zip(resolved.cols)
@@ -1115,14 +1353,22 @@ impl<K: GroupKey> WorkerKeyState<K> {
         if needed == 0 {
             return self.roll_scatter_block(p, rows, false);
         }
-        if let Some(res) = &self.scatter_res
-            && let Err(err) = res.try_grow(needed)
-        {
-            self.oom_err = Some(err);
-            return false;
-        }
+        let drew_from_credit = if self.scatter_credit >= needed {
+            self.scatter_credit -= needed;
+            true
+        } else {
+            if let Some(res) = &self.scatter_res
+                && let Err(err) = res.try_grow(needed)
+            {
+                self.oom_err = Some(err);
+                return false;
+            }
+            false
+        };
         if !self.roll_scatter_block(p, rows, false) {
-            if let Some(res) = &self.scatter_res {
+            if drew_from_credit {
+                self.scatter_credit = self.scatter_credit.saturating_add(needed);
+            } else if let Some(res) = &self.scatter_res {
                 res.shrink(needed);
             }
             return false;
@@ -1139,10 +1385,12 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 *slot = Some(bitmap);
             }
         }
-        if actual < needed
-            && let Some(res) = &self.scatter_res
-        {
-            res.shrink(needed - actual);
+        if actual < needed {
+            if drew_from_credit {
+                self.scatter_credit = self.scatter_credit.saturating_add(needed - actual);
+            } else if let Some(res) = &self.scatter_res {
+                res.shrink(needed - actual);
+            }
         }
         true
     }
@@ -1343,38 +1591,23 @@ impl<K: GroupKey> WorkerKeyState<K> {
         true
     }
 
-    /// Rolls the active scatter block for partition `p`, archiving the previous
-    /// block into `completed_scatter_parts[p]` when full or switching between
-    /// RLE and non-RLE scatter.
+    /// Slow-path admission for [`Self::roll_scatter_block`] when local batch
+    /// credit cannot cover `total_need + spill_headroom`: attempts direct pool
+    /// growth, spills completed blocks or active key-only storage in place on
+    /// refusal, and records any OOM/cancellation error in [`Self::oom_err`].
     ///
-    /// Pre-admits the new block's exact byte capacity against [`Self::scatter_res`]
-    /// (when configured) before checking out buffers from the pool-backed depot.
-    /// Under constrained grants, spills completed blocks to disk (and spills
-    /// and recycles the full active block in place for both RLE and non-RLE
-    /// burst blocks) before returning OOM.
-    #[inline]
-    fn roll_scatter_block(&mut self, p: usize, needed: usize, with_rle: bool) -> bool {
-        if self.oom_err.is_some() {
-            return false;
-        }
-        let cur_empty = self.scatter_parts[p].keys.is_empty();
-        let mode_mismatch = !cur_empty && (self.scatter_parts[p].run_lens.is_empty() == with_rle);
-        let cap = self.block_records[usize::from(with_rle)];
-        let cur_len = self.scatter_parts[p].keys.len();
-        let cur_cap = self.scatter_parts[p].keys.capacity();
-        if !(mode_mismatch || cur_len.saturating_add(needed) > cap.min(cur_cap)) {
-            return true;
-        }
-        if let Some(cancel) = self.cancel.as_ref() {
-            #[cfg(any(test, feature = "test-support"))]
-            SCATTER_CANCEL_POLLS.with(|polls| polls.set(polls.get() + 1));
-            if cancel.is_cancelled() {
-                self.oom_err = Some(DataFusionError::Execution("query cancelled".to_owned()));
-                return false;
-            }
-        }
-        let (additional, overlap, total_need, spill_headroom) =
-            self.estimate_scatter_roll_bytes(p, cur_empty, cap, with_rle);
+    /// Returns `Some(true)` if the active block was spilled and recycled in
+    /// place, `Some(false)` on OOM/error, or `None` when admission succeeded
+    /// and the caller should allocate the next block.
+    fn admit_scatter_roll_slow(
+        &mut self,
+        p: usize,
+        cur_empty: bool,
+        mode_mismatch: bool,
+        total_need: usize,
+        spill_headroom: usize,
+    ) -> Option<bool> {
+        self.release_scatter_credit();
         let admitted = if let Some(res) = self.scatter_res.as_mut() {
             let res_try = res.try_grow(total_need + spill_headroom);
             if res_try.is_ok() && spill_headroom > 0 {
@@ -1387,24 +1620,77 @@ impl<K: GroupKey> WorkerKeyState<K> {
         if let Err(err) = admitted {
             let freed = self.spill_completed_blocks();
             if self.oom_err.is_some() {
-                return false;
+                return Some(false);
             }
             if !cur_empty && !mode_mismatch && self.scatter_parts[p].cols.is_empty() {
-                return self.spill_active_keys_in_place(p);
+                return Some(self.spill_active_keys_in_place(p));
             }
             if freed == 0 {
                 self.oom_err = Some(err);
-                return false;
+                return Some(false);
             }
             if let Some(res) = self.scatter_res.as_mut()
                 && let Err(err2) = res.try_grow(total_need)
             {
                 self.oom_err = Some(err2);
+                return Some(false);
+            }
+        }
+        None
+    }
+
+    /// Rolls the active scatter block for partition `p`, archiving the previous
+    /// block into `completed_scatter_parts[p]` when full or switching between
+    /// RLE and non-RLE scatter.
+    ///
+    /// Pre-admits the new block's exact byte capacity against [`Self::scatter_res`]
+    /// (drawing locally from batch-admitted [`Self::scatter_credit`] when
+    /// available) before checking out buffers from the pool-backed depot.
+    /// Under constrained grants, spills completed blocks to disk (and spills
+    /// and recycles the full active block in place for both RLE and non-RLE
+    /// burst blocks) before returning OOM.
+    #[inline]
+    fn roll_scatter_block(&mut self, p: usize, needed: usize, with_rle: bool) -> bool {
+        if self.oom_err.is_some() {
+            return false;
+        }
+        let cur_empty = self.scatter_parts[p].keys.is_empty();
+        let mode_mismatch = !cur_empty && (self.scatter_parts[p].run_lens.is_empty() == with_rle);
+        let cur_len = self.scatter_parts[p].keys.len();
+        let cur_limit = self.active_block_limit(p, with_rle);
+        if !(mode_mismatch || cur_len.saturating_add(needed) > cur_limit) {
+            return true;
+        }
+        if let Some(cancel) = self.cancel.as_ref() {
+            #[cfg(any(test, feature = "test-support"))]
+            SCATTER_CANCEL_POLLS.with(|polls| polls.set(polls.get() + 1));
+            if cancel.is_cancelled() {
+                self.oom_err = Some(DataFusionError::Execution("query cancelled".to_owned()));
                 return false;
             }
         }
+        let cap = self.next_block_records(p, needed, with_rle);
+        let (additional, overlap, total_need, spill_headroom) =
+            self.estimate_scatter_roll_bytes(p, cur_empty, cap, with_rle);
+        let peak_need = total_need.saturating_add(spill_headroom);
+        let used_credit = if self.scatter_res.is_some() && self.scatter_credit >= peak_need {
+            true
+        } else {
+            if let Some(done) = self.admit_scatter_roll_slow(
+                p,
+                cur_empty,
+                mode_mismatch,
+                total_need,
+                spill_headroom,
+            ) {
+                return done;
+            }
+            false
+        };
         self.completed_scatter_parts[p].reserve(additional);
-        if overlap > 0
+        if used_credit {
+            self.scatter_credit -= total_need.saturating_sub(overlap);
+        } else if overlap > 0
             && let Some(res) = self.scatter_res.as_mut()
         {
             res.shrink(overlap);
@@ -1416,6 +1702,9 @@ impl<K: GroupKey> WorkerKeyState<K> {
         } else {
             let fresh = PartitionScatter::with_capacity_like_in(cur, cap, with_rle, depot);
             self.completed_scatter_parts[p].push(std::mem::replace(cur, fresh));
+        }
+        if !self.active_block_limits.is_empty() {
+            self.active_block_limits[p] = cap;
         }
         true
     }
@@ -1579,30 +1868,106 @@ impl<K: GroupKey> WorkerKeyState<K> {
         );
     }
 
-    /// Admits every routing buffer before a block can publish keys or payloads.
+    /// Plans capacity growth `(old_bytes, target_cap, new_bytes)` for a scratch
+    /// vector when its current capacity is below `needed`.
+    #[inline]
+    fn scratch_vec_growth<T>(vec: &Vec<T>, needed: usize) -> Option<(usize, usize, usize)> {
+        if vec.capacity() >= needed {
+            return None;
+        }
+        let old_bytes = vec.capacity().saturating_mul(size_of::<T>());
+        let target_cap = needed.max(vec.capacity().saturating_mul(2));
+        let new_bytes = target_cap.saturating_mul(size_of::<T>());
+        Some((old_bytes, target_cap, new_bytes))
+    }
+
+    /// Applies a pre-admitted scratch vector growth plan, clearing `vec`.
+    #[inline]
+    fn apply_scratch_vec_growth<T>(vec: &mut Vec<T>, plan: Option<(usize, usize, usize)>) {
+        vec.clear();
+        if let Some((_, target_cap, _)) = plan {
+            vec.reserve_exact(target_cap);
+        }
+    }
+
+    /// Atomically admits the replacement-peak growth for all route scratch
+    /// buffers before modifying any vector or retaining any reservation bytes.
+    ///
+    /// # Errors
+    ///
+    /// Leaves every scratch vector and reservation untouched if the pool refuses
+    /// the combined peak growth.
+    fn try_prepare_route_bufs(
+        &self,
+        work: &mut SegmentWorkBufs,
+        rows: usize,
+        wide: bool,
+    ) -> DataFusionResult<()> {
+        let parts = self.partition_plan.num_partitions();
+        let g_counts = Self::scratch_vec_growth(&work.part_counts, parts);
+        let g_idx = Self::scratch_vec_growth(&work.part_indices, rows);
+        let g_u16 = wide
+            .then(|| Self::scratch_vec_growth(&work.part_indices_u16, rows))
+            .flatten();
+        let g_bank = wide
+            .then(|| Self::scratch_vec_growth(&work.bank_rows, rows))
+            .flatten();
+
+        let mut running_net = 0usize;
+        let mut peak_add = 0usize;
+        for (old_bytes, _, new_bytes) in [g_counts, g_idx, g_u16, g_bank].into_iter().flatten() {
+            peak_add = peak_add.max(running_net.saturating_add(new_bytes));
+            running_net = running_net.saturating_add(new_bytes.saturating_sub(old_bytes));
+        }
+
+        if peak_add > 0
+            && let Some(res) = &self.scatter_res
+        {
+            if let Some(scratch) = work.scratch_res.as_mut() {
+                scratch.try_grow(peak_add)?;
+            } else {
+                let scratch = res.new_empty();
+                scratch.try_grow(peak_add)?;
+                work.scratch_res = Some(scratch);
+            }
+        }
+
+        Self::apply_scratch_vec_growth(&mut work.part_counts, g_counts);
+        Self::apply_scratch_vec_growth(&mut work.part_indices, g_idx);
+        if wide {
+            Self::apply_scratch_vec_growth(&mut work.part_indices_u16, g_u16);
+            Self::apply_scratch_vec_growth(&mut work.bank_rows, g_bank);
+        }
+
+        let release = peak_add.saturating_sub(running_net);
+        if release > 0
+            && let Some(scratch) = work.scratch_res.as_mut()
+        {
+            scratch.shrink(release.min(scratch.size()));
+        }
+        work.part_counts.resize(parts, 0);
+        Ok(())
+    }
+
+    /// Best-effort atomic route-buffer reservation for coalesced wide-fanout
+    /// segments (`num_partitions > 256`), returning `false` without recording
+    /// OOM or mutating scratch/reservations so tight-pool callers fall back
+    /// cleanly to `block_records`-sized chunks.
+    pub(super) fn try_prepare_wide_routes(&self, work: &mut SegmentWorkBufs, rows: usize) -> bool {
+        !self.has_oom_err() && self.try_prepare_route_bufs(work, rows, true).is_ok()
+    }
+
+    /// Atomically admits every routing buffer before a block can publish keys
+    /// or payloads.
     fn prepare_scatter_routes(&mut self, work: &mut SegmentWorkBufs, rows: usize) -> bool {
         if self.has_oom_err() {
             return false;
         }
-        let parts = self.partition_plan.num_partitions();
-        let result = (|| -> DataFusionResult<()> {
-            self.try_reserve_scratch_vec(&mut work.scratch_res, &mut work.part_counts, parts)?;
-            self.try_reserve_scratch_vec(&mut work.scratch_res, &mut work.part_indices, rows)?;
-            if parts > 256 {
-                self.try_reserve_scratch_vec(
-                    &mut work.scratch_res,
-                    &mut work.part_indices_u16,
-                    rows,
-                )?;
-                self.try_reserve_scratch_vec(&mut work.scratch_res, &mut work.bank_rows, rows)?;
-            }
-            Ok(())
-        })();
-        if let Err(err) = result {
+        let wide = self.partition_plan.num_partitions() > 256;
+        if let Err(err) = self.try_prepare_route_bufs(work, rows, wide) {
             self.oom_err = Some(err);
             return false;
         }
-        work.part_counts.resize(parts, 0);
         true
     }
 
@@ -1643,10 +2008,8 @@ impl<K: GroupKey> WorkerKeyState<K> {
                             .push(u8::try_from(p).expect("partition index fits in u8"));
                         work.part_counts[p] += 1;
                     }
-                    for (p, &cnt) in work.part_counts.iter().enumerate() {
-                        if cnt > 0 && !self.roll_payload_block(p, cnt, resolved) {
-                            return;
-                        }
+                    if !self.roll_payload_chunk(&work.part_counts, resolved) {
+                        return;
                     }
                     for (&(key, _), &p) in tail_khs.iter().zip(work.part_indices.iter()) {
                         self.scatter_parts[usize::from(p)].keys.push(key);
@@ -1674,26 +2037,32 @@ impl<K: GroupKey> WorkerKeyState<K> {
                             .push(u16::try_from(p).expect("partition index fits in u16"));
                         work.part_counts[p] += 1;
                     }
-                    for (p, &cnt) in work.part_counts.iter().enumerate() {
-                        if cnt > 0 && !self.roll_payload_block(p, cnt, resolved) {
-                            return;
-                        }
+                    if !self.roll_payload_chunk(&work.part_counts, resolved) {
+                        return;
                     }
                     for (&(key, _), &p) in tail_khs.iter().zip(work.part_indices_u16.iter()) {
                         self.scatter_parts[usize::from(p)].keys.push(key);
                     }
-                    self.scatter_cols_wide_banks(start_pos, selection, resolved, work);
+                    self.scatter_cols_wide_banks(
+                        start_pos,
+                        0..work.part_indices_u16.len(),
+                        selection,
+                        resolved,
+                        work,
+                    );
                 }
             }
         }
     }
 
-    /// Scatters resolved payload columns across `256`-partition banks when
-    /// `num_partitions > 256` (`512..=2,048`), reusing pre-allocated
-    /// [`SegmentWorkBufs`] vectors with zero per-row heap allocation.
+    /// Scatters resolved payload columns for `work.part_indices_u16[idx_range]`
+    /// across `256`-partition banks when `num_partitions > 256` (`512..=2,048`),
+    /// reusing pre-allocated [`SegmentWorkBufs`] vectors with zero per-row heap
+    /// allocation.
     fn scatter_cols_wide_banks(
         &mut self,
         start_pos: usize,
+        idx_range: std::ops::Range<usize>,
         selection: RowSelection<'_>,
         resolved: ResolvedSegment<'_>,
         work: &mut SegmentWorkBufs,
@@ -1712,7 +2081,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
             work.bank_rows.clear();
             work.part_indices.clear();
             let bank_u16 = u16::try_from(bank).expect("bank index fits in u16");
-            for (pos, &p16) in work.part_indices_u16.iter().enumerate() {
+            for (pos, &p16) in work.part_indices_u16[idx_range.clone()].iter().enumerate() {
                 if (p16 >> 8) == bank_u16 {
                     let row = match selection {
                         RowSelection::Dense => {
@@ -1860,8 +2229,9 @@ impl<K: GroupKey> WorkerKeyState<K> {
         let p = self.partition_plan.partition_for_hash(hash);
         while count > 0 {
             let chunk = u16::try_from(count.min(u64::from(u16::MAX))).expect("clamped to u16");
-            if self.scatter_parts[p].keys.len()
-                == self.block_records[1].min(self.scatter_parts[p].keys.capacity())
+            let cur_limit = self.active_block_limit(p, true);
+            let part = &self.scatter_parts[p];
+            if (part.keys.len() >= cur_limit || (!part.keys.is_empty() && part.run_lens.is_empty()))
                 && !self.roll_scatter_block(p, 1, true)
             {
                 return;
@@ -1928,6 +2298,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
     /// When `keep_alloc` is `true`, retains the L2 table and vector capacities
     /// via `.clear()` so repeated L2 flushes avoid reallocation churn.
     pub(crate) fn flush_l2_to_parts(&mut self, keep_alloc: bool) {
+        self.release_scatter_credit();
         if self.l2_keys.is_empty() {
             return;
         }
@@ -1982,6 +2353,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
         worker_idx: u16,
         aggs: &[AggKind],
     ) -> DataFusionResult<FinishedWorkerParts<K>> {
+        self.release_scatter_credit();
         self.take_oom_err()?;
         self.flush_l2_to_parts(false);
         self.take_oom_err()?;

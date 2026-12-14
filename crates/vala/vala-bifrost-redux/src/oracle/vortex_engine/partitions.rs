@@ -90,6 +90,7 @@ impl<K: GroupKey> FlushedPart<K> {
     }
 
     /// Estimates heap bytes retained by this flushed chunk.
+    #[inline]
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.keys.capacity() * size_of::<K>() + self.accs.capacity() * size_of::<AccSlot>()
     }
@@ -306,6 +307,7 @@ impl<K: GroupKey> PartitionScatter<K> {
     }
 
     /// Estimates heap bytes retained by this scatter buffer.
+    #[inline]
     pub(crate) fn allocated_bytes(&self) -> usize {
         let col_bytes: usize = self.cols.iter().map(TypedScatterCol::allocated_bytes).sum();
         self.keys.capacity() * size_of::<K>()

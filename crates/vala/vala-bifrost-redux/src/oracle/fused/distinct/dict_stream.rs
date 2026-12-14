@@ -292,6 +292,8 @@ pub(super) struct DictDistinctWorkerStream<V: DistinctValue> {
     pub(super) active_parts: Vec<Vec<DictDistinctPair<V>>>,
     /// Running total of heap bytes in `completed_parts`.
     completed_bytes: usize,
+    /// Running total of heap bytes in `active_parts` for `O(1)` accounting.
+    active_bytes: usize,
     /// Total pairs scattered into partition blocks.
     pub(super) scattered_pairs: usize,
     /// Total consecutive-run duplicate pairs absorbed before SWWC scatter.
@@ -312,6 +314,7 @@ impl<V: DistinctValue> DictDistinctWorkerStream<V> {
             completed_parts: Vec::new(),
             active_parts: Vec::new(),
             completed_bytes: 0,
+            active_bytes: 0,
             scattered_pairs: 0,
             consecutive_hits: 0,
         }
@@ -370,33 +373,47 @@ impl<V: DistinctValue> DictDistinctWorkerStream<V> {
         pairs: &[DictDistinctPair<V>],
         budget: &mut IngestBudget<'_>,
     ) -> DataFusionResult<()> {
-        self.completed_bytes += append_scatter_burst_with_policy(
+        let before_active = self.active_parts[part_idx]
+            .capacity()
+            .saturating_mul(size_of::<DictDistinctPair<V>>());
+        let res = append_scatter_burst_with_policy(
             &mut self.active_parts[part_idx],
             &mut self.completed_parts[part_idx],
             ScatterBlockPolicy::for_plan::<DictDistinctPair<V>>(self.plan),
             pairs,
             Some(budget),
-        )?;
+        );
+        let after_active = self.active_parts[part_idx]
+            .capacity()
+            .saturating_mul(size_of::<DictDistinctPair<V>>());
+        self.active_bytes = self
+            .active_bytes
+            .saturating_sub(before_active)
+            .saturating_add(after_active);
+        self.completed_bytes += res?;
         self.scattered_pairs = self.scattered_pairs.saturating_add(pairs.len());
         Ok(())
     }
 
     /// Returns heap bytes currently retained across all partition blocks and
-    /// the dedup front.
+    /// the dedup front in `O(1)`.
+    #[inline]
     #[must_use]
     pub(super) fn allocated_bytes(&self) -> usize {
-        let active: usize = self
-            .active_parts
-            .iter()
-            .map(|b| {
-                b.capacity()
-                    .saturating_mul(size_of::<DictDistinctPair<V>>())
-            })
-            .sum();
+        #[cfg(test)]
+        debug_assert_eq!(
+            self.active_bytes,
+            self.active_parts
+                .iter()
+                .map(|b| b
+                    .capacity()
+                    .saturating_mul(size_of::<DictDistinctPair<V>>()))
+                .sum::<usize>()
+        );
         self.completed_bytes
             .saturating_add(size_of_val(self.completed_parts.as_slice()))
             .saturating_add(size_of_val(self.active_parts.as_slice()))
-            .saturating_add(active)
+            .saturating_add(self.active_bytes)
             .saturating_add(
                 self.bursts.capacity() * size_of::<[DictDistinctPair<V>; DISTINCT_SWWC_BURST]>()
                     + self.lengths.capacity(),

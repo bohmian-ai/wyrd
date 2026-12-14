@@ -2302,7 +2302,7 @@ pub(crate) fn hash_only_col_ids_for_vortex_agg(
 /// [`FlushedPart`] when compacted bytes fit within `budget_bytes`, compacting
 /// duplicate keys in place before falling back to scatter (`false`).
 pub(super) fn try_flush_and_compact_l2_count_only<K: GroupKey>(
-    flushed_parts: &mut [Vec<super::partitions::FlushedPart<K>>],
+    flushed: (&mut [Vec<super::partitions::FlushedPart<K>>], &mut usize),
     l2: (&[K], &[u64], &[AccSlot]),
     num_aggs: usize,
     budget_bytes: usize,
@@ -2310,6 +2310,7 @@ pub(super) fn try_flush_and_compact_l2_count_only<K: GroupKey>(
     depot: Option<&Arc<crate::oracle::memory::RegionDepot>>,
     cmp_ctx: (&StrStore<'_>, &mut super::german_str::StrComparisonScratch),
 ) -> DataFusionResult<bool> {
+    let (flushed_parts, flushed_bytes) = flushed;
     let (l2_keys, l2_hashes, l2_accs) = l2;
     let (store, cmp_scratch) = cmp_ctx;
     let row_bytes = size_of::<K>() + num_aggs * size_of::<AccSlot>();
@@ -2338,12 +2339,18 @@ pub(super) fn try_flush_and_compact_l2_count_only<K: GroupKey>(
     for (i, (&k, &h)) in l2_keys.iter().zip(l2_hashes).enumerate() {
         let list = &mut flushed_parts[partition_plan.partition_for_hash(h)];
         if list.is_empty() {
-            list.push(super::partitions::FlushedPart::new(
+            let old_list = list.capacity() * size_of::<super::partitions::FlushedPart<K>>();
+            let fp = super::partitions::FlushedPart::new(
                 Vec::with_capacity(per_part),
                 Vec::with_capacity(per_part * num_aggs),
                 depot.cloned(),
-            ));
+            );
+            let fp_bytes = fp.allocated_bytes();
+            list.push(fp);
+            let new_list = list.capacity() * size_of::<super::partitions::FlushedPart<K>>();
+            *flushed_bytes = *flushed_bytes - old_list + new_list + fp_bytes;
         }
+        let before = list[0].allocated_bytes();
         list[0].keys.push(k);
         if num_aggs > 0 {
             let base = i * num_aggs;
@@ -2351,6 +2358,8 @@ pub(super) fn try_flush_and_compact_l2_count_only<K: GroupKey>(
                 .accs
                 .extend_from_slice(&l2_accs[base..base + num_aggs]);
         }
+        let after = list[0].allocated_bytes();
+        *flushed_bytes = *flushed_bytes - before + after;
     }
     Ok(true)
 }
@@ -2434,6 +2443,34 @@ pub(super) fn compact_flushed_parts_count_only<K: GroupKey>(
         total_unique = total_unique.saturating_add(write);
     }
     Ok(total_unique)
+}
+
+/// Conservative heap byte reservation for one worker-local
+/// [`vortex::encodings::pco::PcoScratchPool`] retaining a single
+/// `PcoDecodeWorkspace` (matching `vortex_scan::fingerprints`).
+const WORKER_PCO_SCRATCH_POOL_BYTES: usize = 16 * 1024;
+
+/// Builds a worker-local [`vortex::session::VortexSession`] carrying a forked
+/// [`vortex::encodings::pco::PcoScratchPool`] when `pool` admits
+/// [`WORKER_PCO_SCRATCH_POOL_BYTES`], falling back to a cloned unpooled session
+/// on tight-pool refusal. Returns `(reservation, session)` so local
+/// destructuring drops the session (and any `ExecutionCtx` built from it)
+/// before `reservation`.
+pub(in crate::oracle) fn create_worker_execution_session(
+    session: &vortex::session::VortexSession,
+    pool: &Arc<dyn MemoryPool>,
+    consumer_name: &str,
+) -> (Option<MemoryReservation>, vortex::session::VortexSession) {
+    let res = datafusion::execution::memory_pool::MemoryConsumer::new(consumer_name).register(pool);
+    if res.try_grow(WORKER_PCO_SCRATCH_POOL_BYTES).is_ok() {
+        let forked = session
+            .fork()
+            .with_some(vortex::encodings::pco::PcoScratchPool::new());
+        (Some(res), forked)
+    } else {
+        drop(res);
+        (None, session.clone())
+    }
 }
 
 #[cfg(test)]

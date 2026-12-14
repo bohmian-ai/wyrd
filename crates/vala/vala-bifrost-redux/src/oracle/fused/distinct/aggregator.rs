@@ -1131,7 +1131,8 @@ impl FusedDistinctAggregator {
     }
 
     /// Estimates heap bytes currently held by this aggregator's ingest state
-    /// and reusable scratch buffers.
+    /// and reusable scratch buffers in `O(1)` per stream.
+    #[inline]
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
         let cache_bytes = self
@@ -1286,8 +1287,9 @@ impl FusedDistinctAggregator {
         Ok(())
     }
 
-    /// Pre-admits reusable per-tile scratch buffer growth BEFORE `Vec::reserve`
-    /// while retaining already-charged headroom across tiles.
+    /// Pre-admits reusable per-tile scratch buffer growth BEFORE `Vec::reserve`,
+    /// allocates scratch for `num_rows`, and returns the exact post-scratch
+    /// allocated byte total so `ingest_tile` avoids repeating storage walks.
     ///
     /// Dynamic state growth (distinct block rolls, dictionary code tables,
     /// arena byte copies, interner tables, dedup fronts, and group/presence
@@ -1298,12 +1300,23 @@ impl FusedDistinctAggregator {
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if the query memory pool
     /// cannot admit the scratch buffer growth for this tile.
-    fn reserve_tile_scratch(&mut self, num_rows: usize) -> DataFusionResult<()> {
+    fn reserve_and_prepare_tile_scratch(&mut self, num_rows: usize) -> DataFusionResult<usize> {
+        let before_bytes = self.allocated_bytes();
         let extra_scratch = self
             .scratch
             .extra_bytes_for(&self.stream_set, &self.spec, num_rows);
-        let needed = self.allocated_bytes().saturating_add(extra_scratch);
-        self.ingest_reservation.try_grow_to(needed)
+        self.ingest_reservation
+            .try_grow_to(before_bytes.saturating_add(extra_scratch))?;
+        let before_scratch = self.scratch.allocated_bytes();
+        self.scratch
+            .prepare_for_tile(&self.stream_set, &self.spec, num_rows);
+        let after_scratch = self.scratch.allocated_bytes();
+        let post_scratch_bytes = before_bytes
+            .saturating_sub(before_scratch)
+            .saturating_add(after_scratch);
+        #[cfg(test)]
+        debug_assert_eq!(post_scratch_bytes, self.allocated_bytes());
+        Ok(post_scratch_bytes)
     }
 
     /// Ingests all rows of `batch` into the fused distinct and rider states.
@@ -1924,12 +1937,8 @@ impl FusedDistinctAggregator {
         }
 
         // Pre-admit scratch growth BEFORE allocating, allocate scratch first,
-        // and THEN anchor `IngestBudget` on the post-scratch allocation so
-        // dynamic growth is always accounted cumulatively on top of live scratch.
-        self.reserve_tile_scratch(num_rows)?;
-        self.scratch
-            .prepare_for_tile(&self.stream_set, &self.spec, num_rows);
-        let mut accounted = self.allocated_bytes();
+        // and anchor `IngestBudget` directly on the updated post-scratch total.
+        let mut accounted = self.reserve_and_prepare_tile_scratch(num_rows)?;
 
         match &self.stream_set {
             DistinctStreamSet::Global { .. } => {
@@ -2289,4 +2298,65 @@ fn merge_partial_grouped_entry<K: super::MergeGroupKey>(
         push_partial_distinct_vals(&mut streams[d_idx], gk, gh, vals, arena, hasher)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{Int32Array, Int64Array, RecordBatch};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    use super::*;
+    use crate::oracle::fused::distinct::DistinctColSpec;
+
+    /// Verifies `FusedDistinctAggregator::allocated_bytes` stays exact in `O(1)`
+    /// across wide-fanout (`2,048` partitions) tile ingestion and scratch
+    /// release for both `GroupedInt32` and `Global` layouts (checked on every
+    /// tile against exhaustive `active_parts` sums via `debug_assert_eq!`).
+    #[test]
+    fn wide_fanout_incremental_allocated_bytes_matches_exhaustive() {
+        let plan = PartitionPlan::with_bits(11);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("g", DataType::Int32, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let n = 6_000i64;
+        let groups = Int32Array::from_iter_values((0..n).map(|i| (i % 17) as i32));
+        let vals = Int64Array::from_iter_values(0..n);
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(groups), Arc::new(vals)])
+            .expect("record batch");
+
+        for group_cols in [vec![(0, DataType::Int32)], vec![]] {
+            let spec = FusedDistinctSpec {
+                group_cols,
+                distincts: vec![DistinctColSpec {
+                    col_idx: 1,
+                    val_kind: DistinctValKind::I64,
+                    data_type: DataType::Int64,
+                }],
+                riders: vec![],
+                output_mode: AggregateOutputMode::Single,
+            };
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+            let mut agg = FusedDistinctAggregator::new_for_worker_with_plan(
+                spec,
+                Arc::clone(&pool),
+                None,
+                0,
+                plan,
+            );
+            agg.ingest_batch(&batch).expect("ingest tile 1");
+            agg.ingest_batch(&batch).expect("ingest tile 2");
+            let before_release = agg.allocated_bytes();
+            assert!(before_release > 0);
+            agg.release_ingest_scratch().expect("release scratch");
+            let after_release = agg.allocated_bytes();
+            assert!(after_release <= before_release);
+            assert_eq!(pool.reserved(), after_release);
+            drop(agg);
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
 }

@@ -159,10 +159,16 @@ pub struct WorkerKeyState<K: GroupKey> {
     block_records: [usize; 2],
     /// Pre-aggregated chunks flushed from L2 per radix partition.
     flushed_parts: Vec<Vec<FlushedPart<K>>>,
+    /// Running exact heap bytes across [`Self::flushed_parts`].
+    flushed_bytes: usize,
     /// Completed byte-sized scatter blocks per radix partition.
     completed_scatter_parts: Vec<Vec<PartitionScatter<K>>>,
+    /// Running exact heap bytes across [`Self::completed_scatter_parts`].
+    completed_scatter_bytes: usize,
     /// Active scatter block per radix partition.
     scatter_parts: Vec<PartitionScatter<K>>,
+    /// Running exact heap bytes across [`Self::scatter_parts`].
+    active_scatter_bytes: usize,
     /// Admitted logical record limit for each partition's active scatter block (`0` when unallocated).
     active_block_limits: Vec<usize>,
     /// Lazily allocated reusable heap SWWC staging when `num_partitions > 64`.
@@ -235,6 +241,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
     ///
     /// # Errors
     /// Returns a pool refusal before allocating the partition directories.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new_with_plan(
         aggs: &[AggKind],
         scatter_spec: &ScatterSpec,
@@ -345,9 +352,12 @@ impl<K: GroupKey> WorkerKeyState<K> {
             scattered_mode: l2_max_entries == 0,
             partition_plan,
             flushed_parts: (0..num_parts).map(|_| Vec::new()).collect(),
+            flushed_bytes: 0,
             completed_scatter_parts: (0..num_parts).map(|_| Vec::new()).collect(),
+            completed_scatter_bytes: 0,
             block_records,
             scatter_parts,
+            active_scatter_bytes: 0,
             active_block_limits: vec![0; num_parts * usize::from(num_parts > SWWC_MAX_BUCKETS)],
             swwc_heap: None,
             null_acc: None,
@@ -940,6 +950,8 @@ impl<K: GroupKey> WorkerKeyState<K> {
             if count != 0 && list.len() == list.capacity() {
                 let old = list.capacity() * size_of::<FlushedPart<K>>();
                 list.reserve_exact(list.len().max(1));
+                self.flushed_bytes =
+                    self.flushed_bytes - old + list.capacity() * size_of::<FlushedPart<K>>();
                 if let Some(res) = &self.scatter_res {
                     res.shrink(old);
                 }
@@ -958,7 +970,12 @@ impl<K: GroupKey> WorkerKeyState<K> {
     pub(crate) fn push_flushed_parts(&mut self, by_part: Vec<FlushedPart<K>>) {
         for (p, chunk) in by_part.into_iter().enumerate() {
             if !chunk.keys.is_empty() {
-                self.flushed_parts[p].push(chunk);
+                let list = &mut self.flushed_parts[p];
+                let old = list.capacity() * size_of::<FlushedPart<K>>();
+                let chunk_bytes = chunk.allocated_bytes();
+                list.push(chunk);
+                let new = list.capacity() * size_of::<FlushedPart<K>>();
+                self.flushed_bytes = self.flushed_bytes - old + new + chunk_bytes;
             }
         }
     }
@@ -1016,7 +1033,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
     /// Compacts L2 into each partition's reusable [`FlushedPart`] while within budget.
     fn try_compact_l2_in_memory(&mut self, store: &StrStore<'_>) -> bool {
         match super::try_flush_and_compact_l2_count_only(
-            &mut self.flushed_parts,
+            (&mut self.flushed_parts, &mut self.flushed_bytes),
             (&self.l2_keys, &self.l2_hashes, &self.l2_accs),
             self.num_aggs,
             self.compact_in_memory_budget,
@@ -1385,6 +1402,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 *slot = Some(bitmap);
             }
         }
+        self.active_scatter_bytes = self.active_scatter_bytes.saturating_add(actual);
         if actual < needed {
             if drew_from_credit {
                 self.scatter_credit = self.scatter_credit.saturating_add(needed - actual);
@@ -1470,6 +1488,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
         for p in 0..num_parts {
             for chunk in self.flushed_parts[p].drain(..) {
                 let bytes = chunk.allocated_bytes();
+                self.flushed_bytes = self.flushed_bytes.saturating_sub(bytes);
                 if let Some(store) = self.spill_store.as_mut()
                     && let Err(err) =
                         store.write_flushed(p, &chunk, num_aggs, cancel, self.scatter_res.as_mut())
@@ -1493,6 +1512,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 let bytes = block
                     .allocated_bytes()
                     .saturating_add(size_of_val(block.cols.as_slice()));
+                self.completed_scatter_bytes = self.completed_scatter_bytes.saturating_sub(bytes);
                 if let Some(store) = self.spill_store.as_mut()
                     && let Err(err) =
                         store.write_scatter(p, &block, cancel, self.scatter_res.as_mut())
@@ -1687,7 +1707,11 @@ impl<K: GroupKey> WorkerKeyState<K> {
             }
             false
         };
+        let old_list =
+            self.completed_scatter_parts[p].capacity() * size_of::<PartitionScatter<K>>();
         self.completed_scatter_parts[p].reserve(additional);
+        self.completed_scatter_bytes = self.completed_scatter_bytes - old_list
+            + self.completed_scatter_parts[p].capacity() * size_of::<PartitionScatter<K>>();
         if used_credit {
             self.scatter_credit -= total_need.saturating_sub(overlap);
         } else if overlap > 0
@@ -1697,11 +1721,18 @@ impl<K: GroupKey> WorkerKeyState<K> {
         }
         let depot = self.depot.clone();
         let cur = &mut self.scatter_parts[p];
+        let old_active = cur.allocated_bytes();
         if cur.keys.is_empty() {
             cur.allocate_buffers_in(cap, with_rle, depot);
+            self.active_scatter_bytes =
+                self.active_scatter_bytes - old_active + cur.allocated_bytes();
         } else {
+            let desc = size_of_val(cur.cols.as_slice());
             let fresh = PartitionScatter::with_capacity_like_in(cur, cap, with_rle, depot);
+            let new_active = fresh.allocated_bytes();
             self.completed_scatter_parts[p].push(std::mem::replace(cur, fresh));
+            self.active_scatter_bytes = self.active_scatter_bytes - old_active + new_active;
+            self.completed_scatter_bytes += old_active + desc;
         }
         if !self.active_block_limits.is_empty() {
             self.active_block_limits[p] = cap;
@@ -1709,54 +1740,34 @@ impl<K: GroupKey> WorkerKeyState<K> {
         true
     }
 
-    /// Estimates heap bytes currently held by this worker state.
+    /// Estimates heap bytes currently held by this worker state in `O(1)`.
+    #[inline]
     pub(crate) fn allocated_bytes(&self) -> usize {
-        #[cfg(test)]
-        ACCOUNTING_VISITS.update(|n| n + self.scatter_parts.len());
         let l2 = self.l2_table.allocation_size()
             + self.l2_keys.capacity() * size_of::<K>()
             + self.l2_hashes.capacity() * size_of::<u64>()
             + self.l2_accs.capacity() * size_of::<AccSlot>();
-        let flushed: usize = self
-            .flushed_parts
-            .iter()
-            .map(|v| {
-                v.capacity() * size_of::<FlushedPart<K>>()
-                    + v.iter().map(FlushedPart::allocated_bytes).sum::<usize>()
-            })
-            .sum();
-        let completed_scatter: usize = self
-            .completed_scatter_parts
-            .iter()
-            .map(|v| {
-                v.capacity() * size_of::<PartitionScatter<K>>()
-                    + v.iter()
-                        .map(|block| block.allocated_bytes() + size_of_val(block.cols.as_slice()))
-                        .sum::<usize>()
-            })
-            .sum();
-        let active_scatter: usize = self
-            .scatter_parts
-            .iter()
-            .map(PartitionScatter::allocated_bytes)
-            .sum();
         let swwc_heap_bytes = self
             .swwc_heap
             .as_ref()
             .map_or(0, SwwcHeapScratch::allocated_bytes);
-        let null_side: usize = self
+        let null_side = self
             .null_acc
             .as_ref()
             .map_or(0, |v| v.capacity() * size_of::<AccSlot>());
-        l2.saturating_add(Self::directory_bytes(
-            self.scatter_parts.capacity(),
-            self.scatter_parts[0].cols.len(),
-        ))
-        .saturating_add(flushed)
-        .saturating_add(completed_scatter)
-        .saturating_add(active_scatter)
-        .saturating_add(swwc_heap_bytes)
-        .saturating_add(null_side)
+        let total = l2
+            .saturating_add(Self::directory_bytes(
+                self.scatter_parts.capacity(),
+                self.scatter_parts[0].cols.len(),
+            ))
+            .saturating_add(self.flushed_bytes)
+            .saturating_add(self.completed_scatter_bytes)
+            .saturating_add(self.active_scatter_bytes)
+            .saturating_add(swwc_heap_bytes)
+            .saturating_add(null_side);
+        #[cfg(test)]
+        debug_assert_eq!(total, self.exhaustive_allocated_bytes());
+        total
     }
 
     /// Runs Phase 1 L2 pre-aggregation over `keys_and_hashes`, returning the

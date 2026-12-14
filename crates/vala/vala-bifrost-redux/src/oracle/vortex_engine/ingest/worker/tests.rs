@@ -1614,3 +1614,181 @@ fn assert_wide_skew_scatter_mode(
     drop((finished, work));
     assert_eq!(pool.reserved(), 0);
 }
+
+impl<K: super::GroupKey> WorkerKeyState<K> {
+    /// Exhaustive `O(num_partitions)` heap-byte walk used solely as a
+    /// `debug_assert_eq!` oracle verifying [`Self::allocated_bytes`].
+    pub(super) fn exhaustive_allocated_bytes(&self) -> usize {
+        let l2 = self.l2_table.allocation_size()
+            + self.l2_keys.capacity() * size_of::<K>()
+            + self.l2_hashes.capacity() * size_of::<u64>()
+            + self.l2_accs.capacity() * size_of::<AccSlot>();
+        let flushed: usize = self
+            .flushed_parts
+            .iter()
+            .map(|v| {
+                v.capacity() * size_of::<FlushedPart<K>>()
+                    + v.iter().map(FlushedPart::allocated_bytes).sum::<usize>()
+            })
+            .sum();
+        let completed_scatter: usize = self
+            .completed_scatter_parts
+            .iter()
+            .map(|v| {
+                v.capacity() * size_of::<PartitionScatter<K>>()
+                    + v.iter()
+                        .map(|block| block.allocated_bytes() + size_of_val(block.cols.as_slice()))
+                        .sum::<usize>()
+            })
+            .sum();
+        let active_scatter: usize = self
+            .scatter_parts
+            .iter()
+            .map(PartitionScatter::allocated_bytes)
+            .sum();
+        let swwc_heap_bytes = self
+            .swwc_heap
+            .as_ref()
+            .map_or(0, super::SwwcHeapScratch::allocated_bytes);
+        let null_side = self
+            .null_acc
+            .as_ref()
+            .map_or(0, |v| v.capacity() * size_of::<AccSlot>());
+        l2.saturating_add(Self::directory_bytes(
+            self.scatter_parts.capacity(),
+            self.scatter_parts[0].cols.len(),
+        ))
+        .saturating_add(flushed)
+        .saturating_add(completed_scatter)
+        .saturating_add(active_scatter)
+        .saturating_add(swwc_heap_bytes)
+        .saturating_add(null_side)
+    }
+}
+
+/// Verifies `create_worker_execution_session` attaches an isolated worker-local
+/// `PcoScratchPool` under a generous query pool, releases 100% of pooled
+/// workspaces and reservation bytes on drop, leaves the base session untouched,
+/// and falls back to an unpooled session without error when the pool is tight.
+#[test]
+fn worker_execution_session_attaches_and_releases_pco_scratch_pool() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use std::sync::Arc;
+    use vortex::array::VortexSessionExecute as _;
+    use vortex::encodings::pco::PcoScratchPool;
+    use vortex::session::SessionExt as _;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let _enter = rt.enter();
+    let base = crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    assert!(
+        base.get_opt::<PcoScratchPool>().is_none(),
+        "base session must never hold a process-global PcoScratchPool"
+    );
+
+    let generous: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let (res, worker_session) =
+        super::super::create_worker_execution_session(&base, &generous, "test_worker_pco_generous");
+    assert!(res.is_some());
+    assert!(generous.reserved() > 0);
+    assert!(base.get_opt::<PcoScratchPool>().is_none());
+    let weak = worker_session
+        .get_opt::<PcoScratchPool>()
+        .expect("generous pool must attach worker-local PcoScratchPool")
+        .downgrade();
+    let ctx = worker_session.create_execution_ctx();
+    drop(worker_session);
+    assert!(
+        weak.upgrade().is_some(),
+        "ExecutionCtx keeps worker-local PcoScratchPool live"
+    );
+    drop(ctx);
+    assert!(
+        weak.upgrade().is_none(),
+        "dropping worker ExecutionCtx must release 100% of PcoScratchPool"
+    );
+    drop(res);
+    assert_eq!(generous.reserved(), 0);
+
+    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+    let (tight_res, tight_session) =
+        super::super::create_worker_execution_session(&base, &tight, "test_worker_pco_tight");
+    assert!(tight_res.is_none());
+    assert!(tight_session.get_opt::<PcoScratchPool>().is_none());
+    assert_eq!(tight.reserved(), 0);
+}
+
+/// Verifies `WorkerKeyState::allocated_bytes` runs in `O(1)` (zero directory
+/// visits) and stays bit-exact with `exhaustive_allocated_bytes` across L2
+/// flush, scatter rollovers, nullable validity initialization, and disk spill.
+#[test]
+fn worker_incremental_allocated_bytes_matches_exhaustive_across_mutations() {
+    use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use std::sync::Arc;
+
+    let plan = PartitionPlan::with_bits(11);
+    let aggs = [AggKind::CountStar];
+    let spec = ScatterSpec::build(&aggs);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    let dm = Arc::new(
+        DiskManagerBuilder::default()
+            .with_mode(DiskManagerMode::OsTmpDirectory)
+            .build()
+            .expect("disk manager"),
+    );
+    let mut worker = WorkerKeyState::<u64>::new_with_plan(&aggs, &spec, Some(&pool), plan)
+        .expect("worker")
+        .with_disk_manager(dm);
+
+    ACCOUNTING_VISITS.set(0);
+    assert_eq!(
+        worker.allocated_bytes(),
+        worker.exhaustive_allocated_bytes()
+    );
+    assert_eq!(ACCOUNTING_VISITS.get(), 0);
+
+    worker.ingest_fixed_count_star_l2(&[10, 20, 30, 10, 40], &aggs);
+    assert_eq!(
+        worker.allocated_bytes(),
+        worker.exhaustive_allocated_bytes()
+    );
+
+    worker.enter_scatter_mode();
+    assert_eq!(
+        worker.allocated_bytes(),
+        worker.exhaustive_allocated_bytes()
+    );
+
+    let runs = worker.block_records[1];
+    worker.push_scatter_rle_burst(0, &vec![7; runs], &vec![1; runs]);
+    assert_eq!(
+        worker.allocated_bytes(),
+        worker.exhaustive_allocated_bytes()
+    );
+    worker.push_scatter_rle_burst(0, &[8, 9], &[2, 3]);
+    assert_eq!(
+        worker.allocated_bytes(),
+        worker.exhaustive_allocated_bytes()
+    );
+    worker.push_scatter_keys_burst(5, &[100, 101, 102]);
+    assert_eq!(
+        worker.allocated_bytes(),
+        worker.exhaustive_allocated_bytes()
+    );
+
+    let freed = worker.spill_completed_blocks();
+    assert!(freed > 0);
+    assert_eq!(
+        worker.allocated_bytes(),
+        worker.exhaustive_allocated_bytes()
+    );
+    assert_eq!(
+        ACCOUNTING_VISITS.get(),
+        0,
+        "O(1) allocated_bytes must never walk the 2,048-partition directories"
+    );
+}

@@ -162,6 +162,13 @@ struct MergeWorkerState<'a> {
     /// Optional per-partition `HAVING COUNT(*) >= min_count` lower bound
     /// (`None` in `Partial` mode).
     per_part_having_floor: Option<DictHavingCountFloor>,
+    /// Optional shared monotonic global Top-K count floor across key-disjoint
+    /// radix partitions when `per_part_top_k.is_some()` and compatible with
+    /// `per_part_having_floor`.
+    top_k_global_floor: Option<&'a CompactGlobalCountFloor>,
+    /// Precomputed flag indicating whether any source accumulator carries
+    /// derived `Fp128` group keys.
+    is_derived_fp: bool,
     /// Optional REQ-011 work-diagnostic counters.
     work_diag: Option<&'a DictWorkDiagnosticCounts>,
     /// Optional cooperative cancellation token.
@@ -285,8 +292,30 @@ impl MergeWorkerState<'_> {
         Ok(())
     }
 
+    /// Computes the tightest sound per-partition count lower bound combining
+    /// any caller-supplied `HAVING` floor with the shared global Top-K floor.
+    #[inline]
+    fn effective_top_k_having_floor(&self, tk: DictTopKSpec) -> Option<DictHavingCountFloor> {
+        let global_min = self
+            .top_k_global_floor
+            .map_or(0, CompactGlobalCountFloor::floor);
+        match self.per_part_having_floor {
+            Some(hf) if hf.count_agg_idx == tk.count_agg_idx => Some(DictHavingCountFloor {
+                count_agg_idx: hf.count_agg_idx,
+                min_count: hf.min_count.max(global_min),
+            }),
+            Some(hf) => Some(hf),
+            None if global_min > 0 => Some(DictHavingCountFloor {
+                count_agg_idx: tk.count_agg_idx,
+                min_count: global_min,
+            }),
+            None => None,
+        }
+    }
+
     /// Compacts `self.dest_acc` to Top-K `tk`, resets `self.dest_acc` while
-    /// retaining capacity, and folds the compacted winners into
+    /// retaining capacity, advances any shared global count floor with exact
+    /// key-disjoint survivor counts, and folds the compacted winners into
     /// `self.worker_winners`.
     ///
     /// # Errors
@@ -297,10 +326,11 @@ impl MergeWorkerState<'_> {
         if self.dest_acc.is_empty() {
             return Ok(());
         }
+        let effective_floor = self.effective_top_k_having_floor(tk);
         let mut compact_res = FusedReservation::new("FusedDictGroupExec[merge_winners]", self.pool);
         let compact = self.dest_acc.compact_to_top_k(
             tk,
-            self.per_part_having_floor,
+            effective_floor,
             Some(self.pool),
             &mut compact_res,
         )?;
@@ -310,6 +340,10 @@ impl MergeWorkerState<'_> {
         if compact.is_empty() {
             return Ok(());
         }
+        if let Some(global_floor) = self.top_k_global_floor {
+            global_floor.observe_accumulator_counts(&compact, tk.count_agg_idx);
+        }
+        let prune_floor = self.effective_top_k_having_floor(tk);
         match self.worker_winners.as_mut() {
             None => {
                 // Hand off `compact` and its dedicated `compact_res` directly:
@@ -343,7 +377,7 @@ impl MergeWorkerState<'_> {
                         FusedReservation::new("FusedDictGroupExec[merge_winners]", self.pool);
                     let pruned = winners_acc.compact_to_top_k(
                         tk,
-                        self.per_part_having_floor,
+                        prune_floor,
                         Some(self.pool),
                         &mut pruned_res,
                     )?;
@@ -492,14 +526,11 @@ fn merge_partition_bounded(
         return Err(err);
     }
 
-    let is_derived_fp = state.dest_acc.is_derived_fp()
-        || state
-            .sources
-            .iter()
-            .any(DictGroupAccumulator::is_derived_fp);
-    let grew = state
-        .dest_acc
-        .reserve_for_empty_merge(selected.len(), arena_hint, is_derived_fp);
+    let grew = state.dest_acc.reserve_for_empty_merge(
+        selected.len(),
+        arena_hint,
+        state.is_derived_fp || state.dest_acc.is_derived_fp(),
+    );
     #[cfg(test)]
     if let Some(stats) = state.stats {
         stats.leaf_merges.fetch_add(1, Ordering::Relaxed);
@@ -562,6 +593,8 @@ fn resolve_radix_pushdowns(
 struct ScatteredRadixPartials {
     /// Number of hash bits already consumed by the top-level radix scatter.
     initial_used_bits: u32,
+    /// Upper bound on distinct global groups (sum of partial group counts).
+    total_groups_upper_bound: usize,
     /// Shared read-only slice of worker-local partial accumulators.
     sources: Arc<Vec<DictGroupAccumulator>>,
     /// Reservations keeping `sources` accounted until merge finishes.
@@ -662,6 +695,7 @@ fn scatter_partials_into_radix_buckets(
 
     Ok(ScatteredRadixPartials {
         initial_used_bits,
+        total_groups_upper_bound: total_entries,
         sources: Arc::new(source_accs),
         source_reservations,
         scatter_res,
@@ -669,12 +703,32 @@ fn scatter_partials_into_radix_buckets(
     })
 }
 
+/// Shared monotonic global Top-K count floor paired with its governing
+/// [`FusedReservation`] so the floor heap drops strictly before its memory-pool
+/// reservation is released when the last `Arc<RadixMergeWorkerShared>` drops.
+struct ReservedRadixTopKFloor {
+    /// Bounded min-heap tracking the global Top-K count floor (dropped first).
+    floor: CompactGlobalCountFloor,
+    /// Query memory-pool reservation governing [`Self::floor`] (dropped second).
+    _reservation: FusedReservation,
+}
+
+impl ReservedRadixTopKFloor {
+    /// Returns the shared monotonic global Top-K count floor.
+    #[inline]
+    fn floor(&self) -> &CompactGlobalCountFloor {
+        &self.floor
+    }
+}
+
 /// Shared immutable state for parallel radix merge workers spawned by
 /// [`merge_partials_parallel_radix`].
 struct RadixMergeWorkerShared {
-    /// Worker-local source partial accumulators.
+    /// Worker-local source partial accumulators (dropped before
+    /// [`Self::_source_reservations`]).
     sources: Arc<Vec<DictGroupAccumulator>>,
-    /// Non-empty radix buckets claimed via `cursor`.
+    /// Non-empty radix buckets claimed via `cursor` (dropped before
+    /// [`Self::_scatter_res`]).
     buckets: Arc<Vec<RadixBucketSlot>>,
     /// Next radix bucket index to claim.
     cursor: Arc<AtomicUsize>,
@@ -684,6 +738,19 @@ struct RadixMergeWorkerShared {
     per_part_top_k: Option<DictTopKSpec>,
     /// Optional per-partition `HAVING` count floor.
     per_part_having_floor: Option<DictHavingCountFloor>,
+    /// Optional shared monotonic global Top-K count floor paired with its
+    /// governing reservation so the heap always drops strictly before its
+    /// reservation when the last `Arc<RadixMergeWorkerShared>` drops.
+    top_k_global_floor: Option<ReservedRadixTopKFloor>,
+    /// Reservation governing [`Self::buckets`] (dropped strictly after
+    /// `buckets`).
+    _scatter_res: FusedReservation,
+    /// Reservations governing [`Self::sources`] (dropped strictly after
+    /// `sources`).
+    _source_reservations: Vec<FusedReservation>,
+    /// Precomputed flag indicating whether any source accumulator carries
+    /// derived `Fp128` group keys.
+    is_derived_fp: bool,
     /// Optional REQ-011 work-diagnostic counters.
     work_diag: Option<DictWorkDiagnosticCounts>,
     /// Child cancellation token scoped to the merge phase.
@@ -721,6 +788,11 @@ async fn run_radix_merge_worker(
         spec: &shared.spec,
         per_part_top_k: shared.per_part_top_k,
         per_part_having_floor: shared.per_part_having_floor,
+        top_k_global_floor: shared
+            .top_k_global_floor
+            .as_ref()
+            .map(ReservedRadixTopKFloor::floor),
+        is_derived_fp: shared.is_derived_fp,
         work_diag: shared.work_diag.as_ref(),
         cancel: cancel_opt.as_ref(),
         pool: &shared.pool,
@@ -908,6 +980,60 @@ fn compute_radix_merge_budget(
     }
 }
 
+/// Initializes an optional shared monotonic global Top-K count floor paired
+/// with its governing [`FusedReservation`] across key-disjoint radix merge
+/// workers when `per_part_top_k` is compatible with `per_part_having_floor`
+/// and `group_upper_bound > per_part_top_k.limit`.
+///
+/// Skips floor creation completely when `group_upper_bound <= limit` (no group
+/// can ever be eliminated) or when reserving the bounded floor heap would take
+/// more than a quarter of remaining finite pool headroom or leave less than
+/// [`MIN_MERGE_DEST_BYTES`] for merge workers, degrading cleanly to `None`.
+///
+/// # Errors
+///
+/// Propagates any non-`ResourcesExhausted` error from
+/// [`CompactGlobalCountFloor::try_new_reserved_bounded`].
+fn init_radix_top_k_global_floor(
+    per_part_top_k: Option<DictTopKSpec>,
+    per_part_having_floor: Option<DictHavingCountFloor>,
+    group_upper_bound: usize,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> DataFusionResult<Option<ReservedRadixTopKFloor>> {
+    let Some(tk) = per_part_top_k else {
+        return Ok(None);
+    };
+    if per_part_having_floor.is_some_and(|hf| hf.count_agg_idx != tk.count_agg_idx) {
+        return Ok(None);
+    }
+    if tk.limit == 0 || group_upper_bound <= tk.limit {
+        return Ok(None);
+    }
+    let floor_cap = tk.limit.min(group_upper_bound);
+    let Some(floor_bytes) = floor_cap.checked_mul(size_of::<std::cmp::Reverse<u64>>()) else {
+        return Ok(None);
+    };
+    if let MemoryLimit::Finite(limit) = pool.memory_limit() {
+        let avail = limit.saturating_sub(pool.reserved());
+        if floor_bytes > avail / 4 || avail.saturating_sub(floor_bytes) < MIN_MERGE_DEST_BYTES {
+            return Ok(None);
+        }
+    }
+    let mut floor_res = FusedReservation::new("FusedDictGroupExec[radix_top_k_floor]", pool);
+    match CompactGlobalCountFloor::try_new_reserved_bounded(
+        tk.limit,
+        group_upper_bound,
+        &mut floor_res,
+    ) {
+        Ok(Some(floor)) => Ok(Some(ReservedRadixTopKFloor {
+            floor,
+            _reservation: floor_res,
+        })),
+        Ok(None) | Err(DataFusionError::ResourcesExhausted(_)) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 /// Merges `partials` in parallel across radix partitions keyed by disjoint
 /// middle bits (`24..57`) of each group's cached 64-bit hash without
 /// re-hashing strings or constraining `FlatTagTable`'s H2 tag (`hash >> 57`).
@@ -954,6 +1080,13 @@ async fn merge_partials_parallel_radix(
         return Ok(RetainedBatches::empty(Arc::clone(&ctx.spec.output_schema)));
     }
 
+    let top_k_global_floor = init_radix_top_k_global_floor(
+        per_part_top_k,
+        per_part_having_floor,
+        scattered.total_groups_upper_bound,
+        ctx.pool,
+    )?;
+
     let (merge_workers, worker_budget) = compute_radix_merge_budget(
         ctx.target_partitions,
         total_tasks,
@@ -973,6 +1106,11 @@ async fn merge_partials_parallel_radix(
     };
     let _merge_cancel_guard = CancelOnDropGuard(merge_cancel.clone());
 
+    let is_derived_fp = scattered
+        .sources
+        .iter()
+        .any(DictGroupAccumulator::is_derived_fp);
+
     let shared_worker = Arc::new(RadixMergeWorkerShared {
         sources: scattered.sources,
         buckets: Arc::new(scattered.non_empty_buckets),
@@ -980,6 +1118,10 @@ async fn merge_partials_parallel_radix(
         spec: Arc::clone(ctx.spec),
         per_part_top_k,
         per_part_having_floor,
+        top_k_global_floor,
+        _scatter_res: scattered.scatter_res,
+        _source_reservations: scattered.source_reservations,
+        is_derived_fp,
         work_diag: ctx.work_diag.cloned(),
         cancel: merge_cancel.clone(),
         pool: Arc::clone(ctx.pool),
@@ -1001,25 +1143,49 @@ async fn merge_partials_parallel_radix(
 
     let collected = collect_radix_merge_outputs(&mut join_set, &merge_cancel).await?;
 
-    // Release scatter buckets, worker-local source accumulators, and their
-    // reservations now that all radix partitions are merged.
+    // Release scatter buckets, worker-local source accumulators, shared Top-K
+    // floor, and their governing reservations now that all radix partitions are
+    // merged.
     drop(shared_worker);
-    drop(scattered.scatter_res);
-    drop(scattered.source_reservations);
 
+    finalize_radix_merge_outputs(
+        collected,
+        ctx.spec,
+        ctx.pool,
+        ctx.work_diag,
+        per_part_top_k,
+        per_part_having_floor,
+    )
+}
+
+/// Converts collected radix merge worker outputs into final [`RetainedBatches`],
+/// emitting bounded global Top-K winners when `per_part_top_k` is active.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if output pre-admission
+/// fails, or propagates any emission error.
+fn finalize_radix_merge_outputs(
+    collected: CollectedRadixOutputs,
+    spec: &Arc<FusedDictGroupSpec>,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    work_diag: Option<&DictWorkDiagnosticCounts>,
+    per_part_top_k: Option<DictTopKSpec>,
+    per_part_having_floor: Option<DictHavingCountFloor>,
+) -> DataFusionResult<RetainedBatches> {
     if let Some(top_k_spec) = per_part_top_k {
-        let mut output_res = FusedReservation::new("FusedDictGroupExec[output]", ctx.pool);
+        let mut output_res = FusedReservation::new("FusedDictGroupExec[output]", pool);
         let batch = DictGroupAccumulator::emit_top_k_from_partitions(
             &collected.merged_winners,
             &EmitBatchOpts {
-                output_schema: &ctx.spec.output_schema,
-                key_output_type: &ctx.spec.key_output_type,
+                output_schema: &spec.output_schema,
+                key_output_type: &spec.key_output_type,
                 output_mode: AggregateOutputMode::Final,
                 top_k: Some(top_k_spec),
                 having_count_floor: per_part_having_floor,
-                work_diag: ctx.work_diag,
+                work_diag,
             },
-            Some(ctx.pool),
+            Some(pool),
             Some((&mut output_res, 0)),
         )?;
         drop(collected.merged_winners);
@@ -1029,10 +1195,355 @@ async fn merge_partials_parallel_radix(
 
     drop(collected.merged_reservations);
     if collected.out_batches.is_empty() {
-        return Ok(RetainedBatches::empty(Arc::clone(&ctx.spec.output_schema)));
+        return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
     }
     Ok(RetainedBatches::from_parts(
         collected.out_batches,
         collected.out_reservations,
     ))
+}
+
+#[cfg(test)]
+mod radix_floor_budget_tests {
+    use super::*;
+    use arrow::array::{ArrayRef, Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    /// Builds a minimal [`FusedDictGroupSpec`] for `SELECT k, COUNT(*) GROUP BY k`.
+    fn make_count_star_spec() -> (Arc<FusedDictGroupSpec>, Arc<Field>) {
+        let source_field = Arc::new(Field::new("k", DataType::Utf8, true));
+        let table_schema = Arc::new(Schema::new(vec![Arc::clone(&source_field)]));
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, true),
+            Field::new("cnt", DataType::Int64, false),
+        ]));
+        let url = datafusion::execution::object_store::ObjectStoreUrl::parse("memory://test")
+            .expect("url");
+        let source = Arc::new(vortex_datafusion::VortexSource::new(
+            datafusion_datasource::TableSchema::from(table_schema),
+            vortex::session::VortexSession::empty(),
+        ));
+        let fsc = datafusion_datasource::file_scan_config::FileScanConfigBuilder::new(
+            url,
+            Arc::clone(&source) as Arc<_>,
+        )
+        .build();
+        let spec = Arc::new(FusedDictGroupSpec {
+            file_scan_config: fsc,
+            vortex_source: source,
+            source_scan_col: 0,
+            source_field: Arc::clone(&source_field),
+            key_expr: None,
+            key_output_type: DataType::Utf8,
+            aggs: vec![DictGroupAggKind::CountStar],
+            output_schema,
+            output_mode: AggregateOutputMode::Final,
+            has_filter: false,
+        });
+        (spec, source_field)
+    }
+
+    /// Builds one partial [`DictGroupAccumulator`] with `count` distinct keys
+    /// (`k_{start}..k_{start + count}`), each occurring `repeats` times, and
+    /// admits its backing bytes onto `pool`.
+    fn build_partial(
+        start: usize,
+        count: usize,
+        repeats: usize,
+        source_field: &Arc<Field>,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> (DictGroupAccumulator, FusedReservation) {
+        let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+        let mut vals = Vec::with_capacity(count * repeats);
+        for i in start..start + count {
+            let key = format!("k_{i:06}");
+            for _ in 0..repeats {
+                vals.push(Some(key.clone()));
+            }
+        }
+        let arr: ArrayRef = Arc::new(StringArray::from(vals));
+        acc.consume_fallback_arrow(&arr, None, source_field, None, None)
+            .expect("consume partial rows");
+        let mut res = FusedReservation::new("radix_floor_partial", pool);
+        res.sync_exact(acc.allocated_bytes())
+            .expect("admit partial");
+        (acc, res)
+    }
+
+    /// Sums `(rows, total_count)` across `batches`.
+    fn sum_rows_and_counts(batches: &[RecordBatch]) -> (usize, i64) {
+        let rows = batches.iter().map(RecordBatch::num_rows).sum();
+        let cnt = batches
+            .iter()
+            .flat_map(|b| {
+                let col = b
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("cnt");
+                (0..col.len()).map(move |i| col.value(i))
+            })
+            .sum();
+        (rows, cnt)
+    }
+
+    /// Verifies that a large legal `LIMIT` under a tight merge budget never
+    /// triggers a false OOM:
+    /// 1. When `group_upper_bound <= LIMIT`, [`init_radix_top_k_global_floor`]
+    ///    skips floor allocation completely so tight merges succeed cleanly.
+    /// 2. When `group_upper_bound > LIMIT` but the floor heap would starve
+    ///    worker merge budgets, the optional floor degrades cleanly to `None`.
+    /// 3. When sufficient headroom exists, floor admission runs BEFORE
+    ///    [`compute_radix_merge_budget`] so worker budgets see post-floor
+    ///    availability.
+    #[tokio::test]
+    async fn large_limit_under_tight_merge_budget_avoids_false_oom() {
+        let (spec, source_field) = make_count_star_spec();
+        let measure_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+        let (p0_m, _) = build_partial(0, 256, 1, &source_field, &measure_pool);
+        let (p1_m, _) = build_partial(64, 256, 2, &source_field, &measure_pool);
+        let partials_bytes = p0_m.allocated_bytes() + p1_m.allocated_bytes();
+        drop((p0_m, p1_m));
+        assert_eq!(measure_pool.reserved(), 0);
+
+        // Case 1: `LIMIT 100_000` (naive floor = 800 KiB) with 512 upper-bound
+        // groups under a tight pool (~partials + 256 KiB << 800 KiB).
+        let tight_pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(partials_bytes + 256 * 1024));
+        let p0 = build_partial(0, 256, 1, &source_field, &tight_pool);
+        let p1 = build_partial(64, 256, 2, &source_field, &tight_pool);
+        let large_tk = DictTopKSpec {
+            limit: 100_000,
+            count_agg_idx: 0,
+            key_tie_break: Some((false, false)),
+        };
+        let skipped_floor = init_radix_top_k_global_floor(Some(large_tk), None, 512, &tight_pool)
+            .expect("skip floor check");
+        assert!(skipped_floor.is_none());
+
+        let batches = merge_partials_parallel_radix(
+            vec![p0, p1],
+            RadixMergeCtx {
+                spec: &spec,
+                target_partitions: 2,
+                top_k: Some(large_tk),
+                having_count_floor: None,
+                work_diag: None,
+                cancel: None,
+                pool: &tight_pool,
+                merge_barrier: None,
+                merge_stats: None,
+            },
+        )
+        .await
+        .expect("large LIMIT with group_upper_bound <= LIMIT must not false-OOM")
+        .into_batches();
+        assert_eq!(sum_rows_and_counts(&batches), (320, 256 + 256 * 2));
+        drop(batches);
+        assert_eq!(tight_pool.reserved(), 0);
+
+        // Case 2: `group_upper_bound > LIMIT` where a large legal `LIMIT`
+        // (16,000 -> 128 KiB floor) would starve a tight finite pool (~160 KiB).
+        let starve_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(160 * 1024));
+        let starve_tk = DictTopKSpec {
+            limit: 16_000,
+            count_agg_idx: 0,
+            key_tie_break: Some((false, false)),
+        };
+        let degraded_floor =
+            init_radix_top_k_global_floor(Some(starve_tk), None, 32_000, &starve_pool)
+                .expect("starve-guarded floor check");
+        assert!(degraded_floor.is_none());
+        assert_eq!(starve_pool.reserved(), 0);
+
+        // Case 3: When headroom suffices, floor admission precedes worker budget.
+        let ok_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512 * 1024));
+        let ok_tk = DictTopKSpec {
+            limit: 4_096,
+            count_agg_idx: 0,
+            key_tie_break: Some((false, false)),
+        };
+        let admitted_floor = init_radix_top_k_global_floor(Some(ok_tk), None, 10_000, &ok_pool)
+            .expect("floor admitted")
+            .expect("floor reservation");
+        assert_eq!(ok_pool.reserved(), 4_096 * size_of::<u64>());
+        let (workers, budget) = compute_radix_merge_budget(2, 4, true, &ok_pool);
+        assert_eq!(workers, 2);
+        assert_eq!(budget, (512 * 1024 - ok_pool.reserved()) / 4);
+        drop(admitted_floor);
+        assert_eq!(ok_pool.reserved(), 0);
+    }
+
+    /// Test memory pool wrapping [`GreedyMemoryPool`] while tracking bytes
+    /// specifically held by `"FusedDictGroupExec[radix_top_k_floor]"`.
+    #[derive(Debug)]
+    struct FloorTrackingMemoryPool {
+        /// Underlying finite greedy memory pool.
+        inner: GreedyMemoryPool,
+        /// Bytes currently reserved by the radix global Top-K floor consumer.
+        floor_reserved: AtomicUsize,
+    }
+
+    impl FloorTrackingMemoryPool {
+        /// Creates a new [`FloorTrackingMemoryPool`] with capacity `limit`.
+        fn new(limit: usize) -> Arc<Self> {
+            Arc::new(Self {
+                inner: GreedyMemoryPool::new(limit),
+                floor_reserved: AtomicUsize::new(0),
+            })
+        }
+
+        /// Returns the current byte reservation held by the radix Top-K floor.
+        fn floor_reserved(&self) -> usize {
+            self.floor_reserved.load(Ordering::Acquire)
+        }
+    }
+
+    impl std::fmt::Display for FloorTrackingMemoryPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FloorTrackingMemoryPool({})", self.inner)
+        }
+    }
+
+    impl MemoryPool for FloorTrackingMemoryPool {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn grow(
+            &self,
+            reservation: &datafusion::execution::memory_pool::MemoryReservation,
+            additional: usize,
+        ) {
+            self.inner.grow(reservation, additional);
+            if reservation.consumer().name() == "FusedDictGroupExec[radix_top_k_floor]" {
+                self.floor_reserved.fetch_add(additional, Ordering::AcqRel);
+            }
+        }
+
+        fn shrink(
+            &self,
+            reservation: &datafusion::execution::memory_pool::MemoryReservation,
+            shrink: usize,
+        ) {
+            self.inner.shrink(reservation, shrink);
+            if reservation.consumer().name() == "FusedDictGroupExec[radix_top_k_floor]" {
+                self.floor_reserved.fetch_sub(shrink, Ordering::AcqRel);
+            }
+        }
+
+        fn try_grow(
+            &self,
+            reservation: &datafusion::execution::memory_pool::MemoryReservation,
+            additional: usize,
+        ) -> DataFusionResult<()> {
+            self.inner.try_grow(reservation, additional)?;
+            if reservation.consumer().name() == "FusedDictGroupExec[radix_top_k_floor]" {
+                self.floor_reserved.fetch_add(additional, Ordering::AcqRel);
+            }
+            Ok(())
+        }
+
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+
+        fn memory_limit(&self) -> MemoryLimit {
+            self.inner.memory_limit()
+        }
+    }
+
+    /// Proves that dropping a pending [`merge_partials_parallel_radix`] parent
+    /// future while merge workers still hold `Arc<RadixMergeWorkerShared>`
+    /// keeps the global Top-K floor's reservation held until the workers drop
+    /// their `Arc`, after which both the floor reservation and total pool
+    /// reservation settle to `0`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn radix_top_k_floor_reservation_outlives_parent_cancellation_until_worker_drops() {
+        use std::future::Future as _;
+        use std::task::Poll;
+
+        let (spec, source_field) = make_count_star_spec();
+        let tracking_pool = FloorTrackingMemoryPool::new(16 << 20);
+        let pool: Arc<dyn MemoryPool> = Arc::clone(&tracking_pool) as Arc<dyn MemoryPool>;
+        let p0 = build_partial(0, 256, 1, &source_field, &pool);
+        let p1 = build_partial(64, 256, 2, &source_field, &pool);
+        let top_k = DictTopKSpec {
+            limit: 64,
+            count_agg_idx: 0,
+            key_tie_break: Some((false, false)),
+        };
+        let expected_floor_bytes = top_k.limit * size_of::<std::cmp::Reverse<u64>>();
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+
+        let mut parent_fut = Box::pin(merge_partials_parallel_radix(
+            vec![p0, p1],
+            RadixMergeCtx {
+                spec: &spec,
+                target_partitions: 2,
+                top_k: Some(top_k),
+                having_count_floor: None,
+                work_diag: None,
+                cancel: None,
+                pool: &pool,
+                merge_barrier: Some(Arc::clone(&barrier)),
+                merge_stats: None,
+            },
+        ));
+
+        // Poll parent once: scatters, initializes the global floor inside
+        // `RadixMergeWorkerShared`, spawns workers, and parks on JoinSet.
+        let first_poll =
+            futures_util::future::poll_fn(|cx| Poll::Ready(parent_fut.as_mut().poll(cx))).await;
+        assert!(
+            first_poll.is_pending(),
+            "parent radix merge future must remain pending while workers await barrier"
+        );
+        assert_eq!(
+            tracking_pool.floor_reserved(),
+            expected_floor_bytes,
+            "global Top-K floor reservation must be active once workers are spawned"
+        );
+        let pre_worker_reserved = tracking_pool.reserved();
+
+        // Let workers advance to `wait_worker_barrier` and admit `dest_res`.
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+            if tracking_pool.reserved() > pre_worker_reserved {
+                break;
+            }
+        }
+        assert!(
+            tracking_pool.reserved() > pre_worker_reserved,
+            "workers should be parked at barrier holding Arc<RadixMergeWorkerShared>"
+        );
+
+        // Cancel/drop the pending parent future while workers are still live on
+        // the current_thread executor holding `Arc<RadixMergeWorkerShared>`.
+        drop(parent_fut);
+        assert_eq!(
+            tracking_pool.floor_reserved(),
+            expected_floor_bytes,
+            "floor reservation must remain held after parent drop while workers hold Arc<RadixMergeWorkerShared>"
+        );
+
+        // Yield so aborted worker tasks drop their `Arc<RadixMergeWorkerShared>`.
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+            if tracking_pool.reserved() == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            tracking_pool.floor_reserved(),
+            0,
+            "floor reservation must release once workers drop Arc<RadixMergeWorkerShared>"
+        );
+        assert_eq!(
+            tracking_pool.reserved(),
+            0,
+            "all merge reservations must settle to 0 once workers drop"
+        );
+    }
 }

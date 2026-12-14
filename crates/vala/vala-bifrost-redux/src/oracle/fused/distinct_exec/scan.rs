@@ -782,6 +782,9 @@ struct WorkerScanCounts {
     segments_scanned: usize,
     /// Scheduled storage bytes scanned by this worker.
     bytes_read: usize,
+    /// Execution-local retained file scan opener enabling synchronous range
+    /// rebinding across consecutive compatible morsels.
+    range_opener: crate::oracle::vortex_scan::LiveScanRangeOpener,
 }
 
 /// Builds a reserved [`MorselScheduler`] and pre-draws one initial seed morsel
@@ -1180,7 +1183,14 @@ impl DistinctScanWorker {
             .map(|_| ColTileScratch::default())
             .collect();
         let mut tile_cols = TileColsScratch::with_capacity(self.spec.raw_schema.fields().len());
-        let mut ctx = self.vx_session.create_execution_ctx();
+        let (pco_scratch_res, worker_session) =
+            crate::oracle::vortex_engine::create_worker_execution_session(
+                &self.vx_session,
+                &self.pool,
+                &format!("FusedDistinctRidersExec::pco_scratch[{}]", self.worker_idx),
+            );
+        let mut ctx = worker_session.create_execution_ctx();
+        drop(worker_session);
         let mut counts = WorkerScanCounts::default();
 
         #[cfg(any(test, feature = "test-support"))]
@@ -1216,6 +1226,9 @@ impl DistinctScanWorker {
             probe.leave();
         }
 
+        counts.range_opener.release();
+        drop(ctx);
+        drop(pco_scratch_res);
         aggregator.unbind_dict_caches();
         drop(tile_cols);
         drop(col_scratches);
@@ -1352,7 +1365,7 @@ impl DistinctScanWorker {
         Ok(())
     }
 
-    /// Opens one file through [`VortexSource::open_scan_batches`] with
+    /// Opens one file through [`LiveScanRangeOpener::open_range`] with
     /// cancellation-aware polling and streams all batches through `driver`,
     /// returning the number of batches consumed.
     ///
@@ -1368,23 +1381,32 @@ impl DistinctScanWorker {
         driver: &mut DistinctBatchDriver<'_>,
         counts: &mut WorkerScanCounts,
     ) -> DataFusionResult<usize> {
-        counts.files_opened = counts.files_opened.saturating_add(1);
         counts.scans_built = counts.scans_built.saturating_add(1);
         counts.bytes_read = counts.bytes_read.saturating_add(file_scanned_bytes(&file));
         let actual_group_idx = self.partition_filter.unwrap_or(group_idx);
-        let open_fut = self.spec.vortex_source.open_scan_batches(
-            Arc::clone(&self.object_store),
-            &self.spec.file_scan_config,
-            actual_group_idx,
-            file,
-        )?;
-        let mut batch_stream = tokio::select! {
+        let open_res = tokio::select! {
             biased;
             () = self.cancel.cancelled() => {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                Err(DataFusionError::Execution("query cancelled".to_owned()))
             }
-            res = open_fut => res?,
+            res = counts.range_opener.open_range(
+                &self.spec.vortex_source,
+                &self.object_store,
+                &self.spec.file_scan_config,
+                actual_group_idx,
+                file,
+            ) => res,
         };
+        let (mut batch_stream, rebound) = match open_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                counts.range_opener.release();
+                return Err(err);
+            }
+        };
+        if !rebound {
+            counts.files_opened = counts.files_opened.saturating_add(1);
+        }
         #[cfg(any(test, feature = "test-support"))]
         if let Some(probe) = &self.probe {
             probe.scan_opens.fetch_add(1, AtomicOrdering::SeqCst);

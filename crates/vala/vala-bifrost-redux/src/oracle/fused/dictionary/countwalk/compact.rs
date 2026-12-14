@@ -13,8 +13,12 @@ use super::{
 };
 #[cfg(test)]
 use super::{DictHavingCountFloor, EmitBatchOpts, LengthMetric};
+use crate::oracle::memory::REGION_MIN;
 
 mod emit;
+mod extract;
+#[cfg(test)]
+mod reuse_tests;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -1284,20 +1288,71 @@ impl CompactGlobalCountFloor {
         limit: usize,
         reservation: &mut FusedReservation,
     ) -> DataFusionResult<Self> {
-        let bytes = limit
+        Self::try_new_reserved_with_cap(limit, limit, reservation)
+    }
+
+    /// Creates an optional shared global count floor for `limit` given an upper
+    /// bound `group_upper_bound` on distinct global groups.
+    ///
+    /// Returns `Ok(None)` without reserving or allocating when `limit == 0` or
+    /// `group_upper_bound <= limit`, because no group can ever be eliminated by
+    /// a Top-`K` count floor. Otherwise pre-admits a count heap bounded by
+    /// `limit.min(group_upper_bound)` on `reservation`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` rejects
+    /// the count heap backing bytes or allocation fails.
+    pub(crate) fn try_new_reserved_bounded(
+        limit: usize,
+        group_upper_bound: usize,
+        reservation: &mut FusedReservation,
+    ) -> DataFusionResult<Option<Self>> {
+        if limit == 0 || group_upper_bound <= limit {
+            return Ok(None);
+        }
+        let cap = limit.min(group_upper_bound);
+        Self::try_new_reserved_with_cap(limit, cap, reservation).map(Some)
+    }
+
+    /// Shared bounded allocator backing [`Self::try_new_reserved`] and
+    /// [`Self::try_new_reserved_bounded`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` rejects
+    /// the count heap backing bytes or allocation fails, reconciling
+    /// `reservation` back to `0` on failure.
+    fn try_new_reserved_with_cap(
+        limit: usize,
+        cap: usize,
+        reservation: &mut FusedReservation,
+    ) -> DataFusionResult<Self> {
+        let bytes = cap
             .checked_mul(size_of::<std::cmp::Reverse<u64>>())
             .ok_or_else(|| {
                 DataFusionError::ResourcesExhausted(format!(
-                    "compact global count floor heap byte overflow for limit={limit}"
+                    "compact global count floor heap byte overflow for cap={cap}"
                 ))
             })?;
         reservation.sync_exact(bytes)?;
         let mut buf: Vec<std::cmp::Reverse<u64>> = Vec::new();
-        buf.try_reserve_exact(limit).map_err(|e| {
-            DataFusionError::ResourcesExhausted(format!(
+        if let Err(e) = buf.try_reserve_exact(cap) {
+            let _ = reservation.sync_exact(0);
+            return Err(DataFusionError::ResourcesExhausted(format!(
                 "compact global count floor heap allocation failed: {e}"
-            ))
-        })?;
+            )));
+        }
+        let actual_bytes = buf
+            .capacity()
+            .saturating_mul(size_of::<std::cmp::Reverse<u64>>());
+        if actual_bytes != bytes
+            && let Err(err) = reservation.sync_exact(actual_bytes)
+        {
+            drop(buf);
+            let _ = reservation.sync_exact(0);
+            return Err(err);
+        }
         Ok(Self {
             floor: AtomicU64::new(0),
             top_counts: Mutex::new(BinaryHeap::from(buf)),
@@ -1340,18 +1395,15 @@ impl CompactGlobalCountFloor {
         }
     }
 
-    /// Records all exact distinct-key counts from one completed radix partition
-    /// and advances [`Self::floor`] when the global `K`-th count increases.
-    pub(crate) fn observe_candidates(&self, candidates: &[CompactTopKCandidate]) {
-        if self.limit == 0 || candidates.is_empty() {
-            return;
-        }
+    /// Records all distinct-key counts yielded by `counts` into this shared
+    /// global floor under a single lock acquisition and advances
+    /// [`Self::floor`] when the `limit`-th largest count increases.
+    fn observe_counts_iter(&self, counts: impl Iterator<Item = u64>) {
         let Ok(mut heap) = self.top_counts.lock() else {
             return;
         };
         let mut cur_floor = self.floor.load(AtomicOrdering::Relaxed);
-        for cand in candidates {
-            let c = cand.count;
+        for c in counts {
             if heap.len() < self.limit {
                 heap.push(std::cmp::Reverse(c));
                 if heap.len() == self.limit
@@ -1374,6 +1426,39 @@ impl CompactGlobalCountFloor {
         if cur_floor > 0 {
             self.floor.fetch_max(cur_floor, AtomicOrdering::Relaxed);
         }
+    }
+
+    /// Records all exact distinct-key counts from one completed radix partition
+    /// and advances [`Self::floor`] when the global `K`-th count increases.
+    pub(crate) fn observe_candidates(&self, candidates: &[CompactTopKCandidate]) {
+        if self.limit == 0 || candidates.is_empty() {
+            return;
+        }
+        self.observe_counts_iter(candidates.iter().map(|c| c.count));
+    }
+
+    /// Records all distinct-key counts from `acc`'s `count_agg_idx` count lane
+    /// into this shared global floor and advances [`Self::floor`] when the
+    /// global `K`-th count increases.
+    ///
+    /// Callers must pass only key-disjoint finalized partition accumulators
+    /// whose rows have already passed any applicable `HAVING` predicate so no
+    /// key is counted more than once.
+    pub(crate) fn observe_accumulator_counts(
+        &self,
+        acc: &DictGroupAccumulator,
+        count_agg_idx: usize,
+    ) {
+        if self.limit == 0 || acc.is_empty() {
+            return;
+        }
+        let Some(AggLaneSlot::Count(lane_idx)) = acc.agg_slots.get(count_agg_idx) else {
+            return;
+        };
+        let Some(counts) = acc.count_lanes.get(*lane_idx) else {
+            return;
+        };
+        self.observe_counts_iter(counts.iter().copied());
     }
 }
 
@@ -1903,6 +1988,15 @@ pub(crate) struct CompactHashBucketTableCounters {
 pub struct CompactHashBucketTable {
     /// Power-of-two slot array (`len == 0` until pre-sized or first insert).
     slots: Vec<CompactHashBucket>,
+    /// Compact list of live bucket slot indices populated during ingest while
+    /// `occupied <= touched_slots.capacity()`, enabling `O(occupied)` sparse
+    /// candidate extraction instead of scanning all `slots.len()` entries.
+    ///
+    /// Invariant: when `touched_slots.len() == occupied`, `touched_slots`
+    /// contains every live slot index of the current generation with no
+    /// duplicates; when `touched_slots.len() < occupied`, extraction scans
+    /// `slots` sequentially with branchless generation/threshold filtering.
+    touched_slots: Vec<u32>,
     /// Number of occupied slots (`slot.generation == self.current_gen`).
     occupied: usize,
     /// Maximum occupied count before the next insert would exceed the 70% load
@@ -1957,6 +2051,15 @@ pub struct CompactHashBucketTable {
     /// [`Self::extract_top_k_candidates_with_ctx`] call.
     #[cfg(test)]
     resolve_slot_scans: usize,
+    /// Diagnostic count of bucket slots inspected during the most recent
+    /// [`Self::extract_top_k_candidates_with_ctx`] call (`occupied` on sparse
+    /// touched-bucket passes vs `slots.len()` on dense table scans).
+    #[cfg(test)]
+    extract_slots_visited: usize,
+    /// Diagnostic count of sparse touched-bucket extraction passes executed by
+    /// the most recent [`Self::extract_top_k_candidates_with_ctx`] call.
+    #[cfg(test)]
+    sparse_extract_passes: usize,
     /// Diagnostic count of candidate extraction rounds executed by the most
     /// recent [`Self::extract_top_k_candidates_with_ctx`] call.
     #[cfg(test)]

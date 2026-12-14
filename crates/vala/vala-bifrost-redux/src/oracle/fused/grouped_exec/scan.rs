@@ -737,8 +737,11 @@ async fn run_compact_merge_worker(
         }
         tokio::task::yield_now().await;
     }
-    drop(table);
+    // Release `table_res` BEFORE dropping `table` so `CompactHashBucketTable::drop`
+    // parks its resident buffers into `oracle_region_depot()` without momentary
+    // double-charging against the active query memory pool.
     drop(table_res);
+    drop(table);
     Ok((local_candidates, local_candidates_res))
 }
 

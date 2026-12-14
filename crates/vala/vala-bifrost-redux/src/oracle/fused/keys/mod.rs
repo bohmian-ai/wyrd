@@ -14,15 +14,11 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryBuilder, BinaryViewArray, BinaryViewBuilder, BooleanArray,
-    BooleanBuilder, Date32Array, Date32Builder, Date64Array, Date64Builder, Float32Array,
-    Float32Builder, Float64Array, Float64Builder, Int8Array, Int8Builder, Int16Array, Int16Builder,
-    Int32Array, Int32Builder, Int64Array, Int64Builder, LargeBinaryArray, LargeBinaryBuilder,
-    LargeStringArray, LargeStringBuilder, StringArray, StringBuilder, StringViewArray,
-    StringViewBuilder, TimestampMicrosecondArray, TimestampMicrosecondBuilder,
-    TimestampMillisecondArray, TimestampMillisecondBuilder, TimestampNanosecondArray,
-    TimestampNanosecondBuilder, TimestampSecondArray, TimestampSecondBuilder, UInt8Array,
-    UInt8Builder, UInt16Array, UInt16Builder, UInt32Array, UInt32Builder, UInt64Array,
-    UInt64Builder,
+    BooleanBuilder, Date32Array, Date64Array, Float32Array, Float64Array, Int8Array, Int16Array,
+    Int32Array, Int64Array, LargeBinaryArray, LargeBinaryBuilder, LargeStringArray,
+    LargeStringBuilder, StringArray, StringBuilder, StringViewArray, StringViewBuilder,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::hash_utils::LocalByteHasher;
@@ -725,6 +721,153 @@ impl GroupKeyTable {
         }
     }
 
+    /// Downcasts `array` to concrete Arrow array type `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] if `array` is not of type `T`.
+    #[inline]
+    fn downcast_arrow_ref<'a, T: 'static>(
+        array: &'a dyn Array,
+        expected: &'static str,
+    ) -> DataFusionResult<&'a T> {
+        array
+            .as_any()
+            .downcast_ref::<T>()
+            .ok_or_else(|| DataFusionError::Internal(format!("expected {expected}")))
+    }
+
+    /// Interns a non-null variable-width UTF-8 or binary value at `row` of
+    /// `array`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] on Arrow downcast mismatch.
+    fn intern_arrow_varlen_value(
+        &mut self,
+        array: &dyn Array,
+        row: usize,
+        registry: &DictRegistry,
+    ) -> DataFusionResult<(usize, bool)> {
+        let bytes = match array.data_type() {
+            DataType::Utf8 => Self::downcast_arrow_ref::<StringArray>(array, "StringArray")?
+                .value(row)
+                .as_bytes(),
+            DataType::Utf8View => {
+                Self::downcast_arrow_ref::<StringViewArray>(array, "StringViewArray")?
+                    .value(row)
+                    .as_bytes()
+            }
+            DataType::LargeUtf8 => {
+                Self::downcast_arrow_ref::<LargeStringArray>(array, "LargeStringArray")?
+                    .value(row)
+                    .as_bytes()
+            }
+            DataType::Binary => {
+                Self::downcast_arrow_ref::<BinaryArray>(array, "BinaryArray")?.value(row)
+            }
+            DataType::BinaryView => {
+                Self::downcast_arrow_ref::<BinaryViewArray>(array, "BinaryViewArray")?.value(row)
+            }
+            DataType::LargeBinary => {
+                Self::downcast_arrow_ref::<LargeBinaryArray>(array, "LargeBinaryArray")?.value(row)
+            }
+            other => {
+                return Err(DataFusionError::NotImplemented(format!(
+                    "unsupported fused group key type: {other:?}"
+                )));
+            }
+        };
+        Ok(self.intern_bytes(bytes, registry))
+    }
+
+    /// Interns a non-null scalar (boolean, integer, float, date, or timestamp)
+    /// value at `row` of `array`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] on Arrow downcast mismatch or
+    /// [`DataFusionError::NotImplemented`] if `array.data_type()` is unsupported.
+    fn intern_arrow_scalar_value(
+        &mut self,
+        array: &dyn Array,
+        row: usize,
+        registry: &DictRegistry,
+    ) -> DataFusionResult<(usize, bool)> {
+        let key = match array.data_type() {
+            DataType::Boolean => GroupKey::Bool(
+                Self::downcast_arrow_ref::<BooleanArray>(array, "BooleanArray")?.value(row),
+            ),
+            DataType::Int8 => GroupKey::Int8(
+                Self::downcast_arrow_ref::<Int8Array>(array, "Int8Array")?.value(row),
+            ),
+            DataType::Int16 => GroupKey::Int16(
+                Self::downcast_arrow_ref::<Int16Array>(array, "Int16Array")?.value(row),
+            ),
+            DataType::Int32 => GroupKey::Int32(
+                Self::downcast_arrow_ref::<Int32Array>(array, "Int32Array")?.value(row),
+            ),
+            DataType::Int64 => GroupKey::Int64(
+                Self::downcast_arrow_ref::<Int64Array>(array, "Int64Array")?.value(row),
+            ),
+            DataType::UInt8 => GroupKey::UInt8(
+                Self::downcast_arrow_ref::<UInt8Array>(array, "UInt8Array")?.value(row),
+            ),
+            DataType::UInt16 => GroupKey::UInt16(
+                Self::downcast_arrow_ref::<UInt16Array>(array, "UInt16Array")?.value(row),
+            ),
+            DataType::UInt32 => GroupKey::UInt32(
+                Self::downcast_arrow_ref::<UInt32Array>(array, "UInt32Array")?.value(row),
+            ),
+            DataType::UInt64 => GroupKey::UInt64(
+                Self::downcast_arrow_ref::<UInt64Array>(array, "UInt64Array")?.value(row),
+            ),
+            DataType::Float32 => GroupKey::Float32(GroupKey::canonical_f32_bits(
+                Self::downcast_arrow_ref::<Float32Array>(array, "Float32Array")?.value(row),
+            )),
+            DataType::Float64 => GroupKey::Float64(GroupKey::canonical_f64_bits(
+                Self::downcast_arrow_ref::<Float64Array>(array, "Float64Array")?.value(row),
+            )),
+            DataType::Date32 => GroupKey::Int32(
+                Self::downcast_arrow_ref::<Date32Array>(array, "Date32Array")?.value(row),
+            ),
+            DataType::Date64 => GroupKey::Int64(
+                Self::downcast_arrow_ref::<Date64Array>(array, "Date64Array")?.value(row),
+            ),
+            DataType::Timestamp(TimeUnit::Second, _) => GroupKey::Int64(
+                Self::downcast_arrow_ref::<TimestampSecondArray>(array, "TimestampSecondArray")?
+                    .value(row),
+            ),
+            DataType::Timestamp(TimeUnit::Millisecond, _) => GroupKey::Int64(
+                Self::downcast_arrow_ref::<TimestampMillisecondArray>(
+                    array,
+                    "TimestampMillisecondArray",
+                )?
+                .value(row),
+            ),
+            DataType::Timestamp(TimeUnit::Microsecond, _) => GroupKey::Int64(
+                Self::downcast_arrow_ref::<TimestampMicrosecondArray>(
+                    array,
+                    "TimestampMicrosecondArray",
+                )?
+                .value(row),
+            ),
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => GroupKey::Int64(
+                Self::downcast_arrow_ref::<TimestampNanosecondArray>(
+                    array,
+                    "TimestampNanosecondArray",
+                )?
+                .value(row),
+            ),
+            other => {
+                return Err(DataFusionError::NotImplemented(format!(
+                    "unsupported fused group key type: {other:?}"
+                )));
+            }
+        };
+        Ok(self.intern_scalar(key, registry))
+    }
+
     /// Interns the value at `row` of Arrow `array`, returning `(group_id, is_new)`.
     ///
     /// # Errors
@@ -741,195 +884,13 @@ impl GroupKeyTable {
             return Ok(self.intern_null(registry));
         }
         match array.data_type() {
-            DataType::Utf8 => {
-                let arr = array
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .ok_or_else(|| DataFusionError::Internal("expected StringArray".to_owned()))?;
-                Ok(self.intern_bytes(arr.value(row).as_bytes(), registry))
-            }
-            DataType::Utf8View => {
-                let arr = array
-                    .as_any()
-                    .downcast_ref::<StringViewArray>()
-                    .ok_or_else(|| {
-                        DataFusionError::Internal("expected StringViewArray".to_owned())
-                    })?;
-                Ok(self.intern_bytes(arr.value(row).as_bytes(), registry))
-            }
-            DataType::LargeUtf8 => {
-                let arr = array
-                    .as_any()
-                    .downcast_ref::<LargeStringArray>()
-                    .ok_or_else(|| {
-                        DataFusionError::Internal("expected LargeStringArray".to_owned())
-                    })?;
-                Ok(self.intern_bytes(arr.value(row).as_bytes(), registry))
-            }
-            DataType::Binary => {
-                let arr = array
-                    .as_any()
-                    .downcast_ref::<BinaryArray>()
-                    .ok_or_else(|| DataFusionError::Internal("expected BinaryArray".to_owned()))?;
-                Ok(self.intern_bytes(arr.value(row), registry))
-            }
-            DataType::BinaryView => {
-                let arr = array
-                    .as_any()
-                    .downcast_ref::<BinaryViewArray>()
-                    .ok_or_else(|| {
-                        DataFusionError::Internal("expected BinaryViewArray".to_owned())
-                    })?;
-                Ok(self.intern_bytes(arr.value(row), registry))
-            }
-            DataType::LargeBinary => {
-                let arr = array
-                    .as_any()
-                    .downcast_ref::<LargeBinaryArray>()
-                    .ok_or_else(|| {
-                        DataFusionError::Internal("expected LargeBinaryArray".to_owned())
-                    })?;
-                Ok(self.intern_bytes(arr.value(row), registry))
-            }
-            DataType::Boolean => {
-                let arr = array
-                    .as_any()
-                    .downcast_ref::<BooleanArray>()
-                    .ok_or_else(|| DataFusionError::Internal("expected BooleanArray".to_owned()))?;
-                Ok(self.intern_scalar(GroupKey::Bool(arr.value(row)), registry))
-            }
-            DataType::Int8 => {
-                let arr = array
-                    .as_any()
-                    .downcast_ref::<Int8Array>()
-                    .ok_or_else(|| DataFusionError::Internal("expected Int8Array".to_owned()))?;
-                Ok(self.intern_scalar(GroupKey::Int8(arr.value(row)), registry))
-            }
-            DataType::Int16 => {
-                let arr = array
-                    .as_any()
-                    .downcast_ref::<Int16Array>()
-                    .ok_or_else(|| DataFusionError::Internal("expected Int16Array".to_owned()))?;
-                Ok(self.intern_scalar(GroupKey::Int16(arr.value(row)), registry))
-            }
-            DataType::Int32 => {
-                let arr = array
-                    .as_any()
-                    .downcast_ref::<Int32Array>()
-                    .ok_or_else(|| DataFusionError::Internal("expected Int32Array".to_owned()))?;
-                Ok(self.intern_scalar(GroupKey::Int32(arr.value(row)), registry))
-            }
-            DataType::Int64 => {
-                let arr = array
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .ok_or_else(|| DataFusionError::Internal("expected Int64Array".to_owned()))?;
-                Ok(self.intern_scalar(GroupKey::Int64(arr.value(row)), registry))
-            }
-            DataType::UInt8 => {
-                let arr = array
-                    .as_any()
-                    .downcast_ref::<UInt8Array>()
-                    .ok_or_else(|| DataFusionError::Internal("expected UInt8Array".to_owned()))?;
-                Ok(self.intern_scalar(GroupKey::UInt8(arr.value(row)), registry))
-            }
-            DataType::UInt16 => {
-                let arr = array
-                    .as_any()
-                    .downcast_ref::<UInt16Array>()
-                    .ok_or_else(|| DataFusionError::Internal("expected UInt16Array".to_owned()))?;
-                Ok(self.intern_scalar(GroupKey::UInt16(arr.value(row)), registry))
-            }
-            DataType::UInt32 => {
-                let arr = array
-                    .as_any()
-                    .downcast_ref::<UInt32Array>()
-                    .ok_or_else(|| DataFusionError::Internal("expected UInt32Array".to_owned()))?;
-                Ok(self.intern_scalar(GroupKey::UInt32(arr.value(row)), registry))
-            }
-            DataType::UInt64 => {
-                let arr = array
-                    .as_any()
-                    .downcast_ref::<UInt64Array>()
-                    .ok_or_else(|| DataFusionError::Internal("expected UInt64Array".to_owned()))?;
-                Ok(self.intern_scalar(GroupKey::UInt64(arr.value(row)), registry))
-            }
-            DataType::Float32 => {
-                let arr = array
-                    .as_any()
-                    .downcast_ref::<Float32Array>()
-                    .ok_or_else(|| DataFusionError::Internal("expected Float32Array".to_owned()))?;
-                Ok(self.intern_scalar(
-                    GroupKey::Float32(GroupKey::canonical_f32_bits(arr.value(row))),
-                    registry,
-                ))
-            }
-            DataType::Float64 => {
-                let arr = array
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .ok_or_else(|| DataFusionError::Internal("expected Float64Array".to_owned()))?;
-                Ok(self.intern_scalar(
-                    GroupKey::Float64(GroupKey::canonical_f64_bits(arr.value(row))),
-                    registry,
-                ))
-            }
-            DataType::Date32 => {
-                let arr = array
-                    .as_any()
-                    .downcast_ref::<Date32Array>()
-                    .ok_or_else(|| DataFusionError::Internal("expected Date32Array".to_owned()))?;
-                Ok(self.intern_scalar(GroupKey::Int32(arr.value(row)), registry))
-            }
-            DataType::Date64 => {
-                let arr = array
-                    .as_any()
-                    .downcast_ref::<Date64Array>()
-                    .ok_or_else(|| DataFusionError::Internal("expected Date64Array".to_owned()))?;
-                Ok(self.intern_scalar(GroupKey::Int64(arr.value(row)), registry))
-            }
-            DataType::Timestamp(unit, _) => {
-                let v = match unit {
-                    TimeUnit::Second => array
-                        .as_any()
-                        .downcast_ref::<TimestampSecondArray>()
-                        .ok_or_else(|| {
-                            DataFusionError::Internal("expected TimestampSecondArray".to_owned())
-                        })?
-                        .value(row),
-                    TimeUnit::Millisecond => array
-                        .as_any()
-                        .downcast_ref::<TimestampMillisecondArray>()
-                        .ok_or_else(|| {
-                            DataFusionError::Internal(
-                                "expected TimestampMillisecondArray".to_owned(),
-                            )
-                        })?
-                        .value(row),
-                    TimeUnit::Microsecond => array
-                        .as_any()
-                        .downcast_ref::<TimestampMicrosecondArray>()
-                        .ok_or_else(|| {
-                            DataFusionError::Internal(
-                                "expected TimestampMicrosecondArray".to_owned(),
-                            )
-                        })?
-                        .value(row),
-                    TimeUnit::Nanosecond => array
-                        .as_any()
-                        .downcast_ref::<TimestampNanosecondArray>()
-                        .ok_or_else(|| {
-                            DataFusionError::Internal(
-                                "expected TimestampNanosecondArray".to_owned(),
-                            )
-                        })?
-                        .value(row),
-                };
-                Ok(self.intern_scalar(GroupKey::Int64(v), registry))
-            }
-            other => Err(DataFusionError::NotImplemented(format!(
-                "unsupported fused group key type: {other:?}"
-            ))),
+            DataType::Utf8
+            | DataType::Utf8View
+            | DataType::LargeUtf8
+            | DataType::Binary
+            | DataType::BinaryView
+            | DataType::LargeBinary => self.intern_arrow_varlen_value(array, row, registry),
+            _ => self.intern_arrow_scalar_value(array, row, registry),
         }
     }
 
@@ -956,18 +917,63 @@ impl GroupKeyTable {
         )
     }
 
-    /// Emits an iterator of `(GroupKey, StringArena, DictRegistry)` triples as
-    /// one Arrow [`ArrayRef`] matching `data_type`.
+    /// Resolves a variable-width group key into `Option<&[u8]>` (`None` for
+    /// SQL `NULL`), returning an internal error on key-variant mismatch.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::Internal`] if a stored UTF-8 key is invalid
-    /// UTF-8 or does not match `data_type`, or
-    /// [`DataFusionError::NotImplemented`] for an unsupported type.
-    pub(crate) fn emit_arrow_column_from_pairs<'a, I>(
-        data_type: &DataType,
-        items: I,
-    ) -> DataFusionResult<ArrayRef>
+    /// Returns [`DataFusionError::Internal`] if `key` is not `Null`, `Str`, or
+    /// `DictStr`.
+    #[inline]
+    fn resolve_varlen_key_bytes<'a>(
+        key: &'a GroupKey,
+        arena: &'a StringArena,
+        registry: &'a DictRegistry,
+        inline_buf: &'a mut [u8; INLINE_STR_MAX],
+        type_name: &'static str,
+    ) -> DataFusionResult<Option<&'a [u8]>> {
+        match key {
+            GroupKey::Null => Ok(None),
+            GroupKey::Str(_) | GroupKey::DictStr(_) => Ok(Some(
+                key.str_bytes(arena, registry, inline_buf).unwrap_or(&[]),
+            )),
+            _ => Err(DataFusionError::Internal(format!(
+                "type mismatch emitting {type_name} group key"
+            ))),
+        }
+    }
+
+    /// Resolves a UTF-8 group key into `Option<&str>`, validating UTF-8.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] on key-variant mismatch or invalid
+    /// UTF-8.
+    #[inline]
+    fn resolve_utf8_key<'a>(
+        key: &'a GroupKey,
+        arena: &'a StringArena,
+        registry: &'a DictRegistry,
+        inline_buf: &'a mut [u8; INLINE_STR_MAX],
+        type_name: &'static str,
+    ) -> DataFusionResult<Option<&'a str>> {
+        let Some(bytes) =
+            Self::resolve_varlen_key_bytes(key, arena, registry, inline_buf, type_name)?
+        else {
+            return Ok(None);
+        };
+        let text = std::str::from_utf8(bytes)
+            .map_err(|e| DataFusionError::Internal(format!("invalid UTF-8 group key: {e}")))?;
+        Ok(Some(text))
+    }
+
+    /// Emits variable-width UTF-8 or binary keys as one Arrow [`ArrayRef`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] on key-variant mismatch or invalid
+    /// UTF-8, or [`DataFusionError::NotImplemented`] for unexpected types.
+    fn emit_varlen_arrow_column<'a, I>(data_type: &DataType, items: I) -> DataFusionResult<ArrayRef>
     where
         I: ExactSizeIterator<Item = (&'a GroupKey, &'a StringArena, &'a DictRegistry)>,
     {
@@ -977,132 +983,139 @@ impl GroupKeyTable {
             DataType::Utf8 => {
                 let mut builder = StringBuilder::with_capacity(len, len.saturating_mul(8));
                 for (key, arena, registry) in items {
-                    match key {
-                        GroupKey::Null => builder.append_null(),
-                        GroupKey::Str(_) | GroupKey::DictStr(_) => {
-                            let bytes = key
-                                .str_bytes(arena, registry, &mut inline_buf)
-                                .unwrap_or(&[]);
-                            let text = std::str::from_utf8(bytes).map_err(|e| {
-                                DataFusionError::Internal(format!("invalid UTF-8 group key: {e}"))
-                            })?;
-                            builder.append_value(text);
-                        }
-                        _ => {
-                            return Err(DataFusionError::Internal(
-                                "type mismatch emitting Utf8 group key".to_owned(),
-                            ));
-                        }
-                    }
+                    builder.append_option(Self::resolve_utf8_key(
+                        key,
+                        arena,
+                        registry,
+                        &mut inline_buf,
+                        "Utf8",
+                    )?);
                 }
                 Ok(Arc::new(builder.finish()))
             }
             DataType::Utf8View => {
                 let mut builder = StringViewBuilder::with_capacity(len);
                 for (key, arena, registry) in items {
-                    match key {
-                        GroupKey::Null => builder.append_null(),
-                        GroupKey::Str(_) | GroupKey::DictStr(_) => {
-                            let bytes = key
-                                .str_bytes(arena, registry, &mut inline_buf)
-                                .unwrap_or(&[]);
-                            let text = std::str::from_utf8(bytes).map_err(|e| {
-                                DataFusionError::Internal(format!("invalid UTF-8 group key: {e}"))
-                            })?;
-                            builder.append_value(text);
-                        }
-                        _ => {
-                            return Err(DataFusionError::Internal(
-                                "type mismatch emitting Utf8View group key".to_owned(),
-                            ));
-                        }
-                    }
+                    builder.append_option(Self::resolve_utf8_key(
+                        key,
+                        arena,
+                        registry,
+                        &mut inline_buf,
+                        "Utf8View",
+                    )?);
                 }
                 Ok(Arc::new(builder.finish()))
             }
             DataType::LargeUtf8 => {
                 let mut builder = LargeStringBuilder::with_capacity(len, len.saturating_mul(8));
                 for (key, arena, registry) in items {
-                    match key {
-                        GroupKey::Null => builder.append_null(),
-                        GroupKey::Str(_) | GroupKey::DictStr(_) => {
-                            let bytes = key
-                                .str_bytes(arena, registry, &mut inline_buf)
-                                .unwrap_or(&[]);
-                            let text = std::str::from_utf8(bytes).map_err(|e| {
-                                DataFusionError::Internal(format!("invalid UTF-8 group key: {e}"))
-                            })?;
-                            builder.append_value(text);
-                        }
-                        _ => {
-                            return Err(DataFusionError::Internal(
-                                "type mismatch emitting LargeUtf8 group key".to_owned(),
-                            ));
-                        }
-                    }
+                    builder.append_option(Self::resolve_utf8_key(
+                        key,
+                        arena,
+                        registry,
+                        &mut inline_buf,
+                        "LargeUtf8",
+                    )?);
                 }
                 Ok(Arc::new(builder.finish()))
             }
             DataType::Binary => {
                 let mut builder = BinaryBuilder::with_capacity(len, len.saturating_mul(8));
                 for (key, arena, registry) in items {
-                    match key {
-                        GroupKey::Null => builder.append_null(),
-                        GroupKey::Str(_) | GroupKey::DictStr(_) => {
-                            let bytes = key
-                                .str_bytes(arena, registry, &mut inline_buf)
-                                .unwrap_or(&[]);
-                            builder.append_value(bytes);
-                        }
-                        _ => {
-                            return Err(DataFusionError::Internal(
-                                "type mismatch emitting Binary group key".to_owned(),
-                            ));
-                        }
-                    }
+                    builder.append_option(Self::resolve_varlen_key_bytes(
+                        key,
+                        arena,
+                        registry,
+                        &mut inline_buf,
+                        "Binary",
+                    )?);
                 }
                 Ok(Arc::new(builder.finish()))
             }
             DataType::BinaryView => {
                 let mut builder = BinaryViewBuilder::with_capacity(len);
                 for (key, arena, registry) in items {
-                    match key {
-                        GroupKey::Null => builder.append_null(),
-                        GroupKey::Str(_) | GroupKey::DictStr(_) => {
-                            let bytes = key
-                                .str_bytes(arena, registry, &mut inline_buf)
-                                .unwrap_or(&[]);
-                            builder.append_value(bytes);
-                        }
-                        _ => {
-                            return Err(DataFusionError::Internal(
-                                "type mismatch emitting BinaryView group key".to_owned(),
-                            ));
-                        }
-                    }
+                    builder.append_option(Self::resolve_varlen_key_bytes(
+                        key,
+                        arena,
+                        registry,
+                        &mut inline_buf,
+                        "BinaryView",
+                    )?);
                 }
                 Ok(Arc::new(builder.finish()))
             }
             DataType::LargeBinary => {
                 let mut builder = LargeBinaryBuilder::with_capacity(len, len.saturating_mul(8));
                 for (key, arena, registry) in items {
-                    match key {
-                        GroupKey::Null => builder.append_null(),
-                        GroupKey::Str(_) | GroupKey::DictStr(_) => {
-                            let bytes = key
-                                .str_bytes(arena, registry, &mut inline_buf)
-                                .unwrap_or(&[]);
-                            builder.append_value(bytes);
-                        }
-                        _ => {
-                            return Err(DataFusionError::Internal(
-                                "type mismatch emitting LargeBinary group key".to_owned(),
-                            ));
-                        }
-                    }
+                    builder.append_option(Self::resolve_varlen_key_bytes(
+                        key,
+                        arena,
+                        registry,
+                        &mut inline_buf,
+                        "LargeBinary",
+                    )?);
                 }
                 Ok(Arc::new(builder.finish()))
             }
+            other => Err(DataFusionError::NotImplemented(format!(
+                "unsupported fused group key output type: {other:?}"
+            ))),
+        }
+    }
+
+    /// Emits a typed Arrow [`arrow::array::PrimitiveArray`] from `items`,
+    /// mapping each non-null [`GroupKey`] through `extract`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] if any non-null key fails
+    /// `extract`.
+    fn emit_primitive_key_array<'a, T, I>(
+        items: I,
+        type_name: &'static str,
+        extract: impl Fn(&GroupKey) -> Option<T::Native>,
+    ) -> DataFusionResult<arrow::array::PrimitiveArray<T>>
+    where
+        T: arrow::datatypes::ArrowPrimitiveType,
+        I: ExactSizeIterator<Item = (&'a GroupKey, &'a StringArena, &'a DictRegistry)>,
+    {
+        let mut builder = arrow::array::PrimitiveBuilder::<T>::with_capacity(items.len());
+        for (key, _, _) in items {
+            match key {
+                GroupKey::Null => builder.append_null(),
+                other => {
+                    let v = extract(other).ok_or_else(|| {
+                        DataFusionError::Internal(format!(
+                            "type mismatch emitting {type_name} group key"
+                        ))
+                    })?;
+                    builder.append_value(v);
+                }
+            }
+        }
+        Ok(builder.finish())
+    }
+
+    /// Emits boolean and integer group keys as one Arrow [`ArrayRef`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] on key-variant mismatch or
+    /// [`DataFusionError::NotImplemented`] for unexpected types.
+    fn emit_integer_arrow_column<'a, I>(
+        data_type: &DataType,
+        items: I,
+    ) -> DataFusionResult<ArrayRef>
+    where
+        I: ExactSizeIterator<Item = (&'a GroupKey, &'a StringArena, &'a DictRegistry)>,
+    {
+        use arrow::datatypes::{
+            Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type,
+            UInt64Type,
+        };
+        let len = items.len();
+        match data_type {
             DataType::Boolean => {
                 let mut builder = BooleanBuilder::with_capacity(len);
                 for (key, _, _) in items {
@@ -1118,254 +1131,196 @@ impl GroupKeyTable {
                 }
                 Ok(Arc::new(builder.finish()))
             }
-            DataType::Int8 => {
-                let mut builder = Int8Builder::with_capacity(len);
-                for (key, _, _) in items {
-                    match key {
-                        GroupKey::Null => builder.append_null(),
-                        GroupKey::Int8(v) => builder.append_value(*v),
-                        _ => {
-                            return Err(DataFusionError::Internal(
-                                "type mismatch emitting Int8 group key".to_owned(),
-                            ));
-                        }
-                    }
-                }
-                Ok(Arc::new(builder.finish()))
-            }
-            DataType::Int16 => {
-                let mut builder = Int16Builder::with_capacity(len);
-                for (key, _, _) in items {
-                    match key {
-                        GroupKey::Null => builder.append_null(),
-                        GroupKey::Int16(v) => builder.append_value(*v),
-                        _ => {
-                            return Err(DataFusionError::Internal(
-                                "type mismatch emitting Int16 group key".to_owned(),
-                            ));
-                        }
-                    }
-                }
-                Ok(Arc::new(builder.finish()))
-            }
-            DataType::Int32 => {
-                let mut builder = Int32Builder::with_capacity(len);
-                for (key, _, _) in items {
-                    match key {
-                        GroupKey::Null => builder.append_null(),
-                        GroupKey::Int32(v) => builder.append_value(*v),
-                        _ => {
-                            return Err(DataFusionError::Internal(
-                                "type mismatch emitting Int32 group key".to_owned(),
-                            ));
-                        }
-                    }
-                }
-                Ok(Arc::new(builder.finish()))
-            }
-            DataType::Int64 => {
-                let mut builder = Int64Builder::with_capacity(len);
-                for (key, _, _) in items {
-                    match key {
-                        GroupKey::Null => builder.append_null(),
-                        GroupKey::Int64(v) => builder.append_value(*v),
-                        _ => {
-                            return Err(DataFusionError::Internal(
-                                "type mismatch emitting Int64 group key".to_owned(),
-                            ));
-                        }
-                    }
-                }
-                Ok(Arc::new(builder.finish()))
-            }
-            DataType::UInt8 => {
-                let mut builder = UInt8Builder::with_capacity(len);
-                for (key, _, _) in items {
-                    match key {
-                        GroupKey::Null => builder.append_null(),
-                        GroupKey::UInt8(v) => builder.append_value(*v),
-                        _ => {
-                            return Err(DataFusionError::Internal(
-                                "type mismatch emitting UInt8 group key".to_owned(),
-                            ));
-                        }
-                    }
-                }
-                Ok(Arc::new(builder.finish()))
-            }
-            DataType::UInt16 => {
-                let mut builder = UInt16Builder::with_capacity(len);
-                for (key, _, _) in items {
-                    match key {
-                        GroupKey::Null => builder.append_null(),
-                        GroupKey::UInt16(v) => builder.append_value(*v),
-                        _ => {
-                            return Err(DataFusionError::Internal(
-                                "type mismatch emitting UInt16 group key".to_owned(),
-                            ));
-                        }
-                    }
-                }
-                Ok(Arc::new(builder.finish()))
-            }
-            DataType::UInt32 => {
-                let mut builder = UInt32Builder::with_capacity(len);
-                for (key, _, _) in items {
-                    match key {
-                        GroupKey::Null => builder.append_null(),
-                        GroupKey::UInt32(v) => builder.append_value(*v),
-                        _ => {
-                            return Err(DataFusionError::Internal(
-                                "type mismatch emitting UInt32 group key".to_owned(),
-                            ));
-                        }
-                    }
-                }
-                Ok(Arc::new(builder.finish()))
-            }
-            DataType::UInt64 => {
-                let mut builder = UInt64Builder::with_capacity(len);
-                for (key, _, _) in items {
-                    match key {
-                        GroupKey::Null => builder.append_null(),
-                        GroupKey::UInt64(v) => builder.append_value(*v),
-                        _ => {
-                            return Err(DataFusionError::Internal(
-                                "type mismatch emitting UInt64 group key".to_owned(),
-                            ));
-                        }
-                    }
-                }
-                Ok(Arc::new(builder.finish()))
-            }
-            DataType::Float32 => {
-                let mut builder = Float32Builder::with_capacity(len);
-                for (key, _, _) in items {
-                    match key {
-                        GroupKey::Null => builder.append_null(),
-                        GroupKey::Float32(bits) => builder.append_value(f32::from_bits(*bits)),
-                        _ => {
-                            return Err(DataFusionError::Internal(
-                                "type mismatch emitting Float32 group key".to_owned(),
-                            ));
-                        }
-                    }
-                }
-                Ok(Arc::new(builder.finish()))
-            }
-            DataType::Float64 => {
-                let mut builder = Float64Builder::with_capacity(len);
-                for (key, _, _) in items {
-                    match key {
-                        GroupKey::Null => builder.append_null(),
-                        GroupKey::Float64(bits) => builder.append_value(f64::from_bits(*bits)),
-                        _ => {
-                            return Err(DataFusionError::Internal(
-                                "type mismatch emitting Float64 group key".to_owned(),
-                            ));
-                        }
-                    }
-                }
-                Ok(Arc::new(builder.finish()))
-            }
-            DataType::Date32 => {
-                let mut builder = Date32Builder::with_capacity(len);
-                for (key, _, _) in items {
-                    match key {
-                        GroupKey::Null => builder.append_null(),
-                        GroupKey::Int32(v) => builder.append_value(*v),
-                        _ => {
-                            return Err(DataFusionError::Internal(
-                                "type mismatch emitting Date32 group key".to_owned(),
-                            ));
-                        }
-                    }
-                }
-                Ok(Arc::new(builder.finish()))
-            }
-            DataType::Date64 => {
-                let mut builder = Date64Builder::with_capacity(len);
-                for (key, _, _) in items {
-                    match key {
-                        GroupKey::Null => builder.append_null(),
-                        GroupKey::Int64(v) => builder.append_value(*v),
-                        _ => {
-                            return Err(DataFusionError::Internal(
-                                "type mismatch emitting Date64 group key".to_owned(),
-                            ));
-                        }
-                    }
-                }
-                Ok(Arc::new(builder.finish()))
-            }
-            DataType::Timestamp(unit, tz) => match unit {
-                TimeUnit::Second => {
-                    let mut builder = TimestampSecondBuilder::with_capacity(len);
-                    for (key, _, _) in items {
-                        match key {
-                            GroupKey::Null => builder.append_null(),
-                            GroupKey::Int64(v) => builder.append_value(*v),
-                            _ => {
-                                return Err(DataFusionError::Internal(
-                                    "type mismatch emitting TimestampSecond group key".to_owned(),
-                                ));
-                            }
-                        }
-                    }
-                    Ok(Arc::new(builder.finish().with_timezone_opt(tz.clone())))
-                }
-                TimeUnit::Millisecond => {
-                    let mut builder = TimestampMillisecondBuilder::with_capacity(len);
-                    for (key, _, _) in items {
-                        match key {
-                            GroupKey::Null => builder.append_null(),
-                            GroupKey::Int64(v) => builder.append_value(*v),
-                            _ => {
-                                return Err(DataFusionError::Internal(
-                                    "type mismatch emitting TimestampMillisecond group key"
-                                        .to_owned(),
-                                ));
-                            }
-                        }
-                    }
-                    Ok(Arc::new(builder.finish().with_timezone_opt(tz.clone())))
-                }
-                TimeUnit::Microsecond => {
-                    let mut builder = TimestampMicrosecondBuilder::with_capacity(len);
-                    for (key, _, _) in items {
-                        match key {
-                            GroupKey::Null => builder.append_null(),
-                            GroupKey::Int64(v) => builder.append_value(*v),
-                            _ => {
-                                return Err(DataFusionError::Internal(
-                                    "type mismatch emitting TimestampMicrosecond group key"
-                                        .to_owned(),
-                                ));
-                            }
-                        }
-                    }
-                    Ok(Arc::new(builder.finish().with_timezone_opt(tz.clone())))
-                }
-                TimeUnit::Nanosecond => {
-                    let mut builder = TimestampNanosecondBuilder::with_capacity(len);
-                    for (key, _, _) in items {
-                        match key {
-                            GroupKey::Null => builder.append_null(),
-                            GroupKey::Int64(v) => builder.append_value(*v),
-                            _ => {
-                                return Err(DataFusionError::Internal(
-                                    "type mismatch emitting TimestampNanosecond group key"
-                                        .to_owned(),
-                                ));
-                            }
-                        }
-                    }
-                    Ok(Arc::new(builder.finish().with_timezone_opt(tz.clone())))
-                }
-            },
+            DataType::Int8 => Ok(Arc::new(Self::emit_primitive_key_array::<Int8Type, _>(
+                items,
+                "Int8",
+                |k| match k {
+                    GroupKey::Int8(v) => Some(*v),
+                    _ => None,
+                },
+            )?)),
+            DataType::Int16 => Ok(Arc::new(Self::emit_primitive_key_array::<Int16Type, _>(
+                items,
+                "Int16",
+                |k| match k {
+                    GroupKey::Int16(v) => Some(*v),
+                    _ => None,
+                },
+            )?)),
+            DataType::Int32 => Ok(Arc::new(Self::emit_primitive_key_array::<Int32Type, _>(
+                items,
+                "Int32",
+                |k| match k {
+                    GroupKey::Int32(v) => Some(*v),
+                    _ => None,
+                },
+            )?)),
+            DataType::Int64 => Ok(Arc::new(Self::emit_primitive_key_array::<Int64Type, _>(
+                items,
+                "Int64",
+                |k| match k {
+                    GroupKey::Int64(v) => Some(*v),
+                    _ => None,
+                },
+            )?)),
+            DataType::UInt8 => Ok(Arc::new(Self::emit_primitive_key_array::<UInt8Type, _>(
+                items,
+                "UInt8",
+                |k| match k {
+                    GroupKey::UInt8(v) => Some(*v),
+                    _ => None,
+                },
+            )?)),
+            DataType::UInt16 => Ok(Arc::new(Self::emit_primitive_key_array::<UInt16Type, _>(
+                items,
+                "UInt16",
+                |k| match k {
+                    GroupKey::UInt16(v) => Some(*v),
+                    _ => None,
+                },
+            )?)),
+            DataType::UInt32 => Ok(Arc::new(Self::emit_primitive_key_array::<UInt32Type, _>(
+                items,
+                "UInt32",
+                |k| match k {
+                    GroupKey::UInt32(v) => Some(*v),
+                    _ => None,
+                },
+            )?)),
+            DataType::UInt64 => Ok(Arc::new(Self::emit_primitive_key_array::<UInt64Type, _>(
+                items,
+                "UInt64",
+                |k| match k {
+                    GroupKey::UInt64(v) => Some(*v),
+                    _ => None,
+                },
+            )?)),
             other => Err(DataFusionError::NotImplemented(format!(
                 "unsupported fused group key output type: {other:?}"
             ))),
+        }
+    }
+
+    /// Emits floating-point, date, and timestamp group keys as one Arrow
+    /// [`ArrayRef`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] on key-variant mismatch or
+    /// [`DataFusionError::NotImplemented`] for unsupported types.
+    fn emit_float_or_temporal_arrow_column<'a, I>(
+        data_type: &DataType,
+        items: I,
+    ) -> DataFusionResult<ArrayRef>
+    where
+        I: ExactSizeIterator<Item = (&'a GroupKey, &'a StringArena, &'a DictRegistry)>,
+    {
+        use arrow::datatypes::{
+            Date32Type, Date64Type, Float32Type, Float64Type, TimestampMicrosecondType,
+            TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
+        };
+        let as_i64 = |k: &GroupKey| match k {
+            GroupKey::Int64(v) => Some(*v),
+            _ => None,
+        };
+        match data_type {
+            DataType::Float32 => Ok(Arc::new(Self::emit_primitive_key_array::<Float32Type, _>(
+                items,
+                "Float32",
+                |k| match k {
+                    GroupKey::Float32(bits) => Some(f32::from_bits(*bits)),
+                    _ => None,
+                },
+            )?)),
+            DataType::Float64 => Ok(Arc::new(Self::emit_primitive_key_array::<Float64Type, _>(
+                items,
+                "Float64",
+                |k| match k {
+                    GroupKey::Float64(bits) => Some(f64::from_bits(*bits)),
+                    _ => None,
+                },
+            )?)),
+            DataType::Date32 => Ok(Arc::new(Self::emit_primitive_key_array::<Date32Type, _>(
+                items,
+                "Date32",
+                |k| match k {
+                    GroupKey::Int32(v) => Some(*v),
+                    _ => None,
+                },
+            )?)),
+            DataType::Date64 => Ok(Arc::new(Self::emit_primitive_key_array::<Date64Type, _>(
+                items, "Date64", as_i64,
+            )?)),
+            DataType::Timestamp(TimeUnit::Second, tz) => Ok(Arc::new(
+                Self::emit_primitive_key_array::<TimestampSecondType, _>(
+                    items,
+                    "TimestampSecond",
+                    as_i64,
+                )?
+                .with_timezone_opt(tz.clone()),
+            )),
+            DataType::Timestamp(TimeUnit::Millisecond, tz) => Ok(Arc::new(
+                Self::emit_primitive_key_array::<TimestampMillisecondType, _>(
+                    items,
+                    "TimestampMillisecond",
+                    as_i64,
+                )?
+                .with_timezone_opt(tz.clone()),
+            )),
+            DataType::Timestamp(TimeUnit::Microsecond, tz) => Ok(Arc::new(
+                Self::emit_primitive_key_array::<TimestampMicrosecondType, _>(
+                    items,
+                    "TimestampMicrosecond",
+                    as_i64,
+                )?
+                .with_timezone_opt(tz.clone()),
+            )),
+            DataType::Timestamp(TimeUnit::Nanosecond, tz) => Ok(Arc::new(
+                Self::emit_primitive_key_array::<TimestampNanosecondType, _>(
+                    items,
+                    "TimestampNanosecond",
+                    as_i64,
+                )?
+                .with_timezone_opt(tz.clone()),
+            )),
+            other => Err(DataFusionError::NotImplemented(format!(
+                "unsupported fused group key output type: {other:?}"
+            ))),
+        }
+    }
+
+    /// Emits an iterator of `(GroupKey, StringArena, DictRegistry)` triples as
+    /// one Arrow [`ArrayRef`] matching `data_type`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] if a stored UTF-8 key is invalid
+    /// UTF-8 or does not match `data_type`, or
+    /// [`DataFusionError::NotImplemented`] for an unsupported type.
+    pub(crate) fn emit_arrow_column_from_pairs<'a, I>(
+        data_type: &DataType,
+        items: I,
+    ) -> DataFusionResult<ArrayRef>
+    where
+        I: ExactSizeIterator<Item = (&'a GroupKey, &'a StringArena, &'a DictRegistry)>,
+    {
+        match data_type {
+            DataType::Utf8
+            | DataType::Utf8View
+            | DataType::LargeUtf8
+            | DataType::Binary
+            | DataType::BinaryView
+            | DataType::LargeBinary => Self::emit_varlen_arrow_column(data_type, items),
+            DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64 => Self::emit_integer_arrow_column(data_type, items),
+            _ => Self::emit_float_or_temporal_arrow_column(data_type, items),
         }
     }
 

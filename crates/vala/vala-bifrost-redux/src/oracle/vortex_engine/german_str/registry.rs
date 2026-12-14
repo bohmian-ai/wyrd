@@ -1,8 +1,8 @@
 //! Query-scoped borrowed dictionary registration and frozen merge ownership.
 
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex};
 
 use datafusion::common::hash_utils::LocalByteHasher;
@@ -17,6 +17,259 @@ use super::{
     MAX_FP128_DICT_SLOT,
 };
 use crate::storage::{CachedDecodedVarBinView, DecodedOnPairCache};
+
+/// Point-in-time snapshot of execution-scoped dictionary ownership lifecycle
+/// events captured inside a [`DictLifecycleScope`].
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DictLifecycleSnapshot {
+    /// Total part-scoped dictionary borrower bindings acquired.
+    pub part_borrower_acquisitions: u64,
+    /// Total part-scoped dictionary borrower bindings released.
+    pub part_borrower_releases: u64,
+    /// Total part-exit dictionary borrower releases (part switch or unbind).
+    pub part_exit_releases: u64,
+    /// Currently live part-scoped dictionary borrowers.
+    pub active_part_borrowers: usize,
+    /// Peak concurrent live part-scoped dictionary borrowers observed.
+    pub peak_active_part_borrowers: usize,
+    /// Total execution-owned dictionary handles registered across registries.
+    pub execution_dict_acquisitions: u64,
+    /// Total execution-owned dictionary handles destroyed.
+    pub execution_dict_destructions: u64,
+    /// Currently live execution-owned dictionary handles.
+    pub active_execution_dicts: usize,
+    /// Total aggregate render passes observed.
+    pub aggregate_renders: u64,
+    /// Aggregate renders observed while all part readers had released borrowers.
+    pub aggregate_renders_with_part_readers_released: u64,
+    /// Aggregate renders observed with valid execution-owned dictionaries.
+    pub aggregate_renders_with_valid_dicts: u64,
+    /// Total warm resident dictionary table hits served without reopening/rebuilding.
+    pub warm_resident_reuses: u64,
+    /// Total cold resident dictionary table insertions into the shared store.
+    pub resident_table_inserts: u64,
+    /// Pointer identity of the most recently observed resident dictionary table.
+    pub last_resident_table_id: usize,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+static DICT_LIFECYCLE_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "test-support"))]
+static DICT_LIFECYCLE_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[cfg(any(test, feature = "test-support"))]
+static DICT_PART_ACQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, feature = "test-support"))]
+static DICT_PART_REL: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, feature = "test-support"))]
+static DICT_PART_EXIT_REL: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, feature = "test-support"))]
+static DICT_PART_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(test, feature = "test-support"))]
+static DICT_PART_PEAK: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(test, feature = "test-support"))]
+static DICT_EXEC_ACQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, feature = "test-support"))]
+static DICT_EXEC_DESTROY: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, feature = "test-support"))]
+static DICT_EXEC_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(test, feature = "test-support"))]
+static DICT_AGG_RENDERS: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, feature = "test-support"))]
+static DICT_AGG_RENDERS_RELEASED: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, feature = "test-support"))]
+static DICT_AGG_RENDERS_VALID: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, feature = "test-support"))]
+static DICT_WARM_REUSES: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, feature = "test-support"))]
+static DICT_RESIDENT_INSERTS: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, feature = "test-support"))]
+static DICT_LAST_RESIDENT_ID: AtomicUsize = AtomicUsize::new(0);
+
+/// Scoped observer recording execution-local dictionary acquisition, borrower
+/// release at part exit, aggregate rendering with part readers released, final
+/// execution-owned destruction, and warm resident table reuse.
+///
+/// Serialized via an async mutex so concurrent tests never interleave counts.
+/// Disables recording automatically on drop.
+#[cfg(any(test, feature = "test-support"))]
+pub struct DictLifecycleScope {
+    /// Exclusive guard preventing overlapping lifecycle observation scopes.
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl DictLifecycleScope {
+    /// Acquires exclusive ownership of the dictionary lifecycle observer,
+    /// resets all counters to zero, and activates recording.
+    pub async fn enter() -> Self {
+        let lock = DICT_LIFECYCLE_MUTEX.lock().await;
+        DICT_PART_ACQ.store(0, AtomicOrdering::SeqCst);
+        DICT_PART_REL.store(0, AtomicOrdering::SeqCst);
+        DICT_PART_EXIT_REL.store(0, AtomicOrdering::SeqCst);
+        DICT_PART_ACTIVE.store(0, AtomicOrdering::SeqCst);
+        DICT_PART_PEAK.store(0, AtomicOrdering::SeqCst);
+        DICT_EXEC_ACQ.store(0, AtomicOrdering::SeqCst);
+        DICT_EXEC_DESTROY.store(0, AtomicOrdering::SeqCst);
+        DICT_EXEC_ACTIVE.store(0, AtomicOrdering::SeqCst);
+        DICT_AGG_RENDERS.store(0, AtomicOrdering::SeqCst);
+        DICT_AGG_RENDERS_RELEASED.store(0, AtomicOrdering::SeqCst);
+        DICT_AGG_RENDERS_VALID.store(0, AtomicOrdering::SeqCst);
+        DICT_WARM_REUSES.store(0, AtomicOrdering::SeqCst);
+        DICT_RESIDENT_INSERTS.store(0, AtomicOrdering::SeqCst);
+        DICT_LAST_RESIDENT_ID.store(0, AtomicOrdering::SeqCst);
+        DICT_LIFECYCLE_ACTIVE.store(true, AtomicOrdering::SeqCst);
+        Self { _lock: lock }
+    }
+
+    /// Resets cumulative event counters while preserving currently live active
+    /// borrower and execution-dictionary counts (for separating cold vs warm
+    /// passes within a single scope).
+    pub fn reset_counters(&self) {
+        let cur_part = DICT_PART_ACTIVE.load(AtomicOrdering::SeqCst);
+        DICT_PART_ACQ.store(0, AtomicOrdering::SeqCst);
+        DICT_PART_REL.store(0, AtomicOrdering::SeqCst);
+        DICT_PART_EXIT_REL.store(0, AtomicOrdering::SeqCst);
+        DICT_PART_PEAK.store(cur_part, AtomicOrdering::SeqCst);
+        DICT_EXEC_ACQ.store(0, AtomicOrdering::SeqCst);
+        DICT_EXEC_DESTROY.store(0, AtomicOrdering::SeqCst);
+        DICT_AGG_RENDERS.store(0, AtomicOrdering::SeqCst);
+        DICT_AGG_RENDERS_RELEASED.store(0, AtomicOrdering::SeqCst);
+        DICT_AGG_RENDERS_VALID.store(0, AtomicOrdering::SeqCst);
+        DICT_WARM_REUSES.store(0, AtomicOrdering::SeqCst);
+        DICT_RESIDENT_INSERTS.store(0, AtomicOrdering::SeqCst);
+    }
+
+    /// Captures a consistent point-in-time [`DictLifecycleSnapshot`].
+    #[must_use]
+    pub fn snapshot(&self) -> DictLifecycleSnapshot {
+        DictLifecycleSnapshot {
+            part_borrower_acquisitions: DICT_PART_ACQ.load(AtomicOrdering::SeqCst),
+            part_borrower_releases: DICT_PART_REL.load(AtomicOrdering::SeqCst),
+            part_exit_releases: DICT_PART_EXIT_REL.load(AtomicOrdering::SeqCst),
+            active_part_borrowers: DICT_PART_ACTIVE.load(AtomicOrdering::SeqCst),
+            peak_active_part_borrowers: DICT_PART_PEAK.load(AtomicOrdering::SeqCst),
+            execution_dict_acquisitions: DICT_EXEC_ACQ.load(AtomicOrdering::SeqCst),
+            execution_dict_destructions: DICT_EXEC_DESTROY.load(AtomicOrdering::SeqCst),
+            active_execution_dicts: DICT_EXEC_ACTIVE.load(AtomicOrdering::SeqCst),
+            aggregate_renders: DICT_AGG_RENDERS.load(AtomicOrdering::SeqCst),
+            aggregate_renders_with_part_readers_released: DICT_AGG_RENDERS_RELEASED
+                .load(AtomicOrdering::SeqCst),
+            aggregate_renders_with_valid_dicts: DICT_AGG_RENDERS_VALID.load(AtomicOrdering::SeqCst),
+            warm_resident_reuses: DICT_WARM_REUSES.load(AtomicOrdering::SeqCst),
+            resident_table_inserts: DICT_RESIDENT_INSERTS.load(AtomicOrdering::SeqCst),
+            last_resident_table_id: DICT_LAST_RESIDENT_ID.load(AtomicOrdering::SeqCst),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for DictLifecycleScope {
+    fn drop(&mut self) {
+        DICT_LIFECYCLE_ACTIVE.store(false, AtomicOrdering::SeqCst);
+    }
+}
+
+/// Records acquisition of a part-scoped dictionary borrower when a
+/// [`DictLifecycleScope`] is active; returns `true` if counted.
+#[cfg(any(test, feature = "test-support"))]
+#[inline]
+pub(crate) fn record_part_borrower_acquired() -> bool {
+    if !DICT_LIFECYCLE_ACTIVE.load(AtomicOrdering::Acquire) {
+        return false;
+    }
+    DICT_PART_ACQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let now = DICT_PART_ACTIVE.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+    DICT_PART_PEAK.fetch_max(now, AtomicOrdering::AcqRel);
+    true
+}
+
+/// Records release of a part-scoped dictionary borrower previously counted by
+/// [`record_part_borrower_acquired`].
+#[cfg(any(test, feature = "test-support"))]
+#[inline]
+pub(crate) fn record_part_borrower_released() {
+    let _ = DICT_PART_ACTIVE.try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |v| {
+        Some(v.saturating_sub(1))
+    });
+    if DICT_LIFECYCLE_ACTIVE.load(AtomicOrdering::Acquire) {
+        DICT_PART_REL.fetch_add(1, AtomicOrdering::Relaxed);
+        DICT_PART_EXIT_REL.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+}
+
+/// Records acquisition of an execution-owned dictionary handle when a
+/// [`DictLifecycleScope`] is active; returns `1` if counted, `0` otherwise.
+#[cfg(any(test, feature = "test-support"))]
+#[inline]
+pub(crate) fn record_execution_dict_acquired() -> usize {
+    if !DICT_LIFECYCLE_ACTIVE.load(AtomicOrdering::Acquire) {
+        return 0;
+    }
+    DICT_EXEC_ACQ.fetch_add(1, AtomicOrdering::Relaxed);
+    DICT_EXEC_ACTIVE.fetch_add(1, AtomicOrdering::AcqRel);
+    1
+}
+
+/// Records destruction of `count` execution-owned dictionary handles previously
+/// counted by [`record_execution_dict_acquired`].
+#[cfg(any(test, feature = "test-support"))]
+#[inline]
+pub(crate) fn record_execution_dict_destroyed(count: usize) {
+    if count == 0 {
+        return;
+    }
+    let _ = DICT_EXEC_ACTIVE.try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |v| {
+        Some(v.saturating_sub(count))
+    });
+    if DICT_LIFECYCLE_ACTIVE.load(AtomicOrdering::Acquire) {
+        DICT_EXEC_DESTROY.fetch_add(
+            u64::try_from(count).unwrap_or(u64::MAX),
+            AtomicOrdering::Relaxed,
+        );
+    }
+}
+
+/// Records an aggregate render boundary, checking live `active_part_borrowers`
+/// and whether execution-owned dictionaries remain valid during render.
+#[cfg(any(test, feature = "test-support"))]
+#[inline]
+pub(crate) fn record_aggregate_render(dicts_valid: bool) {
+    if !DICT_LIFECYCLE_ACTIVE.load(AtomicOrdering::Acquire) {
+        return;
+    }
+    DICT_AGG_RENDERS.fetch_add(1, AtomicOrdering::Relaxed);
+    if DICT_PART_ACTIVE.load(AtomicOrdering::Acquire) == 0 {
+        DICT_AGG_RENDERS_RELEASED.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+    if dicts_valid {
+        DICT_AGG_RENDERS_VALID.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+}
+
+/// Records a warm hit on a resident shared dictionary table identified by
+/// `table_id`.
+#[cfg(any(test, feature = "test-support"))]
+#[inline]
+pub(crate) fn record_warm_resident_reuse(table_id: usize) {
+    if !DICT_LIFECYCLE_ACTIVE.load(AtomicOrdering::Acquire) {
+        return;
+    }
+    DICT_WARM_REUSES.fetch_add(1, AtomicOrdering::Relaxed);
+    DICT_LAST_RESIDENT_ID.store(table_id, AtomicOrdering::Release);
+}
+
+/// Records insertion of a newly built resident shared dictionary table
+/// identified by `table_id`.
+#[cfg(any(test, feature = "test-support"))]
+#[inline]
+pub(crate) fn record_resident_table_insert(table_id: usize) {
+    if !DICT_LIFECYCLE_ACTIVE.load(AtomicOrdering::Acquire) {
+        return;
+    }
+    DICT_RESIDENT_INSERTS.fetch_add(1, AtomicOrdering::Relaxed);
+    DICT_LAST_RESIDENT_ID.store(table_id, AtomicOrdering::Release);
+}
 
 /// Compressed-dictionary consistency state tracked by [`SharedBorrowedDictRegistry`].
 enum CompressedDictMode {
@@ -177,6 +430,9 @@ struct BorrowedDictRegistryState {
     any_compressed: bool,
     /// Single shared reservation accounting for all borrowed dictionary memory.
     reservation: MemoryReservation,
+    /// Number of execution-owned dictionaries counted by [`DictLifecycleScope`].
+    #[cfg(any(test, feature = "test-support"))]
+    observed_dicts: usize,
     /// Optional RAII guard releasing session-level `hash_only_cols` and
     /// `hash_only_front_coded_keys` reservations when ingest completes.
     hash_only_guard: Option<crate::oracle::vortex_scan::HashOnlyColsGuard>,
@@ -224,6 +480,8 @@ impl SharedBorrowedDictRegistry {
                 },
                 any_compressed: false,
                 reservation,
+                #[cfg(any(test, feature = "test-support"))]
+                observed_dicts: 0,
                 hash_only_guard: None,
             }),
         }
@@ -430,6 +688,12 @@ impl SharedBorrowedDictRegistry {
             Some(source_values.clone()),
             BorrowedDict::Compressed(Arc::clone(comp)),
         ));
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            guard.observed_dicts = guard
+                .observed_dicts
+                .saturating_add(record_execution_dict_acquired());
+        }
         guard.slot_hashes.push(None);
         guard.slot_fp128.push(None);
         guard
@@ -780,6 +1044,12 @@ impl SharedBorrowedDictRegistry {
             Some(source_values.clone()),
             BorrowedDict::Decoded(Arc::clone(values)),
         ));
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            guard.observed_dicts = guard
+                .observed_dicts
+                .saturating_add(record_execution_dict_acquired());
+        }
         guard.slot_hashes.push(None);
         guard.slot_fp128.push(None);
         guard
@@ -789,6 +1059,94 @@ impl SharedBorrowedDictRegistry {
             u32::try_from(slot).expect("slot bounded by MAX_DICT_SLOT"),
             Arc::clone(values),
         ))
+    }
+
+    /// Reserves space for one additional slot across `dicts`, `slot_hashes`,
+    /// and `slot_fp128`, pre-admitting peak reallocation overlap and reconciling
+    /// the reservation with actual capacity growth.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool or
+    /// allocator refuses the growth.
+    fn reserve_slot_vectors_for_one(guard: &mut BorrowedDictRegistryState) -> DataFusionResult<()> {
+        let cap_bytes = |g: &BorrowedDictRegistryState| -> usize {
+            g.dicts
+                .capacity()
+                .saturating_mul(size_of::<(Option<VortexArrayRef>, BorrowedDict)>())
+                .saturating_add(
+                    g.slot_hashes
+                        .capacity()
+                        .saturating_mul(size_of::<Option<ChargedSlotHashes>>()),
+                )
+                .saturating_add(g.slot_fp128.capacity().saturating_mul(size_of::<
+                    Option<Arc<crate::storage::file_cache::FlatDictFp128Table>>,
+                >()))
+        };
+        let need_dicts_grow = guard.dicts.len() == guard.dicts.capacity();
+        let need_hashes_grow = guard.slot_hashes.len() == guard.slot_hashes.capacity();
+        let need_fp128_grow = guard.slot_fp128.len() == guard.slot_fp128.capacity();
+        let old_bytes = cap_bytes(guard);
+        let peak_growth = (if need_dicts_grow {
+            guard
+                .dicts
+                .len()
+                .saturating_add(1)
+                .saturating_mul(size_of::<(Option<VortexArrayRef>, BorrowedDict)>())
+        } else {
+            0
+        })
+        .saturating_add(if need_hashes_grow {
+            guard
+                .slot_hashes
+                .len()
+                .saturating_add(1)
+                .saturating_mul(size_of::<Option<ChargedSlotHashes>>())
+        } else {
+            0
+        })
+        .saturating_add(if need_fp128_grow {
+            guard
+                .slot_fp128
+                .len()
+                .saturating_add(1)
+                .saturating_mul(size_of::<
+                    Option<Arc<crate::storage::file_cache::FlatDictFp128Table>>,
+                >())
+        } else {
+            0
+        });
+        if peak_growth > 0 {
+            guard.reservation.try_grow(peak_growth)?;
+        }
+        let reserve_ok = (!need_dicts_grow || guard.dicts.try_reserve_exact(1).is_ok())
+            && (!need_hashes_grow || guard.slot_hashes.try_reserve_exact(1).is_ok())
+            && (!need_fp128_grow || guard.slot_fp128.try_reserve_exact(1).is_ok());
+        if !reserve_ok {
+            if peak_growth > 0 {
+                let actual_delta = cap_bytes(guard).saturating_sub(old_bytes);
+                let release = peak_growth.saturating_sub(actual_delta);
+                if release > 0 {
+                    guard
+                        .reservation
+                        .shrink(release.min(guard.reservation.size()));
+                }
+            }
+            return Err(DataFusionError::ResourcesExhausted(
+                "allocator refused growing SharedBorrowedDictRegistry slot vectors".to_owned(),
+            ));
+        }
+        if peak_growth > 0 {
+            let actual_delta = cap_bytes(guard).saturating_sub(old_bytes);
+            if peak_growth > actual_delta {
+                guard
+                    .reservation
+                    .shrink((peak_growth - actual_delta).min(guard.reservation.size()));
+            } else if actual_delta > peak_growth {
+                guard.reservation.try_grow(actual_delta - peak_growth)?;
+            }
+        }
+        Ok(())
     }
 
     /// Registers a governed `16 B/code` front-coded fingerprint dictionary
@@ -840,125 +1198,17 @@ impl SharedBorrowedDictRegistry {
                 "front-coded fingerprint dictionary entry count exceeds u32".to_owned(),
             ));
         }
-        let need_dicts_grow = guard.dicts.len() == guard.dicts.capacity();
-        let need_hashes_grow = guard.slot_hashes.len() == guard.slot_hashes.capacity();
-        let need_fp128_grow = guard.slot_fp128.len() == guard.slot_fp128.capacity();
-        let old_dicts_bytes = guard
-            .dicts
-            .capacity()
-            .saturating_mul(size_of::<(Option<VortexArrayRef>, BorrowedDict)>());
-        let old_hashes_bytes = guard
-            .slot_hashes
-            .capacity()
-            .saturating_mul(size_of::<Option<ChargedSlotHashes>>());
-        let old_fp128_bytes = guard.slot_fp128.capacity().saturating_mul(size_of::<
-            Option<Arc<crate::storage::file_cache::FlatDictFp128Table>>,
-        >());
-        let next_dicts_cap = if need_dicts_grow {
-            guard.dicts.len().saturating_add(1)
-        } else {
-            guard.dicts.capacity()
-        };
-        let next_hashes_cap = if need_hashes_grow {
-            guard.slot_hashes.len().saturating_add(1)
-        } else {
-            guard.slot_hashes.capacity()
-        };
-        let next_fp128_cap = if need_fp128_grow {
-            guard.slot_fp128.len().saturating_add(1)
-        } else {
-            guard.slot_fp128.capacity()
-        };
-        let next_dicts_bytes =
-            next_dicts_cap.saturating_mul(size_of::<(Option<VortexArrayRef>, BorrowedDict)>());
-        let next_hashes_bytes =
-            next_hashes_cap.saturating_mul(size_of::<Option<ChargedSlotHashes>>());
-        let next_fp128_bytes = next_fp128_cap.saturating_mul(size_of::<
-            Option<Arc<crate::storage::file_cache::FlatDictFp128Table>>,
-        >());
-        // Pre-admit full `old + next` reallocation overlap across all 3 internal
-        // vectors BEFORE calling fallible `try_reserve_exact(1)`.
-        let peak_growth = (if need_dicts_grow { next_dicts_bytes } else { 0 })
-            .saturating_add(if need_hashes_grow {
-                next_hashes_bytes
-            } else {
-                0
-            })
-            .saturating_add(if need_fp128_grow { next_fp128_bytes } else { 0 });
-        if peak_growth > 0 {
-            guard.reservation.try_grow(peak_growth)?;
-        }
-        let reserve_ok = (!need_dicts_grow || guard.dicts.try_reserve_exact(1).is_ok())
-            && (!need_hashes_grow || guard.slot_hashes.try_reserve_exact(1).is_ok())
-            && (!need_fp128_grow || guard.slot_fp128.try_reserve_exact(1).is_ok());
-        if !reserve_ok {
-            if peak_growth > 0 {
-                let actual_delta = guard
-                    .dicts
-                    .capacity()
-                    .saturating_mul(size_of::<(Option<VortexArrayRef>, BorrowedDict)>())
-                    .saturating_sub(old_dicts_bytes)
-                    .saturating_add(
-                        guard
-                            .slot_hashes
-                            .capacity()
-                            .saturating_mul(size_of::<Option<ChargedSlotHashes>>())
-                            .saturating_sub(old_hashes_bytes),
-                    )
-                    .saturating_add(
-                        guard
-                            .slot_fp128
-                            .capacity()
-                            .saturating_mul(size_of::<
-                                Option<Arc<crate::storage::file_cache::FlatDictFp128Table>>,
-                            >())
-                            .saturating_sub(old_fp128_bytes),
-                    );
-                let release = peak_growth.saturating_sub(actual_delta);
-                if release > 0 {
-                    guard
-                        .reservation
-                        .shrink(release.min(guard.reservation.size()));
-                }
-            }
-            return Err(DataFusionError::ResourcesExhausted(
-                "allocator refused growing SharedBorrowedDictRegistry slot vectors".to_owned(),
-            ));
-        }
-        if peak_growth > 0 {
-            let actual_delta = guard
-                .dicts
-                .capacity()
-                .saturating_mul(size_of::<(Option<VortexArrayRef>, BorrowedDict)>())
-                .saturating_sub(old_dicts_bytes)
-                .saturating_add(
-                    guard
-                        .slot_hashes
-                        .capacity()
-                        .saturating_mul(size_of::<Option<ChargedSlotHashes>>())
-                        .saturating_sub(old_hashes_bytes),
-                )
-                .saturating_add(
-                    guard
-                        .slot_fp128
-                        .capacity()
-                        .saturating_mul(size_of::<
-                            Option<Arc<crate::storage::file_cache::FlatDictFp128Table>>,
-                        >())
-                        .saturating_sub(old_fp128_bytes),
-                );
-            if peak_growth > actual_delta {
-                guard
-                    .reservation
-                    .shrink((peak_growth - actual_delta).min(guard.reservation.size()));
-            } else if actual_delta > peak_growth {
-                guard.reservation.try_grow(actual_delta - peak_growth)?;
-            }
-        }
+        Self::reserve_slot_vectors_for_one(&mut guard)?;
         guard.dicts.push((
             Some(source_values.clone()),
             BorrowedDict::FrontCodedFingerprints(entry),
         ));
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            guard.observed_dicts = guard
+                .observed_dicts
+                .saturating_add(record_execution_dict_acquired());
+        }
         guard.slot_hashes.push(None);
         guard.slot_fp128.push(None);
         Ok(u32::try_from(slot).expect("slot bounded by MAX_FP128_DICT_SLOT"))
@@ -1016,6 +1266,12 @@ impl SharedBorrowedDictRegistry {
         let slot_u32 = u32::try_from(slot).expect("slot bounded by MAX_DICT_SLOT");
         let handle = DictHandle::new(slot_u32, 0);
         guard.dicts.push((None, BorrowedDict::Decoded(cached)));
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            guard.observed_dicts = guard
+                .observed_dicts
+                .saturating_add(record_execution_dict_acquired());
+        }
         guard.slot_hashes.push(None);
         guard.slot_fp128.push(None);
         guard
@@ -1070,6 +1326,12 @@ impl SharedBorrowedDictRegistry {
             guard.reservation.try_grow(values.retained_bytes())?;
         }
         guard.dicts.push((None, BorrowedDict::Decoded(values)));
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            guard.observed_dicts = guard
+                .observed_dicts
+                .saturating_add(record_execution_dict_acquired());
+        }
         guard.slot_hashes.push(None);
         guard.slot_fp128.push(None);
         Ok(u32::try_from(slot).expect("slot bounded by MAX_DICT_SLOT"))
@@ -1168,6 +1430,62 @@ impl SharedBorrowedDictRegistry {
         self.fp128_build_count.load(AtomicOrdering::Relaxed)
     }
 
+    /// Computes a query-pool-charged [`FlatDictFp128Table`] for a decoded
+    /// dictionary without a cached retained table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving or
+    /// allocating the fingerprint table fails, or [`DataFusionError::Execution`]
+    /// on overflow or cancellation.
+    fn build_decoded_fp128_table(
+        &self,
+        values: &CachedDecodedVarBinView,
+    ) -> DataFusionResult<Arc<crate::storage::file_cache::FlatDictFp128Table>> {
+        if let Some(retained) = values.retained_flat_dict() {
+            let table = retained.entry_fp128(&self.pool, self.cancellation.as_ref())?;
+            #[cfg(test)]
+            self.fp128_build_count.fetch_add(1, AtomicOrdering::Relaxed);
+            return Ok(table);
+        }
+        let len = values.len();
+        let fp_bytes = len
+            .checked_mul(size_of::<[u64; 2]>())
+            .and_then(|b| b.checked_add(size_of::<Vec<[u64; 2]>>()))
+            .ok_or_else(|| {
+                DataFusionError::Execution("dictionary fp128 buffer size overflow".to_owned())
+            })?;
+        let fp_res =
+            MemoryConsumer::new("VortexAggregateExec[dict_entry_fp128]").register(&self.pool);
+        fp_res.try_grow(fp_bytes)?;
+        let mut buf: Vec<[u64; 2]> = Vec::new();
+        buf.try_reserve_exact(len).map_err(|_| {
+            DataFusionError::ResourcesExhausted(
+                "failed to allocate dictionary fp128 buffer".to_owned(),
+            )
+        })?;
+        #[cfg(test)]
+        self.fp128_build_count.fetch_add(1, AtomicOrdering::Relaxed);
+        for idx in 0..len {
+            if idx.trailing_zeros() >= 12
+                && self
+                    .cancellation
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(DataFusionError::Execution(
+                    "dictionary fp128 computation cancelled".to_owned(),
+                ));
+            }
+            buf.push(crate::oracle::vortex_scan::fp128_bytes(
+                values.bytes_at(idx),
+            ));
+        }
+        Ok(Arc::new(
+            crate::storage::file_cache::FlatDictFp128Table::from_query_pool(buf, fp_bytes, fp_res),
+        ))
+    }
+
     /// Returns the memory-governed per-entry keyed 128-bit fingerprint table
     /// (`Arc<FlatDictFp128Table>`, `[lo, hi]` per code) for decoded dictionary
     /// `slot`.
@@ -1258,53 +1576,7 @@ impl SharedBorrowedDictRegistry {
                         slot,
                         gate,
                     };
-                    let fps = if let Some(retained) = values.retained_flat_dict() {
-                        let table = retained.entry_fp128(&self.pool, self.cancellation.as_ref())?;
-                        #[cfg(test)]
-                        self.fp128_build_count.fetch_add(1, AtomicOrdering::Relaxed);
-                        table
-                    } else {
-                        let len = values.len();
-                        let fp_bytes = len
-                            .checked_mul(size_of::<[u64; 2]>())
-                            .and_then(|b| b.checked_add(size_of::<Vec<[u64; 2]>>()))
-                            .ok_or_else(|| {
-                                DataFusionError::Execution(
-                                    "dictionary fp128 buffer size overflow".to_owned(),
-                                )
-                            })?;
-                        let fp_res = MemoryConsumer::new("VortexAggregateExec[dict_entry_fp128]")
-                            .register(&self.pool);
-                        fp_res.try_grow(fp_bytes)?;
-                        let mut buf: Vec<[u64; 2]> = Vec::new();
-                        buf.try_reserve_exact(len).map_err(|_| {
-                            DataFusionError::ResourcesExhausted(
-                                "failed to allocate dictionary fp128 buffer".to_owned(),
-                            )
-                        })?;
-                        #[cfg(test)]
-                        self.fp128_build_count.fetch_add(1, AtomicOrdering::Relaxed);
-                        for idx in 0..len {
-                            if idx.trailing_zeros() >= 12
-                                && self
-                                    .cancellation
-                                    .as_ref()
-                                    .is_some_and(CancellationToken::is_cancelled)
-                            {
-                                return Err(DataFusionError::Execution(
-                                    "dictionary fp128 computation cancelled".to_owned(),
-                                ));
-                            }
-                            buf.push(crate::oracle::vortex_scan::fp128_bytes(
-                                values.bytes_at(idx),
-                            ));
-                        }
-                        Arc::new(
-                            crate::storage::file_cache::FlatDictFp128Table::from_query_pool(
-                                buf, fp_bytes, fp_res,
-                            ),
-                        )
-                    };
+                    let fps = self.build_decoded_fp128_table(values)?;
                     let mut guard = self.inner.lock().map_err(|_| {
                         DataFusionError::Execution(
                             "SharedBorrowedDictRegistry lock poisoned".to_owned(),
@@ -1341,27 +1613,47 @@ impl SharedBorrowedDictRegistry {
     ///
     /// Returns [`DataFusionError::Execution`] if the internal mutex is poisoned.
     pub(crate) fn freeze(self) -> DataFusionResult<Arc<SharedBorrowedDicts>> {
-        let state = self.inner.into_inner().map_err(|_| {
+        let mut state = self.inner.into_inner().map_err(|_| {
             DataFusionError::Execution("SharedBorrowedDictRegistry lock poisoned".to_owned())
         })?;
         let mixed_compressed =
             state.any_compressed && matches!(state.mode, CompressedDictMode::Mixed);
-        let dicts = state.dicts.into_iter().map(|(_, v)| v).collect();
+        #[cfg(any(test, feature = "test-support"))]
+        let observed_dicts = std::mem::take(&mut state.observed_dicts);
+        let dicts = std::mem::take(&mut state.dicts)
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect();
+        let slot_hashes = std::mem::take(&mut state.slot_hashes);
+        let slot_fp128 = std::mem::take(&mut state.slot_fp128);
+        let reservation = std::mem::replace(
+            &mut state.reservation,
+            MemoryConsumer::new("VortexAggregateExec[shared_dicts_empty]").register(&self.pool),
+        );
         Ok(Arc::new(SharedBorrowedDicts {
             dicts,
             mixed_compressed,
             #[cfg(test)]
             any_compressed: state.any_compressed,
-            _slot_hashes: state.slot_hashes,
-            _slot_fp128: state.slot_fp128,
-            _reservation: state.reservation,
+            #[cfg(any(test, feature = "test-support"))]
+            observed_dicts,
+            _slot_hashes: slot_hashes,
+            _slot_fp128: slot_fp128,
+            _reservation: reservation,
         }))
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for BorrowedDictRegistryState {
+    fn drop(&mut self) {
+        record_execution_dict_destroyed(self.observed_dicts);
     }
 }
 
 /// Lock-free Phase 2 holder of all zero-copy borrowed string dictionaries,
 /// backed by a single [`MemoryReservation`].
-pub(crate) struct SharedBorrowedDicts {
+pub struct SharedBorrowedDicts {
     /// Frozen borrowed dictionaries indexed by `dict_slot`.
     dicts: Vec<BorrowedDict>,
     /// `true` when ingest mixed compressed `OnPair` dictionaries with another
@@ -1370,6 +1662,9 @@ pub(crate) struct SharedBorrowedDicts {
     /// `true` when at least one compressed `OnPair` dictionary was registered.
     #[cfg(test)]
     any_compressed: bool,
+    /// Number of execution-owned dictionaries counted by [`DictLifecycleScope`].
+    #[cfg(any(test, feature = "test-support"))]
+    observed_dicts: usize,
     /// Retained charged hash buffers for uncached dictionaries, released when
     /// the last consumer drops [`SharedBorrowedDicts`].
     _slot_hashes: Vec<Option<ChargedSlotHashes>>,
@@ -1378,6 +1673,13 @@ pub(crate) struct SharedBorrowedDicts {
     _slot_fp128: Vec<Option<Arc<crate::storage::file_cache::FlatDictFp128Table>>>,
     /// Retained memory reservation released when `SharedBorrowedDicts` drops.
     _reservation: MemoryReservation,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for SharedBorrowedDicts {
+    fn drop(&mut self) {
+        record_execution_dict_destroyed(self.observed_dicts);
+    }
 }
 
 impl SharedBorrowedDicts {
@@ -1403,9 +1705,25 @@ impl SharedBorrowedDicts {
     }
 
     /// Returns the number of registered shared dictionaries.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[inline]
-    pub(crate) fn len(&self) -> usize {
+    #[must_use]
+    pub fn len(&self) -> usize {
         self.dicts.len()
+    }
+
+    /// Returns `true` when zero shared dictionaries are registered.
+    #[cfg(any(test, feature = "test-support"))]
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.dicts.is_empty()
+    }
+
+    /// Returns pointer identities of every registered shared dictionary table.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn dict_identities(&self) -> Vec<usize> {
+        self.dicts.iter().map(BorrowedDict::identity_addr).collect()
     }
 }

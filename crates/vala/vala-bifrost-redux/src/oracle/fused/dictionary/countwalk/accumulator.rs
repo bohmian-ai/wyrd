@@ -468,6 +468,48 @@ impl DictGroupAccumulator {
     ///
     /// Polls `cancel` cooperatively every 4,096 selected entries.
     ///
+    /// Returns `(num_count, num_ext, num_len_sum, num_len_minmax)` lane counts
+    /// for `aggs`.
+    #[cfg(test)]
+    fn count_agg_lanes(aggs: &[DictGroupAggKind]) -> (usize, usize, usize, usize) {
+        let (mut num_count, mut num_ext, mut num_len_sum, mut num_len_minmax) = (0, 0, 0, 0);
+        for kind in aggs {
+            match kind {
+                DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol => num_count += 1,
+                DictGroupAggKind::MinSameCol { .. } | DictGroupAggKind::MaxSameCol { .. } => {
+                    num_ext += 1;
+                }
+                DictGroupAggKind::AvgLengthSameCol { .. }
+                | DictGroupAggKind::SumLengthSameCol { .. } => num_len_sum += 1,
+                DictGroupAggKind::MinLengthSameCol { .. }
+                | DictGroupAggKind::MaxLengthSameCol { .. } => num_len_minmax += 1,
+            }
+        }
+        (num_count, num_ext, num_len_sum, num_len_minmax)
+    }
+
+    /// Estimates merged dictionary registry overhead across `sources`.
+    #[cfg(test)]
+    fn estimate_merged_registry_bytes(sources: &[Self]) -> usize {
+        let total_dicts: usize = sources.iter().map(|s| s.registry.dicts().len()).sum();
+        if total_dicts == 0 {
+            return 0;
+        }
+        let total_varbinview_bytes: usize =
+            sources.iter().map(|s| s.registry.varbinview_bytes()).sum();
+        DictRegistry::estimate_bytes(total_dicts)
+            .saturating_add(total_varbinview_bytes)
+            .saturating_add(total_dicts.saturating_mul(size_of::<Option<u32>>()))
+            .saturating_add(
+                sources
+                    .len()
+                    .saturating_mul(size_of::<Option<Vec<Option<u32>>>>()),
+            )
+    }
+
+    /// Estimates memory required for a fresh radix destination over `selected`,
+    /// polling `cancel` periodically.
+    ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
@@ -482,22 +524,7 @@ impl DictGroupAccumulator {
         if n == 0 {
             return Ok((0, 0));
         }
-        let mut num_count = 0_usize;
-        let mut num_ext = 0_usize;
-        let mut num_len_sum = 0_usize;
-        let mut num_len_minmax = 0_usize;
-        for kind in aggs {
-            match kind {
-                DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol => num_count += 1,
-                DictGroupAggKind::MinSameCol { .. } | DictGroupAggKind::MaxSameCol { .. } => {
-                    num_ext += 1;
-                }
-                DictGroupAggKind::AvgLengthSameCol { .. }
-                | DictGroupAggKind::SumLengthSameCol { .. } => num_len_sum += 1,
-                DictGroupAggKind::MinLengthSameCol { .. }
-                | DictGroupAggKind::MaxLengthSameCol { .. } => num_len_minmax += 1,
-            }
-        }
+        let (num_count, num_ext, num_len_sum, num_len_minmax) = Self::count_agg_lanes(aggs);
         let has_extremum = num_ext > 0;
         let is_derived_fp = sources.iter().any(|s| s.derived_fp_keys.is_some());
         let table_meta = if is_derived_fp {
@@ -567,74 +594,103 @@ impl DictGroupAccumulator {
                     .saturating_mul(size_of::<u64>()),
             )
             .saturating_add(owned_ext_bytes);
-        let total_dicts: usize = sources.iter().map(|s| s.registry.dicts().len()).sum();
-        let total_varbinview_bytes: usize =
-            sources.iter().map(|s| s.registry.varbinview_bytes()).sum();
-        let registry_bytes = if total_dicts > 0 {
-            DictRegistry::estimate_bytes(total_dicts)
-                .saturating_add(total_varbinview_bytes)
-                .saturating_add(total_dicts.saturating_mul(size_of::<Option<u32>>()))
-                .saturating_add(
-                    sources
-                        .len()
-                        .saturating_mul(size_of::<Option<Vec<Option<u32>>>>()),
-                )
-        } else {
-            0
-        };
+        let registry_bytes = Self::estimate_merged_registry_bytes(sources);
         let total = table_meta
             .saturating_add(arena_bytes)
             .saturating_add(lane_bytes)
             .saturating_add(registry_bytes);
         Ok((total, exact_payload_bytes))
     }
+}
 
-    /// Computes an exact component-wise upper bound on total heap bytes
-    /// required when reusing this currently empty accumulator for `selected`,
-    /// taking `max(retained_component_bytes, needed_component_bytes)` per
-    /// component (`table`, `keys`, `hashes`, `count_lanes`, `extremum_lanes`,
-    /// `arena`, `registry`) plus the worker's reusable remap scratch.
-    ///
-    /// Sizes dictionary registry growth from only the participating
-    /// `(src_idx, dict_slot)` dictionaries referenced by `selected` rather than
-    /// summing all source dictionaries.
-    ///
-    /// Prevents under-admission when a prior leaf retained large key/lane
-    /// capacities and the next leaf requires fresh arena or registry growth.
+/// Aggregated key-payload and dictionary-participation metrics collected while
+/// scanning selected `(src_idx, grp_idx)` pairs for reused-destination sizing.
+#[derive(Default)]
+struct ReusedDestScanStats {
+    /// Total bytes of regular (`<= STRING_ARENA_SLAB_BYTES`) out-of-line keys.
+    regular_payload_bytes: usize,
+    /// Number of regular out-of-line keys.
+    regular_count: usize,
+    /// Longest regular out-of-line key byte length.
+    max_regular_len: usize,
+    /// Total bytes of oversized (`> STRING_ARENA_SLAB_BYTES`) out-of-line keys.
+    oversized_bytes: usize,
+    /// Number of oversized out-of-line keys.
+    oversized_count: usize,
+    /// Total heap bytes owned by fallback extremum values.
+    owned_ext_bytes: usize,
+    /// Number of distinct participating source dictionaries.
+    participating_dicts: usize,
+    /// Heap bytes owned by participating source dictionaries.
+    participating_varbinview_bytes: usize,
+}
+
+impl ReusedDestScanStats {
+    /// Records one non-zero key payload length into regular vs oversized
+    /// bucket totals.
+    #[inline]
+    fn record_key_bytes(&mut self, key_bytes: usize) {
+        if key_bytes == 0 {
+            return;
+        }
+        if key_bytes > STRING_ARENA_SLAB_BYTES {
+            self.oversized_bytes = self.oversized_bytes.saturating_add(key_bytes);
+            self.oversized_count = self.oversized_count.saturating_add(1);
+        } else {
+            self.regular_payload_bytes = self.regular_payload_bytes.saturating_add(key_bytes);
+            self.regular_count = self.regular_count.saturating_add(1);
+            self.max_regular_len = self.max_regular_len.max(key_bytes);
+        }
+    }
+
+    /// Marks `(src_idx, dict_slot)` as participating if not already seen in
+    /// the current partition.
+    #[inline]
+    fn record_dict_if_new(
+        &mut self,
+        src: &DictGroupAccumulator,
+        src_idx: usize,
+        dict_slot: u32,
+        remap_scratch: &mut MergeSlotRemapScratch,
+    ) {
+        if remap_scratch.mark_seen(src_idx, dict_slot) {
+            self.participating_dicts = self.participating_dicts.saturating_add(1);
+            self.participating_varbinview_bytes = self
+                .participating_varbinview_bytes
+                .saturating_add(src.registry.get(dict_slot).owned_heap_bytes());
+        }
+    }
+
+    /// Returns total out-of-line key payload bytes across regular and
+    /// oversized keys.
+    #[inline]
+    const fn exact_payload_bytes(&self) -> usize {
+        self.regular_payload_bytes
+            .saturating_add(self.oversized_bytes)
+    }
+}
+
+impl DictGroupAccumulator {
+    /// Scans `selected` `(src_idx, grp_idx)` pairs to measure key payload
+    /// distributions, owned extremum bytes, and distinct participating
+    /// dictionaries while polling cooperative cancellation.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
-    pub(crate) fn estimate_reused_dest_bytes_cancellable(
+    fn scan_reused_dest_selection(
         &self,
         sources: &[Self],
         selected: &[(u32, u32)],
         remap_scratch: &mut MergeSlotRemapScratch,
         cancel: Option<&CancellationToken>,
-    ) -> DataFusionResult<(usize, usize)> {
-        debug_assert!(self.is_empty());
-        let n = selected.len();
-        if n == 0 {
-            return Ok((
-                self.allocated_bytes()
-                    .saturating_add(remap_scratch.allocated_bytes()),
-                0,
-            ));
-        }
-
+    ) -> DataFusionResult<ReusedDestScanStats> {
         let has_extremum = !self.extremum_lanes.is_empty();
         let track_dicts = !remap_scratch.is_empty();
         if track_dicts {
             remap_scratch.begin_partition();
         }
-        let mut regular_payload_bytes = 0_usize;
-        let mut regular_count = 0_usize;
-        let mut max_regular_len = 0_usize;
-        let mut oversized_bytes = 0_usize;
-        let mut oversized_count = 0_usize;
-        let mut owned_ext_bytes = 0_usize;
-        let mut participating_dicts = 0_usize;
-        let mut participating_varbinview_bytes = 0_usize;
+        let mut stats = ReusedDestScanStats::default();
         for (idx, &(src_u32, grp_u32)) in selected.iter().enumerate() {
             if (idx & RADIX_CANCEL_POLL_MASK) == 0
                 && cancel.is_some_and(CancellationToken::is_cancelled)
@@ -649,10 +705,8 @@ impl DictGroupAccumulator {
                     DerivedFpRep::DictCode {
                         slot: dict_slot, ..
                     } => {
-                        if track_dicts && remap_scratch.mark_seen(src_idx, dict_slot) {
-                            participating_dicts = participating_dicts.saturating_add(1);
-                            participating_varbinview_bytes = participating_varbinview_bytes
-                                .saturating_add(src.registry.get(dict_slot).owned_heap_bytes());
+                        if track_dicts {
+                            stats.record_dict_if_new(src, src_idx, dict_slot, remap_scratch);
                         }
                         0
                     }
@@ -661,46 +715,36 @@ impl DictGroupAccumulator {
                 }
             } else {
                 let key = src.keys.keys()[g];
-                if track_dicts
-                    && let GroupKey::DictStr(dict_key) = key
-                    && remap_scratch.mark_seen(src_idx, dict_key.dict_slot())
-                {
-                    participating_dicts = participating_dicts.saturating_add(1);
-                    participating_varbinview_bytes = participating_varbinview_bytes
-                        .saturating_add(src.registry.get(dict_key.dict_slot()).owned_heap_bytes());
+                if track_dicts && let GroupKey::DictStr(dict_key) = key {
+                    stats.record_dict_if_new(src, src_idx, dict_key.dict_slot(), remap_scratch);
                 }
                 key.out_of_line_bytes()
             };
-            if key_bytes > 0 {
-                if key_bytes > STRING_ARENA_SLAB_BYTES {
-                    oversized_bytes = oversized_bytes.saturating_add(key_bytes);
-                    oversized_count = oversized_count.saturating_add(1);
-                } else {
-                    regular_payload_bytes = regular_payload_bytes.saturating_add(key_bytes);
-                    regular_count = regular_count.saturating_add(1);
-                    max_regular_len = max_regular_len.max(key_bytes);
-                }
-            }
+            stats.record_key_bytes(key_bytes);
             if has_extremum {
                 for lane in &src.extremum_lanes {
                     let ext = &lane[g];
-                    owned_ext_bytes = owned_ext_bytes.saturating_add(ext.allocated_bytes());
-                    if track_dicts
-                        && let DeferredStringExtremum::DictRef { dict_slot, .. } = ext
-                        && remap_scratch.mark_seen(src_idx, *dict_slot)
-                    {
-                        participating_dicts = participating_dicts.saturating_add(1);
-                        participating_varbinview_bytes = participating_varbinview_bytes
-                            .saturating_add(src.registry.get(*dict_slot).owned_heap_bytes());
+                    stats.owned_ext_bytes =
+                        stats.owned_ext_bytes.saturating_add(ext.allocated_bytes());
+                    if track_dicts && let DeferredStringExtremum::DictRef { dict_slot, .. } = ext {
+                        stats.record_dict_if_new(src, src_idx, *dict_slot, remap_scratch);
                     }
                 }
             }
         }
+        Ok(stats)
+    }
 
-        let exact_payload_bytes = regular_payload_bytes.saturating_add(oversized_bytes);
-        let is_derived_fp =
-            self.derived_fp_keys.is_some() || sources.iter().any(|s| s.derived_fp_keys.is_some());
-        let arena_bytes = if is_derived_fp {
+    /// Estimates arena bytes required when reusing this empty accumulator for
+    /// `stats`.
+    #[must_use]
+    fn estimate_reused_arena_bytes(
+        &self,
+        is_derived_fp: bool,
+        stats: &ReusedDestScanStats,
+    ) -> usize {
+        if is_derived_fp {
+            let exact_payload_bytes = stats.exact_payload_bytes();
             self.keys
                 .arena()
                 .chunks_header_bytes()
@@ -715,17 +759,28 @@ impl DictGroupAccumulator {
                 ))
         } else {
             let fresh_arena_bytes = StringArena::estimate_fresh_slab_bytes(
-                regular_payload_bytes,
-                regular_count,
-                max_regular_len,
-                oversized_bytes,
-                oversized_count,
+                stats.regular_payload_bytes,
+                stats.regular_count,
+                stats.max_regular_len,
+                stats.oversized_bytes,
+                stats.oversized_count,
             );
             self.keys
                 .arena()
                 .chunks_header_bytes()
                 .saturating_add(self.keys.arena().slab_bytes().max(fresh_arena_bytes))
-        };
+        }
+    }
+
+    /// Estimates key-table and dense-lane bytes required when reusing this
+    /// empty accumulator for `n` selected groups.
+    #[must_use]
+    fn estimate_reused_table_and_lane_bytes(
+        &self,
+        n: usize,
+        is_derived_fp: bool,
+        owned_ext_bytes: usize,
+    ) -> usize {
         let (table_bytes, keys_bytes, hashes_bytes) = if is_derived_fp {
             let derived_peak = self.derived_fp_keys.as_ref().map_or_else(
                 || DerivedFpGroupKeys::estimate_growth_peak_bytes(n),
@@ -785,22 +840,64 @@ impl DictGroupAccumulator {
             .iter()
             .map(|lane| lane.capacity().max(n).saturating_mul(size_of::<u64>()))
             .sum();
-
-        let needed_registry = DictRegistry::estimate_bytes(participating_dicts)
-            .saturating_add(participating_varbinview_bytes);
-        let registry_bytes = self
-            .registry
-            .allocated_bytes()
-            .max(needed_registry)
-            .saturating_add(remap_scratch.allocated_bytes());
-
-        let total = table_bytes
+        table_bytes
             .saturating_add(keys_bytes)
             .saturating_add(hashes_bytes)
             .saturating_add(count_bytes)
             .saturating_add(ext_bytes)
             .saturating_add(len_sum_bytes)
             .saturating_add(len_minmax_bytes)
+    }
+
+    /// Computes an exact component-wise upper bound on total heap bytes
+    /// required when reusing this currently empty accumulator for `selected`,
+    /// taking `max(retained_component_bytes, needed_component_bytes)` per
+    /// component (`table`, `keys`, `hashes`, `count_lanes`, `extremum_lanes`,
+    /// `arena`, `registry`) plus the worker's reusable remap scratch.
+    ///
+    /// Sizes dictionary registry growth from only the participating
+    /// `(src_idx, dict_slot)` dictionaries referenced by `selected` rather than
+    /// summing all source dictionaries.
+    ///
+    /// Prevents under-admission when a prior leaf retained large key/lane
+    /// capacities and the next leaf requires fresh arena or registry growth.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+    pub(crate) fn estimate_reused_dest_bytes_cancellable(
+        &self,
+        sources: &[Self],
+        selected: &[(u32, u32)],
+        remap_scratch: &mut MergeSlotRemapScratch,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<(usize, usize)> {
+        debug_assert!(self.is_empty());
+        let n = selected.len();
+        if n == 0 {
+            return Ok((
+                self.allocated_bytes()
+                    .saturating_add(remap_scratch.allocated_bytes()),
+                0,
+            ));
+        }
+
+        let stats = self.scan_reused_dest_selection(sources, selected, remap_scratch, cancel)?;
+        let exact_payload_bytes = stats.exact_payload_bytes();
+        let is_derived_fp =
+            self.derived_fp_keys.is_some() || sources.iter().any(|s| s.derived_fp_keys.is_some());
+        let arena_bytes = self.estimate_reused_arena_bytes(is_derived_fp, &stats);
+        let table_and_lanes =
+            self.estimate_reused_table_and_lane_bytes(n, is_derived_fp, stats.owned_ext_bytes);
+        let needed_registry = DictRegistry::estimate_bytes(stats.participating_dicts)
+            .saturating_add(stats.participating_varbinview_bytes);
+        let registry_bytes = self
+            .registry
+            .allocated_bytes()
+            .max(needed_registry)
+            .saturating_add(remap_scratch.allocated_bytes());
+
+        let total = table_and_lanes
             .saturating_add(arena_bytes)
             .saturating_add(registry_bytes);
         Ok((total, exact_payload_bytes))

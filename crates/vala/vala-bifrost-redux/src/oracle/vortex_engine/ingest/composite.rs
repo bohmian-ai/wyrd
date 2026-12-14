@@ -21,22 +21,22 @@ use vortex::dtype::PType;
 use crate::oracle::memory::vec_growth_bytes_for;
 
 use super::super::agg_state::{AccSlot, AggKind, ResolvedSegment};
-use super::super::dict_eval::COMPACT_NULL_ID;
+use super::super::dict_eval::{COMPACT_NULL_ID, CompactedDict};
 use super::super::german_str::{
     DictHandle, GermanStr, HashedGermanStr, STR_NULL_HASH, StrArena, StrStore, mix_u64, mix_u128,
 };
 use super::super::key_layout::{CaseIntPred, CompositeDictKeySchema, CompositeStrCol, IntCmpOp};
 use super::super::memory::TrackedReservation;
 use super::super::vector::{
-    DecodedSegment, VortexColumn, WorkerScratch, resolve_i64_segment, resolve_u64_segment,
-    visit_dict_codes,
+    DecodedSegment, DictCodes, VortexColumn, WorkerScratch, resolve_i64_segment,
+    resolve_u64_segment, visit_dict_codes,
 };
 use crate::storage::CachedDecodedVarBinView;
 
 /// Maximum composite arena record byte size (`16 B fixed + 8 B mask + 64 * 8 B handles`).
 const MAX_COMPOSITE_RECORD_BYTES: usize = 16 + 8 + 64 * 8;
 
-/// SQL three-valued logic encoding for [`eval_case_int_pred`].
+/// SQL three-valued logic encoding for [`CasePredScratch::eval_pred`].
 const PRED_FALSE: u8 = 0;
 /// SQL three-valued logic `TRUE`.
 const PRED_TRUE: u8 = 1;
@@ -116,6 +116,16 @@ pub(crate) struct CompositeIngestStats {
     pub(crate) arena_records: usize,
 }
 
+impl std::ops::AddAssign for CompositeIngestStats {
+    #[inline]
+    fn add_assign(&mut self, rhs: Self) {
+        self.rows += rhs.rows;
+        self.probes += rhs.probes;
+        self.hashes += rhs.hashes;
+        self.arena_records += rhs.arena_records;
+    }
+}
+
 /// Compiled per-aggregate L2 update operation for single-probe composite
 /// ingestion without per-row [`AggKind`] or [`DataType`] branching.
 #[derive(Clone, Copy, Debug)]
@@ -182,6 +192,58 @@ pub(crate) enum FixedIngestOp {
     },
 }
 
+/// Updates a float `SUM` (`is_avg == false`) or `AVG` (`is_avg == true`)
+/// accumulator slot with non-null value `v`.
+#[inline]
+fn update_f64_sum_or_avg(slot: &mut AccSlot, v: f64, is_avg: bool) {
+    let prev = if slot.hi == 0 {
+        0.0
+    } else {
+        f64::from_bits(slot.lo)
+    };
+    slot.lo = (prev + v).to_bits();
+    slot.hi = if is_avg { slot.hi.wrapping_add(1) } else { 1 };
+}
+
+/// Updates a signed integer `MIN` (`is_min == true`) or `MAX` accumulator slot.
+#[inline]
+fn update_min_max_i64(slot: &mut AccSlot, v: i64, is_min: bool) {
+    let replace = slot.hi == 0
+        || if is_min {
+            v < slot.lo.cast_signed()
+        } else {
+            v > slot.lo.cast_signed()
+        };
+    if replace {
+        slot.lo = v.cast_unsigned();
+        slot.hi = 1;
+    }
+}
+
+/// Updates an unsigned integer `MIN` (`is_min == true`) or `MAX` accumulator slot.
+#[inline]
+fn update_min_max_u64(slot: &mut AccSlot, v: u64, is_min: bool) {
+    let replace = slot.hi == 0 || if is_min { v < slot.lo } else { v > slot.lo };
+    if replace {
+        slot.lo = v;
+        slot.hi = 1;
+    }
+}
+
+/// Updates a floating-point `MIN` (`is_min == true`) or `MAX` accumulator slot
+/// using IEEE total order.
+#[inline]
+fn update_min_max_f64(slot: &mut AccSlot, v: f64, is_min: bool) {
+    let replace = slot.hi == 0 || {
+        let ord = v.total_cmp(&f64::from_bits(slot.lo));
+        if is_min { ord.is_lt() } else { ord.is_gt() }
+    };
+    if replace {
+        slot.lo = v.to_bits();
+        slot.hi = 1;
+    }
+}
+
 impl FixedIngestOp {
     /// Applies this compiled operation for segment row `r` directly onto `group_accs`.
     ///
@@ -201,120 +263,60 @@ impl FixedIngestOp {
                 group_accs[agg_idx].lo = group_accs[agg_idx].lo.wrapping_add(1);
             }
             Self::Count { agg_idx } => {
-                if let Some(col) = resolved.col_for_agg(agg_idx)
-                    && col.is_valid(r)
-                {
+                if resolved.col_for_agg(agg_idx).is_some_and(|c| c.is_valid(r)) {
                     group_accs[agg_idx].lo = group_accs[agg_idx].lo.wrapping_add(1);
                 }
             }
             Self::SumI64 { agg_idx } => {
-                if let Some(col) = resolved.col_for_agg(agg_idx)
-                    && let Some(v) = col.get_i64(r)
-                {
+                if let Some(v) = resolved.col_for_agg(agg_idx).and_then(|c| c.get_i64(r)) {
                     group_accs[agg_idx].lo = group_accs[agg_idx].lo.wrapping_add(v.cast_unsigned());
                     group_accs[agg_idx].hi = 1;
                 }
             }
             Self::SumU64 { agg_idx } => {
-                if let Some(col) = resolved.col_for_agg(agg_idx)
-                    && let Some(v) = col.get_u64(r)
-                {
+                if let Some(v) = resolved.col_for_agg(agg_idx).and_then(|c| c.get_u64(r)) {
                     group_accs[agg_idx].lo = group_accs[agg_idx].lo.wrapping_add(v);
                     group_accs[agg_idx].hi = 1;
                 }
             }
             Self::SumF64 { agg_idx } => {
-                if let Some(col) = resolved.col_for_agg(agg_idx)
-                    && let Some(v) = col.get_f64(r)
-                {
-                    let slot = &mut group_accs[agg_idx];
-                    let prev = if slot.hi == 0 {
-                        0.0
-                    } else {
-                        f64::from_bits(slot.lo)
-                    };
-                    slot.lo = (prev + v).to_bits();
-                    slot.hi = 1;
+                if let Some(v) = resolved.col_for_agg(agg_idx).and_then(|c| c.get_f64(r)) {
+                    update_f64_sum_or_avg(&mut group_accs[agg_idx], v, false);
                 }
             }
             Self::Avg { agg_idx } => {
-                if let Some(col) = resolved.col_for_agg(agg_idx)
-                    && let Some(v) = col.get_f64(r)
-                {
-                    let slot = &mut group_accs[agg_idx];
-                    let prev = if slot.hi == 0 {
-                        0.0
-                    } else {
-                        f64::from_bits(slot.lo)
-                    };
-                    slot.lo = (prev + v).to_bits();
-                    slot.hi = slot.hi.wrapping_add(1);
+                if let Some(v) = resolved.col_for_agg(agg_idx).and_then(|c| c.get_f64(r)) {
+                    update_f64_sum_or_avg(&mut group_accs[agg_idx], v, true);
                 }
             }
             Self::MinI64 { agg_idx } => {
-                if let Some(col) = resolved.col_for_agg(agg_idx)
-                    && let Some(v) = col.get_i64(r)
-                {
-                    let slot = &mut group_accs[agg_idx];
-                    if slot.hi == 0 || v < slot.lo.cast_signed() {
-                        slot.lo = v.cast_unsigned();
-                        slot.hi = 1;
-                    }
+                if let Some(v) = resolved.col_for_agg(agg_idx).and_then(|c| c.get_i64(r)) {
+                    update_min_max_i64(&mut group_accs[agg_idx], v, true);
                 }
             }
             Self::MaxI64 { agg_idx } => {
-                if let Some(col) = resolved.col_for_agg(agg_idx)
-                    && let Some(v) = col.get_i64(r)
-                {
-                    let slot = &mut group_accs[agg_idx];
-                    if slot.hi == 0 || v > slot.lo.cast_signed() {
-                        slot.lo = v.cast_unsigned();
-                        slot.hi = 1;
-                    }
+                if let Some(v) = resolved.col_for_agg(agg_idx).and_then(|c| c.get_i64(r)) {
+                    update_min_max_i64(&mut group_accs[agg_idx], v, false);
                 }
             }
             Self::MinU64 { agg_idx } => {
-                if let Some(col) = resolved.col_for_agg(agg_idx)
-                    && let Some(v) = col.get_u64(r)
-                {
-                    let slot = &mut group_accs[agg_idx];
-                    if slot.hi == 0 || v < slot.lo {
-                        slot.lo = v;
-                        slot.hi = 1;
-                    }
+                if let Some(v) = resolved.col_for_agg(agg_idx).and_then(|c| c.get_u64(r)) {
+                    update_min_max_u64(&mut group_accs[agg_idx], v, true);
                 }
             }
             Self::MaxU64 { agg_idx } => {
-                if let Some(col) = resolved.col_for_agg(agg_idx)
-                    && let Some(v) = col.get_u64(r)
-                {
-                    let slot = &mut group_accs[agg_idx];
-                    if slot.hi == 0 || v > slot.lo {
-                        slot.lo = v;
-                        slot.hi = 1;
-                    }
+                if let Some(v) = resolved.col_for_agg(agg_idx).and_then(|c| c.get_u64(r)) {
+                    update_min_max_u64(&mut group_accs[agg_idx], v, false);
                 }
             }
             Self::MinF64 { agg_idx } => {
-                if let Some(col) = resolved.col_for_agg(agg_idx)
-                    && let Some(v) = col.get_f64(r)
-                {
-                    let slot = &mut group_accs[agg_idx];
-                    if slot.hi == 0 || v.total_cmp(&f64::from_bits(slot.lo)).is_lt() {
-                        slot.lo = v.to_bits();
-                        slot.hi = 1;
-                    }
+                if let Some(v) = resolved.col_for_agg(agg_idx).and_then(|c| c.get_f64(r)) {
+                    update_min_max_f64(&mut group_accs[agg_idx], v, true);
                 }
             }
             Self::MaxF64 { agg_idx } => {
-                if let Some(col) = resolved.col_for_agg(agg_idx)
-                    && let Some(v) = col.get_f64(r)
-                {
-                    let slot = &mut group_accs[agg_idx];
-                    if slot.hi == 0 || v.total_cmp(&f64::from_bits(slot.lo)).is_gt() {
-                        slot.lo = v.to_bits();
-                        slot.hi = 1;
-                    }
+                if let Some(v) = resolved.col_for_agg(agg_idx).and_then(|c| c.get_f64(r)) {
+                    update_min_max_f64(&mut group_accs[agg_idx], v, false);
                 }
             }
         }
@@ -389,6 +391,9 @@ struct CasePredScratch {
     u64_buf: Vec<u64>,
     /// Reusable validity byte buffer (`0` = null, `1` = valid) for predicate columns.
     valid_buf: Vec<u8>,
+    /// Live byte total of outer [`CompositeRows`] and popped RHS buffers
+    /// retained during recursive predicate evaluation for pre-admission math.
+    outer_bytes: usize,
 }
 
 impl CasePredScratch {
@@ -766,20 +771,7 @@ pub(crate) fn resolve_composite_rows(
             let cur_total = out.allocated_bytes();
             pre_admit_vec_reserve(&mut out.cols[idx], n, &mut res, cur_total)?;
             res.sync(out.allocated_bytes())?;
-            let other_bytes = out
-                .allocated_bytes()
-                .saturating_sub(out.case_scratch.allocated_bytes())
-                .saturating_sub(out.pred_buf.capacity());
-            resolve_composite_str_col(
-                str_col,
-                seg,
-                scratch,
-                &mut res,
-                other_bytes,
-                &mut out.pred_buf,
-                &mut out.case_scratch,
-                &mut out.cols[idx],
-            )?;
+            out.resolve_str_col(idx, str_col, seg, scratch, &mut res)?;
             res.sync(out.allocated_bytes())?;
         }
         out.len = n;
@@ -810,90 +802,232 @@ pub(crate) fn resolve_composite_rows(
     Ok(())
 }
 
-/// Resolves one [`CompositeStrCol`] (direct column or native `CASE` handle
-/// selection) into per-row [`ResolvedHandleRow`] entries.
+impl CompositeRows {
+    /// Resolves one [`CompositeStrCol`] (direct column or native `CASE` handle
+    /// selection) into `self.cols[col_idx]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if predicate evaluation, dictionary
+    /// decoding, constant registration, or memory reservation fails.
+    fn resolve_str_col(
+        &mut self,
+        col_idx: usize,
+        str_col: &CompositeStrCol,
+        seg: &DecodedSegment,
+        scratch: &mut WorkerScratch<'_>,
+        res: &mut TrackedReservation,
+    ) -> DataFusionResult<()> {
+        let n = seg.len;
+        let Some(case_sel) = &str_col.case_sel else {
+            return resolve_vortex_str_col_handles(
+                &seg.columns[str_col.proj_col],
+                n,
+                scratch,
+                &mut self.cols[col_idx],
+            );
+        };
+
+        let other_bytes = self
+            .allocated_bytes()
+            .saturating_sub(self.case_scratch.allocated_bytes())
+            .saturating_sub(self.pred_buf.capacity());
+        self.case_scratch.eval_root_pred(
+            &case_sel.pred,
+            seg,
+            scratch,
+            res,
+            other_bytes,
+            &mut self.pred_buf,
+        )?;
+        let any_true = self.pred_buf.contains(&PRED_TRUE);
+        let any_else = self.pred_buf.iter().any(|&v| v != PRED_TRUE);
+
+        let else_row = if any_else {
+            match &case_sel.else_bytes {
+                Some(bytes) => {
+                    let (handle, hash) = scratch.shared_dicts.register_constant(bytes)?;
+                    ResolvedHandleRow {
+                        valid: true,
+                        handle,
+                        hash,
+                    }
+                }
+                None => ResolvedHandleRow::NULL,
+            }
+        } else {
+            ResolvedHandleRow::NULL
+        };
+
+        let out = &mut self.cols[col_idx];
+        if !any_true {
+            // Every row took ELSE (false or NULL predicate): skip touching the THEN column entirely.
+            out.clear();
+            out.resize(n, else_row);
+            return Ok(());
+        }
+
+        resolve_vortex_str_col_handles(&seg.columns[str_col.proj_col], n, scratch, out)?;
+        if any_else {
+            for (row, &p) in out.iter_mut().zip(self.pred_buf.iter()) {
+                // SQL CASE WHEN semantics: both FALSE (0) and NULL (2) take ELSE.
+                if p != PRED_TRUE {
+                    *row = else_row;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Resolves a compacted [`VortexColumn::Dict`] slice into per-row
+/// [`ResolvedHandleRow`] entries using its unique-values dictionary and remap.
 ///
 /// # Errors
 ///
-/// Returns a [`DataFusionError`] if predicate evaluation, dictionary decoding,
-/// constant registration, or memory reservation fails.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "resolving one composite string column threads the column spec, segment, worker scratch, live reservation, hoisted CASE scratch, and output handle buffer"
-)]
-fn resolve_composite_str_col(
-    str_col: &CompositeStrCol,
-    seg: &DecodedSegment,
+/// Returns a [`DataFusionError`] if decoding, hash registration, or dictionary
+/// code traversal fails.
+fn resolve_compacted_dict_handles(
+    codes: &DictCodes,
+    codes_validity: &vortex::mask::Mask,
+    comp: &CompactedDict,
+    off: usize,
+    n: usize,
     scratch: &mut WorkerScratch<'_>,
-    res: &mut TrackedReservation,
-    other_bytes: usize,
-    pred_buf: &mut Vec<u8>,
-    case_scratch: &mut CasePredScratch,
     out: &mut Vec<ResolvedHandleRow>,
 ) -> DataFusionResult<()> {
-    let n = seg.len;
-    let Some(case_sel) = &str_col.case_sel else {
-        return resolve_vortex_str_col_handles(&seg.columns[str_col.proj_col], n, scratch, out);
-    };
-
-    let depth = max_rhs_depth(&case_sel.pred);
-    let need_slots = depth.saturating_sub(case_scratch.rhs_stack.len());
-    if need_slots > 0 {
-        let cur_stack_total = other_bytes
-            .saturating_add(pred_buf.capacity())
-            .saturating_add(case_scratch.allocated_bytes());
-        pre_admit_vec_reserve(
-            &mut case_scratch.rhs_stack,
-            need_slots,
-            res,
-            cur_stack_total,
-        )?;
-    }
-
-    eval_case_int_pred(
-        &case_sel.pred,
-        seg,
-        scratch,
-        res,
-        other_bytes,
-        case_scratch,
-        pred_buf,
-    )?;
-    let any_true = pred_buf.contains(&PRED_TRUE);
-    let any_else = pred_buf.iter().any(|&v| v != PRED_TRUE);
-
-    let else_row = if any_else {
-        match &case_sel.else_bytes {
-            Some(bytes) => {
-                let (handle, hash) = scratch.shared_dicts.register_constant(bytes)?;
-                ResolvedHandleRow {
+    let (slot, cached) = scratch
+        .shared_dicts
+        .get_or_decode_varbinview(&comp.unique_values, scratch.ctx)?;
+    let hashes = scratch
+        .shared_dicts
+        .entry_hashes_for_decoded(slot, &cached)?;
+    let hash_slice = hashes.as_slice();
+    let remap = comp.remap.as_slice();
+    if codes_validity.all_true() {
+        visit_dict_codes(codes, off, n, scratch.ctx, |_, code| {
+            let cid = remap[code];
+            if cid == COMPACT_NULL_ID {
+                out.push(ResolvedHandleRow::NULL);
+            } else {
+                out.push(ResolvedHandleRow {
                     valid: true,
-                    handle,
-                    hash,
-                }
+                    handle: DictHandle::new(slot, cid),
+                    hash: hash_slice[cid as usize],
+                });
             }
-            None => ResolvedHandleRow::NULL,
-        }
+        })?;
     } else {
-        ResolvedHandleRow::NULL
-    };
+        visit_dict_codes(codes, off, n, scratch.ctx, |r, code| {
+            if codes_validity.value(off + r) {
+                let cid = remap[code];
+                if cid == COMPACT_NULL_ID {
+                    out.push(ResolvedHandleRow::NULL);
+                } else {
+                    out.push(ResolvedHandleRow {
+                        valid: true,
+                        handle: DictHandle::new(slot, cid),
+                        hash: hash_slice[cid as usize],
+                    });
+                }
+            } else {
+                out.push(ResolvedHandleRow::NULL);
+            }
+        })?;
+    }
+    Ok(())
+}
 
-    if !any_true {
-        // Every row took ELSE (false or NULL predicate): skip touching the THEN column entirely.
-        out.clear();
-        out.resize(n, else_row);
+/// Resolves an uncompacted [`VortexColumn::Dict`] slice into per-row
+/// [`ResolvedHandleRow`] entries.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if decoding, validity extraction, hash
+/// registration, or dictionary code traversal fails.
+fn resolve_uncompacted_dict_handles(
+    codes: &DictCodes,
+    codes_validity: &vortex::mask::Mask,
+    values: &vortex::array::ArrayRef,
+    off: usize,
+    n: usize,
+    scratch: &mut WorkerScratch<'_>,
+    out: &mut Vec<ResolvedHandleRow>,
+) -> DataFusionResult<()> {
+    let (slot, cached) = scratch
+        .shared_dicts
+        .get_or_decode_varbinview(values, scratch.ctx)?;
+    let val_validity = cached.validity_mask(scratch.ctx)?;
+    let hashes = scratch
+        .shared_dicts
+        .entry_hashes_for_decoded(slot, &cached)?;
+    let hash_slice = hashes.as_slice();
+    let codes_all_valid = codes_validity.all_true();
+    let vals_all_valid = val_validity.all_true();
+    if codes_all_valid && vals_all_valid {
+        visit_dict_codes(codes, off, n, scratch.ctx, |_, code| {
+            let code_u32 = u32::try_from(code).expect("dictionary code validated within u32");
+            out.push(ResolvedHandleRow {
+                valid: true,
+                handle: DictHandle::new(slot, code_u32),
+                hash: hash_slice[code],
+            });
+        })?;
+    } else {
+        visit_dict_codes(codes, off, n, scratch.ctx, |r, code| {
+            let is_valid = (codes_all_valid || codes_validity.value(off + r))
+                && (vals_all_valid || val_validity.value(code));
+            if is_valid {
+                let code_u32 = u32::try_from(code).expect("dictionary code validated within u32");
+                out.push(ResolvedHandleRow {
+                    valid: true,
+                    handle: DictHandle::new(slot, code_u32),
+                    hash: hash_slice[code],
+                });
+            } else {
+                out.push(ResolvedHandleRow::NULL);
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// Resolves a [`VortexColumn::Constant`] string/binary scalar into `n`
+/// identical [`ResolvedHandleRow`] entries.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if the scalar dtype is unsupported or
+/// constant registration fails.
+fn resolve_constant_str_handles(
+    scalar: &vortex::scalar::Scalar,
+    n: usize,
+    scratch: &mut WorkerScratch<'_>,
+    out: &mut Vec<ResolvedHandleRow>,
+) -> DataFusionResult<()> {
+    if scalar.is_null() {
+        out.resize(n, ResolvedHandleRow::NULL);
         return Ok(());
     }
-
-    resolve_vortex_str_col_handles(&seg.columns[str_col.proj_col], n, scratch, out)?;
-    if any_else {
-        for (row, &p) in out.iter_mut().zip(pred_buf.iter()) {
-            // SQL CASE WHEN semantics: both FALSE (0) and NULL (2) take ELSE.
-            if p != PRED_TRUE {
-                *row = else_row;
-            }
-        }
-    }
+    let bytes: Vec<u8> = if let Ok(s) = scalar.as_utf8_opt().ok_or(()) {
+        s.value().map(|b| b.as_bytes().to_vec()).unwrap_or_default()
+    } else if let Ok(b) = scalar.as_binary_opt().ok_or(()) {
+        b.value().map(|b| b.as_slice().to_vec()).unwrap_or_default()
+    } else {
+        return Err(DataFusionError::Execution(format!(
+            "unsupported constant string/binary scalar in composite key: {:?}",
+            scalar.dtype()
+        )));
+    };
+    let (handle, hash) = scratch.shared_dicts.register_constant(&bytes)?;
+    out.resize(
+        n,
+        ResolvedHandleRow {
+            valid: true,
+            handle,
+            hash,
+        },
+    );
     Ok(())
 }
 
@@ -921,114 +1055,30 @@ fn resolve_vortex_str_col_handles(
             offset,
             ..
         } => {
-            let off = *offset;
             if let Some(comp) = compacted {
-                let (slot, cached) = scratch
-                    .shared_dicts
-                    .get_or_decode_varbinview(&comp.unique_values, scratch.ctx)?;
-                let hashes = scratch
-                    .shared_dicts
-                    .entry_hashes_for_decoded(slot, &cached)?;
-                let hash_slice = hashes.as_slice();
-                let remap = comp.remap.as_slice();
-                if codes_validity.all_true() {
-                    visit_dict_codes(codes, off, n, scratch.ctx, |_, code| {
-                        let cid = remap[code];
-                        if cid == COMPACT_NULL_ID {
-                            out.push(ResolvedHandleRow::NULL);
-                        } else {
-                            out.push(ResolvedHandleRow {
-                                valid: true,
-                                handle: DictHandle::new(slot, cid),
-                                hash: hash_slice[cid as usize],
-                            });
-                        }
-                    })?;
-                } else {
-                    visit_dict_codes(codes, off, n, scratch.ctx, |r, code| {
-                        if codes_validity.value(off + r) {
-                            let cid = remap[code];
-                            if cid == COMPACT_NULL_ID {
-                                out.push(ResolvedHandleRow::NULL);
-                            } else {
-                                out.push(ResolvedHandleRow {
-                                    valid: true,
-                                    handle: DictHandle::new(slot, cid),
-                                    hash: hash_slice[cid as usize],
-                                });
-                            }
-                        } else {
-                            out.push(ResolvedHandleRow::NULL);
-                        }
-                    })?;
-                }
-                return Ok(());
-            }
-
-            let (slot, cached) = scratch
-                .shared_dicts
-                .get_or_decode_varbinview(values, scratch.ctx)?;
-            let val_validity = cached.validity_mask(scratch.ctx)?;
-            let hashes = scratch
-                .shared_dicts
-                .entry_hashes_for_decoded(slot, &cached)?;
-            let hash_slice = hashes.as_slice();
-            let codes_all_valid = codes_validity.all_true();
-            let vals_all_valid = val_validity.all_true();
-            if codes_all_valid && vals_all_valid {
-                visit_dict_codes(codes, off, n, scratch.ctx, |_, code| {
-                    let code_u32 =
-                        u32::try_from(code).expect("dictionary code validated within u32");
-                    out.push(ResolvedHandleRow {
-                        valid: true,
-                        handle: DictHandle::new(slot, code_u32),
-                        hash: hash_slice[code],
-                    });
-                })?;
+                resolve_compacted_dict_handles(
+                    codes,
+                    codes_validity,
+                    comp,
+                    *offset,
+                    n,
+                    scratch,
+                    out,
+                )
             } else {
-                visit_dict_codes(codes, off, n, scratch.ctx, |r, code| {
-                    let is_valid = (codes_all_valid || codes_validity.value(off + r))
-                        && (vals_all_valid || val_validity.value(code));
-                    if is_valid {
-                        let code_u32 =
-                            u32::try_from(code).expect("dictionary code validated within u32");
-                        out.push(ResolvedHandleRow {
-                            valid: true,
-                            handle: DictHandle::new(slot, code_u32),
-                            hash: hash_slice[code],
-                        });
-                    } else {
-                        out.push(ResolvedHandleRow::NULL);
-                    }
-                })?;
+                resolve_uncompacted_dict_handles(
+                    codes,
+                    codes_validity,
+                    values,
+                    *offset,
+                    n,
+                    scratch,
+                    out,
+                )
             }
-            Ok(())
         }
         VortexColumn::Constant { scalar, .. } => {
-            if scalar.is_null() {
-                out.resize(n, ResolvedHandleRow::NULL);
-                return Ok(());
-            }
-            let bytes: Vec<u8> = if let Ok(s) = scalar.as_utf8_opt().ok_or(()) {
-                s.value().map(|b| b.as_bytes().to_vec()).unwrap_or_default()
-            } else if let Ok(b) = scalar.as_binary_opt().ok_or(()) {
-                b.value().map(|b| b.as_slice().to_vec()).unwrap_or_default()
-            } else {
-                return Err(DataFusionError::Execution(format!(
-                    "unsupported constant string/binary scalar in composite key: {:?}",
-                    scalar.dtype()
-                )));
-            };
-            let (handle, hash) = scratch.shared_dicts.register_constant(&bytes)?;
-            out.resize(
-                n,
-                ResolvedHandleRow {
-                    valid: true,
-                    handle,
-                    hash,
-                },
-            );
-            Ok(())
+            resolve_constant_str_handles(scalar, n, scratch, out)
         }
         VortexColumn::OnPair { array, offset, len } => {
             let sliced = if *offset == 0 && *len == array.len() {
@@ -1172,1313 +1222,363 @@ fn max_rhs_depth(pred: &CaseIntPred) -> usize {
     }
 }
 
-/// Evaluates `pred` over `seg` using exact SQL three-valued logic (`0` = false,
-/// `1` = true, `2` = `NULL`), reusing hoisted scratch buffers in `case_scratch`
-/// with live memory pre-admission through `res`.
-///
-/// Callers must pre-admit `case_scratch.rhs_stack` to at least
-/// `max_rhs_depth(pred)` slots before recursing so unwinding never reallocates.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] if memory reservation or resolving a predicate
-/// column fails.
-fn eval_case_int_pred(
-    pred: &CaseIntPred,
-    seg: &DecodedSegment,
-    scratch: &mut WorkerScratch<'_>,
-    res: &mut TrackedReservation,
-    other_bytes: usize,
-    case_scratch: &mut CasePredScratch,
+/// Combines two SQL three-valued logic predicate bytes with `AND`.
+#[inline]
+fn combine_pred_and(a: &mut u8, b: u8) {
+    *a = if *a == PRED_FALSE || b == PRED_FALSE {
+        PRED_FALSE
+    } else if *a == PRED_TRUE && b == PRED_TRUE {
+        PRED_TRUE
+    } else {
+        PRED_NULL
+    };
+}
+
+/// Combines two SQL three-valued logic predicate bytes with `OR`.
+#[inline]
+fn combine_pred_or(a: &mut u8, b: u8) {
+    *a = if *a == PRED_TRUE || b == PRED_TRUE {
+        PRED_TRUE
+    } else if *a == PRED_FALSE && b == PRED_FALSE {
+        PRED_FALSE
+    } else {
+        PRED_NULL
+    };
+}
+
+/// Evaluates `<slice> <op> <rhs>` into `out` with exact SQL `NULL` propagation.
+#[inline]
+fn eval_prim_slice_cmp_i64<T: Copy>(
+    slice: &[T],
+    validity: &vortex::mask::Mask,
+    off: usize,
+    op: IntCmpOp,
+    rhs: i64,
     out: &mut Vec<u8>,
-) -> DataFusionResult<()> {
-    match pred {
-        CaseIntPred::ColCmpI64 { proj_col, op, rhs } => eval_col_cmp_i64(
-            &seg.columns[*proj_col],
-            seg.len,
-            *op,
-            *rhs,
-            scratch,
-            res,
-            other_bytes,
-            case_scratch,
-            out,
-        ),
-        CaseIntPred::ColCmpU64 { proj_col, op, rhs } => eval_col_cmp_u64(
-            &seg.columns[*proj_col],
-            seg.len,
-            *op,
-            *rhs,
-            scratch,
-            res,
-            other_bytes,
-            case_scratch,
-            out,
-        ),
-        CaseIntPred::And(lhs, rhs) => {
-            eval_case_int_pred(lhs, seg, scratch, res, other_bytes, case_scratch, out)?;
-            let mut rhs_buf = case_scratch.rhs_stack.pop().unwrap_or_default();
-            rhs_buf.clear();
-            let cur_total = other_bytes
-                .saturating_add(out.capacity())
-                .saturating_add(case_scratch.allocated_bytes())
-                .saturating_add(rhs_buf.capacity());
-            let eval_res =
-                pre_admit_vec_reserve(&mut rhs_buf, seg.len, res, cur_total).and_then(|()| {
-                    eval_case_int_pred(
-                        rhs,
-                        seg,
-                        scratch,
-                        res,
-                        other_bytes.saturating_add(out.capacity()),
-                        case_scratch,
-                        &mut rhs_buf,
-                    )
-                });
-            if eval_res.is_ok() {
-                for (a, &b) in out.iter_mut().zip(rhs_buf.iter()) {
-                    *a = if *a == PRED_FALSE || b == PRED_FALSE {
-                        PRED_FALSE
-                    } else if *a == PRED_TRUE && b == PRED_TRUE {
-                        PRED_TRUE
-                    } else {
-                        PRED_NULL
-                    };
-                }
-            }
-            // `rhs_stack` was pre-admitted to `max_rhs_depth(pred)` up front.
-            case_scratch.rhs_stack.push(rhs_buf);
-            eval_res
+    to_i64: impl Fn(T) -> i64,
+) {
+    if validity.all_true() {
+        for &v in slice {
+            out.push(u8::from(op.eval_i64(to_i64(v), rhs)));
         }
-        CaseIntPred::Or(lhs, rhs) => {
-            eval_case_int_pred(lhs, seg, scratch, res, other_bytes, case_scratch, out)?;
-            let mut rhs_buf = case_scratch.rhs_stack.pop().unwrap_or_default();
-            rhs_buf.clear();
-            let cur_total = other_bytes
-                .saturating_add(out.capacity())
-                .saturating_add(case_scratch.allocated_bytes())
-                .saturating_add(rhs_buf.capacity());
-            let eval_res =
-                pre_admit_vec_reserve(&mut rhs_buf, seg.len, res, cur_total).and_then(|()| {
-                    eval_case_int_pred(
-                        rhs,
-                        seg,
-                        scratch,
-                        res,
-                        other_bytes.saturating_add(out.capacity()),
-                        case_scratch,
-                        &mut rhs_buf,
-                    )
-                });
-            if eval_res.is_ok() {
-                for (a, &b) in out.iter_mut().zip(rhs_buf.iter()) {
-                    *a = if *a == PRED_TRUE || b == PRED_TRUE {
-                        PRED_TRUE
-                    } else if *a == PRED_FALSE && b == PRED_FALSE {
-                        PRED_FALSE
-                    } else {
-                        PRED_NULL
-                    };
-                }
+    } else {
+        for (r, &v) in slice.iter().enumerate() {
+            if validity.value(off + r) {
+                out.push(u8::from(op.eval_i64(to_i64(v), rhs)));
+            } else {
+                out.push(PRED_NULL);
             }
-            // `rhs_stack` was pre-admitted to `max_rhs_depth(pred)` up front.
-            case_scratch.rhs_stack.push(rhs_buf);
-            eval_res
-        }
-        CaseIntPred::Not(inner) => {
-            eval_case_int_pred(inner, seg, scratch, res, other_bytes, case_scratch, out)?;
-            for v in out.iter_mut() {
-                if *v != PRED_NULL {
-                    *v = 1 - *v;
-                }
-            }
-            Ok(())
         }
     }
 }
 
-/// Evaluates `<col> <op> <rhs>` for signed/narrow integer columns with exact
-/// SQL `NULL` propagation, reusing hoisted `case_scratch` buffers.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] if reserving scratch buffers or resolving
-/// a non-primitive column fails.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "predicate column evaluation threads column, length, comparator, worker scratch, live reservation, hoisted buffers, and output"
-)]
-fn eval_col_cmp_i64(
+/// Attempts direct evaluation of `<col> <op> <rhs>` over a canonical primitive
+/// integer slice without intermediate buffering; returns `true` if handled.
+fn try_eval_prim_cmp_i64(
     col: &VortexColumn,
     n: usize,
     op: IntCmpOp,
     rhs: i64,
-    scratch: &mut WorkerScratch<'_>,
-    res: &mut TrackedReservation,
-    other_bytes: usize,
-    case_scratch: &mut CasePredScratch,
     out: &mut Vec<u8>,
-) -> DataFusionResult<()> {
-    out.clear();
-    let cur_total = other_bytes
-        .saturating_add(out.capacity())
-        .saturating_add(case_scratch.allocated_bytes());
-    pre_admit_vec_reserve(out, n, res, cur_total)?;
-    if let VortexColumn::Primitive {
+) -> bool {
+    let VortexColumn::Primitive {
         array,
         validity,
         offset,
         ..
     } = col
-    {
-        let off = *offset;
-        let end = off + n;
-        let all_valid = validity.all_true();
-        macro_rules! cmp_prim {
-            ($slice:expr, $conv:expr) => {{
-                if all_valid {
-                    for &v in $slice {
-                        out.push(u8::from(op.eval_i64(($conv)(v), rhs)));
-                    }
-                } else {
-                    for (r, &v) in $slice.iter().enumerate() {
-                        if !validity.value(off + r) {
-                            out.push(PRED_NULL);
-                        } else {
-                            out.push(u8::from(op.eval_i64(($conv)(v), rhs)));
-                        }
+    else {
+        return false;
+    };
+    let off = *offset;
+    let end = off + n;
+    match array.ptype() {
+        PType::I8 => {
+            let s = &array.as_slice::<i8>()[off..end];
+            eval_prim_slice_cmp_i64(s, validity, off, op, rhs, out, i64::from);
+        }
+        PType::I16 => {
+            let s = &array.as_slice::<i16>()[off..end];
+            eval_prim_slice_cmp_i64(s, validity, off, op, rhs, out, i64::from);
+        }
+        PType::I32 => {
+            let s = &array.as_slice::<i32>()[off..end];
+            eval_prim_slice_cmp_i64(s, validity, off, op, rhs, out, i64::from);
+        }
+        PType::I64 => {
+            let s = &array.as_slice::<i64>()[off..end];
+            eval_prim_slice_cmp_i64(s, validity, off, op, rhs, out, |v| v);
+        }
+        PType::U8 => {
+            let s = &array.as_slice::<u8>()[off..end];
+            eval_prim_slice_cmp_i64(s, validity, off, op, rhs, out, i64::from);
+        }
+        PType::U16 => {
+            let s = &array.as_slice::<u16>()[off..end];
+            eval_prim_slice_cmp_i64(s, validity, off, op, rhs, out, i64::from);
+        }
+        PType::U32 => {
+            let s = &array.as_slice::<u32>()[off..end];
+            eval_prim_slice_cmp_i64(s, validity, off, op, rhs, out, i64::from);
+        }
+        _ => return false,
+    }
+    true
+}
+
+impl CasePredScratch {
+    /// Pre-admits `rhs_stack` to `max_rhs_depth(pred)` and evaluates root
+    /// `pred` over `seg` using exact SQL three-valued logic.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if memory reservation or resolving a
+    /// predicate column fails.
+    fn eval_root_pred(
+        &mut self,
+        pred: &CaseIntPred,
+        seg: &DecodedSegment,
+        scratch: &mut WorkerScratch<'_>,
+        res: &mut TrackedReservation,
+        outer_bytes: usize,
+        out: &mut Vec<u8>,
+    ) -> DataFusionResult<()> {
+        let depth = max_rhs_depth(pred);
+        let need_slots = depth.saturating_sub(self.rhs_stack.len());
+        if need_slots > 0 {
+            let cur_stack_total = outer_bytes
+                .saturating_add(out.capacity())
+                .saturating_add(self.allocated_bytes());
+            pre_admit_vec_reserve(&mut self.rhs_stack, need_slots, res, cur_stack_total)?;
+        }
+        self.outer_bytes = outer_bytes;
+        let eval_res = self.eval_pred(pred, seg, scratch, res, out);
+        self.outer_bytes = 0;
+        eval_res
+    }
+
+    /// Evaluates `pred` over `seg` using exact SQL three-valued logic (`0` =
+    /// false, `1` = true, `2` = `NULL`), reusing hoisted buffers in `self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if memory reservation or resolving a
+    /// predicate column fails.
+    fn eval_pred(
+        &mut self,
+        pred: &CaseIntPred,
+        seg: &DecodedSegment,
+        scratch: &mut WorkerScratch<'_>,
+        res: &mut TrackedReservation,
+        out: &mut Vec<u8>,
+    ) -> DataFusionResult<()> {
+        match pred {
+            CaseIntPred::ColCmpI64 { proj_col, op, rhs } => {
+                self.pre_admit_out(out, seg.len, res)?;
+                let col = &seg.columns[*proj_col];
+                if try_eval_prim_cmp_i64(col, seg.len, *op, *rhs, out) {
+                    return Ok(());
+                }
+                let has_nulls = self.resolve_i64_col(col, seg.len, scratch, res, out.capacity())?;
+                self.write_i64_cmp_out(has_nulls, *op, *rhs, out);
+                Ok(())
+            }
+            CaseIntPred::ColCmpU64 { proj_col, op, rhs } => {
+                self.pre_admit_out(out, seg.len, res)?;
+                let col = &seg.columns[*proj_col];
+                let has_nulls = self.resolve_u64_col(col, seg.len, scratch, res, out.capacity())?;
+                self.write_u64_cmp_out(has_nulls, *op, *rhs, out);
+                Ok(())
+            }
+            CaseIntPred::And(lhs, rhs) => {
+                self.eval_pred(lhs, seg, scratch, res, out)?;
+                self.eval_binary_combine(rhs, seg, scratch, res, out, combine_pred_and)
+            }
+            CaseIntPred::Or(lhs, rhs) => {
+                self.eval_pred(lhs, seg, scratch, res, out)?;
+                self.eval_binary_combine(rhs, seg, scratch, res, out, combine_pred_or)
+            }
+            CaseIntPred::Not(inner) => {
+                self.eval_pred(inner, seg, scratch, res, out)?;
+                for v in out.iter_mut() {
+                    if *v != PRED_NULL {
+                        *v = 1 - *v;
                     }
                 }
-                return Ok(());
-            }};
-        }
-        match array.ptype() {
-            PType::I8 => cmp_prim!(&array.as_slice::<i8>()[off..end], i64::from),
-            PType::I16 => cmp_prim!(&array.as_slice::<i16>()[off..end], i64::from),
-            PType::I32 => cmp_prim!(&array.as_slice::<i32>()[off..end], i64::from),
-            PType::I64 => cmp_prim!(&array.as_slice::<i64>()[off..end], |v: i64| v),
-            PType::U8 => cmp_prim!(&array.as_slice::<u8>()[off..end], i64::from),
-            PType::U16 => cmp_prim!(&array.as_slice::<u16>()[off..end], i64::from),
-            PType::U32 => cmp_prim!(&array.as_slice::<u32>()[off..end], i64::from),
-            _ => {}
+                Ok(())
+            }
         }
     }
-    case_scratch.i64_buf.clear();
-    case_scratch.valid_buf.clear();
-    let cur_i64_total = other_bytes
-        .saturating_add(out.capacity())
-        .saturating_add(case_scratch.allocated_bytes());
-    pre_admit_vec_reserve(&mut case_scratch.i64_buf, n, res, cur_i64_total)?;
-    let cur_valid_total = other_bytes
-        .saturating_add(out.capacity())
-        .saturating_add(case_scratch.allocated_bytes());
-    pre_admit_vec_reserve(&mut case_scratch.valid_buf, n, res, cur_valid_total)?;
-    let has_nulls = resolve_i64_segment(
-        col,
-        n,
-        scratch.dict_cache,
-        scratch.ctx,
-        &mut case_scratch.i64_buf,
-        &mut case_scratch.valid_buf,
-    )?;
-    if has_nulls {
-        for (&v, &ok) in case_scratch
-            .i64_buf
-            .iter()
-            .zip(case_scratch.valid_buf.iter())
-        {
-            if ok == 0 {
-                out.push(PRED_NULL);
-            } else {
+
+    /// Evaluates `rhs` into a popped `rhs_stack` buffer and folds it into `out`
+    /// with `combine`, always returning the buffer to `rhs_stack` on unwind.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if reserving `rhs_buf` or evaluating `rhs`
+    /// fails.
+    fn eval_binary_combine(
+        &mut self,
+        rhs: &CaseIntPred,
+        seg: &DecodedSegment,
+        scratch: &mut WorkerScratch<'_>,
+        res: &mut TrackedReservation,
+        out: &mut Vec<u8>,
+        combine: fn(&mut u8, u8),
+    ) -> DataFusionResult<()> {
+        let mut rhs_buf = self.rhs_stack.pop().unwrap_or_default();
+        rhs_buf.clear();
+        let prev_outer = self.outer_bytes;
+        let cur_total = prev_outer
+            .saturating_add(out.capacity())
+            .saturating_add(self.allocated_bytes())
+            .saturating_add(rhs_buf.capacity());
+        let eval_res =
+            pre_admit_vec_reserve(&mut rhs_buf, seg.len, res, cur_total).and_then(|()| {
+                self.outer_bytes = prev_outer.saturating_add(out.capacity());
+                let r = self.eval_pred(rhs, seg, scratch, res, &mut rhs_buf);
+                self.outer_bytes = prev_outer;
+                r
+            });
+        if eval_res.is_ok() {
+            for (a, &b) in out.iter_mut().zip(rhs_buf.iter()) {
+                combine(a, b);
+            }
+        }
+        // `rhs_stack` was pre-admitted to `max_rhs_depth(pred)` up front.
+        self.rhs_stack.push(rhs_buf);
+        eval_res
+    }
+
+    /// Clears `out` and pre-admits capacity for `n` predicate bytes against `res`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving `out` fails.
+    fn pre_admit_out(
+        &self,
+        out: &mut Vec<u8>,
+        n: usize,
+        res: &mut TrackedReservation,
+    ) -> DataFusionResult<()> {
+        out.clear();
+        let cur_total = self
+            .outer_bytes
+            .saturating_add(out.capacity())
+            .saturating_add(self.allocated_bytes());
+        pre_admit_vec_reserve(out, n, res, cur_total)
+    }
+
+    /// Pre-admits `self.i64_buf` and `self.valid_buf` and resolves `col` into
+    /// them, returning whether any null rows are present.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if reserving scratch buffers or resolving
+    /// `col` fails.
+    fn resolve_i64_col(
+        &mut self,
+        col: &VortexColumn,
+        n: usize,
+        scratch: &mut WorkerScratch<'_>,
+        res: &mut TrackedReservation,
+        out_cap: usize,
+    ) -> DataFusionResult<bool> {
+        self.i64_buf.clear();
+        self.valid_buf.clear();
+        let cur_i64_total = self
+            .outer_bytes
+            .saturating_add(out_cap)
+            .saturating_add(self.allocated_bytes());
+        pre_admit_vec_reserve(&mut self.i64_buf, n, res, cur_i64_total)?;
+        let cur_valid_total = self
+            .outer_bytes
+            .saturating_add(out_cap)
+            .saturating_add(self.allocated_bytes());
+        pre_admit_vec_reserve(&mut self.valid_buf, n, res, cur_valid_total)?;
+        resolve_i64_segment(
+            col,
+            n,
+            scratch.dict_cache,
+            scratch.ctx,
+            &mut self.i64_buf,
+            &mut self.valid_buf,
+        )
+    }
+
+    /// Compares resolved values in `self.i64_buf` against `rhs`, writing SQL
+    /// three-valued results into `out`.
+    fn write_i64_cmp_out(&self, has_nulls: bool, op: IntCmpOp, rhs: i64, out: &mut Vec<u8>) {
+        if has_nulls {
+            for (&v, &ok) in self.i64_buf.iter().zip(self.valid_buf.iter()) {
+                if ok == 0 {
+                    out.push(PRED_NULL);
+                } else {
+                    out.push(u8::from(op.eval_i64(v, rhs)));
+                }
+            }
+        } else {
+            for &v in &self.i64_buf {
                 out.push(u8::from(op.eval_i64(v, rhs)));
             }
         }
-    } else {
-        for &v in &case_scratch.i64_buf {
-            out.push(u8::from(op.eval_i64(v, rhs)));
-        }
     }
-    Ok(())
-}
 
-/// Evaluates `<col> <op> <rhs>` for `UInt64` columns with exact SQL `NULL`
-/// propagation, reusing hoisted `case_scratch` buffers.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] if reserving scratch buffers or resolving
-/// the column fails.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "predicate column evaluation threads column, length, comparator, worker scratch, live reservation, hoisted buffers, and output"
-)]
-fn eval_col_cmp_u64(
-    col: &VortexColumn,
-    n: usize,
-    op: IntCmpOp,
-    rhs: u64,
-    scratch: &mut WorkerScratch<'_>,
-    res: &mut TrackedReservation,
-    other_bytes: usize,
-    case_scratch: &mut CasePredScratch,
-    out: &mut Vec<u8>,
-) -> DataFusionResult<()> {
-    out.clear();
-    let cur_total = other_bytes
-        .saturating_add(out.capacity())
-        .saturating_add(case_scratch.allocated_bytes());
-    pre_admit_vec_reserve(out, n, res, cur_total)?;
-    case_scratch.u64_buf.clear();
-    case_scratch.valid_buf.clear();
-    let cur_u64_total = other_bytes
-        .saturating_add(out.capacity())
-        .saturating_add(case_scratch.allocated_bytes());
-    pre_admit_vec_reserve(&mut case_scratch.u64_buf, n, res, cur_u64_total)?;
-    let cur_valid_total = other_bytes
-        .saturating_add(out.capacity())
-        .saturating_add(case_scratch.allocated_bytes());
-    pre_admit_vec_reserve(&mut case_scratch.valid_buf, n, res, cur_valid_total)?;
-    let has_nulls = resolve_u64_segment(
-        col,
-        n,
-        scratch.dict_cache,
-        scratch.ctx,
-        &mut case_scratch.u64_buf,
-        &mut case_scratch.valid_buf,
-    )?;
-    if has_nulls {
-        for (&v, &ok) in case_scratch
-            .u64_buf
-            .iter()
-            .zip(case_scratch.valid_buf.iter())
-        {
-            if ok == 0 {
-                out.push(PRED_NULL);
-            } else {
+    /// Pre-admits `self.u64_buf` and `self.valid_buf` and resolves `col` into
+    /// them, returning whether any null rows are present.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if reserving scratch buffers or resolving
+    /// `col` fails.
+    fn resolve_u64_col(
+        &mut self,
+        col: &VortexColumn,
+        n: usize,
+        scratch: &mut WorkerScratch<'_>,
+        res: &mut TrackedReservation,
+        out_cap: usize,
+    ) -> DataFusionResult<bool> {
+        self.u64_buf.clear();
+        self.valid_buf.clear();
+        let cur_u64_total = self
+            .outer_bytes
+            .saturating_add(out_cap)
+            .saturating_add(self.allocated_bytes());
+        pre_admit_vec_reserve(&mut self.u64_buf, n, res, cur_u64_total)?;
+        let cur_valid_total = self
+            .outer_bytes
+            .saturating_add(out_cap)
+            .saturating_add(self.allocated_bytes());
+        pre_admit_vec_reserve(&mut self.valid_buf, n, res, cur_valid_total)?;
+        resolve_u64_segment(
+            col,
+            n,
+            scratch.dict_cache,
+            scratch.ctx,
+            &mut self.u64_buf,
+            &mut self.valid_buf,
+        )
+    }
+
+    /// Compares resolved values in `self.u64_buf` against `rhs`, writing SQL
+    /// three-valued results into `out`.
+    fn write_u64_cmp_out(&self, has_nulls: bool, op: IntCmpOp, rhs: u64, out: &mut Vec<u8>) {
+        if has_nulls {
+            for (&v, &ok) in self.u64_buf.iter().zip(self.valid_buf.iter()) {
+                if ok == 0 {
+                    out.push(PRED_NULL);
+                } else {
+                    out.push(u8::from(op.eval_u64(v, rhs)));
+                }
+            }
+        } else {
+            for &v in &self.u64_buf {
                 out.push(u8::from(op.eval_u64(v, rhs)));
             }
         }
-    } else {
-        for &v in &case_scratch.u64_buf {
-            out.push(u8::from(op.eval_u64(v, rhs)));
-        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-    use std::sync::Arc;
-
-    use arrow::array::{Int32Array, Int64Array, RecordBatch, StringArray};
-    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-    use datafusion::common::hash_utils::LocalByteHasher;
-    use datafusion::error::DataFusionError;
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    use datafusion::physical_plan::collect;
-    use vortex::array::IntoArray as _;
-    use vortex::array::arrays::VarBinViewArray;
-
-    use super::super::super::agg_state::{
-        AccSlot, AggKind, AggregateOutputMode, ResolvedScatterCol, ResolvedSegment, ScatterSpec,
-    };
-    use super::super::super::fuse_vortex_plans;
-    use super::super::super::german_str::{
-        BYTE_HASHER_SEED, DictHandle, GermanStr, HashedGermanStr, SharedBorrowedDictRegistry,
-        StrArena, StrStore,
-    };
-    use super::super::super::memory::{IngestReservationPool, TrackedReservation};
-    use super::super::super::merge::{MergeContext, MergeTable};
-    use super::super::super::tests::setup_vortex_table;
-    use super::super::SegmentWorkBufs;
-    use super::super::worker::WorkerKeyState;
-    use super::{
-        CasePredScratch, CompositeIngestStats, CompositeLayout, CompositeRows, FixedIngestPlan,
-        ResolvedHandleRow,
-    };
-    use crate::storage::CachedDecodedVarBinView;
-
-    /// Rows streamed through the single-probe composite ingest loop.
-    const STREAM_ROWS: u64 = 100_000_000;
-    /// Rows per streamed segment.
-    const BATCH_ROWS: usize = 65_536;
-    /// Semantic hosts (string column 0).
-    const HOSTS: usize = 61;
-    /// Distinct `(host, path)` group ids drawn by the generator.
-    const GROUPS: usize = 8_192;
-    /// Distinct path strings (string column 1).
-    const PATHS: usize = GROUPS.div_ceil(HOSTS);
-    /// Number of distinct fixed-key words.
-    const FIXED: usize = 5;
-
-    /// SplitMix64 finalizer used to derive deterministic run structure.
-    fn splitmix(mut x: u64) -> u64 {
-        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        x ^ (x >> 31)
-    }
-
-    /// One registered dictionary: its slot and per-code semantic hashes.
-    struct TestDict {
-        /// Shared dictionary slot assigned by [`SharedBorrowedDictRegistry`].
-        slot: u32,
-        /// Per-code 64-bit semantic hashes matching `slot`'s entries.
-        hashes: Vec<u64>,
-    }
-
-    impl TestDict {
-        /// Returns the non-null [`ResolvedHandleRow`] for dictionary `code`.
-        ///
-        /// # Panics
-        ///
-        /// Panics if `code` exceeds `u32::MAX` or is out of bounds for [`Self::hashes`].
-        fn row(&self, code: usize) -> ResolvedHandleRow {
-            ResolvedHandleRow {
-                valid: true,
-                handle: DictHandle::new(self.slot, u32::try_from(code).expect("code")),
-                hash: self.hashes[code],
-            }
-        }
-    }
-
-    /// Registers `values` as a decoded dictionary in `reg` and returns its
-    /// [`TestDict`] handle metadata.
-    ///
-    /// # Panics
-    ///
-    /// Panics if dictionary registration or hash computation fails.
-    fn register_dict(reg: &SharedBorrowedDictRegistry, values: &[String]) -> TestDict {
-        let src = VarBinViewArray::from_iter_str(values.iter().map(String::as_str)).into_array();
-        let cached = Arc::new(CachedDecodedVarBinView::new_uncached(
-            VarBinViewArray::from_iter_str(values.iter().map(String::as_str)),
-        ));
-        let (slot, decoded) = reg.register(&src, &cached).expect("register dict");
-        let hashes = reg
-            .entry_hashes_for_decoded(slot, &decoded)
-            .expect("entry hashes")
-            .as_slice()
-            .to_vec();
-        TestDict { slot, hashes }
-    }
-
-    /// Canonical semantic group id of `(fixed, host, path)`; a `NULL` path
-    /// collapses all paths of one `(fixed, host)` pair.
-    fn canon(fixed: usize, host: usize, path: Option<usize>) -> usize {
-        match path {
-            Some(p) => p * HOSTS + host,
-            None => PATHS * HOSTS + fixed * HOSTS + host,
-        }
-    }
-
-    /// Total canonical group slot count across non-null and `NULL`-path groups.
-    const CANON_SLOTS: usize = PATHS * HOSTS + FIXED * HOSTS;
-
-    /// Deterministic skewed run generator over multi-dictionary composite rows.
-    ///
-    /// Each run repeats one semantic group under one of four handle encodings
-    /// (two dictionaries per string column with differing code assignments and
-    /// duplicate entries), so equal semantic keys arrive under different handles.
-    struct RunGen {
-        /// Monotonic PRNG block counter.
-        block: u64,
-        /// Remaining repetitions of the current run.
-        remaining: u32,
-        /// Current fixed-key word.
-        fixed: u64,
-        /// Current host handle row (string column 0).
-        h0: ResolvedHandleRow,
-        /// Current path handle row (string column 1, nullable).
-        h1: ResolvedHandleRow,
-        /// Canonical group id of the current run.
-        canon: usize,
-    }
-
-    impl RunGen {
-        /// Creates a fresh deterministic [`RunGen`] starting at block `0`.
-        fn new() -> Self {
-            Self {
-                block: 0,
-                remaining: 0,
-                fixed: 0,
-                h0: ResolvedHandleRow::NULL,
-                h1: ResolvedHandleRow::NULL,
-                canon: 0,
-            }
-        }
-
-        /// Starts a new deterministic run with skewed group selection and
-        /// alternating dictionary encodings.
-        ///
-        /// # Panics
-        ///
-        /// Panics if derived indices overflow `u32`/`usize`.
-        fn start_run(&mut self, hosts: &[TestDict; 2], paths: &[TestDict; 2]) {
-            let x = splitmix(self.block);
-            self.block += 1;
-            self.remaining = 1 + u32::try_from(x % 12).expect("run");
-            let u = x >> 32;
-            let skew = (u * u) >> 32;
-            let g = usize::try_from((skew * GROUPS as u64) >> 32).expect("group");
-            let host = g % HOSTS;
-            let path = g / HOSTS;
-            let fixed = g % FIXED;
-            let enc = splitmix(self.block ^ 0x55);
-            // Host: dictionary A holds duplicate entries at `host` and `host + HOSTS`;
-            // dictionary B holds hosts in reverse order.
-            self.h0 = if enc & 1 == 0 {
-                hosts[0].row(host + HOSTS * usize::from(enc & 4 != 0))
-            } else {
-                hosts[1].row(HOSTS - 1 - host)
-            };
-            let null_path = g % 97 == 0;
-            self.h1 = if null_path {
-                ResolvedHandleRow::NULL
-            } else if enc & 2 == 0 {
-                paths[0].row(path)
-            } else {
-                paths[1].row(PATHS - 1 - path)
-            };
-            self.fixed = fixed as u64;
-            self.canon = canon(fixed, host, (!null_path).then_some(path));
-        }
-
-        /// Advances the generator by one row, starting a new run when `remaining == 0`.
-        ///
-        /// # Panics
-        ///
-        /// Panics if [`Self::start_run`] panics on index conversion.
-        fn next(&mut self, hosts: &[TestDict; 2], paths: &[TestDict; 2]) {
-            if self.remaining == 0 {
-                self.start_run(hosts, paths);
-            }
-            self.remaining -= 1;
-        }
-    }
-
-    /// Decodes a stored composite record back to its canonical group id.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `key` is malformed, non-UTF-8, or missing expected `"host-"`/`"path-"` prefixes.
-    fn decode_canon(store: &StrStore<'_>, key: GermanStr) -> usize {
-        let rec = store.resolve_out_of_line(key);
-        let fixed = usize::try_from(u64::from_le_bytes(rec[0..8].try_into().expect("fixed")))
-            .expect("fixed");
-        let mask = rec[8];
-        let handle = |i: usize| {
-            let off = 9 + i * 8;
-            DictHandle::from_le_bytes(rec[off..off + 8].try_into().expect("handle"))
-        };
-        let parse = |bytes: &[u8], prefix: &str| {
-            std::str::from_utf8(bytes)
-                .expect("utf8")
-                .strip_prefix(prefix)
-                .expect("prefix")
-                .parse::<usize>()
-                .expect("number")
-        };
-        assert_eq!(mask & 1, 1, "host column is never NULL");
-        let host = parse(store.dict_handle_bytes(handle(0)), "host-");
-        let path = (mask & 2 != 0).then(|| parse(store.dict_handle_bytes(handle(1)), "path-"));
-        canon(fixed, host, path)
-    }
-
-    /// Streams `STREAM_ROWS` multi-dictionary composite rows through the
-    /// worker's single-probe L2 ingest, then verifies exact COUNT/SUM/AVG,
-    /// HAVING, and Top-K parity against a per-row reference and the probe,
-    /// hash, and arena-record work budget.
-    fn stream_single_probe_exact_merge() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024 * 1024));
-        let reg = SharedBorrowedDictRegistry::new(&pool, false);
-        let host_strs: Vec<String> = (0..HOSTS)
-            .map(|h| format!("host-{h}"))
-            .chain((0..HOSTS).map(|h| format!("host-{h}")))
-            .collect();
-        let host_rev: Vec<String> = (0..HOSTS).rev().map(|h| format!("host-{h}")).collect();
-        let path_strs: Vec<String> = (0..PATHS).map(|p| format!("path-{p}")).collect();
-        let path_rev: Vec<String> = (0..PATHS).rev().map(|p| format!("path-{p}")).collect();
-        let hosts = [
-            register_dict(&reg, &host_strs),
-            register_dict(&reg, &host_rev),
-        ];
-        let paths = [
-            register_dict(&reg, &path_strs),
-            register_dict(&reg, &path_rev),
-        ];
-        let dicts = reg.snapshot();
-
-        let aggs = [
-            AggKind::CountStar,
-            AggKind::Sum {
-                proj_col: 0,
-                input_type: DataType::Int64,
-                output_type: DataType::Int64,
-                input_nullable: false,
-            },
-            AggKind::Avg {
-                proj_col: 0,
-                input_type: DataType::Int64,
-                input_nullable: false,
-            },
-        ];
-        let spec = ScatterSpec::build(&aggs);
-        let plan = FixedIngestPlan::select(&aggs);
-        let mut worker =
-            WorkerKeyState::<HashedGermanStr>::new_with_pool(&aggs, &spec, Some(&pool))
-                .with_l2_max_entries(CANON_SLOTS + 1);
-        let layout = CompositeLayout {
-            fixed_class: 1,
-            fixed_bytes: 8,
-            valid_bytes: 1,
-            num_strs: 2,
-        };
-        let mut rows = CompositeRows {
-            len: 0,
-            cols: vec![
-                Vec::with_capacity(BATCH_ROWS),
-                Vec::with_capacity(BATCH_ROWS),
-            ],
-            pred_buf: Vec::new(),
-            case_scratch: CasePredScratch::default(),
-            reservation: None,
-        };
-        let mut fixed_keys: Vec<u128> = Vec::with_capacity(BATCH_ROWS);
-        let mut vals: Vec<i64> = Vec::with_capacity(BATCH_ROWS);
-        let mut arena = StrArena::new();
-        let mut work = SegmentWorkBufs::default();
-        let mut tail = Vec::new();
-        let mut stats = CompositeIngestStats::default();
-
-        let mut ref_count = vec![0u64; CANON_SLOTS];
-        let mut ref_sum = vec![0i64; CANON_SLOTS];
-        let mut expected_probes = 0usize;
-        let mut generator = RunGen::new();
-        let mut produced = 0u64;
-        while produced < STREAM_ROWS {
-            let n = usize::try_from((STREAM_ROWS - produced).min(BATCH_ROWS as u64)).expect("n");
-            fixed_keys.clear();
-            vals.clear();
-            for c in &mut rows.cols {
-                c.clear();
-            }
-            let mut prev: Option<(u64, DictHandle, DictHandle, bool, bool)> = None;
-            for i in 0..n {
-                generator.next(&hosts, &paths);
-                let id = (
-                    generator.fixed,
-                    generator.h0.handle,
-                    generator.h1.handle,
-                    generator.h0.valid,
-                    generator.h1.valid,
-                );
-                if prev != Some(id) {
-                    expected_probes += 1;
-                }
-                prev = Some(id);
-                let v = i64::try_from((produced + i as u64) % 1000).expect("v") - 500;
-                fixed_keys.push(u128::from(generator.fixed));
-                rows.cols[0].push(generator.h0);
-                rows.cols[1].push(generator.h1);
-                vals.push(v);
-                ref_count[generator.canon] += 1;
-                ref_sum[generator.canon] += v;
-            }
-            rows.len = n;
-            let cols = [ResolvedScatterCol::I64 {
-                vals: std::mem::take(&mut vals),
-                valid: Vec::new(),
-                has_nulls: false,
-            }];
-            let resolved = ResolvedSegment {
-                cols: &cols,
-                agg_to_col: &spec.agg_to_col,
-            };
-            worker.ingest_composite_segment(
-                &rows,
-                layout,
-                &plan,
-                &fixed_keys,
-                resolved,
-                &aggs,
-                &dicts,
-                &mut arena,
-                &mut work,
-                &mut tail,
-                &mut stats,
-            );
-            let [ResolvedScatterCol::I64 { vals: v, .. }] = cols else {
-                unreachable!("single i64 column")
-            };
-            vals = v;
-            produced += n as u64;
-        }
-
-        // Work budget: one probe and one hash per run head, never per row.
-        assert_eq!(stats.rows as u64, STREAM_ROWS);
-        assert_eq!(
-            stats.probes, expected_probes,
-            "exactly one probe per run head"
-        );
-        assert_eq!(stats.hashes, stats.probes, "one hash evaluation per probe");
-        assert!(
-            stats.hashes < stats.rows / 2,
-            "run-reused rows must not inflate hashes: {} vs {} rows",
-            stats.hashes,
-            stats.rows
-        );
-        assert!(!worker.is_scattered(), "admitted layout stays L2-resident");
-        assert_eq!(
-            worker.scattered_key_count(),
-            0,
-            "no raw aggregate replay rows"
-        );
-
-        let (keys, accs) = worker.l2_keys_and_accs();
-        let distinct_seen = ref_count.iter().filter(|&&c| c > 0).count();
-        assert_eq!(keys.len(), distinct_seen);
-        assert_eq!(
-            stats.arena_records, distinct_seen,
-            "arena records only for L2 inserts; existing-key hits under other handles allocate none"
-        );
-
-        // Exact COUNT/SUM/AVG parity per canonical group.
-        let store = StrStore::single(&dicts, arena.as_slice());
-        let mut got_count = vec![0u64; CANON_SLOTS];
-        let mut got_sum = vec![0i64; CANON_SLOTS];
-        for (si, key) in keys.iter().enumerate() {
-            let c = decode_canon(&store, key.str);
-            let base = si * aggs.len();
-            let count = accs[base].lo;
-            let sum = i64::from_ne_bytes(accs[base + 1].lo.to_ne_bytes());
-            let AccSlot {
-                lo: avg_sum_bits,
-                hi: avg_count,
-            } = accs[base + 2];
-            assert_eq!(got_count[c], 0, "canonical group {c} stored exactly once");
-            got_count[c] = count;
-            got_sum[c] = sum;
-            assert_eq!(avg_count, count, "AVG count matches COUNT(*)");
-            assert_eq!(
-                f64::from_bits(avg_sum_bits),
-                sum as f64,
-                "AVG sum matches SUM"
-            );
-        }
-        assert_eq!(got_count, ref_count);
-        assert_eq!(got_sum, ref_sum);
-
-        // HAVING COUNT(*) >= threshold and Top-K by (SUM desc, group asc).
-        let having = |counts: &[u64]| -> BTreeSet<usize> {
-            (0..CANON_SLOTS).filter(|&c| counts[c] >= 200_000).collect()
-        };
-        assert_eq!(having(&got_count), having(&ref_count));
-        assert!(!having(&ref_count).is_empty(), "skew yields heavy hitters");
-        let top_k = |counts: &[u64], sums: &[i64]| -> Vec<usize> {
-            let mut ids: Vec<usize> = (0..CANON_SLOTS).filter(|&c| counts[c] > 0).collect();
-            ids.sort_by(|&a, &b| sums[b].cmp(&sums[a]).then(a.cmp(&b)));
-            ids.truncate(10);
-            ids
-        };
-        assert_eq!(top_k(&got_count, &got_sum), top_k(&ref_count, &ref_sum));
-
-        drop(worker);
-        drop(rows);
-        drop(dicts);
-        drop(reg);
-        assert_eq!(
-            pool.reserved(),
-            0,
-            "success path releases every reservation"
-        );
-    }
-
-    /// Forces L2 overflow so the tail bypasses L2 into partition scatter buffers
-    /// carrying the evaluated hash, then merges every flushed and scattered
-    /// partition through [`MergeTable`], asserting `generic_replay_rows() == 0`,
-    /// exact merged COUNT/SUM/AVG parity, and zero leaked reservations.
-    fn overflow_tail_and_fixed_layout_exact_merge() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-        let reg = SharedBorrowedDictRegistry::new(&pool, false);
-        let host_strs: Vec<String> = (0..HOSTS).map(|h| format!("host-{h}")).collect();
-        let path_strs: Vec<String> = (0..PATHS).map(|p| format!("path-{p}")).collect();
-        let hosts = [
-            register_dict(&reg, &host_strs),
-            register_dict(&reg, &host_strs),
-        ];
-        let paths = [
-            register_dict(&reg, &path_strs),
-            register_dict(&reg, &path_strs),
-        ];
-        let dicts = reg.snapshot();
-        let aggs = [
-            AggKind::CountStar,
-            AggKind::Sum {
-                proj_col: 0,
-                input_type: DataType::Int64,
-                output_type: DataType::Int64,
-                input_nullable: false,
-            },
-            AggKind::Avg {
-                proj_col: 0,
-                input_type: DataType::Int64,
-                input_nullable: false,
-            },
-        ];
-        let spec = ScatterSpec::build(&aggs);
-        let plan = FixedIngestPlan::select(&aggs);
-        let cap = 1_000usize;
-        let mut worker =
-            WorkerKeyState::<HashedGermanStr>::new_with_pool(&aggs, &spec, Some(&pool))
-                .with_l2_max_entries(cap);
-        let layout = CompositeLayout {
-            fixed_class: 1,
-            fixed_bytes: 8,
-            valid_bytes: 1,
-            num_strs: 2,
-        };
-        let n = 20_000usize;
-        let mut rows = CompositeRows {
-            len: n,
-            cols: vec![Vec::with_capacity(n), Vec::with_capacity(n)],
-            pred_buf: Vec::new(),
-            case_scratch: CasePredScratch::default(),
-            reservation: None,
-        };
-        let mut fixed_keys = Vec::with_capacity(n);
-        let mut ref_count = vec![0u64; CANON_SLOTS];
-        let mut ref_sum = vec![0i64; CANON_SLOTS];
-        for i in 0..n {
-            let g = (i / 2) % GROUPS;
-            let fixed = g % FIXED;
-            let host = g % HOSTS;
-            let path = g / HOSTS;
-            fixed_keys.push(fixed as u128);
-            rows.cols[0].push(hosts[(i / 2) % 2].row(host));
-            rows.cols[1].push(paths[(i / 4) % 2].row(path));
-            let c = canon(fixed, host, Some(path));
-            ref_count[c] += 1;
-            ref_sum[c] += i64::try_from(i).expect("i fits i64");
-        }
-        let cols = [ResolvedScatterCol::I64 {
-            vals: (0..i64::try_from(n).expect("n fits i64")).collect(),
-            valid: Vec::new(),
-            has_nulls: false,
-        }];
-        let resolved = ResolvedSegment {
-            cols: &cols,
-            agg_to_col: &spec.agg_to_col,
-        };
-        let mut arena = StrArena::new();
-        let mut work = SegmentWorkBufs::default();
-        let mut tail = Vec::new();
-        let mut stats = CompositeIngestStats::default();
-        worker.ingest_composite_segment(
-            &rows,
-            layout,
-            &plan,
-            &fixed_keys,
-            resolved,
-            &aggs,
-            &dicts,
-            &mut arena,
-            &mut work,
-            &mut tail,
-            &mut stats,
-        );
-        drop(work);
-        assert!(worker.is_scattered(), "cap {cap} overflows into scatter");
-        let (keys, _) = worker.l2_keys_and_accs();
-        assert!(
-            keys.is_empty(),
-            "enter_scatter_mode flushes L2 into partition chunks"
-        );
-        for &(key, hash) in &tail {
-            assert_eq!(key.hash, hash, "scatter key carries its evaluated hash");
-        }
-        assert!(stats.hashes < n, "adjacent duplicate rows reuse hashes");
-
-        // Merge all flushed and scattered partitions through fixed-layout MergeTable.
-        let finished = worker.finish(0, &aggs).expect("finish");
-        let flushed_groups: usize = finished
-            .flushed
-            .iter()
-            .flat_map(|v| v.iter())
-            .map(|c| c.keys.len())
-            .sum();
-        assert_eq!(
-            flushed_groups, cap,
-            "L2 flushed exactly cap distinct groups"
-        );
-        let flushed_rows: u64 = finished
-            .flushed
-            .iter()
-            .flat_map(|v| v.iter())
-            .flat_map(|c| c.accs.chunks_exact(aggs.len()).map(|s| s[0].lo))
-            .sum();
-        let scattered_rows: u64 = finished
-            .scattered
-            .iter()
-            .flat_map(|v| v.iter())
-            .map(|p| p.keys.len() as u64)
-            .sum();
-        assert_eq!(
-            flushed_rows + scattered_rows,
-            n as u64,
-            "every row is either L2-aggregated or scattered"
-        );
-        let store = StrStore::single(&dicts, arena.as_slice());
-        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-        let out_schema: SchemaRef = Arc::new(Schema::empty());
-        let ingest_res = IngestReservationPool::default();
-        let ctx = MergeContext {
-            aggs: &aggs,
-            scatter_spec: &spec,
-            mode: AggregateOutputMode::Final,
-            having: &[],
-            top_k: None,
-            num_key_cols: 3,
-            arrow_rows: false,
-            store: &store,
-            hasher: &hasher,
-            output_schema: &out_schema,
-            ingest_res: &ingest_res,
-        };
-        let mut tracked = TrackedReservation::new("composite_merge_test", &pool);
-        let mut table = MergeTable::<HashedGermanStr>::new(&aggs);
-        for (flushed_vec, scattered_vec) in finished.flushed.into_iter().zip(finished.scattered) {
-            table
-                .merge_chunks(flushed_vec, scattered_vec, &ctx, &mut tracked, 0, false)
-                .expect("fixed-layout merge");
-        }
-        assert_eq!(
-            table.generic_replay_rows(),
-            0,
-            "admitted fixed-layout merge must perform 0 generic raw aggregate-column replay rows"
-        );
-
-        let mut unpacked = Vec::with_capacity(table.keys.len() * aggs.len());
-        let mut row_scratch = Vec::with_capacity(aggs.len());
-        let stride = table.word_layout.stride;
-        for gi in 0..table.keys.len() {
-            let gw = if stride > 0 {
-                &table.acc_words[gi * stride..(gi + 1) * stride]
-            } else {
-                &[]
-            };
-            table.word_layout.unpack_group(gw, &aggs, &mut row_scratch);
-            unpacked.extend_from_slice(&row_scratch);
-        }
-        let mut got_count = vec![0u64; CANON_SLOTS];
-        let mut got_sum = vec![0i64; CANON_SLOTS];
-        for (si, key) in table.keys.iter().enumerate() {
-            let c = decode_canon(&store, key.str);
-            let base = si * aggs.len();
-            let count = unpacked[base].lo;
-            let sum = unpacked[base + 1].lo.cast_signed();
-            let avg = unpacked[base + 2];
-            assert_eq!(got_count[c], 0, "group {c} merged exactly once");
-            got_count[c] = count;
-            got_sum[c] = sum;
-            assert_eq!(avg.hi, count);
-            assert_eq!(f64::from_bits(avg.lo), sum as f64);
-        }
-        assert_eq!(got_count, ref_count);
-        assert_eq!(got_sum, ref_sum);
-
-        drop(table);
-        drop(tracked);
-        drop(ingest_res);
-        drop(rows);
-        drop(dicts);
-        drop(reg);
-        assert_eq!(pool.reserved(), 0);
-    }
-
-    /// Forces two distinct composite keys to share an identical 64-bit hash and
-    /// verifies both survive L2 probing with exact separate aggregates and zero
-    /// arena-record allocations on subsequent hits.
-    fn forced_hash_collision_preserves_distinct_groups() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-        let reg = SharedBorrowedDictRegistry::new(&pool, false);
-        let d = register_dict(
-            &reg,
-            &[
-                "host-0".to_owned(),
-                "host-1".to_owned(),
-                "path-0".to_owned(),
-            ],
-        );
-        let dicts = reg.snapshot();
-        let aggs = [
-            AggKind::CountStar,
-            AggKind::Sum {
-                proj_col: 0,
-                input_type: DataType::Int64,
-                output_type: DataType::Int64,
-                input_nullable: false,
-            },
-        ];
-        let spec = ScatterSpec::build(&aggs);
-        let plan = FixedIngestPlan::select(&aggs);
-        let mut worker =
-            WorkerKeyState::<HashedGermanStr>::new_with_pool(&aggs, &spec, Some(&pool))
-                .with_l2_max_entries(CANON_SLOTS + 1);
-        let layout = CompositeLayout {
-            fixed_class: 1,
-            fixed_bytes: 8,
-            valid_bytes: 1,
-            num_strs: 2,
-        };
-        // Force identical hash for both distinct host strings!
-        let mut h_a = d.row(0);
-        let mut h_b = d.row(1);
-        h_a.hash = 0xDEAD_BEEF_CAFE_BABEu64;
-        h_b.hash = 0xDEAD_BEEF_CAFE_BABEu64;
-        let p0 = d.row(2);
-        let rows = CompositeRows {
-            len: 4,
-            cols: vec![vec![h_a, h_b, h_a, h_b], vec![p0, p0, p0, p0]],
-            pred_buf: Vec::new(),
-            case_scratch: CasePredScratch::default(),
-            reservation: None,
-        };
-        let fixed_keys = vec![7u128; 4];
-        let cols = [ResolvedScatterCol::I64 {
-            vals: vec![10, 100, 20, 200],
-            valid: Vec::new(),
-            has_nulls: false,
-        }];
-        let resolved = ResolvedSegment {
-            cols: &cols,
-            agg_to_col: &spec.agg_to_col,
-        };
-        let mut arena = StrArena::new();
-        let mut work = SegmentWorkBufs::default();
-        let mut tail = Vec::new();
-        let mut stats = CompositeIngestStats::default();
-        worker.ingest_composite_segment(
-            &rows,
-            layout,
-            &plan,
-            &fixed_keys,
-            resolved,
-            &aggs,
-            &dicts,
-            &mut arena,
-            &mut work,
-            &mut tail,
-            &mut stats,
-        );
-        assert_eq!(stats.probes, 4);
-        assert_eq!(
-            stats.arena_records, 2,
-            "forced hash collision inserts 2 distinct groups and allocates 0 records on hits"
-        );
-        let (keys, accs) = worker.l2_keys_and_accs();
-        assert_eq!(keys.len(), 2);
-        assert_eq!(keys[0].hash, keys[1].hash, "forced hash collision active");
-        let store = StrStore::single(&dicts, arena.as_slice());
-        let mut by_canon = std::collections::BTreeMap::new();
-        for (si, k) in keys.iter().enumerate() {
-            let c = decode_canon(&store, k.str);
-            by_canon.insert(c, (accs[si * 2].lo, accs[si * 2 + 1].lo.cast_signed()));
-        }
-        assert_eq!(by_canon[&canon(7, 0, Some(0))], (2, 30));
-        assert_eq!(by_canon[&canon(7, 1, Some(0))], (2, 300));
-        drop(worker);
-        drop(dicts);
-        drop(reg);
-        assert_eq!(pool.reserved(), 0);
-    }
-
-    /// End-to-end SQL composite GROUP BY over two string columns plus a fixed
-    /// key: parity with DataFusion for COUNT/SUM/AVG/HAVING/Top-K, actual hash
-    /// evaluations below row count, and a tight pool failing cleanly.
-    async fn sql_composite_parity_and_tight_pool() {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("k", DataType::Int32, false),
-            Field::new("s1", DataType::Utf8, true),
-            Field::new("s2", DataType::Utf8, true),
-            Field::new("v", DataType::Int64, false),
-        ]));
-        let n = 8_192i64 * 7;
-        let run_len = 8i64;
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int32Array::from_iter_values(
-                    (0..n).map(|i| i32::try_from((i / run_len) % 7).expect("k")),
-                )),
-                Arc::new(StringArray::from_iter((0..n).map(|i| {
-                    let g = (i / run_len) % 211;
-                    (g % 23 != 0).then(|| format!("https://s1.example.com/{}/path-segment", g % 31))
-                }))),
-                Arc::new(StringArray::from_iter_values((0..n).map(|i| {
-                    format!(
-                        "https://s2.example.com/{}/path-segment",
-                        ((i / run_len) * 7) % 53
-                    )
-                }))),
-                Arc::new(Int64Array::from_iter_values((0..n).map(|i| i % 1000 - 500))),
-            ],
-        )
-        .expect("batch");
-        let sql = "SELECT k, s1, s2, COUNT(*) AS c, SUM(v) AS s, AVG(v) AS a FROM t \
-                   GROUP BY k, s1, s2 HAVING COUNT(*) > 20 ORDER BY s DESC, c DESC, k, s1, s2 \
-                   LIMIT 15";
-        let n_usize = usize::try_from(n).expect("n");
-        let expected_run_heads = n_usize / usize::try_from(run_len).expect("run_len");
-
-        // Power-of-two run length (8) aligns with every Vortex segment/partition
-        // boundary, yielding exact equality for `hashes_computed`.
-        let ctx_single =
-            setup_vortex_table(std::slice::from_ref(&batch), 1, Some(64 * 1024 * 1024)).await;
-        let hashes_single = super::super::tests::assert_fused_parity(
-            &ctx_single,
-            sql,
-            "layout=RowBytes(CompositeDict)",
-        )
-        .await
-        .expect("hashes_computed metric");
-        assert_eq!(
-            hashes_single, expected_run_heads,
-            "1-partition hashes_computed must equal exact run-head count"
-        );
-
-        let ctx = setup_vortex_table(std::slice::from_ref(&batch), 2, Some(64 * 1024 * 1024)).await;
-        let hashes =
-            super::super::tests::assert_fused_parity(&ctx, sql, "layout=RowBytes(CompositeDict)")
-                .await
-                .expect("hashes_computed metric");
-        assert_eq!(
-            hashes, expected_run_heads,
-            "2-partition hashes_computed must equal exact run-head count"
-        );
-
-        // Tight-pool OOM during ingest.
-        let oom_ctx = setup_vortex_table(&[batch], 2, Some(8 * 1024)).await;
-        let pool = Arc::clone(&oom_ctx.runtime_env().memory_pool);
-        let plan = fuse_vortex_plans(
-            oom_ctx
-                .sql(sql)
-                .await
-                .expect("sql")
-                .create_physical_plan()
-                .await
-                .expect("plan"),
-        );
-        let res = collect(plan, oom_ctx.task_ctx()).await;
-        assert!(
-            matches!(res, Err(DataFusionError::ResourcesExhausted(_))),
-            "tight pool must fail with ResourcesExhausted: {res:?}"
-        );
-        assert_eq!(
-            pool.reserved(),
-            0,
-            "tight-pool OOM releases every reservation"
-        );
-    }
-
-    /// Exercises tight-pool OOM specifically inside `MergeTable` fixed-layout
-    /// merge admission, asserting `ResourcesExhausted` and `pool.reserved() == 0`.
-    fn merge_table_fixed_layout_tight_pool_oom() {
-        let ingest_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-        let reg = SharedBorrowedDictRegistry::new(&ingest_pool, false);
-        let host_strs: Vec<String> = (0..HOSTS).map(|h| format!("host-{h}")).collect();
-        let path_strs: Vec<String> = (0..PATHS).map(|p| format!("path-{p}")).collect();
-        let h_dict = register_dict(&reg, &host_strs);
-        let p_dict = register_dict(&reg, &path_strs);
-        let dicts = reg.snapshot();
-        let aggs = [
-            AggKind::CountStar,
-            AggKind::Sum {
-                proj_col: 0,
-                input_type: DataType::Int64,
-                output_type: DataType::Int64,
-                input_nullable: false,
-            },
-            AggKind::Avg {
-                proj_col: 0,
-                input_type: DataType::Int64,
-                input_nullable: false,
-            },
-        ];
-        let spec = ScatterSpec::build(&aggs);
-        let plan = FixedIngestPlan::select(&aggs);
-        let mut worker =
-            WorkerKeyState::<HashedGermanStr>::new_with_pool(&aggs, &spec, Some(&ingest_pool))
-                .with_l2_max_entries(256);
-        let layout = CompositeLayout {
-            fixed_class: 1,
-            fixed_bytes: 8,
-            valid_bytes: 1,
-            num_strs: 2,
-        };
-        let n = 4_096usize;
-        let mut rows = CompositeRows {
-            len: n,
-            cols: vec![Vec::with_capacity(n), Vec::with_capacity(n)],
-            pred_buf: Vec::new(),
-            case_scratch: CasePredScratch::default(),
-            reservation: None,
-        };
-        let mut fixed_keys = Vec::with_capacity(n);
-        for i in 0..n {
-            let g = i % GROUPS;
-            fixed_keys.push((g % FIXED) as u128);
-            rows.cols[0].push(h_dict.row(g % HOSTS));
-            rows.cols[1].push(p_dict.row(g / HOSTS));
-        }
-        let cols = [ResolvedScatterCol::I64 {
-            vals: (0..i64::try_from(n).expect("n fits i64")).collect(),
-            valid: Vec::new(),
-            has_nulls: false,
-        }];
-        let resolved = ResolvedSegment {
-            cols: &cols,
-            agg_to_col: &spec.agg_to_col,
-        };
-        let mut arena = StrArena::new();
-        let mut work = SegmentWorkBufs::default();
-        let mut tail = Vec::new();
-        let mut stats = CompositeIngestStats::default();
-        worker.ingest_composite_segment(
-            &rows,
-            layout,
-            &plan,
-            &fixed_keys,
-            resolved,
-            &aggs,
-            &dicts,
-            &mut arena,
-            &mut work,
-            &mut tail,
-            &mut stats,
-        );
-        drop(work);
-        let finished = worker.finish(0, &aggs).expect("finish");
-        let store = StrStore::single(&dicts, arena.as_slice());
-        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-        let out_schema: SchemaRef = Arc::new(Schema::empty());
-        let ingest_res = IngestReservationPool::default();
-        let ctx = MergeContext {
-            aggs: &aggs,
-            scatter_spec: &spec,
-            mode: AggregateOutputMode::Final,
-            having: &[],
-            top_k: None,
-            num_key_cols: 3,
-            arrow_rows: false,
-            store: &store,
-            hasher: &hasher,
-            output_schema: &out_schema,
-            ingest_res: &ingest_res,
-        };
-
-        // 4 KiB merge pool admits initial entries then exhausts during fixed-layout merge growth.
-        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024));
-        let mut tracked = TrackedReservation::new("composite_merge_oom", &tight_pool);
-        let mut table = MergeTable::<HashedGermanStr>::new(&aggs);
-        let mut saw_oom = false;
-        for (flushed_vec, scattered_vec) in finished.flushed.into_iter().zip(finished.scattered) {
-            match table.merge_chunks(flushed_vec, scattered_vec, &ctx, &mut tracked, 0, false) {
-                Ok(()) => {}
-                Err(DataFusionError::ResourcesExhausted(_)) => {
-                    saw_oom = true;
-                    break;
-                }
-                Err(other) => panic!("expected ResourcesExhausted, got {other:?}"),
-            }
-        }
-        assert!(
-            saw_oom,
-            "4 KiB merge pool must trigger ResourcesExhausted during fixed-layout merge"
-        );
-        assert_eq!(table.generic_replay_rows(), 0);
-        drop(table);
-        drop(tracked);
-        assert_eq!(
-            tight_pool.reserved(),
-            0,
-            "MergeTable OOM must release every reservation"
-        );
-        drop(ingest_res);
-        drop(rows);
-        drop(dicts);
-        drop(reg);
-        assert_eq!(ingest_pool.reserved(), 0);
-    }
-
-    /// Verifies that a 5-deep right-nested `AND`/`OR` `CASE` predicate tree
-    /// pre-admits all 5 `rhs_stack` slots up front via `max_rhs_depth` so
-    /// unwinding never reallocates `rhs_stack` and releases every reservation.
-    fn right_nested_case_pred_pre_admits_rhs_stack_without_unwind_realloc() {
-        use super::super::super::key_layout::{CaseIntPred, IntCmpOp};
-        use super::{max_rhs_depth, pre_admit_vec_reserve};
-
-        let leaf = |rhs: i64| CaseIntPred::ColCmpI64 {
-            proj_col: 0,
-            op: IntCmpOp::Gt,
-            rhs,
-        };
-        let pred = CaseIntPred::And(
-            Box::new(leaf(0)),
-            Box::new(CaseIntPred::Or(
-                Box::new(leaf(1)),
-                Box::new(CaseIntPred::And(
-                    Box::new(leaf(2)),
-                    Box::new(CaseIntPred::Or(
-                        Box::new(leaf(3)),
-                        Box::new(CaseIntPred::And(Box::new(leaf(4)), Box::new(leaf(5)))),
-                    )),
-                )),
-            )),
-        );
-        let depth = max_rhs_depth(&pred);
-        assert_eq!(depth, 5, "5-deep right-nested AND/OR needs 5 RHS buffers");
-
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
-        let mut res = TrackedReservation::new("case_rhs_depth_test", &pool);
-        let mut scratch = CasePredScratch::default();
-        pre_admit_vec_reserve(&mut scratch.rhs_stack, depth, &mut res, 0)
-            .expect("pre-admit 5 RHS slots");
-        let ptr_before = scratch.rhs_stack.as_ptr();
-        let cap_before = scratch.rhs_stack.capacity();
-        assert!(cap_before >= depth);
-        // Simulate 5-deep right recursion popping and unwinding without realloc.
-        let mut live = Vec::with_capacity(depth);
-        for _ in 0..depth {
-            live.push(scratch.rhs_stack.pop().unwrap_or_default());
-        }
-        for buf in live.into_iter().rev() {
-            scratch.rhs_stack.push(buf);
-        }
-        assert_eq!(scratch.rhs_stack.len(), depth);
-        assert_eq!(
-            scratch.rhs_stack.as_ptr(),
-            ptr_before,
-            "unwind must not reallocate rhs_stack"
-        );
-        assert_eq!(scratch.rhs_stack.capacity(), cap_before);
-        drop(scratch);
-        drop(res);
-        assert_eq!(pool.reserved(), 0);
-    }
-
-    /// Composite multi-aggregate ingest probes each selected row once (adjacent
-    /// identical rows reuse the probe), allocates arena records only on L2
-    /// misses, counts only actual hash evaluations, and keeps exact
-    /// COUNT/SUM/AVG/HAVING/Top-K parity across dictionaries with differing code
-    /// assignments, at 100M streamed rows, under overflow, and end to end.
-    #[tokio::test]
-    async fn composite_multiagg_100m_rows_single_probe_exact_merge() {
-        stream_single_probe_exact_merge();
-        overflow_tail_and_fixed_layout_exact_merge();
-        forced_hash_collision_preserves_distinct_groups();
-        merge_table_fixed_layout_tight_pool_oom();
-        right_nested_case_pred_pre_admits_rhs_stack_without_unwind_realloc();
-        sql_composite_parity_and_tight_pool().await;
-    }
-}
+mod tests;

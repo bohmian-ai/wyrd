@@ -335,6 +335,87 @@ pub(super) fn snapshot_thread_scatter_metrics()
     )
 }
 
+thread_local! {
+    /// Nesting depth of active merge-phase execution on the current thread.
+    static MERGE_RESCATTER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Number of pairs physically written through [`write_block`] (including
+    /// [`append_scatter_burst`]) while a merge-phase scope is active on this
+    /// thread.
+    static MERGE_RESCATTER_WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII scope marking the current thread as executing merge-phase work so
+/// every physical destination write through [`write_block`] or
+/// [`append_scatter_burst`] is counted as a merge-side rescatter write.
+pub(in crate::oracle::fused) struct MergeRescatterScope {
+    /// Previous nesting depth restored on drop.
+    prev_depth: usize,
+    /// Previous accumulated count preserved across nested scopes.
+    prev_writes: u64,
+}
+
+impl MergeRescatterScope {
+    /// Enters a merge-phase rescatter tracking scope on the current thread.
+    pub(in crate::oracle::fused) fn enter() -> Self {
+        let prev_depth = MERGE_RESCATTER_DEPTH.with(|d| {
+            let prev = d.get();
+            d.set(prev.saturating_add(1));
+            prev
+        });
+        let prev_writes = MERGE_RESCATTER_WRITES.with(|c| c.replace(0));
+        Self {
+            prev_depth,
+            prev_writes,
+        }
+    }
+
+    /// Drains merge-side physical pair writes recorded on this thread since
+    /// entering this scope or the last drain.
+    pub(super) fn drain(&self) -> u64 {
+        MERGE_RESCATTER_WRITES.with(|c| c.replace(0))
+    }
+
+    /// Runs `f` inside a [`MergeRescatterScope`] and folds any merge-side
+    /// destination writes observed on this thread into the returned telemetry.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `f`.
+    pub(super) fn run_telemetry(
+        f: impl FnOnce() -> DataFusionResult<super::metrics::OwnerFoldTelemetry>,
+    ) -> DataFusionResult<super::metrics::OwnerFoldTelemetry> {
+        let scope = Self::enter();
+        let mut res = f();
+        if let Ok(ref mut telemetry) = res {
+            telemetry.rescattered_pairs = telemetry.rescattered_pairs.saturating_add(scope.drain());
+        }
+        res
+    }
+}
+
+impl Drop for MergeRescatterScope {
+    fn drop(&mut self) {
+        let remaining = MERGE_RESCATTER_WRITES.with(|c| c.replace(self.prev_writes));
+        if self.prev_depth > 0 && remaining > 0 {
+            MERGE_RESCATTER_WRITES.with(|c| c.set(c.get().saturating_add(remaining)));
+        }
+        MERGE_RESCATTER_DEPTH.with(|d| d.set(self.prev_depth));
+    }
+}
+
+/// Drains any merge-side destination writes recorded on the current thread
+/// while a [`MergeRescatterScope`] is active.
+#[inline]
+pub(super) fn drain_thread_merge_rescatter_writes() -> u64 {
+    MERGE_RESCATTER_DEPTH.with(|d| {
+        if d.get() > 0 {
+            MERGE_RESCATTER_WRITES.with(|c| c.replace(0))
+        } else {
+            0
+        }
+    })
+}
+
 /// The only payload write for a partition block.
 pub(super) fn write_block<T: Copy>(block: &mut Vec<T>, entries: &[T]) {
     #[cfg(test)]
@@ -342,6 +423,12 @@ pub(super) fn write_block<T: Copy>(block: &mut Vec<T>, entries: &[T]) {
         BLOCK_WRITES.fetch_add(entries.len(), Ordering::Relaxed);
         THREAD_BLOCK_WRITES.with(|c| c.set(c.get().saturating_add(entries.len())));
     }
+    MERGE_RESCATTER_DEPTH.with(|d| {
+        if d.get() > 0 {
+            let count = u64::try_from(entries.len()).unwrap_or(u64::MAX);
+            MERGE_RESCATTER_WRITES.with(|c| c.set(c.get().saturating_add(count)));
+        }
+    });
     block.extend_from_slice(entries);
 }
 
@@ -351,7 +438,7 @@ pub(super) fn write_block<T: Copy>(block: &mut Vec<T>, entries: &[T]) {
 /// # Errors
 ///
 /// Returns a resource error if the new blocks cannot be admitted.
-pub(super) fn append_scatter_burst<T: Copy>(
+pub(in crate::oracle::fused) fn append_scatter_burst<T: Copy>(
     active: &mut Vec<T>,
     completed: &mut Vec<Vec<T>>,
     records: usize,
@@ -977,6 +1064,48 @@ pub(crate) fn owner_run_raw_visits() -> usize {
     OWNER_RUN_RAW_VISITS.load(Ordering::SeqCst)
 }
 
+/// Visits one contiguous `slice` of cached owner-run entries, applying an
+/// optional `(plan, part_idx)` extra-bit filter and polling `cancel` every
+/// 4,096 entries.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation or propagates any
+/// error from `on_entry`.
+fn visit_owner_run_slice(
+    dict_id: u32,
+    slice: &[crate::oracle::fused::merge::owner_runs::OwnerRunEntry],
+    extra_filter: Option<(PartitionPlan, usize)>,
+    visited: &mut usize,
+    cancel: Option<&CancellationToken>,
+    on_entry: &mut impl FnMut(GlobalDictEntry) -> DataFusionResult<std::ops::ControlFlow<()>>,
+) -> DataFusionResult<std::ops::ControlFlow<()>> {
+    #[cfg(test)]
+    {
+        observe_source_slice(slice);
+        OWNER_RUN_RAW_VISITS.fetch_add(slice.len(), Ordering::Relaxed);
+    }
+    for &run_entry in slice {
+        if (*visited).is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        *visited = visited.wrapping_add(1);
+        if let Some((plan, part_idx)) = extra_filter
+            && plan.partition_for_hash(run_entry.val_hash) != part_idx
+        {
+            continue;
+        }
+        let entry = GlobalDictEntry {
+            val_hash: run_entry.val_hash,
+            code_ref: DictCodeRef::new(dict_id, run_entry.code),
+        };
+        if on_entry(entry)?.is_break() {
+            return Ok(std::ops::ControlFlow::Break(()));
+        }
+    }
+    Ok(std::ops::ControlFlow::Continue(()))
+}
+
 /// Visits every [`GlobalDictEntry`] in `owner_runs` belonging to runtime
 /// partition `part_idx` under `plan`, invoking `on_entry` and polling `cancel`
 /// every 4,096 entries.
@@ -1007,52 +1136,34 @@ pub(super) fn visit_owner_run_entries_for_partition(
                     if hi <= lo {
                         continue;
                     }
-                    let slice = run.slice(lo, hi);
-                    #[cfg(test)]
+                    if visit_owner_run_slice(
+                        *dict_id,
+                        run.slice(lo, hi),
+                        None,
+                        &mut visited,
+                        cancel,
+                        &mut on_entry,
+                    )?
+                    .is_break()
                     {
-                        observe_source_slice(slice);
-                        OWNER_RUN_RAW_VISITS.fetch_add(slice.len(), Ordering::Relaxed);
-                    }
-                    for &run_entry in slice {
-                        if visited.is_multiple_of(4_096)
-                            && cancel.is_some_and(CancellationToken::is_cancelled)
-                        {
-                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                        }
-                        visited = visited.wrapping_add(1);
-                        let entry = GlobalDictEntry {
-                            val_hash: run_entry.val_hash,
-                            code_ref: DictCodeRef::new(*dict_id, run_entry.code),
-                        };
-                        if on_entry(entry)?.is_break() {
-                            return Ok(std::ops::ControlFlow::Break(()));
-                        }
+                        return Ok(std::ops::ControlFlow::Break(()));
                     }
                 }
             }
             std::cmp::Ordering::Less => {
                 let mut run_p = part_idx;
                 while run_p < OWNER_RUN_PARTITIONS {
-                    let slice = run.partition(run_p);
-                    #[cfg(test)]
+                    if visit_owner_run_slice(
+                        *dict_id,
+                        run.partition(run_p),
+                        None,
+                        &mut visited,
+                        cancel,
+                        &mut on_entry,
+                    )?
+                    .is_break()
                     {
-                        observe_source_slice(slice);
-                        OWNER_RUN_RAW_VISITS.fetch_add(slice.len(), Ordering::Relaxed);
-                    }
-                    for &run_entry in slice {
-                        if visited.is_multiple_of(4_096)
-                            && cancel.is_some_and(CancellationToken::is_cancelled)
-                        {
-                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                        }
-                        visited = visited.wrapping_add(1);
-                        let entry = GlobalDictEntry {
-                            val_hash: run_entry.val_hash,
-                            code_ref: DictCodeRef::new(*dict_id, run_entry.code),
-                        };
-                        if on_entry(entry)?.is_break() {
-                            return Ok(std::ops::ControlFlow::Break(()));
-                        }
+                        return Ok(std::ops::ControlFlow::Break(()));
                     }
                     run_p += num_parts;
                 }
@@ -1064,39 +1175,22 @@ pub(super) fn visit_owner_run_entries_for_partition(
                 let extra_bits = u32::from(plan.opened_bits).saturating_sub(base_bits);
                 let sb_prefix = (part_idx >> base_bits) & (OWNER_RUN_SUB_BUCKETS - 1);
                 let sb_step = 1usize << extra_bits.min(sub_bits);
-                let needs_extra_filter = extra_bits > sub_bits;
+                let extra_filter = (extra_bits > sub_bits).then_some((plan, part_idx));
                 let mut sb = sb_prefix;
                 while sb < OWNER_RUN_SUB_BUCKETS {
                     let (lo, hi) = run.bucket_bounds(run_p, sb);
-                    if hi > lo {
-                        let slice = run.slice(lo, hi);
-                        #[cfg(test)]
-                        {
-                            observe_source_slice(slice);
-                            OWNER_RUN_RAW_VISITS.fetch_add(slice.len(), Ordering::Relaxed);
-                        }
-                        for &run_entry in slice {
-                            if visited.is_multiple_of(4_096)
-                                && cancel.is_some_and(CancellationToken::is_cancelled)
-                            {
-                                return Err(DataFusionError::Execution(
-                                    "query cancelled".to_owned(),
-                                ));
-                            }
-                            visited = visited.wrapping_add(1);
-                            if needs_extra_filter
-                                && plan.partition_for_hash(run_entry.val_hash) != part_idx
-                            {
-                                continue;
-                            }
-                            let entry = GlobalDictEntry {
-                                val_hash: run_entry.val_hash,
-                                code_ref: DictCodeRef::new(*dict_id, run_entry.code),
-                            };
-                            if on_entry(entry)?.is_break() {
-                                return Ok(std::ops::ControlFlow::Break(()));
-                            }
-                        }
+                    if hi > lo
+                        && visit_owner_run_slice(
+                            *dict_id,
+                            run.slice(lo, hi),
+                            extra_filter,
+                            &mut visited,
+                            cancel,
+                            &mut on_entry,
+                        )?
+                        .is_break()
+                    {
+                        return Ok(std::ops::ControlFlow::Break(()));
                     }
                     sb += sb_step;
                 }
@@ -1484,32 +1578,57 @@ struct MixedGlobalFoldInput<'a> {
     ctx: &'a DedupContext<'a>,
 }
 
-/// Recursively folds mixed dictionary + arena global byte chunks matching
-/// `filter` into one pre-sized reusable [`MixedGlobalDedupScratch`], refining
-/// 8-way on overflow without re-scattering source runs.
+/// Scans chunked mixed global byte entries matching `filter` into `dedup`,
+/// returning `Some(val_hash)` on bounded capacity overflow or `None` when all
+/// chunks complete.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError::ResourcesExhausted`] if route bits are exhausted
-/// or all colliding entries share the same hash, or [`DataFusionError::Execution`]
-/// on cancellation.
-fn fold_global_mixed_bytes_subsplit(
+/// Returns [`DataFusionError::Execution`] on cancellation.
+fn scan_mixed_global_chunks<T: Copy>(
+    chunks: &[Vec<T>],
+    filter: SubSplitFilter,
+    input: &MixedGlobalFoldInput<'_>,
+    dedup: &mut MixedGlobalDedupScratch,
+    project: impl Fn(T) -> (u64, MixedGlobalByteEntry),
+) -> DataFusionResult<Option<u64>> {
+    let mut seen_checked = 0usize;
+    for chunk in chunks {
+        for &item in chunk {
+            if seen_checked.is_multiple_of(4_096)
+                && input
+                    .ctx
+                    .cancel
+                    .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            seen_checked = seen_checked.wrapping_add(1);
+            let (hash, entry) = project(item);
+            if !filter.matches(hash) {
+                continue;
+            }
+            match dedup.try_insert_bounded(entry, input.max_entries, input.ctx.arena, input.dicts) {
+                BoundedPairInsert::Duplicate | BoundedPairInsert::Inserted => {}
+                BoundedPairInsert::Overflow => return Ok(Some(hash)),
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Scans cached owner runs, dictionary chunks, and arena chunks matching
+/// `filter` into `dedup`, returning `Some(overflow_hash)` on capacity overflow.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation.
+fn scan_global_mixed_bytes_leaf(
     input: &MixedGlobalFoldInput<'_>,
     filter: SubSplitFilter,
     dedup: &mut MixedGlobalDedupScratch,
-    count: &mut u64,
-    on_unique_bytes: &mut impl FnMut(&[u8]) -> DataFusionResult<()>,
-) -> DataFusionResult<()> {
-    if input
-        .ctx
-        .cancel
-        .is_some_and(CancellationToken::is_cancelled)
-    {
-        return Err(DataFusionError::Execution("query cancelled".to_owned()));
-    }
-    dedup.reset();
+) -> DataFusionResult<Option<u64>> {
     let mut overflow_hash: Option<u64> = None;
-
     let run_flow = visit_owner_run_entries_for_partition(
         input.part_idx,
         input.ctx.partition_plan,
@@ -1535,70 +1654,44 @@ fn fold_global_mixed_bytes_subsplit(
             }
         },
     )?;
-
-    if run_flow.is_continue() {
-        let mut seen_checked = 0usize;
-        'dict_scan: for chunk in input.dict_chunks {
-            for &d in chunk {
-                if seen_checked.is_multiple_of(4_096)
-                    && input
-                        .ctx
-                        .cancel
-                        .is_some_and(CancellationToken::is_cancelled)
-                {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                seen_checked = seen_checked.wrapping_add(1);
-                if !filter.matches(d.val_hash) {
-                    continue;
-                }
-                match dedup.try_insert_bounded(
-                    MixedGlobalByteEntry::Dict(d),
-                    input.max_entries,
-                    input.ctx.arena,
-                    input.dicts,
-                ) {
-                    BoundedPairInsert::Duplicate | BoundedPairInsert::Inserted => {}
-                    BoundedPairInsert::Overflow => {
-                        overflow_hash = Some(d.val_hash);
-                        break 'dict_scan;
-                    }
-                }
-            }
-        }
+    if run_flow.is_break() {
+        return Ok(overflow_hash);
     }
-
-    if overflow_hash.is_none() {
-        let mut seen_checked = 0usize;
-        'arena_scan: for chunk in input.arena_chunks {
-            for &p in chunk {
-                if seen_checked.is_multiple_of(4_096)
-                    && input
-                        .ctx
-                        .cancel
-                        .is_some_and(CancellationToken::is_cancelled)
-                {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                seen_checked = seen_checked.wrapping_add(1);
-                if !filter.matches(p.val.hash) {
-                    continue;
-                }
-                match dedup.try_insert_bounded(
-                    MixedGlobalByteEntry::Arena(p.val),
-                    input.max_entries,
-                    input.ctx.arena,
-                    input.dicts,
-                ) {
-                    BoundedPairInsert::Duplicate | BoundedPairInsert::Inserted => {}
-                    BoundedPairInsert::Overflow => {
-                        overflow_hash = Some(p.val.hash);
-                        break 'arena_scan;
-                    }
-                }
-            }
-        }
+    if let Some(hash) = scan_mixed_global_chunks(input.dict_chunks, filter, input, dedup, |d| {
+        (d.val_hash, MixedGlobalByteEntry::Dict(d))
+    })? {
+        return Ok(Some(hash));
     }
+    scan_mixed_global_chunks(input.arena_chunks, filter, input, dedup, |p| {
+        (p.val.hash, MixedGlobalByteEntry::Arena(p.val))
+    })
+}
+
+/// Recursively folds mixed dictionary + arena global byte chunks matching
+/// `filter` into one pre-sized reusable [`MixedGlobalDedupScratch`], refining
+/// 8-way on overflow without re-scattering source runs.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if route bits are exhausted
+/// or all colliding entries share the same hash, or [`DataFusionError::Execution`]
+/// on cancellation.
+fn fold_global_mixed_bytes_subsplit(
+    input: &MixedGlobalFoldInput<'_>,
+    filter: SubSplitFilter,
+    dedup: &mut MixedGlobalDedupScratch,
+    count: &mut u64,
+    on_unique_bytes: &mut impl FnMut(&[u8]) -> DataFusionResult<()>,
+) -> DataFusionResult<()> {
+    if input
+        .ctx
+        .cancel
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+    }
+    dedup.reset();
+    let overflow_hash = scan_global_mixed_bytes_leaf(input, filter, dedup)?;
 
     if let Some(ov_hash) = overflow_hash {
         let all_same_hash =

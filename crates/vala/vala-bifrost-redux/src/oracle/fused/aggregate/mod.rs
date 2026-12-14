@@ -152,24 +152,84 @@ impl ScalarAggState {
         }
     }
 
+    /// Merges one ordered integer extremum state (`MIN` when `prefer_less`,
+    /// `MAX` otherwise).
+    #[inline]
+    fn merge_ord<T: Ord + Copy>(
+        value: &mut T,
+        has_value: &mut bool,
+        src_val: T,
+        src_has: bool,
+        prefer_less: bool,
+    ) {
+        if src_has {
+            *value = if !*has_value {
+                src_val
+            } else if prefer_less {
+                (*value).min(src_val)
+            } else {
+                (*value).max(src_val)
+            };
+            *has_value = true;
+        }
+    }
+
+    /// Merges one `f64` extremum state using IEEE 754 `total_cmp` (`MIN` when
+    /// `prefer_less`, `MAX` otherwise).
+    #[inline]
+    fn merge_f64(
+        value: &mut f64,
+        has_value: &mut bool,
+        src_val: f64,
+        src_has: bool,
+        prefer_less: bool,
+    ) {
+        if src_has {
+            let better = if prefer_less {
+                src_val.total_cmp(value).is_lt()
+            } else {
+                src_val.total_cmp(value).is_gt()
+            };
+            if !*has_value || better {
+                *value = src_val;
+            }
+            *has_value = true;
+        }
+    }
+
+    /// Merges one variable-width byte extremum state (`MIN` when
+    /// `prefer_less`, `MAX` otherwise).
+    fn merge_bytes(dst: &mut Option<Vec<u8>>, src: &[u8], prefer_less: bool) {
+        match dst {
+            Some(cur) => {
+                let better = if prefer_less {
+                    src < cur.as_slice()
+                } else {
+                    src > cur.as_slice()
+                };
+                if better {
+                    cur.clear();
+                    cur.extend_from_slice(src);
+                }
+            }
+            None => *dst = Some(src.to_vec()),
+        }
+    }
+
     /// Merges `other` into `self` for combining per-file or per-worker scalar
     /// states.
     pub fn merge_from(&mut self, other: &Self) {
         match (self, other) {
-            (Self::Count(dst), Self::Count(src)) => {
-                *dst = dst.wrapping_add(*src);
-            }
+            (Self::Count(dst), Self::Count(src)) => *dst = dst.wrapping_add(*src),
             (
                 Self::SumI64 { sum, has_value },
                 Self::SumI64 {
                     sum: s_sum,
                     has_value: s_has,
                 },
-            ) => {
-                if *s_has {
-                    *sum = sum.wrapping_add(*s_sum);
-                    *has_value = true;
-                }
+            ) if *s_has => {
+                *sum = sum.wrapping_add(*s_sum);
+                *has_value = true;
             }
             (
                 Self::SumU64 { sum, has_value },
@@ -177,11 +237,9 @@ impl ScalarAggState {
                     sum: s_sum,
                     has_value: s_has,
                 },
-            ) => {
-                if *s_has {
-                    *sum = sum.wrapping_add(*s_sum);
-                    *has_value = true;
-                }
+            ) if *s_has => {
+                *sum = sum.wrapping_add(*s_sum);
+                *has_value = true;
             }
             (
                 Self::SumF64 { sum, has_value },
@@ -189,11 +247,9 @@ impl ScalarAggState {
                     sum: s_sum,
                     has_value: s_has,
                 },
-            ) => {
-                if *s_has {
-                    *sum += *s_sum;
-                    *has_value = true;
-                }
+            ) if *s_has => {
+                *sum += *s_sum;
+                *has_value = true;
             }
             (
                 Self::Avg { sum, count },
@@ -201,11 +257,9 @@ impl ScalarAggState {
                     sum: s_sum,
                     count: s_cnt,
                 },
-            ) => {
-                if *s_cnt > 0 {
-                    *sum += *s_sum;
-                    *count = count.saturating_add(*s_cnt);
-                }
+            ) if *s_cnt > 0 => {
+                *sum += *s_sum;
+                *count = count.saturating_add(*s_cnt);
             }
             (
                 Self::MinI64 { value, has_value },
@@ -213,110 +267,48 @@ impl ScalarAggState {
                     value: s_val,
                     has_value: s_has,
                 },
-            ) => {
-                if *s_has {
-                    *value = if *has_value {
-                        (*value).min(*s_val)
-                    } else {
-                        *s_val
-                    };
-                    *has_value = true;
-                }
-            }
+            ) => Self::merge_ord(value, has_value, *s_val, *s_has, true),
             (
                 Self::MaxI64 { value, has_value },
                 Self::MaxI64 {
                     value: s_val,
                     has_value: s_has,
                 },
-            ) => {
-                if *s_has {
-                    *value = if *has_value {
-                        (*value).max(*s_val)
-                    } else {
-                        *s_val
-                    };
-                    *has_value = true;
-                }
-            }
+            ) => Self::merge_ord(value, has_value, *s_val, *s_has, false),
             (
                 Self::MinU64 { value, has_value },
                 Self::MinU64 {
                     value: s_val,
                     has_value: s_has,
                 },
-            ) => {
-                if *s_has {
-                    *value = if *has_value {
-                        (*value).min(*s_val)
-                    } else {
-                        *s_val
-                    };
-                    *has_value = true;
-                }
-            }
+            ) => Self::merge_ord(value, has_value, *s_val, *s_has, true),
             (
                 Self::MaxU64 { value, has_value },
                 Self::MaxU64 {
                     value: s_val,
                     has_value: s_has,
                 },
-            ) => {
-                if *s_has {
-                    *value = if *has_value {
-                        (*value).max(*s_val)
-                    } else {
-                        *s_val
-                    };
-                    *has_value = true;
-                }
-            }
+            ) => Self::merge_ord(value, has_value, *s_val, *s_has, false),
             (
                 Self::MinF64 { value, has_value },
                 Self::MinF64 {
                     value: s_val,
                     has_value: s_has,
                 },
-            ) => {
-                if *s_has {
-                    if !*has_value || s_val.total_cmp(value).is_lt() {
-                        *value = *s_val;
-                    }
-                    *has_value = true;
-                }
-            }
+            ) => Self::merge_f64(value, has_value, *s_val, *s_has, true),
             (
                 Self::MaxF64 { value, has_value },
                 Self::MaxF64 {
                     value: s_val,
                     has_value: s_has,
                 },
-            ) => {
-                if *s_has {
-                    if !*has_value || s_val.total_cmp(value).is_gt() {
-                        *value = *s_val;
-                    }
-                    *has_value = true;
-                }
+            ) => Self::merge_f64(value, has_value, *s_val, *s_has, false),
+            (Self::MinBytes(dst), Self::MinBytes(Some(src))) => {
+                Self::merge_bytes(dst, src.as_slice(), true);
             }
-            (Self::MinBytes(dst), Self::MinBytes(Some(src))) => match dst {
-                Some(cur) => {
-                    if src.as_slice() < cur.as_slice() {
-                        cur.clear();
-                        cur.extend_from_slice(src);
-                    }
-                }
-                None => *dst = Some(src.clone()),
-            },
-            (Self::MaxBytes(dst), Self::MaxBytes(Some(src))) => match dst {
-                Some(cur) => {
-                    if src.as_slice() > cur.as_slice() {
-                        cur.clear();
-                        cur.extend_from_slice(src);
-                    }
-                }
-                None => *dst = Some(src.clone()),
-            },
+            (Self::MaxBytes(dst), Self::MaxBytes(Some(src))) => {
+                Self::merge_bytes(dst, src.as_slice(), false);
+            }
             _ => {}
         }
     }

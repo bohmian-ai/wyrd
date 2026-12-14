@@ -1,18 +1,13 @@
-/// Verifies the 4,096-slot direct-mapped L2 heavy-hitter filter on
-/// `WorkerKeyState<HashedGermanStr>`:
-/// Verifies high-cardinality `HashedGermanStr` count-only scatter:
-/// 1. Transitions cleanly from L2 pre-aggregation into direct partitioned scatter
-///    after L2 overflow and preserves exact counts across `redecode_compressed`.
-/// 2. Matches DataFusion SQL results exactly in both `Final` and `Partial`
-///    modes on multi-file Zipfian `GROUP BY url` `COUNT(*)` workloads that
-///    overflow L2 and mix multiple `OnPair` dictionaries.
-#[tokio::test]
-async fn hashed_german_str_scatter_redecode_and_sql_parity() {
-    let hot_urls =
-        mixed_dictionary_counts(crate::oracle::hash_partition::PartitionPlan::default_plan());
-    // --- Part 2: End-to-end Final + Partial SQL parity across 3 Vortex files ---
+/// Builds three Zipfian URL batches with 32 heavy-hitter URLs repeated across
+/// every file, 6,000 distinct per-file URLs (18,000 total > `INGEST_L2_MAX_ENTRIES`),
+/// and periodic `NULL`s to exercise scattered mode and heavy-hitter filtering.
+///
+/// # Panics
+///
+/// Panics if constructing any Arrow [`RecordBatch`] fails.
+fn layouts_build_zipf_url_batches(hot_urls: &[String]) -> Vec<RecordBatch> {
     let schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
-    let mut file_batches = Vec::new();
+    let mut file_batches = Vec::with_capacity(3);
     for file_idx in 0..3usize {
         let mut col: Vec<Option<String>> = Vec::with_capacity(7_000);
         // 32 Zipfian heavy-hitter URLs repeated across every file.
@@ -39,6 +34,23 @@ async fn hashed_german_str_scatter_redecode_and_sql_parity() {
             .expect("batch"),
         );
     }
+    file_batches
+}
+
+/// Verifies the 4,096-slot direct-mapped L2 heavy-hitter filter on
+/// `WorkerKeyState<HashedGermanStr>`:
+/// Verifies high-cardinality `HashedGermanStr` count-only scatter:
+/// 1. Transitions cleanly from L2 pre-aggregation into direct partitioned scatter
+///    after L2 overflow and preserves exact counts across `redecode_compressed`.
+/// 2. Matches DataFusion SQL results exactly in both `Final` and `Partial`
+///    modes on multi-file Zipfian `GROUP BY url` `COUNT(*)` workloads that
+///    overflow L2 and mix multiple `OnPair` dictionaries.
+#[tokio::test]
+async fn hashed_german_str_scatter_redecode_and_sql_parity() {
+    let hot_urls =
+        mixed_dictionary_counts(crate::oracle::hash_partition::PartitionPlan::default_plan());
+    // --- Part 2: End-to-end Final + Partial SQL parity across 3 Vortex files ---
+    let file_batches = layouts_build_zipf_url_batches(&hot_urls);
 
     // Use target_partitions = 1 so the single worker deterministically ingests
     // all 18,000+ distinct URLs (> INGEST_L2_MAX_ENTRIES = 16,384) and exercises
@@ -47,47 +59,16 @@ async fn hashed_german_str_scatter_redecode_and_sql_parity() {
     let sql = "SELECT url, COUNT(*) AS c FROM t GROUP BY url ORDER BY c DESC, url ASC LIMIT 50";
     // Final mode parity
     assert_sql_parity(&ctx, sql, "layout=GermanStr").await;
-
     // Partial mode parity (simulating follower VortexAggregateExec(Partial) -> Final)
-    let df_base = ctx.sql(sql).await.expect("sql base");
-    let base_plan = df_base.create_physical_plan().await.expect("plan base");
-    let base_batches = collect(base_plan, ctx.task_ctx())
-        .await
-        .expect("collect base");
-
-    let df_part = ctx.sql(sql).await.expect("sql part");
-    let part_plan = df_part.create_physical_plan().await.expect("plan part");
-    let mut saw_partial = false;
-    let rewritten = part_plan
-        .transform_up(|node| {
-            if let Some(agg) = node.downcast_ref::<AggregateExec>()
-                && *agg.mode() == datafusion::physical_plan::aggregates::AggregateMode::Partial
-            {
-                let fused = fuse_vortex_plans(Arc::clone(&node));
-                if fused.downcast_ref::<VortexAggregateExec>().is_some()
-                    || fused.name() == "FusedDictGroupExec"
-                {
-                    saw_partial = true;
-                    return Ok(Transformed::yes(fused));
-                }
-            }
-            Ok(Transformed::no(node))
-        })
-        .expect("transform")
-        .data;
-    assert!(saw_partial, "expected Partial VortexAggregateExec fusion");
-    let part_batches = collect(rewritten, ctx.task_ctx())
-        .await
-        .expect("collect part");
-    assert_eq!(
-        batches_to_sorted_lines(&base_batches),
-        batches_to_sorted_lines(&part_batches),
-        "Partial mode scattered execution must match DataFusion baseline exactly"
-    );
+    assert_partial_sql_parity(&ctx, sql).await;
 }
 
 /// Helper verifying that `sql` fuses its follower `AggregateExec(Partial)` into
 /// `VortexAggregateExec(Partial)` and matches DataFusion's baseline output.
+///
+/// # Panics
+///
+/// Panics if planning, partial fusion, execution, or result parity fails.
 async fn assert_partial_sql_parity(ctx: &SessionContext, sql: &str) {
     let df_base = ctx.sql(sql).await.expect("sql base");
     let base_plan = df_base.create_physical_plan().await.expect("plan base");
@@ -129,16 +110,15 @@ async fn assert_partial_sql_parity(ctx: &SessionContext, sql: &str) {
     );
 }
 
-/// Verifies inline-in-`u128`-key payload packing and sign-extending extraction
-/// across `i8`, `i16`, `i32`, `i64`, `u16`, `u32`, `f32`, and `f64` (including
-/// negative values) in both `Final` and `Partial` modes on high-cardinality
-/// (`> INGEST_L2_MAX_ENTRIES`) data so scatter and merge paths both execute.
-#[tokio::test]
-async fn inline_in_key_packing_all_types_final_and_partial_parity() {
-    use super::agg_state::{AggKind, InlineValKind, ScatterSpec};
-    use super::key_layout::KeyLayout;
+/// Verifies direct register sign-extension and bit-extraction for every
+/// [`super::agg_state::InlineValKind`].
+///
+/// # Panics
+///
+/// Panics if any extracted integer or floating-point value mismatches.
+fn layouts_assert_inline_val_kind_extraction() {
+    use super::agg_state::InlineValKind;
 
-    // 1. Direct register sign-extension & bit-extraction verification for every InlineValKind.
     let w_i8 = u128::from((-42i8).cast_unsigned()) << 96;
     assert_eq!(InlineValKind::I8.extract_i64(w_i8, 96), -42);
     assert!((InlineValKind::I8.extract_f64(w_i8, 96) - (-42.0)).abs() < 1e-9);
@@ -177,9 +157,17 @@ async fn inline_in_key_packing_all_types_final_and_partial_parity() {
 
     let w_f64 = u128::from((-456.75f64).to_bits()) << 64;
     assert!((InlineValKind::F64.extract_f64(w_f64, 64) - (-456.75)).abs() < 1e-12);
+}
 
-    // 2. Structural ScatterSpec::build_with_inline checks:
-    //    (Int64, Int32) = 96 bits + i16 (16 bits) + i16 (16 bits) = 128 bits -> inline active.
+/// Verifies structural [`ScatterSpec::build_with_inline`] admission rules:
+/// 128-bit exact fit activates inline packing, while nullable inputs or widths
+/// exceeding 128 bits decline it.
+///
+/// # Panics
+///
+/// Panics if any structural [`ScatterSpec`] or [`KeyLayout`] assertion fails.
+fn layouts_assert_inline_scatter_spec_rules() {
+    // (Int64, Int32) = 96 bits + i16 (16 bits) + i16 (16 bits) = 128 bits -> inline active.
     let q32_keys: Vec<(usize, arrow::datatypes::FieldRef)> = vec![
         (0, Arc::new(Field::new("watch_id", DataType::Int64, false))),
         (1, Arc::new(Field::new("client_ip", DataType::Int32, false))),
@@ -231,9 +219,16 @@ async fn inline_in_key_packing_all_types_final_and_partial_parity() {
     let mut layout_wide = KeyLayout::choose(&q32_keys);
     let spec_wide = ScatterSpec::build_with_inline(&wide_aggs, &[], &q32_keys, &mut layout_wide);
     assert!(spec_wide.inline_payload.is_none());
+}
 
-    // 3. End-to-end Final + Partial parity with > 16,384 distinct groups so workers
-    //    overflow L2 and execute inline-in-key scatter and merge across all types.
+/// Builds a 22,000-row batch with 19,000 distinct `(watch_id, client_ip)` keys
+/// (`> INGEST_L2_MAX_ENTRIES`) and non-null columns spanning every inlineable
+/// integer and floating-point width.
+///
+/// # Panics
+///
+/// Panics if integer conversions or [`RecordBatch`] construction fail.
+fn layouts_build_inline_all_types_batch() -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("watch_id", DataType::Int64, false),
         Field::new("client_ip", DataType::Int32, false),
@@ -275,8 +270,8 @@ async fn inline_in_key_packing_all_types_final_and_partial_parity() {
         v_f32.push(f32::from(i16::try_from((i % 251).cast_signed() - 125).expect("fits")) * 0.5);
         v_f64.push(f64::from(i16::try_from((i % 503).cast_signed() - 251).expect("fits")) * 0.25);
     }
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
+    RecordBatch::try_new(
+        schema,
         vec![
             Arc::new(Int64Array::from(watch_id)),
             Arc::new(Int32Array::from(client_ip)),
@@ -291,7 +286,19 @@ async fn inline_in_key_packing_all_types_final_and_partial_parity() {
             Arc::new(arrow::array::Float64Array::from(v_f64)),
         ],
     )
-    .expect("batch");
+    .expect("batch")
+}
+
+/// Verifies inline-in-`u128`-key payload packing and sign-extending extraction
+/// across `i8`, `i16`, `i32`, `i64`, `u16`, `u32`, `f32`, and `f64` (including
+/// negative values) in both `Final` and `Partial` modes on high-cardinality
+/// (`> INGEST_L2_MAX_ENTRIES`) data so scatter and merge paths both execute.
+#[tokio::test]
+async fn inline_in_key_packing_all_types_final_and_partial_parity() {
+    layouts_assert_inline_val_kind_extraction();
+    layouts_assert_inline_scatter_spec_rules();
+
+    let batch = layouts_build_inline_all_types_batch();
     let ctx = setup_vortex_table(&[batch.clone(), batch], 2, None).await;
 
     // Q32-shaped: (i64, i32) + SUM(i16), AVG(i16), COUNT(*) = 128 bits exact.
@@ -317,14 +324,16 @@ async fn inline_in_key_packing_all_types_final_and_partial_parity() {
     }
 }
 
-/// Verifies deduplicated non-null `COUNT(*)` / `AVG` count words in
-/// [`AccWordLayout`] and end-to-end `Final` + `Partial` parity, including
-/// proving that nullable `AVG` never shares the `COUNT(*)` word.
-#[tokio::test]
-async fn shared_non_null_avg_count_word_final_and_partial_parity() {
-    use super::agg_state::{AccWordLayout, AggKind};
+/// Verifies structural [`super::agg_state::AccWordLayout`] deduplication of
+/// non-null `AVG` and `COUNT(*)` count words, and confirms nullable `AVG`
+/// retains its own count word.
+///
+/// # Panics
+///
+/// Panics if any stride, offset, or shared-count-offset assertion fails.
+fn layouts_assert_shared_avg_word_layouts() {
+    use super::agg_state::AccWordLayout;
 
-    // 1. Structural layout checks.
     let q32_wl = AccWordLayout::new(&[
         AggKind::Sum {
             proj_col: 1,
@@ -388,8 +397,15 @@ async fn shared_non_null_avg_count_word_final_and_partial_parity() {
         "nullable AVG must keep its own count word"
     );
     assert_eq!(nullable_avg.shared_count_offsets, vec![None, None]);
+}
 
-    // 2. End-to-end Final + Partial SQL parity (including NULL rows in nullable AVG).
+/// Builds a 20,000-row batch with non-null `Int16` columns and a nullable
+/// `Int32` column for shared `AVG` count-word parity tests.
+///
+/// # Panics
+///
+/// Panics if integer conversions or [`RecordBatch`] construction fail.
+fn layouts_build_shared_avg_batch() -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int64, false),
         Field::new("nn_a", DataType::Int16, false),
@@ -409,8 +425,8 @@ async fn shared_non_null_avg_count_word_final_and_partial_parity() {
             (i % 3 != 0).then(|| i32::try_from((i % 500).cast_signed() - 250).expect("fits")),
         );
     }
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
+    RecordBatch::try_new(
+        schema,
         vec![
             Arc::new(Int64Array::from(k)),
             Arc::new(arrow::array::Int16Array::from(nn_a)),
@@ -418,7 +434,17 @@ async fn shared_non_null_avg_count_word_final_and_partial_parity() {
             Arc::new(Int32Array::from(opt_c)),
         ],
     )
-    .expect("batch");
+    .expect("batch")
+}
+
+/// Verifies deduplicated non-null `COUNT(*)` / `AVG` count words in
+/// [`AccWordLayout`] and end-to-end `Final` + `Partial` parity, including
+/// proving that nullable `AVG` never shares the `COUNT(*)` word.
+#[tokio::test]
+async fn shared_non_null_avg_count_word_final_and_partial_parity() {
+    layouts_assert_shared_avg_word_layouts();
+
+    let batch = layouts_build_shared_avg_batch();
     let ctx = setup_vortex_table(&[batch.clone(), batch], 2, None).await;
 
     let sqls = [
@@ -441,24 +467,23 @@ async fn shared_non_null_avg_count_word_final_and_partial_parity() {
     }
 }
 
-/// Verifies the bounded source-run fold merge engine on inline-payload `u128`
-/// partitions with forced 8-way subdivision for both exact parity and memory
-/// accounting (`pool.reserved() == 0` on normal drop and on OOM).
-#[test]
-fn source_fold_inline_payload_parity_and_memory_accounting() {
-    use datafusion::common::hash_utils::LocalByteHasher;
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+/// Reference aggregate map `(sum_a, sum_b, count)` keyed by `(k0, k1)` for
+/// source-run fold merge tests.
+type LayoutsSourceFoldExpected = std::collections::HashMap<(i64, i32), (i64, f64, i64)>;
 
-    use super::agg_state::{AccSlot, AggKind, AggregateOutputMode, ScatterSpec};
-    use super::german_str::{BYTE_HASHER_SEED, StrStore};
-    use super::key_layout::KeyLayout;
-    use super::memory::{IngestReservationPool, TrackedReservation};
-    use super::merge::{MergeContext, execute_merge_partition_with_max_groups};
-    use super::partitions::{FlushedPart, PartitionInput, PartitionScatter};
-    use super::top_k::BorrowedSortVal;
-
-    type ExpectedMap = std::collections::HashMap<(i64, i32), (i64, f64, i64)>;
-
+/// Builds the Q32-shaped inline-payload `u128` aggregates, [`ScatterSpec`],
+/// [`super::key_layout::FixedKeySchema`], and output [`SchemaRef`] for
+/// source-run fold merge tests.
+///
+/// # Panics
+///
+/// Panics if inline-payload `FixedU128` layout is not selected.
+fn layouts_source_fold_q32_setup() -> (
+    Vec<AggKind>,
+    ScatterSpec,
+    super::key_layout::FixedKeySchema,
+    SchemaRef,
+) {
     let key_cols: Vec<(usize, arrow::datatypes::FieldRef)> = vec![
         (0, Arc::new(Field::new("k0", DataType::Int64, false))),
         (1, Arc::new(Field::new("k1", DataType::Int32, false))),
@@ -481,10 +506,9 @@ fn source_fold_inline_payload_parity_and_memory_accounting() {
     let scatter_spec = ScatterSpec::build_with_inline(&aggs, &[], &key_cols, &mut layout);
     assert!(scatter_spec.cols.is_empty());
     assert!(scatter_spec.inline_payload.is_some());
-    let KeyLayout::FixedU128(fixed_schema) = &layout else {
+    let KeyLayout::FixedU128(fixed_schema) = layout else {
         panic!("expected FixedU128");
     };
-
     let output_schema = Arc::new(Schema::new(vec![
         Field::new("k0", DataType::Int64, false),
         Field::new("k1", DataType::Int32, false),
@@ -492,85 +516,90 @@ fn source_fold_inline_payload_parity_and_memory_accounting() {
         Field::new("avg_b", DataType::Float64, true),
         Field::new("cnt", DataType::Int64, false),
     ]));
+    (aggs, scatter_spec, fixed_schema, output_schema)
+}
 
-    let build_input = || -> (PartitionInput<u128>, ExpectedMap) {
-        let mut expected: ExpectedMap = std::collections::HashMap::new();
-        let mut flushed = FlushedPart::<u128> {
-            keys: Vec::new(),
-            accs: Vec::new(),
-            depot: None,
-        };
-        for g in 0i64..200 {
-            let k0 = g * 10;
-            let k1 = i32::try_from(g % 37).expect("fits");
-            let key_u128 = u128::from(k0.cast_unsigned()) | (u128::from(k1.cast_unsigned()) << 64);
-            flushed.keys.push(key_u128);
-            flushed.accs.push(AccSlot {
-                lo: 5i64.cast_unsigned(),
-                hi: 1,
-            });
-            flushed.accs.push(AccSlot {
-                lo: (-2.0f64).to_bits(),
-                hi: 1,
-            });
-            flushed.accs.push(AccSlot { lo: 1, hi: 0 });
-            let e = expected.entry((k0, k1)).or_insert((0, 0.0, 0));
-            e.0 += 5;
-            e.1 += -2.0;
-            e.2 += 1;
-        }
-        let mut scattered = PartitionScatter::<u128>::new(&scatter_spec);
-        for i in 0usize..2_000 {
-            let g = i64::try_from(i % 500).expect("fits");
-            let k0 = g * 10;
-            let k1 = i32::try_from(g % 37).expect("fits");
-            let a = i16::try_from((i % 100).cast_signed() - 50).expect("fits");
-            let b = i16::try_from((i % 80).cast_signed() - 40).expect("fits");
-            let packed = u128::from(k0.cast_unsigned())
-                | (u128::from(k1.cast_unsigned()) << 64)
-                | (u128::from(a.cast_unsigned()) << 96)
-                | (u128::from(b.cast_unsigned()) << 112);
-            scattered.keys.push(packed);
-            let e = expected.entry((k0, k1)).or_insert((0, 0.0, 0));
-            e.0 += i64::from(a);
-            e.1 += f64::from(b);
-            e.2 += 1;
-        }
-        (
-            PartitionInput {
-                flushed: vec![flushed],
-                scattered: vec![scattered],
-                ..Default::default()
-            },
-            expected,
-        )
-    };
+/// Builds a mixed flushed + inline-scattered `u128` [`super::partitions::PartitionInput`]
+/// alongside its exact reference aggregates.
+///
+/// # Panics
+///
+/// Panics if integer conversions fail.
+fn layouts_build_source_fold_input(
+    scatter_spec: &ScatterSpec,
+) -> (
+    super::partitions::PartitionInput<u128>,
+    LayoutsSourceFoldExpected,
+) {
+    use super::partitions::{FlushedPart, PartitionInput, PartitionScatter};
 
-    // 1. Parity with forced 8-way subdivision (`max_groups = 64` for 500 keys)
-    //    and zero reservation leak on normal drop.
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-    let store = StrStore::new(&[], &[]);
-    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-    let ingest_res = IngestReservationPool::default();
-    let ctx = MergeContext {
-        aggs: &aggs,
-        scatter_spec: &scatter_spec,
-        mode: AggregateOutputMode::Final,
-        having: &[],
-        top_k: None,
-        num_key_cols: 2,
-        arrow_rows: false,
-        store: &store,
-        hasher: &hasher,
-        output_schema: &output_schema,
-        ingest_res: &ingest_res,
+    let mut expected: LayoutsSourceFoldExpected = std::collections::HashMap::new();
+    let mut flushed = FlushedPart::<u128> {
+        keys: Vec::new(),
+        accs: Vec::new(),
+        depot: None,
     };
-    let (inp, expected) = build_input();
-    let mut tracked = TrackedReservation::new("test_source_fold".to_owned(), &pool);
-    let batches = execute_merge_partition_with_max_groups(
-        inp,
-        &ctx,
-        &mut tracked,
+    for g in 0i64..200 {
+        let k0 = g * 10;
+        let k1 = i32::try_from(g % 37).expect("fits");
+        let key_u128 = u128::from(k0.cast_unsigned()) | (u128::from(k1.cast_unsigned()) << 64);
+        flushed.keys.push(key_u128);
+        flushed.accs.push(AccSlot {
+            lo: 5i64.cast_unsigned(),
+            hi: 1,
+        });
+        flushed.accs.push(AccSlot {
+            lo: (-2.0f64).to_bits(),
+            hi: 1,
+        });
+        flushed.accs.push(AccSlot { lo: 1, hi: 0 });
+        let e = expected.entry((k0, k1)).or_insert((0, 0.0, 0));
+        e.0 += 5;
+        e.1 += -2.0;
+        e.2 += 1;
+    }
+    let mut scattered = PartitionScatter::<u128>::new(scatter_spec);
+    for i in 0usize..2_000 {
+        let g = i64::try_from(i % 500).expect("fits");
+        let k0 = g * 10;
+        let k1 = i32::try_from(g % 37).expect("fits");
+        let a = i16::try_from((i % 100).cast_signed() - 50).expect("fits");
+        let b = i16::try_from((i % 80).cast_signed() - 40).expect("fits");
+        let packed = u128::from(k0.cast_unsigned())
+            | (u128::from(k1.cast_unsigned()) << 64)
+            | (u128::from(a.cast_unsigned()) << 96)
+            | (u128::from(b.cast_unsigned()) << 112);
+        scattered.keys.push(packed);
+        let e = expected.entry((k0, k1)).or_insert((0, 0.0, 0));
+        e.0 += i64::from(a);
+        e.1 += f64::from(b);
+        e.2 += 1;
+    }
+    (
+        PartitionInput {
+            flushed: vec![flushed],
+            scattered: vec![scattered],
+            ..Default::default()
+        },
+        expected,
+    )
+}
+
+/// Executes bounded source-run fold merge with `max_groups = 64` using
+/// `fixed_schema` sort and decode callbacks.
+fn layouts_run_source_fold_merge(
+    input: super::partitions::PartitionInput<u128>,
+    ctx: &super::merge::MergeContext<'_>,
+    tracked: &mut super::memory::TrackedReservation,
+    fixed_schema: &super::key_layout::FixedKeySchema,
+) -> datafusion::error::Result<Vec<RecordBatch>> {
+    use super::merge::execute_merge_partition_with_max_groups;
+    use super::top_k::BorrowedSortVal;
+
+    execute_merge_partition_with_max_groups(
+        input,
+        ctx,
+        tracked,
         64,
         &|k_opt, ci| match k_opt {
             Some(k) => fixed_schema.borrowed_sort_val(k, ci),
@@ -578,17 +607,20 @@ fn source_fold_inline_payload_parity_and_memory_accounting() {
         },
         &|ks| Ok(fixed_schema.decode_keys_opt(ks)),
     )
-    .expect("source-run fold merge succeeds");
-    drop(tracked);
-    assert_eq!(
-        pool.reserved(),
-        0,
-        "pool reservation must return to 0 after source-run fold merge"
-    );
+}
 
-    let mut actual: std::collections::HashMap<(i64, i32), (i64, f64, i64)> =
-        std::collections::HashMap::new();
-    for b in &batches {
+/// Verifies merged source-run fold output batches match `expected` exactly for
+/// every `(k0, k1)` group.
+///
+/// # Panics
+///
+/// Panics if column types or any group's sum, average, or count mismatch.
+fn layouts_assert_source_fold_batches(
+    batches: &[RecordBatch],
+    expected: &LayoutsSourceFoldExpected,
+) {
+    let mut actual: LayoutsSourceFoldExpected = std::collections::HashMap::new();
+    for b in batches {
         let k0s = b
             .column(0)
             .as_any()
@@ -622,35 +654,65 @@ fn source_fold_inline_payload_parity_and_memory_accounting() {
         }
     }
     assert_eq!(actual.len(), expected.len());
-    for (k, (exp_s, exp_sum_b, exp_c)) in &expected {
+    for (k, (exp_s, exp_sum_b, exp_c)) in expected {
         let (act_s, act_avg_b, act_c) = actual[k];
         assert_eq!(act_s, *exp_s);
         assert_eq!(act_c, *exp_c);
         let exp_avg = *exp_sum_b / (*exp_c as f64);
         assert!((act_avg_b - exp_avg).abs() < 1e-9);
     }
+}
+
+/// Verifies the bounded source-run fold merge engine on inline-payload `u128`
+/// partitions with forced 8-way subdivision for both exact parity and memory
+/// accounting (`pool.reserved() == 0` on normal drop and on OOM).
+#[test]
+fn source_fold_inline_payload_parity_and_memory_accounting() {
+    use super::agg_state::AggregateOutputMode;
+    use super::memory::{IngestReservationPool, TrackedReservation};
+    use super::merge::MergeContext;
+
+    let (aggs, scatter_spec, fixed_schema, output_schema) = layouts_source_fold_q32_setup();
+
+    // 1. Parity with forced 8-way subdivision (`max_groups = 64` for 500 keys)
+    //    and zero reservation leak on normal drop.
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let store = StrStore::new(&[], &[]);
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let ingest_res = IngestReservationPool::default();
+    let ctx = MergeContext {
+        aggs: &aggs,
+        scatter_spec: &scatter_spec,
+        mode: AggregateOutputMode::Final,
+        having: &[],
+        top_k: None,
+        num_key_cols: 2,
+        arrow_rows: false,
+        store: &store,
+        hasher: &hasher,
+        output_schema: &output_schema,
+        ingest_res: &ingest_res,
+    };
+    let (inp, expected) = layouts_build_source_fold_input(&scatter_spec);
+    let mut tracked = TrackedReservation::new("test_source_fold".to_owned(), &pool);
+    let batches = layouts_run_source_fold_merge(inp, &ctx, &mut tracked, &fixed_schema)
+        .expect("source-run fold merge succeeds");
+    drop(tracked);
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "pool reservation must return to 0 after source-run fold merge"
+    );
+    layouts_assert_source_fold_batches(&batches, &expected);
 
     // 2. OOM on tiny pool must return Err(ResourcesExhausted) and leave pool.reserved() == 0.
     let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512));
-    let (inp_oom, _) = build_input();
+    let (inp_oom, _) = layouts_build_source_fold_input(&scatter_spec);
     let mut tracked_oom = TrackedReservation::new("test_source_fold_oom".to_owned(), &tiny_pool);
-    let err = execute_merge_partition_with_max_groups(
-        inp_oom,
-        &ctx,
-        &mut tracked_oom,
-        64,
-        &|k_opt, ci| match k_opt {
-            Some(k) => fixed_schema.borrowed_sort_val(k, ci),
-            None => BorrowedSortVal::I64(None),
-        },
-        &|ks| Ok(fixed_schema.decode_keys_opt(ks)),
-    )
-    .expect_err("tiny pool must OOM on source-run fold merge");
+    let err = layouts_run_source_fold_merge(inp_oom, &ctx, &mut tracked_oom, &fixed_schema)
+        .expect_err("tiny pool must OOM on source-run fold merge");
     assert!(
-        matches!(
-            err,
-            datafusion::error::DataFusionError::ResourcesExhausted(_)
-        ),
+        matches!(err, DataFusionError::ResourcesExhausted(_)),
         "expected ResourcesExhausted, got {err:?}"
     );
     drop(tracked_oom);
@@ -661,23 +723,42 @@ fn source_fold_inline_payload_parity_and_memory_accounting() {
     );
 }
 
-/// Verifies that [`IngestSwwcStage`], [`IngestRleSwwcStage`], and
-/// [`IngestSwwcRunStage`] flush every row — including partial-burst remainders
-/// of size 1, 2, and 3 across all 32 partitions — with zero lost rows before
-/// handoff.
-#[test]
-fn ingest_swwc_stage_flush_completeness_with_partial_bursts() {
-    use super::agg_state::{AggKind, ScatterSpec};
-    use super::german_str::{StrStore, mix_u128};
-    use super::ingest::{IngestRleSwwcStage, IngestSwwcRunStage, IngestSwwcStage, WorkerKeyState};
+/// Sums per-key run lengths across all RLE-encoded scattered partition blocks.
+///
+/// # Panics
+///
+/// Panics if any block's `keys.len()` and `run_lens.len()` differ.
+fn layouts_collect_rle_scatter_counts(
+    scattered: &[Vec<super::partitions::PartitionScatter<u128>>],
+) -> std::collections::HashMap<u128, u64> {
+    let mut actual_counts: std::collections::HashMap<u128, u64> = std::collections::HashMap::new();
+    for blocks in scattered {
+        for sp in blocks {
+            assert_eq!(sp.keys.len(), sp.run_lens.len());
+            for (&k, &rl) in sp.keys.iter().zip(sp.run_lens.iter()) {
+                *actual_counts.entry(k).or_insert(0) += u64::from(rl);
+            }
+        }
+    }
+    actual_counts
+}
 
-    let aggs = vec![AggKind::CountStar];
-    let spec = ScatterSpec::build(&aggs);
-    let plan = crate::oracle::hash_partition::PartitionPlan::default_plan();
+/// Verifies non-RLE [`super::ingest::IngestSwwcStage`] flushes every row across
+/// tricky partial-burst totals without allocating `run_lens`.
+///
+/// # Panics
+///
+/// Panics if any row is lost, duplicated, or allocates `run_lens`.
+fn layouts_assert_non_rle_swwc_flush(
+    aggs: &[AggKind],
+    spec: &ScatterSpec,
+    plan: crate::oracle::hash_partition::PartitionPlan,
+) {
+    use super::german_str::mix_u128;
+    use super::ingest::{IngestSwwcStage, WorkerKeyState};
 
-    // 1. Non-RLE IngestSwwcStage across tricky row counts (1, 2, 3, 5, 13, 127, 257).
     for total in [1usize, 2, 3, 5, 13, 127, 257] {
-        let mut state = WorkerKeyState::<u128>::new_with_plan(&aggs, &spec, None, plan)
+        let mut state = WorkerKeyState::<u128>::new_with_plan(aggs, spec, None, plan)
             .expect("test directories fit");
         let mut stage = IngestSwwcStage::<u128>::new(plan);
         let mut expected_keys = Vec::with_capacity(total);
@@ -688,7 +769,7 @@ fn ingest_swwc_stage_flush_completeness_with_partial_bursts() {
             expected_keys.push(k);
         }
         stage.flush(&mut state);
-        let finished = state.finish(0, &aggs).expect("finish");
+        let finished = state.finish(0, aggs).expect("finish");
         let mut collected = Vec::new();
         for blocks in &finished.scattered {
             for sp in blocks {
@@ -706,10 +787,25 @@ fn ingest_swwc_stage_flush_completeness_with_partial_bursts() {
             "IngestSwwcStage lost or corrupted rows for total={total}"
         );
     }
+}
 
-    // 2. RLE IngestRleSwwcStage with consecutive duplicates + partial bursts.
+/// Verifies [`super::ingest::IngestRleSwwcStage`] collapses consecutive
+/// duplicates and flushes partial bursts accurately, returning the reference
+/// per-key counts for downstream stage checks.
+///
+/// # Panics
+///
+/// Panics if flushed counts disagree with reference counts.
+fn layouts_assert_rle_swwc_flush(
+    aggs: &[AggKind],
+    spec: &ScatterSpec,
+    plan: crate::oracle::hash_partition::PartitionPlan,
+) -> std::collections::HashMap<u128, u64> {
+    use super::german_str::mix_u128;
+    use super::ingest::{IngestRleSwwcStage, WorkerKeyState};
+
     let store = StrStore::new(&[], &[]);
-    let mut state = WorkerKeyState::<u128>::new_with_plan(&aggs, &spec, None, plan)
+    let mut state = WorkerKeyState::<u128>::new_with_plan(aggs, spec, None, plan)
         .expect("test directories fit");
     let mut rle_stage = IngestRleSwwcStage::<u128>::new(plan);
     let mut expected_counts: std::collections::HashMap<u128, u64> =
@@ -726,23 +822,31 @@ fn ingest_swwc_stage_flush_completeness_with_partial_bursts() {
         *expected_counts.entry(k).or_insert(0) += u64::try_from(run).expect("fits");
     }
     rle_stage.flush(&mut state);
-    let finished = state.finish(0, &aggs).expect("finish");
-    let mut actual_counts: std::collections::HashMap<u128, u64> = std::collections::HashMap::new();
-    for blocks in &finished.scattered {
-        for sp in blocks {
-            assert_eq!(sp.keys.len(), sp.run_lens.len());
-            for (&k, &rl) in sp.keys.iter().zip(sp.run_lens.iter()) {
-                *actual_counts.entry(k).or_insert(0) += u64::from(rl);
-            }
-        }
-    }
+    let finished = state.finish(0, aggs).expect("finish");
+    let actual_counts = layouts_collect_rle_scatter_counts(&finished.scattered);
     assert_eq!(
         actual_counts, expected_counts,
         "IngestRleSwwcStage counts must match exactly including partial bursts"
     );
+    expected_counts
+}
 
-    // 3. Pre-collapsed IngestSwwcRunStage with 1-register RLE + partial bursts.
-    let mut run_state = WorkerKeyState::<u128>::new_with_plan(&aggs, &spec, None, plan)
+/// Verifies pre-collapsed [`super::ingest::IngestSwwcRunStage`] preserves every
+/// run and partial burst against `expected_counts`.
+///
+/// # Panics
+///
+/// Panics if flushed counts disagree with `expected_counts`.
+fn layouts_assert_run_swwc_flush(
+    aggs: &[AggKind],
+    spec: &ScatterSpec,
+    plan: crate::oracle::hash_partition::PartitionPlan,
+    expected_counts: &std::collections::HashMap<u128, u64>,
+) {
+    use super::german_str::mix_u128;
+    use super::ingest::{IngestSwwcRunStage, WorkerKeyState};
+
+    let mut run_state = WorkerKeyState::<u128>::new_with_plan(aggs, spec, None, plan)
         .expect("test directories fit");
     let mut run_stage = IngestSwwcRunStage::<u128>::new(plan);
     let mut prev_k: Option<(u128, u64)> = None;
@@ -769,28 +873,36 @@ fn ingest_swwc_stage_flush_completeness_with_partial_bursts() {
         run_stage.push_run(pk, ph, run_len, &mut run_state);
     }
     run_stage.flush(&mut run_state);
-    let run_finished = run_state.finish(0, &aggs).expect("finish");
-    let mut run_actual: std::collections::HashMap<u128, u64> = std::collections::HashMap::new();
-    for blocks in &run_finished.scattered {
-        for sp in blocks {
-            assert_eq!(sp.keys.len(), sp.run_lens.len());
-            for (&k, &rl) in sp.keys.iter().zip(sp.run_lens.iter()) {
-                *run_actual.entry(k).or_insert(0) += u64::from(rl);
-            }
-        }
-    }
+    let run_finished = run_state.finish(0, aggs).expect("finish");
+    let run_actual = layouts_collect_rle_scatter_counts(&run_finished.scattered);
     assert_eq!(
-        run_actual, expected_counts,
+        &run_actual, expected_counts,
         "IngestSwwcRunStage counts must match exactly including final run and partial bursts"
     );
 }
 
-/// Regression test verifying that inline-in-`u128`-key float packing preserves
-/// raw IEEE-754 bits (never canonicalizing `-0.0` to `+0.0` or negative `NaN`
-/// to positive `NaN`) for `MIN`/`MAX` across the L2→scatter transition in both
-/// `Final` and `Partial` modes.
-#[tokio::test]
-async fn inline_in_key_float_neg_zero_and_neg_nan_minmax_parity() {
+/// Verifies that [`IngestSwwcStage`], [`IngestRleSwwcStage`], and
+/// [`IngestSwwcRunStage`] flush every row — including partial-burst remainders
+/// of size 1, 2, and 3 across all 32 partitions — with zero lost rows before
+/// handoff.
+#[test]
+fn ingest_swwc_stage_flush_completeness_with_partial_bursts() {
+    let aggs = vec![AggKind::CountStar];
+    let spec = ScatterSpec::build(&aggs);
+    let plan = crate::oracle::hash_partition::PartitionPlan::default_plan();
+
+    layouts_assert_non_rle_swwc_flush(&aggs, &spec, plan);
+    let expected_counts = layouts_assert_rle_swwc_flush(&aggs, &spec, plan);
+    layouts_assert_run_swwc_flush(&aggs, &spec, plan, &expected_counts);
+}
+
+/// Builds a 19,000-group batch (`> INGEST_L2_MAX_ENTRIES`) containing `-0.0`,
+/// `+0.0`, negative `NaN`, and `-1.5` in both `Float64` and `Float32`.
+///
+/// # Panics
+///
+/// Panics if integer conversions or [`RecordBatch`] construction fail.
+fn layouts_build_float_sign_bits_batch() -> RecordBatch {
     let neg_nan_f64 = f64::from_bits(0xFFF8_0000_0000_0001);
     let neg_nan_f32 = f32::from_bits(0xFFC0_0001);
     let schema = Arc::new(Schema::new(vec![
@@ -826,15 +938,181 @@ async fn inline_in_key_float_neg_zero_and_neg_nan_minmax_parity() {
             }
         }
     }
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
+    RecordBatch::try_new(
+        schema,
         vec![
             Arc::new(Int64Array::from(k)),
             Arc::new(arrow::array::Float64Array::from(vf64)),
             Arc::new(arrow::array::Float32Array::from(vf32)),
         ],
     )
-    .expect("batch");
+    .expect("batch")
+}
+
+/// Runs `sql` in both fused `Final` mode (asserting `layout=FixedU128`) and
+/// fused follower `Partial` mode, returning both collected batch sets.
+///
+/// # Panics
+///
+/// Panics if planning, fusion, layout assertions, or execution fail.
+async fn layouts_collect_final_and_partial_fixed_u128(
+    ctx: &SessionContext,
+    sql: &str,
+) -> (Vec<RecordBatch>, Vec<RecordBatch>) {
+    let df = ctx.sql(sql).await.expect("sql");
+    let plan = df.create_physical_plan().await.expect("plan");
+    let fused = fuse_vortex_plans(plan);
+    let plan_str = displayable(fused.as_ref()).indent(true).to_string();
+    assert!(
+        plan_str.contains("layout=FixedU128"),
+        "expected FixedU128 inline payload for `{sql}`, got:\n{plan_str}"
+    );
+    let final_batches = collect(fused, ctx.task_ctx()).await.expect("collect final");
+
+    let df_p = ctx.sql(sql).await.expect("sql part");
+    let part_plan = df_p.create_physical_plan().await.expect("plan part");
+    let mut saw_partial = false;
+    let rewritten = part_plan
+        .transform_up(|node| {
+            if let Some(agg) = node.downcast_ref::<AggregateExec>()
+                && *agg.mode() == datafusion::physical_plan::aggregates::AggregateMode::Partial
+            {
+                let f = fuse_vortex_plans(Arc::clone(&node));
+                if f.downcast_ref::<VortexAggregateExec>().is_some() {
+                    saw_partial = true;
+                    return Ok(Transformed::yes(f));
+                }
+            }
+            Ok(Transformed::no(node))
+        })
+        .expect("transform")
+        .data;
+    assert!(saw_partial, "expected Partial fusion for `{sql}`");
+    let part_batches = collect(rewritten, ctx.task_ctx())
+        .await
+        .expect("collect part");
+    (final_batches, part_batches)
+}
+
+/// Asserts that scattered tail groups (`k >= 17_000`) preserve exact `-0.0f64`
+/// and negative `NaN` sign bits across `MIN` and `MAX`.
+///
+/// # Panics
+///
+/// Panics if any scattered group's sign bit is canonicalized or missing.
+fn layouts_assert_scattered_f64_sign_bits(batches: &[RecordBatch]) {
+    let mut saw_neg_zero = 0usize;
+    let mut saw_neg_nan = 0usize;
+    for b in batches {
+        let ks = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("k");
+        let mns = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::Float64Array>()
+            .expect("mn");
+        let mxs = b
+            .column(2)
+            .as_any()
+            .downcast_ref::<arrow::array::Float64Array>()
+            .expect("mx");
+        for r in 0..b.num_rows() {
+            if ks.value(r) < 17_000 {
+                continue;
+            }
+            match ks.value(r) % 4 {
+                0 => {
+                    assert_eq!(
+                        mns.value(r).to_bits(),
+                        (-0.0f64).to_bits(),
+                        "MIN(-0.0f64) must preserve negative zero sign bit"
+                    );
+                    assert_eq!(
+                        mxs.value(r).to_bits(),
+                        (-0.0f64).to_bits(),
+                        "MAX(-0.0f64) must preserve negative zero sign bit"
+                    );
+                    saw_neg_zero += 1;
+                }
+                2 => {
+                    assert!(mns.value(r).is_nan() && mns.value(r).is_sign_negative());
+                    assert!(mxs.value(r).is_nan() && mxs.value(r).is_sign_negative());
+                    saw_neg_nan += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_neg_zero > 0, "expected scattered -0.0 groups");
+    assert!(saw_neg_nan > 0, "expected scattered negative NaN groups");
+}
+
+/// Asserts that scattered tail groups (`k >= 17_000`) preserve exact `-0.0f32`
+/// and negative `NaN` sign bits across `MIN` and `MAX`.
+///
+/// # Panics
+///
+/// Panics if any scattered group's sign bit is canonicalized or missing.
+fn layouts_assert_scattered_f32_sign_bits(batches: &[RecordBatch]) {
+    let mut saw_neg_zero = 0usize;
+    let mut saw_neg_nan = 0usize;
+    for b in batches {
+        let ks = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("k");
+        let mns = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::Float32Array>()
+            .expect("mn");
+        let mxs = b
+            .column(2)
+            .as_any()
+            .downcast_ref::<arrow::array::Float32Array>()
+            .expect("mx");
+        for r in 0..b.num_rows() {
+            if ks.value(r) < 17_000 {
+                continue;
+            }
+            match ks.value(r) % 4 {
+                0 => {
+                    assert_eq!(
+                        mns.value(r).to_bits(),
+                        (-0.0f32).to_bits(),
+                        "MIN(-0.0f32) must preserve negative zero sign bit"
+                    );
+                    assert_eq!(
+                        mxs.value(r).to_bits(),
+                        (-0.0f32).to_bits(),
+                        "MAX(-0.0f32) must preserve negative zero sign bit"
+                    );
+                    saw_neg_zero += 1;
+                }
+                2 => {
+                    assert!(mns.value(r).is_nan() && mns.value(r).is_sign_negative());
+                    assert!(mxs.value(r).is_nan() && mxs.value(r).is_sign_negative());
+                    saw_neg_nan += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_neg_zero > 0, "expected scattered -0.0 groups");
+    assert!(saw_neg_nan > 0, "expected scattered negative NaN groups");
+}
+
+/// Regression test verifying that inline-in-`u128`-key float packing preserves
+/// raw IEEE-754 bits (never canonicalizing `-0.0` to `+0.0` or negative `NaN`
+/// to positive `NaN`) for `MIN`/`MAX` across the L2→scatter transition in both
+/// `Final` and `Partial` modes.
+#[tokio::test]
+async fn inline_in_key_float_neg_zero_and_neg_nan_minmax_parity() {
+    let batch = layouts_build_float_sign_bits_batch();
     let ctx = setup_vortex_table(&[batch.clone(), batch], 2, None).await;
 
     // Run over ALL 19,000 keys (no WHERE filter!) so workers strictly overflow
@@ -851,147 +1129,105 @@ async fn inline_in_key_float_neg_zero_and_neg_nan_minmax_parity() {
             false,
         ),
     ] {
-        // Final mode: fuse and verify exact sign bits on -0.0 and negative NaN.
-        let df = ctx.sql(sql).await.expect("sql");
-        let plan = df.create_physical_plan().await.expect("plan");
-        let fused = fuse_vortex_plans(plan);
-        let plan_str = displayable(fused.as_ref()).indent(true).to_string();
-        assert!(
-            plan_str.contains("layout=FixedU128"),
-            "expected FixedU128 inline payload for `{sql}`, got:\n{plan_str}"
-        );
-        let final_batches = collect(fused, ctx.task_ctx()).await.expect("collect final");
-
-        // Partial mode: fuse follower Partial AggregateExec underneath Final.
-        let df_p = ctx.sql(sql).await.expect("sql part");
-        let part_plan = df_p.create_physical_plan().await.expect("plan part");
-        let mut saw_partial = false;
-        let rewritten = part_plan
-            .transform_up(|node| {
-                if let Some(agg) = node.downcast_ref::<AggregateExec>()
-                    && *agg.mode() == datafusion::physical_plan::aggregates::AggregateMode::Partial
-                {
-                    let f = fuse_vortex_plans(Arc::clone(&node));
-                    if f.downcast_ref::<VortexAggregateExec>().is_some() {
-                        saw_partial = true;
-                        return Ok(Transformed::yes(f));
-                    }
-                }
-                Ok(Transformed::no(node))
-            })
-            .expect("transform")
-            .data;
-        assert!(saw_partial, "expected Partial fusion for `{sql}`");
-        let part_batches = collect(rewritten, ctx.task_ctx())
-            .await
-            .expect("collect part");
-
+        let (final_batches, part_batches) =
+            layouts_collect_final_and_partial_fixed_u128(&ctx, sql).await;
         for batches in [&final_batches, &part_batches] {
-            let mut saw_neg_zero = 0usize;
-            let mut saw_neg_nan = 0usize;
-            for b in batches {
-                let ks = b
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .expect("k");
-                if is_f64 {
-                    let mns = b
-                        .column(1)
-                        .as_any()
-                        .downcast_ref::<arrow::array::Float64Array>()
-                        .expect("mn");
-                    let mxs = b
-                        .column(2)
-                        .as_any()
-                        .downcast_ref::<arrow::array::Float64Array>()
-                        .expect("mx");
-                    for r in 0..b.num_rows() {
-                        if ks.value(r) < 17_000 {
-                            continue;
-                        }
-                        match ks.value(r) % 4 {
-                            0 => {
-                                assert_eq!(
-                                    mns.value(r).to_bits(),
-                                    (-0.0f64).to_bits(),
-                                    "MIN(-0.0f64) must preserve negative zero sign bit"
-                                );
-                                assert_eq!(
-                                    mxs.value(r).to_bits(),
-                                    (-0.0f64).to_bits(),
-                                    "MAX(-0.0f64) must preserve negative zero sign bit"
-                                );
-                                saw_neg_zero += 1;
-                            }
-                            2 => {
-                                assert!(mns.value(r).is_nan() && mns.value(r).is_sign_negative());
-                                assert!(mxs.value(r).is_nan() && mxs.value(r).is_sign_negative());
-                                saw_neg_nan += 1;
-                            }
-                            _ => {}
-                        }
-                    }
-                } else {
-                    let mns = b
-                        .column(1)
-                        .as_any()
-                        .downcast_ref::<arrow::array::Float32Array>()
-                        .expect("mn");
-                    let mxs = b
-                        .column(2)
-                        .as_any()
-                        .downcast_ref::<arrow::array::Float32Array>()
-                        .expect("mx");
-                    for r in 0..b.num_rows() {
-                        if ks.value(r) < 17_000 {
-                            continue;
-                        }
-                        match ks.value(r) % 4 {
-                            0 => {
-                                assert_eq!(
-                                    mns.value(r).to_bits(),
-                                    (-0.0f32).to_bits(),
-                                    "MIN(-0.0f32) must preserve negative zero sign bit"
-                                );
-                                assert_eq!(
-                                    mxs.value(r).to_bits(),
-                                    (-0.0f32).to_bits(),
-                                    "MAX(-0.0f32) must preserve negative zero sign bit"
-                                );
-                                saw_neg_zero += 1;
-                            }
-                            2 => {
-                                assert!(mns.value(r).is_nan() && mns.value(r).is_sign_negative());
-                                assert!(mxs.value(r).is_nan() && mxs.value(r).is_sign_negative());
-                                saw_neg_nan += 1;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+            if is_f64 {
+                layouts_assert_scattered_f64_sign_bits(batches);
+            } else {
+                layouts_assert_scattered_f32_sign_bits(batches);
             }
-            assert!(saw_neg_zero > 0, "expected scattered -0.0 groups");
-            assert!(saw_neg_nan > 0, "expected scattered negative NaN groups");
         }
     }
 }
 
-/// Verifies that Iceberg-style `nullable = true` Arrow schemas with exact
-/// `Precision::Exact(0)` per-file column statistics activate both `InlineInKey`
-/// and shared `AVG` count words (even under projected scans), while
-/// `Precision::Absent` or `Precision::Exact(1)` keeps `input_nullable = true`.
-#[tokio::test]
-async fn iceberg_nullable_schema_exact_zero_null_stats_activates_r3() {
-    use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
-    use datafusion::datasource::physical_plan::FileScanConfigBuilder;
-    use vortex::file::WriteOptionsSessionExt as _;
+/// Writes `count` identical Vortex file replicas of `batch` into a fresh
+/// [`InMemory`] object store and returns `(store, file_entries)`.
+///
+/// # Panics
+///
+/// Panics if Vortex serialization or object-store writes fail.
+async fn layouts_write_vortex_replicas(
+    batch: &RecordBatch,
+    prefix: &str,
+    count: usize,
+    session: &vortex::session::VortexSession,
+) -> (Arc<dyn ObjectStore>, Vec<(String, u64)>) {
+    let schema = batch.schema();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut file_entries = Vec::with_capacity(count);
+    for idx in 0..count {
+        let vx_arr = session
+            .arrow()
+            .from_arrow_record_batch(batch.clone(), &schema)
+            .expect("to vortex");
+        let mut buf = Vec::new();
+        session
+            .write_options()
+            .write(&mut buf, vx_arr.to_array_stream())
+            .await
+            .expect("write vortex");
+        let path = format!("{prefix}-{idx}.vortex");
+        let size = buf.len() as u64;
+        store
+            .put(
+                &ObjectPath::from(path.as_str()),
+                bytes::Bytes::from(buf).into(),
+            )
+            .await
+            .expect("put");
+        file_entries.push((path, size));
+    }
+    (store, file_entries)
+}
 
-    use super::agg_state::AccWordLayout;
-    use super::planner::scan_col_has_exact_zero_nulls;
+/// Builds a two-partition [`SessionContext`] with table `"t"` registered over
+/// `file_entries`, attaching `stats` to every [`PartitionedFile`].
+///
+/// # Panics
+///
+/// Panics if runtime creation or table registration fails.
+fn layouts_register_stats_context(
+    schema: SchemaRef,
+    url: ObjectStoreUrl,
+    store: Arc<dyn ObjectStore>,
+    file_entries: &[(String, u64)],
+    stats: Arc<datafusion::common::stats::Statistics>,
+    session: vortex::session::VortexSession,
+) -> SessionContext {
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(FairSpillPool::new(128 * 1024 * 1024)))
+        .build_arc()
+        .expect("runtime");
+    runtime.register_object_store(url.as_ref(), store);
+    let config = SessionConfig::new().with_target_partitions(2);
+    let ctx = SessionContext::new_with_config_rt(config, runtime);
+    let file_groups: Vec<FileGroup> = file_entries
+        .iter()
+        .map(|(p, sz)| {
+            FileGroup::new(vec![
+                PartitionedFile::new(p.clone(), *sz).with_statistics(Arc::clone(&stats)),
+            ])
+        })
+        .collect();
+    let provider = TestVortexProvider {
+        schema,
+        object_store_url: url,
+        file_groups,
+        session,
+    };
+    ctx.register_table("t", Arc::new(provider))
+        .expect("register");
+    ctx
+}
 
-    // Leading unused `pad` column verifies projected `raw_schema` -> `file_schema`
-    // index mapping when DataFusion projects `[watch_id, client_ip, is_refresh, res_width]`.
+/// Builds a 400-row Iceberg-style all-nullable batch with a leading unused
+/// `pad` column to verify projected column-index mapping.
+///
+/// # Panics
+///
+/// Panics if integer conversions or [`RecordBatch`] construction fail.
+fn layouts_build_iceberg_r3_batch() -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("pad", DataType::Int64, true),
         Field::new("watch_id", DataType::Int64, true),
@@ -1013,8 +1249,8 @@ async fn iceberg_nullable_schema_exact_zero_null_stats_activates_r3() {
     let res_width: Vec<i16> = (0..n)
         .map(|i| i16::try_from(1000 + (i % 500)).expect("fits"))
         .collect();
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
+    RecordBatch::try_new(
+        schema,
         vec![
             Arc::new(Int64Array::from(pad)),
             Arc::new(Int64Array::from(watch_id)),
@@ -1023,44 +1259,71 @@ async fn iceberg_nullable_schema_exact_zero_null_stats_activates_r3() {
             Arc::new(arrow::array::Int16Array::from(res_width)),
         ],
     )
-    .expect("batch");
+    .expect("batch")
+}
 
+/// Plans and fuses `sql`, asserting that [`VortexAggregateExec`] has the
+/// expected `InlineInKey` activation state and [`super::agg_state::AccWordLayout`]
+/// word stride.
+///
+/// # Panics
+///
+/// Panics if planning fails, no [`VortexAggregateExec`] is present, or either
+/// inline-payload activation or word stride mismatches.
+async fn layouts_assert_r3_plan_inline_and_stride(
+    ctx: &SessionContext,
+    sql: &str,
+    expect_inline: bool,
+    expect_stride: usize,
+) {
+    use super::agg_state::AccWordLayout;
+
+    let df = ctx.sql(sql).await.expect("sql");
+    let plan = fuse_vortex_plans(df.create_physical_plan().await.expect("plan"));
+    let mut found_exec = false;
+    plan.apply(|node| {
+        if let Some(vx) = node.downcast_ref::<VortexAggregateExec>() {
+            found_exec = true;
+            assert_eq!(
+                vx.spec.scatter_spec.inline_payload.is_some(),
+                expect_inline,
+                "unexpected InlineInKey activation state"
+            );
+            if expect_inline {
+                assert!(vx.spec.scatter_spec.cols.is_empty());
+            }
+            assert_eq!(
+                AccWordLayout::new(&vx.spec.aggs).stride,
+                expect_stride,
+                "unexpected AccWordLayout stride"
+            );
+        }
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    })
+    .expect("walk");
+    assert!(found_exec, "expected VortexAggregateExec");
+}
+
+/// Verifies that Iceberg-style `nullable = true` Arrow schemas with exact
+/// `Precision::Exact(0)` per-file column statistics activate both `InlineInKey`
+/// and shared `AVG` count words (even under projected scans), while
+/// `Precision::Absent` or `Precision::Exact(1)` keeps `input_nullable = true`.
+#[tokio::test]
+async fn iceberg_nullable_schema_exact_zero_null_stats_activates_r3() {
+    use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
+
+    use super::planner::scan_col_has_exact_zero_nulls;
+
+    let batch = layouts_build_iceberg_r3_batch();
+    let schema = batch.schema();
+    let n = batch.num_rows();
     let vx_session =
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let mut file_entries = Vec::new();
-    for idx in 0..2 {
-        let vx_arr = vx_session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &schema)
-            .expect("to vortex");
-        let mut buf = Vec::new();
-        vx_session
-            .write_options()
-            .write(&mut buf, vx_arr.to_array_stream())
-            .await
-            .expect("write vortex");
-        let path = format!("iceberg-part-{idx}.vortex");
-        let size = buf.len() as u64;
-        store
-            .put(
-                &ObjectPath::from(path.as_str()),
-                bytes::Bytes::from(buf).into(),
-            )
-            .await
-            .expect("put");
-        file_entries.push((path, size));
-    }
+    let (store, file_entries) =
+        layouts_write_vortex_replicas(&batch, "iceberg-part", 2, &vx_session).await;
 
     let url = ObjectStoreUrl::parse("memory://iceberg_r3").expect("url");
     let make_ctx_with_null_counts = |null_counts: [Precision<usize>; 5]| -> SessionContext {
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::new(FairSpillPool::new(64 * 1024 * 1024)))
-            .build_arc()
-            .expect("runtime");
-        runtime.register_object_store(url.as_ref(), Arc::clone(&store));
-        let config = SessionConfig::new().with_target_partitions(2);
-        let ctx = SessionContext::new_with_config_rt(config, runtime);
         let stats = Arc::new(Statistics {
             num_rows: Precision::Exact(n),
             total_byte_size: Precision::Absent,
@@ -1072,23 +1335,14 @@ async fn iceberg_nullable_schema_exact_zero_null_stats_activates_r3() {
                 })
                 .collect(),
         });
-        let file_groups: Vec<FileGroup> = file_entries
-            .iter()
-            .map(|(p, sz)| {
-                FileGroup::new(vec![
-                    PartitionedFile::new(p.clone(), *sz).with_statistics(Arc::clone(&stats)),
-                ])
-            })
-            .collect();
-        let provider = TestVortexProvider {
-            schema: Arc::clone(&schema),
-            object_store_url: url.clone(),
-            file_groups,
-            session: vx_session.clone(),
-        };
-        ctx.register_table("t", Arc::new(provider))
-            .expect("register");
-        ctx
+        layouts_register_stats_context(
+            Arc::clone(&schema),
+            url.clone(),
+            Arc::clone(&store),
+            &file_entries,
+            stats,
+            vx_session.clone(),
+        )
     };
 
     let sql = "SELECT watch_id, client_ip, SUM(is_refresh) AS s, AVG(res_width) AS a, COUNT(*) AS c \
@@ -1103,28 +1357,7 @@ async fn iceberg_nullable_schema_exact_zero_null_stats_activates_r3() {
         Precision::Exact(0),
         Precision::Exact(0),
     ]);
-    let df_exact = ctx_exact.sql(sql).await.expect("sql");
-    let plan_exact = fuse_vortex_plans(df_exact.create_physical_plan().await.expect("plan"));
-    let mut found_exec = false;
-    plan_exact
-        .apply(|node| {
-            if let Some(vx) = node.downcast_ref::<VortexAggregateExec>() {
-                found_exec = true;
-                assert!(
-                    vx.spec.scatter_spec.inline_payload.is_some(),
-                    "Exact(0) Iceberg stats must activate InlineInKey"
-                );
-                assert!(vx.spec.scatter_spec.cols.is_empty());
-                assert_eq!(
-                    AccWordLayout::new(&vx.spec.aggs).stride,
-                    4,
-                    "Exact(0) Iceberg stats must share AVG count word with COUNT(*)"
-                );
-            }
-            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
-        })
-        .expect("walk");
-    assert!(found_exec, "expected VortexAggregateExec");
+    layouts_assert_r3_plan_inline_and_stride(&ctx_exact, sql, true, 4).await;
     assert_sql_parity(&ctx_exact, sql, "layout=FixedU128").await;
     assert_partial_sql_parity(&ctx_exact, sql).await;
 
@@ -1138,27 +1371,7 @@ async fn iceberg_nullable_schema_exact_zero_null_stats_activates_r3() {
             Precision::Exact(0),
             nc,
         ]);
-        let df_null = ctx_null.sql(sql).await.expect("sql");
-        let plan_null = fuse_vortex_plans(df_null.create_physical_plan().await.expect("plan"));
-        let mut checked = false;
-        plan_null
-            .apply(|node| {
-                if let Some(vx) = node.downcast_ref::<VortexAggregateExec>() {
-                    checked = true;
-                    assert!(
-                        vx.spec.scatter_spec.inline_payload.is_none(),
-                        "nullable stats {nc:?} must NOT activate InlineInKey"
-                    );
-                    assert_eq!(
-                        AccWordLayout::new(&vx.spec.aggs).stride,
-                        5,
-                        "nullable stats {nc:?} must NOT share AVG count word"
-                    );
-                }
-                Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
-            })
-            .expect("walk");
-        assert!(checked);
+        layouts_assert_r3_plan_inline_and_stride(&ctx_null, sql, false, 5).await;
     }
 
     // 3. Empty file_groups must return false for scan_col_has_exact_zero_nulls.
@@ -1172,25 +1385,13 @@ async fn iceberg_nullable_schema_exact_zero_null_stats_activates_r3() {
     assert!(!scan_col_has_exact_zero_nulls(&empty_fsc, &schema, None, 1));
 }
 
-/// Verifies that Iceberg-widened `Int32` columns with `nullable = true` Arrow
-/// schemas, `Precision::Exact(0)` null counts, and `Precision::Exact` integer
-/// bounds (`[0, 1]` → `I8`, `[0, 1920]` → `I16`, `[-100, 100]` → `I8`) narrow
-/// into `InlineInKey` (`cols.is_empty()`, `inline_payload.is_some()`) and pass
-/// exact `Final` and `Partial` parity across L2→scatter overflow.
-#[tokio::test]
-async fn iceberg_widened_i32_exact_bounds_narrows_into_inline_in_key() {
-    use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
-    use datafusion::datasource::physical_plan::FileScanConfigBuilder;
-    use datafusion::logical_expr::Operator;
-    use datafusion::physical_expr::expressions::{BinaryExpr, Column as PhysColumn, Literal};
-    use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
-    use datafusion::scalar::ScalarValue;
-    use datafusion_datasource::file::FileSource as _;
-    use vortex::file::WriteOptionsSessionExt as _;
-
-    use super::agg_state::{AccWordLayout, InlineValKind};
-    use super::planner::{scan_col_exact_i64_bounds, scan_col_has_exact_zero_nulls};
-
+/// Builds a 19,000-group Iceberg-widened `Int32` batch (`> INGEST_L2_MAX_ENTRIES`)
+/// whose runtime values fit within narrower `I8`/`I16` bounds.
+///
+/// # Panics
+///
+/// Panics if integer conversions or [`RecordBatch`] construction fail.
+fn layouts_build_iceberg_wide_i32_batch() -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("watch_id", DataType::Int64, true),
         Field::new("client_ip", DataType::Int32, true),
@@ -1213,8 +1414,8 @@ async fn iceberg_widened_i32_exact_bounds_narrows_into_inline_in_key() {
         res_width.push(i32::try_from((i * 17) % 1921).expect("fits"));
         signed_delta.push(i32::try_from((i % 201).cast_signed() - 100).expect("fits"));
     }
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
+    RecordBatch::try_new(
+        schema,
         vec![
             Arc::new(Int64Array::from(watch_id)),
             Arc::new(Int32Array::from(client_ip)),
@@ -1223,45 +1424,17 @@ async fn iceberg_widened_i32_exact_bounds_narrows_into_inline_in_key() {
             Arc::new(Int32Array::from(signed_delta)),
         ],
     )
-    .expect("batch");
+    .expect("batch")
+}
 
-    let vx_session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let mut file_entries = Vec::new();
-    for idx in 0..2 {
-        let vx_arr = vx_session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &schema)
-            .expect("to vortex");
-        let mut buf = Vec::new();
-        vx_session
-            .write_options()
-            .write(&mut buf, vx_arr.to_array_stream())
-            .await
-            .expect("write vortex");
-        let path = format!("iceberg-wide-i32-{idx}.vortex");
-        let size = buf.len() as u64;
-        store
-            .put(
-                &ObjectPath::from(path.as_str()),
-                bytes::Bytes::from(buf).into(),
-            )
-            .await
-            .expect("put");
-        file_entries.push((path, size));
-    }
+/// Builds exact per-column zero-null and integer-bounds [`datafusion::common::stats::Statistics`]
+/// for the Iceberg-widened `Int32` narrowing test (`[0, 1]`, `[0, 1920]`, `[-100, 100]`).
+fn layouts_iceberg_wide_i32_stats(num_rows: usize) -> Arc<datafusion::common::stats::Statistics> {
+    use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
+    use datafusion::scalar::ScalarValue;
 
-    let url = ObjectStoreUrl::parse("memory://iceberg_wide_i32").expect("url");
-    let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::new(FairSpillPool::new(128 * 1024 * 1024)))
-        .build_arc()
-        .expect("runtime");
-    runtime.register_object_store(url.as_ref(), store);
-    let config = SessionConfig::new().with_target_partitions(2);
-    let ctx = SessionContext::new_with_config_rt(config, runtime);
-    let stats = Arc::new(Statistics {
-        num_rows: Precision::Exact(n),
+    Arc::new(Statistics {
+        num_rows: Precision::Exact(num_rows),
         total_byte_size: Precision::Absent,
         column_statistics: vec![
             ColumnStatistics {
@@ -1291,32 +1464,20 @@ async fn iceberg_widened_i32_exact_bounds_narrows_into_inline_in_key() {
                 ..Default::default()
             },
         ],
-    });
-    let file_groups: Vec<FileGroup> = file_entries
-        .iter()
-        .map(|(p, sz)| {
-            FileGroup::new(vec![
-                PartitionedFile::new(p.clone(), *sz).with_statistics(Arc::clone(&stats)),
-            ])
-        })
-        .collect();
-    let provider = TestVortexProvider {
-        schema: Arc::clone(&schema),
-        object_store_url: url,
-        file_groups,
-        session: vx_session,
-    };
-    ctx.register_table("t", Arc::new(provider))
-        .expect("register");
+    })
+}
 
-    // 8B(watch_id) + 4B(client_ip) + 1B(is_refresh: I8) + 2B(res_width: I16)
-    // + 1B(signed_delta: I8) = 16 B exact in u128!
-    let sql = "SELECT watch_id, client_ip, SUM(is_refresh) AS sr, AVG(res_width) AS aw, \
-                      SUM(signed_delta) AS sd, COUNT(*) AS c \
-               FROM t GROUP BY watch_id, client_ip \
-               ORDER BY c DESC, watch_id ASC, client_ip ASC LIMIT 40";
-    let df = ctx.sql(sql).await.expect("sql");
-    let plan = fuse_vortex_plans(df.create_physical_plan().await.expect("plan"));
+/// Asserts that `plan` contains a [`VortexAggregateExec`] whose narrowed
+/// `Int32` payloads packed into `InlineInKey` as `[I8, I16, I8]` with word
+/// stride `6`.
+///
+/// # Panics
+///
+/// Panics if no [`VortexAggregateExec`] is present or if any narrowed inline
+/// payload or stride assertion fails.
+fn layouts_assert_wide_i32_inline_plan(plan: &Arc<dyn ExecutionPlan>) {
+    use super::agg_state::{AccWordLayout, InlineValKind};
+
     let mut verified = false;
     plan.apply(|node| {
         if let Some(vx) = node.downcast_ref::<VortexAggregateExec>() {
@@ -1342,12 +1503,29 @@ async fn iceberg_widened_i32_exact_bounds_narrows_into_inline_in_key() {
     })
     .expect("walk");
     assert!(verified, "expected VortexAggregateExec");
-    assert_sql_parity(&ctx, sql, "layout=FixedU128").await;
-    assert_partial_sql_parity(&ctx, sql).await;
+}
 
-    // Negative check: a pushed non-column projection expression aliased to a
-    // physical column name (`(is_refresh + 1000) AS is_refresh`) must NOT
-    // borrow physical `is_refresh`'s [0, 1] bounds or zero-null stats.
+/// Verifies that a pushed non-column projection expression aliased to a
+/// physical column name (`(is_refresh + 1000) AS is_refresh`) never borrows
+/// physical zero-null stats or integer bounds.
+///
+/// # Panics
+///
+/// Panics if projection pushdown fails or if physical stats leak onto the
+/// aliased expression.
+fn layouts_assert_pushed_alias_ignores_physical_stats(
+    schema: &SchemaRef,
+    file_entries: &[(String, u64)],
+    stats: &Arc<datafusion::common::stats::Statistics>,
+) {
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column as PhysColumn, Literal};
+    use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
+    use datafusion::scalar::ScalarValue;
+    use datafusion_datasource::file::FileSource as _;
+
+    use super::planner::{scan_col_exact_i64_bounds, scan_col_has_exact_zero_nulls};
+
     let pushed_expr = Arc::new(BinaryExpr::new(
         Arc::new(PhysColumn::new("is_refresh", 2)),
         Operator::Plus,
@@ -1355,7 +1533,7 @@ async fn iceberg_widened_i32_exact_bounds_narrows_into_inline_in_key() {
     ));
     let proj_exprs = ProjectionExprs::new(vec![ProjectionExpr::new(pushed_expr, "is_refresh")]);
     let base_source = VortexSource::new(
-        datafusion_datasource::TableSchema::from(Arc::clone(&schema)),
+        datafusion_datasource::TableSchema::from(Arc::clone(schema)),
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current()),
     );
     let projected_source = base_source
@@ -1372,7 +1550,7 @@ async fn iceberg_widened_i32_exact_bounds_narrows_into_inline_in_key() {
                 .iter()
                 .map(|(p, sz)| {
                     FileGroup::new(vec![
-                        PartitionedFile::new(p.clone(), *sz).with_statistics(Arc::clone(&stats)),
+                        PartitionedFile::new(p.clone(), *sz).with_statistics(Arc::clone(stats)),
                     ])
                 })
                 .collect(),
@@ -1395,17 +1573,99 @@ async fn iceberg_widened_i32_exact_bounds_narrows_into_inline_in_key() {
     }
 }
 
-/// Verifies `DenseU32Table` direct-indexed `FixedU32` aggregation across:
-/// - `Final` and `Partial` parity on non-null small-range keys with mixed
-///   `COUNT(*)`, `SUM`, `AVG`, `MIN`, `MAX`, `AVG(octet_length(url))`, and `COUNT(DISTINCT)`;
-/// - nullable `Int32` keys routing `NULL`s through `null_acc` / `null_distinct`;
-/// - negative `Int32` keys crossing zero (`-250..=250`);
-/// - dynamic growth (`0..200` → `40_000`) and mid-stream `Dense` → `Hash`
-///   fallback when an out-of-range key (`500_000`) arrives mid-batch.
+/// Verifies that Iceberg-widened `Int32` columns with `nullable = true` Arrow
+/// schemas, `Precision::Exact(0)` null counts, and `Precision::Exact` integer
+/// bounds (`[0, 1]` → `I8`, `[0, 1920]` → `I16`, `[-100, 100]` → `I8`) narrow
+/// into `InlineInKey` (`cols.is_empty()`, `inline_payload.is_some()`) and pass
+/// exact `Final` and `Partial` parity across L2→scatter overflow.
 #[tokio::test]
-async fn dense_u32_direct_indexed_parity_nullable_negative_and_fallback() {
-    // 1. Non-null small-range + dictionary-encoded URL length + COUNT(DISTINCT)
-    //    followed by growth (40_000) and mid-segment out-of-range fallback (500_000).
+async fn iceberg_widened_i32_exact_bounds_narrows_into_inline_in_key() {
+    let batch = layouts_build_iceberg_wide_i32_batch();
+    let schema = batch.schema();
+    let vx_session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let (store, file_entries) =
+        layouts_write_vortex_replicas(&batch, "iceberg-wide-i32", 2, &vx_session).await;
+
+    let url = ObjectStoreUrl::parse("memory://iceberg_wide_i32").expect("url");
+    let stats = layouts_iceberg_wide_i32_stats(batch.num_rows());
+    let ctx = layouts_register_stats_context(
+        Arc::clone(&schema),
+        url,
+        store,
+        &file_entries,
+        Arc::clone(&stats),
+        vx_session,
+    );
+
+    // 8B(watch_id) + 4B(client_ip) + 1B(is_refresh: I8) + 2B(res_width: I16)
+    // + 1B(signed_delta: I8) = 16 B exact in u128!
+    let sql = "SELECT watch_id, client_ip, SUM(is_refresh) AS sr, AVG(res_width) AS aw, \
+                      SUM(signed_delta) AS sd, COUNT(*) AS c \
+               FROM t GROUP BY watch_id, client_ip \
+               ORDER BY c DESC, watch_id ASC, client_ip ASC LIMIT 40";
+    let df = ctx.sql(sql).await.expect("sql");
+    let plan = fuse_vortex_plans(df.create_physical_plan().await.expect("plan"));
+    layouts_assert_wide_i32_inline_plan(&plan);
+    assert_sql_parity(&ctx, sql, "layout=FixedU128").await;
+    assert_partial_sql_parity(&ctx, sql).await;
+
+    layouts_assert_pushed_alias_ignores_physical_stats(&schema, &file_entries, &stats);
+}
+
+/// Constructs one dense-`u32` parity test batch with deterministic numeric,
+/// distinct-uid, and dictionary-friendly URL columns.
+///
+/// # Panics
+///
+/// Panics if integer conversions or [`RecordBatch`] construction fail.
+fn layouts_make_dense_u32_batch(
+    schema: &SchemaRef,
+    keys: Vec<i32>,
+    k_null: Vec<Option<i32>>,
+    k_neg: Vec<i32>,
+    base_uid: i64,
+) -> RecordBatch {
+    let n = keys.len();
+    let v_i64: Vec<i64> = (0..n)
+        .map(|i| i64::try_from(i % 97).expect("fits") - 40)
+        .collect();
+    let v_f64: Vec<f64> = (0..n)
+        .map(|i| f64::from(u32::try_from(i % 53).expect("fits")) * 0.5)
+        .collect();
+    let uid: Vec<i64> = (0..n)
+        .map(|i| base_uid + i64::try_from(i % 29).expect("fits"))
+        .collect();
+    let urls = [
+        "https://example.com/a",
+        "https://example.com/longer/path",
+        "https://wyrd.dev",
+        "https://example.com/x/y/z",
+    ];
+    let url: Vec<&str> = (0..n).map(|i| urls[i % urls.len()]).collect();
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int32Array::from(keys)),
+            Arc::new(Int32Array::from(k_null)),
+            Arc::new(Int32Array::from(k_neg)),
+            Arc::new(Int64Array::from(v_i64)),
+            Arc::new(Float64Array::from(v_f64)),
+            Arc::new(Int64Array::from(uid)),
+            Arc::new(StringArray::from(url)),
+        ],
+    )
+    .expect("batch")
+}
+
+/// Builds the two-batch workload exercising `DenseU32Table` initial range,
+/// dynamic growth (`40_000`), nullable and negative keys, and mid-batch
+/// out-of-range fallback (`500_000` / `600_000`).
+///
+/// # Panics
+///
+/// Panics if [`RecordBatch`] construction fails.
+fn layouts_build_dense_u32_batches() -> Vec<RecordBatch> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int32, false),
         Field::new("k_null", DataType::Int32, true),
@@ -1416,42 +1676,9 @@ async fn dense_u32_direct_indexed_parity_nullable_negative_and_fallback() {
         Field::new("url", DataType::Utf8, false),
     ]));
 
-    let make_batch =
-        |keys: Vec<i32>, k_null: Vec<Option<i32>>, k_neg: Vec<i32>, base_uid: i64| -> RecordBatch {
-            let n = keys.len();
-            let v_i64: Vec<i64> = (0..n)
-                .map(|i| i64::try_from(i % 97).expect("fits") - 40)
-                .collect();
-            let v_f64: Vec<f64> = (0..n)
-                .map(|i| f64::from(u32::try_from(i % 53).expect("fits")) * 0.5)
-                .collect();
-            let uid: Vec<i64> = (0..n)
-                .map(|i| base_uid + i64::try_from(i % 29).expect("fits"))
-                .collect();
-            let urls = [
-                "https://example.com/a",
-                "https://example.com/longer/path",
-                "https://wyrd.dev",
-                "https://example.com/x/y/z",
-            ];
-            let url: Vec<&str> = (0..n).map(|i| urls[i % urls.len()]).collect();
-            RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int32Array::from(keys)),
-                    Arc::new(Int32Array::from(k_null)),
-                    Arc::new(Int32Array::from(k_neg)),
-                    Arc::new(Int64Array::from(v_i64)),
-                    Arc::new(Float64Array::from(v_f64)),
-                    Arc::new(Int64Array::from(uid)),
-                    Arc::new(StringArray::from(url)),
-                ],
-            )
-            .expect("batch")
-        };
-
     // Batch 0: small range [0..200] (initializes DenseU32Table anchored at 0).
-    let b0 = make_batch(
+    let b0 = layouts_make_dense_u32_batch(
+        &schema,
         (0..1_200).map(|i| i % 200).collect(),
         (0..1_200)
             .map(|i| if i % 11 == 0 { None } else { Some(i % 150) })
@@ -1483,10 +1710,22 @@ async fn dense_u32_direct_indexed_parity_nullable_negative_and_fallback() {
         })
         .collect();
     let b1_neg: Vec<i32> = (0..1_000).map(|i| (i % 501) - 250).collect();
-    let b1 = make_batch(b1_keys, b1_null, b1_neg, 10_010);
+    let b1 = layouts_make_dense_u32_batch(&schema, b1_keys, b1_null, b1_neg, 10_010);
+    vec![b0, b1]
+}
 
+/// Verifies `DenseU32Table` direct-indexed `FixedU32` aggregation across:
+/// - `Final` and `Partial` parity on non-null small-range keys with mixed
+///   `COUNT(*)`, `SUM`, `AVG`, `MIN`, `MAX`, `AVG(octet_length(url))`, and `COUNT(DISTINCT)`;
+/// - nullable `Int32` keys routing `NULL`s through `null_acc` / `null_distinct`;
+/// - negative `Int32` keys crossing zero (`-250..=250`);
+/// - dynamic growth (`0..200` → `40_000`) and mid-stream `Dense` → `Hash`
+///   fallback when an out-of-range key (`500_000`) arrives mid-batch.
+#[tokio::test]
+async fn dense_u32_direct_indexed_parity_nullable_negative_and_fallback() {
+    let batches = layouts_build_dense_u32_batches();
     // Use 1 partition so a single worker observes Batch 0 -> grow -> mid-batch fallback in Batch 1.
-    let ctx = setup_vortex_table(&[b0, b1], 1, None).await;
+    let ctx = setup_vortex_table(&batches, 1, None).await;
 
     // Mixed aggs + AVG(octet_length(url)) + COUNT(DISTINCT uid) across dense -> grow -> fallback.
     let sql_mixed_distinct = "SELECT k, COUNT(*) AS c, SUM(v_i64) AS s, AVG(v_f64) AS af, \
@@ -1523,10 +1762,13 @@ async fn dense_u32_direct_indexed_parity_nullable_negative_and_fallback() {
     assert_partial_sql_parity(&ctx, sql_neg).await;
 }
 
-/// Verifies `DenseU32Table` memory reservation accounting: `pool.reserved() == 0`
-/// after flush/drop and on OOM (`ResourcesExhausted`).
-#[tokio::test]
-async fn dense_u32_memory_accounting_drop_and_oom() {
+/// Verifies `DenseU32Table` reservation tracking across initialization, growth,
+/// flush into [`super::ingest::WorkerKeyState`], and drop back to `0` reserved bytes.
+///
+/// # Panics
+///
+/// Panics if reservation accounting deviates from allocated bytes or leaks on drop.
+fn layouts_assert_dense_u32_table_drop_accounting() {
     use super::ingest::{DenseU32Table, WorkerKeyState};
     use super::memory::TrackedReservation;
 
@@ -1551,8 +1793,13 @@ async fn dense_u32_memory_accounting_drop_and_oom() {
         tracked.sync_exact(initial_bytes).expect("reserve initial");
         assert_eq!(pool.reserved(), initial_bytes);
 
-        // Trigger grow_to via a higher in-range key (20_000 < DENSE_U32_MAX_RANGE).
+        // Record observed rows so density eligibility holds, then trigger grow_to
+        // via a higher in-range key (20_000 < DENSE_U32_MAX_RANGE).
         let mut slot_indices = Vec::new();
+        assert_eq!(
+            tbl.prepare_slots(&keys_small, &aggs, &mut slot_indices),
+            keys_small.len()
+        );
         let consumed = tbl.prepare_slots(&[1, 20_000], &aggs, &mut slot_indices);
         assert_eq!(consumed, 2);
         let grown_bytes = tbl.allocated_bytes();
@@ -1573,6 +1820,13 @@ async fn dense_u32_memory_accounting_drop_and_oom() {
         0,
         "pool.reserved() must return to 0 on drop"
     );
+}
+
+/// Verifies `DenseU32Table` memory reservation accounting: `pool.reserved() == 0`
+/// after flush/drop and on OOM (`ResourcesExhausted`).
+#[tokio::test]
+async fn dense_u32_memory_accounting_drop_and_oom() {
+    layouts_assert_dense_u32_table_drop_accounting();
 
     // End-to-end OOM check with tiny 4 KiB pool: must return ResourcesExhausted
     // and leave pool.reserved() == 0.
@@ -1610,12 +1864,13 @@ async fn dense_u32_memory_accounting_drop_and_oom() {
     );
 }
 
-/// Verifies end-to-end `COUNT(DISTINCT)` `Final` parity on `i32`, `i64`, and
-/// `Utf8` (`GermanStr`, including compressed `OnPair` dictionaries exercising
-/// `redecode_compressed`) for both global and grouped queries, leaving
-/// `pool.reserved() == 0`.
-#[tokio::test]
-async fn distinct_dedup_filter_redecode_compressed_and_final_parity() {
+/// Builds a 6,000-row batch with nullable `i32`, `i64`, and OnPair-compressible
+/// `Utf8` columns for global and grouped `COUNT(DISTINCT)` parity tests.
+///
+/// # Panics
+///
+/// Panics if integer conversions or [`RecordBatch`] construction fail.
+fn layouts_build_distinct_dedup_batch() -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("region_id", DataType::Int32, false),
         Field::new("phrase", DataType::Utf8, true),
@@ -1674,7 +1929,7 @@ async fn distinct_dedup_filter_redecode_compressed_and_final_parity() {
         })
         .collect();
 
-    let batch = RecordBatch::try_new(
+    RecordBatch::try_new(
         schema,
         vec![
             Arc::new(Int32Array::from(region_id)),
@@ -1684,8 +1939,16 @@ async fn distinct_dedup_filter_redecode_compressed_and_final_parity() {
             Arc::new(StringArray::from(tag_str)),
         ],
     )
-    .expect("batch");
+    .expect("batch")
+}
 
+/// Verifies end-to-end `COUNT(DISTINCT)` `Final` parity on `i32`, `i64`, and
+/// `Utf8` (`GermanStr`, including compressed `OnPair` dictionaries exercising
+/// `redecode_compressed`) for both global and grouped queries, leaving
+/// `pool.reserved() == 0`.
+#[tokio::test]
+async fn distinct_dedup_filter_redecode_compressed_and_final_parity() {
+    let batch = layouts_build_distinct_dedup_batch();
     let ctx = setup_vortex_table(&[batch.clone(), batch], 2, None).await;
 
     // Global COUNT(DISTINCT) over i64, i32, and Utf8.
@@ -1718,22 +1981,20 @@ async fn distinct_dedup_filter_redecode_compressed_and_final_parity() {
     );
 }
 
-/// Verifies end-to-end `Q28`-shaped dictionary aggregation:
-/// `REGEXP_REPLACE(referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS k`,
-/// `AVG(length(referer)) AS l`, `COUNT(*) AS c`, `MIN(referer)`,
-/// `WHERE referer <> ''`, `GROUP BY k`, `HAVING COUNT(*) > ...`,
-/// `ORDER BY l DESC, k ASC LIMIT 25` over > 256 unique dictionary entries
-/// (triggering compacted `FlatDict` host extraction, native UTF-8 `length()`,
-/// and sorted-dict `MIN(referer)` folding) with ASCII + multi-byte UTF-8 URLs,
-/// non-matching strings, empty strings, and `NULL`s.
-#[tokio::test]
-async fn q28_regexp_replace_avg_char_length_min_referer_parity() {
+/// Builds four 4,000-row `Utf8View` batches containing ASCII URLs, multi-byte
+/// UTF-8 URLs, non-matching referers, empty strings, and `NULL`s (> 256 unique
+/// dictionary entries) for Q28 parity tests.
+///
+/// # Panics
+///
+/// Panics if [`RecordBatch`] construction fails.
+fn layouts_build_q28_referer_batches() -> Vec<RecordBatch> {
     let schema = Arc::new(Schema::new(vec![Field::new(
         "referer",
         DataType::Utf8View,
         true,
     )]));
-    let mut batches = Vec::new();
+    let mut batches = Vec::with_capacity(4);
     for b in 0..4i32 {
         let mut refs = Vec::with_capacity(4_000);
         for i in 0..4_000i32 {
@@ -1771,17 +2032,16 @@ async fn q28_regexp_replace_avg_char_length_min_referer_parity() {
             .expect("batch"),
         );
     }
-    let ctx = setup_vortex_table(&batches, 2, None).await;
-    let sql = "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
-                      AVG(length(referer)) AS l, COUNT(*) AS c, MIN(referer) AS m \
-               FROM t \
-               WHERE referer <> '' \
-               GROUP BY k \
-               HAVING COUNT(*) > 50 \
-               ORDER BY l DESC, k ASC LIMIT 25";
-    assert_sql_parity(&ctx, sql, "layout=GermanStr").await;
+    batches
+}
 
-    // Also verify distributed `Partial -> Final` parity.
+/// Verifies distributed `VortexAggregateExec: mode=Partial` → `Final` parity
+/// for the Q28-shaped query against DataFusion's baseline plan.
+///
+/// # Panics
+///
+/// Panics if planning, partial fusion, execution, or sorted output parity fails.
+async fn layouts_assert_q28_distributed_partial_parity(ctx: &SessionContext, sql: &str) {
     let df = ctx.sql(sql).await.expect("sql");
     let baseline_plan = df.create_physical_plan().await.expect("plan");
     let distributed_plan = Arc::clone(&baseline_plan)
@@ -1815,6 +2075,29 @@ async fn q28_regexp_replace_avg_char_length_min_referer_parity() {
         batches_to_sorted_lines(&distributed_batches),
         "Q28 distributed Partial -> Final parity mismatch"
     );
+}
+
+/// Verifies end-to-end `Q28`-shaped dictionary aggregation:
+/// `REGEXP_REPLACE(referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS k`,
+/// `AVG(length(referer)) AS l`, `COUNT(*) AS c`, `MIN(referer)`,
+/// `WHERE referer <> ''`, `GROUP BY k`, `HAVING COUNT(*) > ...`,
+/// `ORDER BY l DESC, k ASC LIMIT 25` over > 256 unique dictionary entries
+/// (triggering compacted `FlatDict` host extraction, native UTF-8 `length()`,
+/// and sorted-dict `MIN(referer)` folding) with ASCII + multi-byte UTF-8 URLs,
+/// non-matching strings, empty strings, and `NULL`s.
+#[tokio::test]
+async fn q28_regexp_replace_avg_char_length_min_referer_parity() {
+    let batches = layouts_build_q28_referer_batches();
+    let ctx = setup_vortex_table(&batches, 2, None).await;
+    let sql = "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
+                      AVG(length(referer)) AS l, COUNT(*) AS c, MIN(referer) AS m \
+               FROM t \
+               WHERE referer <> '' \
+               GROUP BY k \
+               HAVING COUNT(*) > 50 \
+               ORDER BY l DESC, k ASC LIMIT 25";
+    assert_sql_parity(&ctx, sql, "layout=GermanStr").await;
+    layouts_assert_q28_distributed_partial_parity(&ctx, sql).await;
 
     assert_eq!(
         ctx.runtime_env().memory_pool.reserved(),

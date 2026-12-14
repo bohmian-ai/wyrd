@@ -1,160 +1,110 @@
-/// Checks cross-query dictionary and decode buffer ownership.
+/// Builds a deterministic [`FlatDict`] (plus optional validity bitmap when
+/// `nullable` is true) for cross-query `Fp128` cache tests.
 ///
-/// - **Part 1 (Cross-query `Fp128` cache):** 2 consecutive queries sharing
-///   one [`ImmutableFileCache`] across `D` `FlatDict` + `NullableFlatDict`
-///   entries perform `D` builds on query 1 and `0` builds on query 2,
-///   `RetainedFlatDict::Uncached` / `UncachedNullable` charge the query
-///   `MemoryPool`, CLOCK eviction + `ImmutableFileCache::clear()` release
-///   100% of reservations (`reserved == 0`) and rebuild cleanly (`1` build),
-///   and tight-pool refusal returns `ResourcesExhausted` with `0` leaked
-///   bytes.
-/// - **Part 2 (Shared, pool-governed cross-query `DecodeBufferDepot`):**
-///   budget derivation scales strictly proportionally with configured
-///   `managed_memory_bytes`, `ORACLE_VORTEX_SESSION` keeps `0` global
-///   retained bytes, 16 parallel workers decoding 16 × 65,536-row
-///   PCO/BitPacked/OnPair chunks across consecutive forked sessions achieve
-///   `backing_alloc_calls == 0` after warmup with
-///   `retained_bytes <= derived_budget`, parked buffers are continuously
-///   governed mid-scan and post-guard-drop, dropping all external resource
-///   handles without calling `trim()`/`clear()` breaks any cycle and frees
-///   100% of backing allocations, and both Oracle warehouse and Scribe-only
-///   staged followers reuse warm buffers across queries and auto-trim under
-///   memory pressure before OOM.
-#[tokio::test]
-async fn cross_query_fp128_cache_and_budget_derived_recycler() {
+/// # Panics
+///
+/// Panics if the serialized byte offsets overflow `u32`.
+fn build_fp128_test_flat_dict(
+    prefix: &str,
+    count: usize,
+    nullable: bool,
+) -> (FlatDict, Option<vortex::buffer::BitBuffer>) {
+    let mut offsets = Vec::with_capacity(count + 1);
+    let mut bytes = Vec::new();
+    let mut valid_bits = Vec::with_capacity(count);
+    offsets.push(0u32);
+    for i in 0..count {
+        if nullable && i.is_multiple_of(17) {
+            valid_bits.push(false);
+        } else {
+            valid_bits.push(true);
+            let s = format!("https://example.org/{prefix}/entry-{i:05}");
+            bytes.extend_from_slice(s.as_bytes());
+        }
+        offsets.push(u32::try_from(bytes.len()).expect("offset fits u32"));
+    }
+    let flat = FlatDict {
+        offsets: vortex::buffer::Buffer::from(offsets),
+        bytes,
+        is_sorted: !nullable,
+        empty_code: None,
+        is_binary: false,
+    };
+    let validity = nullable.then(|| vortex::buffer::BitBuffer::from_iter(valid_bits));
+    (flat, validity)
+}
+
+/// Admits either a [`FlatDict`] or [`NullableFlatDict`] into `cache` and
+/// asserts that admission succeeds on the cached path.
+///
+/// # Panics
+///
+/// Panics if cache admission fails or returns [`CacheOutcome::Uncached`].
+fn admit_fp128_test_dict(
+    cache: &ImmutableFileCache,
+    key: FlatDictKey,
+    flat: FlatDict,
+    validity: Option<vortex::buffer::BitBuffer>,
+) -> RetainedFlatDict {
+    if validity.is_some() {
+        let nfd = NullableFlatDict { flat, validity };
+        let est = nfd.retained_bytes();
+        match cache
+            .get_or_insert_nullable_flat_dict_cancellable(key, est, None, || Ok::<_, ()>(nfd))
+            .expect("admit nullable flat dict")
+        {
+            CacheOutcome::Cached(entry) => RetainedFlatDict::CachedNullable(entry),
+            CacheOutcome::Uncached(_) => panic!("expected CachedNullable"),
+        }
+    } else {
+        let est = flat.retained_bytes();
+        match cache
+            .get_or_insert_flat_dict(key, est, || Ok::<_, ()>(flat))
+            .expect("admit flat dict")
+        {
+            CacheOutcome::Cached(entry) => RetainedFlatDict::Cached(entry),
+            CacheOutcome::Uncached(_) => panic!("expected Cached"),
+        }
+    }
+}
+
+/// Runs 4 concurrent workers over one admitted dictionary and asserts single-flight
+/// `Arc<FlatDictFp128Table>` sharing, exact capacity, and spot-checked hashes.
+///
+/// # Panics
+///
+/// Panics if concurrent workers diverge, capacities mismatch, or hashes differ.
+fn assert_fp128_single_flight_dict(
+    q1_reg: &crate::oracle::vortex_engine::german_str::SharedBorrowedDictRegistry,
+    q1_ctx: &mut vortex::array::ExecutionCtx,
+    retained: &RetainedFlatDict,
+    dict_idx: usize,
+    dict_entries: usize,
+    expected_fp_bytes: usize,
+) -> Arc<crate::storage::file_cache::FlatDictFp128Table> {
     use std::sync::Barrier;
 
-    use datafusion::execution::memory_pool::GreedyMemoryPool;
-    use vortex::array::IntoArray as _;
-    use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
     use vortex::array::dtype::{DType, Nullability};
-    use vortex::array::validity::Validity;
-    use vortex::arrow::ArrowSessionExt as _;
-    use vortex::buffer::{BitBuffer, Buffer};
-    use vortex::file::WriteOptionsSessionExt as _;
-    use vortex::session::SessionExt as _;
 
-    use crate::oracle::vortex_engine::german_str::SharedBorrowedDictRegistry;
-    use crate::storage::file_cache::{FlatDictFp128Table, flat_dict_fp128_builds};
-
-    const D: usize = 4;
-    const DICT_ENTRIES: usize = 4_096;
-    const WORKERS: usize = 16;
-    const CHUNK_ROWS: usize = 65_536;
-
-    // =====================================================================
-    // Part 1: Cross-Query Fp128 Cache on FlatDict & NullableFlatDict
-    // =====================================================================
-    let oracle = crate::resources::OracleResources::for_test();
-    let oracle_used = || {
-        oracle
-            .snapshot()
-            .expect("oracle snapshot")
-            .oracle_memory_used_bytes
-    };
-    let idle_oracle = oracle_used();
-    let cache = Arc::new(ImmutableFileCache::new(64 << 20, Some(oracle.metadata())));
-    let tenant = *FIXTURE_TENANT;
-    let obj = ObjectIdentity::from_path("warehouse/dictionary_reuse/part-000.vortex", None);
-
-    let build_flat =
-        |prefix: &str, count: usize, nullable: bool| -> (FlatDict, Option<BitBuffer>) {
-            let mut offsets = Vec::with_capacity(count + 1);
-            let mut bytes = Vec::new();
-            let mut valid_bits = Vec::with_capacity(count);
-            offsets.push(0u32);
-            for i in 0..count {
-                if nullable && i % 17 == 0 {
-                    valid_bits.push(false);
-                } else {
-                    valid_bits.push(true);
-                    let s = format!("https://example.org/{prefix}/entry-{i:05}");
-                    bytes.extend_from_slice(s.as_bytes());
-                }
-                offsets.push(u32::try_from(bytes.len()).expect("offset fits u32"));
-            }
-            let flat = FlatDict {
-                offsets: Buffer::from(offsets),
-                bytes,
-                is_sorted: !nullable,
-                empty_code: None,
-                is_binary: false,
-            };
-            let validity = nullable.then(|| BitBuffer::from_iter(valid_bits));
-            (flat, validity)
-        };
-
-    let expected_fp_bytes = DICT_ENTRIES * size_of::<[u64; 2]>() + size_of::<Vec<[u64; 2]>>();
-
-    // Admit 2 all-valid FlatDicts + 2 NullableFlatDicts into ImmutableFileCache.
-    let mut keys = Vec::with_capacity(D);
-    let mut retained_dicts = Vec::with_capacity(D);
-    for d in 0..D {
-        let key = FlatDictKey {
-            tenant_id: tenant,
-            object: obj,
-            col_id: u32::try_from(100 + d).expect("col_id"),
-            dict_slice_id: 0,
-        };
-        keys.push(key);
-        let nullable = d >= 2;
-        let (flat, validity) = build_flat(&format!("col{d}"), DICT_ENTRIES, nullable);
-        let retained = if nullable {
-            let nfd = NullableFlatDict { flat, validity };
-            let est = nfd.retained_bytes();
-            match cache
-                .get_or_insert_nullable_flat_dict_cancellable(key, est, None, || Ok::<_, ()>(nfd))
-                .expect("admit nullable flat dict")
-            {
-                CacheOutcome::Cached(entry) => RetainedFlatDict::CachedNullable(entry),
-                CacheOutcome::Uncached(_) => panic!("expected CachedNullable"),
-            }
-        } else {
-            let est = flat.retained_bytes();
-            match cache
-                .get_or_insert_flat_dict(key, est, || Ok::<_, ()>(flat))
-                .expect("admit flat dict")
-            {
-                CacheOutcome::Cached(entry) => RetainedFlatDict::Cached(entry),
-                CacheOutcome::Uncached(_) => panic!("expected Cached"),
-            }
-        };
-        retained_dicts.push(retained);
-    }
-
-    let oracle_after_dicts = oracle_used();
-    let accounted_after_dicts = cache.flat_dicts_accounted_bytes().0;
-    assert!(
-        oracle_after_dicts > idle_oracle,
-        "admitted FlatDict entries must charge OracleMetadataResources"
-    );
-
-    // Query 1: 4 concurrent workers per dict share single-flight Fp128 build -> D builds total.
-    let q1_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-    let q1_reg = SharedBorrowedDictRegistry::new(&q1_pool, false);
-    let mut q1_ctx = oracle_vortex_session().create_execution_ctx();
-    let before_q1_builds = flat_dict_fp128_builds();
-    let mut q1_fps: Vec<Arc<FlatDictFp128Table>> = Vec::with_capacity(D);
-    for (d, retained) in retained_dicts.iter().enumerate() {
-        let dtype = DType::Utf8(if retained.has_nulls() {
-            Nullability::Nullable
-        } else {
-            Nullability::NonNullable
-        });
-        let vb_arr = varbin_array_from_retained_flat_dict(retained.clone(), dtype);
-        let (slot, decoded) = q1_reg
-            .get_or_decode_varbinview(&vb_arr, &mut q1_ctx)
-            .expect("q1 register dict");
-        let barrier = Barrier::new(4);
-        let worker_fps: Vec<Arc<FlatDictFp128Table>> = std::thread::scope(|scope| {
+    let dtype = DType::Utf8(if retained.has_nulls() {
+        Nullability::Nullable
+    } else {
+        Nullability::NonNullable
+    });
+    let vb_arr = varbin_array_from_retained_flat_dict(retained.clone(), dtype);
+    let (slot, decoded) = q1_reg
+        .get_or_decode_varbinview(&vb_arr, q1_ctx)
+        .expect("q1 register dict");
+    let barrier = Barrier::new(4);
+    let worker_fps: Vec<Arc<crate::storage::file_cache::FlatDictFp128Table>> =
+        std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(4);
             for _ in 0..4 {
-                let reg_ref = &q1_reg;
-                let dec_ref = &decoded;
                 let bar_ref = &barrier;
+                let dec_ref = &decoded;
                 handles.push(scope.spawn(move || {
                     bar_ref.wait();
-                    reg_ref
+                    q1_reg
                         .entry_fp128_for_decoded(slot, dec_ref)
                         .expect("q1 single-flight entry_fp128_for_decoded")
                 }));
@@ -164,60 +114,52 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
                 .map(|h| h.join().expect("q1 worker join"))
                 .collect()
         });
-        for other in &worker_fps[1..] {
-            assert!(
-                Arc::ptr_eq(&worker_fps[0], other),
-                "dict {d}: concurrent workers must share one Arc<FlatDictFp128Table>"
-            );
-        }
-        assert_eq!(worker_fps[0].len(), DICT_ENTRIES);
-        assert_eq!(
-            worker_fps[0].capacity(),
-            DICT_ENTRIES,
-            "dict {d}: Fp128 Vec must be exact capacity (zero 2x conversion peak)"
+    for other in &worker_fps[1..] {
+        assert!(
+            Arc::ptr_eq(&worker_fps[0], other),
+            "dict {dict_idx}: concurrent workers must share one Arc<FlatDictFp128Table>"
         );
-        assert_eq!(
-            retained.entry_fp128_bytes(),
-            expected_fp_bytes,
-            "dict {d}: cached Fp128 byte charge must match exact Vec footprint"
-        );
-        // Spot-check fingerprint accuracy against canonical fp128_bytes.
-        for probe in [0usize, 1, 17, 100, DICT_ENTRIES - 1] {
-            let code = u32::try_from(probe).expect("code");
-            let raw = retained.flat().get_bytes(code).unwrap_or(&[]);
-            assert_eq!(
-                worker_fps[0][probe],
-                fp128_bytes(raw),
-                "dict {d} code {probe}: fp128 mismatch"
-            );
-        }
-        q1_fps.push(Arc::clone(&worker_fps[0]));
     }
-    let query1_fp128_builds = flat_dict_fp128_builds() - before_q1_builds;
+    assert_eq!(worker_fps[0].len(), dict_entries);
     assert_eq!(
-        query1_fp128_builds,
-        u64::try_from(D).expect("D"),
-        "query 1 must build Fp128 exactly D times across FlatDict + NullableFlatDict"
+        worker_fps[0].capacity(),
+        dict_entries,
+        "dict {dict_idx}: Fp128 Vec must be exact capacity (zero 2x conversion peak)"
     );
     assert_eq!(
-        cache.flat_dicts_accounted_bytes().0 - accounted_after_dicts,
-        D * expected_fp_bytes,
-        "lazy Fp128 tables must charge exact secondary weight to ImmutableFileCache"
+        retained.entry_fp128_bytes(),
+        expected_fp_bytes,
+        "dict {dict_idx}: cached Fp128 byte charge must match exact Vec footprint"
     );
-    let oracle_after_q1_fp = oracle_used();
-    assert_eq!(
-        oracle_after_q1_fp - oracle_after_dicts,
-        D * expected_fp_bytes,
-        "query 1 cached Fp128 tables must charge exact bytes to OracleMetadataResources"
-    );
-    drop(q1_reg);
-    assert_eq!(
-        q1_pool.reserved(),
-        0,
-        "query 1 MemoryPool must drain to 0 while Fp128 tables stay cached"
-    );
+    for probe in [0usize, 1, 17, 100, dict_entries - 1] {
+        let code = u32::try_from(probe).expect("code");
+        let raw = retained.flat().get_bytes(code).unwrap_or(&[]);
+        assert_eq!(
+            worker_fps[0][probe],
+            fp128_bytes(raw),
+            "dict {dict_idx} code {probe}: fp128 mismatch"
+        );
+    }
+    Arc::clone(&worker_fps[0])
+}
 
-    // Query 2: fresh pool & registry over the SAME ImmutableFileCache -> 0 Fp128 builds!
+/// Verifies Query 2 with a fresh pool and registry reuses every Query 1
+/// `Arc<FlatDictFp128Table>` with zero additional builds and drains its pool.
+///
+/// # Panics
+///
+/// Panics if Query 2 rebuilds any table, returns a distinct `Arc`, or leaks pool bytes.
+fn verify_fp128_query2_warm_reuse(
+    cache: &ImmutableFileCache,
+    keys: &[FlatDictKey],
+    q1_fps: &[Arc<crate::storage::file_cache::FlatDictFp128Table>],
+) {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use vortex::array::dtype::{DType, Nullability};
+
+    use crate::oracle::vortex_engine::german_str::SharedBorrowedDictRegistry;
+    use crate::storage::file_cache::flat_dict_fp128_builds;
+
     let q2_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
     let q2_reg = SharedBorrowedDictRegistry::new(&q2_pool, false);
     let mut q2_ctx = oracle_vortex_session().create_execution_ctx();
@@ -253,20 +195,33 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
             "dict {d}: query 2 must reuse the exact Arc<Vec<[u64; 2]>> from query 1"
         );
     }
-    let query2_fp128_builds = flat_dict_fp128_builds() - before_q2_builds;
     assert_eq!(
-        query2_fp128_builds, 0,
+        flat_dict_fp128_builds() - before_q2_builds,
+        0,
         "query 2 over warm ImmutableFileCache must perform 0 Fp128 builds"
     );
     drop(q2_reg);
     assert_eq!(q2_pool.reserved(), 0, "query 2 MemoryPool must drain to 0");
+}
 
-    // Uncached RetainedFlatDict (both all-valid and nullable): charged to query MemoryPool.
+/// Verifies `RetainedFlatDict::Uncached` and `UncachedNullable` charge exact
+/// `Fp128` bytes to the query `MemoryPool` and drain to zero on drop.
+///
+/// # Panics
+///
+/// Panics if pool charging, build count, or drop draining assertions fail.
+fn verify_fp128_uncached_pool_charging(dict_entries: usize, expected_fp_bytes: usize) {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use vortex::array::dtype::{DType, Nullability};
+
+    use crate::oracle::vortex_engine::german_str::SharedBorrowedDictRegistry;
+    use crate::storage::file_cache::flat_dict_fp128_builds;
+
     let uncached_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
     let uncached_reg = SharedBorrowedDictRegistry::new(&uncached_pool, false);
     let mut u_ctx = oracle_vortex_session().create_execution_ctx();
-    let (u_flat, _) = build_flat("uncached", DICT_ENTRIES, false);
-    let (u_nflat, u_nval) = build_flat("uncached_null", DICT_ENTRIES, true);
+    let (u_flat, _) = build_fp128_test_flat_dict("uncached", dict_entries, false);
+    let (u_nflat, u_nval) = build_fp128_test_flat_dict("uncached_null", dict_entries, true);
     let u_retained = RetainedFlatDict::Uncached(Arc::new(UncachedFlatDictReservation {
         flat: u_flat,
         reservation: None,
@@ -289,7 +244,7 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
     let u_fps = uncached_reg
         .entry_fp128_for_decoded(u_slot, &u_dec)
         .expect("uncached fp128");
-    assert_eq!(u_fps.len(), DICT_ENTRIES);
+    assert_eq!(u_fps.len(), dict_entries);
     assert_eq!(
         uncached_pool.reserved() - u_before_res,
         expected_fp_bytes,
@@ -304,7 +259,7 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
     let un_fps = uncached_reg
         .entry_fp128_for_decoded(un_slot, &un_dec)
         .expect("uncached nullable fp128");
-    assert_eq!(un_fps.len(), DICT_ENTRIES);
+    assert_eq!(un_fps.len(), dict_entries);
     assert_eq!(
         uncached_pool.reserved() - un_before_res,
         expected_fp_bytes,
@@ -321,9 +276,20 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         0,
         "dropping uncached registry must drain query MemoryPool to 0"
     );
+}
 
-    // Tight-pool refusal on RetainedFlatDict::Uncached -> ResourcesExhausted, 0 builds, reserved == 0.
-    let (t_flat, _) = build_flat("tight", DICT_ENTRIES, false);
+/// Verifies tight-pool refusal on `RetainedFlatDict::Uncached` returns
+/// `ResourcesExhausted` with zero builds and `pool.reserved() == 0`.
+///
+/// # Panics
+///
+/// Panics if refusal succeeds, runs any build, or leaks pool bytes.
+fn verify_fp128_uncached_tight_refusal(dict_entries: usize, expected_fp_bytes: usize) {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    use crate::storage::file_cache::flat_dict_fp128_builds;
+
+    let (t_flat, _) = build_fp128_test_flat_dict("tight", dict_entries, false);
     let t_retained = RetainedFlatDict::Uncached(Arc::new(UncachedFlatDictReservation {
         flat: t_flat,
         reservation: None,
@@ -348,14 +314,295 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         0,
         "refused Fp128 must leave pool.reserved() == 0"
     );
+}
 
-    // Borrower-held reservation invariant: holding `pinned_fp` across `cache.clear()`
-    // keeps its `MetadataReservation` alive until the final `Arc<FlatDictFp128Table>` drops.
-    let pinned_fp = Arc::clone(&q1_fps[0]);
-    drop(q1_fps);
-    drop(retained_dicts);
-    let evicted = cache.evict_bytes(1);
-    assert!(evicted > 0, "CLOCK eviction must evict at least one entry");
+/// Verifies unpooled `ImmutableFileCache` enforces its unified ceiling via CLOCK
+/// eviction and refuses secondary `Fp128` builds exceeding its budget.
+///
+/// # Panics
+///
+/// Panics if CLOCK eviction, ceiling enforcement, or refusal assertions fail.
+fn verify_fp128_unpooled_clock_eviction_and_refusal(
+    tenant: DataTenantId,
+    obj: ObjectIdentity,
+    pool: &Arc<dyn MemoryPool>,
+    dict_entries: usize,
+    expected_fp_bytes: usize,
+) {
+    use crate::storage::file_cache::flat_dict_fp128_builds;
+
+    let (f1, _) = build_fp128_test_flat_dict("cap1", dict_entries, false);
+    let (f2, _) = build_fp128_test_flat_dict("cap2", dict_entries, false);
+    let d1_bytes = f1.retained_bytes();
+    let d2_bytes = f2.retained_bytes();
+    let tight_cache_budget = (d1_bytes + d2_bytes).max(d2_bytes + expected_fp_bytes);
+    let unpooled_cache = ImmutableFileCache::new(tight_cache_budget, None);
+    let k1 = FlatDictKey {
+        tenant_id: tenant,
+        object: obj,
+        col_id: 901,
+        dict_slice_id: 0,
+    };
+    let k2 = FlatDictKey {
+        tenant_id: tenant,
+        object: obj,
+        col_id: 902,
+        dict_slice_id: 0,
+    };
+    let _e1 = admit_fp128_test_dict(&unpooled_cache, k1, f1, None);
+    let e2 = admit_fp128_test_dict(&unpooled_cache, k2, f2, None);
+    let _fp2 = e2
+        .entry_fp128(pool, None)
+        .expect("secondary Fp128 must trigger CLOCK eviction of e1 to fit");
+    assert!(
+        unpooled_cache.flat_dicts_accounted_bytes().0 <= tight_cache_budget,
+        "resident bytes after secondary Fp128 must stay <= cache budget"
+    );
+    assert!(
+        unpooled_cache.get_flat_dict(&k1).is_none(),
+        "cold entry e1 must be CLOCK-evicted when e2 builds secondary Fp128"
+    );
+    assert!(
+        unpooled_cache.get_flat_dict(&k2).is_some(),
+        "target entry e2 must stay resident after building its own Fp128"
+    );
+
+    let (f3, _) = build_fp128_test_flat_dict("cap3", dict_entries, false);
+    let d3_bytes = f3.retained_bytes();
+    let too_small_cache =
+        ImmutableFileCache::new(d3_bytes + expected_fp_bytes.saturating_sub(1), None);
+    let e3 = admit_fp128_test_dict(&too_small_cache, k1, f3, None);
+    let before_refused_cap = flat_dict_fp128_builds();
+    let cap_err = e3
+        .entry_fp128(pool, None)
+        .expect_err("secondary Fp128 exceeding cache ceiling must return ResourcesExhausted");
+    assert!(matches!(cap_err, DataFusionError::ResourcesExhausted(_)));
+    assert_eq!(flat_dict_fp128_builds() - before_refused_cap, 0);
+    assert_eq!(too_small_cache.flat_dicts_accounted_bytes().0, d3_bytes);
+}
+
+/// Verifies pre-clear retained entry A building its secondary `Fp128` never
+/// corrupts or charges a replacement entry B admitted under the same key.
+///
+/// # Panics
+///
+/// Panics if accounted weight or entry isolation assertions fail.
+fn verify_fp128_entry_identity_across_clear(
+    tenant: DataTenantId,
+    obj: ObjectIdentity,
+    pool: &Arc<dyn MemoryPool>,
+    dict_entries: usize,
+    expected_fp_bytes: usize,
+) {
+    let k1 = FlatDictKey {
+        tenant_id: tenant,
+        object: obj,
+        col_id: 901,
+        dict_slice_id: 0,
+    };
+    let id_cache = ImmutableFileCache::new(64 << 20, None);
+    let (fa, _) = build_fp128_test_flat_dict("entry_a", dict_entries, false);
+    let (fb, _) = build_fp128_test_flat_dict("entry_b", dict_entries, false);
+    let fb_bytes = fb.retained_bytes();
+    let entry_a = admit_fp128_test_dict(&id_cache, k1, fa, None);
+    id_cache.clear();
+    let entry_b = admit_fp128_test_dict(&id_cache, k1, fb, None);
+    assert_eq!(id_cache.flat_dicts_accounted_bytes().0, fb_bytes);
+    let fp_a = entry_a
+        .entry_fp128(pool, None)
+        .expect("retained pre-clear entry A builds Fp128");
+    assert_eq!(
+        id_cache.flat_dicts_accounted_bytes().0,
+        fb_bytes,
+        "pre-clear entry A Fp128 build must never charge replacement entry B's weight"
+    );
+    let fp_b = entry_b
+        .entry_fp128(pool, None)
+        .expect("replacement entry B builds its own Fp128");
+    assert!(!Arc::ptr_eq(&fp_a, &fp_b));
+    assert_eq!(
+        id_cache.flat_dicts_accounted_bytes().0,
+        fb_bytes + expected_fp_bytes,
+        "replacement entry B must account only its own base + Fp128 bytes"
+    );
+}
+
+/// Verifies clean `Fp128` rebuild after `cache.clear()` and tight metadata-pool
+/// refusal on `RetainedFlatDict::Cached` with zero builds and zero leaked bytes.
+///
+/// # Panics
+///
+/// Panics if rebuild count, refusal error, or metadata release assertions fail.
+fn verify_fp128_rebuild_and_tight_metadata_refusal(
+    oracle: &crate::resources::OracleResources,
+    cache: &ImmutableFileCache,
+    keys: &[FlatDictKey],
+    pool: &Arc<dyn MemoryPool>,
+    idle_oracle: usize,
+    dict_entries: usize,
+    expected_fp_bytes: usize,
+) {
+    use crate::storage::file_cache::flat_dict_fp128_builds;
+
+    let oracle_used = || {
+        oracle
+            .snapshot()
+            .expect("oracle snapshot")
+            .oracle_memory_used_bytes
+    };
+
+    let (re_flat, _) = build_fp128_test_flat_dict("rebuilt", dict_entries, false);
+    let re_entry = admit_fp128_test_dict(cache, keys[0], re_flat, None);
+    let before_rebuild = flat_dict_fp128_builds();
+    let re_fps = re_entry
+        .entry_fp128(pool, None)
+        .expect("rebuild fp128 after clear");
+    assert_eq!(re_fps.len(), dict_entries);
+    assert_eq!(
+        flat_dict_fp128_builds() - before_rebuild,
+        1,
+        "re-admitted FlatDict after clear must rebuild Fp128 exactly once"
+    );
+    drop(re_fps);
+    drop(re_entry);
+    cache.clear();
+    assert_eq!(
+        oracle_used(),
+        idle_oracle,
+        "clear after rebuild must return Oracle metadata reservations to 0"
+    );
+
+    let (tm_flat, _) = build_fp128_test_flat_dict("tight_meta", dict_entries, false);
+    let tm_entry = admit_fp128_test_dict(cache, keys[1], tm_flat, None);
+    let snap = oracle.snapshot().expect("snapshot");
+    let remaining = snap
+        .plan
+        .managed_memory_bytes
+        .saturating_sub(snap.oracle_memory_used_bytes);
+    let hold_bytes = remaining.saturating_sub(expected_fp_bytes.saturating_sub(1));
+    let filler = oracle
+        .metadata()
+        .try_reserve_metadata(hold_bytes)
+        .expect("pin metadata headroom");
+    let before_tm = flat_dict_fp128_builds();
+    let tm_err = tm_entry
+        .entry_fp128(pool, None)
+        .expect_err("tight metadata pool must refuse cached Fp128");
+    assert!(
+        matches!(tm_err, DataFusionError::ResourcesExhausted(_)),
+        "expected ResourcesExhausted on tight metadata pool, got {tm_err:?}"
+    );
+    assert_eq!(
+        flat_dict_fp128_builds() - before_tm,
+        0,
+        "refused cached Fp128 must perform 0 builds"
+    );
+    drop(filler);
+    drop(tm_entry);
+    cache.clear();
+    assert_eq!(
+        oracle_used(),
+        idle_oracle,
+        "post-refusal clear must return Oracle metadata reservations to 0"
+    );
+}
+
+/// Runs Query 1 across all admitted dictionaries, verifying exact build count,
+/// secondary cache weight, `OracleMetadataResources` charge, and pool drain.
+///
+/// # Panics
+///
+/// Panics if build count, cache accounting, metadata charge, or pool drain fails.
+fn run_fp128_query1_single_flight(
+    oracle: &crate::resources::OracleResources,
+    cache: &ImmutableFileCache,
+    q1_pool: &Arc<dyn MemoryPool>,
+    retained_dicts: &[RetainedFlatDict],
+    dict_entries: usize,
+    expected_fp_bytes: usize,
+) -> (
+    Vec<Arc<crate::storage::file_cache::FlatDictFp128Table>>,
+    usize,
+) {
+    use crate::oracle::vortex_engine::german_str::SharedBorrowedDictRegistry;
+    use crate::storage::file_cache::flat_dict_fp128_builds;
+
+    let dict_count = retained_dicts.len();
+    let oracle_after_dicts = oracle
+        .snapshot()
+        .expect("oracle snapshot")
+        .oracle_memory_used_bytes;
+    let accounted_after_dicts = cache.flat_dicts_accounted_bytes().0;
+    let q1_reg = SharedBorrowedDictRegistry::new(q1_pool, false);
+    let mut q1_ctx = oracle_vortex_session().create_execution_ctx();
+    let before_q1_builds = flat_dict_fp128_builds();
+    let q1_fps: Vec<_> = retained_dicts
+        .iter()
+        .enumerate()
+        .map(|(d, retained)| {
+            assert_fp128_single_flight_dict(
+                &q1_reg,
+                &mut q1_ctx,
+                retained,
+                d,
+                dict_entries,
+                expected_fp_bytes,
+            )
+        })
+        .collect();
+    assert_eq!(
+        flat_dict_fp128_builds() - before_q1_builds,
+        u64::try_from(dict_count).expect("dict_count"),
+        "query 1 must build Fp128 exactly D times across FlatDict + NullableFlatDict"
+    );
+    assert_eq!(
+        cache.flat_dicts_accounted_bytes().0 - accounted_after_dicts,
+        dict_count * expected_fp_bytes,
+        "lazy Fp128 tables must charge exact secondary weight to ImmutableFileCache"
+    );
+    let oracle_after_q1_fp = oracle
+        .snapshot()
+        .expect("oracle snapshot")
+        .oracle_memory_used_bytes;
+    assert_eq!(
+        oracle_after_q1_fp - oracle_after_dicts,
+        dict_count * expected_fp_bytes,
+        "query 1 cached Fp128 tables must charge exact bytes to OracleMetadataResources"
+    );
+    drop(q1_reg);
+    assert_eq!(
+        q1_pool.reserved(),
+        0,
+        "query 1 MemoryPool must drain to 0 while Fp128 tables stay cached"
+    );
+    (q1_fps, oracle_after_q1_fp)
+}
+
+/// Verifies CLOCK eviction releases evicted entries + `Fp128` reservations and
+/// a borrower-held `Arc<FlatDictFp128Table>` keeps its `MetadataReservation`
+/// alive across `cache.clear()` until the final borrower drops.
+///
+/// # Panics
+///
+/// Panics if eviction, clear accounting, or borrower-pin release fails.
+fn verify_fp128_eviction_and_borrower_pin(
+    oracle: &crate::resources::OracleResources,
+    cache: &ImmutableFileCache,
+    pinned_fp: Arc<crate::storage::file_cache::FlatDictFp128Table>,
+    oracle_after_q1_fp: usize,
+    idle_oracle: usize,
+    expected_fp_bytes: usize,
+) {
+    let oracle_used = || {
+        oracle
+            .snapshot()
+            .expect("oracle snapshot")
+            .oracle_memory_used_bytes
+    };
+    assert!(
+        cache.evict_bytes(1) > 0,
+        "CLOCK eviction must evict at least one entry"
+    );
     assert!(
         oracle_used() < oracle_after_q1_fp,
         "CLOCK eviction must release evicted entry + Fp128 MetadataReservation"
@@ -377,239 +624,130 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         idle_oracle,
         "dropping final Arc<FlatDictFp128Table> must release 100% of reservations"
     );
+}
 
-    // Unpooled tight-budget CLOCK eviction + refusal for secondary Fp128 growth:
-    // verifies ImmutableFileCache enforces its unified ceiling even when `resources = None`.
-    {
-        let (f1, _) = build_flat("cap1", DICT_ENTRIES, false);
-        let (f2, _) = build_flat("cap2", DICT_ENTRIES, false);
-        let d1_bytes = f1.retained_bytes();
-        let d2_bytes = f2.retained_bytes();
-        // Ceiling fits both dicts together, or 1 dict + its Fp128, but NOT both dicts + Fp128.
-        let tight_cache_budget = (d1_bytes + d2_bytes).max(d2_bytes + expected_fp_bytes);
-        let unpooled_cache = ImmutableFileCache::new(tight_cache_budget, None);
-        let k1 = FlatDictKey {
+/// Part 1 of `cross_query_fp128_cache_and_budget_derived_recycler`: verifies
+/// cross-query `Fp128` caching, single-flight sharing, uncached charging,
+/// borrower-held reservations across eviction/clear, unpooled ceiling, entry
+/// identity across clear, rebuild, and tight metadata refusal.
+///
+/// # Panics
+///
+/// Panics if any Part 1 cache accounting or isolation invariant fails.
+fn verify_part1_cross_query_fp128_cache() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    const D: usize = 4;
+    const DICT_ENTRIES: usize = 4_096;
+
+    let oracle = crate::resources::OracleResources::for_test();
+    let idle_oracle = oracle
+        .snapshot()
+        .expect("oracle snapshot")
+        .oracle_memory_used_bytes;
+    let cache = Arc::new(ImmutableFileCache::new(64 << 20, Some(oracle.metadata())));
+    let tenant = *FIXTURE_TENANT;
+    let obj = ObjectIdentity::from_path("warehouse/dictionary_reuse/part-000.vortex", None);
+    let expected_fp_bytes = DICT_ENTRIES * size_of::<[u64; 2]>() + size_of::<Vec<[u64; 2]>>();
+
+    let mut keys = Vec::with_capacity(D);
+    let mut retained_dicts = Vec::with_capacity(D);
+    for d in 0..D {
+        let key = FlatDictKey {
             tenant_id: tenant,
             object: obj,
-            col_id: 901,
+            col_id: u32::try_from(100 + d).expect("col_id"),
             dict_slice_id: 0,
         };
-        let k2 = FlatDictKey {
-            tenant_id: tenant,
-            object: obj,
-            col_id: 902,
-            dict_slice_id: 0,
-        };
-        let _e1 = match unpooled_cache
-            .get_or_insert_flat_dict(k1, d1_bytes, || Ok::<_, ()>(f1))
-            .expect("admit e1")
-        {
-            CacheOutcome::Cached(e) => e,
-            CacheOutcome::Uncached(_) => panic!("expected e1 cached"),
-        };
-        let e2 = match unpooled_cache
-            .get_or_insert_flat_dict(k2, d2_bytes, || Ok::<_, ()>(f2))
-            .expect("admit e2")
-        {
-            CacheOutcome::Cached(e) => RetainedFlatDict::Cached(e),
-            CacheOutcome::Uncached(_) => panic!("expected e2 cached"),
-        };
-        let _fp2 = e2
-            .entry_fp128(&q1_pool, None)
-            .expect("secondary Fp128 must trigger CLOCK eviction of e1 to fit");
-        assert!(
-            unpooled_cache.flat_dicts_accounted_bytes().0 <= tight_cache_budget,
-            "resident bytes after secondary Fp128 must stay <= cache budget"
-        );
-        assert!(
-            unpooled_cache.get_flat_dict(&k1).is_none(),
-            "cold entry e1 must be CLOCK-evicted when e2 builds secondary Fp128"
-        );
-        assert!(
-            unpooled_cache.get_flat_dict(&k2).is_some(),
-            "target entry e2 must stay resident after building its own Fp128"
-        );
-
-        // Ceiling smaller than `d2_bytes + expected_fp_bytes` refuses secondary Fp128.
-        let (f3, _) = build_flat("cap3", DICT_ENTRIES, false);
-        let d3_bytes = f3.retained_bytes();
-        let too_small_cache =
-            ImmutableFileCache::new(d3_bytes + expected_fp_bytes.saturating_sub(1), None);
-        let e3 = match too_small_cache
-            .get_or_insert_flat_dict(k1, d3_bytes, || Ok::<_, ()>(f3))
-            .expect("admit e3")
-        {
-            CacheOutcome::Cached(e) => RetainedFlatDict::Cached(e),
-            CacheOutcome::Uncached(_) => panic!("expected e3 cached"),
-        };
-        let before_refused_cap = flat_dict_fp128_builds();
-        let cap_err = e3
-            .entry_fp128(&q1_pool, None)
-            .expect_err("secondary Fp128 exceeding cache ceiling must return ResourcesExhausted");
-        assert!(matches!(cap_err, DataFusionError::ResourcesExhausted(_)));
-        assert_eq!(flat_dict_fp128_builds() - before_refused_cap, 0);
-        assert_eq!(too_small_cache.flat_dicts_accounted_bytes().0, d3_bytes);
-
-        // Entry-identity isolation across `clear()`: retain entry A -> `clear()` ->
-        // admit replacement entry B under the exact same key -> build A's Fp128 ->
-        // B's accounted weight and B's own Fp128 build must be completely unaffected.
-        let id_cache = ImmutableFileCache::new(64 << 20, None);
-        let (fa, _) = build_flat("entry_a", DICT_ENTRIES, false);
-        let (fb, _) = build_flat("entry_b", DICT_ENTRIES, false);
-        let fa_bytes = fa.retained_bytes();
-        let fb_bytes = fb.retained_bytes();
-        let entry_a = match id_cache
-            .get_or_insert_flat_dict(k1, fa_bytes, || Ok::<_, ()>(fa))
-            .expect("admit entry A")
-        {
-            CacheOutcome::Cached(e) => RetainedFlatDict::Cached(e),
-            CacheOutcome::Uncached(_) => panic!("expected entry A cached"),
-        };
-        id_cache.clear();
-        let entry_b = match id_cache
-            .get_or_insert_flat_dict(k1, fb_bytes, || Ok::<_, ()>(fb))
-            .expect("admit replacement entry B")
-        {
-            CacheOutcome::Cached(e) => RetainedFlatDict::Cached(e),
-            CacheOutcome::Uncached(_) => panic!("expected entry B cached"),
-        };
-        assert_eq!(id_cache.flat_dicts_accounted_bytes().0, fb_bytes);
-        let fp_a = entry_a
-            .entry_fp128(&q1_pool, None)
-            .expect("retained pre-clear entry A builds Fp128");
-        assert_eq!(
-            id_cache.flat_dicts_accounted_bytes().0,
-            fb_bytes,
-            "pre-clear entry A Fp128 build must never charge replacement entry B's weight"
-        );
-        let fp_b = entry_b
-            .entry_fp128(&q1_pool, None)
-            .expect("replacement entry B builds its own Fp128");
-        assert!(!Arc::ptr_eq(&fp_a, &fp_b));
-        assert_eq!(
-            id_cache.flat_dicts_accounted_bytes().0,
-            fb_bytes + expected_fp_bytes,
-            "replacement entry B must account only its own base + Fp128 bytes"
-        );
+        keys.push(key);
+        let (flat, validity) = build_fp128_test_flat_dict(&format!("col{d}"), DICT_ENTRIES, d >= 2);
+        retained_dicts.push(admit_fp128_test_dict(&cache, key, flat, validity));
     }
-
-    // Rebuild cleanly after clear -> builds == 1.
-    let (re_flat, _) = build_flat("rebuilt", DICT_ENTRIES, false);
-    let re_est = re_flat.retained_bytes();
-    let re_entry = match cache
-        .get_or_insert_flat_dict(keys[0], re_est, || Ok::<_, ()>(re_flat))
-        .expect("re-admit flat dict")
-    {
-        CacheOutcome::Cached(entry) => RetainedFlatDict::Cached(entry),
-        CacheOutcome::Uncached(_) => panic!("expected Cached"),
-    };
-    let before_rebuild = flat_dict_fp128_builds();
-    let re_fps = re_entry
-        .entry_fp128(&q1_pool, None)
-        .expect("rebuild fp128 after clear");
-    assert_eq!(re_fps.len(), DICT_ENTRIES);
-    assert_eq!(
-        flat_dict_fp128_builds() - before_rebuild,
-        1,
-        "re-admitted FlatDict after clear must rebuild Fp128 exactly once"
-    );
-    drop(re_fps);
-    drop(re_entry);
-    cache.clear();
-    assert_eq!(
-        oracle_used(),
-        idle_oracle,
-        "clear after rebuild must return Oracle metadata reservations to 0"
-    );
-
-    // Tight metadata pool refusal on RetainedFlatDict::Cached -> ResourcesExhausted, 0 builds, reserved == 0.
-    let (tm_flat, _) = build_flat("tight_meta", DICT_ENTRIES, false);
-    let tm_est = tm_flat.retained_bytes();
-    let tm_entry = match cache
-        .get_or_insert_flat_dict(keys[1], tm_est, || Ok::<_, ()>(tm_flat))
-        .expect("admit tight_meta flat dict")
-    {
-        CacheOutcome::Cached(entry) => RetainedFlatDict::Cached(entry),
-        CacheOutcome::Uncached(_) => panic!("expected Cached"),
-    };
-    let snap = oracle.snapshot().expect("snapshot");
-    let remaining = snap
-        .plan
-        .managed_memory_bytes
-        .saturating_sub(snap.oracle_memory_used_bytes);
-    let hold_bytes = remaining.saturating_sub(expected_fp_bytes.saturating_sub(1));
-    let filler = oracle
-        .metadata()
-        .try_reserve_metadata(hold_bytes)
-        .expect("pin metadata headroom");
-    let before_tm = flat_dict_fp128_builds();
-    let tm_err = tm_entry
-        .entry_fp128(&q1_pool, None)
-        .expect_err("tight metadata pool must refuse cached Fp128");
     assert!(
-        matches!(tm_err, DataFusionError::ResourcesExhausted(_)),
-        "expected ResourcesExhausted on tight metadata pool, got {tm_err:?}"
+        oracle
+            .snapshot()
+            .expect("oracle snapshot")
+            .oracle_memory_used_bytes
+            > idle_oracle,
+        "admitted FlatDict entries must charge OracleMetadataResources"
     );
-    assert_eq!(
-        flat_dict_fp128_builds() - before_tm,
-        0,
-        "refused cached Fp128 must perform 0 builds"
+
+    let q1_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let (q1_fps, oracle_after_q1_fp) = run_fp128_query1_single_flight(
+        &oracle,
+        &cache,
+        &q1_pool,
+        &retained_dicts,
+        DICT_ENTRIES,
+        expected_fp_bytes,
     );
-    drop(filler);
-    drop(tm_entry);
-    cache.clear();
-    assert_eq!(
-        oracle_used(),
+    verify_fp128_query2_warm_reuse(&cache, &keys, &q1_fps);
+    verify_fp128_uncached_pool_charging(DICT_ENTRIES, expected_fp_bytes);
+    verify_fp128_uncached_tight_refusal(DICT_ENTRIES, expected_fp_bytes);
+
+    let pinned_fp = Arc::clone(&q1_fps[0]);
+    drop(q1_fps);
+    drop(retained_dicts);
+    verify_fp128_eviction_and_borrower_pin(
+        &oracle,
+        &cache,
+        pinned_fp,
+        oracle_after_q1_fp,
         idle_oracle,
-        "post-refusal clear must return Oracle metadata reservations to 0"
+        expected_fp_bytes,
     );
-
-    // =====================================================================
-    // Part 2: Shared, Pool-Governed Cross-Query DecodeBufferDepot
-    // =====================================================================
-    // 2a. Budget derivation scales strictly proportionally (zero hardcoded cap).
-    assert_eq!(crate::resources::derive_decode_depot_budget(0), 0);
-    let b_256m = crate::resources::derive_decode_depot_budget(256 << 20);
-    let b_1g = crate::resources::derive_decode_depot_budget(1 << 30);
-    let b_4g = crate::resources::derive_decode_depot_budget(4 << 30);
-    let b_16g = crate::resources::derive_decode_depot_budget(16 << 30);
-    assert!(b_256m > 0);
-    assert_eq!(b_1g, b_256m * 4, "1 GiB budget must be 4x 256 MiB budget");
-    assert_eq!(b_4g, b_1g * 4, "4 GiB budget must be 4x 1 GiB budget");
-    assert_eq!(b_16g, b_4g * 4, "16 GiB budget must be 4x 4 GiB budget");
-
-    // 2b. ORACLE_VORTEX_SESSION keeps zero global recycler state.
-    assert!(
-        oracle_vortex_session()
-            .get_opt::<VortexDecodeDepotSession>()
-            .is_none(),
-        "ORACLE_VORTEX_SESSION must remain free of any global decode depot"
+    verify_fp128_unpooled_clock_eviction_and_refusal(
+        tenant,
+        obj,
+        &q1_pool,
+        DICT_ENTRIES,
+        expected_fp_bytes,
     );
+    verify_fp128_entry_identity_across_clear(
+        tenant,
+        obj,
+        &q1_pool,
+        DICT_ENTRIES,
+        expected_fp_bytes,
+    );
+    verify_fp128_rebuild_and_tight_metadata_refusal(
+        &oracle,
+        &cache,
+        &keys,
+        &q1_pool,
+        idle_oracle,
+        DICT_ENTRIES,
+        expected_fp_bytes,
+    );
+}
 
-    // 2c. 16 parallel workers decoding 16 x 65,536-row PCO / BitPacked / OnPair chunks
-    //     against a shared, budget-derived DecodeBufferDepot.
-    let bench_oracle = crate::resources::BifrostRuntimeResources::composed_for_test(
-        4 << 30,
-        1 << 30,
-        [crate::resources::BifrostRole::Oracle],
-    )
-    .oracle()
-    .expect("4 GiB oracle resources");
-    let depot = bench_oracle.metadata().decode_depot();
-    let derived_budget = crate::resources::derive_decode_depot_budget(4 << 30);
-    assert_eq!(depot.max_retained_bytes(), derived_budget);
-    let query_session = attach_decode_buffer_depot(oracle_vortex_session().fork(), depot.clone());
+/// Encodes `workers` deterministic `chunk_rows`-row PCO, BitPacked, and OnPair
+/// Vortex arrays using an isolated session so encoding never pollutes depot stats.
+///
+/// # Panics
+///
+/// Panics if encoding any PCO, BitPacked, or OnPair chunk fails.
+fn encode_depot_test_chunks(
+    workers: usize,
+    chunk_rows: usize,
+) -> (
+    Vec<vortex::array::ArrayRef>,
+    Vec<vortex::array::ArrayRef>,
+    Vec<vortex::array::ArrayRef>,
+) {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+    use vortex::buffer::Buffer;
 
-    // Encode 16 PCO, 16 BitPacked, and 16 OnPair chunks using a separate build session
-    // so encoding allocations never pollute the depot counters.
     let mut build_ctx = oracle_vortex_session().create_execution_ctx();
-    let mut pco_chunks = Vec::with_capacity(WORKERS);
-    let mut bitpacked_chunks = Vec::with_capacity(WORKERS);
-    let mut onpair_chunks = Vec::with_capacity(WORKERS);
-    for w in 0..WORKERS {
-        let base = i64::try_from(w * CHUNK_ROWS).expect("base");
+    let mut pco_chunks = Vec::with_capacity(workers);
+    let mut bitpacked_chunks = Vec::with_capacity(workers);
+    let mut onpair_chunks = Vec::with_capacity(workers);
+    for w in 0..workers {
+        let base = i64::try_from(w * chunk_rows).expect("base");
         let pco_prim = PrimitiveArray::from_iter(
-            (0..CHUNK_ROWS).map(|i| base + i64::try_from(i).expect("row fits i64")),
+            (0..chunk_rows).map(|i| base + i64::try_from(i).expect("row fits i64")),
         );
         let pco = vortex::encodings::pco::Pco::from_primitive(
             pco_prim.as_view(),
@@ -621,7 +759,7 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         pco_chunks.push(pco.into_array());
 
         let bp_arr = PrimitiveArray::new(
-            Buffer::from_iter((0..CHUNK_ROWS).map(|i| u32::try_from((i + w) & 0x3FF).unwrap())),
+            Buffer::from_iter((0..chunk_rows).map(|i| u32::try_from((i + w) & 0x3FF).unwrap())),
             Validity::NonNullable,
         )
         .into_array();
@@ -629,7 +767,7 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
             .expect("encode BitPacked chunk");
         bitpacked_chunks.push(bp.into_array());
 
-        let strings: Vec<String> = (0..CHUNK_ROWS)
+        let strings: Vec<String> = (0..chunk_rows)
             .map(|i| {
                 format!(
                     "https://example.org/worker-{w:02}/bucket-{:02}/row-{:04}",
@@ -647,37 +785,69 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         .expect("encode OnPair chunk");
         onpair_chunks.push(op.into_array());
     }
+    (pco_chunks, bitpacked_chunks, onpair_chunks)
+}
 
-    // Deterministic warmup pass across all 16 parallel workers: every worker holds its
-    // decoded PCO + BitPacked + OnPair working set across `hold_barrier` before releasing
-    // into the depot, so all 16 concurrent buffer sets are guaranteed populated regardless
-    // of OS thread scheduling.
-    let warmup_start = Barrier::new(WORKERS);
-    let warmup_hold = Barrier::new(WORKERS);
+/// Runs a parallel worker pass over PCO, BitPacked, and OnPair chunks; when
+/// `hold_working_set` is true, workers hold all three decoded arrays across a
+/// second barrier before dropping so every worker's buffer set parks in the depot.
+///
+/// # Panics
+///
+/// Panics if any worker decode fails, row count mismatches, or thread join panics.
+fn run_parallel_depot_decode_pass(
+    session: &VortexSession,
+    pco_chunks: &[vortex::array::ArrayRef],
+    bitpacked_chunks: &[vortex::array::ArrayRef],
+    onpair_chunks: &[vortex::array::ArrayRef],
+    chunk_rows: usize,
+    hold_working_set: bool,
+) {
+    use std::sync::Barrier;
+
+    use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+
+    let workers = pco_chunks.len();
+    let start_barrier = Barrier::new(workers);
+    let hold_barrier = Barrier::new(workers);
     std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(WORKERS);
-        for w in 0..WORKERS {
-            let sess = query_session.clone();
+        let mut handles = Vec::with_capacity(workers);
+        for w in 0..workers {
+            let sess = session.clone();
             let pco = pco_chunks[w].clone();
             let bp = bitpacked_chunks[w].clone();
             let op = onpair_chunks[w].clone();
-            let start = &warmup_start;
-            let hold = &warmup_hold;
+            let start = &start_barrier;
+            let hold = &hold_barrier;
             handles.push(scope.spawn(move || {
                 let mut ctx = sess.create_execution_ctx();
                 start.wait();
                 let d_pco = pco
                     .execute::<PrimitiveArray>(&mut ctx)
-                    .expect("warmup PCO decode");
-                assert_eq!(d_pco.len(), CHUNK_ROWS);
+                    .expect("parallel PCO decode");
+                assert_eq!(d_pco.len(), chunk_rows);
+                if !hold_working_set {
+                    drop(d_pco);
+                    let d_bp = bp
+                        .execute::<PrimitiveArray>(&mut ctx)
+                        .expect("parallel BitPacked decode");
+                    assert_eq!(d_bp.len(), chunk_rows);
+                    drop(d_bp);
+                    let d_op = op
+                        .execute::<VarBinViewArray>(&mut ctx)
+                        .expect("parallel OnPair decode");
+                    assert_eq!(d_op.len(), chunk_rows);
+                    drop(d_op);
+                    return;
+                }
                 let d_bp = bp
                     .execute::<PrimitiveArray>(&mut ctx)
                     .expect("warmup BitPacked decode");
-                assert_eq!(d_bp.len(), CHUNK_ROWS);
+                assert_eq!(d_bp.len(), chunk_rows);
                 let d_op = op
                     .execute::<VarBinViewArray>(&mut ctx)
                     .expect("warmup OnPair decode");
-                assert_eq!(d_op.len(), CHUNK_ROWS);
+                assert_eq!(d_op.len(), chunk_rows);
                 hold.wait();
                 drop(d_op);
                 drop(d_bp);
@@ -685,9 +855,68 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
             }));
         }
         for h in handles {
-            h.join().expect("warmup worker join");
+            h.join().expect("depot worker join");
         }
     });
+}
+
+/// Verifies `derive_decode_depot_budget` scales strictly proportionally and
+/// `ORACLE_VORTEX_SESSION` remains free of any global decode depot.
+///
+/// # Panics
+///
+/// Panics if budget proportionality or global session isolation fails.
+fn verify_depot_budget_scaling_and_clean_global_session() {
+    assert_eq!(crate::resources::derive_decode_depot_budget(0), 0);
+    let b_256m = crate::resources::derive_decode_depot_budget(256 << 20);
+    let b_1g = crate::resources::derive_decode_depot_budget(1 << 30);
+    let b_4g = crate::resources::derive_decode_depot_budget(4 << 30);
+    let b_16g = crate::resources::derive_decode_depot_budget(16 << 30);
+    assert!(b_256m > 0);
+    assert_eq!(b_1g, b_256m * 4, "1 GiB budget must be 4x 256 MiB budget");
+    assert_eq!(b_4g, b_1g * 4, "4 GiB budget must be 4x 1 GiB budget");
+    assert_eq!(b_16g, b_4g * 4, "16 GiB budget must be 4x 4 GiB budget");
+    assert!(
+        oracle_vortex_session()
+            .get_opt::<VortexDecodeDepotSession>()
+            .is_none(),
+        "ORACLE_VORTEX_SESSION must remain free of any global decode depot"
+    );
+}
+
+/// Verifies 16-worker warmup + zero-allocation steady-state cross-query reuse
+/// against a shared budget-derived `DecodeBufferDepot`, and `trim()` release.
+///
+/// # Panics
+///
+/// Panics if allocation counts, capacity accounting, or trim assertions fail.
+fn verify_depot_budget_and_parallel_reuse(
+    pco_chunks: &[vortex::array::ArrayRef],
+    bitpacked_chunks: &[vortex::array::ArrayRef],
+    onpair_chunks: &[vortex::array::ArrayRef],
+    chunk_rows: usize,
+) {
+    verify_depot_budget_scaling_and_clean_global_session();
+
+    let bench_oracle = crate::resources::BifrostRuntimeResources::composed_for_test(
+        4 << 30,
+        1 << 30,
+        [crate::resources::BifrostRole::Oracle],
+    )
+    .oracle()
+    .expect("4 GiB oracle resources");
+    let depot = bench_oracle.metadata().decode_depot();
+    let derived_budget = crate::resources::derive_decode_depot_budget(4 << 30);
+    assert_eq!(depot.max_retained_bytes(), derived_budget);
+    let query_session = attach_decode_buffer_depot(oracle_vortex_session().fork(), depot.clone());
+    run_parallel_depot_decode_pass(
+        &query_session,
+        pco_chunks,
+        bitpacked_chunks,
+        onpair_chunks,
+        chunk_rows,
+        true,
+    );
     let warmup_stats = depot.stats();
     assert!(
         warmup_stats.retained_bytes > 0 && warmup_stats.retained_bytes <= derived_budget,
@@ -695,8 +924,6 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         warmup_stats.retained_bytes
     );
 
-    // Dropping query 1's session keeps parked buffers warm under the
-    // active depot's governed reservation.
     drop(query_session);
     assert_eq!(
         depot.reserved_bytes(),
@@ -709,43 +936,16 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         "active depot reservation must be charged to the process memory ledger"
     );
 
-    // Steady-state pass on a BRAND-NEW forked query 2 session sharing the same depot:
-    // 16 parallel workers decode 16 x 65,536-row chunks with ZERO backing allocations!
     let query2_session = attach_decode_buffer_depot(oracle_vortex_session().fork(), depot.clone());
     depot.reset_stats();
-    let steady_barrier = Barrier::new(WORKERS);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(WORKERS);
-        for w in 0..WORKERS {
-            let sess = query2_session.clone();
-            let pco = pco_chunks[w].clone();
-            let bp = bitpacked_chunks[w].clone();
-            let op = onpair_chunks[w].clone();
-            let bar = &steady_barrier;
-            handles.push(scope.spawn(move || {
-                let mut ctx = sess.create_execution_ctx();
-                bar.wait();
-                let d_pco = pco
-                    .execute::<PrimitiveArray>(&mut ctx)
-                    .expect("steady PCO decode");
-                assert_eq!(d_pco.len(), CHUNK_ROWS);
-                drop(d_pco);
-                let d_bp = bp
-                    .execute::<PrimitiveArray>(&mut ctx)
-                    .expect("steady BitPacked decode");
-                assert_eq!(d_bp.len(), CHUNK_ROWS);
-                drop(d_bp);
-                let d_op = op
-                    .execute::<VarBinViewArray>(&mut ctx)
-                    .expect("steady OnPair decode");
-                assert_eq!(d_op.len(), CHUNK_ROWS);
-                drop(d_op);
-            }));
-        }
-        for h in handles {
-            h.join().expect("steady worker join");
-        }
-    });
+    run_parallel_depot_decode_pass(
+        &query2_session,
+        pco_chunks,
+        bitpacked_chunks,
+        onpair_chunks,
+        chunk_rows,
+        false,
+    );
     let steady = depot.stats();
     assert_eq!(
         steady.backing_alloc_calls, 0,
@@ -762,8 +962,6 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
     );
     drop(query2_session);
 
-    // Trim suspends parking, frees 100% of parked buffers, and releases
-    // the governed reservation from both ResourceState and process ledger.
     depot.trim();
     assert_eq!(depot.stats().retained_bytes, 0);
     assert_eq!(depot.reserved_bytes(), 0);
@@ -779,11 +977,21 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
             .oracle_memory_used_bytes,
         0
     );
+}
 
-    // Fresh un-reset lifecycle: verify suspended start (0 process ledger),
-    // activation charge in ResourceState + process ledger, hold-buffer ->
-    // exhaust shared cap (pressure trim) -> drop held buffer (0 parking!),
-    // and owner drop WITHOUT trim()/clear() (zero Arc cycle).
+/// Initializes a fresh [`crate::resources::OracleResources`] and verifies its
+/// depot starts suspended with zero process-ledger bytes and activates on scan
+/// attach, returning the active handles and session.
+///
+/// # Panics
+///
+/// Panics if suspended start or scan-attach activation invariants fail.
+fn init_and_activate_lifecycle_depot() -> (
+    crate::resources::OracleResources,
+    OracleMetadataResources,
+    DecodeBufferDepot,
+    VortexSession,
+) {
     let lifecycle_oracle = crate::resources::OracleResources::for_test();
     let lifecycle_meta = lifecycle_oracle.metadata();
     let lifecycle_depot = lifecycle_meta.decode_depot();
@@ -818,15 +1026,38 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         lifecycle_cap,
         "activated depot capacity must appear in governor snapshot"
     );
+    (
+        lifecycle_oracle,
+        lifecycle_meta,
+        lifecycle_depot,
+        lifecycle_session,
+    )
+}
 
-    // Hold an in-flight decode buffer while exhausting the shared Bifrost cap:
-    // pressure trim must suspend the depot (`set_max_retained_bytes(0)`) and
-    // release its reservation from both ResourceState and process ledger, and
-    // dropping the held buffer afterward must free directly to Global with
-    // retained_bytes == 0!
+/// Verifies a fresh depot suspends parking on pressure trim while an in-flight
+/// buffer is held (so dropping the held buffer frees directly to Global), and
+/// returns the handles for owner-drop cycle verification.
+///
+/// # Panics
+///
+/// Panics if suspended start, activation, or pressure-trim invariants fail.
+fn verify_depot_activation_and_pressure_trim(
+    pco_chunk: &vortex::array::ArrayRef,
+    onpair_chunk: &vortex::array::ArrayRef,
+) -> (
+    crate::resources::OracleResources,
+    OracleMetadataResources,
+    DecodeBufferDepot,
+) {
+    use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+
+    let (lifecycle_oracle, lifecycle_meta, lifecycle_depot, lifecycle_session) =
+        init_and_activate_lifecycle_depot();
+    let lifecycle_cap = lifecycle_depot.max_retained_bytes();
+
     let held_across_pressure = {
         let mut ctx = lifecycle_session.create_execution_ctx();
-        let d_pco = pco_chunks[0]
+        let d_pco = pco_chunk
             .clone()
             .execute::<PrimitiveArray>(&mut ctx)
             .expect("lifecycle PCO decode");
@@ -835,7 +1066,7 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
             lifecycle_depot.stats().retained_bytes > 0,
             "active depot must park freed decode buffers"
         );
-        onpair_chunks[0]
+        onpair_chunk
             .clone()
             .execute::<VarBinViewArray>(&mut ctx)
             .expect("lifecycle OnPair decode")
@@ -856,7 +1087,6 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         lifecycle_cap,
         "filling free room must not suspend depot prematurely"
     );
-    // Requesting `lifecycle_cap` now requires pressure-trimming the depot!
     let cap_stealer = lifecycle_meta
         .try_reserve_metadata(lifecycle_cap)
         .expect("pressure trim must reclaim depot capacity before OOM");
@@ -870,8 +1100,6 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         0,
         "pressure trim must immediately clear parked buffers"
     );
-    // Now drop the in-flight buffer held across the pressure trim: because
-    // `set_max_retained_bytes(0)` suspended parking, it must NOT park!
     drop(held_across_pressure);
     let post_held_drop = lifecycle_depot.stats();
     assert_eq!(
@@ -894,14 +1122,28 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         0,
         "releasing all reservations must return process memory ledger to 0"
     );
+    (lifecycle_oracle, lifecycle_meta, lifecycle_depot)
+}
 
-    // Re-activate, warm up, and drop ALL external resource handles WITHOUT
-    // calling trim() or clear(): proves zero Arc cycle between governor and depot.
+/// Re-activates `lifecycle_depot`, warms it, and drops all external resource
+/// handles without calling `trim()` or `clear()`, proving zero `Arc` cycle.
+///
+/// # Panics
+///
+/// Panics if parked buffers or backing allocations survive owner drop.
+fn verify_depot_owner_drop_without_trim(
+    lifecycle_oracle: crate::resources::OracleResources,
+    lifecycle_meta: OracleMetadataResources,
+    lifecycle_depot: DecodeBufferDepot,
+    pco_chunk: &vortex::array::ArrayRef,
+) {
+    use vortex::array::arrays::PrimitiveArray;
+
     let owner_drop_session =
         attach_decode_buffer_depot(oracle_vortex_session().fork(), lifecycle_depot.clone());
     {
         let mut ctx = owner_drop_session.create_execution_ctx();
-        let d_pco = pco_chunks[0]
+        let d_pco = pco_chunk
             .clone()
             .execute::<PrimitiveArray>(&mut ctx)
             .expect("owner-drop PCO decode");
@@ -926,18 +1168,32 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         owner_drop_stats.backing_dealloc_calls, owner_drop_stats.backing_alloc_calls,
         "dropping all external resource handles without trim() must deallocate every backing allocation"
     );
+}
 
-    // Simulated mid-scan cancellation across 16 workers: parked buffers return to depot,
-    // and trim() releases 100% of them with zero leaks.
+/// Verifies simulated mid-scan cancellation across parallel workers returns
+/// parked buffers to the depot and `trim()` frees 100% of backing allocations.
+///
+/// # Panics
+///
+/// Panics if cancellation workers fail or `trim()` leaks any backing allocation.
+fn verify_depot_mid_scan_cancellation(
+    pco_chunks: &[vortex::array::ArrayRef],
+    onpair_chunks: &[vortex::array::ArrayRef],
+) {
+    use std::sync::Barrier;
+
+    use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+
+    let workers = pco_chunks.len();
     let cancel_oracle = crate::resources::OracleResources::for_test();
     let cancel_depot = cancel_oracle.metadata().decode_depot();
     let cancel_session =
         attach_decode_buffer_depot(oracle_vortex_session().fork(), cancel_depot.clone());
     let cancel_token = CancellationToken::new();
-    let cancel_barrier = Barrier::new(WORKERS);
+    let cancel_barrier = Barrier::new(workers);
     std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(WORKERS);
-        for w in 0..WORKERS {
+        let mut handles = Vec::with_capacity(workers);
+        for w in 0..workers {
             let sess = cancel_session.clone();
             let pco = pco_chunks[w].clone();
             let op = onpair_chunks[w].clone();
@@ -984,31 +1240,77 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         cancel_after.backing_dealloc_calls, cancel_after.backing_alloc_calls,
         "trim after mid-scan cancellation must deallocate every backing allocation"
     );
+}
 
-    // =====================================================================
-    // Part 3: Production Entry Points (Hot + Staged + Distributed),
-    //         Cross-Query Warm Reuse, Pressure-Triggered Auto-Trim, &
-    //         Real Mid-Stream Production Scan Cancellation
-    // =====================================================================
-    let dir = tempfile::tempdir().expect("dictionary_reuse tempdir");
-    let log = Arc::new(ReadLog::default());
-    let warehouse = logged_warehouse(dir.path(), &log);
-    let storage = warehouse.storage();
-    let warehouse_depot = storage
-        .metadata_resources()
-        .expect("warehouse metadata resources")
-        .decode_depot();
-    let prod_schema = Arc::new(arrow::datatypes::Schema::new(vec![
-        Field::new("k", DataType::Int64, false),
-        Field::new("url", DataType::Utf8, false),
-        Field::new("val", DataType::Int64, false),
-    ]));
+/// Part 2 of `cross_query_fp128_cache_and_budget_derived_recycler`: verifies
+/// budget scaling, 16-worker parallel depot recycling, pressure trim, owner drop
+/// without `trim()`, and mid-scan cancellation.
+///
+/// # Panics
+///
+/// Panics if any Part 2 decode-depot invariant fails.
+fn verify_part2_decode_buffer_depot() {
+    const WORKERS: usize = 16;
+    const CHUNK_ROWS: usize = 65_536;
 
-    // 3a. Verify tenant_reads() attaches the shared DecodeBufferDepot on:
-    //     - HotObjects::Warehouse (hot file scan)
-    //     - bind_warehouse_source (distributed stage follower)
-    //     - HotObjects::Staged (Scribe staged scan)
-    let warehouse_managed = storage
+    let (pco_chunks, bitpacked_chunks, onpair_chunks) =
+        encode_depot_test_chunks(WORKERS, CHUNK_ROWS);
+    verify_depot_budget_and_parallel_reuse(
+        &pco_chunks,
+        &bitpacked_chunks,
+        &onpair_chunks,
+        CHUNK_ROWS,
+    );
+    let (lifecycle_oracle, lifecycle_meta, lifecycle_depot) =
+        verify_depot_activation_and_pressure_trim(&pco_chunks[0], &onpair_chunks[0]);
+    verify_depot_owner_drop_without_trim(
+        lifecycle_oracle,
+        lifecycle_meta,
+        lifecycle_depot,
+        &pco_chunks[0],
+    );
+    verify_depot_mid_scan_cancellation(&pco_chunks, &onpair_chunks);
+}
+
+/// Asserts that `source` is a [`VortexSource`] carrying a
+/// [`VortexDecodeDepotSession`] whose capacity matches `expected_budget`.
+///
+/// # Panics
+///
+/// Panics if `source` is not a `VortexSource`, lacks a depot, or mismatches capacity.
+fn assert_vortex_source_depot_cap<'a>(
+    source: &'a Arc<dyn FileSource>,
+    expected_budget: usize,
+    label: &str,
+) -> &'a VortexSource {
+    let vx = source.downcast_ref::<VortexSource>().expect(label);
+    let depot_session = vx
+        .vortex_session()
+        .get_opt::<VortexDecodeDepotSession>()
+        .expect(label);
+    assert_eq!(
+        depot_session.depot.max_retained_bytes(),
+        expected_budget,
+        "{label}: depot cap must match derived managed_memory_bytes budget"
+    );
+    vx
+}
+
+/// Verifies `tenant_reads()` attaches the shared `DecodeBufferDepot` across
+/// `HotObjects::Warehouse`, `bind_warehouse_source`, and `HotObjects::Staged`
+/// without mutating `ORACLE_VORTEX_SESSION`.
+///
+/// # Panics
+///
+/// Panics if any entry point omits the depot, mismatches capacity, or mutates
+/// the global session.
+fn verify_tenant_reads_attaches_shared_depot(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+    prod_schema: &Arc<Schema>,
+) {
+    let warehouse_managed = warehouse
+        .storage()
         .metadata_resources()
         .expect("warehouse metadata resources")
         .snapshot()
@@ -1017,39 +1319,24 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         .managed_memory_bytes;
     let expected_warehouse_budget = crate::resources::derive_decode_depot_budget(warehouse_managed);
     let hot_source = vortex_source_with_options(
-        &HotObjects::Warehouse(Arc::clone(&warehouse)),
+        &HotObjects::Warehouse(Arc::clone(warehouse)),
         tenant,
-        &prod_schema,
+        prod_schema,
         true,
         Some(1),
     );
-    let hot_vx = hot_source
-        .downcast_ref::<VortexSource>()
-        .expect("hot VortexSource");
-    let hot_depot_session = hot_vx
-        .vortex_session()
-        .get_opt::<VortexDecodeDepotSession>()
-        .expect("HotObjects::Warehouse must attach shared DecodeBufferDepot");
-    assert_eq!(
-        hot_depot_session.depot.max_retained_bytes(),
+    let hot_vx = assert_vortex_source_depot_cap(
+        &hot_source,
         expected_warehouse_budget,
-        "warehouse depot cap must match derived managed_memory_bytes budget"
+        "HotObjects::Warehouse",
     );
-    drop(hot_depot_session);
 
-    let dist_source = bind_warehouse_source(hot_vx, &warehouse, tenant);
-    let dist_vx = dist_source
-        .downcast_ref::<VortexSource>()
-        .expect("distributed VortexSource");
-    let dist_depot_session = dist_vx
-        .vortex_session()
-        .get_opt::<VortexDecodeDepotSession>()
-        .expect("bind_warehouse_source must attach shared DecodeBufferDepot");
-    assert_eq!(
-        dist_depot_session.depot.max_retained_bytes(),
-        expected_warehouse_budget
+    let dist_source = bind_warehouse_source(hot_vx, warehouse, tenant);
+    let _ = assert_vortex_source_depot_cap(
+        &dist_source,
+        expected_warehouse_budget,
+        "bind_warehouse_source",
     );
-    drop(dist_depot_session);
 
     let staged_runtime = crate::resources::BifrostRuntimeResources::composed_for_test(
         512 << 20,
@@ -1063,26 +1350,18 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
     let staged_source = vortex_source_with_options(
         &HotObjects::Staged {
             lease: None,
-            decode_depot: Some(staged_depot.clone()),
+            decode_depot: Some(staged_depot),
         },
         tenant,
-        &prod_schema,
+        prod_schema,
         false,
         Some(1),
     );
-    let staged_vx = staged_source
-        .downcast_ref::<VortexSource>()
-        .expect("staged VortexSource");
-    let staged_depot_session = staged_vx
-        .vortex_session()
-        .get_opt::<VortexDecodeDepotSession>()
-        .expect("HotObjects::Staged must attach shared DecodeBufferDepot");
-    assert_eq!(
-        staged_depot_session.depot.max_retained_bytes(),
+    let _ = assert_vortex_source_depot_cap(
+        &staged_source,
         crate::resources::derive_decode_depot_budget(512 << 20),
-        "staged depot cap must match derived managed_memory_bytes budget"
+        "HotObjects::Staged",
     );
-    drop(staged_depot_session);
     drop(staged_source);
     drop(dist_source);
     drop(hot_source);
@@ -1092,44 +1371,48 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
             .is_none(),
         "tenant_reads must never mutate ORACLE_VORTEX_SESSION"
     );
+}
 
-    // 3b. Real consecutive composite GROUP BY queries through production SQL +
-    //     tenant_reads() + ImmutableFileCache -> query 2 performs 0 Fp128 builds.
+/// Writes the 8,192-row front-coded dictionary Vortex file used to test
+/// production composite `GROUP BY` `Fp128` reuse and uploads it to `warehouse`.
+///
+/// # Panics
+///
+/// Panics if batch construction, Vortex serialization, or object put fails.
+async fn write_prod_group_vortex_file(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+    prod_schema: &Arc<Schema>,
+) -> (String, usize) {
     let prod_rows = 8_192usize;
-    let k_arr = Arc::new(arrow::array::Int64Array::from_iter_values(
+    let k_arr = Arc::new(Int64Array::from_iter_values(
         (0..prod_rows).map(|i| i64::try_from(i % 64).expect("i64")),
     ));
-    let url_arr = Arc::new(arrow::array::StringArray::from_iter_values(
-        (0..prod_rows).map(|i| {
-            format!(
-                "https://prod.example.org/region-{:02}/path-{:03}",
-                i % 8,
-                i % 128
-            )
-        }),
-    ));
-    let val_arr = Arc::new(arrow::array::Int64Array::from_iter_values(
+    let url_arr = Arc::new(StringArray::from_iter_values((0..prod_rows).map(|i| {
+        format!(
+            "https://prod.example.org/region-{:02}/path-{:03}",
+            i % 8,
+            i % 128
+        )
+    })));
+    let val_arr = Arc::new(Int64Array::from_iter_values(
         (0..prod_rows).map(|i| i64::try_from(i).expect("i64")),
     ));
-    let batch =
-        arrow::array::RecordBatch::try_new(Arc::clone(&prod_schema), vec![k_arr, url_arr, val_arr])
-            .expect("prod batch");
+    let batch = RecordBatch::try_new(Arc::clone(prod_schema), vec![k_arr, url_arr, val_arr])
+        .expect("prod batch");
     let prod_vx_session = oracle_vortex_session();
-    let prod_storage_schema = crate::vortex::storage_schema(&prod_schema);
+    let prod_storage_schema = crate::vortex::storage_schema(prod_schema);
     let vx_arr = prod_vx_session
         .arrow()
         .from_arrow_record_batch(batch, &prod_storage_schema)
         .expect("arrow to vortex");
     let vx_dtype = vx_arr.dtype().clone();
-    let prod_strategy = vortex::file::WriteStrategyBuilder::from_session(&prod_vx_session)
+    let prod_strategy = WriteStrategyBuilder::from_session(&prod_vx_session)
         .with_data_block_target_bytes(None)
         .with_segment_row_multiple(4_096)
-        .with_flat_strategy(Arc::new(
-            vortex::layout::layouts::flat::writer::FlatLayoutStrategy::default()
-                .with_zstd_wrap(true),
-        ))
-        .with_dict_options(vortex::layout::layouts::dict::writer::DictLayoutOptions {
-            constraints: vortex::layout::layouts::dict::writer::DictLayoutConstraints {
+        .with_flat_strategy(Arc::new(FlatLayoutStrategy::default().with_zstd_wrap(true)))
+        .with_dict_options(DictLayoutOptions {
+            constraints: DictLayoutConstraints {
                 max_bytes: 64 << 20,
                 max_len: 4_096,
             },
@@ -1140,7 +1423,7 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
             sort_values: true,
         })
         .with_btrblocks_builder(
-            vortex::compressor::BtrBlocksCompressorBuilder::from_session(&prod_vx_session)
+            BtrBlocksCompressorBuilder::from_session(&prod_vx_session)
                 .with_compact()
                 .exclude_zstd(),
         )
@@ -1153,7 +1436,7 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         .writer(&mut sink, vx_dtype);
     writer.push(vx_arr).await.expect("push prod batch");
     let seal = crate::vortex::VortexSeal::new(
-        &prod_schema,
+        prod_schema,
         "dictionary-reuse-prod".to_owned(),
         tenant,
         None,
@@ -1163,58 +1446,77 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         .await
         .expect("finish prod vortex");
     let file_bytes = Bytes::from(sink);
+    let file_len = file_bytes.len();
     let path_str = "warehouse/dictionary_reuse/prod_group.vortex".to_owned();
-    storage
+    warehouse
+        .storage()
         .objects()
-        .put(&Path::from(path_str.as_str()), file_bytes.clone().into())
+        .put(&Path::from(path_str.as_str()), file_bytes.into())
         .await
         .expect("put prod vortex file");
+    (path_str, file_len)
+}
+
+/// Verifies two consecutive production composite `GROUP BY` queries build compact
+/// `Fp128` tables once on the cold query and perform zero builds on the warm query.
+///
+/// # Panics
+///
+/// Panics if query outputs differ, pools leak, or build counters mismatch.
+async fn verify_prod_composite_group_by_fp128_reuse(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    prod_schema: &Arc<Schema>,
+    path_str: &str,
+    file_len: usize,
+) {
+    use crate::storage::file_cache::flat_dict_fp128_builds;
 
     let sql = "SELECT k, url, COUNT(*) AS c, SUM(val) AS s FROM t GROUP BY k, url ORDER BY c DESC, k, url LIMIT 10";
     let prod_file_cache = warehouse
         .storage()
         .immutable_file_cache()
         .expect("immutable_file_cache");
-    let before_prod_q1_flat = flat_dict_fp128_builds();
-    let before_prod_q1_fp = prod_file_cache
+
+    let before_q1_flat = flat_dict_fp128_builds();
+    let before_q1_fp = prod_file_cache
         .dict_hot_path_stats()
         .fingerprint_only_builds;
     let prod_q1_pool = RecordingMemoryPool::new(64 << 20);
     let prod_q1 = run_front_coded_test_sql(
-        Arc::clone(&warehouse),
-        Arc::clone(&prod_schema),
-        path_str.clone(),
-        file_bytes.len(),
+        Arc::clone(warehouse),
+        Arc::clone(prod_schema),
+        path_str.to_owned(),
+        file_len,
         sql.to_owned(),
         Arc::clone(&prod_q1_pool),
     )
     .await;
-    let prod_q1_flat_builds = flat_dict_fp128_builds() - before_prod_q1_flat;
+    let prod_q1_flat_builds = flat_dict_fp128_builds() - before_q1_flat;
     let prod_q1_fp_builds = prod_file_cache
         .dict_hot_path_stats()
         .fingerprint_only_builds
-        - before_prod_q1_fp;
+        - before_q1_fp;
     assert_eq!(prod_q1_pool.reserved(), 0);
 
-    let before_prod_q2_flat = flat_dict_fp128_builds();
-    let before_prod_q2_fp = prod_file_cache
+    let before_q2_flat = flat_dict_fp128_builds();
+    let before_q2_fp = prod_file_cache
         .dict_hot_path_stats()
         .fingerprint_only_builds;
     let prod_q2_pool = RecordingMemoryPool::new(64 << 20);
     let prod_q2 = run_front_coded_test_sql(
-        Arc::clone(&warehouse),
-        Arc::clone(&prod_schema),
-        path_str.clone(),
-        file_bytes.len(),
+        Arc::clone(warehouse),
+        Arc::clone(prod_schema),
+        path_str.to_owned(),
+        file_len,
         sql.to_owned(),
         Arc::clone(&prod_q2_pool),
     )
     .await;
-    let prod_q2_flat_builds = flat_dict_fp128_builds() - before_prod_q2_flat;
+    let prod_q2_flat_builds = flat_dict_fp128_builds() - before_q2_flat;
     let prod_q2_fp_builds = prod_file_cache
         .dict_hot_path_stats()
         .fingerprint_only_builds
-        - before_prod_q2_fp;
+        - before_q2_fp;
     assert_eq!(prod_q2_pool.reserved(), 0);
     assert_eq!(
         arrow::util::pretty::pretty_format_batches(&prod_q1)
@@ -1238,29 +1540,38 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         0,
         "warm production composite GROUP BY over shared ImmutableFileCache must perform 0 Fp128 builds"
     );
+}
 
-    // Write a multi-chunk 131,072-row (2 x 65,536) Vortex file for parts 3c/3d/3e.
-    let multi_total_rows = 2 * VORTEX_EXECUTION_BATCH_ROWS;
-    let multi_k = Arc::new(arrow::array::Int64Array::from_iter_values(
-        (0..multi_total_rows).map(|i| i64::try_from(i % 64).expect("i64")),
+/// Writes a multi-chunk sealed Vortex file of `total_rows` rows and uploads it
+/// to `warehouse`, returning `(object_path, file_bytes)`.
+///
+/// # Panics
+///
+/// Panics if batch construction, serialization, or warehouse upload fails.
+async fn write_prod_multi_chunk_vortex_file(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+    prod_schema: &Arc<Schema>,
+    total_rows: usize,
+) -> (String, Bytes) {
+    let multi_k = Arc::new(Int64Array::from_iter_values(
+        (0..total_rows).map(|i| i64::try_from(i % 64).expect("i64")),
     ));
-    let multi_url = Arc::new(arrow::array::StringArray::from_iter_values(
-        (0..multi_total_rows).map(|i| {
-            format!(
-                "https://cancel.example.org/region-{:02}/path-{:03}",
-                i % 8,
-                i % 128
-            )
-        }),
+    let multi_url = Arc::new(StringArray::from_iter_values((0..total_rows).map(|i| {
+        format!(
+            "https://cancel.example.org/region-{:02}/path-{:03}",
+            i % 8,
+            i % 128
+        )
+    })));
+    let multi_val = Arc::new(Int64Array::from_iter_values(
+        (0..total_rows).map(|i| i64::try_from(i).expect("i64")),
     ));
-    let multi_val = Arc::new(arrow::array::Int64Array::from_iter_values(
-        (0..multi_total_rows).map(|i| i64::try_from(i).expect("i64")),
-    ));
-    let multi_batch = arrow::array::RecordBatch::try_new(
-        Arc::clone(&prod_schema),
-        vec![multi_k, multi_url, multi_val],
-    )
-    .expect("multi batch");
+    let multi_batch =
+        RecordBatch::try_new(Arc::clone(prod_schema), vec![multi_k, multi_url, multi_val])
+            .expect("multi batch");
+    let prod_vx_session = oracle_vortex_session();
+    let prod_storage_schema = crate::vortex::storage_schema(prod_schema);
     let multi_vx_arr = prod_vx_session
         .arrow()
         .from_arrow_record_batch(multi_batch, &prod_storage_schema)
@@ -1276,7 +1587,7 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         .await
         .expect("push multi batch");
     let multi_seal = crate::vortex::VortexSeal::new(
-        &prod_schema,
+        prod_schema,
         "dictionary-reuse-multi".to_owned(),
         tenant,
         None,
@@ -1287,7 +1598,8 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         .expect("finish multi vortex");
     let multi_file_bytes = Bytes::from(multi_sink);
     let multi_path = "warehouse/dictionary_reuse/prod_multi.vortex".to_owned();
-    storage
+    warehouse
+        .storage()
         .objects()
         .put(
             &Path::from(multi_path.as_str()),
@@ -1295,32 +1607,63 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         )
         .await
         .expect("put multi vortex file");
+    (multi_path, multi_file_bytes)
+}
 
-    // 3c. Cross-query warm buffer reuse through real tenant_reads() scans:
-    //     Scan 1 warms the shared DecodeBufferDepot; Scan 2 (brand-new VortexSource
-    //     + DataSourceExec) achieves 0 backing allocations and >0 pool hits!
+/// Builds a full-file `DataSourceExec` over a warehouse Vortex object.
+///
+/// # Panics
+///
+/// Panics if `file_len` does not fit in `u64`.
+fn build_warehouse_full_scan(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+    prod_schema: &Arc<Schema>,
+    path: &str,
+    file_len: usize,
+) -> Arc<dyn ExecutionPlan> {
+    let source = vortex_source_with_options(
+        &HotObjects::Warehouse(Arc::clone(warehouse)),
+        tenant,
+        prod_schema,
+        true,
+        Some(1),
+    );
+    let config = datafusion::datasource::physical_plan::FileScanConfigBuilder::new(
+        datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
+        source,
+    )
+    .with_file(PartitionedFile::new(
+        path.to_owned(),
+        u64::try_from(file_len).expect("len"),
+    ))
+    .build();
+    DataSourceExec::from_data_source(config)
+}
+
+/// Verifies consecutive full `tenant_reads()` scans warm the shared warehouse
+/// `DecodeBufferDepot` on scan 1 and achieve zero backing allocations on scan 2.
+///
+/// # Panics
+///
+/// Panics if scan row counts, depot stats, or reservation assertions fail.
+async fn verify_prod_cross_query_depot_reuse(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+    prod_schema: &Arc<Schema>,
+    multi_path: &str,
+    file_len: usize,
+    total_rows: usize,
+) {
+    let warehouse_depot = warehouse
+        .storage()
+        .metadata_resources()
+        .expect("warehouse metadata resources")
+        .decode_depot();
     warehouse_depot.trim();
     warehouse_depot.reset_stats();
-    let run_full_scan = || {
-        let source = vortex_source_with_options(
-            &HotObjects::Warehouse(Arc::clone(&warehouse)),
-            tenant,
-            &prod_schema,
-            true,
-            Some(1),
-        );
-        let config = datafusion::datasource::physical_plan::FileScanConfigBuilder::new(
-            datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
-            source,
-        )
-        .with_file(PartitionedFile::new(
-            multi_path.clone(),
-            u64::try_from(multi_file_bytes.len()).expect("len"),
-        ))
-        .build();
-        DataSourceExec::from_data_source(config)
-    };
-    let q1_exec: Arc<dyn ExecutionPlan> = run_full_scan();
+
+    let q1_exec = build_warehouse_full_scan(warehouse, tenant, prod_schema, multi_path, file_len);
     let q1_batches = datafusion::physical_plan::collect(
         Arc::clone(&q1_exec),
         datafusion::prelude::SessionContext::new().task_ctx(),
@@ -1329,7 +1672,7 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
     .expect("full scan 1");
     assert_eq!(
         q1_batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
-        multi_total_rows
+        total_rows
     );
     drop(q1_batches);
     drop(q1_exec);
@@ -1345,7 +1688,7 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
     );
 
     warehouse_depot.reset_stats();
-    let q2_exec: Arc<dyn ExecutionPlan> = run_full_scan();
+    let q2_exec = build_warehouse_full_scan(warehouse, tenant, prod_schema, multi_path, file_len);
     let q2_batches = datafusion::physical_plan::collect(
         Arc::clone(&q2_exec),
         datafusion::prelude::SessionContext::new().task_ctx(),
@@ -1354,7 +1697,7 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
     .expect("full scan 2");
     assert_eq!(
         q2_batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
-        multi_total_rows
+        total_rows
     );
     drop(q2_batches);
     drop(q2_exec);
@@ -1372,14 +1715,20 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         warehouse_depot.max_retained_bytes(),
         "scan 2 drop must keep depot capacity reservation active"
     );
+}
 
-    // 3d. Automatic pressure-triggered trim BEFORE OOM: with warm decode
-    //     buffers parked in warehouse_depot, exhaust remaining Oracle
-    //     headroom so the next try_reserve_metadata only fits if the
-    //     resource governor auto-trims the depot!
-    let warehouse_meta = storage
+/// Verifies the resource governor auto-trims warm parked buffers in the
+/// warehouse `DecodeBufferDepot` under memory pressure before returning OOM.
+///
+/// # Panics
+///
+/// Panics if premature trim occurs or pressure-triggered auto-trim fails.
+fn verify_prod_pressure_triggered_auto_trim(warehouse: &Arc<BifrostIcebergStorage>) {
+    let warehouse_meta = warehouse
+        .storage()
         .metadata_resources()
         .expect("warehouse metadata resources");
+    let warehouse_depot = warehouse_meta.decode_depot();
     let parked_before_pressure = warehouse_depot.reserved_bytes();
     assert!(parked_before_pressure > 0);
     let snap_before = warehouse_meta
@@ -1387,22 +1736,16 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         .expect("warehouse snapshot before pressure");
     let managed_cap = snap_before.plan.managed_memory_bytes;
     let headroom = managed_cap.saturating_sub(snap_before.governed_memory_used_bytes);
-    let squeeze_filler = if headroom > 0 {
-        Some(
-            warehouse_meta
-                .try_reserve_metadata(headroom)
-                .expect("reserve remaining governed headroom"),
-        )
-    } else {
-        None
-    };
+    let squeeze_filler = (headroom > 0).then(|| {
+        warehouse_meta
+            .try_reserve_metadata(headroom)
+            .expect("reserve remaining governed headroom")
+    });
     assert_eq!(
         warehouse_depot.reserved_bytes(),
         parked_before_pressure,
         "filling free headroom must not trim the decode depot prematurely"
     );
-    // Requesting `parked_before_pressure` now exceeds oracle_cap unless the
-    // governor trims the parked decode depot before returning OOM.
     let pressure_res = warehouse_meta
         .try_reserve_metadata(parked_before_pressure)
         .expect("pressure-triggered auto-trim must reclaim parked depot buffers before OOM");
@@ -1418,32 +1761,31 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
     );
     drop(pressure_res);
     drop(squeeze_filler);
+}
 
-    // 3e. Real unfinished mid-stream production scan cancellation: open a
-    //     real DataSourceExec stream through tenant_reads(), pull 1 batch so
-    //     unread rows remain in the file, assert nonzero depot allocations
-    //     while the stream is live, drop the unfinished stream mid-scan so
-    //     in-flight buffers return to the depot, then trim and verify 100%
-    //     of backing allocations are freed.
+/// Verifies dropping an unfinished production `DataSourceExec` stream mid-scan
+/// returns in-flight buffers to the warehouse depot and `trim()` frees 100% of
+/// backing allocations.
+///
+/// # Panics
+///
+/// Panics if stream execution fails, unread rows are absent, or trim leaks.
+async fn verify_prod_mid_stream_cancellation(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+    prod_schema: &Arc<Schema>,
+    multi_path: &str,
+    file_len: usize,
+    total_rows: usize,
+) {
+    let warehouse_depot = warehouse
+        .storage()
+        .metadata_resources()
+        .expect("warehouse metadata resources")
+        .decode_depot();
     warehouse_depot.trim();
     warehouse_depot.reset_stats();
-    let scan_source = vortex_source_with_options(
-        &HotObjects::Warehouse(Arc::clone(&warehouse)),
-        tenant,
-        &prod_schema,
-        true,
-        Some(1),
-    );
-    let scan_config = datafusion::datasource::physical_plan::FileScanConfigBuilder::new(
-        datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
-        Arc::clone(&scan_source),
-    )
-    .with_file(PartitionedFile::new(
-        multi_path,
-        u64::try_from(multi_file_bytes.len()).expect("len"),
-    ))
-    .build();
-    let scan_exec: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(scan_config);
+    let scan_exec = build_warehouse_full_scan(warehouse, tenant, prod_schema, multi_path, file_len);
     let task_ctx = datafusion::prelude::SessionContext::new().task_ctx();
     let mut stream = scan_exec.execute(0, task_ctx).expect("execute scan stream");
     let first_batch = stream
@@ -1452,8 +1794,8 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         .expect("stream yields at least one batch")
         .expect("first batch ok");
     assert!(
-        first_batch.num_rows() > 0 && first_batch.num_rows() < multi_total_rows,
-        "mid-stream cancel must stop with unread rows remaining (got {} of {multi_total_rows})",
+        first_batch.num_rows() > 0 && first_batch.num_rows() < total_rows,
+        "mid-stream cancel must stop with unread rows remaining (got {} of {total_rows})",
         first_batch.num_rows()
     );
     let live_stats = warehouse_depot.stats();
@@ -1464,7 +1806,6 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
     drop(first_batch);
     drop(stream);
     drop(scan_exec);
-    drop(scan_source);
     let post_cancel_stats = warehouse_depot.stats();
     assert!(
         post_cancel_stats.retained_bytes > 0,
@@ -1487,13 +1828,59 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         prod_cancel_trimmed.backing_dealloc_calls, prod_cancel_trimmed.backing_alloc_calls,
         "trimming shared depot after cancelled scan must deallocate every backing allocation"
     );
+}
 
-    // 3f. Scribe-only staged follower cross-query warm reuse: on a
-    //     Scribe-only resource root (`oracle_enabled == false`), consecutive
-    //     `HotObjects::Staged` scans must govern parked decode buffers under
-    //     the shared cap and achieve 0 backing allocations on Query 2!
-    let staged_file_path = dir.path().join("staged_scribe_only.vortex");
-    std::fs::write(&staged_file_path, &multi_file_bytes).expect("write staged vortex file");
+/// Builds a full-file `DataSourceExec` over a local staged Vortex file bound to
+/// `decode_depot`.
+///
+/// # Panics
+///
+/// Panics if `file_len` does not fit in `u64`.
+fn build_staged_full_scan(
+    decode_depot: &DecodeBufferDepot,
+    tenant: DataTenantId,
+    prod_schema: &Arc<Schema>,
+    staged_file_path: &std::path::Path,
+    file_len: usize,
+) -> Arc<dyn ExecutionPlan> {
+    let source = vortex_source_with_options(
+        &HotObjects::Staged {
+            lease: None,
+            decode_depot: Some(decode_depot.clone()),
+        },
+        tenant,
+        prod_schema,
+        false,
+        Some(1),
+    );
+    let config = datafusion::datasource::physical_plan::FileScanConfigBuilder::new(
+        datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
+        source,
+    )
+    .with_file(PartitionedFile::new(
+        staged_file_path.to_string_lossy().into_owned(),
+        u64::try_from(file_len).expect("len"),
+    ))
+    .build();
+    DataSourceExec::from_data_source(config)
+}
+
+/// Verifies a Scribe-only staged follower (`oracle_enabled == false`) reuses
+/// warm depot buffers across consecutive `HotObjects::Staged` scans with zero
+/// backing allocations on scan 2 and releases all parked buffers on runtime drop.
+///
+/// # Panics
+///
+/// Panics if file write, staged scans, depot stats, or drop cleanup fail.
+async fn verify_scribe_only_staged_follower_reuse(
+    dir_path: &std::path::Path,
+    tenant: DataTenantId,
+    prod_schema: &Arc<Schema>,
+    multi_file_bytes: &Bytes,
+    total_rows: usize,
+) {
+    let staged_file_path = dir_path.join("staged_scribe_only.vortex");
+    std::fs::write(&staged_file_path, multi_file_bytes).expect("write staged vortex file");
     let scribe_only_runtime = crate::resources::BifrostRuntimeResources::composed_for_test(
         512 << 20,
         512 << 20,
@@ -1503,29 +1890,13 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         .scribe()
         .expect("scribe-only role")
         .decode_depot();
-    let run_staged_scan = || -> Arc<dyn ExecutionPlan> {
-        let source = vortex_source_with_options(
-            &HotObjects::Staged {
-                lease: None,
-                decode_depot: Some(scribe_only_depot.clone()),
-            },
-            tenant,
-            &prod_schema,
-            false,
-            Some(1),
-        );
-        let config = datafusion::datasource::physical_plan::FileScanConfigBuilder::new(
-            datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
-            source,
-        )
-        .with_file(PartitionedFile::new(
-            staged_file_path.to_string_lossy().into_owned(),
-            u64::try_from(multi_file_bytes.len()).expect("len"),
-        ))
-        .build();
-        DataSourceExec::from_data_source(config)
-    };
-    let staged_q1_exec = run_staged_scan();
+    let staged_q1_exec = build_staged_full_scan(
+        &scribe_only_depot,
+        tenant,
+        prod_schema,
+        &staged_file_path,
+        multi_file_bytes.len(),
+    );
     let staged_q1_batches = datafusion::physical_plan::collect(
         Arc::clone(&staged_q1_exec),
         datafusion::prelude::SessionContext::new().task_ctx(),
@@ -1537,7 +1908,7 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
             .iter()
             .map(RecordBatch::num_rows)
             .sum::<usize>(),
-        multi_total_rows
+        total_rows
     );
     drop(staged_q1_batches);
     drop(staged_q1_exec);
@@ -1553,7 +1924,13 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
     );
 
     scribe_only_depot.reset_stats();
-    let staged_q2_exec = run_staged_scan();
+    let staged_q2_exec = build_staged_full_scan(
+        &scribe_only_depot,
+        tenant,
+        prod_schema,
+        &staged_file_path,
+        multi_file_bytes.len(),
+    );
     let staged_q2_batches = datafusion::physical_plan::collect(
         Arc::clone(&staged_q2_exec),
         datafusion::prelude::SessionContext::new().task_ctx(),
@@ -1565,7 +1942,7 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
             .iter()
             .map(RecordBatch::num_rows)
             .sum::<usize>(),
-        multi_total_rows
+        total_rows
     );
     drop(staged_q2_batches);
     drop(staged_q2_exec);
@@ -1584,4 +1961,91 @@ async fn cross_query_fp128_cache_and_budget_derived_recycler() {
         0,
         "dropping Scribe-only runtime without trim() must release all parked buffers"
     );
+}
+
+/// Part 3 of `cross_query_fp128_cache_and_budget_derived_recycler`: verifies
+/// production entry points, composite `GROUP BY` `Fp128` reuse, cross-query
+/// warehouse depot reuse, pressure-triggered auto-trim, mid-stream production
+/// cancellation, and Scribe-only staged follower reuse.
+///
+/// # Panics
+///
+/// Panics if any Part 3 production scan or depot invariant fails.
+async fn verify_part3_production_depot_and_fp128() {
+    let tenant = *FIXTURE_TENANT;
+    let dir = tempfile::tempdir().expect("dictionary_reuse tempdir");
+    let log = Arc::new(ReadLog::default());
+    let warehouse = logged_warehouse(dir.path(), &log);
+    let prod_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("url", DataType::Utf8, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+
+    verify_tenant_reads_attaches_shared_depot(&warehouse, tenant, &prod_schema);
+
+    let (path_str, file_len) = write_prod_group_vortex_file(&warehouse, tenant, &prod_schema).await;
+    verify_prod_composite_group_by_fp128_reuse(&warehouse, &prod_schema, &path_str, file_len).await;
+
+    let multi_total_rows = 2 * VORTEX_EXECUTION_BATCH_ROWS;
+    let (multi_path, multi_file_bytes) =
+        write_prod_multi_chunk_vortex_file(&warehouse, tenant, &prod_schema, multi_total_rows)
+            .await;
+
+    verify_prod_cross_query_depot_reuse(
+        &warehouse,
+        tenant,
+        &prod_schema,
+        &multi_path,
+        multi_file_bytes.len(),
+        multi_total_rows,
+    )
+    .await;
+    verify_prod_pressure_triggered_auto_trim(&warehouse);
+    verify_prod_mid_stream_cancellation(
+        &warehouse,
+        tenant,
+        &prod_schema,
+        &multi_path,
+        multi_file_bytes.len(),
+        multi_total_rows,
+    )
+    .await;
+    verify_scribe_only_staged_follower_reuse(
+        dir.path(),
+        tenant,
+        &prod_schema,
+        &multi_file_bytes,
+        multi_total_rows,
+    )
+    .await;
+}
+
+/// Checks cross-query dictionary and decode buffer ownership.
+///
+/// - **Part 1 (Cross-query `Fp128` cache):** 2 consecutive queries sharing
+///   one [`ImmutableFileCache`] across `D` `FlatDict` + `NullableFlatDict`
+///   entries perform `D` builds on query 1 and `0` builds on query 2,
+///   `RetainedFlatDict::Uncached` / `UncachedNullable` charge the query
+///   `MemoryPool`, CLOCK eviction + `ImmutableFileCache::clear()` release
+///   100% of reservations (`reserved == 0`) and rebuild cleanly (`1` build),
+///   and tight-pool refusal returns `ResourcesExhausted` with `0` leaked
+///   bytes.
+/// - **Part 2 (Shared, pool-governed cross-query `DecodeBufferDepot`):**
+///   budget derivation scales strictly proportionally with configured
+///   `managed_memory_bytes`, `ORACLE_VORTEX_SESSION` keeps `0` global
+///   retained bytes, 16 parallel workers decoding 16 × 65,536-row
+///   PCO/BitPacked/OnPair chunks across consecutive forked sessions achieve
+///   `backing_alloc_calls == 0` after warmup with
+///   `retained_bytes <= derived_budget`, parked buffers are continuously
+///   governed mid-scan and post-guard-drop, dropping all external resource
+///   handles without calling `trim()`/`clear()` breaks any cycle and frees
+///   100% of backing allocations, and both Oracle warehouse and Scribe-only
+///   staged followers reuse warm buffers across queries and auto-trim under
+///   memory pressure before OOM.
+#[tokio::test]
+async fn cross_query_fp128_cache_and_budget_derived_recycler() {
+    verify_part1_cross_query_fp128_cache();
+    verify_part2_decode_buffer_depot();
+    verify_part3_production_depot_and_fp128().await;
 }

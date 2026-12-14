@@ -1,12 +1,13 @@
 use super::{
-    Arc, BoundedStringInterner, ByteArena, DataFusionError, DataFusionResult, DictCodeCache,
-    DictMergedGroup, DistinctSwwcStage, FusedDistinctSpec, FusedGroupKey, GroupReservations,
-    IngestBudget, Int64GroupKey, LocalByteHasher, MemoryPool, MergeGroupKey, MergedGroup,
-    RiderColSpec, RiderKind, RiderState, TileColumn, TrackedReservation, TypedDistinctStream,
-    WorkerGroupTable, ingest_grouped_bytes_distinct, mix_u64, update_rider_from_tile_col,
+    Arc, ByteArena, DataFusionError, DataFusionResult, DictMergedGroup, DistinctStreamSet,
+    DistinctSwwcStage, DistinctValue, DistinctWorkerStream, FusedDistinctAggregator,
+    FusedDistinctSpec, FusedGroupKey, GroupReservations, GroupedScratchKey, IngestBudget,
+    MemoryPool, MergeGroupKey, MergedGroup, RiderColSpec, RiderKind, RiderState, TileColumn,
+    TileScratch, TrackedReservation, TypedDistinctStream, WorkerGroupTable, WorkerStringCaches,
+    mix_u64, update_rider_from_tile_col,
 };
 #[cfg(test)]
-use super::{Cell, DistinctScalar, DistinctValue};
+use super::{Cell, DistinctScalar, LocalByteHasher};
 
 /// Pushes `PartialDistinctGroup` scalar values into a typed stream (tests only).
 #[cfg(test)]
@@ -176,8 +177,8 @@ pub(super) fn int64_conversion_dst_allocs() -> usize {
 ///
 /// Returns [`DataFusionError::ResourcesExhausted`] if the converted spine
 /// exceeds `memory_pool`.
-pub(super) fn convert_int64_merged_groups_admitted(
-    int_groups: Vec<MergedGroup<Int64GroupKey>>,
+pub(super) fn convert_int_merged_groups_admitted<K: MergeGroupKey + Into<FusedGroupKey>>(
+    int_groups: Vec<MergedGroup<K>>,
     mut reservations: GroupReservations,
     memory_pool: &Arc<dyn MemoryPool>,
 ) -> DataFusionResult<(Vec<MergedGroup<FusedGroupKey>>, GroupReservations)> {
@@ -192,7 +193,7 @@ pub(super) fn convert_int64_merged_groups_admitted(
     fused_spine_res.try_grow_to(fused_spine_bytes)?;
     let dropped_int_spine = int_groups
         .capacity()
-        .saturating_mul(size_of::<MergedGroup<Int64GroupKey>>());
+        .saturating_mul(size_of::<MergedGroup<K>>());
     #[cfg(test)]
     INT64_CONVERSION_DST_ALLOCS.with(|c| c.set(c.get().saturating_add(1)));
     let mut fused_groups = Vec::with_capacity(int_groups.len());
@@ -316,67 +317,289 @@ pub(super) fn fold_global_rider_tile(
     }
 }
 
-/// Ingests one grouped tile for already-extracted typed group keys `row_keys`
-/// and hashes `row_hashes`, folding riders column-by-column without per-row
-/// [`RiderState`] dispatch and streaming non-null distinct values through
-/// specialized primitive loops and [`LocalDedupFront`].
+/// Pushes a contiguous non-null slice of primitive distinct values into
+/// `stream` with consecutive-run dedup, returning the number of value hashes
+/// computed.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if staging exceeds `budget`.
+#[inline]
+fn push_grouped_contiguous_prim<K, Raw, V>(
+    stream: &mut DistinctWorkerStream<K, V>,
+    vals: &[Raw],
+    scratch: &mut TileScratch,
+    conv_and_hash: (impl Fn(Raw) -> V, impl Fn(V) -> u64),
+    arena: &ByteArena,
+    budget: &mut IngestBudget<'_>,
+) -> DataFusionResult<usize>
+where
+    K: GroupedScratchKey,
+    Raw: Copy,
+    V: DistinctValue + Eq,
+{
+    let (conv, hash_val) = conv_and_hash;
+    let (row_keys, row_hashes, any_distinct) = K::scratch_lanes(scratch);
+    if !any_distinct.is_empty() {
+        any_distinct.fill(true);
+    }
+    let mut stage = DistinctSwwcStage::from_stream(stream.prepare_stage(budget)?);
+    let mut prev: Option<(K, u64, V)> = None;
+    let mut last_pushed: Option<(K, V)> = None;
+    let mut tile_hashes = 0usize;
+    for (r, &raw) in vals.iter().enumerate() {
+        let gk = row_keys[r];
+        let gh = row_hashes[r];
+        let val = conv(raw);
+        if let Some((pk, ph, pv)) = prev
+            && pv == val
+            && ph == gh
+            && gk.eq_key(pk, arena)
+        {
+            stream.consecutive_hits = stream.consecutive_hits.saturating_add(1);
+            continue;
+        }
+        let is_first = prev.is_none();
+        prev = Some((gk, gh, val));
+        let vh = hash_val(val);
+        tile_hashes = tile_hashes.saturating_add(1);
+        if is_first {
+            stage.try_push((gk, gh), (val, vh), arena, stream, budget)?;
+        } else {
+            stage.try_push_skip_last((gk, gh), (val, vh), arena, stream, budget)?;
+        }
+        last_pushed = Some((gk, val));
+    }
+    stage.set_staged_last(last_pushed);
+    stage.try_flush(stream, budget)?;
+    Ok(tile_hashes)
+}
+
+/// Pushes a nullable primitive distinct column into `stream` row by row,
+/// recording group presence for SQL `NULL` distinct values when needed.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on extraction failure or OOM.
+#[inline]
+fn push_grouped_nullable_prim<K, V>(
+    stream: &mut DistinctWorkerStream<K, V>,
+    scratch: &mut TileScratch,
+    extract_and_hash: (
+        impl Fn(usize) -> DataFusionResult<Option<V>>,
+        impl Fn(V) -> u64,
+    ),
+    mut null_groups: Option<&mut WorkerGroupTable<K>>,
+    arena: &ByteArena,
+    budget: &mut IngestBudget<'_>,
+) -> DataFusionResult<usize>
+where
+    K: GroupedScratchKey,
+    V: DistinctValue + Eq,
+{
+    let (extract, hash_val) = extract_and_hash;
+    let (row_keys, row_hashes, any_distinct) = K::scratch_lanes(scratch);
+    let num_rows = row_hashes.len();
+    let has_multi_mask = !any_distinct.is_empty();
+    let mut stage = DistinctSwwcStage::from_stream(stream.prepare_stage(budget)?);
+    let mut prev: Option<(K, u64, V)> = None;
+    let mut last_pushed: Option<(K, V)> = None;
+    let mut tile_hashes = 0usize;
+    for r in 0..num_rows {
+        if let Some(val) = extract(r)? {
+            if has_multi_mask {
+                any_distinct[r] = true;
+            }
+            let gk = row_keys[r];
+            let gh = row_hashes[r];
+            if let Some((pk, ph, pv)) = prev
+                && pv == val
+                && ph == gh
+                && gk.eq_key(pk, arena)
+            {
+                stream.consecutive_hits = stream.consecutive_hits.saturating_add(1);
+                continue;
+            }
+            let is_first = prev.is_none();
+            prev = Some((gk, gh, val));
+            let vh = hash_val(val);
+            tile_hashes = tile_hashes.saturating_add(1);
+            if is_first {
+                stage.try_push((gk, gh), (val, vh), arena, stream, budget)?;
+            } else {
+                stage.try_push_skip_last((gk, gh), (val, vh), arena, stream, budget)?;
+            }
+            last_pushed = Some((gk, val));
+        } else if let Some(groups) = null_groups.as_deref_mut() {
+            let _ = groups.try_probe_or_insert(row_keys[r], row_hashes[r], arena, budget)?;
+        }
+    }
+    stage.set_staged_last(last_pushed);
+    stage.try_flush(stream, budget)?;
+    Ok(tile_hashes)
+}
+
+/// Resolves group slots and folds ordinary riders (or prepares null-presence
+/// tracking when `spec.riders.is_empty()`).
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on OOM or rider folding failure.
+fn prepare_grouped_riders<K: GroupedScratchKey>(
+    spec: &FusedDistinctSpec,
+    cols: &[Option<TileColumn<'_>>],
+    scratch: &mut TileScratch,
+    slots_prepopulated: bool,
+    groups: &mut WorkerGroupTable<K>,
+    arena: &ByteArena,
+    budget: &mut IngestBudget<'_>,
+) -> DataFusionResult<()> {
+    let num_rows = scratch.hashes.len();
+    let num_riders = spec.riders.len();
+    let num_distincts = spec.distincts.len();
+    if num_riders > 0 {
+        if !slots_prepopulated {
+            let (row_keys, row_hashes, row_slots) = K::scratch_slot_lanes(scratch);
+            groups.resolve_slots_batch(row_keys, row_hashes, num_rows, row_slots, arena, budget)?;
+        }
+        groups.fold_riders_tile(&spec.riders, cols, &scratch.slots, num_rows)?;
+        scratch.any_distinct.clear();
+    } else if num_distincts == 0 {
+        let row_keys = K::scratch_keys(scratch);
+        for (&row_key, &row_hash) in row_keys[..num_rows].iter().zip(&scratch.hashes[..num_rows]) {
+            let _ = groups.try_probe_or_insert(row_key, row_hash, arena, budget)?;
+        }
+        scratch.any_distinct.clear();
+    } else if num_distincts > 1 {
+        scratch.any_distinct.clear();
+        scratch.any_distinct.resize(num_rows, false);
+    } else {
+        scratch.any_distinct.clear();
+    }
+    Ok(())
+}
+
+/// Ingests one grouped distinct column `d_idx` into `stream`, returning the
+/// number of value hashes computed.
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError`] on OOM, missing column, or unsupported type.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal grouped tile ingestion helper passing spec, columns, key/hash/slot/mask scratches, group table, distinct streams, caches, interner, arena, hasher, and memory budget"
-)]
-pub(super) fn ingest_grouped_tile_for_keys<K: MergeGroupKey>(
-    spec: &FusedDistinctSpec,
-    cols: &[Option<TileColumn<'_>>],
-    num_rows: usize,
-    row_keys: &[K],
-    row_hashes: &[u64],
-    row_slots_scratch: &mut Vec<usize>,
-    slots_prepopulated: bool,
-    row_any_distinct_scratch: &mut Vec<bool>,
-    groups: &mut WorkerGroupTable<K>,
-    streams: &mut [TypedDistinctStream<K>],
-    distinct_dict_caches: &mut [DictCodeCache],
-    str_interner: &mut BoundedStringInterner,
+fn ingest_one_grouped_stream<K: GroupedScratchKey>(
+    stream: &mut TypedDistinctStream<K>,
+    col_and_idx: (&TileColumn<'_>, usize),
+    caches: &mut WorkerStringCaches,
+    scratch: &mut TileScratch,
+    null_groups: Option<&mut WorkerGroupTable<K>>,
     arena: &mut ByteArena,
-    hasher: &LocalByteHasher,
     budget: &mut IngestBudget<'_>,
 ) -> DataFusionResult<usize> {
-    let mut tile_hashes = 0usize;
-    let num_riders = spec.riders.len();
-    let num_distincts = spec.distincts.len();
-
-    // 1. Resolve dense group slots and fold ordinary riders column-by-column
-    //    into `WorkerGroupTable` (zero per-row `RiderState` enum dispatch).
-    if num_riders > 0 {
-        if !slots_prepopulated {
-            groups.resolve_slots_batch(
-                row_keys,
-                row_hashes,
-                num_rows,
-                row_slots_scratch,
-                arena,
-                budget,
-            )?;
+    let (col, d_idx) = col_and_idx;
+    let num_rows = scratch.hashes.len();
+    match stream {
+        TypedDistinctStream::I32(stream) => {
+            let hash_i32 = |v: i32| mix_u64(u64::from(v.cast_unsigned()));
+            if let Some(vals) = col.as_contiguous_i32_slice(num_rows) {
+                push_grouped_contiguous_prim(
+                    stream,
+                    vals,
+                    scratch,
+                    (|v| v, hash_i32),
+                    arena,
+                    budget,
+                )
+            } else {
+                push_grouped_nullable_prim(
+                    stream,
+                    scratch,
+                    (|r| col.extract_i32(r), hash_i32),
+                    null_groups,
+                    arena,
+                    budget,
+                )
+            }
         }
-        groups.fold_riders_tile(&spec.riders, cols, row_slots_scratch, num_rows)?;
-    } else if num_distincts == 0 {
-        for r in 0..num_rows {
-            let _ = groups.try_probe_or_insert(row_keys[r], row_hashes[r], arena, budget)?;
+        TypedDistinctStream::I64(stream) => {
+            let hash_i64 = |v: i64| mix_u64(v.cast_unsigned());
+            if let Some(vals) = col.as_contiguous_i64_slice(num_rows) {
+                push_grouped_contiguous_prim(
+                    stream,
+                    vals,
+                    scratch,
+                    (|v| v, hash_i64),
+                    arena,
+                    budget,
+                )
+            } else if let Some(vals) = col.as_contiguous_i32_slice(num_rows) {
+                push_grouped_contiguous_prim(
+                    stream,
+                    vals,
+                    scratch,
+                    (i64::from, hash_i64),
+                    arena,
+                    budget,
+                )
+            } else {
+                push_grouped_nullable_prim(
+                    stream,
+                    scratch,
+                    (|r| col.extract_i64(r), hash_i64),
+                    null_groups,
+                    arena,
+                    budget,
+                )
+            }
         }
-    } else if num_distincts > 1 {
-        row_any_distinct_scratch.clear();
-        row_any_distinct_scratch.resize(num_rows, false);
+        TypedDistinctStream::U64(stream) => {
+            if let Some(vals) = col.as_contiguous_u64_slice(num_rows) {
+                push_grouped_contiguous_prim(stream, vals, scratch, (|v| v, mix_u64), arena, budget)
+            } else {
+                push_grouped_nullable_prim(
+                    stream,
+                    scratch,
+                    (|r| col.extract_u64(r), mix_u64),
+                    null_groups,
+                    arena,
+                    budget,
+                )
+            }
+        }
+        TypedDistinctStream::Bytes(stream) => {
+            let mut interner = caches.bytes_interner(d_idx);
+            stream.ingest_grouped_bytes(col, &mut interner, scratch, null_groups, arena, budget)?;
+            Ok(0)
+        }
     }
+}
 
-    // 2. Push non-NULL distinct values into isolated streams; when
-    //    `num_riders == 0`, record group presence ONLY for rows whose distinct
-    //    values are all NULL.
-    let track_single_null_presence = num_riders == 0 && num_distincts == 1;
-    let track_multi_null_presence = num_riders == 0 && num_distincts > 1;
+/// Runs grouped rider folding and per-distinct streaming for any
+/// [`GroupedScratchKey`] specialization.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on OOM, missing column, or unsupported type.
+fn ingest_grouped_streams_for_key<K: GroupedScratchKey>(
+    spec: &FusedDistinctSpec,
+    cols: &[Option<TileColumn<'_>>],
+    slots_prepopulated: bool,
+    target: (&mut WorkerGroupTable<K>, &mut [TypedDistinctStream<K>]),
+    state: (&mut WorkerStringCaches, &mut TileScratch),
+    arena: &mut ByteArena,
+    budget: &mut IngestBudget<'_>,
+) -> DataFusionResult<usize> {
+    let (groups, streams) = target;
+    let (caches, scratch) = state;
+    prepare_grouped_riders(
+        spec,
+        cols,
+        scratch,
+        slots_prepopulated,
+        groups,
+        arena,
+        budget,
+    )?;
+    let track_single_null = spec.riders.is_empty() && spec.distincts.len() == 1;
+    let mut tile_hashes = 0usize;
     for (d_idx, d_spec) in spec.distincts.iter().enumerate() {
         let col = cols
             .get(d_spec.col_idx)
@@ -387,212 +610,82 @@ pub(super) fn ingest_grouped_tile_for_keys<K: MergeGroupKey>(
                     d_spec.col_idx
                 ))
             })?;
-        match &mut streams[d_idx] {
-            TypedDistinctStream::I32(stream) => {
-                let mut stage = DistinctSwwcStage::from_stream(stream.prepare_stage(budget)?);
-                if let Some(vals) = col.as_contiguous_i32_slice(num_rows) {
-                    if track_multi_null_presence {
-                        row_any_distinct_scratch[..num_rows].fill(true);
-                    }
-                    let mut prev: Option<(K, u64, i32)> = None;
-                    let mut last_pushed: Option<(K, i32)> = None;
-                    for (r, &val) in vals.iter().enumerate() {
-                        let gk = row_keys[r];
-                        let gh = row_hashes[r];
-                        if let Some((pk, ph, pv)) = prev
-                            && pv == val
-                            && ph == gh
-                            && gk.eq_key(pk, arena)
-                        {
-                            continue;
-                        }
-                        let is_first = prev.is_none();
-                        prev = Some((gk, gh, val));
-                        let vh = mix_u64(u64::from(val.cast_unsigned()));
-                        tile_hashes = tile_hashes.saturating_add(1);
-                        if is_first {
-                            stage.try_push((gk, gh), (val, vh), arena, stream, budget)?;
-                        } else {
-                            stage.try_push_skip_last((gk, gh), (val, vh), arena, stream, budget)?;
-                        }
-                        last_pushed = Some((gk, val));
-                    }
-                    stage.set_staged_last(last_pushed);
-                } else {
-                    let mut prev: Option<(K, u64, i32)> = None;
-                    for r in 0..num_rows {
-                        if let Some(val) = col.extract_i32(r)? {
-                            if track_multi_null_presence {
-                                row_any_distinct_scratch[r] = true;
-                            }
-                            let gk = row_keys[r];
-                            let gh = row_hashes[r];
-                            if let Some((pk, ph, pv)) = prev
-                                && pv == val
-                                && ph == gh
-                                && gk.eq_key(pk, arena)
-                            {
-                                continue;
-                            }
-                            prev = Some((gk, gh, val));
-                            let vh = mix_u64(u64::from(val.cast_unsigned()));
-                            tile_hashes = tile_hashes.saturating_add(1);
-                            stage.try_push((gk, gh), (val, vh), arena, stream, budget)?;
-                        } else if track_single_null_presence {
-                            let _ = groups.try_probe_or_insert(
-                                row_keys[r],
-                                row_hashes[r],
-                                arena,
-                                budget,
-                            )?;
-                        }
-                    }
-                }
-                stage.try_flush(stream, budget)?;
-            }
-            TypedDistinctStream::I64(stream) => {
-                let mut stage = DistinctSwwcStage::from_stream(stream.prepare_stage(budget)?);
-                let mut prev: Option<(K, u64, i64)> = None;
-                let mut last_pushed: Option<(K, i64)> = None;
-                let mut push_pair = |gk: K,
-                                     gh: u64,
-                                     val: i64,
-                                     budget: &mut IngestBudget<'_>|
-                 -> DataFusionResult<()> {
-                    if let Some((pk, ph, pv)) = prev
-                        && pv == val
-                        && ph == gh
-                        && gk.eq_key(pk, arena)
-                    {
-                        return Ok(());
-                    }
-                    let is_first = prev.is_none();
-                    prev = Some((gk, gh, val));
-                    let vh = mix_u64(val.cast_unsigned());
-                    tile_hashes = tile_hashes.saturating_add(1);
-                    if is_first {
-                        stage.try_push((gk, gh), (val, vh), arena, stream, budget)?;
-                    } else {
-                        stage.try_push_skip_last((gk, gh), (val, vh), arena, stream, budget)?;
-                    }
-                    last_pushed = Some((gk, val));
-                    Ok(())
-                };
-                if let Some(vals) = col.as_contiguous_i64_slice(num_rows) {
-                    if track_multi_null_presence {
-                        row_any_distinct_scratch[..num_rows].fill(true);
-                    }
-                    for (r, &val) in vals.iter().enumerate() {
-                        push_pair(row_keys[r], row_hashes[r], val, budget)?;
-                    }
-                } else if let Some(vals) = col.as_contiguous_i32_slice(num_rows) {
-                    if track_multi_null_presence {
-                        row_any_distinct_scratch[..num_rows].fill(true);
-                    }
-                    for (r, &val) in vals.iter().enumerate() {
-                        push_pair(row_keys[r], row_hashes[r], i64::from(val), budget)?;
-                    }
-                } else {
-                    for r in 0..num_rows {
-                        if let Some(val) = col.extract_i64(r)? {
-                            if track_multi_null_presence {
-                                row_any_distinct_scratch[r] = true;
-                            }
-                            push_pair(row_keys[r], row_hashes[r], val, budget)?;
-                        } else if track_single_null_presence {
-                            let _ = groups.try_probe_or_insert(
-                                row_keys[r],
-                                row_hashes[r],
-                                arena,
-                                budget,
-                            )?;
-                        }
-                    }
-                }
-                stage.set_staged_last(last_pushed);
-                stage.try_flush(stream, budget)?;
-            }
-            TypedDistinctStream::U64(stream) => {
-                let mut stage = DistinctSwwcStage::from_stream(stream.prepare_stage(budget)?);
-                let mut prev: Option<(K, u64, u64)> = None;
-                let mut last_pushed: Option<(K, u64)> = None;
-                let mut push_pair = |gk: K,
-                                     gh: u64,
-                                     val: u64,
-                                     budget: &mut IngestBudget<'_>|
-                 -> DataFusionResult<()> {
-                    if let Some((pk, ph, pv)) = prev
-                        && pv == val
-                        && ph == gh
-                        && gk.eq_key(pk, arena)
-                    {
-                        return Ok(());
-                    }
-                    let is_first = prev.is_none();
-                    prev = Some((gk, gh, val));
-                    let vh = mix_u64(val);
-                    tile_hashes = tile_hashes.saturating_add(1);
-                    if is_first {
-                        stage.try_push((gk, gh), (val, vh), arena, stream, budget)?;
-                    } else {
-                        stage.try_push_skip_last((gk, gh), (val, vh), arena, stream, budget)?;
-                    }
-                    last_pushed = Some((gk, val));
-                    Ok(())
-                };
-                if let Some(vals) = col.as_contiguous_u64_slice(num_rows) {
-                    if track_multi_null_presence {
-                        row_any_distinct_scratch[..num_rows].fill(true);
-                    }
-                    for (r, &val) in vals.iter().enumerate() {
-                        push_pair(row_keys[r], row_hashes[r], val, budget)?;
-                    }
-                } else {
-                    for r in 0..num_rows {
-                        if let Some(val) = col.extract_u64(r)? {
-                            if track_multi_null_presence {
-                                row_any_distinct_scratch[r] = true;
-                            }
-                            push_pair(row_keys[r], row_hashes[r], val, budget)?;
-                        } else if track_single_null_presence {
-                            let _ = groups.try_probe_or_insert(
-                                row_keys[r],
-                                row_hashes[r],
-                                arena,
-                                budget,
-                            )?;
-                        }
-                    }
-                }
-                stage.set_staged_last(last_pushed);
-                stage.try_flush(stream, budget)?;
-            }
-            TypedDistinctStream::Bytes(stream) => {
-                let dict_cache = &mut distinct_dict_caches[d_idx];
-                ingest_grouped_bytes_distinct(
-                    col,
-                    num_rows,
-                    row_keys,
-                    row_hashes,
-                    dict_cache,
-                    str_interner,
-                    arena,
-                    hasher,
-                    stream,
-                    track_single_null_presence.then_some(groups),
-                    track_multi_null_presence.then_some(row_any_distinct_scratch.as_mut_slice()),
-                    budget,
-                )?;
-            }
-        }
+        let added = ingest_one_grouped_stream(
+            &mut streams[d_idx],
+            (col, d_idx),
+            caches,
+            scratch,
+            track_single_null.then_some(&mut *groups),
+            arena,
+            budget,
+        )?;
+        tile_hashes = tile_hashes.saturating_add(added);
     }
-
-    if track_multi_null_presence {
-        for r in 0..num_rows {
-            if !row_any_distinct_scratch[r] {
-                let _ = groups.try_probe_or_insert(row_keys[r], row_hashes[r], arena, budget)?;
+    if !scratch.any_distinct.is_empty() {
+        let row_keys = K::scratch_keys(scratch);
+        for (r, &had_distinct) in scratch.any_distinct.iter().enumerate() {
+            if !had_distinct {
+                let _ =
+                    groups.try_probe_or_insert(row_keys[r], scratch.hashes[r], arena, budget)?;
             }
         }
     }
     Ok(tile_hashes)
+}
+
+impl FusedDistinctAggregator {
+    /// Ingests `num_rows` of a grouped tile for already-extracted group keys
+    /// and hashes in [`Self::scratch`], folding riders column-by-column without
+    /// per-row [`RiderState`] dispatch and streaming non-null distinct values
+    /// through specialized primitive loops and [`LocalDedupFront`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on OOM, missing column, or unsupported type.
+    pub(super) fn ingest_grouped_tile_for_keys(
+        &mut self,
+        cols: &[Option<TileColumn<'_>>],
+        _num_rows: usize,
+        slots_prepopulated: bool,
+        accounted: &mut usize,
+    ) -> DataFusionResult<usize> {
+        let mut budget = IngestBudget::new(&mut self.ingest_reservation, *accounted);
+        let tile_hashes = match &mut self.stream_set {
+            DistinctStreamSet::GroupedInt32 { groups, streams } => ingest_grouped_streams_for_key(
+                &self.spec,
+                cols,
+                slots_prepopulated,
+                (groups, streams),
+                (&mut self.caches, &mut self.scratch),
+                &mut self.arena,
+                &mut budget,
+            )?,
+            DistinctStreamSet::GroupedInt64 { groups, streams } => ingest_grouped_streams_for_key(
+                &self.spec,
+                cols,
+                slots_prepopulated,
+                (groups, streams),
+                (&mut self.caches, &mut self.scratch),
+                &mut self.arena,
+                &mut budget,
+            )?,
+            DistinctStreamSet::Grouped { groups, streams } => ingest_grouped_streams_for_key(
+                &self.spec,
+                cols,
+                slots_prepopulated,
+                (groups, streams),
+                (&mut self.caches, &mut self.scratch),
+                &mut self.arena,
+                &mut budget,
+            )?,
+            _ => {
+                return Err(DataFusionError::Internal(
+                    "ingest_grouped_tile_for_keys requires Grouped or GroupedInt64 stream set"
+                        .to_owned(),
+                ));
+            }
+        };
+        *accounted = budget.accounted;
+        Ok(tile_hashes)
+    }
 }

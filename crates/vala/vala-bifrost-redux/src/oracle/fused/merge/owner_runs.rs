@@ -229,27 +229,80 @@ impl DictOwnerRuns {
             .saturating_add(OWNER_RUN_NODE_OVERHEAD_BYTES)
     }
 
-    /// Builds a bucket-ordered [`DictOwnerRuns`] for every non-null entry of
-    /// `dict` in two passes (count, scatter), reusing cached
-    /// [`RetainedFlatDict::entry_hashes`] when available.
-    ///
-    /// Returns `None` if `dict.flat().len()` exceeds `u32::MAX`.
-    #[must_use]
-    fn build_flat(
-        key: OwnerRunKey,
-        dict: &RetainedFlatDict,
-        reservation: Option<MetadataReservation>,
-    ) -> Option<Self> {
-        let flat = dict.flat();
-        let len = flat.len();
-        let entry_count = u32::try_from(len).ok()?;
-        let cached_hashes = dict.entry_hashes();
-        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-        let has_nulls = dict.has_nulls();
+    /// Builds prefix-sum bucket boundaries, mutable scatter cursors, and a
+    /// zero-initialized entry buffer for `valid_count` entries.
+    fn alloc_scatter_buffers(
+        counts: &[u32; OWNER_RUN_BUCKETS],
+        valid_count: u32,
+    ) -> (Vec<u32>, [u32; OWNER_RUN_BUCKETS], Vec<OwnerRunEntry>) {
+        let mut bucket_starts = vec![0u32; OWNER_RUN_BUCKETS + 1];
+        for b in 0..OWNER_RUN_BUCKETS {
+            bucket_starts[b + 1] = bucket_starts[b] + counts[b];
+        }
+        let mut cursors = [0u32; OWNER_RUN_BUCKETS];
+        cursors.copy_from_slice(&bucket_starts[..OWNER_RUN_BUCKETS]);
+        let entries = vec![
+            OwnerRunEntry {
+                val_hash: 0,
+                code: 0,
+                _pad: 0,
+            };
+            valid_count as usize
+        ];
+        (bucket_starts, cursors, entries)
+    }
 
+    /// Writes one `(val_hash, code)` entry into its owner bucket slot and
+    /// advances that bucket's cursor.
+    #[inline]
+    fn scatter_entry(
+        entries: &mut [OwnerRunEntry],
+        cursors: &mut [u32; OWNER_RUN_BUCKETS],
+        val_hash: u64,
+        code: u32,
+    ) {
+        let b = Self::bucket_of(val_hash);
+        let pos = cursors[b] as usize;
+        entries[pos] = OwnerRunEntry {
+            val_hash,
+            code,
+            _pad: 0,
+        };
+        cursors[b] += 1;
+    }
+
+    /// Finalizes a constructed [`DictOwnerRuns`] from populated scatter buffers
+    /// and its pinned dictionary handle.
+    fn finish(
+        key: OwnerRunKey,
+        entries: Vec<OwnerRunEntry>,
+        bucket_starts: Vec<u32>,
+        pinned: PinnedDict,
+        reservation: Option<MetadataReservation>,
+    ) -> Self {
+        let charged_bytes = Self::estimate_charged_bytes(entries.len());
+        Self {
+            key,
+            entries: entries.into_boxed_slice(),
+            bucket_starts: bucket_starts.into_boxed_slice(),
+            charged_bytes,
+            _pinned: pinned,
+            _reservation: reservation,
+        }
+    }
+
+    /// Pass 1 of [`Self::build_flat`]: tallies non-null entries per owner
+    /// bucket, reusing cached dictionary hashes when present.
+    fn count_flat_buckets(
+        dict: &RetainedFlatDict,
+        entry_count: u32,
+        hasher: &LocalByteHasher,
+    ) -> Option<([u32; OWNER_RUN_BUCKETS], u32)> {
+        let flat = dict.flat();
+        let has_nulls = dict.has_nulls();
         let mut counts = [0u32; OWNER_RUN_BUCKETS];
         let mut valid_count = 0u32;
-        if let Some(hashes) = cached_hashes {
+        if let Some(hashes) = dict.entry_hashes() {
             if has_nulls {
                 for (idx, &h) in hashes.iter().enumerate() {
                     let code = u32::try_from(idx).ok()?;
@@ -270,125 +323,86 @@ impl DictOwnerRuns {
                 if has_nulls && !dict.is_valid(code) {
                     continue;
                 }
-                let bytes = flat.get_bytes(code)?;
-                let h = hasher.hash_bytes(bytes);
+                let h = hasher.hash_bytes(flat.get_bytes(code)?);
                 counts[Self::bucket_of(h)] += 1;
                 valid_count += 1;
             }
         }
+        Some((counts, valid_count))
+    }
 
-        let mut bucket_starts = vec![0u32; OWNER_RUN_BUCKETS + 1];
-        for b in 0..OWNER_RUN_BUCKETS {
-            bucket_starts[b + 1] = bucket_starts[b] + counts[b];
-        }
-        let mut cursors = [0u32; OWNER_RUN_BUCKETS];
-        cursors.copy_from_slice(&bucket_starts[..OWNER_RUN_BUCKETS]);
-        let mut entries = vec![
-            OwnerRunEntry {
-                val_hash: 0,
-                code: 0,
-                _pad: 0,
-            };
-            valid_count as usize
-        ];
-
-        if let Some(hashes) = cached_hashes {
-            if has_nulls {
-                for (idx, &h) in hashes.iter().enumerate() {
-                    let code = u32::try_from(idx).ok()?;
-                    if !dict.is_valid(code) {
-                        continue;
-                    }
-                    let b = Self::bucket_of(h);
-                    let pos = cursors[b] as usize;
-                    entries[pos] = OwnerRunEntry {
-                        val_hash: h,
-                        code,
-                        _pad: 0,
-                    };
-                    cursors[b] += 1;
+    /// Pass 2 of [`Self::build_flat`]: scatters non-null `(val_hash, code)`
+    /// entries into bucket-contiguous positions.
+    fn scatter_flat_entries(
+        dict: &RetainedFlatDict,
+        entry_count: u32,
+        hasher: &LocalByteHasher,
+        entries: &mut [OwnerRunEntry],
+        cursors: &mut [u32; OWNER_RUN_BUCKETS],
+    ) -> Option<()> {
+        let flat = dict.flat();
+        let has_nulls = dict.has_nulls();
+        if let Some(hashes) = dict.entry_hashes() {
+            for (idx, &h) in hashes.iter().enumerate() {
+                let code = u32::try_from(idx).ok()?;
+                if has_nulls && !dict.is_valid(code) {
+                    continue;
                 }
-            } else {
-                for (idx, &h) in hashes.iter().enumerate() {
-                    let code = u32::try_from(idx).ok()?;
-                    let b = Self::bucket_of(h);
-                    let pos = cursors[b] as usize;
-                    entries[pos] = OwnerRunEntry {
-                        val_hash: h,
-                        code,
-                        _pad: 0,
-                    };
-                    cursors[b] += 1;
-                }
+                Self::scatter_entry(entries, cursors, h, code);
             }
         } else {
             for code in 0..entry_count {
                 if has_nulls && !dict.is_valid(code) {
                     continue;
                 }
-                let bytes = flat.get_bytes(code)?;
-                let h = hasher.hash_bytes(bytes);
-                let b = Self::bucket_of(h);
-                let pos = cursors[b] as usize;
-                entries[pos] = OwnerRunEntry {
-                    val_hash: h,
-                    code,
-                    _pad: 0,
-                };
-                cursors[b] += 1;
+                let h = hasher.hash_bytes(flat.get_bytes(code)?);
+                Self::scatter_entry(entries, cursors, h, code);
             }
         }
-
-        let charged_bytes = Self::estimate_charged_bytes(entries.len());
-        Some(Self {
-            key,
-            entries: entries.into_boxed_slice(),
-            bucket_starts: bucket_starts.into_boxed_slice(),
-            charged_bytes,
-            _pinned: PinnedDict::Flat {
-                _dict: dict.clone(),
-            },
-            _reservation: reservation,
-        })
+        Some(())
     }
 
     /// Builds a bucket-ordered [`DictOwnerRuns`] for every non-null entry of
-    /// `cached` in two passes (count, scatter) using stack-allocated
-    /// `[u32; OWNER_RUN_BUCKETS]` histograms and cursors, reusing `entry_hashes`
-    /// when provided.
+    /// `dict` in two passes (count, scatter), reusing cached
+    /// [`RetainedFlatDict::entry_hashes`] when available.
     ///
-    /// Returns `None` if `cached.len()` exceeds `u32::MAX`.
+    /// Returns `None` if `dict.flat().len()` exceeds `u32::MAX`.
     #[must_use]
-    fn build_varbinview(
+    fn build_flat(
         key: OwnerRunKey,
-        cached: &Arc<CachedDecodedVarBinView>,
-        validity: &Mask,
-        entry_hashes: Option<&[u64]>,
+        dict: &RetainedFlatDict,
         reservation: Option<MetadataReservation>,
     ) -> Option<Self> {
-        let len = cached.len();
-        let entry_count = u32::try_from(len).ok()?;
-        let all_valid = matches!(validity, Mask::AllTrue(_));
-        let all_null = matches!(validity, Mask::AllFalse(_));
-        if all_null || len == 0 {
-            let bucket_starts = vec![0u32; OWNER_RUN_BUCKETS + 1].into_boxed_slice();
-            let charged_bytes = Self::estimate_charged_bytes(0);
-            return Some(Self {
-                key,
-                entries: Box::new([]),
-                bucket_starts,
-                charged_bytes,
-                _pinned: PinnedDict::VarBinView {
-                    _dict: Arc::clone(cached),
-                },
-                _reservation: reservation,
-            });
-        }
-
+        let entry_count = u32::try_from(dict.flat().len()).ok()?;
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let (counts, valid_count) = Self::count_flat_buckets(dict, entry_count, &hasher)?;
+        let (bucket_starts, mut cursors, mut entries) =
+            Self::alloc_scatter_buffers(&counts, valid_count);
+        Self::scatter_flat_entries(dict, entry_count, &hasher, &mut entries, &mut cursors)?;
+        Some(Self::finish(
+            key,
+            entries,
+            bucket_starts,
+            PinnedDict::Flat {
+                _dict: dict.clone(),
+            },
+            reservation,
+        ))
+    }
+
+    /// Pass 1 of [`Self::build_varbinview`]: tallies non-null entries per owner
+    /// bucket, reusing `entry_hashes` when provided.
+    fn count_varbinview_buckets(
+        cached: &CachedDecodedVarBinView,
+        validity: &Mask,
+        entry_hashes: Option<&[u64]>,
+        entry_count: u32,
+        hasher: &LocalByteHasher,
+    ) -> ([u32; OWNER_RUN_BUCKETS], u32) {
+        let len = cached.len();
+        let all_valid = matches!(validity, Mask::AllTrue(_));
         let mut counts = [0u32; OWNER_RUN_BUCKETS];
         let mut valid_count = 0u32;
-
         if let Some(hashes) = entry_hashes {
             if all_valid {
                 for &h in hashes.iter().take(len) {
@@ -414,50 +428,28 @@ impl DictOwnerRuns {
                 valid_count += 1;
             }
         }
+        (counts, valid_count)
+    }
 
-        let mut bucket_starts = vec![0u32; OWNER_RUN_BUCKETS + 1];
-        for b in 0..OWNER_RUN_BUCKETS {
-            bucket_starts[b + 1] = bucket_starts[b] + counts[b];
-        }
-        let mut cursors = [0u32; OWNER_RUN_BUCKETS];
-        cursors.copy_from_slice(&bucket_starts[..OWNER_RUN_BUCKETS]);
-        let mut entries = vec![
-            OwnerRunEntry {
-                val_hash: 0,
-                code: 0,
-                _pad: 0,
-            };
-            valid_count as usize
-        ];
-
+    /// Pass 2 of [`Self::build_varbinview`]: scatters non-null `(val_hash, code)`
+    /// entries into bucket-contiguous positions.
+    fn scatter_varbinview_entries(
+        cached: &CachedDecodedVarBinView,
+        validity: &Mask,
+        entry_hashes: Option<&[u64]>,
+        hasher: &LocalByteHasher,
+        entries: &mut [OwnerRunEntry],
+        cursors: &mut [u32; OWNER_RUN_BUCKETS],
+    ) -> Option<()> {
+        let len = cached.len();
+        let all_valid = matches!(validity, Mask::AllTrue(_));
         if let Some(hashes) = entry_hashes {
-            if all_valid {
-                for (idx, &h) in hashes.iter().take(len).enumerate() {
-                    let code = u32::try_from(idx).ok()?;
-                    let b = Self::bucket_of(h);
-                    let pos = cursors[b] as usize;
-                    entries[pos] = OwnerRunEntry {
-                        val_hash: h,
-                        code,
-                        _pad: 0,
-                    };
-                    cursors[b] += 1;
+            for (idx, &h) in hashes.iter().take(len).enumerate() {
+                if !all_valid && !validity.value(idx) {
+                    continue;
                 }
-            } else {
-                for (idx, &h) in hashes.iter().take(len).enumerate() {
-                    if !validity.value(idx) {
-                        continue;
-                    }
-                    let code = u32::try_from(idx).ok()?;
-                    let b = Self::bucket_of(h);
-                    let pos = cursors[b] as usize;
-                    entries[pos] = OwnerRunEntry {
-                        val_hash: h,
-                        code,
-                        _pad: 0,
-                    };
-                    cursors[b] += 1;
-                }
+                let code = u32::try_from(idx).ok()?;
+                Self::scatter_entry(entries, cursors, h, code);
             }
         } else {
             for idx in 0..len {
@@ -466,28 +458,61 @@ impl DictOwnerRuns {
                 }
                 let code = u32::try_from(idx).ok()?;
                 let h = hasher.hash_bytes(cached.bytes_at(idx));
-                let b = Self::bucket_of(h);
-                let pos = cursors[b] as usize;
-                entries[pos] = OwnerRunEntry {
-                    val_hash: h,
-                    code,
-                    _pad: 0,
-                };
-                cursors[b] += 1;
+                Self::scatter_entry(entries, cursors, h, code);
             }
         }
+        Some(())
+    }
 
-        let charged_bytes = Self::estimate_charged_bytes(entries.len());
-        Some(Self {
+    /// Builds a bucket-ordered [`DictOwnerRuns`] for every non-null entry of
+    /// `cached` in two passes (count, scatter) using stack-allocated
+    /// `[u32; OWNER_RUN_BUCKETS]` histograms and cursors, reusing `entry_hashes`
+    /// when provided.
+    ///
+    /// Returns `None` if `cached.len()` exceeds `u32::MAX`.
+    #[must_use]
+    fn build_varbinview(
+        key: OwnerRunKey,
+        cached: &Arc<CachedDecodedVarBinView>,
+        validity: &Mask,
+        entry_hashes: Option<&[u64]>,
+        reservation: Option<MetadataReservation>,
+    ) -> Option<Self> {
+        let len = cached.len();
+        let entry_count = u32::try_from(len).ok()?;
+        let pinned = PinnedDict::VarBinView {
+            _dict: Arc::clone(cached),
+        };
+        if matches!(validity, Mask::AllFalse(_)) || len == 0 {
+            return Some(Self::finish(
+                key,
+                Vec::new(),
+                vec![0u32; OWNER_RUN_BUCKETS + 1],
+                pinned,
+                reservation,
+            ));
+        }
+
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let (counts, valid_count) =
+            Self::count_varbinview_buckets(cached, validity, entry_hashes, entry_count, &hasher);
+        let (bucket_starts, mut cursors, mut entries) =
+            Self::alloc_scatter_buffers(&counts, valid_count);
+        Self::scatter_varbinview_entries(
+            cached,
+            validity,
+            entry_hashes,
+            &hasher,
+            &mut entries,
+            &mut cursors,
+        )?;
+        Some(Self::finish(
             key,
-            entries: entries.into_boxed_slice(),
-            bucket_starts: bucket_starts.into_boxed_slice(),
-            charged_bytes,
-            _pinned: PinnedDict::VarBinView {
-                _dict: Arc::clone(cached),
-            },
-            _reservation: reservation,
-        })
+            entries,
+            bucket_starts,
+            pinned,
+            reservation,
+        ))
     }
 
     /// Returns the immutable tenant-qualified [`OwnerRunKey`] identifying this
@@ -762,6 +787,71 @@ impl DictOwnerRunCache {
         })
     }
 
+    /// Pre-admits `est_bytes` against `self.resources`, evicting completed
+    /// entries other than `key` until space is available or returning `Err(())`.
+    fn try_reserve_entry_bytes(
+        &self,
+        key: OwnerRunKey,
+        est_bytes: usize,
+    ) -> Result<Option<MetadataReservation>, ()> {
+        if est_bytes > self.limit_bytes {
+            return Err(());
+        }
+        let Some(resources) = &self.resources else {
+            return Ok(None);
+        };
+        loop {
+            match resources.try_reserve_metadata(est_bytes) {
+                Ok(res) => return Ok(Some(res)),
+                Err(_) => {
+                    if !self.evict_one_completed_except(key) {
+                        return Err(());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Acquires an existing live/in-flight slot or pre-admits LRU map growth
+    /// and installs a fresh in-flight [`OwnerRunSlot`] for `key`.
+    ///
+    /// Returns `Ok(slot)` when the caller owns building `key`, or `Err(existing)`
+    /// when another thread already installed a slot whose result should be awaited.
+    fn acquire_or_install_slot(
+        &self,
+        key: OwnerRunKey,
+    ) -> Option<Result<Arc<OwnerRunSlot>, Arc<OwnerRunSlot>>> {
+        loop {
+            let mut state = self.state.lock().ok()?;
+            if let Some(existing) = state.lru.get(&key) {
+                return Some(Err(Arc::clone(existing)));
+            }
+            let next_peak = state
+                .map_peak_entries
+                .max(state.lru.len().saturating_add(1));
+            let map_delta =
+                lru_map_table_bytes(next_peak).saturating_sub(state.map_reserved_bytes());
+            if map_delta > 0
+                && let Some(resources) = &self.resources
+            {
+                if let Ok(res) = resources.try_reserve_metadata(map_delta) {
+                    state.map_res.push(res);
+                } else {
+                    let victim_bytes = Self::pop_lru_completed_except(&mut state, key)?;
+                    self.evictions.fetch_add(1, Ordering::Relaxed);
+                    state.entry_bytes = state.entry_bytes.saturating_sub(victim_bytes);
+                    continue;
+                }
+            }
+            let slot = Arc::new(OwnerRunSlot {
+                cell: OnceLock::new(),
+            });
+            state.lru.put(key, Arc::clone(&slot));
+            state.map_peak_entries = state.map_peak_entries.max(state.lru.len());
+            return Some(Ok(slot));
+        }
+    }
+
     /// Single-flight lookup, resource pre-admission (covering payload plus LRU
     /// map/slot overhead before inserting into the cache), build, and atomic
     /// publish + byte-accounting update under the cache lock.
@@ -771,8 +861,6 @@ impl DictOwnerRunCache {
         estimated_entries: usize,
         build_fn: impl FnOnce(Option<MetadataReservation>) -> Option<DictOwnerRuns>,
     ) -> Option<Arc<DictOwnerRuns>> {
-        // Fast path: check for an existing live or in-flight slot before
-        // reserving metadata.
         if let Some(existing_slot) = self
             .state
             .lock()
@@ -782,64 +870,14 @@ impl DictOwnerRunCache {
             return existing_slot.cell.wait().clone();
         }
 
-        // Pre-admit estimated payload + LRU node/slot overhead BEFORE inserting
-        // an in-flight slot into the cache map.
         let est_bytes = DictOwnerRuns::estimate_charged_bytes(estimated_entries);
-        if est_bytes > self.limit_bytes {
-            return None;
-        }
-        let reservation = if let Some(resources) = &self.resources {
-            Some(loop {
-                match resources.try_reserve_metadata(est_bytes) {
-                    Ok(res) => break res,
-                    Err(_) => {
-                        if !self.evict_one_completed_except(key) {
-                            return None;
-                        }
-                    }
-                }
-            })
-        } else {
-            None
-        };
-
-        // Re-check under the cache lock, pre-admit any `lru` hashbrown map
-        // table growth against `OracleMetadataResources`, and install the
-        // in-flight slot if still absent.
-        let slot = loop {
-            let mut state = self.state.lock().ok()?;
-            if let Some(existing) = state.lru.get(&key) {
-                let existing = Arc::clone(existing);
-                drop(state);
+        let reservation = self.try_reserve_entry_bytes(key, est_bytes).ok()?;
+        let slot = match self.acquire_or_install_slot(key)? {
+            Ok(slot) => slot,
+            Err(existing) => {
                 drop(reservation);
                 return existing.cell.wait().clone();
             }
-            let next_peak = state
-                .map_peak_entries
-                .max(state.lru.len().saturating_add(1));
-            let next_map_bytes = lru_map_table_bytes(next_peak);
-            let cur_map_reserved = state.map_reserved_bytes();
-            let map_delta = next_map_bytes.saturating_sub(cur_map_reserved);
-            if map_delta > 0
-                && let Some(resources) = &self.resources
-            {
-                if let Ok(res) = resources.try_reserve_metadata(map_delta) {
-                    state.map_res.push(res);
-                } else {
-                    if let Some(victim_bytes) = Self::pop_lru_completed_except(&mut state, key) {
-                        self.evictions.fetch_add(1, Ordering::Relaxed);
-                        state.entry_bytes = state.entry_bytes.saturating_sub(victim_bytes);
-                        continue;
-                    }
-                    return None;
-                }
-            }
-            let slot = Arc::new(OwnerRunSlot {
-                cell: OnceLock::new(),
-            });
-            state.lru.put(key, Arc::clone(&slot));
-            state.map_peak_entries = state.map_peak_entries.max(state.lru.len());
-            break slot;
         };
 
         let mut guard = InFlightGuard {
@@ -856,9 +894,6 @@ impl DictOwnerRunCache {
         }
         let arc = Arc::new(runs);
 
-        // Publish the completed run AND update `entry_bytes` atomically under
-        // the cache lock so `total_used_bytes` never reflects unpublished runs
-        // and waiters observe the published run immediately.
         let mut state = self.state.lock().ok()?;
         while state.total_used_bytes().saturating_add(actual_bytes) > self.limit_bytes {
             let Some(victim_bytes) = Self::pop_lru_completed_except(&mut state, key) else {

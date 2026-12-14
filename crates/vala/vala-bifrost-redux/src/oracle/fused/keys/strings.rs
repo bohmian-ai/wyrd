@@ -657,6 +657,66 @@ mod tests {
         }
     }
 
+    /// Verifies `estimate_growth_for_lengths` covers impending 1 MiB slabs,
+    /// avoids 2x over-reservation on multi-slab payloads, and covers fragmented
+    /// mid-sized strings.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any growth estimate under-covers actual allocation or
+    /// over-reserves multi-slab payloads by >= 2x.
+    fn assert_slab_growth_estimates(
+        small: &[u8],
+        item_len: usize,
+        count: usize,
+        multi_actual_bytes: usize,
+    ) {
+        use super::STRING_ARENA_SLAB_BYTES;
+
+        let total_payload = count * item_len;
+        let mut growing = StringArena::default();
+        let growth_est = growing.estimate_growth_for_lengths([small.len()]);
+        assert!(growth_est >= STRING_ARENA_SLAB_BYTES);
+        let _ = growing.push(small);
+        assert!(
+            growth_est >= growing.allocated_bytes(),
+            "estimate_growth_for_lengths ({growth_est}) must cover impending 1 MiB slab ({})",
+            growing.allocated_bytes()
+        );
+        let multi_growth_est = StringArena::default()
+            .estimate_growth_for_lengths(std::iter::repeat_n(item_len, count));
+        assert!(
+            multi_growth_est < total_payload.saturating_mul(2),
+            "worker growth estimate ({multi_growth_est}) must avoid 2x payload over-reservation ({})",
+            total_payload * 2
+        );
+        assert!(
+            multi_growth_est >= multi_actual_bytes,
+            "worker growth estimate ({multi_growth_est}) must cover multi-slab actual ({multi_actual_bytes})"
+        );
+
+        // Fragmented mid-sized strings: 5 x 540,000 bytes (2.7 MB total) cannot
+        // share 1 MiB slabs and require exactly 5 slabs (5 MiB).
+        let frag_len = 540_000_usize;
+        let frag_count = 5_usize;
+        let mut frag_arena = StringArena::default();
+        let frag_est =
+            frag_arena.estimate_growth_for_lengths(std::iter::repeat_n(frag_len, frag_count));
+        let frag_payload = vec![b'f'; frag_len];
+        for _ in 0..frag_count {
+            let _ = frag_arena.push(&frag_payload);
+        }
+        assert!(
+            frag_est >= frag_arena.allocated_bytes(),
+            "fragmented 5x540KB estimate ({frag_est}) must cover actual 5-slab allocation ({})",
+            frag_arena.allocated_bytes()
+        );
+        assert!(
+            frag_est >= 5 * STRING_ARENA_SLAB_BYTES,
+            "fragmented 5x540KB must budget at least 5 MiB slabs, got {frag_est}"
+        );
+    }
+
     /// Proves chunked 1 MiB slab allocation, exact small initial slabs,
     /// oversized (> 1 MiB) slabs, and exact upper-bound slab estimation.
     #[test]
@@ -703,7 +763,6 @@ mod tests {
             "multi-slab estimate ({est_multi}) must cover actual ({})",
             arena_multi.allocated_bytes()
         );
-        // Spot-check packed `(chunk_idx << 32) | in_chunk_offset` stability across slabs.
         for &(loc, ref expected) in [locs.first(), locs.get(count / 2), locs.last()]
             .into_iter()
             .flatten()
@@ -714,52 +773,8 @@ mod tests {
             );
         }
 
-        // 3. Growth pre-admission via `estimate_growth_for_lengths`:
-        //    - covers impending 1 MiB slab from empty arena
-        //    - avoids 2x over-reservation on 13,500 x 200-byte URLs
-        //    - accurately covers fragmented 5 x 540,000-byte strings (5 slabs)
-        let mut growing = StringArena::default();
-        let growth_est = growing.estimate_growth_for_lengths([100]);
-        assert!(growth_est >= STRING_ARENA_SLAB_BYTES);
-        let _ = growing.push(&small);
-        assert!(
-            growth_est >= growing.allocated_bytes(),
-            "estimate_growth_for_lengths ({growth_est}) must cover impending 1 MiB slab ({})",
-            growing.allocated_bytes()
-        );
-        let multi_growth_est = StringArena::default()
-            .estimate_growth_for_lengths(std::iter::repeat_n(item_len, count));
-        assert!(
-            multi_growth_est < total_payload.saturating_mul(2),
-            "worker growth estimate ({multi_growth_est}) must avoid 2x payload over-reservation ({})",
-            total_payload * 2
-        );
-        assert!(
-            multi_growth_est >= arena_multi.allocated_bytes(),
-            "worker growth estimate ({multi_growth_est}) must cover multi-slab actual ({})",
-            arena_multi.allocated_bytes()
-        );
-
-        // Fragmented mid-sized strings: 5 x 540,000 bytes (2.7 MB total) cannot
-        // share 1 MiB slabs and require exactly 5 slabs (5 MiB).
-        let frag_len = 540_000_usize;
-        let frag_count = 5_usize;
-        let mut frag_arena = StringArena::default();
-        let frag_est =
-            frag_arena.estimate_growth_for_lengths(std::iter::repeat_n(frag_len, frag_count));
-        let frag_payload = vec![b'f'; frag_len];
-        for _ in 0..frag_count {
-            let _ = frag_arena.push(&frag_payload);
-        }
-        assert!(
-            frag_est >= frag_arena.allocated_bytes(),
-            "fragmented 5x540KB estimate ({frag_est}) must cover actual 5-slab allocation ({})",
-            frag_arena.allocated_bytes()
-        );
-        assert!(
-            frag_est >= 5 * STRING_ARENA_SLAB_BYTES,
-            "fragmented 5x540KB must budget at least 5 MiB slabs, got {frag_est}"
-        );
+        // 3. Growth pre-admission via `estimate_growth_for_lengths`.
+        assert_slab_growth_estimates(&small, item_len, count, arena_multi.allocated_bytes());
 
         // 4. Oversized string (> 1 MiB) gets a dedicated slab and is covered.
         let huge_len = STRING_ARENA_SLAB_BYTES + 1234;

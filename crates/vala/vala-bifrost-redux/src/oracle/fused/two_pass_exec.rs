@@ -441,6 +441,7 @@ impl ExecutionPlan for FusedTwoPassTopKExec {
             segments_scanned: MetricBuilder::new(&self.metrics)
                 .counter(SEGMENTS_SCANNED_METRIC, partition),
             bytes_read: MetricBuilder::new(&self.metrics).counter(BYTES_READ_METRIC, partition),
+            input_rows: MetricBuilder::new(&self.metrics).counter("input_rows", partition),
         };
 
         let fut = async move {
@@ -993,6 +994,15 @@ where
             Arc::clone(&scheduler),
             child_cancel.clone(),
         );
+        #[cfg(test)]
+        {
+            let worker_sched = Arc::clone(&scheduler);
+            join_set.spawn(async move {
+                let _worker_guard = worker_sched.enter_worker();
+                fut.await
+            });
+        }
+        #[cfg(not(test))]
         join_set.spawn(fut);
     }
 
@@ -1142,6 +1152,8 @@ struct TwoPassSubstrateMetrics {
     segments_scanned: datafusion::physical_plan::metrics::Count,
     /// Scheduled storage bytes scanned across Pass 1 and Pass 2 workers.
     bytes_read: datafusion::physical_plan::metrics::Count,
+    /// Input rows scanned across Pass 1 workers.
+    input_rows: datafusion::physical_plan::metrics::Count,
 }
 
 /// Executes Pass 1 (hash-partitioned parallel scalar-only `twopass_bare` +
@@ -1248,6 +1260,23 @@ async fn execute_two_pass_top_k(
         diag.publish_peak_overlap();
     }
 
+    emit_two_pass_output_batch(&spec, partition_winners, &pool, attempt_cancel.as_ref())
+}
+
+/// Selects and emits the final `offset..offset + limit` Top-K [`RecordBatch`]
+/// from completed Pass-2 `partition_winners`, releasing `partition_winners`
+/// before settling `output_reservation` to the final batch size.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation, memory exhaustion, or Arrow
+/// batch construction failure.
+fn emit_two_pass_output_batch(
+    spec: &FusedTwoPassTopKSpec,
+    partition_winners: Vec<WinningRows>,
+    pool: &Arc<dyn MemoryPool>,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<(RecordBatch, Option<FusedReservation>)> {
     let total_candidates: usize = partition_winners.iter().map(WinningRows::len).sum();
     let offset = spec.admission_spec.offset();
     let limit = spec.admission_spec.limit();
@@ -1259,7 +1288,7 @@ async fn execute_two_pass_top_k(
     }
 
     let retention = offset.saturating_add(limit).min(total_candidates);
-    let mut output_reservation = FusedReservation::new("FusedTwoPassTopK::output", &pool);
+    let mut output_reservation = FusedReservation::new("FusedTwoPassTopK::output", pool);
 
     let batch = if partition_winners.len() == 1 {
         // Single non-empty partition is already in exact final Top-K order.
@@ -1269,74 +1298,101 @@ async fn execute_two_pass_top_k(
         output_reservation.sync_exact(slice_len.saturating_mul(size_of::<usize>()))?;
         let slice_indices: Vec<usize> = (offset..slice_end).collect();
         let output_est = winners
-            .estimate_emit_bytes(&spec, &slice_indices)
+            .estimate_emit_bytes(spec, &slice_indices)
             .saturating_add(slice_indices.capacity().saturating_mul(size_of::<usize>()));
         output_reservation.sync_exact(output_est)?;
-        emit_winning_rows_batch(&spec, winners, &slice_indices)?
+        emit_winning_rows_batch(spec, winners, &slice_indices)?
     } else {
-        // Merge the `<= P * retention` partition winners through one bounded
-        // `StreamingTopK<(usize, usize)>` (owner_idx, row_idx).
-        let topk_spec = build_two_pass_topk_spec(&spec, retention);
-        let num_key_cols = spec.group_scan_cols.len();
-        let aggs = [AggKind::CountStar];
-        let mut topk = StreamingTopK::<(usize, usize)>::try_new(
-            &topk_spec,
-            num_key_cols,
-            &aggs,
+        let Some(batch) = merge_and_emit_multi_partition_winners(
+            spec,
+            &partition_winners,
+            retention,
+            offset,
             &mut output_reservation,
-            0,
-        )?;
-        let empty_store = StrStore::new(&[], &[]);
-        let scalar_pos = spec.scalar_group_pos;
-        let mut inline_buf = [0u8; INLINE_STR_MAX];
-        let mut seen = 0usize;
-
-        for (part_idx, winners) in partition_winners.iter().enumerate() {
-            for row_idx in 0..winners.len() {
-                if (seen & CANCEL_POLL_MASK) == 0 {
-                    check_cancelled(attempt_cancel.as_ref())?;
-                }
-                seen += 1;
-                let acc_slots = [AccSlot {
-                    lo: winners.counts[row_idx],
-                    hi: 0,
-                }];
-                let scalar_val = borrowed_col_sort_val(
-                    &winners.cols[scalar_pos],
-                    &winners.arena,
-                    &winners.dicts,
-                    row_idx,
-                    &mut inline_buf,
-                );
-                topk.push_candidate(
-                    (part_idx, row_idx),
-                    &acc_slots,
-                    |_| scalar_val,
-                    &empty_store,
-                    &mut output_reservation,
-                    0,
-                )?;
-            }
-        }
-
-        let (winning_refs, _winning_acc) =
-            topk.finish_cancellable(&mut output_reservation, 0, attempt_cancel.as_ref())?;
-        if offset >= winning_refs.len() {
+            cancel,
+        )?
+        else {
             return Ok((
                 RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
                 None,
             ));
-        }
-        let slice_refs = &winning_refs[offset..];
-        let output_est = estimate_multi_partition_emit_bytes(&spec, &partition_winners, slice_refs);
-        let live_res = output_reservation.reserved();
-        output_reservation.sync_exact(live_res.saturating_add(output_est))?;
-        emit_multi_partition_winners_batch(&spec, &partition_winners, slice_refs)?
+        };
+        batch
     };
 
     drop(partition_winners);
     output_reservation.sync_exact(batch.get_array_memory_size())?;
     Ok((batch, Some(output_reservation)))
+}
+
+/// Merges `<= P * retention` partition winners through one bounded
+/// [`StreamingTopK`] and emits the `offset..` slice, returning `Ok(None)` when
+/// `offset` meets or exceeds the merged winner count.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation, memory exhaustion, or Arrow
+/// batch construction failure.
+fn merge_and_emit_multi_partition_winners(
+    spec: &FusedTwoPassTopKSpec,
+    partition_winners: &[WinningRows],
+    retention: usize,
+    offset: usize,
+    output_reservation: &mut FusedReservation,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<Option<RecordBatch>> {
+    let topk_spec = build_two_pass_topk_spec(spec, retention);
+    let num_key_cols = spec.group_scan_cols.len();
+    let aggs = [AggKind::CountStar];
+    let mut topk = StreamingTopK::<(usize, usize)>::try_new(
+        &topk_spec,
+        num_key_cols,
+        &aggs,
+        output_reservation,
+        0,
+    )?;
+    let empty_store = StrStore::new(&[], &[]);
+    let scalar_pos = spec.scalar_group_pos;
+    let mut inline_buf = [0u8; INLINE_STR_MAX];
+    let mut seen = 0usize;
+
+    for (part_idx, winners) in partition_winners.iter().enumerate() {
+        for row_idx in 0..winners.len() {
+            if (seen & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            seen += 1;
+            let acc_slots = [AccSlot {
+                lo: winners.counts[row_idx],
+                hi: 0,
+            }];
+            let scalar_val = borrowed_col_sort_val(
+                &winners.cols[scalar_pos],
+                &winners.arena,
+                &winners.dicts,
+                row_idx,
+                &mut inline_buf,
+            );
+            topk.push_candidate(
+                (part_idx, row_idx),
+                &acc_slots,
+                |_| scalar_val,
+                &empty_store,
+                output_reservation,
+                0,
+            )?;
+        }
+    }
+
+    let (winning_refs, _winning_acc) = topk.finish_cancellable(output_reservation, 0, cancel)?;
+    if offset >= winning_refs.len() {
+        return Ok(None);
+    }
+    let slice_refs = &winning_refs[offset..];
+    let output_est = estimate_multi_partition_emit_bytes(spec, partition_winners, slice_refs);
+    let live_res = output_reservation.reserved();
+    output_reservation.sync_exact(live_res.saturating_add(output_est))?;
+    emit_multi_partition_winners_batch(spec, partition_winners, slice_refs).map(Some)
 }
 
 // ============================================================================

@@ -105,11 +105,17 @@ fn verify_dedup_scratch_and_merge_table_contract(
         .sync_exact(table.allocated_bytes())
         .expect("reserve merge table");
     assert!(table.allocated_bytes() <= 8_192);
+    let table_ctx = crate::oracle::fused::merge::PartitionMergeContext::for_table_test(
+        &rider_kinds,
+        arena,
+        hasher,
+        pool,
+    );
     for g in 0..64i64 {
         let key = Int64GroupKey(Some(g));
         let gh = key.hash_key(arena, hasher);
         let (slot, inserted) = table
-            .try_probe_or_insert(key, gh, &rider_kinds, arena, hasher, &mut m_tracked, 0)
+            .try_probe_or_insert(key, gh, &table_ctx, &mut m_tracked, 0)
             .expect("insert group");
         assert!(inserted);
         table.add_distinct_count(slot, 0, g.cast_unsigned() + 1);

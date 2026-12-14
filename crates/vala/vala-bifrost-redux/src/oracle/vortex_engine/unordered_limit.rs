@@ -382,6 +382,470 @@ pub(crate) struct PilotContext<'a> {
 ///
 /// Always returns every batch read during the pilot in [`PilotResult::replayed_batches`]
 /// so workers process them with exact aggregates whether locking succeeds or falls back.
+/// Returns an execution error when the query's cancellation token is set.
+fn check_pilot_cancelled(shared_dicts: &SharedBorrowedDictRegistry) -> DataFusionResult<()> {
+    if shared_dicts
+        .cancellation()
+        .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+    {
+        return Err(DataFusionError::Execution(
+            "unordered LIMIT cancelled".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Stateful key-locking accumulator owned by [`run_unordered_limit_pilot`].
+struct PilotAccumulator {
+    /// Target distinct key count `K`.
+    limit: usize,
+    /// Query memory reservation backing locked key storage.
+    key_charge: MemoryReservation,
+    /// Worker-local decoded dictionary cache.
+    dict_cache: DictValuesCache,
+    /// Per-segment dictionary evaluation cache.
+    eval_cache: DictEvalCache,
+    /// Tracked reservation for transient per-segment scratch vectors.
+    scratch_res: TrackedReservation,
+    /// Snapshot of shared borrowed dictionaries for string resolution.
+    local_dicts: Vec<super::german_str::BorrowedDict>,
+    /// Transient arena cleared per segment during string resolution.
+    scratch_arena: StrArena,
+    /// Arena retaining locked string bytes across batches.
+    locked_arena: StrArena,
+    /// Fixed-seed byte hasher for string and composite keys.
+    hasher: LocalByteHasher,
+    /// Vortex execution context.
+    ctx: vortex::array::ExecutionCtx,
+    /// Locked `u32` key table.
+    u32_tbl: LockedFixedTable<u32>,
+    /// Locked `u64` key table.
+    u64_tbl: LockedFixedTable<u64>,
+    /// Locked `u128` key table.
+    u128_tbl: LockedFixedTable<u128>,
+    /// Shared open-addressed tag table for string and fixed+string keys.
+    str_table: FlatTagTable<u32>,
+    /// Locked single-column string keys.
+    str_keys: Vec<GermanStr>,
+    /// Locked fixed+string composite keys.
+    fps_keys: Vec<(u128, GermanStr)>,
+    /// 64-bit hashes parallel to `str_keys` or `fps_keys`.
+    str_hashes: Vec<u64>,
+    /// Reusable packed fixed-width key scratch buffer.
+    fixed_buf: Vec<u128>,
+    /// Reusable validity byte scratch buffer for nullable fixed keys.
+    valid_buf: Vec<u8>,
+    /// Reusable `(GermanStr, hash)` scratch buffer for string segments.
+    str_buf: Vec<(GermanStr, u64)>,
+}
+
+impl PilotAccumulator {
+    /// Allocates layout-specific locked tables and reusable segment scratch buffers.
+    fn new(
+        layout: &KeyLayout,
+        limit: usize,
+        key_charge: MemoryReservation,
+        shared_dicts: &SharedBorrowedDictRegistry,
+        session: &vortex::session::VortexSession,
+        memory_pool: &Arc<dyn MemoryPool>,
+    ) -> Self {
+        let capacity = |active: bool| if active { limit } else { 0 };
+        let u32_cap = capacity(matches!(layout, KeyLayout::FixedU32(_)));
+        let u64_cap = capacity(matches!(layout, KeyLayout::FixedU64(_)));
+        let u128_cap = capacity(matches!(layout, KeyLayout::FixedU128(_)));
+        let str_cap = capacity(matches!(layout, KeyLayout::GermanStr(_)));
+        let fps_cap = capacity(matches!(layout, KeyLayout::FixedPlusStr(_)));
+        let u32_tbl = LockedFixedTable::<u32>::new(u32_cap, &key_charge);
+        let u64_tbl = LockedFixedTable::<u64>::new(u64_cap, &key_charge);
+        let u128_tbl = LockedFixedTable::<u128>::new(u128_cap, &key_charge);
+        Self {
+            limit,
+            key_charge,
+            dict_cache: DictValuesCache::new(memory_pool),
+            eval_cache: DictEvalCache::default(),
+            scratch_res: TrackedReservation::new("VortexAggregateExec::pilot_scratch", memory_pool),
+            local_dicts: shared_dicts.snapshot(),
+            scratch_arena: StrArena::new(),
+            locked_arena: StrArena::new(),
+            hasher: LocalByteHasher::with_seed(BYTE_HASHER_SEED),
+            ctx: session.create_execution_ctx(),
+            u32_tbl,
+            u64_tbl,
+            u128_tbl,
+            str_table: FlatTagTable::with_capacity(str_cap.max(fps_cap)),
+            str_keys: Vec::with_capacity(str_cap),
+            fps_keys: Vec::with_capacity(fps_cap),
+            str_hashes: Vec::with_capacity(str_cap.max(fps_cap)),
+            fixed_buf: Vec::new(),
+            valid_buf: Vec::new(),
+            str_buf: Vec::new(),
+        }
+    }
+
+    /// Returns the total distinct keys locked so far.
+    fn distinct_count(&self) -> usize {
+        self.u32_tbl.keys.len()
+            + self.u64_tbl.keys.len()
+            + self.u128_tbl.keys.len()
+            + self.str_hashes.len()
+    }
+
+    /// Prepares reusable per-segment scratch buffers and reserves their capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving scratch capacity fails.
+    fn prepare_segment_buffers(
+        &mut self,
+        layout: &KeyLayout,
+        seg_len: usize,
+    ) -> DataFusionResult<()> {
+        self.scratch_arena.clear();
+        if !matches!(layout, KeyLayout::GermanStr(_)) {
+            self.fixed_buf.clear();
+            self.scratch_res
+                .reserve_list(&mut self.fixed_buf, seg_len)?;
+        }
+        if let KeyLayout::FixedU32(schema) | KeyLayout::FixedU64(schema) = layout
+            && schema.single_col_null_side
+        {
+            self.valid_buf.clear();
+            self.scratch_res
+                .reserve_list(&mut self.valid_buf, seg_len)?;
+        }
+        if matches!(layout, KeyLayout::GermanStr(_) | KeyLayout::FixedPlusStr(_)) {
+            self.str_buf.clear();
+            self.scratch_res.reserve_list(&mut self.str_buf, seg_len)?;
+        }
+        Ok(())
+    }
+
+    /// Packs and inserts `FixedU32` keys from `seg`, returning `true` once `limit` is reached.
+    ///
+    /// # Errors
+    ///
+    /// Propagates segment packing errors.
+    fn ingest_fixed_u32(
+        &mut self,
+        schema: &super::key_layout::FixedKeySchema,
+        seg: &super::vector::DecodedSegment,
+    ) -> DataFusionResult<bool> {
+        let has_nulls = schema.pack_segment_u128_with_nulls(
+            seg,
+            &mut self.dict_cache,
+            &mut self.ctx,
+            &mut self.fixed_buf,
+            &mut self.valid_buf,
+        )?;
+        if has_nulls {
+            for (r, &w) in self.fixed_buf.iter().enumerate() {
+                let hit = if self.valid_buf[r] != 0 {
+                    let k = u32::try_from(w).expect("FixedU32 fits in u32");
+                    self.u32_tbl.insert_up_to(k, self.limit)
+                } else {
+                    self.u32_tbl.insert_null_up_to(self.limit)
+                };
+                if hit {
+                    return Ok(true);
+                }
+            }
+        } else {
+            for &w in &self.fixed_buf {
+                let k = u32::try_from(w).expect("FixedU32 fits in u32");
+                if self.u32_tbl.insert_up_to(k, self.limit) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Packs and inserts `FixedU64` keys from `seg`, returning `true` once `limit` is reached.
+    ///
+    /// # Errors
+    ///
+    /// Propagates segment packing errors.
+    fn ingest_fixed_u64(
+        &mut self,
+        schema: &super::key_layout::FixedKeySchema,
+        seg: &super::vector::DecodedSegment,
+    ) -> DataFusionResult<bool> {
+        let has_nulls = schema.pack_segment_u128_with_nulls(
+            seg,
+            &mut self.dict_cache,
+            &mut self.ctx,
+            &mut self.fixed_buf,
+            &mut self.valid_buf,
+        )?;
+        if has_nulls {
+            for (r, &w) in self.fixed_buf.iter().enumerate() {
+                let hit = if self.valid_buf[r] != 0 {
+                    let k = u64::try_from(w).expect("FixedU64 fits in u64");
+                    self.u64_tbl.insert_up_to(k, self.limit)
+                } else {
+                    self.u64_tbl.insert_null_up_to(self.limit)
+                };
+                if hit {
+                    return Ok(true);
+                }
+            }
+        } else {
+            for &w in &self.fixed_buf {
+                let k = u64::try_from(w).expect("FixedU64 fits in u64");
+                if self.u64_tbl.insert_up_to(k, self.limit) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Resolves and inserts `GermanStr` keys from `seg`, returning `true` once `limit` is reached.
+    ///
+    /// # Errors
+    ///
+    /// Propagates string resolution, lazy dictionary decode, or memory-pool errors.
+    fn ingest_german_str(
+        &mut self,
+        schema: &super::key_layout::StrKeySchema,
+        seg: &super::vector::DecodedSegment,
+        pctx: &PilotContext<'_>,
+    ) -> DataFusionResult<bool> {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut self.dict_cache,
+            shared_dicts: pctx.shared_dicts,
+            shared_eval: Some(pctx.shared_eval),
+            local_dicts: &mut self.local_dicts,
+            arena: &mut self.scratch_arena,
+            hasher: &self.hasher,
+            ctx: &mut self.ctx,
+        };
+        resolve_str_segment(
+            &seg.columns[schema.proj_col],
+            seg.len,
+            &mut scratch,
+            &mut self.str_buf,
+        )?;
+        let wstore = StrStore::single(&self.local_dicts, self.scratch_arena.as_slice());
+        let mut fp_scratch = None;
+        for &(gs, h) in &self.str_buf {
+            let lstore = StrStore::single(&[], self.locked_arena.as_slice());
+            let th = table_hash(h);
+            let mut eq_err: Option<DataFusionError> = None;
+            let found = self.str_table.find(th, |&i| {
+                if eq_err.is_some() {
+                    return false;
+                }
+                let idx = i as usize;
+                if self.str_hashes[idx] != h {
+                    return false;
+                }
+                match wstore.try_with_opt_bytes(gs, &mut fp_scratch, |wb| {
+                    lstore.resolve_resident_bytes(self.str_keys[idx], |lb| wb == lb)
+                }) {
+                    Ok(eq) => eq,
+                    Err(err) => {
+                        eq_err = Some(err);
+                        false
+                    }
+                }
+            });
+            if let Some(err) = eq_err {
+                return Err(err);
+            }
+            if found.is_none() {
+                let stored = wstore.try_with_opt_bytes(gs, &mut fp_scratch, |opt| {
+                    GermanStr::try_from_opt_bytes_in_arena(
+                        opt,
+                        &mut self.locked_arena,
+                        pctx.memory_pool,
+                    )
+                })??;
+                let next_idx = u32::try_from(self.str_keys.len()).expect("pilot keys fit in u32");
+                let _ = self.str_table.get_or_insert_with(
+                    th,
+                    |_| false,
+                    |&i| table_hash(self.str_hashes[i as usize]),
+                    || next_idx,
+                );
+                self.str_keys.push(stored);
+                self.str_hashes.push(h);
+                if self.str_keys.len() >= self.limit {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Resolves and inserts `FixedPlusStr` keys from `seg`, returning `true` once `limit` is reached.
+    ///
+    /// # Errors
+    ///
+    /// Propagates key packing, string resolution, or memory-pool errors.
+    fn ingest_fixed_plus_str(
+        &mut self,
+        schema: &super::key_layout::FixedPlusStrSchema,
+        seg: &super::vector::DecodedSegment,
+        pctx: &PilotContext<'_>,
+    ) -> DataFusionResult<bool> {
+        schema.fixed_schema.pack_segment_u128(
+            seg,
+            &mut self.dict_cache,
+            &mut self.ctx,
+            &mut self.fixed_buf,
+        )?;
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut self.dict_cache,
+            shared_dicts: pctx.shared_dicts,
+            shared_eval: Some(pctx.shared_eval),
+            local_dicts: &mut self.local_dicts,
+            arena: &mut self.scratch_arena,
+            hasher: &self.hasher,
+            ctx: &mut self.ctx,
+        };
+        resolve_str_segment(
+            &seg.columns[schema.str_col.proj_col],
+            seg.len,
+            &mut scratch,
+            &mut self.str_buf,
+        )?;
+        let wstore = StrStore::single(&self.local_dicts, self.scratch_arena.as_slice());
+        let mut fp_scratch = None;
+        for (&fixed, &(gs, sh)) in self.fixed_buf.iter().zip(&self.str_buf) {
+            let h = mix_u128(fixed) ^ sh.rotate_left(17);
+            let lstore = StrStore::single(&[], self.locked_arena.as_slice());
+            let th = table_hash(h);
+            let mut eq_err: Option<DataFusionError> = None;
+            let found = self.str_table.find(th, |&i| {
+                if eq_err.is_some() {
+                    return false;
+                }
+                let idx = i as usize;
+                if self.str_hashes[idx] != h || self.fps_keys[idx].0 != fixed {
+                    return false;
+                }
+                match wstore.try_with_opt_bytes(gs, &mut fp_scratch, |wb| {
+                    lstore.resolve_resident_bytes(self.fps_keys[idx].1, |lb| wb == lb)
+                }) {
+                    Ok(eq) => eq,
+                    Err(err) => {
+                        eq_err = Some(err);
+                        false
+                    }
+                }
+            });
+            if let Some(err) = eq_err {
+                return Err(err);
+            }
+            if found.is_none() {
+                let stored = wstore.try_with_opt_bytes(gs, &mut fp_scratch, |opt| {
+                    GermanStr::try_from_opt_bytes_in_arena(
+                        opt,
+                        &mut self.locked_arena,
+                        pctx.memory_pool,
+                    )
+                })??;
+                let next_idx = u32::try_from(self.fps_keys.len()).expect("pilot keys fit in u32");
+                let _ = self.str_table.get_or_insert_with(
+                    th,
+                    |_| false,
+                    |&i| table_hash(self.str_hashes[i as usize]),
+                    || next_idx,
+                );
+                self.fps_keys.push((fixed, stored));
+                self.str_hashes.push(h);
+                if self.fps_keys.len() >= self.limit {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Evaluates computed columns and ingests one decoded segment into the
+    /// layout-specific locked key table, returning `true` once `limit` is hit.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation, computed-column evaluation, scratch reservation,
+    /// and key ingestion errors.
+    fn ingest_segment(
+        &mut self,
+        seg: &mut super::vector::DecodedSegment,
+        pctx: &PilotContext<'_>,
+    ) -> DataFusionResult<bool> {
+        let mut eval_ctx = DictEvalCtx {
+            cache: &mut self.eval_cache,
+            shared_eval: pctx.shared_eval,
+            shared_dicts: Some(pctx.shared_dicts),
+            session: pctx.session,
+            ctx: &mut self.ctx,
+        };
+        check_pilot_cancelled(pctx.shared_dicts)?;
+        materialize_computed_cols(seg, pctx.computed_cols, &mut eval_ctx)?;
+        self.prepare_segment_buffers(pctx.layout, seg.len)?;
+        check_pilot_cancelled(pctx.shared_dicts)?;
+        match pctx.layout {
+            KeyLayout::FixedU32(schema) => self.ingest_fixed_u32(schema, seg),
+            KeyLayout::FixedU64(schema) => self.ingest_fixed_u64(schema, seg),
+            KeyLayout::FixedU128(schema) => {
+                schema.pack_segment_u128(
+                    seg,
+                    &mut self.dict_cache,
+                    &mut self.ctx,
+                    &mut self.fixed_buf,
+                )?;
+                for &k in &self.fixed_buf {
+                    if self.u128_tbl.insert_up_to(k, self.limit) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            KeyLayout::GermanStr(schema) => self.ingest_german_str(schema, seg, pctx),
+            KeyLayout::FixedPlusStr(schema) => self.ingest_fixed_plus_str(schema, seg, pctx),
+            KeyLayout::Empty | KeyLayout::RowBytes(_) => Ok(false),
+        }
+    }
+
+    /// Consumes this accumulator and freezes its locked key table for `layout`.
+    fn into_locked_keys(self, layout: &KeyLayout) -> Arc<LockedKeys> {
+        Arc::new(match layout {
+            KeyLayout::FixedU32(_) => LockedKeys::U32(self.u32_tbl),
+            KeyLayout::FixedU64(_) => LockedKeys::U64(self.u64_tbl),
+            KeyLayout::FixedU128(_) => LockedKeys::U128(self.u128_tbl),
+            KeyLayout::GermanStr(_) => LockedKeys::Str(LockedStrTable {
+                _charge: self.key_charge,
+                table: self.str_table,
+                keys: self.str_keys,
+                hashes: self.str_hashes,
+                arena: self.locked_arena,
+            }),
+            KeyLayout::FixedPlusStr(_) => {
+                let mut fixed_table = FlatTagTable::with_capacity(self.fps_keys.len());
+                for (idx, &(fixed, _)) in self.fps_keys.iter().enumerate() {
+                    fixed_table.get_or_insert_with(
+                        table_hash(mix_u128(fixed)),
+                        |&i| self.fps_keys[i as usize].0 == fixed,
+                        |&i| table_hash(mix_u128(self.fps_keys[i as usize].0)),
+                        || u32::try_from(idx).expect("pilot keys fit in u32"),
+                    );
+                }
+                LockedKeys::FixedPlusStr(LockedFixedPlusStrTable {
+                    _charge: self.key_charge,
+                    table: self.str_table,
+                    keys: self.fps_keys,
+                    hashes: self.str_hashes,
+                    arena: self.locked_arena,
+                    fixed_table,
+                })
+            }
+            KeyLayout::Empty | KeyLayout::RowBytes(_) => unreachable!(),
+        })
+    }
+}
+
 /// The unread stream moves separately to a single worker without further polling.
 ///
 /// # Errors
@@ -394,24 +858,10 @@ pub(crate) struct PilotContext<'a> {
 pub(crate) async fn run_unordered_limit_pilot(
     pctx: PilotContext<'_>,
 ) -> DataFusionResult<PilotResult> {
-    let PilotContext {
-        limit,
-        layout,
-        needed_cols,
-        computed_cols,
-        scheduler,
-        vortex_source,
-        file_scan_config,
-        object_store,
-        shared_dicts,
-        shared_eval,
-        session,
-        memory_pool,
-    } = pctx;
     let mut replayed_reservation =
-        TrackedReservation::new("VortexAggregateExec::pilot_replay", memory_pool);
+        TrackedReservation::new("VortexAggregateExec::pilot_replay", pctx.memory_pool);
 
-    if limit == 0 {
+    if pctx.limit == 0 {
         return Ok(PilotResult {
             locked: Some(Arc::new(LockedKeys::Empty)),
             replayed_batches: Vec::new(),
@@ -423,22 +873,14 @@ pub(crate) async fn run_unordered_limit_pilot(
             dict_slices_materialized: 0,
         });
     }
-    let check_cancel = || {
-        if shared_dicts
-            .cancellation()
-            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-        {
-            return Err(datafusion::error::DataFusionError::Execution(
-                "unordered LIMIT cancelled".into(),
-            ));
-        }
-        Ok(())
-    };
-    check_cancel()?;
-    let key_charge = MemoryConsumer::new("VortexAggregateExec::locked_keys").register(memory_pool);
-    if matches!(layout, KeyLayout::Empty | KeyLayout::RowBytes(_))
-        || u32::try_from(limit).is_err()
-        || key_charge.try_grow(key_bytes(layout, limit)).is_err()
+    check_pilot_cancelled(pctx.shared_dicts)?;
+    let key_charge =
+        MemoryConsumer::new("VortexAggregateExec::locked_keys").register(pctx.memory_pool);
+    if matches!(pctx.layout, KeyLayout::Empty | KeyLayout::RowBytes(_))
+        || u32::try_from(pctx.limit).is_err()
+        || key_charge
+            .try_grow(key_bytes(pctx.layout, pctx.limit))
+            .is_err()
     {
         return Ok(PilotResult {
             locked: None,
@@ -453,42 +895,22 @@ pub(crate) async fn run_unordered_limit_pilot(
     }
 
     let mut replayed_batches = Vec::new();
-
-    let mut dict_cache = DictValuesCache::new(memory_pool);
-    let mut eval_cache = DictEvalCache::default();
-    let mut pilot_scratch_res =
-        TrackedReservation::new("VortexAggregateExec::pilot_scratch", memory_pool);
-    let mut local_dicts = shared_dicts.snapshot();
-    let mut scratch_arena = StrArena::new();
-    let mut locked_arena = StrArena::new();
-    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-    let mut ctx = session.create_execution_ctx();
-
-    let capacity = |active: bool| if active { limit } else { 0 };
-    let u32_cap = capacity(matches!(layout, KeyLayout::FixedU32(_)));
-    let u64_cap = capacity(matches!(layout, KeyLayout::FixedU64(_)));
-    let u128_cap = capacity(matches!(layout, KeyLayout::FixedU128(_)));
-    let str_cap = capacity(matches!(layout, KeyLayout::GermanStr(_)));
-    let fps_cap = capacity(matches!(layout, KeyLayout::FixedPlusStr(_)));
-    let mut u32_tbl = LockedFixedTable::<u32>::new(u32_cap, &key_charge);
-    let mut u64_tbl = LockedFixedTable::<u64>::new(u64_cap, &key_charge);
-    let mut u128_tbl = LockedFixedTable::<u128>::new(u128_cap, &key_charge);
-    let mut str_table: FlatTagTable<u32> = FlatTagTable::with_capacity(str_cap.max(fps_cap));
-    let mut str_keys: Vec<GermanStr> = Vec::with_capacity(str_cap);
-    let mut fps_keys: Vec<(u128, GermanStr)> = Vec::with_capacity(fps_cap);
-    let mut str_hashes: Vec<u64> = Vec::with_capacity(str_cap.max(fps_cap));
-    let mut fixed_buf: Vec<u128> = Vec::new();
-    let mut valid_buf: Vec<u8> = Vec::new();
-    let mut str_buf: Vec<(GermanStr, u64)> = Vec::new();
-
+    let mut acc = PilotAccumulator::new(
+        pctx.layout,
+        pctx.limit,
+        key_charge,
+        pctx.shared_dicts,
+        pctx.session,
+        pctx.memory_pool,
+    );
     let mut found_k = false;
     let mut pilot = scan::AdaptivePilot::new(
-        limit,
-        scheduler,
-        vortex_source,
-        file_scan_config,
-        object_store,
-        shared_dicts.cancellation(),
+        pctx.limit,
+        pctx.scheduler,
+        pctx.vortex_source,
+        pctx.file_scan_config,
+        pctx.object_store,
+        pctx.shared_dicts.cancellation(),
     );
     let mut distinct = 0;
     while let Some(batch) = pilot.next_batch(distinct).await? {
@@ -504,297 +926,20 @@ pub(crate) async fn run_unordered_limit_pilot(
         };
         replayed_batches.push(batch);
 
-        let mut segments = peel_scan_batch(batch_for_peel, needed_cols, &mut ctx)?;
+        let mut segments = peel_scan_batch(batch_for_peel, pctx.needed_cols, &mut acc.ctx)?;
         for seg in &mut segments {
-            let mut eval_ctx = DictEvalCtx {
-                cache: &mut eval_cache,
-                shared_eval,
-                shared_dicts: Some(shared_dicts),
-                session,
-                ctx: &mut ctx,
-            };
-            check_cancel()?;
-            materialize_computed_cols(seg, computed_cols, &mut eval_ctx)?;
-            scratch_arena.clear();
-            if !matches!(layout, KeyLayout::GermanStr(_)) {
-                fixed_buf.clear();
-                pilot_scratch_res.reserve_list(&mut fixed_buf, seg.len)?;
-            }
-            if let KeyLayout::FixedU32(schema) | KeyLayout::FixedU64(schema) = layout
-                && schema.single_col_null_side
-            {
-                valid_buf.clear();
-                pilot_scratch_res.reserve_list(&mut valid_buf, seg.len)?;
-            }
-            if matches!(layout, KeyLayout::GermanStr(_) | KeyLayout::FixedPlusStr(_)) {
-                str_buf.clear();
-                pilot_scratch_res.reserve_list(&mut str_buf, seg.len)?;
-            }
-            check_cancel()?;
-            match layout {
-                KeyLayout::FixedU32(schema) => {
-                    let has_nulls = schema.pack_segment_u128_with_nulls(
-                        seg,
-                        &mut dict_cache,
-                        &mut ctx,
-                        &mut fixed_buf,
-                        &mut valid_buf,
-                    )?;
-                    if has_nulls {
-                        for (r, &w) in fixed_buf.iter().enumerate() {
-                            let hit = if valid_buf[r] != 0 {
-                                let k = u32::try_from(w).expect("FixedU32 fits in u32");
-                                u32_tbl.insert_up_to(k, limit)
-                            } else {
-                                u32_tbl.insert_null_up_to(limit)
-                            };
-                            if hit {
-                                found_k = true;
-                                break;
-                            }
-                        }
-                    } else {
-                        for &w in &fixed_buf {
-                            let k = u32::try_from(w).expect("FixedU32 fits in u32");
-                            if u32_tbl.insert_up_to(k, limit) {
-                                found_k = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                KeyLayout::FixedU64(schema) => {
-                    let has_nulls = schema.pack_segment_u128_with_nulls(
-                        seg,
-                        &mut dict_cache,
-                        &mut ctx,
-                        &mut fixed_buf,
-                        &mut valid_buf,
-                    )?;
-                    if has_nulls {
-                        for (r, &w) in fixed_buf.iter().enumerate() {
-                            let hit = if valid_buf[r] != 0 {
-                                let k = u64::try_from(w).expect("FixedU64 fits in u64");
-                                u64_tbl.insert_up_to(k, limit)
-                            } else {
-                                u64_tbl.insert_null_up_to(limit)
-                            };
-                            if hit {
-                                found_k = true;
-                                break;
-                            }
-                        }
-                    } else {
-                        for &w in &fixed_buf {
-                            let k = u64::try_from(w).expect("FixedU64 fits in u64");
-                            if u64_tbl.insert_up_to(k, limit) {
-                                found_k = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                KeyLayout::FixedU128(schema) => {
-                    schema.pack_segment_u128(seg, &mut dict_cache, &mut ctx, &mut fixed_buf)?;
-                    for &k in &fixed_buf {
-                        if u128_tbl.insert_up_to(k, limit) {
-                            found_k = true;
-                            break;
-                        }
-                    }
-                }
-                KeyLayout::GermanStr(schema) => {
-                    let mut scratch = WorkerScratch {
-                        dict_cache: &mut dict_cache,
-                        shared_dicts,
-                        shared_eval: Some(shared_eval),
-                        local_dicts: &mut local_dicts,
-                        arena: &mut scratch_arena,
-                        hasher: &hasher,
-                        ctx: &mut ctx,
-                    };
-                    resolve_str_segment(
-                        &seg.columns[schema.proj_col],
-                        seg.len,
-                        &mut scratch,
-                        &mut str_buf,
-                    )?;
-                    let wstore = StrStore::single(&local_dicts, scratch_arena.as_slice());
-                    let mut fp_scratch = None;
-                    for &(gs, h) in &str_buf {
-                        let lstore = StrStore::single(&[], locked_arena.as_slice());
-                        let th = table_hash(h);
-                        let mut eq_err: Option<DataFusionError> = None;
-                        let found = str_table.find(th, |&i| {
-                            if eq_err.is_some() {
-                                return false;
-                            }
-                            let idx = i as usize;
-                            if str_hashes[idx] != h {
-                                return false;
-                            }
-                            match wstore.try_with_opt_bytes(gs, &mut fp_scratch, |wb| {
-                                lstore.resolve_resident_bytes(str_keys[idx], |lb| wb == lb)
-                            }) {
-                                Ok(eq) => eq,
-                                Err(err) => {
-                                    eq_err = Some(err);
-                                    false
-                                }
-                            }
-                        });
-                        if let Some(err) = eq_err {
-                            return Err(err);
-                        }
-                        if found.is_none() {
-                            let stored =
-                                wstore.try_with_opt_bytes(gs, &mut fp_scratch, |opt| {
-                                    GermanStr::try_from_opt_bytes_in_arena(
-                                        opt,
-                                        &mut locked_arena,
-                                        memory_pool,
-                                    )
-                                })??;
-                            let next_idx =
-                                u32::try_from(str_keys.len()).expect("pilot keys fit in u32");
-                            let _ = str_table.get_or_insert_with(
-                                th,
-                                |_| false,
-                                |&i| table_hash(str_hashes[i as usize]),
-                                || next_idx,
-                            );
-                            str_keys.push(stored);
-                            str_hashes.push(h);
-                            if str_keys.len() >= limit {
-                                found_k = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                KeyLayout::FixedPlusStr(schema) => {
-                    schema.fixed_schema.pack_segment_u128(
-                        seg,
-                        &mut dict_cache,
-                        &mut ctx,
-                        &mut fixed_buf,
-                    )?;
-                    let mut scratch = WorkerScratch {
-                        dict_cache: &mut dict_cache,
-                        shared_dicts,
-                        shared_eval: Some(shared_eval),
-                        local_dicts: &mut local_dicts,
-                        arena: &mut scratch_arena,
-                        hasher: &hasher,
-                        ctx: &mut ctx,
-                    };
-                    resolve_str_segment(
-                        &seg.columns[schema.str_col.proj_col],
-                        seg.len,
-                        &mut scratch,
-                        &mut str_buf,
-                    )?;
-                    let wstore = StrStore::single(&local_dicts, scratch_arena.as_slice());
-                    let mut fp_scratch = None;
-                    for (&fixed, &(gs, sh)) in fixed_buf.iter().zip(&str_buf) {
-                        let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                        let lstore = StrStore::single(&[], locked_arena.as_slice());
-                        let th = table_hash(h);
-                        let mut eq_err: Option<DataFusionError> = None;
-                        let found = str_table.find(th, |&i| {
-                            if eq_err.is_some() {
-                                return false;
-                            }
-                            let idx = i as usize;
-                            if str_hashes[idx] != h || fps_keys[idx].0 != fixed {
-                                return false;
-                            }
-                            match wstore.try_with_opt_bytes(gs, &mut fp_scratch, |wb| {
-                                lstore.resolve_resident_bytes(fps_keys[idx].1, |lb| wb == lb)
-                            }) {
-                                Ok(eq) => eq,
-                                Err(err) => {
-                                    eq_err = Some(err);
-                                    false
-                                }
-                            }
-                        });
-                        if let Some(err) = eq_err {
-                            return Err(err);
-                        }
-                        if found.is_none() {
-                            let stored =
-                                wstore.try_with_opt_bytes(gs, &mut fp_scratch, |opt| {
-                                    GermanStr::try_from_opt_bytes_in_arena(
-                                        opt,
-                                        &mut locked_arena,
-                                        memory_pool,
-                                    )
-                                })??;
-                            let next_idx =
-                                u32::try_from(fps_keys.len()).expect("pilot keys fit in u32");
-                            let _ = str_table.get_or_insert_with(
-                                th,
-                                |_| false,
-                                |&i| table_hash(str_hashes[i as usize]),
-                                || next_idx,
-                            );
-                            fps_keys.push((fixed, stored));
-                            str_hashes.push(h);
-                            if fps_keys.len() >= limit {
-                                found_k = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                KeyLayout::Empty | KeyLayout::RowBytes(_) => {}
-            }
-            if found_k {
+            if acc.ingest_segment(seg, &pctx)? {
+                found_k = true;
                 break;
             }
         }
         drop(segments);
-        eval_cache.release_segment_reservations();
-        distinct = u32_tbl.keys.len() + u64_tbl.keys.len() + u128_tbl.keys.len() + str_hashes.len();
+        acc.eval_cache.release_segment_reservations();
+        distinct = acc.distinct_count();
     }
 
-    let locked = if found_k {
-        Some(Arc::new(match layout {
-            KeyLayout::FixedU32(_) => LockedKeys::U32(u32_tbl),
-            KeyLayout::FixedU64(_) => LockedKeys::U64(u64_tbl),
-            KeyLayout::FixedU128(_) => LockedKeys::U128(u128_tbl),
-            KeyLayout::GermanStr(_) => LockedKeys::Str(LockedStrTable {
-                _charge: key_charge,
-                table: str_table,
-                keys: str_keys,
-                hashes: str_hashes,
-                arena: locked_arena,
-            }),
-            KeyLayout::FixedPlusStr(_) => {
-                let mut fixed_table = FlatTagTable::with_capacity(fps_keys.len());
-                for (idx, &(fixed, _)) in fps_keys.iter().enumerate() {
-                    fixed_table.get_or_insert_with(
-                        table_hash(mix_u128(fixed)),
-                        |&i| fps_keys[i as usize].0 == fixed,
-                        |&i| table_hash(mix_u128(fps_keys[i as usize].0)),
-                        || u32::try_from(idx).expect("pilot keys fit in u32"),
-                    );
-                }
-                LockedKeys::FixedPlusStr(LockedFixedPlusStrTable {
-                    _charge: key_charge,
-                    table: str_table,
-                    keys: fps_keys,
-                    hashes: str_hashes,
-                    arena: locked_arena,
-                    fixed_table,
-                })
-            }
-            KeyLayout::Empty | KeyLayout::RowBytes(_) => unreachable!(),
-        }))
-    } else {
-        None
-    };
+    let dict_slices_materialized = acc.dict_cache.slices_materialized();
+    let locked = found_k.then(|| acc.into_locked_keys(pctx.layout));
 
     Ok(PilotResult {
         locked,
@@ -804,7 +949,7 @@ pub(crate) async fn run_unordered_limit_pilot(
         scans_built: pilot.files_opened,
         bytes_read: pilot.bytes_read,
         remainder: pilot.into_remainder(),
-        dict_slices_materialized: dict_cache.slices_materialized(),
+        dict_slices_materialized,
     })
 }
 
@@ -1018,21 +1163,24 @@ fn locked_output_refuses_before_numeric_gather() {
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Drives a real scan with the second key beyond the first physical row range.
+/// Writes a 400k-row `regions.vortex` file with 8 chunks and builds a
+/// 4-range [`FileScanConfig`] for unordered `LIMIT` pilot contract tests.
 ///
 /// # Panics
 ///
-/// Panics if the fixture cannot be scanned, discovery runs past
-/// the second range, or grant refusal or cancellation consumes work.
-#[tokio::test]
-async fn byte_governed_morsel_limit_and_dict_eval_contract() {
-    use super::key_layout::StrKeySchema;
+/// Panics if writing or inspecting the in-memory Vortex file fails.
+#[cfg(test)]
+async fn setup_regions_pilot_fixture() -> (
+    Arc<dyn ObjectStore>,
+    vortex::session::VortexSession,
+    Arc<VortexSource>,
+    FileScanConfig,
+) {
     use arrow::array::StringArray;
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion::datasource::listing::PartitionedFile;
     use datafusion::datasource::object_store::ObjectStoreUrl;
     use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
-    use datafusion::execution::memory_pool::GreedyMemoryPool;
     use object_store::ObjectStoreExt as _;
     use object_store::memory::InMemory;
     use object_store::path::Path;
@@ -1056,7 +1204,6 @@ async fn byte_governed_morsel_limit_and_dict_eval_contract() {
             .flat_map(|key| std::iter::repeat_n(key, 100_000)),
     );
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(keys)]).expect("batch");
-    // Two physical chunks per access range make polling after lock observable.
     let chunks: Vec<_> = (0..8)
         .map(|i| {
             session
@@ -1089,8 +1236,6 @@ async fn byte_governed_morsel_limit_and_dict_eval_contract() {
         .expect("finish");
     let size = store.head(&path).await.expect("metadata").size;
     let source = Arc::new(VortexSource::new(schema.into(), session.clone()));
-    // Adjacent ranges in one access plan normalize to one range. Separate
-    // partitions preserve the four boundaries even with a single reader.
     let files = (0..4)
         .map(|i| {
             let mut file = PartitionedFile::new("regions.vortex", size);
@@ -1105,6 +1250,23 @@ async fn byte_governed_morsel_limit_and_dict_eval_contract() {
     )
     .with_file_groups(vec![FileGroup::new(files)])
     .build();
+    (store, session, source, scan)
+}
+
+/// Drives a real scan with the second key beyond the first physical row range.
+///
+/// # Panics
+///
+/// Panics if the fixture cannot be scanned, discovery runs past
+/// the second range, or grant refusal or cancellation consumes work.
+#[tokio::test]
+async fn byte_governed_morsel_limit_and_dict_eval_contract() {
+    use super::key_layout::StrKeySchema;
+    use arrow::datatypes::DataType;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use vortex_datafusion::VortexAccessPlan;
+
+    let (store, session, source, scan) = setup_regions_pilot_fixture().await;
     let scheduler = MorselScheduler::new(&scan, 1);
     let token = tokio_util::sync::CancellationToken::new();
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));

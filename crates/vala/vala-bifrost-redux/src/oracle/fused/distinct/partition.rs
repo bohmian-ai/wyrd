@@ -105,6 +105,8 @@ pub(super) struct DictFoldScratch {
     pub(super) u64s: PairScratch<DictDedupScratch<u64>>,
     /// Arena references, never owned scalar strings.
     pub(super) bytes: PairScratch<DictDedupScratch<ArenaStr>>,
+    /// Telemetry preserved across backing release or absorbed from child owners.
+    pending_telemetry: super::metrics::OwnerFoldTelemetry,
 }
 
 /// One reusable pair table per physical value layout, shared across columns and group leaves.
@@ -117,6 +119,8 @@ pub(in crate::oracle::fused) struct GroupFoldScratch<K: MergeGroupKey> {
     u64s: PairScratch<DistinctDedupScratch<K, u64>>,
     /// Arena references, never owned scalar strings.
     bytes: PairScratch<DistinctDedupScratch<K, ArenaStr>>,
+    /// Telemetry preserved across backing release or absorbed from child owners.
+    pending_telemetry: super::metrics::OwnerFoldTelemetry,
 }
 
 /// Retains the backing charge for exactly as long as its pair table.
@@ -125,10 +129,16 @@ pub(super) struct PairScratch<S> {
     pub(super) payload: usize,
     /// Largest source column sharing this layout.
     pub(super) expected: usize,
-    /// Admitted scratch budget, divided among the active layouts.
+    /// Admitted scratch budget for this layout.
     pub(super) budget: usize,
     /// Allocated on the first leaf that reaches this layout.
     pub(super) storage: Option<(S, TrackedReservation)>,
+    /// Number of times an already-allocated table was reused across leaves.
+    pub(super) reuses: u64,
+    /// Maximum allocated table capacity (bytes) observed for this layout.
+    pub(super) peak_capacity: usize,
+    /// Telemetry preserved before releasing storage or absorbed from child workers.
+    pub(super) archived: super::metrics::OwnerFoldTelemetry,
 }
 
 impl<S> PairScratch<S> {
@@ -139,20 +149,146 @@ impl<S> PairScratch<S> {
             payload: 0,
             budget,
             storage: None,
+            reuses: 0,
+            peak_capacity: 0,
+            archived: super::metrics::OwnerFoldTelemetry::default(),
         }
+    }
+
+    /// Absorbs one child worker's completed telemetry delta into this lane.
+    pub(super) fn absorb_child_telemetry(&mut self, delta: super::metrics::OwnerFoldTelemetry) {
+        self.archived.merge_from(delta);
     }
 }
 
+impl<K: MergeGroupKey, V: DistinctValue> PairScratch<DistinctDedupScratch<K, V>> {
+    /// Preserves live dedup telemetry in [`Self::archived`] before dropping the
+    /// backing table and reservation.
+    pub(super) fn release_storage(&mut self) {
+        let delta = self.drain_lane_telemetry();
+        self.archived.merge_from(delta);
+        self.storage = None;
+    }
+
+    /// Drains live and archived telemetry deltas for this typed lane without
+    /// double-counting across repeated calls.
+    fn drain_lane_telemetry(&mut self) -> super::metrics::OwnerFoldTelemetry {
+        let mut delta = std::mem::take(&mut self.archived);
+        let mut cap = self.peak_capacity;
+        if let Some((ref mut dedup, _)) = self.storage {
+            let live = dedup.drain_telemetry();
+            cap = cap.max(live.scratch_capacity);
+            self.peak_capacity = cap;
+            delta.merge_from(live);
+        }
+        delta.scratch_capacity = delta.scratch_capacity.max(cap);
+        delta.scratch_reuses = delta
+            .scratch_reuses
+            .saturating_add(std::mem::take(&mut self.reuses));
+        delta
+    }
+}
+
+impl<V: DistinctValue> PairScratch<DictDedupScratch<V>> {
+    /// Drains live and archived telemetry deltas for this dictionary lane
+    /// without double-counting across repeated calls.
+    fn drain_lane_telemetry(&mut self) -> super::metrics::OwnerFoldTelemetry {
+        let mut delta = std::mem::take(&mut self.archived);
+        let mut cap = self.peak_capacity;
+        if let Some((ref mut dedup, _)) = self.storage {
+            let live = dedup.drain_telemetry();
+            cap = cap.max(live.scratch_capacity);
+            self.peak_capacity = cap;
+            delta.merge_from(live);
+        }
+        delta.scratch_capacity = delta.scratch_capacity.max(cap);
+        delta.scratch_reuses = delta
+            .scratch_reuses
+            .saturating_add(std::mem::take(&mut self.reuses));
+        delta
+    }
+}
+
+/// Combines four simultaneously active lane telemetry deltas into one
+/// owner-level [`super::metrics::OwnerFoldTelemetry`], summing scratch
+/// capacity across all active lanes before merging with `pending`.
+fn combine_owner_lane_telemetry(
+    lanes: [super::metrics::OwnerFoldTelemetry; 4],
+    pending: super::metrics::OwnerFoldTelemetry,
+) -> super::metrics::OwnerFoldTelemetry {
+    let mut combined_cap = 0_usize;
+    let mut out = super::metrics::OwnerFoldTelemetry::default();
+    for lane in lanes {
+        combined_cap = combined_cap.saturating_add(lane.scratch_capacity);
+        out.scratch_reuses = out.scratch_reuses.saturating_add(lane.scratch_reuses);
+        out.dedup_occupancy = out.dedup_occupancy.max(lane.dedup_occupancy);
+        out.bounded_insert_failures = out
+            .bounded_insert_failures
+            .saturating_add(lane.bounded_insert_failures);
+        out.subdivision_retries = out
+            .subdivision_retries
+            .saturating_add(lane.subdivision_retries);
+        out.rehashes = out.rehashes.saturating_add(lane.rehashes);
+        out.rescattered_pairs = out.rescattered_pairs.saturating_add(lane.rescattered_pairs);
+    }
+    out.scratch_capacity = combined_cap;
+    out.merge_from(pending);
+    out
+}
+
 impl<K: MergeGroupKey> GroupFoldScratch<K> {
-    /// Returns the root pair buffers before child workers share this region.
+    /// Drains this owner's combined telemetry across all active layouts and
+    /// preserved root/child deltas without double-counting on subsequent calls.
+    pub(in crate::oracle::fused) fn drain_telemetry(
+        &mut self,
+    ) -> super::metrics::OwnerFoldTelemetry {
+        let pending = std::mem::take(&mut self.pending_telemetry);
+        let lanes = [
+            self.i32s.drain_lane_telemetry(),
+            self.i64s.drain_lane_telemetry(),
+            self.u64s.drain_lane_telemetry(),
+            self.bytes.drain_lane_telemetry(),
+        ];
+        let mut out = combine_owner_lane_telemetry(lanes, pending);
+        out.rescattered_pairs = out
+            .rescattered_pairs
+            .saturating_add(super::global_dict::drain_thread_merge_rescatter_writes());
+        out
+    }
+
+    /// Absorbs one parallel child worker's completed telemetry delta during
+    /// settlement.
+    pub(in crate::oracle::fused) fn merge_child_telemetry(
+        &mut self,
+        delta: super::metrics::OwnerFoldTelemetry,
+    ) {
+        self.pending_telemetry.merge_from(delta);
+    }
+
+    /// Flushes this owner's accumulated scratch capacity (summed across
+    /// simultaneously active lanes), reuses, occupancy, bounded insert
+    /// failures, subdivision retries, rehashes, and instrumented pair
+    /// rescatter writes into `metrics`.
+    pub(crate) fn flush_metrics(&mut self, metrics: &super::DistinctExecutionMetrics) {
+        let delta = self.drain_telemetry();
+        if delta.is_non_empty() {
+            metrics.record_owner_fold(delta);
+        }
+    }
+
+    /// Preserves root telemetry before returning the root pair buffers so
+    /// child workers can share this region without losing root counters.
     pub(in crate::oracle::fused) fn release_tables(&mut self) {
+        let root_delta = self.drain_telemetry();
+        self.pending_telemetry.merge_from(root_delta);
         self.i32s.storage = None;
         self.i64s.storage = None;
         self.u64s.storage = None;
         self.bytes.storage = None;
     }
 
-    /// Divides the pair half of this owner's region among compatible layouts.
+    /// Divides the pair half of this owner's region among compatible layouts
+    /// according to each active lane's individual requirement.
     pub(in crate::oracle::fused) fn new(
         columns: &[(usize, DistinctPartitionChunks<K>)],
         share: OwnerRegionShare,
@@ -173,19 +309,49 @@ impl<K: MergeGroupKey> GroupFoldScratch<K> {
         scratch
     }
 
-    /// Splits one worker's budget among the active layouts.
-    fn from_sizes(sizes: [usize; 4], bytes: usize) -> Self {
-        let budget = bytes / sizes.iter().filter(|&&n| n > 0).count().max(1);
+    /// Distributes one worker's budget across active layouts using each lane's
+    /// individual typed scratch and leaf requirement.
+    pub(crate) fn from_sizes(sizes: [usize; 4], bytes: usize) -> Self {
+        let lane_reqs = super::schedule::typed_pair_lane_requirements::<K>(sizes);
+        let min_floors =
+            super::schedule::typed_pair_lane_requirements::<K>(sizes.map(|n| usize::from(n > 0)));
+        let budgets = super::schedule::allocate_lane_budgets(lane_reqs, min_floors, bytes);
         Self {
-            i32s: PairScratch::new(sizes[0], budget),
-            i64s: PairScratch::new(sizes[1], budget),
-            u64s: PairScratch::new(sizes[2], budget),
-            bytes: PairScratch::new(sizes[3], budget),
+            i32s: PairScratch::new(sizes[0], budgets[0]),
+            i64s: PairScratch::new(sizes[1], budgets[1]),
+            u64s: PairScratch::new(sizes[2], budgets[2]),
+            bytes: PairScratch::new(sizes[3], budgets[3]),
+            pending_telemetry: super::metrics::OwnerFoldTelemetry::default(),
         }
     }
 }
 
 impl DictFoldScratch {
+    /// Drains this owner's combined dictionary scratch telemetry across all
+    /// simultaneously active lanes without double-counting.
+    pub(super) fn drain_telemetry(&mut self) -> super::metrics::OwnerFoldTelemetry {
+        let pending = std::mem::take(&mut self.pending_telemetry);
+        let lanes = [
+            self.i32s.drain_lane_telemetry(),
+            self.i64s.drain_lane_telemetry(),
+            self.u64s.drain_lane_telemetry(),
+            self.bytes.drain_lane_telemetry(),
+        ];
+        let mut out = combine_owner_lane_telemetry(lanes, pending);
+        out.rescattered_pairs = out
+            .rescattered_pairs
+            .saturating_add(super::global_dict::drain_thread_merge_rescatter_writes());
+        out
+    }
+
+    /// Flushes this owner's accumulated dictionary scratch telemetry into `metrics`.
+    pub(super) fn flush_metrics(&mut self, metrics: &super::DistinctExecutionMetrics) {
+        let delta = self.drain_telemetry();
+        if delta.is_non_empty() {
+            metrics.record_owner_fold(delta);
+        }
+    }
+
     /// Reserves the largest value before dividing reusable scratch.
     pub(super) fn with_payload(sizes: [usize; 4], bytes: usize, payload: usize) -> Self {
         let payload = if sizes[3] > 0 { payload.min(bytes) } else { 0 };
@@ -195,14 +361,19 @@ impl DictFoldScratch {
         scratch
     }
 
-    /// Splits one worker's budget among the active layouts.
+    /// Distributes one worker's budget across active dictionary layouts using
+    /// each lane's individual scratch and leaf requirement.
     pub(super) fn from_sizes(sizes: [usize; 4], bytes: usize) -> Self {
-        let budget = bytes / sizes.iter().filter(|&&n| n > 0).count().max(1);
+        let lane_reqs = super::schedule::dict_pair_lane_requirements(sizes);
+        let min_floors =
+            super::schedule::dict_pair_lane_requirements(sizes.map(|n| usize::from(n > 0)));
+        let budgets = super::schedule::allocate_lane_budgets(lane_reqs, min_floors, bytes);
         Self {
-            i32s: PairScratch::new(sizes[0], budget),
-            i64s: PairScratch::new(sizes[1], budget),
-            u64s: PairScratch::new(sizes[2], budget),
-            bytes: PairScratch::new(sizes[3], budget),
+            i32s: PairScratch::new(sizes[0], budgets[0]),
+            i64s: PairScratch::new(sizes[1], budgets[1]),
+            u64s: PairScratch::new(sizes[2], budgets[2]),
+            bytes: PairScratch::new(sizes[3], budgets[3]),
+            pending_telemetry: super::metrics::OwnerFoldTelemetry::default(),
         }
     }
 }

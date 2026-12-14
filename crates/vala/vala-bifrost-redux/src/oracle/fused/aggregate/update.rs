@@ -742,6 +742,186 @@ impl ArrowFallbackCtx<'_> {
     }
 }
 
+/// Dispatches signed integer, date, and timestamp Arrow fallback arrays into
+/// `update_signed_arrow`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `ctx.cancel` fires or downcasting
+/// fails.
+fn update_signed_arrow_dispatch(
+    state: &mut ScalarAggState,
+    array: &ArrayRef,
+    ctx: ArrowFallbackCtx<'_>,
+) -> DataFusionResult<()> {
+    match array.data_type() {
+        DataType::Int8 => update_signed_arrow(
+            state,
+            downcast_arrow::<Int8Array>(array)?.values(),
+            ctx,
+            i64::from,
+        ),
+        DataType::Int16 => update_signed_arrow(
+            state,
+            downcast_arrow::<Int16Array>(array)?.values(),
+            ctx,
+            i64::from,
+        ),
+        DataType::Int32 => update_signed_arrow(
+            state,
+            downcast_arrow::<Int32Array>(array)?.values(),
+            ctx,
+            i64::from,
+        ),
+        DataType::Int64 => update_signed_arrow(
+            state,
+            downcast_arrow::<Int64Array>(array)?.values(),
+            ctx,
+            |v| v,
+        ),
+        DataType::Date32 => update_signed_arrow(
+            state,
+            downcast_arrow::<Date32Array>(array)?.values(),
+            ctx,
+            i64::from,
+        ),
+        DataType::Date64 => update_signed_arrow(
+            state,
+            downcast_arrow::<Date64Array>(array)?.values(),
+            ctx,
+            |v| v,
+        ),
+        DataType::Timestamp(TimeUnit::Second, _) => update_signed_arrow(
+            state,
+            downcast_arrow::<TimestampSecondArray>(array)?.values(),
+            ctx,
+            |v| v,
+        ),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => update_signed_arrow(
+            state,
+            downcast_arrow::<TimestampMillisecondArray>(array)?.values(),
+            ctx,
+            |v| v,
+        ),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => update_signed_arrow(
+            state,
+            downcast_arrow::<TimestampMicrosecondArray>(array)?.values(),
+            ctx,
+            |v| v,
+        ),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => update_signed_arrow(
+            state,
+            downcast_arrow::<TimestampNanosecondArray>(array)?.values(),
+            ctx,
+            |v| v,
+        ),
+        other => Err(DataFusionError::Execution(format!(
+            "unexpected signed Arrow array type in fused scalar fallback: {other:?}"
+        ))),
+    }
+}
+
+/// Dispatches unsigned integer and floating-point Arrow fallback arrays into
+/// `update_unsigned_arrow` / `update_float_arrow`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `ctx.cancel` fires or downcasting
+/// fails.
+fn update_unsigned_or_float_arrow_dispatch(
+    state: &mut ScalarAggState,
+    array: &ArrayRef,
+    ctx: ArrowFallbackCtx<'_>,
+) -> DataFusionResult<()> {
+    match array.data_type() {
+        DataType::UInt8 => update_unsigned_arrow(
+            state,
+            downcast_arrow::<UInt8Array>(array)?.values(),
+            ctx,
+            u64::from,
+        ),
+        DataType::UInt16 => update_unsigned_arrow(
+            state,
+            downcast_arrow::<UInt16Array>(array)?.values(),
+            ctx,
+            u64::from,
+        ),
+        DataType::UInt32 => update_unsigned_arrow(
+            state,
+            downcast_arrow::<UInt32Array>(array)?.values(),
+            ctx,
+            u64::from,
+        ),
+        DataType::UInt64 => update_unsigned_arrow(
+            state,
+            downcast_arrow::<UInt64Array>(array)?.values(),
+            ctx,
+            |v| v,
+        ),
+        DataType::Float32 => update_float_arrow(
+            state,
+            downcast_arrow::<Float32Array>(array)?.values(),
+            ctx,
+            f64::from,
+        ),
+        DataType::Float64 => update_float_arrow(
+            state,
+            downcast_arrow::<Float64Array>(array)?.values(),
+            ctx,
+            |v| v,
+        ),
+        other => Err(DataFusionError::Execution(format!(
+            "unexpected unsigned/float Arrow array type in fused scalar fallback: {other:?}"
+        ))),
+    }
+}
+
+/// Dispatches variable-width UTF-8 and binary Arrow fallback arrays into
+/// `update_bytes_arrow`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `ctx.cancel` fires or downcasting
+/// fails, or propagates any [`DataFusionError::ResourcesExhausted`] returned by
+/// `admit_growth`.
+fn update_bytes_arrow_dispatch(
+    state: &mut ScalarAggState,
+    array: &ArrayRef,
+    ctx: ArrowFallbackCtx<'_>,
+    admit_growth: &mut impl FnMut(usize) -> DataFusionResult<()>,
+) -> DataFusionResult<()> {
+    let len = array.len();
+    match array.data_type() {
+        DataType::Utf8 => {
+            let arr = downcast_arrow::<StringArray>(array)?;
+            update_bytes_arrow(state, len, ctx, |i| arr.value(i).as_bytes(), admit_growth)
+        }
+        DataType::Utf8View => {
+            let arr = downcast_arrow::<StringViewArray>(array)?;
+            update_bytes_arrow(state, len, ctx, |i| arr.value(i).as_bytes(), admit_growth)
+        }
+        DataType::LargeUtf8 => {
+            let arr = downcast_arrow::<LargeStringArray>(array)?;
+            update_bytes_arrow(state, len, ctx, |i| arr.value(i).as_bytes(), admit_growth)
+        }
+        DataType::Binary => {
+            let arr = downcast_arrow::<BinaryArray>(array)?;
+            update_bytes_arrow(state, len, ctx, |i| arr.value(i), admit_growth)
+        }
+        DataType::BinaryView => {
+            let arr = downcast_arrow::<BinaryViewArray>(array)?;
+            update_bytes_arrow(state, len, ctx, |i| arr.value(i), admit_growth)
+        }
+        DataType::LargeBinary => {
+            let arr = downcast_arrow::<LargeBinaryArray>(array)?;
+            update_bytes_arrow(state, len, ctx, |i| arr.value(i), admit_growth)
+        }
+        other => Err(DataFusionError::Execution(format!(
+            "unexpected byte Arrow array type in fused scalar fallback: {other:?}"
+        ))),
+    }
+}
+
 /// Generic fallback update for any decoded Arrow [`ArrayRef`], conjoining an
 /// optional `ancestor` validity [`Mask`] so ancestor struct nulls are never
 /// dropped.
@@ -786,111 +966,26 @@ pub(crate) fn update_from_arrow_array(
             continue;
         }
         match array.data_type() {
-            DataType::Int8 => {
-                let arr = downcast_arrow::<Int8Array>(array)?;
-                update_signed_arrow(state, arr.values(), ctx, i64::from)?;
-            }
-            DataType::Int16 => {
-                let arr = downcast_arrow::<Int16Array>(array)?;
-                update_signed_arrow(state, arr.values(), ctx, i64::from)?;
-            }
-            DataType::Int32 => {
-                let arr = downcast_arrow::<Int32Array>(array)?;
-                update_signed_arrow(state, arr.values(), ctx, i64::from)?;
-            }
-            DataType::Int64 => {
-                let arr = downcast_arrow::<Int64Array>(array)?;
-                update_signed_arrow(state, arr.values(), ctx, |v| v)?;
-            }
-            DataType::Date32 => {
-                let arr = downcast_arrow::<Date32Array>(array)?;
-                update_signed_arrow(state, arr.values(), ctx, i64::from)?;
-            }
-            DataType::Date64 => {
-                let arr = downcast_arrow::<Date64Array>(array)?;
-                update_signed_arrow(state, arr.values(), ctx, |v| v)?;
-            }
-            DataType::Timestamp(TimeUnit::Second, _) => {
-                let arr = downcast_arrow::<TimestampSecondArray>(array)?;
-                update_signed_arrow(state, arr.values(), ctx, |v| v)?;
-            }
-            DataType::Timestamp(TimeUnit::Millisecond, _) => {
-                let arr = downcast_arrow::<TimestampMillisecondArray>(array)?;
-                update_signed_arrow(state, arr.values(), ctx, |v| v)?;
-            }
-            DataType::Timestamp(TimeUnit::Microsecond, _) => {
-                let arr = downcast_arrow::<TimestampMicrosecondArray>(array)?;
-                update_signed_arrow(state, arr.values(), ctx, |v| v)?;
-            }
-            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-                let arr = downcast_arrow::<TimestampNanosecondArray>(array)?;
-                update_signed_arrow(state, arr.values(), ctx, |v| v)?;
-            }
-            DataType::UInt8 => {
-                let arr = downcast_arrow::<UInt8Array>(array)?;
-                update_unsigned_arrow(state, arr.values(), ctx, u64::from)?;
-            }
-            DataType::UInt16 => {
-                let arr = downcast_arrow::<UInt16Array>(array)?;
-                update_unsigned_arrow(state, arr.values(), ctx, u64::from)?;
-            }
-            DataType::UInt32 => {
-                let arr = downcast_arrow::<UInt32Array>(array)?;
-                update_unsigned_arrow(state, arr.values(), ctx, u64::from)?;
-            }
-            DataType::UInt64 => {
-                let arr = downcast_arrow::<UInt64Array>(array)?;
-                update_unsigned_arrow(state, arr.values(), ctx, |v| v)?;
-            }
-            DataType::Float32 => {
-                let arr = downcast_arrow::<Float32Array>(array)?;
-                update_float_arrow(state, arr.values(), ctx, f64::from)?;
-            }
-            DataType::Float64 => {
-                let arr = downcast_arrow::<Float64Array>(array)?;
-                update_float_arrow(state, arr.values(), ctx, |v| v)?;
-            }
-            DataType::Utf8 => {
-                let arr = downcast_arrow::<StringArray>(array)?;
-                update_bytes_arrow(
-                    state,
-                    len,
-                    ctx,
-                    |i| arr.value(i).as_bytes(),
-                    &mut admit_growth,
-                )?;
-            }
-            DataType::Utf8View => {
-                let arr = downcast_arrow::<StringViewArray>(array)?;
-                update_bytes_arrow(
-                    state,
-                    len,
-                    ctx,
-                    |i| arr.value(i).as_bytes(),
-                    &mut admit_growth,
-                )?;
-            }
-            DataType::LargeUtf8 => {
-                let arr = downcast_arrow::<LargeStringArray>(array)?;
-                update_bytes_arrow(
-                    state,
-                    len,
-                    ctx,
-                    |i| arr.value(i).as_bytes(),
-                    &mut admit_growth,
-                )?;
-            }
-            DataType::Binary => {
-                let arr = downcast_arrow::<BinaryArray>(array)?;
-                update_bytes_arrow(state, len, ctx, |i| arr.value(i), &mut admit_growth)?;
-            }
-            DataType::BinaryView => {
-                let arr = downcast_arrow::<BinaryViewArray>(array)?;
-                update_bytes_arrow(state, len, ctx, |i| arr.value(i), &mut admit_growth)?;
-            }
-            DataType::LargeBinary => {
-                let arr = downcast_arrow::<LargeBinaryArray>(array)?;
-                update_bytes_arrow(state, len, ctx, |i| arr.value(i), &mut admit_growth)?;
+            DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Timestamp(_, _) => update_signed_arrow_dispatch(state, array, ctx)?,
+            DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64 => update_unsigned_or_float_arrow_dispatch(state, array, ctx)?,
+            DataType::Utf8
+            | DataType::Utf8View
+            | DataType::LargeUtf8
+            | DataType::Binary
+            | DataType::BinaryView
+            | DataType::LargeBinary => {
+                update_bytes_arrow_dispatch(state, array, ctx, &mut admit_growth)?;
             }
             other => {
                 return Err(DataFusionError::Execution(format!(
@@ -1418,42 +1513,49 @@ mod tests {
     ///
     /// Panics if any reduced sum or count disagrees with Arrow's reference
     /// reduction.
-    #[test]
-    fn prepared_avg_four_lane_unroll_matches_arrow_reference_reduction() {
-        // 1. Cancellation-sensitive magnitude test: [2^54, 1, -2^54, 1] -> Arrow produces 2.0.
-        let big = 1_i64 << 54;
-        let cancel_i64 = [big, 1, -big, 1];
-        let arrow_cancel = arrow::compute::sum(&Float64Array::from(
-            cancel_i64.iter().map(|&v| v as f64).collect::<Vec<_>>(),
-        ))
-        .expect("arrow sum");
-        assert_eq!(arrow_cancel.to_bits(), 2.0_f64.to_bits());
+    /// Asserts `(Avg, SumF64)` states match `expected_sum` bit-for-bit with
+    /// `expected_count`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either state disagrees with `expected_sum` or `expected_count`.
+    fn assert_avg_and_sum_bits(
+        states: &[ScalarAggState; 2],
+        expected_sum: f64,
+        expected_count: u64,
+        label: &str,
+    ) {
+        assert!(
+            matches!(states[0], ScalarAggState::Avg { sum, count } if count == expected_count && sum.to_bits() == expected_sum.to_bits()),
+            "{label} AVG mismatch: {:?} vs ({expected_sum}, {expected_count})",
+            states[0]
+        );
+        assert!(
+            matches!(states[1], ScalarAggState::SumF64 { sum, has_value } if has_value == (expected_count > 0) && sum.to_bits() == expected_sum.to_bits()),
+            "{label} SumF64 mismatch: {:?} vs ({expected_sum}, {})",
+            states[1],
+            expected_count > 0
+        );
+    }
 
-        let mut cancel_states = [
+    /// Creates a fresh `[Avg, SumF64]` state pair initialized to zero/empty.
+    fn fresh_avg_sum_pair() -> [ScalarAggState; 2] {
+        [
             ScalarAggState::Avg { sum: 0.0, count: 0 },
             ScalarAggState::SumF64 {
                 sum: 0.0,
                 has_value: false,
             },
-        ];
-        update_tile_signed(
-            &mut cancel_states,
-            &[0, 1],
-            PrimitiveTile {
-                values: &cancel_i64,
-                validity: TileValidity::AllValid,
-            },
-        );
-        assert!(matches!(
-            cancel_states[0],
-            ScalarAggState::Avg { sum, count: 4 } if sum.to_bits() == arrow_cancel.to_bits()
-        ));
-        assert!(matches!(
-            cancel_states[1],
-            ScalarAggState::SumF64 { sum, has_value: true } if sum.to_bits() == arrow_cancel.to_bits()
-        ));
+        ]
+    }
 
-        // 2. Remainder tails and full tile lengths (0..=1024), signed and unsigned.
+    /// Checks signed/unsigned remainder tails and full tile lengths against
+    /// Arrow's reference float reduction.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any length disagrees with `arrow::compute::sum`.
+    fn assert_prepared_avg_lengths_parity(big: i64) {
         for len in [0_usize, 1, 2, 3, 4, 5, 7, 8, 15, 1023, 1024] {
             let signed_vals: Vec<i64> = (0..len)
                 .map(|i| match i % 4 {
@@ -1463,16 +1565,11 @@ mod tests {
                     _ => -i64::try_from(i).expect("index fits i64") + 3,
                 })
                 .collect();
-            let arrow_signed = arrow::compute::sum(&Float64Array::from(
+            let expected_s = arrow::compute::sum(&Float64Array::from(
                 signed_vals.iter().map(|&v| v as f64).collect::<Vec<_>>(),
-            ));
-            let mut s_states = [
-                ScalarAggState::Avg { sum: 0.0, count: 0 },
-                ScalarAggState::SumF64 {
-                    sum: 0.0,
-                    has_value: false,
-                },
-            ];
+            ))
+            .unwrap_or(0.0);
+            let mut s_states = fresh_avg_sum_pair();
             update_tile_signed(
                 &mut s_states,
                 &[0, 1],
@@ -1481,29 +1578,19 @@ mod tests {
                     validity: TileValidity::AllValid,
                 },
             );
-            let expected_s = arrow_signed.unwrap_or(0.0);
-            assert!(
-                matches!(s_states[0], ScalarAggState::Avg { sum, count } if count == len as u64 && sum.to_bits() == expected_s.to_bits()),
-                "signed AVG mismatch for len={len}: {:?} vs {expected_s}",
-                s_states[0]
-            );
-            assert!(
-                matches!(s_states[1], ScalarAggState::SumF64 { sum, has_value } if has_value == (len > 0) && sum.to_bits() == expected_s.to_bits()),
-                "signed SumF64 mismatch for len={len}: {:?} vs {expected_s}",
-                s_states[1]
+            assert_avg_and_sum_bits(
+                &s_states,
+                expected_s,
+                len as u64,
+                &format!("signed len={len}"),
             );
 
             let unsigned_vals: Vec<u64> = (0..len).map(|i| (i as u64) * 13 + 5).collect();
-            let arrow_unsigned = arrow::compute::sum(&Float64Array::from(
+            let expected_u = arrow::compute::sum(&Float64Array::from(
                 unsigned_vals.iter().map(|&v| v as f64).collect::<Vec<_>>(),
-            ));
-            let mut u_states = [
-                ScalarAggState::Avg { sum: 0.0, count: 0 },
-                ScalarAggState::SumF64 {
-                    sum: 0.0,
-                    has_value: false,
-                },
-            ];
+            ))
+            .unwrap_or(0.0);
+            let mut u_states = fresh_avg_sum_pair();
             update_tile_unsigned(
                 &mut u_states,
                 &[0, 1],
@@ -1512,20 +1599,95 @@ mod tests {
                     validity: TileValidity::AllValid,
                 },
             );
-            let expected_u = arrow_unsigned.unwrap_or(0.0);
-            assert!(
-                matches!(u_states[0], ScalarAggState::Avg { sum, count } if count == len as u64 && sum.to_bits() == expected_u.to_bits()),
-                "unsigned AVG mismatch for len={len}: {:?} vs {expected_u}",
-                u_states[0]
-            );
-            assert!(
-                matches!(u_states[1], ScalarAggState::SumF64 { sum, has_value } if has_value == (len > 0) && sum.to_bits() == expected_u.to_bits()),
-                "unsigned SumF64 mismatch for len={len}: {:?} vs {expected_u}",
-                u_states[1]
+            assert_avg_and_sum_bits(
+                &u_states,
+                expected_u,
+                len as u64,
+                &format!("unsigned len={len}"),
             );
         }
+    }
 
-        // 3. Successive tiles + Arrow fallback NaN / +/-inf / nulls parity.
+    /// Checks nullable cancellation-sensitive parity and masked-NaN safety for
+    /// both prepared masked tiles and Arrow fallback.
+    ///
+    /// # Panics
+    ///
+    /// Panics if nullable sums disagree with `arrow::compute::sum` or masked
+    /// `NaN` poisons the sum.
+    fn assert_nullable_avg_and_masked_nan_parity(big: i64) {
+        let nullable_f64 = Float64Array::from(vec![
+            Some(big as f64),
+            Some(1.0),
+            Some(-big as f64),
+            Some(1.0),
+            None,
+        ]);
+        let arrow_nullable = arrow::compute::sum(&nullable_f64).expect("arrow nullable sum");
+        assert_eq!(arrow_nullable.to_bits(), 2.0_f64.to_bits());
+
+        let mut masked_tile_states = fresh_avg_sum_pair();
+        update_tile_signed(
+            &mut masked_tile_states,
+            &[0, 1],
+            PrimitiveTile {
+                values: &[big, 1, -big, 1, 999],
+                validity: TileValidity::Mask(&[true, true, true, true, false]),
+            },
+        );
+        assert_avg_and_sum_bits(&masked_tile_states, arrow_nullable, 4, "masked tile");
+
+        let nullable_f64_ref: ArrayRef = Arc::new(nullable_f64);
+        let mut fallback_null_states = fresh_avg_sum_pair();
+        update_from_arrow_array(
+            &mut fallback_null_states,
+            &[0, 1],
+            &nullable_f64_ref,
+            None,
+            None,
+            |_| Ok(()),
+        )
+        .expect("nullable float fallback");
+        assert_avg_and_sum_bits(&fallback_null_states, arrow_nullable, 4, "fallback null");
+
+        let nan_in_null: ArrayRef = Arc::new(Float64Array::from(vec![1.0, f64::NAN, 3.0, 5.0]));
+        let mask_out_nan = Mask::from_iter([true, false, true, true]);
+        let mut safe_states = fresh_avg_sum_pair();
+        update_from_arrow_array(
+            &mut safe_states,
+            &[0, 1],
+            &nan_in_null,
+            Some(&mask_out_nan),
+            None,
+            |_| Ok(()),
+        )
+        .expect("masked NaN fallback");
+        assert_avg_and_sum_bits(&safe_states, 9.0, 3, "masked NaN");
+    }
+
+    #[test]
+    fn prepared_avg_four_lane_unroll_matches_arrow_reference_reduction() {
+        let big = 1_i64 << 54;
+        let cancel_i64 = [big, 1, -big, 1];
+        let arrow_cancel = arrow::compute::sum(&Float64Array::from(
+            cancel_i64.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+        ))
+        .expect("arrow sum");
+        assert_eq!(arrow_cancel.to_bits(), 2.0_f64.to_bits());
+
+        let mut cancel_states = fresh_avg_sum_pair();
+        update_tile_signed(
+            &mut cancel_states,
+            &[0, 1],
+            PrimitiveTile {
+                values: &cancel_i64,
+                validity: TileValidity::AllValid,
+            },
+        );
+        assert_avg_and_sum_bits(&cancel_states, arrow_cancel, 4, "cancel");
+
+        assert_prepared_avg_lengths_parity(big);
+
         let mut multi_tile = [ScalarAggState::Avg { sum: 0.0, count: 0 }];
         update_tile_signed(
             &mut multi_tile,
@@ -1570,96 +1732,7 @@ mod tests {
             }
         }
 
-        // 4. Nullable cancellation-sensitive parity against arrow::compute::sum
-        //    on [Some(2^54), Some(1), Some(-2^54), Some(1), None] (Arrow produces 2.0 / AVG 0.5),
-        //    both prepared masked tile and Arrow fallback (Float64 & Int64), plus null NaN safety.
-        let nullable_f64 = Float64Array::from(vec![
-            Some(big as f64),
-            Some(1.0),
-            Some(-big as f64),
-            Some(1.0),
-            None,
-        ]);
-        let arrow_nullable = arrow::compute::sum(&nullable_f64).expect("arrow nullable sum");
-        assert_eq!(arrow_nullable.to_bits(), 2.0_f64.to_bits());
-
-        let mut masked_tile_states = [
-            ScalarAggState::Avg { sum: 0.0, count: 0 },
-            ScalarAggState::SumF64 {
-                sum: 0.0,
-                has_value: false,
-            },
-        ];
-        update_tile_signed(
-            &mut masked_tile_states,
-            &[0, 1],
-            PrimitiveTile {
-                values: &[big, 1, -big, 1, 999],
-                validity: TileValidity::Mask(&[true, true, true, true, false]),
-            },
-        );
-        assert!(matches!(
-            masked_tile_states[0],
-            ScalarAggState::Avg { sum, count: 4 } if sum.to_bits() == arrow_nullable.to_bits()
-        ));
-        assert!(matches!(
-            masked_tile_states[1],
-            ScalarAggState::SumF64 { sum, has_value: true } if sum.to_bits() == arrow_nullable.to_bits()
-        ));
-
-        let nullable_f64_ref: ArrayRef = Arc::new(nullable_f64);
-        let mut fallback_null_states = [
-            ScalarAggState::Avg { sum: 0.0, count: 0 },
-            ScalarAggState::SumF64 {
-                sum: 0.0,
-                has_value: false,
-            },
-        ];
-        update_from_arrow_array(
-            &mut fallback_null_states,
-            &[0, 1],
-            &nullable_f64_ref,
-            None,
-            None,
-            |_| Ok(()),
-        )
-        .expect("nullable float fallback");
-        assert!(matches!(
-            fallback_null_states[0],
-            ScalarAggState::Avg { sum, count: 4 } if sum.to_bits() == arrow_nullable.to_bits()
-        ));
-        assert!(matches!(
-            fallback_null_states[1],
-            ScalarAggState::SumF64 { sum, has_value: true } if sum.to_bits() == arrow_nullable.to_bits()
-        ));
-
-        // Nullable float with NaN masked out by ancestor validity must NOT poison the sum.
-        let nan_in_null: ArrayRef = Arc::new(Float64Array::from(vec![1.0, f64::NAN, 3.0, 5.0]));
-        let mask_out_nan = Mask::from_iter([true, false, true, true]);
-        let mut safe_states = [
-            ScalarAggState::Avg { sum: 0.0, count: 0 },
-            ScalarAggState::SumF64 {
-                sum: 0.0,
-                has_value: false,
-            },
-        ];
-        update_from_arrow_array(
-            &mut safe_states,
-            &[0, 1],
-            &nan_in_null,
-            Some(&mask_out_nan),
-            None,
-            |_| Ok(()),
-        )
-        .expect("masked NaN fallback");
-        assert!(matches!(
-            safe_states[0],
-            ScalarAggState::Avg { sum, count: 3 } if sum.to_bits() == 9.0_f64.to_bits()
-        ));
-        assert!(matches!(
-            safe_states[1],
-            ScalarAggState::SumF64 { sum, has_value: true } if sum.to_bits() == 9.0_f64.to_bits()
-        ));
+        assert_nullable_avg_and_masked_nan_parity(big);
     }
 
     /// Verifies that hoisted Arrow fallback updates preserve exact values and
@@ -1669,9 +1742,12 @@ mod tests {
     /// # Panics
     ///
     /// Panics if any aggregate state disagrees with expected values.
-    #[test]
-    fn hoisted_arrow_fallback_preserves_signed_unsigned_float_and_bytes_with_nulls() {
-        // Signed with array nulls + ancestor mask.
+    /// Verifies hoisted Arrow fallback for signed integers with ancestor mask.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any signed aggregate state disagrees with expected values.
+    fn assert_hoisted_fallback_signed() {
         let arr: ArrayRef = Arc::new(Int64Array::from(vec![
             Some(10),
             None,
@@ -1711,10 +1787,9 @@ mod tests {
                 has_value: true
             }
         ));
-        assert!(matches!(
-            states[1],
-            ScalarAggState::Avg { sum, count: 3 } if (sum - 12.0).abs() < 1e-12
-        ));
+        assert!(
+            matches!(states[1], ScalarAggState::Avg { sum, count: 3 } if (sum - 12.0).abs() < 1e-12)
+        );
         assert!(matches!(
             states[2],
             ScalarAggState::MinI64 {
@@ -1729,8 +1804,14 @@ mod tests {
                 has_value: true
             }
         ));
+    }
 
-        // Unsigned all-valid.
+    /// Verifies hoisted Arrow fallback for all-valid unsigned integers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any unsigned aggregate state disagrees with expected values.
+    fn assert_hoisted_fallback_unsigned() {
         let uarr: ArrayRef = Arc::new(UInt32Array::from(vec![3_u32, 7, 2, 9, 4]));
         let mut ustates = [
             ScalarAggState::SumU64 {
@@ -1756,10 +1837,9 @@ mod tests {
                 has_value: true
             }
         ));
-        assert!(matches!(
-            ustates[1],
-            ScalarAggState::Avg { sum, count: 5 } if (sum - 25.0).abs() < 1e-12
-        ));
+        assert!(
+            matches!(ustates[1], ScalarAggState::Avg { sum, count: 5 } if (sum - 25.0).abs() < 1e-12)
+        );
         assert!(matches!(
             ustates[2],
             ScalarAggState::MinU64 {
@@ -1774,8 +1854,13 @@ mod tests {
                 has_value: true
             }
         ));
+    }
 
-        // Float all-valid.
+    #[test]
+    fn hoisted_arrow_fallback_preserves_signed_unsigned_float_and_bytes_with_nulls() {
+        assert_hoisted_fallback_signed();
+        assert_hoisted_fallback_unsigned();
+
         let farr: ArrayRef = Arc::new(Float64Array::from(vec![1.5, -2.5, 4.0, 3.0, 0.5]));
         let mut fstates = [
             ScalarAggState::Avg { sum: 0.0, count: 0 },
@@ -1790,20 +1875,16 @@ mod tests {
         ];
         update_from_arrow_array(&mut fstates, &[0, 1, 2], &farr, None, None, |_| Ok(()))
             .expect("float arrow update");
-        assert!(matches!(
-            fstates[0],
-            ScalarAggState::Avg { sum, count: 5 } if (sum - 6.5).abs() < 1e-12
-        ));
-        assert!(matches!(
-            fstates[1],
-            ScalarAggState::MinF64 { value, has_value: true } if (value - (-2.5)).abs() < 1e-12
-        ));
-        assert!(matches!(
-            fstates[2],
-            ScalarAggState::MaxF64 { value, has_value: true } if (value - 4.0).abs() < 1e-12
-        ));
+        assert!(
+            matches!(fstates[0], ScalarAggState::Avg { sum, count: 5 } if (sum - 6.5).abs() < 1e-12)
+        );
+        assert!(
+            matches!(fstates[1], ScalarAggState::MinF64 { value, has_value: true } if (value - (-2.5)).abs() < 1e-12)
+        );
+        assert!(
+            matches!(fstates[2], ScalarAggState::MaxF64 { value, has_value: true } if (value - 4.0).abs() < 1e-12)
+        );
 
-        // Bytes with nulls.
         let sarr: ArrayRef = Arc::new(StringArray::from(vec![
             Some("delta"),
             None,
@@ -1956,6 +2037,252 @@ mod tests {
     /// # Panics
     ///
     /// Panics if any aggregate state disagrees with the naive scalar reference.
+    /// Checks signed `update_tile_signed` against a naive scalar reference for
+    /// one `(values, mask)` pair.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any signed aggregate state disagrees with the scalar reference.
+    fn assert_signed_mixed_validity_parity(signed_vals: &[i64], mask: &[bool], pat_name: &str) {
+        let len = signed_vals.len();
+        let (mut ref_cnt, mut ref_sum_i64, mut ref_has) = (0_i64, 0_i64, false);
+        let (mut ref_min_i64, mut ref_max_i64) = (i64::MAX, i64::MIN);
+        let mut ref_f64_vals = Vec::with_capacity(len);
+        for (i, &v) in signed_vals.iter().enumerate() {
+            if mask[i] {
+                ref_cnt += 1;
+                ref_sum_i64 = ref_sum_i64.wrapping_add(v);
+                ref_min_i64 = if ref_has { ref_min_i64.min(v) } else { v };
+                ref_max_i64 = if ref_has { ref_max_i64.max(v) } else { v };
+                ref_has = true;
+                ref_f64_vals.push(Some(v as f64));
+            } else {
+                ref_f64_vals.push(None);
+            }
+        }
+        let ref_f64_sum = arrow::compute::sum(&Float64Array::from(ref_f64_vals)).unwrap_or(0.0);
+        let mut s = [
+            ScalarAggState::Count(0),
+            ScalarAggState::SumI64 {
+                sum: 0,
+                has_value: false,
+            },
+            ScalarAggState::SumF64 {
+                sum: 0.0,
+                has_value: false,
+            },
+            ScalarAggState::Avg { sum: 0.0, count: 0 },
+            ScalarAggState::MinI64 {
+                value: i64::MAX,
+                has_value: false,
+            },
+            ScalarAggState::MaxI64 {
+                value: i64::MIN,
+                has_value: false,
+            },
+        ];
+        update_tile_signed(
+            &mut s,
+            &[0, 1, 2, 3, 4, 5],
+            PrimitiveTile {
+                values: signed_vals,
+                validity: TileValidity::Mask(mask),
+            },
+        );
+        let ref_u64 = u64::try_from(ref_cnt).expect("non-neg");
+        assert!(
+            matches!(s[0], ScalarAggState::Count(c) if c == ref_cnt),
+            "signed Count len={len} {pat_name}"
+        );
+        assert!(
+            matches!(s[1], ScalarAggState::SumI64 { sum, has_value } if sum == ref_sum_i64 && has_value == ref_has),
+            "signed SumI64 len={len} {pat_name}"
+        );
+        assert!(
+            matches!(s[2], ScalarAggState::SumF64 { sum, has_value } if has_value == ref_has && (sum - ref_f64_sum).abs() <= 1e-6),
+            "signed SumF64 len={len} {pat_name}"
+        );
+        assert!(
+            matches!(s[3], ScalarAggState::Avg { sum, count } if count == ref_u64 && (sum - ref_f64_sum).abs() <= 1e-6),
+            "signed Avg len={len} {pat_name}"
+        );
+        assert!(
+            matches!(s[4], ScalarAggState::MinI64 { value, has_value } if has_value == ref_has && (!ref_has || value == ref_min_i64)),
+            "signed MinI64 len={len} {pat_name}"
+        );
+        assert!(
+            matches!(s[5], ScalarAggState::MaxI64 { value, has_value } if has_value == ref_has && (!ref_has || value == ref_max_i64)),
+            "signed MaxI64 len={len} {pat_name}"
+        );
+    }
+
+    /// Checks unsigned `update_tile_unsigned` against a naive scalar reference
+    /// for one `(values, mask)` pair.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any unsigned aggregate state disagrees with the scalar reference.
+    fn assert_unsigned_mixed_validity_parity(unsigned_vals: &[u64], mask: &[bool], pat_name: &str) {
+        let len = unsigned_vals.len();
+        let (mut ref_cnt, mut u_sum, mut u_has) = (0_i64, 0_u64, false);
+        let (mut u_min, mut u_max, mut u_f64) = (u64::MAX, 0_u64, 0.0_f64);
+        for (i, &v) in unsigned_vals.iter().enumerate() {
+            if mask[i] {
+                ref_cnt += 1;
+                u_sum = u_sum.wrapping_add(v);
+                u_min = if u_has { u_min.min(v) } else { v };
+                u_max = if u_has { u_max.max(v) } else { v };
+                u_has = true;
+                u_f64 += v as f64;
+            }
+        }
+        let mut u = [
+            ScalarAggState::Count(0),
+            ScalarAggState::SumU64 {
+                sum: 0,
+                has_value: false,
+            },
+            ScalarAggState::SumF64 {
+                sum: 0.0,
+                has_value: false,
+            },
+            ScalarAggState::Avg { sum: 0.0, count: 0 },
+            ScalarAggState::MinU64 {
+                value: u64::MAX,
+                has_value: false,
+            },
+            ScalarAggState::MaxU64 {
+                value: 0,
+                has_value: false,
+            },
+        ];
+        update_tile_unsigned(
+            &mut u,
+            &[0, 1, 2, 3, 4, 5],
+            PrimitiveTile {
+                values: unsigned_vals,
+                validity: TileValidity::Mask(mask),
+            },
+        );
+        let ref_u64 = u64::try_from(ref_cnt).expect("non-neg");
+        assert!(
+            matches!(u[0], ScalarAggState::Count(c) if c == ref_cnt),
+            "unsigned Count len={len} {pat_name}"
+        );
+        assert!(
+            matches!(u[1], ScalarAggState::SumU64 { sum, has_value } if sum == u_sum && has_value == u_has),
+            "unsigned SumU64 len={len} {pat_name}"
+        );
+        assert!(
+            matches!(u[2], ScalarAggState::SumF64 { sum, has_value } if has_value == u_has && (sum - u_f64).abs() <= 1e-6),
+            "unsigned SumF64 len={len} {pat_name}"
+        );
+        assert!(
+            matches!(u[3], ScalarAggState::Avg { sum, count } if count == ref_u64 && (sum - u_f64).abs() <= 1e-6),
+            "unsigned Avg len={len} {pat_name}"
+        );
+        assert!(
+            matches!(u[4], ScalarAggState::MinU64 { value, has_value } if has_value == u_has && (!u_has || value == u_min)),
+            "unsigned MinU64 len={len} {pat_name}"
+        );
+        assert!(
+            matches!(u[5], ScalarAggState::MaxU64 { value, has_value } if has_value == u_has && (!u_has || value == u_max)),
+            "unsigned MaxU64 len={len} {pat_name}"
+        );
+    }
+
+    /// Checks bit-exact 4-lane FP rounding/cancellation parity on mixed-validity
+    /// tiles and Arrow fallback word-conjunction `count_valid_rows`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any bit-exact sum/avg or word-conjunction count disagrees.
+    fn assert_mixed_validity_fp_and_word_conjunction_parity() {
+        let big = 1_i64 << 54;
+        for len in [63_usize, 64, 65, 1024] {
+            let vals: Vec<i64> = (0..len)
+                .map(|i| match i % 4 {
+                    0 => big + i64::try_from(i % 7).expect("fits"),
+                    1 => i64::try_from(i * 3 + 1).expect("fits"),
+                    2 => -big,
+                    _ => -i64::try_from(i % 5).expect("fits") + 2,
+                })
+                .collect();
+            let mask: Vec<bool> = (0..len).map(|i| !i.is_multiple_of(11)).collect();
+            let (exp_sum, exp_cnt) =
+                sum_f64_unrolled_masked_checked(&vals, None, |i| mask[i], |v| v as f64)
+                    .expect("4-lane reference");
+            let mut fp = fresh_avg_sum_pair();
+            update_tile_signed(
+                &mut fp,
+                &[0, 1],
+                PrimitiveTile {
+                    values: &vals,
+                    validity: TileValidity::Mask(&mask),
+                },
+            );
+            assert_avg_and_sum_bits(&fp, exp_sum, exp_cnt, &format!("fp len={len}"));
+
+            let paired_vals: Vec<i64> = (0..len)
+                .map(|i| {
+                    let sign = if (i / 4).is_multiple_of(2) { 1 } else { -1 };
+                    match i % 4 {
+                        0 => sign * big,
+                        1 => i64::try_from(i * 3 + 1).expect("fits"),
+                        2 => -sign * big,
+                        _ => -i64::try_from(i % 5).expect("fits") + 2,
+                    }
+                })
+                .collect();
+            let paired_mask: Vec<bool> = (0..len).map(|i| !(i / 4).is_multiple_of(5)).collect();
+            let arrow_sum = arrow::compute::sum(&Float64Array::from(
+                paired_vals
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| paired_mask[i].then_some(v as f64))
+                    .collect::<Vec<_>>(),
+            ))
+            .expect("non-empty arrow sum");
+            let arrow_cnt = paired_mask.iter().filter(|&&b| b).count() as u64;
+            let mut arrow_states = [ScalarAggState::Avg { sum: 0.0, count: 0 }];
+            update_tile_signed(
+                &mut arrow_states,
+                &[0],
+                PrimitiveTile {
+                    values: &paired_vals,
+                    validity: TileValidity::Mask(&paired_mask),
+                },
+            );
+            assert!(
+                matches!(
+                    arrow_states[0],
+                    ScalarAggState::Avg { sum, count }
+                        if count == arrow_cnt
+                            && sum.to_bits() == arrow_sum.to_bits()
+                            && (sum / (count as f64)).to_bits() == (arrow_sum / (arrow_cnt as f64)).to_bits()
+                ),
+                "bit-exact Arrow fractional Avg mismatch for len={len}"
+            );
+        }
+
+        for len in [0_usize, 1, 63, 64, 65, 1024, 4160] {
+            let arr_opts: Vec<Option<i64>> = (0..len)
+                .map(|i| (!i.is_multiple_of(5)).then_some(i64::try_from(i).expect("idx")))
+                .collect();
+            let anc = Mask::from_iter((0..len).map(|i| !i.is_multiple_of(7)));
+            let expected = (0..len)
+                .filter(|i| !i.is_multiple_of(5) && !i.is_multiple_of(7))
+                .count();
+            let arr: ArrayRef = Arc::new(Int64Array::from(arr_opts));
+            let mut st = [ScalarAggState::Count(0)];
+            update_from_arrow_array(&mut st, &[0], &arr, Some(&anc), None, |_| Ok(()))
+                .expect("arrow count_valid_rows word conjunction");
+            assert!(
+                matches!(st[0], ScalarAggState::Count(c) if c == i64::try_from(expected).expect("fits"))
+            );
+        }
+    }
+
     #[test]
     fn mixed_validity_word_popcount_and_ctz_parity_across_boundary_lengths_and_densities() {
         type MaskPattern = (&'static str, fn(usize, usize) -> bool);
@@ -1982,285 +2309,13 @@ mod tests {
                 })
                 .collect();
             let unsigned_vals: Vec<u64> = (0..len).map(|i| (i as u64) * 29 + 11).collect();
-
             for &(pat_name, pred) in patterns {
                 let mask: Vec<bool> = (0..len).map(|i| pred(i, len)).collect();
-
-                // Naive signed reference.
-                let mut ref_cnt = 0_i64;
-                let mut ref_sum_i64 = 0_i64;
-                let mut ref_has = false;
-                let mut ref_min_i64 = i64::MAX;
-                let mut ref_max_i64 = i64::MIN;
-                let mut ref_f64_vals = Vec::new();
-                for (i, &v) in signed_vals.iter().enumerate() {
-                    if mask[i] {
-                        ref_cnt += 1;
-                        ref_sum_i64 = ref_sum_i64.wrapping_add(v);
-                        ref_min_i64 = if ref_has { ref_min_i64.min(v) } else { v };
-                        ref_max_i64 = if ref_has { ref_max_i64.max(v) } else { v };
-                        ref_has = true;
-                        ref_f64_vals.push(Some(v as f64));
-                    } else {
-                        ref_f64_vals.push(None);
-                    }
-                }
-                let ref_f64_sum =
-                    arrow::compute::sum(&Float64Array::from(ref_f64_vals)).unwrap_or(0.0);
-
-                let mut s_states = [
-                    ScalarAggState::Count(0),
-                    ScalarAggState::SumI64 {
-                        sum: 0,
-                        has_value: false,
-                    },
-                    ScalarAggState::SumF64 {
-                        sum: 0.0,
-                        has_value: false,
-                    },
-                    ScalarAggState::Avg { sum: 0.0, count: 0 },
-                    ScalarAggState::MinI64 {
-                        value: i64::MAX,
-                        has_value: false,
-                    },
-                    ScalarAggState::MaxI64 {
-                        value: i64::MIN,
-                        has_value: false,
-                    },
-                ];
-                update_tile_signed(
-                    &mut s_states,
-                    &[0, 1, 2, 3, 4, 5],
-                    PrimitiveTile {
-                        values: &signed_vals,
-                        validity: TileValidity::Mask(&mask),
-                    },
-                );
-                assert!(
-                    matches!(s_states[0], ScalarAggState::Count(c) if c == ref_cnt),
-                    "signed Count mismatch len={len} pat={pat_name}: {:?} vs {ref_cnt}",
-                    s_states[0]
-                );
-                assert!(
-                    matches!(s_states[1], ScalarAggState::SumI64 { sum, has_value } if sum == ref_sum_i64 && has_value == ref_has),
-                    "signed SumI64 mismatch len={len} pat={pat_name}: {:?} vs ({ref_sum_i64}, {ref_has})",
-                    s_states[1]
-                );
-                assert!(
-                    matches!(s_states[2], ScalarAggState::SumF64 { sum, has_value } if has_value == ref_has && (sum - ref_f64_sum).abs() <= 1e-6),
-                    "signed SumF64 mismatch len={len} pat={pat_name}: {:?} vs ({ref_f64_sum}, {ref_has})",
-                    s_states[2]
-                );
-                assert!(
-                    matches!(s_states[3], ScalarAggState::Avg { sum, count } if count == u64::try_from(ref_cnt).expect("non-neg") && (sum - ref_f64_sum).abs() <= 1e-6),
-                    "signed Avg mismatch len={len} pat={pat_name}: {:?} vs ({ref_f64_sum}, {ref_cnt})",
-                    s_states[3]
-                );
-                assert!(
-                    matches!(s_states[4], ScalarAggState::MinI64 { value, has_value } if has_value == ref_has && (!ref_has || value == ref_min_i64)),
-                    "signed MinI64 mismatch len={len} pat={pat_name}: {:?} vs ({ref_min_i64}, {ref_has})",
-                    s_states[4]
-                );
-                assert!(
-                    matches!(s_states[5], ScalarAggState::MaxI64 { value, has_value } if has_value == ref_has && (!ref_has || value == ref_max_i64)),
-                    "signed MaxI64 mismatch len={len} pat={pat_name}: {:?} vs ({ref_max_i64}, {ref_has})",
-                    s_states[5]
-                );
-
-                // Naive unsigned reference.
-                let mut u_sum = 0_u64;
-                let mut u_min = u64::MAX;
-                let mut u_max = 0_u64;
-                let mut u_has = false;
-                let mut u_f64 = 0.0_f64;
-                for (i, &v) in unsigned_vals.iter().enumerate() {
-                    if mask[i] {
-                        u_sum = u_sum.wrapping_add(v);
-                        u_min = if u_has { u_min.min(v) } else { v };
-                        u_max = if u_has { u_max.max(v) } else { v };
-                        u_has = true;
-                        u_f64 += v as f64;
-                    }
-                }
-                let mut u_states = [
-                    ScalarAggState::Count(0),
-                    ScalarAggState::SumU64 {
-                        sum: 0,
-                        has_value: false,
-                    },
-                    ScalarAggState::SumF64 {
-                        sum: 0.0,
-                        has_value: false,
-                    },
-                    ScalarAggState::Avg { sum: 0.0, count: 0 },
-                    ScalarAggState::MinU64 {
-                        value: u64::MAX,
-                        has_value: false,
-                    },
-                    ScalarAggState::MaxU64 {
-                        value: 0,
-                        has_value: false,
-                    },
-                ];
-                update_tile_unsigned(
-                    &mut u_states,
-                    &[0, 1, 2, 3, 4, 5],
-                    PrimitiveTile {
-                        values: &unsigned_vals,
-                        validity: TileValidity::Mask(&mask),
-                    },
-                );
-                assert!(
-                    matches!(u_states[0], ScalarAggState::Count(c) if c == ref_cnt),
-                    "unsigned Count mismatch len={len} pat={pat_name}"
-                );
-                assert!(
-                    matches!(u_states[1], ScalarAggState::SumU64 { sum, has_value } if sum == u_sum && has_value == u_has),
-                    "unsigned SumU64 mismatch len={len} pat={pat_name}"
-                );
-                assert!(
-                    matches!(u_states[2], ScalarAggState::SumF64 { sum, has_value } if has_value == u_has && (sum - u_f64).abs() <= 1e-6),
-                    "unsigned SumF64 mismatch len={len} pat={pat_name}"
-                );
-                assert!(
-                    matches!(u_states[3], ScalarAggState::Avg { sum, count } if count == u64::try_from(ref_cnt).expect("non-neg") && (sum - u_f64).abs() <= 1e-6),
-                    "unsigned Avg mismatch len={len} pat={pat_name}"
-                );
-                assert!(
-                    matches!(u_states[4], ScalarAggState::MinU64 { value, has_value } if has_value == u_has && (!u_has || value == u_min)),
-                    "unsigned MinU64 mismatch len={len} pat={pat_name}"
-                );
-                assert!(
-                    matches!(u_states[5], ScalarAggState::MaxU64 { value, has_value } if has_value == u_has && (!u_has || value == u_max)),
-                    "unsigned MaxU64 mismatch len={len} pat={pat_name}"
-                );
+                assert_signed_mixed_validity_parity(&signed_vals, &mask, pat_name);
+                assert_unsigned_mixed_validity_parity(&unsigned_vals, &mask, pat_name);
             }
         }
 
-        // Verify bit-exact 4-lane FP rounding/cancellation parity for mixed-validity
-        // `AVG` / `SumF64` with non-exact-mantissa magnitudes (> 2^53) and fractional
-        // averages across boundary lengths:
-        // (1) bit-exact match with 4-lane `sum_f64_unrolled_masked_checked` on arbitrary
-        //     null patterns (including non-4-aligned nulls with >2^53 magnitudes), and
-        // (2) bit-exact match with `arrow::compute::sum` on fractional-average and
-        //     cancellation-sensitive masked fixtures.
-        let big = 1_i64 << 54;
-        for len in [63_usize, 64, 65, 1024] {
-            let vals: Vec<i64> = (0..len)
-                .map(|i| match i % 4 {
-                    0 => big + i64::try_from(i % 7).expect("fits"),
-                    1 => i64::try_from(i * 3 + 1).expect("fits"),
-                    2 => -big,
-                    _ => -i64::try_from(i % 5).expect("fits") + 2,
-                })
-                .collect();
-            let mask: Vec<bool> = (0..len).map(|i| !i.is_multiple_of(11)).collect();
-            let (expected_sum, expected_cnt) =
-                sum_f64_unrolled_masked_checked(&vals, None, |i| mask[i], |v| v as f64)
-                    .expect("4-lane reference");
-            let expected_avg = expected_sum / (expected_cnt as f64);
-
-            let mut fp_states = [
-                ScalarAggState::SumF64 {
-                    sum: 0.0,
-                    has_value: false,
-                },
-                ScalarAggState::Avg { sum: 0.0, count: 0 },
-            ];
-            update_tile_signed(
-                &mut fp_states,
-                &[0, 1],
-                PrimitiveTile {
-                    values: &vals,
-                    validity: TileValidity::Mask(&mask),
-                },
-            );
-            assert!(
-                matches!(
-                    fp_states[0],
-                    ScalarAggState::SumF64 { sum, has_value: true }
-                        if sum.to_bits() == expected_sum.to_bits()
-                ),
-                "bit-exact mixed-validity SumF64 mismatch for len={len}: {:?} vs {expected_sum}",
-                fp_states[0]
-            );
-            assert!(
-                matches!(
-                    fp_states[1],
-                    ScalarAggState::Avg { sum, count }
-                        if count == expected_cnt
-                            && sum.to_bits() == expected_sum.to_bits()
-                            && (sum / (count as f64)).to_bits() == expected_avg.to_bits()
-                ),
-                "bit-exact mixed-validity Avg mismatch for len={len}: {:?} vs ({expected_sum}, {expected_cnt})",
-                fp_states[1]
-            );
-
-            // Fractional-average + cancellation-sensitive fixture with alternating
-            // +/-2^54 across 4-aligned valid runs (matches `arrow::compute::sum` bit-for-bit).
-            let paired_vals: Vec<i64> = (0..len)
-                .map(|i| {
-                    let sign = if (i / 4).is_multiple_of(2) { 1 } else { -1 };
-                    match i % 4 {
-                        0 => sign * big,
-                        1 => i64::try_from(i * 3 + 1).expect("fits"),
-                        2 => -sign * big,
-                        _ => -i64::try_from(i % 5).expect("fits") + 2,
-                    }
-                })
-                .collect();
-            let paired_mask: Vec<bool> = (0..len).map(|i| !(i / 4).is_multiple_of(5)).collect();
-            let arrow_f64 = Float64Array::from(
-                paired_vals
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &v)| paired_mask[i].then_some(v as f64))
-                    .collect::<Vec<_>>(),
-            );
-            let arrow_sum = arrow::compute::sum(&arrow_f64).expect("non-empty arrow sum");
-            let arrow_cnt = paired_mask.iter().filter(|&&b| b).count() as u64;
-            let arrow_avg = arrow_sum / (arrow_cnt as f64);
-            let mut arrow_states = [ScalarAggState::Avg { sum: 0.0, count: 0 }];
-            update_tile_signed(
-                &mut arrow_states,
-                &[0],
-                PrimitiveTile {
-                    values: &paired_vals,
-                    validity: TileValidity::Mask(&paired_mask),
-                },
-            );
-            assert!(
-                matches!(
-                    arrow_states[0],
-                    ScalarAggState::Avg { sum, count }
-                        if count == arrow_cnt
-                            && sum.to_bits() == arrow_sum.to_bits()
-                            && (sum / (count as f64)).to_bits() == arrow_avg.to_bits()
-                ),
-                "bit-exact Arrow fractional Avg mismatch for len={len}: {:?} vs ({arrow_sum}, {arrow_cnt})",
-                arrow_states[0]
-            );
-        }
-
-        // Verify 64-bit word conjunction popcount in Arrow fallback `count_valid_rows`.
-        for len in [0_usize, 1, 63, 64, 65, 1024, 4160] {
-            let arr_opts: Vec<Option<i64>> = (0..len)
-                .map(|i| (!i.is_multiple_of(5)).then_some(i64::try_from(i).expect("idx")))
-                .collect();
-            let anc_bits: Vec<bool> = (0..len).map(|i| !i.is_multiple_of(7)).collect();
-            let expected = (0..len)
-                .filter(|i| !i.is_multiple_of(5) && !i.is_multiple_of(7))
-                .count();
-            let arr: ArrayRef = Arc::new(Int64Array::from(arr_opts));
-            let anc = Mask::from_iter(anc_bits);
-            let mut st = [ScalarAggState::Count(0)];
-            update_from_arrow_array(&mut st, &[0], &arr, Some(&anc), None, |_| Ok(()))
-                .expect("arrow count_valid_rows word conjunction");
-            assert!(
-                matches!(st[0], ScalarAggState::Count(c) if c == i64::try_from(expected).expect("fits")),
-                "Arrow count_valid_rows mismatch for len={len}: {:?} vs {expected}",
-                st[0]
-            );
-        }
+        assert_mixed_validity_fp_and_word_conjunction_parity();
     }
 }

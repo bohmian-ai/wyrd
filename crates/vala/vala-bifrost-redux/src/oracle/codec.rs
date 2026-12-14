@@ -37,7 +37,7 @@ pub const ORACLE_DATAFUSION_REVISION: &str = "95ef4d64504438dd8544b81df2b266b5d9
 /// encoding, whose meaning changes with that build as `DataFusion`'s does
 /// with its own. It must equal the `vortex-datafusion` revision in the
 /// workspace manifest.
-pub const ORACLE_VORTEX_REVISION: &str = "06d8267928d3e5f179d555926ede2752cb470acd";
+pub const ORACLE_VORTEX_REVISION: &str = "4a87f7eea234cd76bba6cfd59c1667a24bed1a36";
 
 /// Commits `revision` and [`ORACLE_VORTEX_REVISION`], each length-prefixed,
 /// to a peer digest.
@@ -770,9 +770,73 @@ mod tests {
     /// # Panics
     /// Panics if planning, the codec round trip or execution fails, or the
     /// peer's rows or output fields differ from the local ones.
+    /// Executes `sql` both locally and after round-tripping its physical plan
+    /// through [`OraclePhysicalExtensionCodec`], returning `(field, column)` for
+    /// both executions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if planning, encoding, decoding, or execution fails.
+    async fn run_masked_plan_local_and_peer(
+        session: &datafusion::prelude::SessionContext,
+        context: &super::super::AuthorizedQueryContext,
+        sql: &str,
+    ) -> (
+        (
+            datafusion::arrow::datatypes::Field,
+            datafusion::arrow::array::ArrayRef,
+        ),
+        (
+            datafusion::arrow::datatypes::Field,
+            datafusion::arrow::array::ArrayRef,
+        ),
+    ) {
+        let plan = super::super::Oracle::plan_logical(
+            session,
+            context,
+            &super::super::tests::statement(sql),
+            &[],
+        )
+        .await
+        .expect("plan builds");
+        let native = session
+            .state()
+            .create_physical_plan(&plan)
+            .await
+            .expect("physical planning succeeds");
+        let local = collect(Arc::clone(&native), session.task_ctx())
+            .await
+            .expect("local plan executes");
+        let mut source = None;
+        let outbound = replace_source(native, &mut source).expect("source replacement succeeds");
+        let bytes = physical_plan_to_bytes_with_extension_codec(
+            outbound,
+            &OraclePhysicalExtensionCodec::encoder(),
+        )
+        .expect("masked plan encodes");
+        let codec = OraclePhysicalExtensionCodec::decoder(HashMap::from([(
+            "scan".to_owned(),
+            source.expect("one source leaf was captured"),
+        )]));
+        let task = session.task_ctx();
+        let decoded = physical_plan_from_bytes_with_extension_codec(&bytes, &task, &codec)
+            .expect("masked plan decodes");
+        codec
+            .require_complete_consumption()
+            .expect("provider is consumed once");
+        let peer = collect(decoded, task).await.expect("peer plan executes");
+        let column = |batches: Vec<RecordBatch>| {
+            let schema = batches[0].schema();
+            let batch = datafusion::arrow::compute::concat_batches(&schema, &batches)
+                .expect("batches concatenate");
+            (schema.field(0).clone(), Arc::clone(batch.column(0)))
+        };
+        (column(local), column(peer))
+    }
+
     #[tokio::test]
     async fn a_masked_verification_plan_executes_identically_on_a_peer() {
-        use super::super::tests::{payload_context, statement, verification_session};
+        use super::super::tests::{payload_context, verification_session};
         use wyrd_runtime::{CardPermissionScope, Permission, PermissionScope};
         use wyrd_spec::envelope::CardKind;
         use wyrd_spec::ids::CardName;
@@ -787,46 +851,6 @@ mod tests {
             )),
         ]);
         let session = verification_session();
-        // One query's single output column, locally and through the peer codec.
-        let both = async |sql: &str| {
-            let plan = super::super::Oracle::plan_logical(&session, &family, &statement(sql), &[])
-                .await
-                .expect("plan builds");
-            let native = session
-                .state()
-                .create_physical_plan(&plan)
-                .await
-                .expect("physical planning succeeds");
-            let local = collect(Arc::clone(&native), session.task_ctx())
-                .await
-                .expect("local plan executes");
-            let mut source = None;
-            let outbound =
-                replace_source(native, &mut source).expect("source replacement succeeds");
-            let bytes = physical_plan_to_bytes_with_extension_codec(
-                outbound,
-                &OraclePhysicalExtensionCodec::encoder(),
-            )
-            .expect("masked plan encodes");
-            let codec = OraclePhysicalExtensionCodec::decoder(HashMap::from([(
-                "scan".to_owned(),
-                source.expect("one source leaf was captured"),
-            )]));
-            let task = session.task_ctx();
-            let decoded = physical_plan_from_bytes_with_extension_codec(&bytes, &task, &codec)
-                .expect("masked plan decodes");
-            codec
-                .require_complete_consumption()
-                .expect("provider is consumed once");
-            let peer = collect(decoded, task).await.expect("peer plan executes");
-            let column = |batches: Vec<RecordBatch>| {
-                let schema = batches[0].schema();
-                let batch = datafusion::arrow::compute::concat_batches(&schema, &batches)
-                    .expect("batches concatenate");
-                (schema.field(0).clone(), Arc::clone(batch.column(0)))
-            };
-            (column(local), column(peer))
-        };
         let text = |column: &datafusion::arrow::array::ArrayRef| {
             datafusion::arrow::compute::cast(column, &datafusion::arrow::datatypes::DataType::Utf8)
                 .expect("text column")
@@ -838,18 +862,29 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let (local, peer) = both("SELECT result_id FROM bifrost.verification.results").await;
+        let (local, peer) = run_masked_plan_local_and_peer(
+            &session,
+            &family,
+            "SELECT result_id FROM bifrost.verification.results",
+        )
+        .await;
         assert_eq!(text(&local.1), [Some("p1".to_owned())]);
         assert_eq!(text(&peer.1), text(&local.1));
 
         // A key read of the masked Variant.
-        let (local, peer) =
-            both("SELECT detail -> 'head' ->> 'sha' FROM bifrost.verification.results").await;
+        let (local, peer) = run_masked_plan_local_and_peer(
+            &session,
+            &family,
+            "SELECT detail -> 'head' ->> 'sha' FROM bifrost.verification.results",
+        )
+        .await;
         assert_eq!(text(&local.1), [Some("a1".to_owned())]);
         assert_eq!(text(&peer.1), text(&local.1));
 
         // A filter on a key of the masked Variant.
-        let (local, peer) = both(
+        let (local, peer) = run_masked_plan_local_and_peer(
+            &session,
+            &family,
             "SELECT result_id FROM bifrost.verification.results \
              WHERE detail -> 'head' ->> 'sha' = 'a1'",
         )
@@ -859,7 +894,12 @@ mod tests {
 
         // The whole Variant: one visible row, the same bytes, the same
         // extension-typed field on both sides.
-        let (local, peer) = both("SELECT detail FROM bifrost.verification.results").await;
+        let (local, peer) = run_masked_plan_local_and_peer(
+            &session,
+            &family,
+            "SELECT detail FROM bifrost.verification.results",
+        )
+        .await;
         assert_eq!(local.1.len(), 1);
         assert_eq!(
             local

@@ -1,42 +1,26 @@
-/// Executing restored instances of a cached `HashJoinExec` (`CollectLeft`)
-/// never executes or mutates the cached template itself, and both normal
-/// completion and early cancellation return query memory-pool reservations
-/// to baseline while the cache entry stays populated.
+/// Builds an inner `CollectLeft` `HashJoinExec` over two identical
+/// `row_count`-row in-memory sources on column `id`.
 ///
 /// # Panics
 ///
-/// Panics if the join returns unexpected rows, the cached template retains
-/// execution metrics, or memory reservations leak after completion or
-/// cancellation.
-#[tokio::test]
-async fn physical_plan_cache_never_executes_template_and_releases_join_reservations() {
+/// Panics if the schema batch, memory sources, or `HashJoinExec` cannot be
+/// constructed.
+fn build_collect_left_hash_join_fixture(row_count: i64) -> Arc<dyn ExecutionPlan> {
     use arrow::array::Int64Array;
     use datafusion::common::JoinType;
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::source::DataSourceExec;
-    use datafusion::execution::TaskContext;
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool as _};
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::physical_expr::expressions::Column as PhysColumn;
     use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
-    use futures_util::StreamExt as _;
-
-    let oracle_resources = crate::resources::OracleResources::for_test();
-    let planner = OraclePlanner::new(OracleConfig::default())
-        .with_metadata_resources(oracle_resources.metadata());
-    let objects = exec::tests::fixture_objects();
-    let tenant = DataTenantId::new_v7();
-    let table_uid = TableUid::from_bytes(*uuid::Uuid::now_v7().as_bytes());
 
     let schema = Arc::new(Schema::new(vec![arrow::datatypes::Field::new(
         "id",
         arrow::datatypes::DataType::Int64,
         false,
     )]));
-    let ids: Vec<i64> = (0..1_024).collect();
-    let batch =
-        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(ids))])
-            .expect("batch");
+    let ids: Vec<i64> = (0..row_count).collect();
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(ids))])
+        .expect("batch");
     let left: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
         MemorySourceConfig::try_new(&[vec![batch.clone()]], Arc::clone(&schema), None)
             .expect("left source"),
@@ -52,7 +36,7 @@ async fn physical_plan_cache_never_executes_template_and_releases_join_reservati
         Arc::new(PhysColumn::new("id", 0)),
         Arc::new(PhysColumn::new("id", 0)),
     )];
-    let join: Arc<dyn ExecutionPlan> = Arc::new(
+    Arc::new(
         HashJoinExec::try_new(
             left,
             right,
@@ -65,25 +49,26 @@ async fn physical_plan_cache_never_executes_template_and_releases_join_reservati
             false,
         )
         .expect("hash join"),
-    );
+    )
+}
 
-    let template = prepare_cached_physical_plan(&join, Vec::new(), 1, 0, false)
-        .expect("hash join is cacheable");
-    let initial_exec = restore_cached_physical_plan(&template, &objects, tenant)
-        .expect("restore initial execution instance");
-    let key = planner::PhysicalPlanCacheKey {
-        tenant_id: tenant,
-        sql:
-            "SELECT l.id FROM bifrost.traces.spans l JOIN bifrost.traces.spans r ON l.id = r.id"
-                .to_owned(),
-        params: Vec::new(),
-        snapshots: vec![(table_uid, 0, Some(1))],
-        verification_scope: planner::VerificationRowScope::NotApplicable,
-        partition_cap: 1,
-    };
-    planner.put_physical_plan(key.clone(), template);
+/// Builds a `TaskContext` backed by a [`datafusion::execution::memory_pool::GreedyMemoryPool`]
+/// of `limit_bytes` and returns both the pool handle and task context.
+///
+/// # Panics
+///
+/// Panics if the `RuntimeEnv` cannot be built.
+fn task_ctx_with_greedy_pool(
+    limit_bytes: usize,
+) -> (
+    Arc<datafusion::execution::memory_pool::GreedyMemoryPool>,
+    Arc<datafusion::execution::TaskContext>,
+) {
+    use datafusion::execution::TaskContext;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 
-    let pool = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let pool = Arc::new(GreedyMemoryPool::new(limit_bytes));
     let runtime = Arc::new(
         RuntimeEnvBuilder::new()
             .with_memory_pool(
@@ -93,6 +78,48 @@ async fn physical_plan_cache_never_executes_template_and_releases_join_reservati
             .expect("runtime"),
     );
     let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+    (pool, task_ctx)
+}
+
+/// Executing restored instances of a cached `HashJoinExec` (`CollectLeft`)
+/// never executes or mutates the cached template itself, and both normal
+/// completion and early cancellation return query memory-pool reservations
+/// to baseline while the cache entry stays populated.
+///
+/// # Panics
+///
+/// Panics if the join returns unexpected rows, the cached template retains
+/// execution metrics, or memory reservations leak after completion or
+/// cancellation.
+#[tokio::test]
+async fn physical_plan_cache_never_executes_template_and_releases_join_reservations() {
+    use datafusion::execution::memory_pool::MemoryPool as _;
+    use futures_util::StreamExt as _;
+
+    let oracle_resources = crate::resources::OracleResources::for_test();
+    let planner = OraclePlanner::new(OracleConfig::default())
+        .with_metadata_resources(oracle_resources.metadata());
+    let objects = exec::tests::fixture_objects();
+    let tenant = DataTenantId::new_v7();
+    let table_uid = TableUid::from_bytes(*uuid::Uuid::now_v7().as_bytes());
+    let join = build_collect_left_hash_join_fixture(1_024);
+
+    let template = prepare_cached_physical_plan(&join, Vec::new(), 1, 0, false)
+        .expect("hash join is cacheable");
+    let initial_exec = restore_cached_physical_plan(&template, &objects, tenant)
+        .expect("restore initial execution instance");
+    let key = planner::PhysicalPlanCacheKey {
+        tenant_id: tenant,
+        sql: "SELECT l.id FROM bifrost.traces.spans l JOIN bifrost.traces.spans r ON l.id = r.id"
+            .to_owned(),
+        params: Vec::new(),
+        snapshots: vec![(table_uid, 0, Some(1))],
+        verification_scope: planner::VerificationRowScope::NotApplicable,
+        partition_cap: 1,
+    };
+    planner.put_physical_plan(key.clone(), template);
+
+    let (pool, task_ctx) = task_ctx_with_greedy_pool(64 * 1024 * 1024);
 
     // 1. Initial miss executes the restored copy (not the cached template) to completion.
     let mut stream = initial_exec
@@ -298,9 +325,7 @@ async fn gateway_payload_columns_require_payload_read_authority() {
         "SELECT count(*) FROM bifrost.gateway.calls",
         "SELECT * FROM bifrost.logs.records",
     ] {
-        if let Err(error) =
-            Oracle::plan_logical(&session, &metadata, &statement(sql), &[]).await
-        {
+        if let Err(error) = Oracle::plan_logical(&session, &metadata, &statement(sql), &[]).await {
             panic!("metadata read {sql} was refused: {error}");
         }
     }
@@ -318,8 +343,7 @@ async fn gateway_payload_columns_require_payload_read_authority() {
             ),
             "{sql} reached payload without authority"
         );
-        if let Err(error) = Oracle::plan_logical(&session, &payload, &statement(sql), &[]).await
-        {
+        if let Err(error) = Oracle::plan_logical(&session, &payload, &statement(sql), &[]).await {
             panic!("payload authority was refused for {sql}: {error}");
         }
     }
@@ -429,12 +453,10 @@ async fn masked_verification_columns_keep_their_metadata() {
 
     let family = payload_context(&[
         Permission::bifrost_query_read(),
-        Permission::executions_read_any().at(PermissionScope::Card(
-            CardPermissionScope::family(
-                CardKind::Repository,
-                CardName::new("payments").expect("name"),
-            ),
-        )),
+        Permission::executions_read_any().at(PermissionScope::Card(CardPermissionScope::family(
+            CardKind::Repository,
+            CardName::new("payments").expect("name"),
+        ))),
     ]);
     let session = verification_session();
     let plan = Oracle::plan_logical(
@@ -473,10 +495,7 @@ pub(super) fn verification_session() -> SessionContext {
             .into();
     let schema = Arc::new(Schema::new(vec![
         Field::new("result_id", DataType::Utf8, false).with_metadata(
-            std::collections::HashMap::from([(
-                VARIANT_TAG.0.to_owned(),
-                VARIANT_TAG.1.to_owned(),
-            )]),
+            std::collections::HashMap::from([(VARIANT_TAG.0.to_owned(), VARIANT_TAG.1.to_owned())]),
         ),
         Field::new(SUBJECT_KIND, DataType::Utf8, true),
         Field::new(SUBJECT_NAME, DataType::Utf8, true),
@@ -530,79 +549,56 @@ pub(super) fn verification_session() -> SessionContext {
     session
 }
 
-/// Proves managed verification rows are filtered by the reader's
-/// execution read before any user expression: a `payments` family reader
-/// sees and counts only payments rows through direct scans, predicates
-/// naming the other family, joins, subqueries and aggregation; an
-/// exact-version reader sees only its UID; a reader without execution read
-/// sees nothing even with the table grant; tenant-wide read sees every
-/// row with a known parent. A predicate that would fail on a hidden row's
-/// values never sees them, so it cannot reveal the row by failing.
+/// Plans and executes `sql` under `context`, returning the sorted stringified
+/// values of the first output column.
 ///
 /// # Panics
 ///
-/// Panics when any query returns a row outside the reader's visibility.
-#[tokio::test]
-async fn verification_rows_are_filtered_by_the_readers_card_scope() {
+/// Panics if planning, execution, or collection fails.
+async fn query_sorted_first_column(
+    session: &SessionContext,
+    context: &AuthorizedQueryContext,
+    sql: &str,
+) -> Vec<String> {
     use datafusion::arrow::array::{Array, AsArray};
-    use wyrd_runtime::CardPermissionScope;
-    use wyrd_spec::envelope::CardKind;
-    use wyrd_spec::ids::{CardName, CardUid};
 
-    let payments = || CardName::new("payments").expect("name");
-    let family = payload_context(&[
-        Permission::bifrost_query_read(),
-        Permission::executions_read_any().at(PermissionScope::Card(
-            CardPermissionScope::family(CardKind::Repository, payments()),
-        )),
-    ]);
-    let exact = payload_context(&[
-        Permission::bifrost_query_read(),
-        Permission::executions_read_any().at(PermissionScope::Card(
-            CardPermissionScope::version(
-                CardKind::Repository,
-                payments(),
-                CardUid::new("01927b4c-0000-7000-8000-000000000001").expect("uid"),
-            ),
-        )),
-    ]);
-    let table_only = payload_context(&[Permission::bifrost_query_read()]);
-    let tenant_wide = payload_context(&[
-        Permission::bifrost_query_read(),
-        Permission::executions_read_any(),
-    ]);
-    let session = verification_session();
-    let rows = |context: AuthorizedQueryContext, sql: &'static str| {
-        let session = &session;
-        async move {
-            let plan = Oracle::plan_logical(session, &context, &statement(sql), &[])
-                .await
-                .unwrap_or_else(|error| panic!("{sql} plans: {error}"));
-            let batches = session
-                .execute_logical_plan(plan)
-                .await
-                .expect("plan executes")
-                .collect()
-                .await
-                .expect("plan collects");
-            let mut values = Vec::new();
-            for batch in &batches {
-                let column = batch.column(0);
-                for index in 0..column.len() {
-                    values.push(match column.as_string_opt::<i32>() {
-                        Some(text) => text.value(index).to_owned(),
-                        None => column
-                            .as_primitive::<datafusion::arrow::datatypes::Int64Type>()
-                            .value(index)
-                            .to_string(),
-                    });
-                }
-            }
-            values.sort();
-            values
+    let plan = Oracle::plan_logical(session, context, &statement(sql), &[])
+        .await
+        .unwrap_or_else(|error| panic!("{sql} plans: {error}"));
+    let batches = session
+        .execute_logical_plan(plan)
+        .await
+        .expect("plan executes")
+        .collect()
+        .await
+        .expect("plan collects");
+    let mut values = Vec::new();
+    for batch in &batches {
+        let column = batch.column(0);
+        for index in 0..column.len() {
+            values.push(match column.as_string_opt::<i32>() {
+                Some(text) => text.value(index).to_owned(),
+                None => column
+                    .as_primitive::<datafusion::arrow::datatypes::Int64Type>()
+                    .value(index)
+                    .to_string(),
+            });
         }
-    };
+    }
+    values.sort();
+    values
+}
 
+/// Asserts that a card-family reader sees only `payments` rows across direct
+/// scans, predicates, joins, subqueries, CTEs, and Variant projections.
+///
+/// # Panics
+///
+/// Panics when any query returns unexpected rows.
+async fn assert_family_card_scope_queries(
+    session: &SessionContext,
+    family: &AuthorizedQueryContext,
+) {
     for (sql, expected) in [
         (
             "SELECT result_id FROM bifrost.verification.results",
@@ -637,7 +633,11 @@ async fn verification_rows_are_filtered_by_the_readers_card_scope() {
             vec!["p1"],
         ),
     ] {
-        assert_eq!(rows(family.clone(), sql).await, expected, "{sql}");
+        assert_eq!(
+            query_sorted_first_column(session, family, sql).await,
+            expected,
+            "{sql}"
+        );
     }
     // A Variant read by key plans and executes over the masked column,
     // directly, under a table alias and inside a joined subquery.
@@ -649,23 +649,78 @@ async fn verification_rows_are_filtered_by_the_readers_card_scope() {
          (SELECT e.result_id, e.detail -> 'head' ->> 'sha' AS sha \
          FROM bifrost.verification.evidence e) s ON s.result_id = r.result_id",
     ] {
-        assert_eq!(rows(family.clone(), sql).await, vec!["a1"], "{sql}");
+        assert_eq!(
+            query_sorted_first_column(session, family, sql).await,
+            vec!["a1"],
+            "{sql}"
+        );
     }
+}
+
+/// Proves managed verification rows are filtered by the reader's
+/// execution read before any user expression: a `payments` family reader
+/// sees and counts only payments rows through direct scans, predicates
+/// naming the other family, joins, subqueries and aggregation; an
+/// exact-version reader sees only its UID; a reader without execution read
+/// sees nothing even with the table grant; tenant-wide read sees every
+/// row with a known parent. A predicate that would fail on a hidden row's
+/// values never sees them, so it cannot reveal the row by failing.
+///
+/// # Panics
+///
+/// Panics when any query returns a row outside the reader's visibility.
+#[tokio::test]
+async fn verification_rows_are_filtered_by_the_readers_card_scope() {
+    use wyrd_runtime::CardPermissionScope;
+    use wyrd_spec::envelope::CardKind;
+    use wyrd_spec::ids::{CardName, CardUid};
+
+    let payments = || CardName::new("payments").expect("name");
+    let family = payload_context(&[
+        Permission::bifrost_query_read(),
+        Permission::executions_read_any().at(PermissionScope::Card(CardPermissionScope::family(
+            CardKind::Repository,
+            payments(),
+        ))),
+    ]);
+    let exact = payload_context(&[
+        Permission::bifrost_query_read(),
+        Permission::executions_read_any().at(PermissionScope::Card(CardPermissionScope::version(
+            CardKind::Repository,
+            payments(),
+            CardUid::new("01927b4c-0000-7000-8000-000000000001").expect("uid"),
+        ))),
+    ]);
+    let table_only = payload_context(&[Permission::bifrost_query_read()]);
+    let tenant_wide = payload_context(&[
+        Permission::bifrost_query_read(),
+        Permission::executions_read_any(),
+    ]);
+    let session = verification_session();
+
+    assert_family_card_scope_queries(&session, &family).await;
     assert_eq!(
-        rows(exact, "SELECT result_id FROM bifrost.verification.results").await,
+        query_sorted_first_column(
+            &session,
+            &exact,
+            "SELECT result_id FROM bifrost.verification.results"
+        )
+        .await,
         vec!["p1"]
     );
     assert_eq!(
-        rows(
-            table_only,
+        query_sorted_first_column(
+            &session,
+            &table_only,
             "SELECT count(*) FROM bifrost.verification.results"
         )
         .await,
         vec!["0"]
     );
     assert_eq!(
-        rows(
-            tenant_wide,
+        query_sorted_first_column(
+            &session,
+            &tenant_wide,
             "SELECT result_id FROM bifrost.verification.results"
         )
         .await,
@@ -692,8 +747,8 @@ fn scoped_permission_digest_binds_the_authorized_table_set() {
 
     let one = scoped_permission_digest(&permission, std::slice::from_ref(&logs))
         .expect("one-table digest");
-    let widened = scoped_permission_digest(&permission, &[logs.clone(), traces])
-        .expect("two-table digest");
+    let widened =
+        scoped_permission_digest(&permission, &[logs.clone(), traces]).expect("two-table digest");
 
     assert_ne!(
         one, widened,
@@ -759,8 +814,7 @@ fn analytical_worker_selection_is_bounded_and_stable() {
             (1..=5u64)
                 .map(|node| {
                     let mut role = lease(u128::from(node), ClusterRole::Oracle, node);
-                    if let ClusterCapabilities::OracleV1(capabilities) = &mut role.capabilities
-                    {
+                    if let ClusterCapabilities::OracleV1(capabilities) = &mut role.capabilities {
                         capabilities.supported_classes = vec![QueryClass::Analytical];
                         capabilities.max_workers_per_query = max_workers;
                     }
@@ -879,22 +933,10 @@ fn analytical_worker_selection_skips_class_incapable_replicas() {
     }
 }
 
-/// Planning input errors are repairable 400s through every dependency
-/// wrapper: SQL planning carries the planner's own message, physical
-/// planning one fixed repair action, and neither carries wrapper text.
-///
-/// # Panics
-///
-/// Panics when a wrapped input error maps to anything but its invalid-SQL
-/// detail, an internal, collected, or bare plan error to anything but the
-/// opaque execution failure, or a wrapped exhaustion to anything but the
-/// resources-exhausted error.
-#[test]
-fn datafusion_query_rejections_are_safe_and_actionable() {
-    /// One caller-fault case: how to build the planner error, and the
-    /// detail the caller must receive for it.
-    type Case = (fn() -> DataFusionError, &'static str);
-    let wrappings: [fn(DataFusionError) -> DataFusionError; 4] = [
+/// Returns the four `DataFusionError` wrappers that must not leak internal
+/// context or obscure repairable caller-fault errors.
+fn datafusion_error_wrappings() -> [fn(DataFusionError) -> DataFusionError; 4] {
+    [
         std::convert::identity,
         |error| {
             DataFusionError::Context(
@@ -914,44 +956,73 @@ fn datafusion_query_rejections_are_safe_and_actionable() {
             ])
         },
         |error| DataFusionError::Shared(Arc::new(error)),
+    ]
+}
+
+/// Asserts that each repairable caller-fault error maps cleanly through `wrap`
+/// for both SQL and physical planning.
+///
+/// # Panics
+///
+/// Panics when a wrapped input error maps to anything other than its expected
+/// `QueryInvalidSql` detail.
+fn assert_wrapped_caller_fault_cases(wrap: fn(DataFusionError) -> DataFusionError) {
+    /// One caller-fault case: how to build the planner error, and the detail
+    /// the caller must receive for it.
+    type Case = (fn() -> DataFusionError, &'static str);
+
+    let cases: [Case; 3] = [
+        (
+            || DataFusionError::Plan("unknown function".to_owned()),
+            "Error during planning: unknown function",
+        ),
+        (
+            || {
+                DataFusionError::SchemaError(
+                    Box::new(datafusion::common::SchemaError::DuplicateUnqualifiedField {
+                        name: "value".to_owned(),
+                    }),
+                    Box::new(None),
+                )
+            },
+            "Schema error: Schema contains duplicate unqualified field name value",
+        ),
+        (
+            || DataFusionError::NotImplemented("unsupported shape".to_owned()),
+            "This feature is not implemented: unsupported shape",
+        ),
     ];
-    for wrap in wrappings {
-        let cases: [Case; 3] = [
-            (
-                || DataFusionError::Plan("unknown function".to_owned()),
-                "Error during planning: unknown function",
-            ),
-            (
-                || {
-                    DataFusionError::SchemaError(
-                        Box::new(datafusion::common::SchemaError::DuplicateUnqualifiedField {
-                            name: "value".to_owned(),
-                        }),
-                        Box::new(None),
-                    )
-                },
-                "Schema error: Schema contains duplicate unqualified field name value",
-            ),
-            (
-                || DataFusionError::NotImplemented("unsupported shape".to_owned()),
-                "This feature is not implemented: unsupported shape",
-            ),
-        ];
-        for (error, message) in cases {
-            let physical = wrap(error());
-            assert_eq!(
-                map_sql_planning_error(&wrap(error())),
-                BifrostError::QueryInvalidSql {
-                    detail: message.to_owned(),
-                }
-            );
-            assert_eq!(
-                map_query_planning_error(&physical),
-                BifrostError::QueryInvalidSql {
-                    detail: PHYSICAL_PLANNING_REFUSAL.to_owned(),
-                }
-            );
-        }
+    for (error, message) in cases {
+        let physical = wrap(error());
+        assert_eq!(
+            map_sql_planning_error(&wrap(error())),
+            BifrostError::QueryInvalidSql {
+                detail: message.to_owned(),
+            }
+        );
+        assert_eq!(
+            map_query_planning_error(&physical),
+            BifrostError::QueryInvalidSql {
+                detail: PHYSICAL_PLANNING_REFUSAL.to_owned(),
+            }
+        );
+    }
+}
+
+/// Planning input errors are repairable 400s through every dependency
+/// wrapper: SQL planning carries the planner's own message, physical
+/// planning one fixed repair action, and neither carries wrapper text.
+///
+/// # Panics
+///
+/// Panics when a wrapped input error maps to anything but its invalid-SQL
+/// detail, an internal, collected, or bare plan error to anything but the
+/// opaque execution failure, or a wrapped exhaustion to anything but the
+/// resources-exhausted error.
+#[test]
+fn datafusion_query_rejections_are_safe_and_actionable() {
+    for wrap in datafusion_error_wrappings() {
+        assert_wrapped_caller_fault_cases(wrap);
     }
     for internal in [
         DataFusionError::Internal("private".to_owned()),
@@ -1045,9 +1116,8 @@ fn stale_iceberg_replan_rejects_string_only_not_found_messages() {
         exec::iceberg_datafusion_error(std::io::Error::from(std::io::ErrorKind::NotFound));
     assert!(is_stale_iceberg_object_error(&typed_iceberg));
 
-    let text_only = datafusion::error::DataFusionError::Execution(
-        "404 parquet object not found".to_owned(),
-    );
+    let text_only =
+        datafusion::error::DataFusionError::Execution("404 parquet object not found".to_owned());
     assert!(!is_stale_iceberg_object_error(&text_only));
 }
 
@@ -1287,8 +1357,7 @@ fn validate_on_constrained_stacks(sql: &str) -> Vec<Result<Vec<String>, BifrostE
             std::thread::Builder::new()
                 .stack_size(stack)
                 .spawn(move || {
-                    parse_select(&sql)
-                        .map(|(_, tables)| tables.iter().map(TableRef::fqn).collect())
+                    parse_select(&sql).map(|(_, tables)| tables.iter().map(TableRef::fqn).collect())
                 })
                 .expect("parser thread starts")
                 .join()
@@ -1424,6 +1493,81 @@ fn oracle_terminal_metric_records_closed_label_delta() {
     );
 }
 
+/// Fills the remaining governed memory root with a second query, asserts that
+/// a third query is refused by the root, and releases both temporary queries.
+///
+/// # Panics
+///
+/// Panics if either query cannot be admitted, the second query cannot claim
+/// its grant, or the third query's excess growth is not refused.
+fn exercise_governed_root_refusal(oracle: &crate::resources::OracleResources) {
+    let filler = oracle
+        .try_acquire_query(crate::resources::OracleResourceRequest::for_class(
+            QueryClass::Interactive,
+            8,
+        ))
+        .expect("a second query is admitted beneath the slot ledger");
+    let filler_pool = Arc::clone(filler.execution().memory_pool());
+    let filler_consumer = datafusion::execution::memory_pool::MemoryConsumer::new("metrics-filler")
+        .register(&filler_pool);
+    filler_consumer
+        .try_grow(filler.execution().granted_memory_bytes())
+        .expect("the second query's full grant is still fundable");
+
+    let refused = oracle
+        .try_acquire_query(crate::resources::OracleResourceRequest::for_class(
+            QueryClass::Interactive,
+            8,
+        ))
+        .expect("a third query is admitted beneath the slot ledger");
+    let refused_pool = Arc::clone(refused.execution().memory_pool());
+    let refused_consumer =
+        datafusion::execution::memory_pool::MemoryConsumer::new("metrics-refusal")
+            .register(&refused_pool);
+    assert!(
+        refused_consumer.try_grow(1).is_err(),
+        "growth beyond the governed root must be refused"
+    );
+    drop(refused_consumer);
+    drop(refused);
+    drop(filler_consumer);
+    drop(filler);
+}
+
+/// Freezes one three-node Analytical cut capped at two remote workers so the
+/// selected-worker histogram is exercised.
+///
+/// # Panics
+///
+/// Panics if the fixture cut cannot be frozen.
+fn freeze_fixture_analytical_cut() {
+    let now = Utc::now();
+    let leader = NodeId::new(uuid::Uuid::from_u128(1));
+    let analytical = ClusterSnapshot::observed(
+        (1..=3u64)
+            .map(|node| {
+                let mut role =
+                    participant_cut::tests::lease(u128::from(node), ClusterRole::Oracle, node);
+                if let ClusterCapabilities::OracleV1(capabilities) = &mut role.capabilities {
+                    capabilities.max_workers_per_query = 2;
+                }
+                role
+            })
+            .collect(),
+        now,
+    );
+    OracleQueryAttemptCut::try_from_snapshot(
+        &analytical,
+        QueryId::new(uuid::Uuid::from_u128(7)),
+        leader,
+        QueryClass::Analytical,
+        now + chrono::Duration::seconds(5),
+        now,
+        Duration::from_secs(15),
+    )
+    .expect("the fixture freezes one analytical cut");
+}
+
 /// Drives every locally observable Oracle capacity signal exactly once.
 ///
 /// Ordering is the point: the governed root is filled by real fallible
@@ -1460,8 +1604,8 @@ fn drive_local_capacity_series(recorder: &wyrd_bench::BenchmarkRecorder) -> (f64
         .expect("one interactive query is admitted");
 
     let pool = Arc::clone(admitted.execution().memory_pool());
-    let consumer = datafusion::execution::memory_pool::MemoryConsumer::new("metrics-governed")
-        .register(&pool);
+    let consumer =
+        datafusion::execution::memory_pool::MemoryConsumer::new("metrics-governed").register(&pool);
     consumer
         .try_grow(admitted.execution().granted_memory_bytes())
         .expect("the first query's full grant is fundable");
@@ -1469,38 +1613,7 @@ fn drive_local_capacity_series(recorder: &wyrd_bench::BenchmarkRecorder) -> (f64
     // A second query fills the remaining governed root exactly, so the
     // third query's growth is refused by the pod root rather than by
     // its own ceiling. That is the counter an operator alerts on.
-    let filler = oracle
-        .try_acquire_query(crate::resources::OracleResourceRequest::for_class(
-            QueryClass::Interactive,
-            8,
-        ))
-        .expect("a second query is admitted beneath the slot ledger");
-    let filler_pool = Arc::clone(filler.execution().memory_pool());
-    let filler_consumer =
-        datafusion::execution::memory_pool::MemoryConsumer::new("metrics-filler")
-            .register(&filler_pool);
-    filler_consumer
-        .try_grow(filler.execution().granted_memory_bytes())
-        .expect("the second query's full grant is still fundable");
-
-    let refused = oracle
-        .try_acquire_query(crate::resources::OracleResourceRequest::for_class(
-            QueryClass::Interactive,
-            8,
-        ))
-        .expect("a third query is admitted beneath the slot ledger");
-    let refused_pool = Arc::clone(refused.execution().memory_pool());
-    let refused_consumer =
-        datafusion::execution::memory_pool::MemoryConsumer::new("metrics-refusal")
-            .register(&refused_pool);
-    assert!(
-        refused_consumer.try_grow(1).is_err(),
-        "growth beyond the governed root must be refused"
-    );
-    drop(refused_consumer);
-    drop(refused);
-    drop(filler_consumer);
-    drop(filler);
+    exercise_governed_root_refusal(&oracle);
 
     // The first query has already governed its whole grant, so the path
     // DataFusion does not let fail charges the excess as infallible bytes,
@@ -1510,31 +1623,7 @@ fn drive_local_capacity_series(recorder: &wyrd_bench::BenchmarkRecorder) -> (f64
     let after_infallible = memory_used();
 
     // One real Analytical cut is what records the selected-worker count.
-    let now = Utc::now();
-    let leader = NodeId::new(uuid::Uuid::from_u128(1));
-    let analytical = ClusterSnapshot::observed(
-        (1..=3u64)
-            .map(|node| {
-                let mut role =
-                    participant_cut::tests::lease(u128::from(node), ClusterRole::Oracle, node);
-                if let ClusterCapabilities::OracleV1(capabilities) = &mut role.capabilities {
-                    capabilities.max_workers_per_query = 2;
-                }
-                role
-            })
-            .collect(),
-        now,
-    );
-    OracleQueryAttemptCut::try_from_snapshot(
-        &analytical,
-        QueryId::new(uuid::Uuid::from_u128(7)),
-        leader,
-        QueryClass::Analytical,
-        now + chrono::Duration::seconds(5),
-        now,
-        Duration::from_secs(15),
-    )
-    .expect("the fixture freezes one analytical cut");
+    freeze_fixture_analytical_cut();
 
     drop(consumer);
     drop(admitted);

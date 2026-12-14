@@ -524,6 +524,57 @@ pub(in crate::oracle) mod tests {
         );
     }
 
+    /// Verifies monotonic progress updates, idempotent cancellation, and
+    /// single-settlement terminal transitions for one tenant entry.
+    fn assert_progress_cancel_and_settlement(
+        registry: &RunningQueryRegistry,
+        tenant: DataTenantId,
+        request_id: &RequestId,
+        cancellation: &CancellationToken,
+    ) {
+        assert!(!cancellation.is_cancelled());
+        assert!(!registry.update_progress(tenant, request_id, 3));
+        assert!(registry.update_progress(tenant, request_id, 1));
+        assert!(!registry.update_progress(tenant, request_id, 0));
+        let progressed = registry
+            .list(tenant)
+            .into_iter()
+            .find(|summary| &summary.request_id == request_id)
+            .expect("invariant: progressed request remains active");
+        assert_eq!(progressed.state, RunningQueryLifecycleState::Running);
+        assert_eq!(progressed.progress.completed_participants, 1);
+        assert_eq!(progressed.progress.total_participants, 2);
+
+        let first_cancel = registry
+            .cancel(tenant, request_id)
+            .expect("invariant: same-tenant request remains active");
+        assert!(first_cancel.cancellation_started);
+        assert!(cancellation.is_cancelled());
+        let repeated_cancel = registry
+            .cancel(tenant, request_id)
+            .expect("invariant: cancelling request remains active");
+        assert!(!repeated_cancel.cancellation_started);
+        let cancelling = registry
+            .list(tenant)
+            .into_iter()
+            .find(|summary| &summary.request_id == request_id)
+            .expect("invariant: cancelling request remains listed");
+        assert_eq!(cancelling.state, RunningQueryLifecycleState::Cancelling);
+        assert!(cancelling.cancellation_requested);
+
+        let settled = registry
+            .settle_terminal(tenant, request_id, QueryTerminalOutcome::Degraded)
+            .expect("invariant: active request settles exactly once");
+        assert_eq!(settled.entry().request_id(), request_id);
+        assert_eq!(settled.outcome(), QueryTerminalOutcome::Degraded);
+        assert!(
+            registry
+                .settle_terminal(tenant, request_id, QueryTerminalOutcome::Success)
+                .is_none()
+        );
+        assert!(registry.get(tenant, request_id).is_none());
+    }
+
     /// Proves every tenant-scoped lifecycle transition and terminal race invariant.
     #[test]
     fn tenant_scoped_registry_lifecycle_is_race_safe() {
@@ -556,47 +607,7 @@ pub(in crate::oracle) mod tests {
         let listed = registry.list(tenant_a);
         assert_eq!(listed.len(), 2);
         assert!(listed[0].request_id.as_str() < listed[1].request_id.as_str());
-        assert!(!cancellation.is_cancelled());
-        assert!(!registry.update_progress(tenant_a, &request_id, 3));
-        assert!(registry.update_progress(tenant_a, &request_id, 1));
-        assert!(!registry.update_progress(tenant_a, &request_id, 0));
-        let progressed = registry
-            .list(tenant_a)
-            .into_iter()
-            .find(|summary| summary.request_id == request_id)
-            .expect("invariant: progressed request remains active");
-        assert_eq!(progressed.state, RunningQueryLifecycleState::Running);
-        assert_eq!(progressed.progress.completed_participants, 1);
-        assert_eq!(progressed.progress.total_participants, 2);
-
-        let first_cancel = registry
-            .cancel(tenant_a, &request_id)
-            .expect("invariant: same-tenant request remains active");
-        assert!(first_cancel.cancellation_started);
-        assert!(cancellation.is_cancelled());
-        let repeated_cancel = registry
-            .cancel(tenant_a, &request_id)
-            .expect("invariant: cancelling request remains active");
-        assert!(!repeated_cancel.cancellation_started);
-        let cancelling = registry
-            .list(tenant_a)
-            .into_iter()
-            .find(|summary| summary.request_id == request_id)
-            .expect("invariant: cancelling request remains listed");
-        assert_eq!(cancelling.state, RunningQueryLifecycleState::Cancelling);
-        assert!(cancelling.cancellation_requested);
-
-        let settled = registry
-            .settle_terminal(tenant_a, &request_id, QueryTerminalOutcome::Degraded)
-            .expect("invariant: active request settles exactly once");
-        assert_eq!(settled.entry().request_id(), &request_id);
-        assert_eq!(settled.outcome(), QueryTerminalOutcome::Degraded);
-        assert!(
-            registry
-                .settle_terminal(tenant_a, &request_id, QueryTerminalOutcome::Success)
-                .is_none()
-        );
-        assert!(registry.get(tenant_a, &request_id).is_none());
+        assert_progress_cancel_and_settlement(&registry, tenant_a, &request_id, &cancellation);
 
         assert_cancel_and_terminal_race_settles_once(&registry, tenant_a);
         assert_eq!(registry.list(tenant_a).len(), 1);

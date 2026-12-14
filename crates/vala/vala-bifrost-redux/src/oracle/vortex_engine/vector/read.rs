@@ -1,11 +1,7 @@
 //! Typed row and segment access over [`VortexColumn`] representations.
 
 use arrow::array::{
-    Array, Date32Array, Date64Array, DictionaryArray, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray,
-    StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
-    UInt64Array,
+    Array, DictionaryArray, LargeBinaryArray, LargeStringArray, StringArray, StringViewArray,
 };
 use arrow::datatypes::{
     ArrowDictionaryKeyType, DataType, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type,
@@ -17,14 +13,19 @@ use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
 use vortex::dtype::{DType, PType};
 use vortex::encodings::fastlanes::{FL_CHUNK_SIZE, unpack_primitive_chunks};
 use vortex::mask::Mask;
-use vortex::scalar::Scalar;
 
+mod scalar;
 mod sparse;
 
+pub(super) use self::scalar::{read_arrow_i64, read_prim_f64, read_prim_i64, read_prim_u64};
+pub(crate) use self::scalar::{
+    read_f64_col_row, read_i64_col_row, read_u64_col_row, resolve_f64_segment, resolve_i64_segment,
+    resolve_u64_segment,
+};
+
 use self::sparse::resolve_sparse_str_dict_segment;
-use super::super::dict_eval::COMPACT_NULL_ID;
+use super::super::dict_eval::{COMPACT_NULL_ID, CompactedDict};
 use super::super::german_str::{GermanStr, hash_opt_bytes};
-use super::dictionary::{CachedPrimDict, DictValuesCache};
 use super::{DictCodes, VortexColumn, WorkerScratch};
 use crate::storage::file_cache::{
     RetainedFlatDict, extract_retained_flat_dict, extract_retained_flat_dict_any,
@@ -515,141 +516,24 @@ pub(crate) fn resolve_str_segment(
             offset,
             ..
         } => {
-            let off = *offset;
             if let Some(comp) = compacted {
-                let remap = comp.remap.as_slice();
-                if let Some(retained) = extract_retained_flat_dict(&comp.unique_values) {
-                    let (dict_slot, _) = scratch
-                        .shared_dicts
-                        .get_or_decode_varbinview(&comp.unique_values, scratch.ctx)?;
-                    if (dict_slot as usize) >= scratch.local_dicts.len() {
-                        *scratch.local_dicts = scratch.shared_dicts.snapshot();
-                    }
-                    let flat = retained.flat();
-                    let entry_hashes = retained.entry_hashes();
-                    let hasher = scratch.hasher;
-                    let null_h = hash_opt_bytes(hasher, None);
-                    if codes_validity.all_true() {
-                        visit_dict_codes(codes, off, len, scratch.ctx, |_, code| {
-                            let cid = remap[code];
-                            if cid == COMPACT_NULL_ID {
-                                out.push((GermanStr::NULL, null_h));
-                            } else {
-                                let bytes = flat
-                                    .get_bytes(cid)
-                                    .expect("compacted code within FlatDict bounds");
-                                let gs = GermanStr::from_dict_entry(bytes, dict_slot, cid);
-                                let h = match entry_hashes {
-                                    Some(hashes) => hashes[cid as usize],
-                                    None => hash_opt_bytes(hasher, Some(bytes)),
-                                };
-                                out.push((gs, h));
-                            }
-                        })?;
-                    } else {
-                        visit_dict_codes(codes, off, len, scratch.ctx, |r, code| {
-                            if codes_validity.value(off + r) {
-                                let cid = remap[code];
-                                if cid == COMPACT_NULL_ID {
-                                    out.push((GermanStr::NULL, null_h));
-                                } else {
-                                    let bytes = flat
-                                        .get_bytes(cid)
-                                        .expect("compacted code within FlatDict bounds");
-                                    let gs = GermanStr::from_dict_entry(bytes, dict_slot, cid);
-                                    let h = match entry_hashes {
-                                        Some(hashes) => hashes[cid as usize],
-                                        None => hash_opt_bytes(hasher, Some(bytes)),
-                                    };
-                                    out.push((gs, h));
-                                }
-                            } else {
-                                out.push((GermanStr::NULL, null_h));
-                            }
-                        })?;
-                    }
-                    return Ok(());
-                }
-                let (cached, ctx, hasher) =
-                    scratch.get_or_decode_str_with_ctx(&comp.unique_values)?;
-                let null_h = hash_opt_bytes(hasher, None);
-                if codes_validity.all_true() {
-                    visit_dict_codes(codes, off, len, ctx, |_, code| {
-                        let cid = remap[code];
-                        if cid == COMPACT_NULL_ID {
-                            out.push((GermanStr::NULL, null_h));
-                        } else {
-                            out.push(cached.resolve(cid as usize, hasher));
-                        }
-                    })?;
-                } else {
-                    visit_dict_codes(codes, off, len, ctx, |r, code| {
-                        if codes_validity.value(off + r) {
-                            let cid = remap[code];
-                            if cid == COMPACT_NULL_ID {
-                                out.push((GermanStr::NULL, null_h));
-                            } else {
-                                out.push(cached.resolve(cid as usize, hasher));
-                            }
-                        } else {
-                            out.push((GermanStr::NULL, null_h));
-                        }
-                    })?;
-                }
-                return Ok(());
-            }
-            // Already-decoded `RetainedFlatDict`: `would_full_decompress == false`.
-            // Borrow bytes/offsets directly and retain the owner in `shared_dicts`
-            // without sparse `HashMap`/`take()`/arena copies or per-entry lazy tables,
-            // reusing cached `FlatDict::entry_hashes()` when cache-resident.
-            if let Some(retained) = extract_retained_flat_dict_any(values) {
-                return resolve_retained_flat_dict_segment(
+                resolve_compacted_str_dict(
+                    codes,
+                    codes_validity,
+                    comp,
+                    (*offset, len),
+                    scratch,
+                    out,
+                )?;
+            } else {
+                resolve_uncompacted_str_dict(
                     codes,
                     codes_validity,
                     values,
-                    &retained,
-                    (off, len),
+                    (*offset, len),
                     scratch,
                     out,
-                );
-            }
-            // Sparse post-filter fast path (e.g. Q22/Q21 `WHERE Title LIKE ...`):
-            // when the dictionary is not yet cached and we would otherwise
-            // decompress all ~24K entries for a tiny filtered slice, `take()`
-            // only the unique active codes and copy them into `scratch.arena`.
-            let would_full_decompress = !scratch.shared_dicts.allow_compressed()
-                || values.as_opt::<vortex_onpair::OnPair>().is_none();
-            if len > 0
-                && len.saturating_mul(4) < values.len()
-                && would_full_decompress
-                && let Some(source) = sparse::gather_source(values)
-                && !scratch.dict_cache.contains_str(values)
-                && !scratch.shared_dicts.contains(values)?
-            {
-                return resolve_sparse_str_dict_segment(
-                    codes,
-                    codes_validity,
-                    source,
-                    off,
-                    len,
-                    scratch,
-                    out,
-                );
-            }
-            let (cached, ctx, hasher) = scratch.get_or_decode_str_with_ctx(values)?;
-            let null_h = hash_opt_bytes(hasher, None);
-            if codes_validity.all_true() {
-                visit_dict_codes(codes, off, len, ctx, |_, code| {
-                    out.push(cached.resolve(code, hasher));
-                })?;
-            } else {
-                visit_dict_codes(codes, off, len, ctx, |r, code| {
-                    if codes_validity.value(off + r) {
-                        out.push(cached.resolve(code, hasher));
-                    } else {
-                        out.push((GermanStr::NULL, null_h));
-                    }
-                })?;
+                )?;
             }
         }
         VortexColumn::OnPair { array, offset, .. } => {
@@ -691,6 +575,156 @@ pub(crate) fn resolve_str_segment(
             let null_h = hash_opt_bytes(scratch.hasher, None);
             out.resize(len, (GermanStr::NULL, null_h));
         }
+    }
+    Ok(())
+}
+
+/// Resolves a compacted string dictionary segment through its remap table into
+/// `(GermanStr, hash)` pairs, reusing retained flat dictionaries when available.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if dictionary decoding or code visitation fails.
+fn resolve_compacted_str_dict(
+    codes: &DictCodes,
+    codes_validity: &Mask,
+    comp: &CompactedDict,
+    (off, len): (usize, usize),
+    scratch: &mut WorkerScratch<'_>,
+    out: &mut Vec<(GermanStr, u64)>,
+) -> DataFusionResult<()> {
+    let remap = comp.remap.as_slice();
+    if let Some(retained) = extract_retained_flat_dict(&comp.unique_values) {
+        let (dict_slot, _) = scratch
+            .shared_dicts
+            .get_or_decode_varbinview(&comp.unique_values, scratch.ctx)?;
+        if (dict_slot as usize) >= scratch.local_dicts.len() {
+            *scratch.local_dicts = scratch.shared_dicts.snapshot();
+        }
+        let flat = retained.flat();
+        let entry_hashes = retained.entry_hashes();
+        let hasher = scratch.hasher;
+        let null_h = hash_opt_bytes(hasher, None);
+        let push_code = |code: usize, out: &mut Vec<(GermanStr, u64)>| {
+            let cid = remap[code];
+            if cid == COMPACT_NULL_ID {
+                out.push((GermanStr::NULL, null_h));
+            } else {
+                let bytes = flat
+                    .get_bytes(cid)
+                    .expect("compacted code within FlatDict bounds");
+                let gs = GermanStr::from_dict_entry(bytes, dict_slot, cid);
+                let h = match entry_hashes {
+                    Some(hashes) => hashes[cid as usize],
+                    None => hash_opt_bytes(hasher, Some(bytes)),
+                };
+                out.push((gs, h));
+            }
+        };
+        if codes_validity.all_true() {
+            visit_dict_codes(codes, off, len, scratch.ctx, |_, code| push_code(code, out))?;
+        } else {
+            visit_dict_codes(codes, off, len, scratch.ctx, |r, code| {
+                if codes_validity.value(off + r) {
+                    push_code(code, out);
+                } else {
+                    out.push((GermanStr::NULL, null_h));
+                }
+            })?;
+        }
+        return Ok(());
+    }
+    let (cached, ctx, hasher) = scratch.get_or_decode_str_with_ctx(&comp.unique_values)?;
+    let null_h = hash_opt_bytes(hasher, None);
+    let mut push_cached = |code: usize, out: &mut Vec<(GermanStr, u64)>| {
+        let cid = remap[code];
+        if cid == COMPACT_NULL_ID {
+            out.push((GermanStr::NULL, null_h));
+        } else {
+            out.push(cached.resolve(cid as usize, hasher));
+        }
+    };
+    if codes_validity.all_true() {
+        visit_dict_codes(codes, off, len, ctx, |_, code| push_cached(code, out))?;
+    } else {
+        visit_dict_codes(codes, off, len, ctx, |r, code| {
+            if codes_validity.value(off + r) {
+                push_cached(code, out);
+            } else {
+                out.push((GermanStr::NULL, null_h));
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// Resolves an uncompacted string dictionary segment using the retained-flat,
+/// sparse-gather, or decoded-dictionary fast paths.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if dictionary lookup, sparse take, or code
+/// visitation fails.
+fn resolve_uncompacted_str_dict(
+    codes: &DictCodes,
+    codes_validity: &Mask,
+    values: &VortexArrayRef,
+    (off, len): (usize, usize),
+    scratch: &mut WorkerScratch<'_>,
+    out: &mut Vec<(GermanStr, u64)>,
+) -> DataFusionResult<()> {
+    // Already-decoded `RetainedFlatDict`: `would_full_decompress == false`.
+    // Borrow bytes/offsets directly and retain the owner in `shared_dicts`
+    // without sparse `HashMap`/`take()`/arena copies or per-entry lazy tables,
+    // reusing cached `FlatDict::entry_hashes()` when cache-resident.
+    if let Some(retained) = extract_retained_flat_dict_any(values) {
+        return resolve_retained_flat_dict_segment(
+            codes,
+            codes_validity,
+            values,
+            &retained,
+            (off, len),
+            scratch,
+            out,
+        );
+    }
+    // Sparse post-filter fast path (e.g. Q22/Q21 `WHERE Title LIKE ...`):
+    // when the dictionary is not yet cached and we would otherwise
+    // decompress all ~24K entries for a tiny filtered slice, `take()`
+    // only the unique active codes and copy them into `scratch.arena`.
+    let would_full_decompress = !scratch.shared_dicts.allow_compressed()
+        || values.as_opt::<vortex_onpair::OnPair>().is_none();
+    if len > 0
+        && len.saturating_mul(4) < values.len()
+        && would_full_decompress
+        && let Some(source) = sparse::gather_source(values)
+        && !scratch.dict_cache.contains_str(values)
+        && !scratch.shared_dicts.contains(values)?
+    {
+        return resolve_sparse_str_dict_segment(
+            codes,
+            codes_validity,
+            source,
+            off,
+            len,
+            scratch,
+            out,
+        );
+    }
+    let (cached, ctx, hasher) = scratch.get_or_decode_str_with_ctx(values)?;
+    let null_h = hash_opt_bytes(hasher, None);
+    if codes_validity.all_true() {
+        visit_dict_codes(codes, off, len, ctx, |_, code| {
+            out.push(cached.resolve(code, hasher));
+        })?;
+    } else {
+        visit_dict_codes(codes, off, len, ctx, |r, code| {
+            if codes_validity.value(off + r) {
+                out.push(cached.resolve(code, hasher));
+            } else {
+                out.push((GermanStr::NULL, null_h));
+            }
+        })?;
     }
     Ok(())
 }
@@ -758,1154 +792,6 @@ fn resolve_retained_flat_dict_segment(
         })?;
     }
     Ok(())
-}
-
-/// Static codec unifying typed scalar row access and unsigned/float segment
-/// resolution without virtual dispatch or per-row allocation.
-trait ScalarSegmentCodec: Copy {
-    /// Zero sentinel written for SQL `NULL` positions in resolved value buffers.
-    const ZERO: Self;
-
-    /// Reads one entry from a canonical Vortex [`PrimitiveArray`].
-    fn read_prim(array: &PrimitiveArray, idx: usize) -> Option<Self>;
-
-    /// Reads one entry from a cached primitive dictionary.
-    fn read_dict(dict: &CachedPrimDict, code: usize) -> Option<Self>;
-
-    /// Extracts a typed value from a Vortex [`Scalar`].
-    fn read_scalar(scalar: &Scalar) -> Option<Self>;
-
-    /// Extracts a typed value from an Arrow fallback array.
-    fn read_arrow(array: &dyn arrow::array::Array, idx: usize) -> Option<Self>;
-
-    /// Resolves a contiguous slice of a canonical Vortex [`PrimitiveArray`]
-    /// into `out_vals` (and `out_valid` when nulls are present), hoisting
-    /// `PType` dispatch outside the row loop.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `off + len` exceeds `array.len()` or `validity.len()`.
-    fn resolve_prim_slice(
-        array: &PrimitiveArray,
-        validity: &Mask,
-        off: usize,
-        len: usize,
-        out_vals: &mut Vec<Self>,
-        out_valid: &mut Vec<u8>,
-    ) -> bool {
-        if validity.all_true() {
-            for r in 0..len {
-                out_vals.push(Self::read_prim(array, off + r).unwrap_or(Self::ZERO));
-            }
-            false
-        } else {
-            out_valid.reserve(len);
-            let mut any_null = false;
-            for r in 0..len {
-                if validity.value(off + r) {
-                    out_vals.push(Self::read_prim(array, off + r).unwrap_or(Self::ZERO));
-                    out_valid.push(1);
-                } else {
-                    out_vals.push(Self::ZERO);
-                    out_valid.push(0);
-                    any_null = true;
-                }
-            }
-            any_null
-        }
-    }
-
-    /// Resolves a contiguous slice of an Arrow fallback array into `out_vals`
-    /// (and `out_valid` when nulls are present), hoisting type downcast
-    /// outside the row loop.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `off + len` exceeds `array.len()`.
-    fn resolve_arrow_slice(
-        array: &dyn arrow::array::Array,
-        off: usize,
-        len: usize,
-        out_vals: &mut Vec<Self>,
-        out_valid: &mut Vec<u8>,
-    ) -> bool {
-        if array.null_count() == 0 {
-            for r in 0..len {
-                out_vals.push(Self::read_arrow(array, off + r).unwrap_or(Self::ZERO));
-            }
-            false
-        } else {
-            out_valid.reserve(len);
-            let mut any_null = false;
-            for r in 0..len {
-                if let Some(v) = Self::read_arrow(array, off + r) {
-                    out_vals.push(v);
-                    out_valid.push(1);
-                } else {
-                    out_vals.push(Self::ZERO);
-                    out_valid.push(0);
-                    any_null = true;
-                }
-            }
-            any_null
-        }
-    }
-}
-
-impl ScalarSegmentCodec for i64 {
-    const ZERO: Self = 0;
-
-    #[inline]
-    fn read_prim(array: &PrimitiveArray, idx: usize) -> Option<Self> {
-        read_prim_i64(array, idx)
-    }
-
-    #[inline]
-    fn read_dict(dict: &CachedPrimDict, code: usize) -> Option<Self> {
-        dict.get_i64(code)
-    }
-
-    #[inline]
-    fn read_scalar(scalar: &Scalar) -> Option<Self> {
-        scalar_as_i64(scalar)
-    }
-
-    #[inline]
-    fn read_arrow(array: &dyn arrow::array::Array, idx: usize) -> Option<Self> {
-        read_arrow_i64(array, idx)
-    }
-}
-
-impl ScalarSegmentCodec for u64 {
-    const ZERO: Self = 0;
-
-    #[inline]
-    fn read_prim(array: &PrimitiveArray, idx: usize) -> Option<Self> {
-        read_prim_u64(array, idx)
-    }
-
-    #[inline]
-    fn read_dict(dict: &CachedPrimDict, code: usize) -> Option<Self> {
-        dict.get_u64(code)
-    }
-
-    #[inline]
-    fn read_scalar(scalar: &Scalar) -> Option<Self> {
-        scalar_as_u64(scalar)
-    }
-
-    #[inline]
-    fn read_arrow(array: &dyn arrow::array::Array, idx: usize) -> Option<Self> {
-        read_arrow_u64(array, idx)
-    }
-
-    fn resolve_prim_slice(
-        array: &PrimitiveArray,
-        validity: &Mask,
-        off: usize,
-        len: usize,
-        out_vals: &mut Vec<Self>,
-        out_valid: &mut Vec<u8>,
-    ) -> bool {
-        macro_rules! resolve_slice {
-            ($slice:expr, $conv:expr) => {{
-                let vals = &$slice[off..off + len];
-                if validity.all_true() {
-                    out_vals.extend(vals.iter().map(|&v| ($conv)(v)));
-                    false
-                } else {
-                    out_valid.reserve(len);
-                    let mut any_null = false;
-                    for (r, &v) in vals.iter().enumerate() {
-                        if validity.value(off + r) {
-                            out_vals.push(($conv)(v));
-                            out_valid.push(1);
-                        } else {
-                            out_vals.push(0);
-                            out_valid.push(0);
-                            any_null = true;
-                        }
-                    }
-                    any_null
-                }
-            }};
-        }
-        match array.ptype() {
-            PType::U8 => resolve_slice!(array.as_slice::<u8>(), u64::from),
-            PType::U16 => resolve_slice!(array.as_slice::<u16>(), u64::from),
-            PType::U32 => resolve_slice!(array.as_slice::<u32>(), u64::from),
-            PType::U64 => {
-                let vals = &array.as_slice::<u64>()[off..off + len];
-                if validity.all_true() {
-                    out_vals.extend_from_slice(vals);
-                    false
-                } else {
-                    resolve_slice!(array.as_slice::<u64>(), |v: u64| v)
-                }
-            }
-            PType::I8 => {
-                resolve_slice!(array.as_slice::<i8>(), |v: i8| i64::from(v).cast_unsigned())
-            }
-            PType::I16 => resolve_slice!(array.as_slice::<i16>(), |v: i16| i64::from(v)
-                .cast_unsigned()),
-            PType::I32 => resolve_slice!(array.as_slice::<i32>(), |v: i32| i64::from(v)
-                .cast_unsigned()),
-            PType::I64 => resolve_slice!(array.as_slice::<i64>(), i64::cast_unsigned),
-            _ => {
-                out_vals.resize(out_vals.len() + len, 0);
-                if validity.all_true() {
-                    false
-                } else {
-                    out_valid.reserve(len);
-                    let mut any_null = false;
-                    for r in 0..len {
-                        let valid = validity.value(off + r);
-                        out_valid.push(u8::from(valid));
-                        any_null |= !valid;
-                    }
-                    any_null
-                }
-            }
-        }
-    }
-
-    fn resolve_arrow_slice(
-        array: &dyn arrow::array::Array,
-        off: usize,
-        len: usize,
-        out_vals: &mut Vec<Self>,
-        out_valid: &mut Vec<u8>,
-    ) -> bool {
-        let no_nulls = array.null_count() == 0;
-        macro_rules! resolve_arrow {
-            ($arr_ty:ty, $conv:expr) => {{
-                if let Some(typed) = array.as_any().downcast_ref::<$arr_ty>() {
-                    let vals = &typed.values()[off..off + len];
-                    if no_nulls {
-                        out_vals.extend(vals.iter().map(|&v| ($conv)(v)));
-                        return false;
-                    }
-                    out_valid.reserve(len);
-                    let mut any_null = false;
-                    for (r, &v) in vals.iter().enumerate() {
-                        if typed.is_valid(off + r) {
-                            out_vals.push(($conv)(v));
-                            out_valid.push(1);
-                        } else {
-                            out_vals.push(0);
-                            out_valid.push(0);
-                            any_null = true;
-                        }
-                    }
-                    return any_null;
-                }
-            }};
-        }
-        match array.data_type() {
-            DataType::UInt8 => resolve_arrow!(UInt8Array, u64::from),
-            DataType::UInt16 => resolve_arrow!(UInt16Array, u64::from),
-            DataType::UInt32 => resolve_arrow!(UInt32Array, u64::from),
-            DataType::UInt64 => {
-                if let Some(typed) = array.as_any().downcast_ref::<UInt64Array>()
-                    && no_nulls
-                {
-                    out_vals.extend_from_slice(&typed.values()[off..off + len]);
-                    return false;
-                }
-                resolve_arrow!(UInt64Array, |v: u64| v);
-            }
-            DataType::Int8 => resolve_arrow!(Int8Array, |v: i8| i64::from(v).cast_unsigned()),
-            DataType::Int16 => resolve_arrow!(Int16Array, |v: i16| i64::from(v).cast_unsigned()),
-            DataType::Int32 => resolve_arrow!(Int32Array, |v: i32| i64::from(v).cast_unsigned()),
-            DataType::Int64 => resolve_arrow!(Int64Array, i64::cast_unsigned),
-            _ => {}
-        }
-        if no_nulls {
-            for r in 0..len {
-                out_vals.push(read_arrow_u64(array, off + r).unwrap_or(0));
-            }
-            false
-        } else {
-            out_valid.reserve(len);
-            let mut any_null = false;
-            for r in 0..len {
-                if let Some(v) = read_arrow_u64(array, off + r) {
-                    out_vals.push(v);
-                    out_valid.push(1);
-                } else {
-                    out_vals.push(0);
-                    out_valid.push(0);
-                    any_null = true;
-                }
-            }
-            any_null
-        }
-    }
-}
-
-impl ScalarSegmentCodec for f64 {
-    const ZERO: Self = 0.0;
-
-    #[inline]
-    fn read_prim(array: &PrimitiveArray, idx: usize) -> Option<Self> {
-        read_prim_f64(array, idx)
-    }
-
-    #[inline]
-    fn read_dict(dict: &CachedPrimDict, code: usize) -> Option<Self> {
-        dict.get_f64(code)
-    }
-
-    #[inline]
-    fn read_scalar(scalar: &Scalar) -> Option<Self> {
-        scalar_as_f64(scalar)
-    }
-
-    #[inline]
-    fn read_arrow(array: &dyn arrow::array::Array, idx: usize) -> Option<Self> {
-        read_arrow_f64(array, idx)
-    }
-
-    fn resolve_prim_slice(
-        array: &PrimitiveArray,
-        validity: &Mask,
-        off: usize,
-        len: usize,
-        out_vals: &mut Vec<Self>,
-        out_valid: &mut Vec<u8>,
-    ) -> bool {
-        macro_rules! resolve_slice {
-            ($slice:expr, $conv:expr) => {{
-                let vals = &$slice[off..off + len];
-                if validity.all_true() {
-                    out_vals.extend(vals.iter().map(|&v| ($conv)(v)));
-                    false
-                } else {
-                    out_valid.reserve(len);
-                    let mut any_null = false;
-                    for (r, &v) in vals.iter().enumerate() {
-                        if validity.value(off + r) {
-                            out_vals.push(($conv)(v));
-                            out_valid.push(1);
-                        } else {
-                            out_vals.push(0.0);
-                            out_valid.push(0);
-                            any_null = true;
-                        }
-                    }
-                    any_null
-                }
-            }};
-        }
-        match array.ptype() {
-            PType::F64 => {
-                let vals = &array.as_slice::<f64>()[off..off + len];
-                if validity.all_true() {
-                    out_vals.extend_from_slice(vals);
-                    false
-                } else {
-                    resolve_slice!(array.as_slice::<f64>(), |v: f64| v)
-                }
-            }
-            PType::F32 => resolve_slice!(array.as_slice::<f32>(), f64::from),
-            PType::I8 => resolve_slice!(array.as_slice::<i8>(), f64::from),
-            PType::I16 => resolve_slice!(array.as_slice::<i16>(), f64::from),
-            PType::I32 => resolve_slice!(array.as_slice::<i32>(), f64::from),
-            PType::I64 => resolve_slice!(array.as_slice::<i64>(), |v: i64| v as f64),
-            PType::U8 => resolve_slice!(array.as_slice::<u8>(), f64::from),
-            PType::U16 => resolve_slice!(array.as_slice::<u16>(), f64::from),
-            PType::U32 => resolve_slice!(array.as_slice::<u32>(), f64::from),
-            PType::U64 => resolve_slice!(array.as_slice::<u64>(), |v: u64| v as f64),
-            PType::F16 => {
-                if validity.all_true() {
-                    for r in 0..len {
-                        out_vals.push(read_prim_f64(array, off + r).unwrap_or(0.0));
-                    }
-                    false
-                } else {
-                    out_valid.reserve(len);
-                    let mut any_null = false;
-                    for r in 0..len {
-                        if validity.value(off + r) {
-                            out_vals.push(read_prim_f64(array, off + r).unwrap_or(0.0));
-                            out_valid.push(1);
-                        } else {
-                            out_vals.push(0.0);
-                            out_valid.push(0);
-                            any_null = true;
-                        }
-                    }
-                    any_null
-                }
-            }
-        }
-    }
-
-    fn resolve_arrow_slice(
-        array: &dyn arrow::array::Array,
-        off: usize,
-        len: usize,
-        out_vals: &mut Vec<Self>,
-        out_valid: &mut Vec<u8>,
-    ) -> bool {
-        let no_nulls = array.null_count() == 0;
-        macro_rules! resolve_arrow {
-            ($arr_ty:ty, $conv:expr) => {{
-                if let Some(typed) = array.as_any().downcast_ref::<$arr_ty>() {
-                    let vals = &typed.values()[off..off + len];
-                    if no_nulls {
-                        out_vals.extend(vals.iter().map(|&v| ($conv)(v)));
-                        return false;
-                    }
-                    out_valid.reserve(len);
-                    let mut any_null = false;
-                    for (r, &v) in vals.iter().enumerate() {
-                        if typed.is_valid(off + r) {
-                            out_vals.push(($conv)(v));
-                            out_valid.push(1);
-                        } else {
-                            out_vals.push(0.0);
-                            out_valid.push(0);
-                            any_null = true;
-                        }
-                    }
-                    return any_null;
-                }
-            }};
-        }
-        match array.data_type() {
-            DataType::Float64 => {
-                if let Some(typed) = array.as_any().downcast_ref::<Float64Array>()
-                    && no_nulls
-                {
-                    out_vals.extend_from_slice(&typed.values()[off..off + len]);
-                    return false;
-                }
-                resolve_arrow!(Float64Array, |v: f64| v);
-            }
-            DataType::Float32 => resolve_arrow!(Float32Array, f64::from),
-            DataType::Int8 => resolve_arrow!(Int8Array, f64::from),
-            DataType::Int16 => resolve_arrow!(Int16Array, f64::from),
-            DataType::Int32 => resolve_arrow!(Int32Array, f64::from),
-            DataType::Int64 => resolve_arrow!(Int64Array, |v: i64| v as f64),
-            DataType::UInt8 => resolve_arrow!(UInt8Array, f64::from),
-            DataType::UInt16 => resolve_arrow!(UInt16Array, f64::from),
-            DataType::UInt32 => resolve_arrow!(UInt32Array, f64::from),
-            DataType::UInt64 => resolve_arrow!(UInt64Array, |v: u64| v as f64),
-            _ => {}
-        }
-        if no_nulls {
-            for r in 0..len {
-                out_vals.push(read_arrow_f64(array, off + r).unwrap_or(0.0));
-            }
-            false
-        } else {
-            out_valid.reserve(len);
-            let mut any_null = false;
-            for r in 0..len {
-                if let Some(v) = read_arrow_f64(array, off + r) {
-                    out_vals.push(v);
-                    out_valid.push(1);
-                } else {
-                    out_vals.push(0.0);
-                    out_valid.push(0);
-                    any_null = true;
-                }
-            }
-            any_null
-        }
-    }
-}
-
-/// Shared representation traversal for reading a single typed scalar row from
-/// any [`VortexColumn`] variant.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] if dictionary decoding fails.
-#[inline]
-fn read_typed_col_row<T: ScalarSegmentCodec>(
-    col: &VortexColumn,
-    row: usize,
-    dict_cache: &mut DictValuesCache,
-    ctx: &mut ExecutionCtx,
-) -> DataFusionResult<Option<T>> {
-    match col {
-        VortexColumn::Primitive {
-            array,
-            validity,
-            offset,
-            ..
-        } => {
-            let idx = *offset + row;
-            Ok(validity
-                .value(idx)
-                .then(|| T::read_prim(array, idx))
-                .flatten())
-        }
-        VortexColumn::PackedPrimitive {
-            array,
-            validity,
-            offset,
-            ..
-        } => {
-            let idx = *offset + row;
-            if !validity.value(idx) {
-                return Ok(None);
-            }
-            let prim = array
-                .slice(idx..idx + 1)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-                .execute::<PrimitiveArray>(ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            Ok(T::read_prim(&prim, 0))
-        }
-        VortexColumn::RunEnd {
-            ends,
-            values,
-            values_validity,
-            offset,
-            ..
-        } => {
-            let run_idx = find_run_end_index(ends, *offset + row);
-            Ok(values_validity
-                .value(run_idx)
-                .then(|| T::read_prim(values, run_idx))
-                .flatten())
-        }
-        VortexColumn::Constant { scalar, .. } => Ok(T::read_scalar(scalar)),
-        VortexColumn::OnPair { .. } => Ok(None),
-        VortexColumn::ArrowFallback { array, offset, .. } => {
-            Ok(T::read_arrow(array.as_ref(), *offset + row))
-        }
-        VortexColumn::Dict {
-            codes,
-            codes_validity,
-            values,
-            offset,
-            ..
-        } => {
-            let idx = *offset + row;
-            if !codes_validity.value(idx) {
-                return Ok(None);
-            }
-            let code = codes.read_at(idx, ctx)?;
-            Ok(T::read_dict(
-                dict_cache.get_or_decode_prim(values, ctx)?,
-                code,
-            ))
-        }
-    }
-}
-
-/// Reads row `row` of an integer/temporal [`VortexColumn`] as `Option<i64>`.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] if dictionary decoding fails.
-#[inline]
-pub(crate) fn read_i64_col_row(
-    col: &VortexColumn,
-    row: usize,
-    dict_cache: &mut DictValuesCache,
-    ctx: &mut ExecutionCtx,
-) -> DataFusionResult<Option<i64>> {
-    read_typed_col_row::<i64>(col, row, dict_cache, ctx)
-}
-
-/// Reads row `row` of an unsigned integer [`VortexColumn`] as `Option<u64>`.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] if dictionary decoding fails.
-#[inline]
-pub(crate) fn read_u64_col_row(
-    col: &VortexColumn,
-    row: usize,
-    dict_cache: &mut DictValuesCache,
-    ctx: &mut ExecutionCtx,
-) -> DataFusionResult<Option<u64>> {
-    read_typed_col_row::<u64>(col, row, dict_cache, ctx)
-}
-
-/// Reads row `row` of a numeric [`VortexColumn`] as `Option<f64>`.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] if dictionary decoding fails.
-#[inline]
-pub(crate) fn read_f64_col_row(
-    col: &VortexColumn,
-    row: usize,
-    dict_cache: &mut DictValuesCache,
-    ctx: &mut ExecutionCtx,
-) -> DataFusionResult<Option<f64>> {
-    read_typed_col_row::<f64>(col, row, dict_cache, ctx)
-}
-
-/// Downcasts an Arrow array to `$ty` and applies `$f` to `arr.value($idx)`.
-macro_rules! downcast_prim {
-    ($array:expr, $idx:expr, $ty:ty, $f:expr) => {
-        $array
-            .as_any()
-            .downcast_ref::<$ty>()
-            .map(|a| ($f)(a.value($idx)))
-    };
-}
-
-/// Resolves an entire numeric [`VortexColumn`] segment into `out_vals` (`i64`)
-/// and `out_valid` (`u8` `0`/`1`, populated only when `has_nulls == true`),
-/// hoisting `VortexColumn` dispatch and `DictValuesCache::get_or_decode_prim`
-/// outside the row loop.
-///
-/// Returns `Ok(has_nulls)`.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] if dictionary decoding fails.
-pub(crate) fn resolve_i64_segment(
-    col: &VortexColumn,
-    len: usize,
-    dict_cache: &mut DictValuesCache,
-    ctx: &mut ExecutionCtx,
-    out_vals: &mut Vec<i64>,
-    out_valid: &mut Vec<u8>,
-) -> DataFusionResult<bool> {
-    out_vals.clear();
-    out_valid.clear();
-    out_vals.reserve(len);
-    match col {
-        VortexColumn::Primitive {
-            array,
-            validity,
-            offset,
-            ..
-        } => {
-            let off = *offset;
-            macro_rules! resolve_prim_i64 {
-                ($slice:expr, $conv:expr) => {{
-                    let vals = &$slice[off..off + len];
-                    if validity.all_true() {
-                        out_vals.extend(vals.iter().map(|&v| ($conv)(v)));
-                        Ok(false)
-                    } else {
-                        out_valid.reserve(len);
-                        let mut any_null = false;
-                        for (r, &v) in vals.iter().enumerate() {
-                            if validity.value(off + r) {
-                                out_vals.push(($conv)(v));
-                                out_valid.push(1);
-                            } else {
-                                out_vals.push(0);
-                                out_valid.push(0);
-                                any_null = true;
-                            }
-                        }
-                        Ok(any_null)
-                    }
-                }};
-            }
-            match array.ptype() {
-                PType::I8 => resolve_prim_i64!(array.as_slice::<i8>(), i64::from),
-                PType::I16 => resolve_prim_i64!(array.as_slice::<i16>(), i64::from),
-                PType::I32 => resolve_prim_i64!(array.as_slice::<i32>(), i64::from),
-                PType::I64 => {
-                    if validity.all_true() {
-                        out_vals.extend_from_slice(&array.as_slice::<i64>()[off..off + len]);
-                        Ok(false)
-                    } else {
-                        resolve_prim_i64!(array.as_slice::<i64>(), |v: i64| v)
-                    }
-                }
-                PType::U8 => resolve_prim_i64!(array.as_slice::<u8>(), i64::from),
-                PType::U16 => resolve_prim_i64!(array.as_slice::<u16>(), i64::from),
-                PType::U32 => resolve_prim_i64!(array.as_slice::<u32>(), i64::from),
-                PType::U64 => resolve_prim_i64!(array.as_slice::<u64>(), u64::cast_signed),
-                _ => {
-                    out_vals.resize(len, 0);
-                    if validity.all_true() {
-                        Ok(false)
-                    } else {
-                        out_valid.reserve(len);
-                        let mut any_null = false;
-                        for r in 0..len {
-                            let valid = validity.value(off + r);
-                            out_valid.push(u8::from(valid));
-                            any_null |= !valid;
-                        }
-                        Ok(any_null)
-                    }
-                }
-            }
-        }
-        VortexColumn::PackedPrimitive {
-            array,
-            validity,
-            offset,
-            ..
-        } => {
-            let off = *offset;
-            let sliced = if off == 0 && len == array.len() {
-                array.clone()
-            } else {
-                array
-                    .slice(off..off + len)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?
-            };
-            let all_valid = validity.all_true();
-            let mut any_null = false;
-            if !all_valid {
-                out_valid.reserve(len);
-            }
-            macro_rules! unpack_i64 {
-                ($ty:ty, $conv:expr) => {{
-                    let mut scratch = [<$ty>::default(); FL_CHUNK_SIZE];
-                    let mut row_idx = 0usize;
-                    unpack_primitive_chunks(&sliced, &mut scratch, ctx, |chunk| {
-                        if all_valid {
-                            for &v in chunk {
-                                out_vals.push(($conv)(v));
-                            }
-                        } else {
-                            for &v in chunk {
-                                if validity.value(off + row_idx) {
-                                    out_vals.push(($conv)(v));
-                                    out_valid.push(1);
-                                } else {
-                                    out_vals.push(0);
-                                    out_valid.push(0);
-                                    any_null = true;
-                                }
-                                row_idx += 1;
-                            }
-                        }
-                    })
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?
-                }};
-            }
-            let handled = match sliced.dtype() {
-                DType::Primitive(PType::I8, _) => unpack_i64!(i8, i64::from),
-                DType::Primitive(PType::I16, _) => unpack_i64!(i16, i64::from),
-                DType::Primitive(PType::I32, _) => unpack_i64!(i32, i64::from),
-                DType::Primitive(PType::I64, _) => unpack_i64!(i64, |v: i64| v),
-                DType::Primitive(PType::U8, _) => unpack_i64!(u8, i64::from),
-                DType::Primitive(PType::U16, _) => unpack_i64!(u16, i64::from),
-                DType::Primitive(PType::U32, _) => unpack_i64!(u32, i64::from),
-                DType::Primitive(PType::U64, _) => unpack_i64!(u64, u64::cast_signed),
-                _ => false,
-            };
-            if handled {
-                Ok(any_null)
-            } else {
-                let prim = sliced
-                    .execute::<PrimitiveArray>(ctx)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                if all_valid {
-                    for r in 0..len {
-                        out_vals.push(i64::read_prim(&prim, r).unwrap_or(0));
-                    }
-                    Ok(false)
-                } else {
-                    for r in 0..len {
-                        if validity.value(off + r) {
-                            out_vals.push(i64::read_prim(&prim, r).unwrap_or(0));
-                            out_valid.push(1);
-                        } else {
-                            out_vals.push(0);
-                            out_valid.push(0);
-                            any_null = true;
-                        }
-                    }
-                    Ok(any_null)
-                }
-            }
-        }
-        VortexColumn::Dict {
-            codes,
-            codes_validity,
-            values,
-            offset,
-            ..
-        } => {
-            let off = *offset;
-            let cached = dict_cache.get_or_decode_prim(values, ctx)?;
-            macro_rules! resolve_dict_i64 {
-                ($dvals:expr, $conv:expr) => {{
-                    if codes_validity.all_true() && cached.validity.all_true() {
-                        visit_dict_codes(codes, off, len, ctx, |_, code| {
-                            out_vals.push(($conv)($dvals[code]));
-                        })?;
-                        Ok(false)
-                    } else {
-                        out_valid.reserve(len);
-                        let mut any_null = false;
-                        visit_dict_codes(codes, off, len, ctx, |r, code| {
-                            if codes_validity.value(off + r) && cached.validity.value(code) {
-                                out_vals.push(($conv)($dvals[code]));
-                                out_valid.push(1);
-                            } else {
-                                out_vals.push(0);
-                                out_valid.push(0);
-                                any_null = true;
-                            }
-                        })?;
-                        Ok(any_null)
-                    }
-                }};
-            }
-            match cached.values.ptype() {
-                PType::I8 => resolve_dict_i64!(cached.values.as_slice::<i8>(), i64::from),
-                PType::I16 => resolve_dict_i64!(cached.values.as_slice::<i16>(), i64::from),
-                PType::I32 => resolve_dict_i64!(cached.values.as_slice::<i32>(), i64::from),
-                PType::I64 => resolve_dict_i64!(cached.values.as_slice::<i64>(), |v: i64| v),
-                PType::U8 => resolve_dict_i64!(cached.values.as_slice::<u8>(), i64::from),
-                PType::U16 => resolve_dict_i64!(cached.values.as_slice::<u16>(), i64::from),
-                PType::U32 => resolve_dict_i64!(cached.values.as_slice::<u32>(), i64::from),
-                PType::U64 => resolve_dict_i64!(cached.values.as_slice::<u64>(), u64::cast_signed),
-                _ => {
-                    out_vals.resize(len, 0);
-                    out_valid.resize(len, 0);
-                    Ok(len > 0)
-                }
-            }
-        }
-        VortexColumn::RunEnd {
-            ends,
-            values,
-            values_validity,
-            offset,
-            ..
-        } => {
-            let off = *offset;
-            let all_valid = values_validity.all_true();
-            macro_rules! resolve_ree_i64 {
-                ($slice:expr, $conv:expr) => {{
-                    let vals = $slice;
-                    if all_valid {
-                        visit_run_ends(ends, off, len, |run_idx, _, run_len| {
-                            out_vals.resize(out_vals.len() + run_len, ($conv)(vals[run_idx]));
-                        });
-                        Ok(false)
-                    } else {
-                        out_valid.reserve(len);
-                        let mut any_null = false;
-                        visit_run_ends(ends, off, len, |run_idx, _, run_len| {
-                            if values_validity.value(run_idx) {
-                                out_vals.resize(out_vals.len() + run_len, ($conv)(vals[run_idx]));
-                                out_valid.resize(out_valid.len() + run_len, 1);
-                            } else {
-                                out_vals.resize(out_vals.len() + run_len, 0);
-                                out_valid.resize(out_valid.len() + run_len, 0);
-                                any_null = true;
-                            }
-                        });
-                        Ok(any_null)
-                    }
-                }};
-            }
-            match values.ptype() {
-                PType::I8 => resolve_ree_i64!(values.as_slice::<i8>(), i64::from),
-                PType::I16 => resolve_ree_i64!(values.as_slice::<i16>(), i64::from),
-                PType::I32 => resolve_ree_i64!(values.as_slice::<i32>(), i64::from),
-                PType::I64 => resolve_ree_i64!(values.as_slice::<i64>(), |v: i64| v),
-                PType::U8 => resolve_ree_i64!(values.as_slice::<u8>(), i64::from),
-                PType::U16 => resolve_ree_i64!(values.as_slice::<u16>(), i64::from),
-                PType::U32 => resolve_ree_i64!(values.as_slice::<u32>(), i64::from),
-                PType::U64 => resolve_ree_i64!(values.as_slice::<u64>(), u64::cast_signed),
-                _ => {
-                    out_vals.resize(len, 0);
-                    out_valid.resize(len, 0);
-                    Ok(len > 0)
-                }
-            }
-        }
-        VortexColumn::Constant { scalar, .. } => {
-            if let Some(v) = scalar_as_i64(scalar) {
-                out_vals.resize(len, v);
-                Ok(false)
-            } else {
-                out_vals.resize(len, 0);
-                out_valid.resize(len, 0);
-                Ok(len > 0)
-            }
-        }
-        VortexColumn::OnPair { .. } => {
-            out_vals.resize(len, 0);
-            out_valid.resize(len, 0);
-            Ok(len > 0)
-        }
-        VortexColumn::ArrowFallback { array, offset, .. } => {
-            let off = *offset;
-            let arr = array.as_ref();
-            let no_nulls = arr.null_count() == 0;
-            macro_rules! resolve_arrow_i64 {
-                ($arr_ty:ty, $conv:expr) => {{
-                    if let Some(typed) = arr.as_any().downcast_ref::<$arr_ty>() {
-                        let vals = &typed.values()[off..off + len];
-                        if no_nulls {
-                            out_vals.extend(vals.iter().map(|&v| ($conv)(v)));
-                            return Ok(false);
-                        }
-                        out_valid.reserve(len);
-                        let mut any_null = false;
-                        for (r, &v) in vals.iter().enumerate() {
-                            if typed.is_valid(off + r) {
-                                out_vals.push(($conv)(v));
-                                out_valid.push(1);
-                            } else {
-                                out_vals.push(0);
-                                out_valid.push(0);
-                                any_null = true;
-                            }
-                        }
-                        return Ok(any_null);
-                    }
-                }};
-            }
-            match arr.data_type() {
-                DataType::Int8 => resolve_arrow_i64!(Int8Array, i64::from),
-                DataType::Int16 => resolve_arrow_i64!(Int16Array, i64::from),
-                DataType::Int32 => resolve_arrow_i64!(Int32Array, i64::from),
-                DataType::Int64 => {
-                    if let Some(typed) = arr.as_any().downcast_ref::<Int64Array>()
-                        && no_nulls
-                    {
-                        out_vals.extend_from_slice(&typed.values()[off..off + len]);
-                        return Ok(false);
-                    }
-                    resolve_arrow_i64!(Int64Array, |v: i64| v);
-                }
-                DataType::UInt8 => resolve_arrow_i64!(UInt8Array, i64::from),
-                DataType::UInt16 => resolve_arrow_i64!(UInt16Array, i64::from),
-                DataType::UInt32 => resolve_arrow_i64!(UInt32Array, i64::from),
-                DataType::UInt64 => resolve_arrow_i64!(UInt64Array, u64::cast_signed),
-                DataType::Date32 => resolve_arrow_i64!(Date32Array, i64::from),
-                DataType::Date64 => resolve_arrow_i64!(Date64Array, |v: i64| v),
-                DataType::Timestamp(arrow::datatypes::TimeUnit::Second, _) => {
-                    resolve_arrow_i64!(TimestampSecondArray, |v: i64| v);
-                }
-                DataType::Timestamp(arrow::datatypes::TimeUnit::Millisecond, _) => {
-                    resolve_arrow_i64!(TimestampMillisecondArray, |v: i64| v);
-                }
-                DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, _) => {
-                    resolve_arrow_i64!(TimestampMicrosecondArray, |v: i64| v);
-                }
-                DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, _) => {
-                    resolve_arrow_i64!(TimestampNanosecondArray, |v: i64| v);
-                }
-                _ => {}
-            }
-            if no_nulls {
-                for r in 0..len {
-                    out_vals.push(read_arrow_i64(arr, off + r).unwrap_or(0));
-                }
-                Ok(false)
-            } else {
-                out_valid.reserve(len);
-                let mut any_null = false;
-                for r in 0..len {
-                    if let Some(v) = read_arrow_i64(arr, off + r) {
-                        out_vals.push(v);
-                        out_valid.push(1);
-                    } else {
-                        out_vals.push(0);
-                        out_valid.push(0);
-                        any_null = true;
-                    }
-                }
-                Ok(any_null)
-            }
-        }
-    }
-}
-
-/// Shared segment resolver for unsigned (`u64`) and floating-point (`f64`)
-/// columns, hoisting `VortexColumn` dispatch and dictionary decoding outside
-/// the row loop.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] if dictionary decoding fails.
-fn resolve_typed_prim_segment<T: ScalarSegmentCodec>(
-    col: &VortexColumn,
-    len: usize,
-    dict_cache: &mut DictValuesCache,
-    ctx: &mut ExecutionCtx,
-    out_vals: &mut Vec<T>,
-    out_valid: &mut Vec<u8>,
-) -> DataFusionResult<bool> {
-    out_vals.clear();
-    out_valid.clear();
-    out_vals.reserve(len);
-    match col {
-        VortexColumn::Primitive {
-            array,
-            validity,
-            offset,
-            ..
-        } => Ok(T::resolve_prim_slice(
-            array, validity, *offset, len, out_vals, out_valid,
-        )),
-        VortexColumn::PackedPrimitive {
-            array,
-            validity,
-            offset,
-            ..
-        } => {
-            let off = *offset;
-            let sliced = if off == 0 && len == array.len() {
-                array.clone()
-            } else {
-                array
-                    .slice(off..off + len)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?
-            };
-            let prim = sliced
-                .execute::<PrimitiveArray>(ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            if validity.all_true() {
-                for r in 0..len {
-                    out_vals.push(T::read_prim(&prim, r).unwrap_or(T::ZERO));
-                }
-                Ok(false)
-            } else {
-                out_valid.reserve(len);
-                let mut any_null = false;
-                for r in 0..len {
-                    if validity.value(off + r) {
-                        out_vals.push(T::read_prim(&prim, r).unwrap_or(T::ZERO));
-                        out_valid.push(1);
-                    } else {
-                        out_vals.push(T::ZERO);
-                        out_valid.push(0);
-                        any_null = true;
-                    }
-                }
-                Ok(any_null)
-            }
-        }
-        VortexColumn::Dict {
-            codes,
-            codes_validity,
-            values,
-            offset,
-            ..
-        } => {
-            let off = *offset;
-            let cached = dict_cache.get_or_decode_prim(values, ctx)?;
-            if codes_validity.all_true() && cached.validity.all_true() {
-                visit_dict_codes(codes, off, len, ctx, |_, code| {
-                    out_vals.push(T::read_prim(&cached.values, code).unwrap_or(T::ZERO));
-                })?;
-                Ok(false)
-            } else {
-                out_valid.reserve(len);
-                let mut any_null = false;
-                visit_dict_codes(codes, off, len, ctx, |r, code| {
-                    if codes_validity.value(off + r)
-                        && let Some(v) = T::read_dict(cached, code)
-                    {
-                        out_vals.push(v);
-                        out_valid.push(1);
-                    } else {
-                        out_vals.push(T::ZERO);
-                        out_valid.push(0);
-                        any_null = true;
-                    }
-                })?;
-                Ok(any_null)
-            }
-        }
-        VortexColumn::RunEnd {
-            ends,
-            values,
-            values_validity,
-            offset,
-            ..
-        } => {
-            let off = *offset;
-            if values_validity.all_true() {
-                visit_run_ends(ends, off, len, |run_idx, _, run_len| {
-                    let v = T::read_prim(values, run_idx).unwrap_or(T::ZERO);
-                    out_vals.resize(out_vals.len() + run_len, v);
-                });
-                Ok(false)
-            } else {
-                out_valid.reserve(len);
-                let mut any_null = false;
-                visit_run_ends(ends, off, len, |run_idx, _, run_len| {
-                    if values_validity.value(run_idx) {
-                        let v = T::read_prim(values, run_idx).unwrap_or(T::ZERO);
-                        out_vals.resize(out_vals.len() + run_len, v);
-                        out_valid.resize(out_valid.len() + run_len, 1);
-                    } else {
-                        out_vals.resize(out_vals.len() + run_len, T::ZERO);
-                        out_valid.resize(out_valid.len() + run_len, 0);
-                        any_null = true;
-                    }
-                });
-                Ok(any_null)
-            }
-        }
-        VortexColumn::Constant { scalar, .. } => {
-            if let Some(v) = T::read_scalar(scalar) {
-                out_vals.resize(len, v);
-                Ok(false)
-            } else {
-                out_vals.resize(len, T::ZERO);
-                out_valid.resize(len, 0);
-                Ok(len > 0)
-            }
-        }
-        VortexColumn::OnPair { .. } => {
-            out_vals.resize(len, T::ZERO);
-            out_valid.resize(len, 0);
-            Ok(len > 0)
-        }
-        VortexColumn::ArrowFallback { array, offset, .. } => Ok(T::resolve_arrow_slice(
-            array.as_ref(),
-            *offset,
-            len,
-            out_vals,
-            out_valid,
-        )),
-    }
-}
-
-/// Resolves an entire unsigned numeric [`VortexColumn`] segment into `out_vals` (`u64`)
-/// and `out_valid` (`u8` `0`/`1`, populated only when `has_nulls == true`), hoisting
-/// `VortexColumn` dispatch and `DictValuesCache::get_or_decode_prim` outside the row loop.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] if dictionary decoding fails.
-pub(crate) fn resolve_u64_segment(
-    col: &VortexColumn,
-    len: usize,
-    dict_cache: &mut DictValuesCache,
-    ctx: &mut ExecutionCtx,
-    out_vals: &mut Vec<u64>,
-    out_valid: &mut Vec<u8>,
-) -> DataFusionResult<bool> {
-    resolve_typed_prim_segment::<u64>(col, len, dict_cache, ctx, out_vals, out_valid)
-}
-
-/// Resolves an entire floating-point [`VortexColumn`] segment into `out_vals` (`f64`)
-/// and `out_valid` (`u8` `0`/`1`, populated only when `has_nulls == true`), hoisting
-/// `VortexColumn` dispatch and `DictValuesCache::get_or_decode_prim` outside the row loop.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] if dictionary decoding fails.
-pub(crate) fn resolve_f64_segment(
-    col: &VortexColumn,
-    len: usize,
-    dict_cache: &mut DictValuesCache,
-    ctx: &mut ExecutionCtx,
-    out_vals: &mut Vec<f64>,
-    out_valid: &mut Vec<u8>,
-) -> DataFusionResult<bool> {
-    resolve_typed_prim_segment::<f64>(col, len, dict_cache, ctx, out_vals, out_valid)
 }
 
 /// Resolves validity flags (`0` = null, `1` = valid) for an entire [`VortexColumn`]
@@ -1984,182 +870,67 @@ pub(crate) fn resolve_valid_segment(
             compacted,
             offset,
             ..
-        } => {
-            let off = *offset;
-            if let Some(comp) = compacted {
-                let remap = comp.remap.as_slice();
-                if codes_validity.all_true() {
-                    visit_dict_codes(codes, off, len, scratch.ctx, |_, code| {
-                        out_valid.push(u8::from(remap[code] != COMPACT_NULL_ID));
-                    })?;
-                } else {
-                    visit_dict_codes(codes, off, len, scratch.ctx, |r, code| {
-                        let ok = codes_validity.value(off + r) && remap[code] != COMPACT_NULL_ID;
-                        out_valid.push(u8::from(ok));
-                    })?;
-                }
-            } else if matches!(values.dtype(), DType::Utf8(_) | DType::Binary(_)) {
-                let (cached, ctx, _) = scratch.get_or_decode_str_with_ctx(values)?;
-                if codes_validity.all_true() && cached.validity.all_true() {
-                    out_valid.resize(len, 1);
-                } else {
-                    visit_dict_codes(codes, off, len, ctx, |r, code| {
-                        let ok = codes_validity.value(off + r) && cached.is_valid(code);
-                        out_valid.push(u8::from(ok));
-                    })?;
-                }
-            } else {
-                let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
-                if codes_validity.all_true() && cached.validity.all_true() {
-                    out_valid.resize(len, 1);
-                } else {
-                    visit_dict_codes(codes, off, len, scratch.ctx, |r, code| {
-                        let ok = codes_validity.value(off + r) && cached.is_valid(code);
-                        out_valid.push(u8::from(ok));
-                    })?;
-                }
-            }
-        }
+        } => resolve_valid_dict_segment(
+            codes,
+            codes_validity,
+            values,
+            compacted.as_ref(),
+            (*offset, len),
+            scratch,
+            out_valid,
+        )?,
     }
     Ok(())
 }
 
-/// Reads element `idx` of a Vortex [`PrimitiveArray`] as signed `Option<i64>`.
-#[inline]
-pub(super) fn read_prim_i64(array: &PrimitiveArray, idx: usize) -> Option<i64> {
-    match array.ptype() {
-        PType::I8 => Some(i64::from(array.as_slice::<i8>()[idx])),
-        PType::I16 => Some(i64::from(array.as_slice::<i16>()[idx])),
-        PType::I32 => Some(i64::from(array.as_slice::<i32>()[idx])),
-        PType::I64 => Some(array.as_slice::<i64>()[idx]),
-        PType::U8 => Some(i64::from(array.as_slice::<u8>()[idx])),
-        PType::U16 => Some(i64::from(array.as_slice::<u16>()[idx])),
-        PType::U32 => Some(i64::from(array.as_slice::<u32>()[idx])),
-        PType::U64 => Some(array.as_slice::<u64>()[idx].cast_signed()),
-        _ => None,
-    }
-}
-
-/// Reads element `idx` of a Vortex [`PrimitiveArray`] as unsigned `Option<u64>`.
-#[inline]
-pub(super) fn read_prim_u64(array: &PrimitiveArray, idx: usize) -> Option<u64> {
-    match array.ptype() {
-        PType::U8 => Some(u64::from(array.as_slice::<u8>()[idx])),
-        PType::U16 => Some(u64::from(array.as_slice::<u16>()[idx])),
-        PType::U32 => Some(u64::from(array.as_slice::<u32>()[idx])),
-        PType::U64 => Some(array.as_slice::<u64>()[idx]),
-        _ => read_prim_i64(array, idx).map(i64::cast_unsigned),
-    }
-}
-
-/// Reads element `idx` of a Vortex [`PrimitiveArray`] as `Option<f64>`.
-#[inline]
-pub(super) fn read_prim_f64(array: &PrimitiveArray, idx: usize) -> Option<f64> {
-    match array.ptype() {
-        PType::I8 => Some(f64::from(array.as_slice::<i8>()[idx])),
-        PType::I16 => Some(f64::from(array.as_slice::<i16>()[idx])),
-        PType::I32 => Some(f64::from(array.as_slice::<i32>()[idx])),
-        PType::I64 => Some(array.as_slice::<i64>()[idx] as f64),
-        PType::U8 => Some(f64::from(array.as_slice::<u8>()[idx])),
-        PType::U16 => Some(f64::from(array.as_slice::<u16>()[idx])),
-        PType::U32 => Some(f64::from(array.as_slice::<u32>()[idx])),
-        PType::U64 => Some(array.as_slice::<u64>()[idx] as f64),
-        PType::F32 => Some(f64::from(array.as_slice::<f32>()[idx])),
-        PType::F64 => Some(array.as_slice::<f64>()[idx]),
-        PType::F16 => None,
-    }
-}
-
-/// Extracts a signed `i64` from a Vortex [`Scalar`] (unwrapping extension scalars).
-#[inline]
-fn scalar_as_i64(scalar: &Scalar) -> Option<i64> {
-    if scalar.is_null() {
-        return None;
-    }
-    scalar.as_primitive_opt()?.as_::<i64>()
-}
-
-/// Extracts an unsigned `u64` from a Vortex [`Scalar`] (unwrapping extension scalars).
-#[inline]
-fn scalar_as_u64(scalar: &Scalar) -> Option<u64> {
-    if scalar.is_null() {
-        return None;
-    }
-    scalar.as_primitive_opt()?.as_::<u64>()
-}
-
-/// Extracts an `f64` from a Vortex [`Scalar`] (unwrapping extension scalars).
-#[inline]
-fn scalar_as_f64(scalar: &Scalar) -> Option<f64> {
-    if scalar.is_null() {
-        return None;
-    }
-    let p = scalar.as_primitive_opt()?;
-    p.as_::<f64>()
-        .or_else(|| p.as_::<u64>().map(|v| v as f64))
-        .or_else(|| p.as_::<i64>().map(|v| v as f64))
-}
-
-/// Reads element `idx` of an Arrow [`arrow::array::Array`] as signed `Option<i64>`.
-#[inline]
-pub(super) fn read_arrow_i64(array: &dyn arrow::array::Array, idx: usize) -> Option<i64> {
-    if array.is_null(idx) {
-        return None;
-    }
-    match array.data_type() {
-        DataType::Int8 => downcast_prim!(array, idx, Int8Array, i64::from),
-        DataType::Int16 => downcast_prim!(array, idx, Int16Array, i64::from),
-        DataType::Int32 => downcast_prim!(array, idx, Int32Array, i64::from),
-        DataType::Int64 => downcast_prim!(array, idx, Int64Array, |v| v),
-        DataType::UInt8 => downcast_prim!(array, idx, UInt8Array, i64::from),
-        DataType::UInt16 => downcast_prim!(array, idx, UInt16Array, i64::from),
-        DataType::UInt32 => downcast_prim!(array, idx, UInt32Array, i64::from),
-        DataType::UInt64 => downcast_prim!(array, idx, UInt64Array, u64::cast_signed),
-        DataType::Date32 => downcast_prim!(array, idx, Date32Array, i64::from),
-        DataType::Date64 => downcast_prim!(array, idx, Date64Array, |v| v),
-        DataType::Timestamp(arrow::datatypes::TimeUnit::Second, _) => {
-            downcast_prim!(array, idx, TimestampSecondArray, |v| v)
+/// Resolves validity flags for a [`VortexColumn::Dict`] segment.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if dictionary decoding or code visitation fails.
+fn resolve_valid_dict_segment(
+    codes: &DictCodes,
+    codes_validity: &Mask,
+    values: &VortexArrayRef,
+    compacted: Option<&CompactedDict>,
+    (off, len): (usize, usize),
+    scratch: &mut WorkerScratch<'_>,
+    out_valid: &mut Vec<u8>,
+) -> DataFusionResult<()> {
+    if let Some(comp) = compacted {
+        let remap = comp.remap.as_slice();
+        if codes_validity.all_true() {
+            visit_dict_codes(codes, off, len, scratch.ctx, |_, code| {
+                out_valid.push(u8::from(remap[code] != COMPACT_NULL_ID));
+            })?;
+        } else {
+            visit_dict_codes(codes, off, len, scratch.ctx, |r, code| {
+                let ok = codes_validity.value(off + r) && remap[code] != COMPACT_NULL_ID;
+                out_valid.push(u8::from(ok));
+            })?;
         }
-        DataType::Timestamp(arrow::datatypes::TimeUnit::Millisecond, _) => {
-            downcast_prim!(array, idx, TimestampMillisecondArray, |v| v)
+    } else if matches!(values.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+        let (cached, ctx, _) = scratch.get_or_decode_str_with_ctx(values)?;
+        if codes_validity.all_true() && cached.validity.all_true() {
+            out_valid.resize(len, 1);
+        } else {
+            visit_dict_codes(codes, off, len, ctx, |r, code| {
+                let ok = codes_validity.value(off + r) && cached.is_valid(code);
+                out_valid.push(u8::from(ok));
+            })?;
         }
-        DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, _) => {
-            downcast_prim!(array, idx, TimestampMicrosecondArray, |v| v)
+    } else {
+        let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
+        if codes_validity.all_true() && cached.validity.all_true() {
+            out_valid.resize(len, 1);
+        } else {
+            visit_dict_codes(codes, off, len, scratch.ctx, |r, code| {
+                let ok = codes_validity.value(off + r) && cached.is_valid(code);
+                out_valid.push(u8::from(ok));
+            })?;
         }
-        DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, _) => {
-            downcast_prim!(array, idx, TimestampNanosecondArray, |v| v)
-        }
-        _ => None,
     }
-}
-
-/// Reads element `idx` of an Arrow [`Array`] as unsigned `Option<u64>`.
-#[inline]
-fn read_arrow_u64(array: &dyn arrow::array::Array, idx: usize) -> Option<u64> {
-    if array.is_null(idx) {
-        return None;
-    }
-    match array.data_type() {
-        DataType::UInt8 => downcast_prim!(array, idx, UInt8Array, u64::from),
-        DataType::UInt16 => downcast_prim!(array, idx, UInt16Array, u64::from),
-        DataType::UInt32 => downcast_prim!(array, idx, UInt32Array, u64::from),
-        DataType::UInt64 => downcast_prim!(array, idx, UInt64Array, |v| v),
-        _ => read_arrow_i64(array, idx).map(i64::cast_unsigned),
-    }
-}
-
-/// Reads element `idx` of an Arrow [`Array`] as `Option<f64>`.
-#[inline]
-fn read_arrow_f64(array: &dyn arrow::array::Array, idx: usize) -> Option<f64> {
-    if array.is_null(idx) {
-        return None;
-    }
-    match array.data_type() {
-        DataType::Float32 => downcast_prim!(array, idx, Float32Array, f64::from),
-        DataType::Float64 => downcast_prim!(array, idx, Float64Array, |v| v),
-        DataType::UInt64 => downcast_prim!(array, idx, UInt64Array, |v| v as f64),
-        _ => read_arrow_i64(array, idx).map(|v| v as f64),
-    }
+    Ok(())
 }
 
 /// Reads an optional byte slice from an Arrow string or binary array at `idx`.

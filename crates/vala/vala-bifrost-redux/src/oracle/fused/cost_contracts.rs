@@ -577,71 +577,12 @@ fn cost_contract_harness_counters_track_allocs_reallocs_and_noop_reservations() 
 ///
 /// Panics when any budget is exceeded, results diverge, or the pool does not
 /// settle to zero.
-#[tokio::test]
-async fn cost_contract_distinct_merge_131k_groups_bounded_reservations_and_allocs() {
-    let fixture = build_dict_distinct_131k_fixture();
-    let spec = dict_distinct_131k_spec();
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024 * 1024));
-
-    // Phase 1 (insert): ingest 131,072 distinct dictionary-string groups with
-    // 2 distinct lanes + 1 ordinary rider through prepared `DictVarBinViewU32`
-    // tiles. Reservation attempts, mutex locks, and heap allocations must stay
-    // logarithmic/block-amortized (never per group; zero per-group rider Vecs).
-    let mut agg = FusedDistinctAggregator::new_for_worker(spec.clone(), Arc::clone(&pool), None, 0);
-    let ((ingest_res, ingest_allocs), ingest_reservations) = count_reservation_work(|| {
-        count_thread_allocation_stats(|| ingest_dict_fixture_tiles(&mut agg, &fixture))
-    });
-    ingest_res.expect("131k dictionary-group ingest must succeed");
-    assert!(
-        ingest_reservations.reservation_attempts <= 512,
-        "ingest reservation_attempts={} for {MERGE_GROUPS} groups (must not be per-group)",
-        ingest_reservations.reservation_attempts
-    );
-    assert!(
-        ingest_reservations.pool_growth_calls <= 256,
-        "ingest pool_growth_calls={} for {MERGE_GROUPS} groups",
-        ingest_reservations.pool_growth_calls
-    );
-    assert!(
-        ingest_reservations.reservation_lock_acquires <= 64,
-        "ingest reservation_lock_acquires={} for {MERGE_GROUPS} groups",
-        ingest_reservations.reservation_lock_acquires
-    );
-    assert!(
-        ingest_allocs.total_calls() <= 1_024,
-        "ingest alloc_calls={} realloc_calls={} for {MERGE_GROUPS} groups (per-group rider allocs would exceed 131k)",
-        ingest_allocs.alloc_calls,
-        ingest_allocs.realloc_calls
-    );
-
-    // Phase 2a (reprobe with 2 distinct lanes): re-ingesting all 131,072
-    // existing groups keeps group-table capacity untouched; only bounded
-    // distinct-stream block rolls occur when `G` exceeds the L1 dedup front.
-    let ((reprobe_res, reprobe_allocs), reprobe_reservations) = count_reservation_work(|| {
-        count_thread_allocation_stats(|| ingest_dict_fixture_tiles(&mut agg, &fixture))
-    });
-    reprobe_res.expect("131k dictionary-group reprobe must succeed");
-    assert!(
-        reprobe_reservations.pool_growth_calls <= 64,
-        "re-probing existing groups must stay <= 64 pool growth calls, got {} (attempts={})",
-        reprobe_reservations.pool_growth_calls,
-        reprobe_reservations.reservation_attempts
-    );
-    assert_eq!(
-        reprobe_reservations.reservation_lock_acquires, 0,
-        "re-probing existing groups must trigger 0 mutex lock acquisitions"
-    );
-    assert!(
-        reprobe_allocs.total_calls() <= 128,
-        "re-probing existing groups must stay <= 128 heap allocations (allocs={}, reallocs={})",
-        reprobe_allocs.alloc_calls,
-        reprobe_allocs.realloc_calls
-    );
-
-    // Phase 2b (pure group-table reprobe): with all 131,072 dictionary-string
-    // groups already present in `DictWorkerGroupTable` (and no distinct-stream
-    // block rolls), re-probing every single group performs 0 pool growth calls,
-    // 0 mutex lock acquisitions, and 0 heap allocations.
+/// Runs Phase 2b (pure group-table reprobe with 0 pool growth, 0 locks, and 0
+/// heap allocations across 131k existing dictionary-string groups).
+fn assert_rider_only_131k_group_reprobe_zero_work(
+    fixture: &DictDistinctFixture,
+    pool: &Arc<dyn MemoryPool>,
+) {
     let rider_only_spec = FusedDistinctSpec {
         group_cols: vec![(0, DataType::Utf8)],
         distincts: Vec::new(),
@@ -652,17 +593,14 @@ async fn cost_contract_distinct_merge_131k_groups_bounded_reservations_and_alloc
         output_mode: AggregateOutputMode::Single,
     };
     let mut rider_agg =
-        FusedDistinctAggregator::new_for_worker(rider_only_spec, Arc::clone(&pool), None, 0);
-    ingest_dict_fixture_tiles(&mut rider_agg, &fixture)
+        FusedDistinctAggregator::new_for_worker(rider_only_spec, Arc::clone(pool), None, 0);
+    ingest_dict_fixture_tiles(&mut rider_agg, fixture)
         .expect("rider-only 131k dictionary-group ingest must succeed");
     let ((group_reprobe_res, group_reprobe_allocs), group_reprobe_reservations) =
         count_reservation_work(|| {
-            count_thread_allocation_stats(|| ingest_dict_fixture_tiles(&mut rider_agg, &fixture))
+            count_thread_allocation_stats(|| ingest_dict_fixture_tiles(&mut rider_agg, fixture))
         });
     group_reprobe_res.expect("rider-only 131k group reprobe must succeed");
-    // `ingest_tile` performs at most 2 no-op reservation checks per tile
-    // (`reserve_tile_scratch` + end-of-tile `sync`), i.e., 0 per-group
-    // reservation attempts across all 131,072 re-probed groups.
     let reprobe_tiles = MERGE_GROUPS.div_ceil(TILE_ROWS);
     assert!(
         group_reprobe_reservations.reservation_attempts <= 2 * reprobe_tiles,
@@ -684,19 +622,23 @@ async fn cost_contract_distinct_merge_131k_groups_bounded_reservations_and_alloc
         group_reprobe_allocs.alloc_calls,
         group_reprobe_allocs.realloc_calls
     );
-    drop(rider_agg);
+}
 
-    // Phase 3 (DictMergeTable parallel merge): merge through production
-    // `merge_workers_parallel` on `GroupedDict` workers, exercising
-    // `DictMergeTable` across 64 radix partitions. Reservation attempts and
-    // mutex lock acquisitions stay strictly bounded per partition (never O(G)).
+/// Runs Phase 3 (`DictMergeTable` parallel merge budget + exact parity) and
+/// Phase 4 (tight 256 KiB refusal + zero settlement) for the 131k contract.
+async fn assert_dict_distinct_131k_merge_and_refusal(
+    spec: FusedDistinctSpec,
+    agg: FusedDistinctAggregator,
+    fixture: &DictDistinctFixture,
+    pool: &Arc<dyn MemoryPool>,
+) {
     let res_scope = ReservationScope::enter().await;
     let alloc_scope = ProcessAllocScope::enter().await;
     let (out_batch, out_res) = merge_workers_parallel(
         spec.clone(),
         vec![agg],
         AggregateOutputMode::Single,
-        Arc::clone(&pool),
+        Arc::clone(pool),
         1,
         None,
         None,
@@ -725,10 +667,6 @@ async fn cost_contract_distinct_merge_131k_groups_bounded_reservations_and_alloc
         "merge reservation_lock_acquires={} for {MERGE_GROUPS} groups across {merge_partitions} partitions (budget <= 64/partition)",
         merge_reservations.reservation_lock_acquires
     );
-    // `DictMergeTable::try_drain_groups` currently materializes two per-group
-    // vectors (`riders` and `distinct_counts`) per drained group during drain
-    // (`2 * MERGE_GROUPS`). Account for that explicit drain allowance
-    // separately so any extra per-group allocation regression fails.
     let drain_vecs_per_group = 2usize;
     let merge_alloc_budget = drain_vecs_per_group * MERGE_GROUPS + 128 * merge_partitions;
     assert!(
@@ -737,8 +675,6 @@ async fn cost_contract_distinct_merge_131k_groups_bounded_reservations_and_alloc
         merge_allocs.alloc_calls,
         merge_allocs.realloc_calls
     );
-    // Verify exact parity on sampled output rows: every group saw 1 unique
-    // value per distinct lane and COUNT(*) == 2 across the two ingests.
     let d0_counts = out_batch
         .column(1)
         .as_any()
@@ -763,11 +699,9 @@ async fn cost_contract_distinct_merge_131k_groups_bounded_reservations_and_alloc
     drop(out_res);
     assert_eq!(pool.reserved(), 0, "success path must settle the pool");
 
-    // Phase 4 (refusal): a tight 256 KiB pool refuses cleanly with
-    // ResourcesExhausted and settles to 0 bytes.
     let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024));
     let mut tight_agg = FusedDistinctAggregator::new_for_worker(spec, Arc::clone(&tight), None, 0);
-    let err = ingest_dict_fixture_tiles(&mut tight_agg, &fixture)
+    let err = ingest_dict_fixture_tiles(&mut tight_agg, fixture)
         .expect_err("a 256 KiB pool cannot admit 131k dictionary-string groups");
     assert!(
         matches!(err, DataFusionError::ResourcesExhausted(_)),
@@ -775,6 +709,64 @@ async fn cost_contract_distinct_merge_131k_groups_bounded_reservations_and_alloc
     );
     drop(tight_agg);
     assert_eq!(tight.reserved(), 0, "refusal path must settle the pool");
+}
+
+#[tokio::test]
+async fn cost_contract_distinct_merge_131k_groups_bounded_reservations_and_allocs() {
+    let fixture = build_dict_distinct_131k_fixture();
+    let spec = dict_distinct_131k_spec();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024 * 1024));
+
+    let mut agg = FusedDistinctAggregator::new_for_worker(spec.clone(), Arc::clone(&pool), None, 0);
+    let ((ingest_res, ingest_allocs), ingest_reservations) = count_reservation_work(|| {
+        count_thread_allocation_stats(|| ingest_dict_fixture_tiles(&mut agg, &fixture))
+    });
+    ingest_res.expect("131k dictionary-group ingest must succeed");
+    assert!(
+        ingest_reservations.reservation_attempts <= 512,
+        "ingest reservation_attempts={} for {MERGE_GROUPS} groups (must not be per-group)",
+        ingest_reservations.reservation_attempts
+    );
+    assert!(
+        ingest_reservations.pool_growth_calls <= 256,
+        "ingest pool_growth_calls={} for {MERGE_GROUPS} groups",
+        ingest_reservations.pool_growth_calls
+    );
+    assert!(
+        ingest_reservations.reservation_lock_acquires <= 64,
+        "ingest reservation_lock_acquires={} for {MERGE_GROUPS} groups",
+        ingest_reservations.reservation_lock_acquires
+    );
+    assert!(
+        ingest_allocs.total_calls() <= 1_024,
+        "ingest alloc_calls={} realloc_calls={} for {MERGE_GROUPS} groups (per-group rider allocs would exceed 131k)",
+        ingest_allocs.alloc_calls,
+        ingest_allocs.realloc_calls
+    );
+
+    let ((reprobe_res, reprobe_allocs), reprobe_reservations) = count_reservation_work(|| {
+        count_thread_allocation_stats(|| ingest_dict_fixture_tiles(&mut agg, &fixture))
+    });
+    reprobe_res.expect("131k dictionary-group reprobe must succeed");
+    assert!(
+        reprobe_reservations.pool_growth_calls <= 64,
+        "re-probing existing groups must stay <= 64 pool growth calls, got {} (attempts={})",
+        reprobe_reservations.pool_growth_calls,
+        reprobe_reservations.reservation_attempts
+    );
+    assert_eq!(
+        reprobe_reservations.reservation_lock_acquires, 0,
+        "re-probing existing groups must trigger 0 mutex lock acquisitions"
+    );
+    assert!(
+        reprobe_allocs.total_calls() <= 128,
+        "re-probing existing groups must stay <= 128 heap allocations (allocs={}, reallocs={})",
+        reprobe_allocs.alloc_calls,
+        reprobe_allocs.realloc_calls
+    );
+
+    assert_rider_only_131k_group_reprobe_zero_work(&fixture, &pool);
+    assert_dict_distinct_131k_merge_and_refusal(spec, agg, &fixture, &pool).await;
 }
 
 /// One integer grouping input shape.
@@ -940,15 +932,10 @@ async fn cost_contract_integer_grouping_262k_rows_bounded_allocs_and_zero_warm_r
 ///
 /// Panics when Top-10 rows diverge, payload gathering exceeds the limit bound,
 /// fallback rows are non-zero, or the pool does not settle.
-#[tokio::test]
-async fn cost_contract_numeric_topk_q23_shape_bounded_gather_and_zero_string_fallback() {
-    const DISTINCT_URLS: usize = 256;
-    const LIMIT: usize = 10;
-    let _work_diag = profile::enable_work_diagnostics_for_test().await;
-    let fixture = EncodedRouteFixture::new();
-    let tenant = DataTenantId::new_v7();
-
-    let urls: Vec<String> = (0..DISTINCT_URLS)
+/// Builds the Q23 numeric Top-K fixture batch with reversed `event_time` so the
+/// Top-10 smallest matching rows sit at the end of the file.
+fn build_numeric_topk_q23_batch(distinct_urls: usize) -> (Arc<Schema>, RecordBatch, Vec<i64>) {
+    let urls: Vec<String> = (0..distinct_urls)
         .map(|i| {
             if i % 8 == 0 {
                 format!("https://www.google.invalid/search/{i:04}")
@@ -960,15 +947,11 @@ async fn cost_contract_numeric_topk_q23_shape_bounded_gather_and_zero_string_fal
     let ts: Vec<i64> = (0..GROUPING_ROWS)
         .map(|i| 1_700_000_000_000_000 + i64::try_from(i).expect("fits i64"))
         .collect();
-    // Reverse event times so the Top-10 smallest matching rows sit at the end of the file.
     let event_times: Vec<i64> = (0..GROUPING_ROWS)
-        .map(|i| {
-            let reversed = GROUPING_ROWS - 1 - i;
-            i64::try_from(reversed).expect("fits i64")
-        })
+        .map(|i| i64::try_from(GROUPING_ROWS - 1 - i).expect("fits i64"))
         .collect();
     let url_col: Vec<&str> = (0..GROUPING_ROWS)
-        .map(|i| urls[i % DISTINCT_URLS].as_str())
+        .map(|i| urls[i % distinct_urls].as_str())
         .collect();
     let payloads: Vec<i64> = (0..GROUPING_ROWS)
         .map(|i| i64::try_from(i * 7).expect("fits i64"))
@@ -993,7 +976,47 @@ async fn cost_contract_numeric_topk_q23_shape_bounded_gather_and_zero_string_fal
         ],
     )
     .expect("build numeric top-k batch");
+    (schema, batch, event_times)
+}
 
+/// Asserts that `sql` fails with `ResourcesExhausted` under a 1 KiB memory pool
+/// and settles back to 0 reserved bytes.
+async fn assert_fused_sql_refuses_1kib_pool(
+    fixture: &EncodedRouteFixture,
+    tenant: DataTenantId,
+    schema: Arc<Schema>,
+    files: Vec<(String, usize)>,
+    sql: &str,
+    msg: &str,
+) {
+    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+    let refused = execute_fused_sql(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        schema,
+        files,
+        sql,
+        Arc::clone(&tight),
+    )
+    .await
+    .map(|(_, b)| b)
+    .expect_err(msg);
+    assert!(
+        matches!(refused.find_root(), DataFusionError::ResourcesExhausted(_)),
+        "expected ResourcesExhausted, got {refused:?}"
+    );
+    assert_eq!(tight.reserved(), 0, "refusal path must settle the pool");
+}
+
+#[tokio::test]
+async fn cost_contract_numeric_topk_q23_shape_bounded_gather_and_zero_string_fallback() {
+    const DISTINCT_URLS: usize = 256;
+    const LIMIT: usize = 10;
+    let _work_diag = profile::enable_work_diagnostics_for_test().await;
+    let fixture = EncodedRouteFixture::new();
+    let tenant = DataTenantId::new_v7();
+
+    let (schema, batch, event_times) = build_numeric_topk_q23_batch(DISTINCT_URLS);
     let bytes = write_two_layer_vortex(&batch, tenant, "cost-contract-numeric-topk");
     let location = "tenant/cost_contract_numeric_topk.vortex";
     fixture
@@ -1054,23 +1077,70 @@ async fn cost_contract_numeric_topk_q23_shape_bounded_gather_and_zero_string_fal
     drop(batches);
     assert_eq!(pool.reserved(), 0, "success path must settle the pool");
 
-    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
-    let refused = execute_fused_sql(
+    assert_fused_sql_refuses_1kib_pool(
+        &fixture,
+        tenant,
+        schema,
+        files,
+        sql,
+        "a 1 KiB pool cannot run numeric Top-K",
+    )
+    .await;
+}
+
+/// Runs one encoded-route query and verifies zero full-string fallback rows,
+/// expected code-domain execution, exact output row count, and 0-byte settlement.
+async fn assert_encoded_route_query_contract(
+    fixture: &EncodedRouteFixture,
+    tenant: DataTenantId,
+    schema: Arc<Schema>,
+    files: Vec<(String, usize)>,
+    pool: &Arc<dyn MemoryPool>,
+    case: (&str, &str, usize, bool),
+    distinct_values: usize,
+) {
+    let (label, sql, expected_rows, require_code_domain_metric) = case;
+    let (plan, batches) = execute_fused_sql(
         Arc::clone(&fixture.warehouse),
         tenant,
         schema,
         files,
         sql,
-        Arc::clone(&tight),
+        Arc::clone(pool),
     )
     .await
-    .map(|(_, b)| b)
-    .expect_err("a 1 KiB pool cannot run numeric Top-K");
-    assert!(
-        matches!(refused.find_root(), DataFusionError::ResourcesExhausted(_)),
-        "expected ResourcesExhausted, got {refused:?}"
+    .expect("encoded route must execute");
+    let fallback_rows = sum_plan_count_metric(plan.as_ref(), FULL_STRING_FALLBACK_ROWS_METRIC);
+    assert_eq!(fallback_rows, 0, "{label}: full_string_fallback_rows");
+    if require_code_domain_metric {
+        let code_domain_rows = sum_plan_count_metric(plan.as_ref(), CODE_DOMAIN_ROWS_METRIC);
+        assert!(
+            code_domain_rows > 0,
+            "{label}: encoded route must process rows in the code domain"
+        );
+    }
+    let rows_out: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(rows_out, expected_rows, "{label}: output row count");
+    if label == "global_count_distinct" {
+        let d = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("COUNT(DISTINCT val) must be Int64")
+            .value(0);
+        assert_eq!(
+            d,
+            i64::try_from(distinct_values).expect("fits i64"),
+            "COUNT(DISTINCT val) exact parity"
+        );
+    }
+    drop(plan);
+    drop(batches);
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "{label}: success path must settle the pool"
     );
-    assert_eq!(tight.reserved(), 0, "refusal path must settle the pool");
 }
 
 /// Contract: supported dictionary-encoded string grouping families (`LOWER`,
@@ -1141,65 +1211,26 @@ async fn cost_contract_encoded_route_has_zero_full_string_fallback_rows() {
     ];
 
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024 * 1024));
-    for (label, sql, expected_rows, require_code_domain_metric) in queries {
-        let (plan, batches) = execute_fused_sql(
-            Arc::clone(&fixture.warehouse),
+    for case in queries {
+        assert_encoded_route_query_contract(
+            &fixture,
             tenant,
             batch.schema(),
             files.clone(),
-            sql,
-            Arc::clone(&pool),
+            &pool,
+            case,
+            DISTINCT_VALUES,
         )
-        .await
-        .expect("encoded route must execute");
-        let fallback_rows = sum_plan_count_metric(plan.as_ref(), FULL_STRING_FALLBACK_ROWS_METRIC);
-        assert_eq!(fallback_rows, 0, "{label}: full_string_fallback_rows");
-        if require_code_domain_metric {
-            let code_domain_rows = sum_plan_count_metric(plan.as_ref(), CODE_DOMAIN_ROWS_METRIC);
-            assert!(
-                code_domain_rows > 0,
-                "{label}: encoded route must process rows in the code domain"
-            );
-        }
-        let rows_out: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(rows_out, expected_rows, "{label}: output row count");
-        if label == "global_count_distinct" {
-            let d = batches[0]
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("COUNT(DISTINCT val) must be Int64")
-                .value(0);
-            assert_eq!(
-                d,
-                i64::try_from(DISTINCT_VALUES).expect("fits i64"),
-                "COUNT(DISTINCT val) exact parity"
-            );
-        }
-        drop(plan);
-        drop(batches);
-        assert_eq!(
-            pool.reserved(),
-            0,
-            "{label}: success path must settle the pool"
-        );
+        .await;
     }
 
-    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
-    let refused = execute_fused_sql(
-        Arc::clone(&fixture.warehouse),
+    assert_fused_sql_refuses_1kib_pool(
+        &fixture,
         tenant,
         batch.schema(),
         files,
         queries[0].1,
-        Arc::clone(&tight),
+        "a 1 KiB pool cannot run the encoded route",
     )
-    .await
-    .map(|(_, b)| b)
-    .expect_err("a 1 KiB pool cannot run the encoded route");
-    assert!(
-        matches!(refused.find_root(), DataFusionError::ResourcesExhausted(_)),
-        "expected ResourcesExhausted, got {refused:?}"
-    );
-    assert_eq!(tight.reserved(), 0, "refusal path must settle the pool");
+    .await;
 }

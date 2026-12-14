@@ -484,6 +484,63 @@ async fn distinct_with_riders_two_real_files_consumes_fused_state() {
     );
 }
 
+/// Collects `(g -> (count_distinct_k, sum_distinct_v, sum_v, count_star, avg_v))`
+/// from declined distinct+rider result batches, asserting exact Arrow types.
+///
+/// # Panics
+///
+/// Panics if column types do not match `(Utf8, Int64, Int64, Int64, Int64, Float64)`.
+fn collect_declined_distinct_rows(
+    batches: &[RecordBatch],
+) -> BTreeMap<String, (i64, i64, i64, i64, f64)> {
+    let mut map = BTreeMap::new();
+    for batch in batches {
+        let g_col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("g must be Utf8");
+        let c_dk = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("COUNT(DISTINCT k) must be Int64");
+        let s_dv = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("SUM(DISTINCT v) must be Int64");
+        let s_v = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("SUM(v) must be Int64");
+        let c_star = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("COUNT(*) must be Int64");
+        let avg_v = batch
+            .column(5)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("AVG(v) must be Float64");
+        for row in 0..batch.num_rows() {
+            map.insert(
+                g_col.value(row).to_owned(),
+                (
+                    c_dk.value(row),
+                    s_dv.value(row),
+                    s_v.value(row),
+                    c_star.value(row),
+                    avg_v.value(row),
+                ),
+            );
+        }
+    }
+    map
+}
+
 /// Real-file seam proof for Acceptance 3.4 and REQ-011 declined-shape fallback:
 ///
 /// Runs an unsupported distinct shape (`SUM(DISTINCT v)` alongside
@@ -535,57 +592,8 @@ async fn distinct_with_riders_declined_shape_falls_back_to_ordinary_datafusion()
     )
     .await;
 
-    let extract = |batches: &[RecordBatch]| -> BTreeMap<String, (i64, i64, i64, i64, f64)> {
-        let mut map = BTreeMap::new();
-        for batch in batches {
-            let g_col = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("g must be Utf8");
-            let c_dk = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("COUNT(DISTINCT k) must be Int64");
-            let s_dv = batch
-                .column(2)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("SUM(DISTINCT v) must be Int64");
-            let s_v = batch
-                .column(3)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("SUM(v) must be Int64");
-            let c_star = batch
-                .column(4)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("COUNT(*) must be Int64");
-            let avg_v = batch
-                .column(5)
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .expect("AVG(v) must be Float64");
-            for row in 0..batch.num_rows() {
-                map.insert(
-                    g_col.value(row).to_owned(),
-                    (
-                        c_dk.value(row),
-                        s_dv.value(row),
-                        s_v.value(row),
-                        c_star.value(row),
-                        avg_v.value(row),
-                    ),
-                );
-            }
-        }
-        map
-    };
-
-    let got = extract(&fused_batches);
-    let expected = extract(&baseline_batches);
+    let got = collect_declined_distinct_rows(&fused_batches);
+    let expected = collect_declined_distinct_rows(&baseline_batches);
     assert_eq!(got.len(), 2);
     assert_eq!(expected.len(), 2);
     for key in ["a", "b"] {

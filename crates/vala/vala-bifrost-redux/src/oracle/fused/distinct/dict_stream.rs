@@ -86,7 +86,6 @@ struct DictLocalDedupFront<V: DistinctValue> {
     /// Reusable left/right front-coded comparison scratch owned by this stream.
     cmp_scratch: DictComparisonScratch,
     /// Duplicates absorbed before SWWC scatter.
-    #[cfg(test)]
     hits: usize,
     /// Distinct slots populated at least once.
     #[cfg(test)]
@@ -109,7 +108,6 @@ impl<V: DistinctValue> DictLocalDedupFront<V> {
             miss_streak: 0,
             bypass_remaining: 0,
             cmp_scratch: DictComparisonScratch::new(),
-            #[cfg(test)]
             hits: 0,
             #[cfg(test)]
             occupied: 0,
@@ -195,10 +193,7 @@ impl<V: DistinctValue> DictLocalDedupFront<V> {
             && dicts.try_eq_ref(slot.key, pair.key, &mut self.cmp_scratch)?
         {
             self.miss_streak = 0;
-            #[cfg(test)]
-            {
-                self.hits = self.hits.saturating_add(1);
-            }
+            self.hits = self.hits.saturating_add(1);
             return Ok(true);
         }
 
@@ -278,8 +273,9 @@ pub(super) struct DictDistinctWorkerStream<V: DistinctValue> {
     /// Running total of heap bytes in `completed_parts`.
     completed_bytes: usize,
     /// Total pairs scattered into partition blocks.
-    #[cfg(test)]
-    scattered_pairs: usize,
+    pub(super) scattered_pairs: usize,
+    /// Total consecutive-run duplicate pairs absorbed before SWWC scatter.
+    pub(super) consecutive_hits: usize,
 }
 
 impl<V: DistinctValue> DictDistinctWorkerStream<V> {
@@ -296,9 +292,17 @@ impl<V: DistinctValue> DictDistinctWorkerStream<V> {
             completed_parts: Vec::new(),
             active_parts: Vec::new(),
             completed_bytes: 0,
-            #[cfg(test)]
             scattered_pairs: 0,
+            consecutive_hits: 0,
         }
+    }
+
+    /// Returns total local duplicate hits (consecutive-run cache +
+    /// [`DictLocalDedupFront`]) absorbed by this stream.
+    #[inline]
+    #[must_use]
+    pub(super) fn local_duplicate_hits(&self) -> usize {
+        self.consecutive_hits.saturating_add(self.dedup_front.hits)
     }
 
     /// Admits reusable staging for the next tile.
@@ -354,10 +358,7 @@ impl<V: DistinctValue> DictDistinctWorkerStream<V> {
             pairs,
             Some(budget),
         )?;
-        #[cfg(test)]
-        {
-            self.scattered_pairs = self.scattered_pairs.saturating_add(pairs.len());
-        }
+        self.scattered_pairs = self.scattered_pairs.saturating_add(pairs.len());
         Ok(())
     }
 
@@ -605,13 +606,23 @@ impl TypedDictDistinctStream {
     }
 
     /// Returns total pairs scattered into partition blocks.
-    #[cfg(test)]
     pub(super) fn scattered_pairs(&self) -> usize {
         match self {
             Self::I32(s) => s.scattered_pairs,
             Self::I64(s) => s.scattered_pairs,
             Self::U64(s) => s.scattered_pairs,
             Self::Bytes(s) => s.scattered_pairs,
+        }
+    }
+
+    /// Returns total local duplicate hits (consecutive-run cache +
+    /// [`DictLocalDedupFront`]) absorbed before scatter.
+    pub(super) fn local_duplicate_hits(&self) -> usize {
+        match self {
+            Self::I32(s) => s.local_duplicate_hits(),
+            Self::I64(s) => s.local_duplicate_hits(),
+            Self::U64(s) => s.local_duplicate_hits(),
+            Self::Bytes(s) => s.local_duplicate_hits(),
         }
     }
 

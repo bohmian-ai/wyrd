@@ -14,6 +14,127 @@ struct PreparedProbeCtx<'a, T: FastLanesChunkUnpack> {
     cancel: Option<&'a CancellationToken>,
 }
 
+/// Builds a compact per-dictionary-code boolean admission table for a decoded
+/// primitive dictionary `values_prim` against `admission`, returning `None` if
+/// the dictionary value type is incompatible with `admission`.
+fn build_dict_prim_admit_table(
+    values_prim: &PrimitiveArray,
+    val_mask: &vortex::mask::Mask,
+    admit_null: bool,
+    admission: &CompactAdmitSet,
+) -> Option<Vec<bool>> {
+    let dict_len = values_prim.len();
+    let mut dict_admit = Vec::with_capacity(dict_len);
+    match admission {
+        CompactAdmitSet::I64(set) => {
+            for idx in 0..dict_len {
+                let ok = if val_mask.value(idx) {
+                    let v = prim_array_i64(values_prim, idx)?;
+                    set.is_admitted(v.cast_unsigned())
+                } else {
+                    admit_null
+                };
+                dict_admit.push(ok);
+            }
+        }
+        CompactAdmitSet::U64(set) => {
+            for idx in 0..dict_len {
+                let ok = if val_mask.value(idx) {
+                    let v = prim_array_u64(values_prim, idx)?;
+                    set.is_admitted(v)
+                } else {
+                    admit_null
+                };
+                dict_admit.push(ok);
+            }
+        }
+        _ => return None,
+    }
+    Some(dict_admit)
+}
+
+/// Resolves a raw unsigned dictionary code into its pre-probed admission flag.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `raw_u64` is out of bounds for
+/// `dict_admit`.
+#[inline]
+fn lookup_dict_admit(raw_u64: u64, dict_admit: &[bool]) -> DataFusionResult<bool> {
+    let code =
+        usize::try_from(raw_u64).map_err(|_| dict_code_oob_error(raw_u64, dict_admit.len()))?;
+    dict_admit
+        .get(code)
+        .copied()
+        .ok_or_else(|| dict_code_oob_error(raw_u64, dict_admit.len()))
+}
+
+/// Streams prepared dictionary code tiles of unsigned width `C` against
+/// `dict_admit`, appending admitted row indices into `bctx.admitted_rows`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, out-of-bounds code, decode
+/// error, or memory exhaustion.
+fn probe_dict_prim_codes<C: TileScratchSlot + UnsignedTileInt>(
+    codes: &VortexArrayRef,
+    ancestors: &[Validity],
+    local_start: usize,
+    admit_null: bool,
+    dict_admit: &[bool],
+    bctx: &mut Pass2BatchCtx<'_>,
+) -> DataFusionResult<bool> {
+    let Some(prepared) =
+        prepare_dict_codes_unsigned::<C>(codes, ancestors, bctx.ctx, bctx.aux_reservation)?
+    else {
+        return Ok(false);
+    };
+    let scratch = bctx.scratch.get_or_alloc_for::<C>(bctx.aux_reservation)?;
+    let len = prepared.len();
+    let mut row = 0usize;
+    while row < len {
+        check_cancelled(bctx.cancel)?;
+        let end = (row + FL_CHUNK_SIZE).min(len);
+        let tile = prepared
+            .decode_tile(row..end, scratch)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let tile_base = local_start + row;
+        match tile.validity {
+            TileValidity::AllNull => {
+                if admit_null {
+                    for i in 0..tile.values.len() {
+                        bctx.admitted_rows
+                            .push(u32::try_from(tile_base + i).unwrap_or(u32::MAX));
+                    }
+                }
+            }
+            TileValidity::AllValid => {
+                for (i, &raw_code) in tile.values.iter().enumerate() {
+                    if lookup_dict_admit(raw_code.into_u64(), dict_admit)? {
+                        bctx.admitted_rows
+                            .push(u32::try_from(tile_base + i).unwrap_or(u32::MAX));
+                    }
+                }
+            }
+            TileValidity::Mask(mask) => {
+                for (i, (&raw_code, &is_valid)) in tile.values.iter().zip(mask.iter()).enumerate() {
+                    let admitted = if is_valid {
+                        lookup_dict_admit(raw_code.into_u64(), dict_admit)?
+                    } else {
+                        admit_null
+                    };
+                    if admitted {
+                        bctx.admitted_rows
+                            .push(u32::try_from(tile_base + i).unwrap_or(u32::MAX));
+                    }
+                }
+            }
+        }
+        row = end;
+    }
+    Ok(true)
+}
+
 /// Probes a primitive-valued `Dict` span in Pass 2 by pre-probing its compact
 /// dictionary `values` once into a boolean table and scanning `codes` in
 /// `<= 1,024`-row tiles into `bctx.scratch`, with zero Arrow conversion.
@@ -60,151 +181,48 @@ fn try_probe_dict_primitive(
         .execute_mask(values_prim.len(), bctx.ctx)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
-    let dict_len = values_prim.len();
-    let mut dict_admit = Vec::with_capacity(dict_len);
-    match bctx.admission {
-        CompactAdmitSet::I64(set) => {
-            for idx in 0..dict_len {
-                let ok = if val_mask.value(idx) {
-                    let Some(v) = prim_array_i64(&values_prim, idx) else {
-                        release_temp_decode(
-                            bctx.aux_reservation,
-                            prev_reserved,
-                            scratch_before,
-                            bctx.scratch.allocated_bytes(),
-                        );
-                        return Ok(false);
-                    };
-                    set.is_admitted(v.cast_unsigned())
-                } else {
-                    admit_null
-                };
-                dict_admit.push(ok);
-            }
-        }
-        CompactAdmitSet::U64(set) => {
-            for idx in 0..dict_len {
-                let ok = if val_mask.value(idx) {
-                    let Some(v) = prim_array_u64(&values_prim, idx) else {
-                        release_temp_decode(
-                            bctx.aux_reservation,
-                            prev_reserved,
-                            scratch_before,
-                            bctx.scratch.allocated_bytes(),
-                        );
-                        return Ok(false);
-                    };
-                    set.is_admitted(v)
-                } else {
-                    admit_null
-                };
-                dict_admit.push(ok);
-            }
-        }
-        _ => {
-            release_temp_decode(
-                bctx.aux_reservation,
-                prev_reserved,
-                scratch_before,
-                bctx.scratch.allocated_bytes(),
-            );
-            return Ok(false);
-        }
-    }
-
+    let dict_admit =
+        build_dict_prim_admit_table(&values_prim, &val_mask, admit_null, bctx.admission);
     let codes = dict_arr.codes().clone();
-    let DType::Primitive(code_ptype, _) = codes.dtype() else {
-        release_temp_decode(
-            bctx.aux_reservation,
-            prev_reserved,
-            scratch_before,
-            bctx.scratch.allocated_bytes(),
-        );
-        return Ok(false);
-    };
-    let ancestors = std::slice::from_ref(span_ancestor);
-    let cur_scratch_bytes = bctx.scratch.allocated_bytes();
-
-    macro_rules! probe_dict_codes {
-        ($code_ty:ty, $slot:ident) => {{
-            let Some(prepared) = prepare_dict_codes_unsigned::<$code_ty>(
-                &codes,
-                ancestors,
-                bctx.ctx,
-                bctx.aux_reservation,
-            )?
-            else {
-                return Ok(false);
-            };
-            let scratch = ScalarTileScratch::get_or_alloc(
-                &mut bctx.scratch.$slot,
-                cur_scratch_bytes,
-                bctx.aux_reservation,
-            )?;
-            let len = prepared.len();
-            let mut row = 0usize;
-            while row < len {
-                check_cancelled(bctx.cancel)?;
-                let end = (row + FL_CHUNK_SIZE).min(len);
-                let tile = prepared
-                    .decode_tile(row..end, scratch)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                let tile_base = local_start + row;
-                match tile.validity {
-                    TileValidity::AllNull => {
-                        if admit_null {
-                            for i in 0..tile.values.len() {
-                                bctx.admitted_rows
-                                    .push(u32::try_from(tile_base + i).unwrap_or(u32::MAX));
-                            }
-                        }
-                    }
-                    TileValidity::AllValid => {
-                        for (i, &raw_code) in tile.values.iter().enumerate() {
-                            let raw_u64 = raw_code.into_u64();
-                            let code = usize::try_from(raw_u64)
-                                .map_err(|_| dict_code_oob_error(raw_u64, dict_admit.len()))?;
-                            let &admitted = dict_admit
-                                .get(code)
-                                .ok_or_else(|| dict_code_oob_error(raw_u64, dict_admit.len()))?;
-                            if admitted {
-                                bctx.admitted_rows
-                                    .push(u32::try_from(tile_base + i).unwrap_or(u32::MAX));
-                            }
-                        }
-                    }
-                    TileValidity::Mask(mask) => {
-                        for (i, (&raw_code, &is_valid)) in
-                            tile.values.iter().zip(mask.iter()).enumerate()
-                        {
-                            let admitted = if is_valid {
-                                let raw_u64 = raw_code.into_u64();
-                                let code = usize::try_from(raw_u64)
-                                    .map_err(|_| dict_code_oob_error(raw_u64, dict_admit.len()))?;
-                                *dict_admit
-                                    .get(code)
-                                    .ok_or_else(|| dict_code_oob_error(raw_u64, dict_admit.len()))?
-                            } else {
-                                admit_null
-                            };
-                            if admitted {
-                                bctx.admitted_rows
-                                    .push(u32::try_from(tile_base + i).unwrap_or(u32::MAX));
-                            }
-                        }
-                    }
-                }
-                row = end;
+    let res = match (dict_admit.as_deref(), codes.dtype()) {
+        (Some(admit_tbl), DType::Primitive(code_ptype, _)) => {
+            let ancestors = std::slice::from_ref(span_ancestor);
+            match code_ptype {
+                PType::U8 => probe_dict_prim_codes::<u8>(
+                    &codes,
+                    ancestors,
+                    local_start,
+                    admit_null,
+                    admit_tbl,
+                    bctx,
+                ),
+                PType::U16 => probe_dict_prim_codes::<u16>(
+                    &codes,
+                    ancestors,
+                    local_start,
+                    admit_null,
+                    admit_tbl,
+                    bctx,
+                ),
+                PType::U32 => probe_dict_prim_codes::<u32>(
+                    &codes,
+                    ancestors,
+                    local_start,
+                    admit_null,
+                    admit_tbl,
+                    bctx,
+                ),
+                PType::U64 => probe_dict_prim_codes::<u64>(
+                    &codes,
+                    ancestors,
+                    local_start,
+                    admit_null,
+                    admit_tbl,
+                    bctx,
+                ),
+                _ => Ok(false),
             }
-            Ok(true)
-        }};
-    }
-
-    let res = match code_ptype {
-        PType::U8 => probe_dict_codes!(u8, u8),
-        PType::U16 => probe_dict_codes!(u16, u16),
-        PType::U32 => probe_dict_codes!(u32, u32),
-        PType::U64 => probe_dict_codes!(u64, u64),
+        }
         _ => Ok(false),
     };
     drop(dict_admit);
@@ -233,172 +251,96 @@ fn try_probe_run_end_primitive(
     admit_null: bool,
     bctx: &mut Pass2BatchCtx<'_>,
 ) -> DataFusionResult<bool> {
-    let Some(ree) = sliced.as_opt::<RunEnd>() else {
-        return Ok(false);
-    };
-    let DType::Primitive(val_ptype, _) = *ree.values().dtype() else {
-        return Ok(false);
-    };
-    let span_len = ree.len();
-    if span_len == 0 {
-        return Ok(true);
+    if sliced.is_empty() && sliced.as_opt::<RunEnd>().is_some() {
+        return Ok(matches!(
+            sliced.as_opt::<RunEnd>().map(|r| r.values().dtype()),
+            Some(DType::Primitive(_, _))
+        ));
     }
-    let ends_width = match ree.ends().dtype() {
-        DType::Primitive(p, _) => p.byte_width(),
-        _ => size_of::<u64>(),
-    };
-    let num_runs_est = ree.ends().len();
-    let est_bytes = num_runs_est
-        .saturating_mul(ends_width.saturating_add(val_ptype.byte_width()))
-        .saturating_add(num_runs_est.div_ceil(8))
-        .saturating_add(span_len.div_ceil(8));
-    let prev_reserved = reserve_temp_decode(bctx.aux_reservation, est_bytes)?;
+    let prev_reserved = bctx.aux_reservation.reserved();
     let scratch_before = bctx.scratch.allocated_bytes();
-
-    let ends = ree
-        .ends()
-        .clone()
-        .execute::<PrimitiveArray>(bctx.ctx)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let values = ree
-        .values()
-        .clone()
-        .execute::<PrimitiveArray>(bctx.ctx)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let val_mask = values
-        .as_ref()
-        .validity()
-        .map_err(|e| DataFusionError::External(Box::new(e)))?
-        .execute_mask(values.len(), bctx.ctx)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let anc_mask = match span_ancestor {
-        Validity::NonNullable | Validity::AllValid => None,
-        _ => Some(
-            span_ancestor
-                .execute_mask(span_len, bctx.ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?,
-        ),
+    let Some(decoded) =
+        DecodedRunEndPrim::try_decode(sliced, span_ancestor, bctx.ctx, bctx.aux_reservation)?
+    else {
+        return Ok(false);
     };
-
-    let base_offset = ree.offset();
-    let window_end = base_offset.saturating_add(span_len);
-    let num_runs = ends.len();
-    let mut run_idx = {
-        let mut lo = 0usize;
-        let mut hi = num_runs;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let Some(end_val) = run_end_usize(&ends, mid) else {
-                release_temp_decode(
-                    bctx.aux_reservation,
-                    prev_reserved,
-                    scratch_before,
-                    bctx.scratch.allocated_bytes(),
-                );
-                return Ok(false);
-            };
-            if end_val <= base_offset {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo
-    };
-
-    let mut pos = base_offset;
-    while pos < window_end && run_idx < num_runs {
-        check_cancelled(bctx.cancel)?;
-        let Some(end_val) = run_end_usize(&ends, run_idx) else {
-            release_temp_decode(
-                bctx.aux_reservation,
-                prev_reserved,
-                scratch_before,
-                bctx.scratch.allocated_bytes(),
-            );
-            return Ok(false);
-        };
-        let run_hi = end_val.min(window_end);
-        if run_hi > pos {
-            let run_local_start = pos - base_offset;
-            let run_local_end = run_hi - base_offset;
-            let val_admitted = if val_mask.value(run_idx) {
-                match bctx.admission {
-                    CompactAdmitSet::I64(set) => {
-                        let Some(v) = prim_array_i64(&values, run_idx) else {
-                            release_temp_decode(
-                                bctx.aux_reservation,
-                                prev_reserved,
-                                scratch_before,
-                                bctx.scratch.allocated_bytes(),
-                            );
-                            return Ok(false);
-                        };
-                        set.is_admitted(v.cast_unsigned())
-                    }
-                    CompactAdmitSet::U64(set) => {
-                        let Some(v) = prim_array_u64(&values, run_idx) else {
-                            release_temp_decode(
-                                bctx.aux_reservation,
-                                prev_reserved,
-                                scratch_before,
-                                bctx.scratch.allocated_bytes(),
-                            );
-                            return Ok(false);
-                        };
-                        set.is_admitted(v)
-                    }
-                    _ => {
-                        release_temp_decode(
-                            bctx.aux_reservation,
-                            prev_reserved,
-                            scratch_before,
-                            bctx.scratch.allocated_bytes(),
-                        );
-                        return Ok(false);
-                    }
-                }
-            } else {
-                admit_null
-            };
-            match anc_mask.as_ref() {
-                None => {
-                    if val_admitted {
-                        for r in run_local_start..run_local_end {
-                            bctx.admitted_rows
-                                .push(u32::try_from(local_start + r).unwrap_or(u32::MAX));
-                        }
-                    }
-                }
-                Some(mask) => {
-                    for r in run_local_start..run_local_end {
-                        let ok = if mask.value(r) {
-                            val_admitted
-                        } else {
-                            admit_null
-                        };
-                        if ok {
-                            bctx.admitted_rows
-                                .push(u32::try_from(local_start + r).unwrap_or(u32::MAX));
-                        }
-                    }
-                }
-            }
-            pos = run_hi;
-        }
-        run_idx += 1;
-    }
-    drop(ends);
-    drop(values);
-    drop(val_mask);
-    drop(anc_mask);
+    let res = decoded.probe_pass2(
+        local_start,
+        admit_null,
+        bctx.admission,
+        bctx.admitted_rows,
+        bctx.cancel,
+    );
+    drop(decoded);
     release_temp_decode(
         bctx.aux_reservation,
         prev_reserved,
         scratch_before,
         bctx.scratch.allocated_bytes(),
     );
-    Ok(true)
+    res
+}
+
+/// Dispatches Pass-2 prepared probing for one signed integer type `T`.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation or tile decode failure.
+fn dispatch_probe_prepared_signed<T: TileScratchSlot + SignedTileInt>(
+    sliced: &VortexArrayRef,
+    span_ancestor: &Validity,
+    local_start: usize,
+    admit_null: bool,
+    bctx: &mut Pass2BatchCtx<'_>,
+) -> DataFusionResult<bool> {
+    let CompactAdmitSet::I64(set) = bctx.admission else {
+        return Ok(false);
+    };
+    let buf = bctx.scratch.get_or_insert_for::<T>();
+    try_probe_prepared_signed::<T>(
+        sliced,
+        span_ancestor,
+        set,
+        PreparedProbeCtx {
+            local_start,
+            admit_null,
+            scratch: buf,
+            admitted_rows: bctx.admitted_rows,
+            ctx: bctx.ctx,
+            cancel: bctx.cancel,
+        },
+    )
+}
+
+/// Dispatches Pass-2 prepared probing for one unsigned integer type `T`.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation or tile decode failure.
+fn dispatch_probe_prepared_unsigned<T: TileScratchSlot + UnsignedTileInt>(
+    sliced: &VortexArrayRef,
+    span_ancestor: &Validity,
+    local_start: usize,
+    admit_null: bool,
+    bctx: &mut Pass2BatchCtx<'_>,
+) -> DataFusionResult<bool> {
+    let CompactAdmitSet::U64(set) = bctx.admission else {
+        return Ok(false);
+    };
+    let buf = bctx.scratch.get_or_insert_for::<T>();
+    try_probe_prepared_unsigned::<T>(
+        sliced,
+        span_ancestor,
+        set,
+        PreparedProbeCtx {
+            local_start,
+            admit_null,
+            scratch: buf,
+            admitted_rows: bctx.admitted_rows,
+            ctx: bctx.ctx,
+            cancel: bctx.cancel,
+        },
+    )
 }
 
 /// Dispatches a `DType::Primitive` array through [`PreparedPrimitive`] probing
@@ -417,137 +359,172 @@ fn try_probe_prepared_primitive_dispatch(
 ) -> DataFusionResult<bool> {
     let prep_aux_bytes = prepared_primitive_aux_bytes::<i64>(sliced.len());
     let _ = reserve_temp_decode(bctx.aux_reservation, prep_aux_bytes)?;
-    match (ptype, bctx.admission) {
-        (PType::I8, CompactAdmitSet::I64(set)) => {
-            let buf = bctx.scratch.i8.get_or_insert_with(Box::default);
-            try_probe_prepared_signed::<i8>(
-                sliced,
-                span_ancestor,
-                set,
-                PreparedProbeCtx {
-                    local_start,
-                    admit_null,
-                    scratch: buf,
-                    admitted_rows: bctx.admitted_rows,
-                    ctx: bctx.ctx,
-                    cancel: bctx.cancel,
-                },
-            )
-        }
-        (PType::I16, CompactAdmitSet::I64(set)) => {
-            let buf = bctx.scratch.i16.get_or_insert_with(Box::default);
-            try_probe_prepared_signed::<i16>(
-                sliced,
-                span_ancestor,
-                set,
-                PreparedProbeCtx {
-                    local_start,
-                    admit_null,
-                    scratch: buf,
-                    admitted_rows: bctx.admitted_rows,
-                    ctx: bctx.ctx,
-                    cancel: bctx.cancel,
-                },
-            )
-        }
-        (PType::I32, CompactAdmitSet::I64(set)) => {
-            let buf = bctx.scratch.i32.get_or_insert_with(Box::default);
-            try_probe_prepared_signed::<i32>(
-                sliced,
-                span_ancestor,
-                set,
-                PreparedProbeCtx {
-                    local_start,
-                    admit_null,
-                    scratch: buf,
-                    admitted_rows: bctx.admitted_rows,
-                    ctx: bctx.ctx,
-                    cancel: bctx.cancel,
-                },
-            )
-        }
-        (PType::I64, CompactAdmitSet::I64(set)) => {
-            let buf = bctx.scratch.i64.get_or_insert_with(Box::default);
-            try_probe_prepared_signed::<i64>(
-                sliced,
-                span_ancestor,
-                set,
-                PreparedProbeCtx {
-                    local_start,
-                    admit_null,
-                    scratch: buf,
-                    admitted_rows: bctx.admitted_rows,
-                    ctx: bctx.ctx,
-                    cancel: bctx.cancel,
-                },
-            )
-        }
-        (PType::U8, CompactAdmitSet::U64(set)) => {
-            let buf = bctx.scratch.u8.get_or_insert_with(Box::default);
-            try_probe_prepared_unsigned::<u8>(
-                sliced,
-                span_ancestor,
-                set,
-                PreparedProbeCtx {
-                    local_start,
-                    admit_null,
-                    scratch: buf,
-                    admitted_rows: bctx.admitted_rows,
-                    ctx: bctx.ctx,
-                    cancel: bctx.cancel,
-                },
-            )
-        }
-        (PType::U16, CompactAdmitSet::U64(set)) => {
-            let buf = bctx.scratch.u16.get_or_insert_with(Box::default);
-            try_probe_prepared_unsigned::<u16>(
-                sliced,
-                span_ancestor,
-                set,
-                PreparedProbeCtx {
-                    local_start,
-                    admit_null,
-                    scratch: buf,
-                    admitted_rows: bctx.admitted_rows,
-                    ctx: bctx.ctx,
-                    cancel: bctx.cancel,
-                },
-            )
-        }
-        (PType::U32, CompactAdmitSet::U64(set)) => {
-            let buf = bctx.scratch.u32.get_or_insert_with(Box::default);
-            try_probe_prepared_unsigned::<u32>(
-                sliced,
-                span_ancestor,
-                set,
-                PreparedProbeCtx {
-                    local_start,
-                    admit_null,
-                    scratch: buf,
-                    admitted_rows: bctx.admitted_rows,
-                    ctx: bctx.ctx,
-                    cancel: bctx.cancel,
-                },
-            )
-        }
-        (PType::U64, CompactAdmitSet::U64(set)) => {
-            let buf = bctx.scratch.u64.get_or_insert_with(Box::default);
-            try_probe_prepared_unsigned::<u64>(
-                sliced,
-                span_ancestor,
-                set,
-                PreparedProbeCtx {
-                    local_start,
-                    admit_null,
-                    scratch: buf,
-                    admitted_rows: bctx.admitted_rows,
-                    ctx: bctx.ctx,
-                    cancel: bctx.cancel,
-                },
-            )
-        }
+    match ptype {
+        PType::I8 => dispatch_probe_prepared_signed::<i8>(
+            sliced,
+            span_ancestor,
+            local_start,
+            admit_null,
+            bctx,
+        ),
+        PType::I16 => dispatch_probe_prepared_signed::<i16>(
+            sliced,
+            span_ancestor,
+            local_start,
+            admit_null,
+            bctx,
+        ),
+        PType::I32 => dispatch_probe_prepared_signed::<i32>(
+            sliced,
+            span_ancestor,
+            local_start,
+            admit_null,
+            bctx,
+        ),
+        PType::I64 => dispatch_probe_prepared_signed::<i64>(
+            sliced,
+            span_ancestor,
+            local_start,
+            admit_null,
+            bctx,
+        ),
+        PType::U8 => dispatch_probe_prepared_unsigned::<u8>(
+            sliced,
+            span_ancestor,
+            local_start,
+            admit_null,
+            bctx,
+        ),
+        PType::U16 => dispatch_probe_prepared_unsigned::<u16>(
+            sliced,
+            span_ancestor,
+            local_start,
+            admit_null,
+            bctx,
+        ),
+        PType::U32 => dispatch_probe_prepared_unsigned::<u32>(
+            sliced,
+            span_ancestor,
+            local_start,
+            admit_null,
+            bctx,
+        ),
+        PType::U64 => dispatch_probe_prepared_unsigned::<u64>(
+            sliced,
+            span_ancestor,
+            local_start,
+            admit_null,
+            bctx,
+        ),
         _ => Ok(false),
     }
+}
+
+/// Probes one peeled Vortex primitive scalar span through prepared tiles,
+/// `Dict`, `RunEnd`, or canonical `PrimitiveArray` without Arrow conversion.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation, decode error, or memory
+/// exhaustion.
+fn try_probe_vortex_prim_span(
+    col_leaf: &VortexArrayRef,
+    span: std::ops::Range<usize>,
+    local_start: usize,
+    span_ancestor: &Validity,
+    admit_null: bool,
+    bctx: &mut Pass2BatchCtx<'_>,
+) -> DataFusionResult<bool> {
+    let span_prev_reserved = bctx.aux_reservation.reserved();
+    let span_scratch_before = bctx.scratch.allocated_bytes();
+    let unwrapped =
+        unwrap_or_exec_prim_extension(col_leaf.clone(), bctx.ctx, bctx.aux_reservation)?;
+    let sliced = if span.start == 0 && span.len() == unwrapped.len() {
+        unwrapped
+    } else {
+        unwrapped
+            .slice(span)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+    };
+    let ok = if let DType::Primitive(ptype, _) = *sliced.dtype() {
+        if try_probe_prepared_primitive_dispatch(
+            &sliced,
+            ptype,
+            span_ancestor,
+            local_start,
+            admit_null,
+            bctx,
+        )? || try_probe_dict_primitive(&sliced, span_ancestor, local_start, admit_null, bctx)?
+            || try_probe_run_end_primitive(&sliced, span_ancestor, local_start, admit_null, bctx)?
+        {
+            true
+        } else {
+            let est_bytes = sliced
+                .len()
+                .saturating_mul(ptype.byte_width())
+                .saturating_add(sliced.len().div_ceil(8));
+            let _ = reserve_temp_decode(bctx.aux_reservation, est_bytes)?;
+            let prim = sliced
+                .clone()
+                .execute::<PrimitiveArray>(bctx.ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            try_probe_prepared_primitive_dispatch(
+                &prim.into_array(),
+                ptype,
+                span_ancestor,
+                local_start,
+                admit_null,
+                bctx,
+            )?
+        }
+    } else {
+        false
+    };
+    release_temp_decode(
+        bctx.aux_reservation,
+        span_prev_reserved,
+        span_scratch_before,
+        bctx.scratch.allocated_bytes(),
+    );
+    Ok(ok)
+}
+
+/// Attempts native primitive probing across all peeled `col_spans`, returning
+/// `Ok(true)` if every span was handled natively without Arrow fallback.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation, decode error, or memory
+/// exhaustion.
+fn try_probe_vortex_prim_spans(
+    col_spans: &[(VortexArrayRef, usize, usize, usize)],
+    base_len: usize,
+    ancestor: &Validity,
+    admit_null: bool,
+    bctx: &mut Pass2BatchCtx<'_>,
+) -> DataFusionResult<bool> {
+    for &(ref col_leaf, span_off, span_len, local_start) in col_spans {
+        if span_len == 0 {
+            continue;
+        }
+        check_cancelled(bctx.cancel)?;
+        let span_ancestor = if local_start == 0 && span_len == base_len {
+            ancestor.clone()
+        } else {
+            slice_validity(ancestor, local_start, span_len)?
+        };
+        if !try_probe_vortex_prim_span(
+            col_leaf,
+            span_off..span_off + span_len,
+            local_start,
+            &span_ancestor,
+            admit_null,
+            bctx,
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Probes ONLY the Vortex scalar column against `bctx.admission`, populating
@@ -575,84 +552,7 @@ fn probe_vortex_scalar_column(
         bctx.admission,
         CompactAdmitSet::I64(_) | CompactAdmitSet::U64(_)
     ) {
-        let mut all_prepared = true;
-        for &(ref col_leaf, span_off, span_len, local_start) in &col_spans {
-            if span_len == 0 {
-                continue;
-            }
-            check_cancelled(bctx.cancel)?;
-            let span_ancestor = if local_start == 0 && span_len == base_len {
-                ancestor.clone()
-            } else {
-                slice_validity(ancestor, local_start, span_len)?
-            };
-            let span_prev_reserved = bctx.aux_reservation.reserved();
-            let span_scratch_before = bctx.scratch.allocated_bytes();
-            let unwrapped =
-                unwrap_or_exec_prim_extension(col_leaf.clone(), bctx.ctx, bctx.aux_reservation)?;
-            let sliced = if span_off == 0 && span_len == unwrapped.len() {
-                unwrapped
-            } else {
-                unwrapped
-                    .slice(span_off..span_off + span_len)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?
-            };
-            let ok = if let DType::Primitive(ptype, _) = *sliced.dtype() {
-                if try_probe_prepared_primitive_dispatch(
-                    &sliced,
-                    ptype,
-                    &span_ancestor,
-                    local_start,
-                    admit_null,
-                    bctx,
-                )? || try_probe_dict_primitive(
-                    &sliced,
-                    &span_ancestor,
-                    local_start,
-                    admit_null,
-                    bctx,
-                )? || try_probe_run_end_primitive(
-                    &sliced,
-                    &span_ancestor,
-                    local_start,
-                    admit_null,
-                    bctx,
-                )? {
-                    true
-                } else {
-                    let est_bytes = sliced
-                        .len()
-                        .saturating_mul(ptype.byte_width())
-                        .saturating_add(sliced.len().div_ceil(8));
-                    let _ = reserve_temp_decode(bctx.aux_reservation, est_bytes)?;
-                    let prim = sliced
-                        .clone()
-                        .execute::<PrimitiveArray>(bctx.ctx)
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    try_probe_prepared_primitive_dispatch(
-                        &prim.into_array(),
-                        ptype,
-                        &span_ancestor,
-                        local_start,
-                        admit_null,
-                        bctx,
-                    )?
-                }
-            } else {
-                false
-            };
-            release_temp_decode(
-                bctx.aux_reservation,
-                span_prev_reserved,
-                span_scratch_before,
-                bctx.scratch.allocated_bytes(),
-            );
-            if !ok {
-                all_prepared = false;
-                break;
-            }
-        }
-        if all_prepared {
+        if try_probe_vortex_prim_spans(&col_spans, base_len, ancestor, admit_null, bctx)? {
             return Ok(None);
         }
         bctx.admitted_rows.clear();

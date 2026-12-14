@@ -460,10 +460,52 @@ impl MergeGroupKey for () {
     }
 }
 
+/// Compact specialized signed 32-bit integer group key (`None` = SQL `NULL`)
+/// preserving physical narrow-integer width (`8` bytes vs `16` bytes for
+/// [`Int64GroupKey`]) through ingest, scatter, and merge for
+/// `Int8`/`Int16`/`Int32`/`UInt8`/`UInt16`/`Date32` group columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Int32GroupKey(pub Option<i32>);
+
+impl From<Int32GroupKey> for FusedGroupKey {
+    #[inline]
+    fn from(k: Int32GroupKey) -> Self {
+        Self::Int64(k.0.map(i64::from))
+    }
+}
+
+impl MergeGroupKey for Int32GroupKey {
+    const STORES_HASH: bool = false;
+    const ZERO: Self = Self(None);
+
+    #[inline]
+    fn hash_key(self, _arena: &ByteArena, _hasher: &LocalByteHasher) -> u64 {
+        match self.0 {
+            Some(v) => mix_u64(i64::from(v).cast_unsigned()),
+            None => NULL_KEY_HASH,
+        }
+    }
+
+    #[inline]
+    fn eq_key(self, other: Self, _arena: &ByteArena) -> bool {
+        self.0 == other.0
+    }
+
+    #[inline]
+    fn cmp_key(
+        self,
+        other: Self,
+        _arena: &ByteArena,
+        descending: bool,
+        nulls_first: bool,
+    ) -> Ordering {
+        cmp_option_sql(self.0, other.0, descending, nulls_first, |a, b| a.cmp(&b))
+    }
+}
+
 /// Compact specialized signed 64-bit integer group key (`None` = SQL `NULL`)
 /// eliminating [`FusedGroupKey`] enum tag dispatch and shrinking per-pair
-/// distinct buffers for `Int8`/`Int16`/`Int32`/`Int64`/`UInt8`/`UInt16`/
-/// `UInt32`/`Date32`/`Date64`/`Timestamp` group columns.
+/// distinct buffers for `Int64`/`UInt32`/`Date64`/`Timestamp` group columns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Int64GroupKey(pub Option<i64>);
 
@@ -738,143 +780,121 @@ impl RiderState {
         }
     }
 
+    /// Updates an optional running sum when `src_has` is true.
+    #[inline]
+    fn merge_opt_sum<T: Copy>(
+        dst: &mut T,
+        dst_has: &mut bool,
+        src: T,
+        src_has: bool,
+        combine: impl FnOnce(T, T) -> T,
+    ) {
+        if src_has {
+            *dst = combine(*dst, src);
+            *dst_has = true;
+        }
+    }
+
+    /// Updates an optional running extremum when `src_has` is true and either
+    /// `dst_has` is false or `replaces(src, *dst)` holds.
+    #[inline]
+    fn merge_opt_extremum<T: Copy>(
+        dst: &mut T,
+        dst_has: &mut bool,
+        src: T,
+        src_has: bool,
+        replaces: impl FnOnce(T, T) -> bool,
+    ) {
+        if src_has {
+            if !*dst_has || replaces(src, *dst) {
+                *dst = src;
+            }
+            *dst_has = true;
+        }
+    }
+
     /// Merges `other` into `self` for combining per-row, per-partition, or
     /// `Partial -> Final` rider states.
     pub fn merge_from(&mut self, other: &Self) {
         match (self, other) {
-            (Self::Count(dst), Self::Count(src)) => {
-                *dst = dst.wrapping_add(*src);
-            }
+            (Self::Count(dst), Self::Count(src)) => *dst = dst.wrapping_add(*src),
             (
                 Self::SumI64 { sum, has_value },
                 Self::SumI64 {
-                    sum: s_sum,
-                    has_value: s_has,
+                    sum: s,
+                    has_value: sh,
                 },
-            ) => {
-                if *s_has {
-                    *sum = sum.wrapping_add(*s_sum);
-                    *has_value = true;
-                }
-            }
+            ) => Self::merge_opt_sum(sum, has_value, *s, *sh, i64::wrapping_add),
             (
                 Self::SumU64 { sum, has_value },
                 Self::SumU64 {
-                    sum: s_sum,
-                    has_value: s_has,
+                    sum: s,
+                    has_value: sh,
                 },
-            ) => {
-                if *s_has {
-                    *sum = sum.wrapping_add(*s_sum);
-                    *has_value = true;
-                }
-            }
+            ) => Self::merge_opt_sum(sum, has_value, *s, *sh, u64::wrapping_add),
             (
                 Self::SumF64 { sum, has_value },
                 Self::SumF64 {
-                    sum: s_sum,
-                    has_value: s_has,
+                    sum: s,
+                    has_value: sh,
                 },
-            ) => {
-                if *s_has {
-                    *sum += *s_sum;
-                    *has_value = true;
-                }
-            }
+            ) => Self::merge_opt_sum(sum, has_value, *s, *sh, |a, b| a + b),
             (
                 Self::Avg { sum, count },
                 Self::Avg {
                     sum: s_sum,
                     count: s_count,
                 },
-            ) => {
-                if *s_count > 0 {
-                    *sum += *s_sum;
-                    *count = count.saturating_add(*s_count);
-                }
+            ) if *s_count > 0 => {
+                *sum += *s_sum;
+                *count = count.saturating_add(*s_count);
             }
             (
                 Self::MinI64 { value, has_value },
                 Self::MinI64 {
-                    value: s_val,
-                    has_value: s_has,
+                    value: v,
+                    has_value: sh,
                 },
-            ) => {
-                if *s_has {
-                    if !*has_value || *s_val < *value {
-                        *value = *s_val;
-                    }
-                    *has_value = true;
-                }
-            }
+            ) => Self::merge_opt_extremum(value, has_value, *v, *sh, |s, d| s < d),
             (
                 Self::MaxI64 { value, has_value },
                 Self::MaxI64 {
-                    value: s_val,
-                    has_value: s_has,
+                    value: v,
+                    has_value: sh,
                 },
-            ) => {
-                if *s_has {
-                    if !*has_value || *s_val > *value {
-                        *value = *s_val;
-                    }
-                    *has_value = true;
-                }
-            }
+            ) => Self::merge_opt_extremum(value, has_value, *v, *sh, |s, d| s > d),
             (
                 Self::MinU64 { value, has_value },
                 Self::MinU64 {
-                    value: s_val,
-                    has_value: s_has,
+                    value: v,
+                    has_value: sh,
                 },
-            ) => {
-                if *s_has {
-                    if !*has_value || *s_val < *value {
-                        *value = *s_val;
-                    }
-                    *has_value = true;
-                }
-            }
+            ) => Self::merge_opt_extremum(value, has_value, *v, *sh, |s, d| s < d),
             (
                 Self::MaxU64 { value, has_value },
                 Self::MaxU64 {
-                    value: s_val,
-                    has_value: s_has,
+                    value: v,
+                    has_value: sh,
                 },
-            ) => {
-                if *s_has {
-                    if !*has_value || *s_val > *value {
-                        *value = *s_val;
-                    }
-                    *has_value = true;
-                }
-            }
+            ) => Self::merge_opt_extremum(value, has_value, *v, *sh, |s, d| s > d),
             (
                 Self::MinF64 { value, has_value },
                 Self::MinF64 {
-                    value: s_val,
-                    has_value: s_has,
+                    value: v,
+                    has_value: sh,
                 },
-            ) => {
-                if *s_has {
-                    if !*has_value || s_val.total_cmp(value) == Ordering::Less {
-                        *value = *s_val;
-                    }
-                    *has_value = true;
-                }
-            }
+            ) => Self::merge_opt_extremum(value, has_value, *v, *sh, |s, d| {
+                s.total_cmp(&d) == Ordering::Less
+            }),
             (
                 Self::MaxF64 { value, has_value },
                 Self::MaxF64 {
-                    value: s_val,
-                    has_value: s_has,
+                    value: v,
+                    has_value: sh,
                 },
-            ) if *s_has => {
-                if !*has_value || s_val.total_cmp(value) == Ordering::Greater {
-                    *value = *s_val;
-                }
-                *has_value = true;
-            }
+            ) => Self::merge_opt_extremum(value, has_value, *v, *sh, |s, d| {
+                s.total_cmp(&d) == Ordering::Greater
+            }),
             _ => {}
         }
     }
@@ -1356,77 +1376,16 @@ impl DistinctTopKSpec {
     }
 }
 
-/// Compares two [`RiderState`] values using finalized SQL semantics with
-/// `(descending, nulls_first)` ordering.
+/// Compares two `Min*` / `Max*` [`RiderState`] values using finalized SQL
+/// semantics with `(descending, nulls_first)` ordering.
 #[inline]
-fn cmp_rider_state_sql(
+fn cmp_rider_minmax_sql(
     a: &RiderState,
     b: &RiderState,
     descending: bool,
     nulls_first: bool,
 ) -> Ordering {
     match (a, b) {
-        (RiderState::Count(va), RiderState::Count(vb)) => {
-            let ord = va.cmp(vb);
-            if descending { ord.reverse() } else { ord }
-        }
-        (
-            RiderState::SumI64 {
-                sum: sa,
-                has_value: ha,
-            },
-            RiderState::SumI64 {
-                sum: sb,
-                has_value: hb,
-            },
-        ) => cmp_option_sql(
-            ha.then_some(*sa),
-            hb.then_some(*sb),
-            descending,
-            nulls_first,
-            |x, y| x.cmp(&y),
-        ),
-        (
-            RiderState::SumU64 {
-                sum: sa,
-                has_value: ha,
-            },
-            RiderState::SumU64 {
-                sum: sb,
-                has_value: hb,
-            },
-        ) => cmp_option_sql(
-            ha.then_some(*sa),
-            hb.then_some(*sb),
-            descending,
-            nulls_first,
-            |x, y| x.cmp(&y),
-        ),
-        (
-            RiderState::SumF64 {
-                sum: sa,
-                has_value: ha,
-            },
-            RiderState::SumF64 {
-                sum: sb,
-                has_value: hb,
-            },
-        ) => cmp_option_sql(
-            ha.then_some(*sa),
-            hb.then_some(*sb),
-            descending,
-            nulls_first,
-            |x, y| x.total_cmp(&y),
-        ),
-        (RiderState::Avg { sum: sa, count: ca }, RiderState::Avg { sum: sb, count: cb }) => {
-            cmp_option_sql(
-                (*ca > 0).then(|| *sa / (*ca as f64)),
-                (*cb > 0).then(|| *sb / (*cb as f64)),
-                descending,
-                nulls_first,
-                |x, y| x.total_cmp(&y),
-            )
-        }
         (
             RiderState::MinI64 {
                 value: va,
@@ -1506,6 +1465,81 @@ fn cmp_rider_state_sql(
             |x, y| x.total_cmp(&y),
         ),
         _ => Ordering::Equal,
+    }
+}
+
+/// Compares two [`RiderState`] values using finalized SQL semantics with
+/// `(descending, nulls_first)` ordering.
+#[inline]
+fn cmp_rider_state_sql(
+    a: &RiderState,
+    b: &RiderState,
+    descending: bool,
+    nulls_first: bool,
+) -> Ordering {
+    match (a, b) {
+        (RiderState::Count(va), RiderState::Count(vb)) => {
+            let ord = va.cmp(vb);
+            if descending { ord.reverse() } else { ord }
+        }
+        (
+            RiderState::SumI64 {
+                sum: sa,
+                has_value: ha,
+            },
+            RiderState::SumI64 {
+                sum: sb,
+                has_value: hb,
+            },
+        ) => cmp_option_sql(
+            ha.then_some(*sa),
+            hb.then_some(*sb),
+            descending,
+            nulls_first,
+            |x, y| x.cmp(&y),
+        ),
+        (
+            RiderState::SumU64 {
+                sum: sa,
+                has_value: ha,
+            },
+            RiderState::SumU64 {
+                sum: sb,
+                has_value: hb,
+            },
+        ) => cmp_option_sql(
+            ha.then_some(*sa),
+            hb.then_some(*sb),
+            descending,
+            nulls_first,
+            |x, y| x.cmp(&y),
+        ),
+        (
+            RiderState::SumF64 {
+                sum: sa,
+                has_value: ha,
+            },
+            RiderState::SumF64 {
+                sum: sb,
+                has_value: hb,
+            },
+        ) => cmp_option_sql(
+            ha.then_some(*sa),
+            hb.then_some(*sb),
+            descending,
+            nulls_first,
+            |x, y| x.total_cmp(&y),
+        ),
+        (RiderState::Avg { sum: sa, count: ca }, RiderState::Avg { sum: sb, count: cb }) => {
+            cmp_option_sql(
+                (*ca > 0).then(|| *sa / (*ca as f64)),
+                (*cb > 0).then(|| *sb / (*cb as f64)),
+                descending,
+                nulls_first,
+                |x, y| x.total_cmp(&y),
+            )
+        }
+        _ => cmp_rider_minmax_sql(a, b, descending, nulls_first),
     }
 }
 
@@ -1765,7 +1799,7 @@ impl<'a, K: MergeGroupKey> BoundedTopKHeap<'a, K> {
 }
 
 /// Shared immutable context for merging one radix partition.
-pub(crate) struct PartitionMergeContext<'a> {
+pub struct PartitionMergeContext<'a> {
     /// Ordinary rider aggregate kinds.
     pub(crate) rider_kinds: &'a [RiderKind],
     /// Number of `COUNT(DISTINCT)` aggregates.
@@ -1797,6 +1831,35 @@ pub(crate) struct PartitionMergeContext<'a> {
     /// Optional live phase-owned [`MergePhaseGrant`] governing working-set
     /// allocations without double-charging `memory_pool`.
     pub(crate) phase_grant: Option<&'a Arc<MergePhaseGrant>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl<'a> PartitionMergeContext<'a> {
+    /// Builds a minimal [`PartitionMergeContext`] for direct unit tests over
+    /// [`MergeTable`] probe and fold methods.
+    #[must_use]
+    pub fn for_table_test(
+        rider_kinds: &'a [RiderKind],
+        arena: &'a ByteArena,
+        hasher: &'a LocalByteHasher,
+        memory_pool: &'a Arc<dyn MemoryPool>,
+    ) -> Self {
+        Self {
+            rider_kinds,
+            num_distincts: 1,
+            mode: AggregateOutputMode::Single,
+            arena,
+            hasher,
+            memory_pool,
+            ingest_res: None,
+            max_dedup_threads: 1,
+            cancel: None,
+            top_k: None,
+            partition_plan: PartitionPlan::default_plan(),
+            owner_share: OwnerRegionShare::with_budget(1 << 20, 1),
+            phase_grant: None,
+        }
+    }
 }
 
 impl PartitionMergeContext<'_> {

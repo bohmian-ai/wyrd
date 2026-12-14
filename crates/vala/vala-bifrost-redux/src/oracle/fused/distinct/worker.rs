@@ -349,6 +349,263 @@ impl WorkerRiderCol {
         }
     }
 
+    /// Returns `true` when `col` is a prepared primitive tile known to contain
+    /// zero nulls across the entire tile.
+    #[inline]
+    fn is_all_valid_prim_tile(col: &TileColumn<'_>) -> bool {
+        match col {
+            TileColumn::I8(t) => matches!(t.validity, TileValidity::AllValid),
+            TileColumn::I16(t) => matches!(t.validity, TileValidity::AllValid),
+            TileColumn::I32(t) => matches!(t.validity, TileValidity::AllValid),
+            TileColumn::I64(t) => matches!(t.validity, TileValidity::AllValid),
+            TileColumn::U8(t) => matches!(t.validity, TileValidity::AllValid),
+            TileColumn::U16(t) => matches!(t.validity, TileValidity::AllValid),
+            TileColumn::U32(t) => matches!(t.validity, TileValidity::AllValid),
+            TileColumn::U64(t) => matches!(t.validity, TileValidity::AllValid),
+            _ => false,
+        }
+    }
+
+    /// Resolves the required [`TileColumn`] referenced by `rider_spec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] if `col_idx` is missing or absent
+    /// from `cols`.
+    #[inline]
+    fn resolve_rider_col<'a>(
+        rider_spec: &RiderColSpec,
+        cols: &'a [Option<TileColumn<'a>>],
+        label: &str,
+    ) -> DataFusionResult<&'a TileColumn<'a>> {
+        let col_idx = rider_spec
+            .col_idx
+            .ok_or_else(|| DataFusionError::Internal(format!("{label} rider missing col_idx")))?;
+        cols.get(col_idx).and_then(Option::as_ref).ok_or_else(|| {
+            DataFusionError::Internal(format!(
+                "missing rider column {col_idx} in fused distinct tile"
+            ))
+        })
+    }
+
+    /// Folds a `COUNT(col)` tile into per-group `counts`.
+    #[inline]
+    fn fold_count_col(counts: &mut [i64], col: &TileColumn<'_>, slots: &[usize]) {
+        if Self::is_all_valid_prim_tile(col) {
+            for &slot in slots {
+                counts[slot] = counts[slot].wrapping_add(1);
+            }
+            return;
+        }
+        for (r, &slot) in slots.iter().enumerate() {
+            if !col.is_null(r) {
+                counts[slot] = counts[slot].wrapping_add(1);
+            }
+        }
+    }
+
+    /// Folds an integer `SUM(col)` tile into `sums` and `has_val`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if value extraction fails.
+    #[inline]
+    fn fold_sum_i64(
+        sums: &mut [i64],
+        has_val: &mut [bool],
+        col: &TileColumn<'_>,
+        slots: &[usize],
+    ) -> DataFusionResult<()> {
+        if let Some(vals) = col.as_contiguous_i64_slice(slots.len()) {
+            for (&slot, &v) in slots.iter().zip(vals) {
+                sums[slot] = sums[slot].wrapping_add(v);
+                has_val[slot] = true;
+            }
+        } else if let Some(vals) = col.as_contiguous_i32_slice(slots.len()) {
+            for (&slot, &v) in slots.iter().zip(vals) {
+                sums[slot] = sums[slot].wrapping_add(i64::from(v));
+                has_val[slot] = true;
+            }
+        } else {
+            for (r, &slot) in slots.iter().enumerate() {
+                if let Some(v) = col.extract_i64(r)? {
+                    sums[slot] = sums[slot].wrapping_add(v);
+                    has_val[slot] = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Folds a floating-point `SUM(col)` tile into `sums` and `has_val`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if value extraction fails.
+    #[inline]
+    fn fold_sum_f64(
+        sums: &mut [f64],
+        has_val: &mut [bool],
+        col: &TileColumn<'_>,
+        slots: &[usize],
+    ) -> DataFusionResult<()> {
+        if let Some(vals) = col.as_contiguous_f64_slice(slots.len()) {
+            for (&slot, &v) in slots.iter().zip(vals) {
+                sums[slot] += v;
+                has_val[slot] = true;
+            }
+        } else {
+            for (r, &slot) in slots.iter().enumerate() {
+                if let Some(v) = col.extract_f64(r)? {
+                    sums[slot] += v;
+                    has_val[slot] = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Folds an `AVG(col)` tile into per-group `sums` and `counts`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if value extraction fails.
+    #[inline]
+    fn fold_avg(
+        sums: &mut [f64],
+        counts: &mut [u64],
+        col: &TileColumn<'_>,
+        slots: &[usize],
+    ) -> DataFusionResult<()> {
+        if let Some(vals) = col.as_contiguous_i64_slice(slots.len()) {
+            for (&slot, &v) in slots.iter().zip(vals) {
+                sums[slot] += v as f64;
+                counts[slot] = counts[slot].saturating_add(1);
+            }
+        } else if let Some(vals) = col.as_contiguous_i32_slice(slots.len()) {
+            for (&slot, &v) in slots.iter().zip(vals) {
+                sums[slot] += f64::from(v);
+                counts[slot] = counts[slot].saturating_add(1);
+            }
+        } else if let Some(vals) = col.as_contiguous_f64_slice(slots.len()) {
+            for (&slot, &v) in slots.iter().zip(vals) {
+                sums[slot] += v;
+                counts[slot] = counts[slot].saturating_add(1);
+            }
+        } else {
+            for (r, &slot) in slots.iter().enumerate() {
+                if let Some(v) = col.extract_f64(r)? {
+                    sums[slot] += v;
+                    counts[slot] = counts[slot].saturating_add(1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Folds a `MIN(col)` or `MAX(col)` tile into `vals` and `has_val` using
+    /// `extract` and comparator `is_better`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if value extraction fails.
+    #[inline]
+    fn fold_extrema<T: Copy>(
+        vals: &mut [T],
+        has_val: &mut [bool],
+        slots: &[usize],
+        extract: impl Fn(usize) -> DataFusionResult<Option<T>>,
+        is_better: impl Fn(T, T) -> bool,
+    ) -> DataFusionResult<()> {
+        for (r, &slot) in slots.iter().enumerate() {
+            if let Some(v) = extract(r)? {
+                if !has_val[slot] || is_better(v, vals[slot]) {
+                    vals[slot] = v;
+                }
+                has_val[slot] = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Folds an unsigned integer `SUM(col)` tile into `sums` and `has_val`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if value extraction fails.
+    #[inline]
+    fn fold_sum_u64(
+        sums: &mut [u64],
+        has_val: &mut [bool],
+        col: &TileColumn<'_>,
+        slots: &[usize],
+    ) -> DataFusionResult<()> {
+        for (r, &slot) in slots.iter().enumerate() {
+            if let Some(v) = col.extract_u64(r)? {
+                sums[slot] = sums[slot].wrapping_add(v);
+                has_val[slot] = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Folds a `MIN` or `MAX` tile for integer or floating-point columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] on column lookup or kind mismatch,
+    /// or [`DataFusionError::Execution`] if value extraction fails.
+    #[inline]
+    fn fold_extrema_tile(
+        &mut self,
+        rider_spec: &RiderColSpec,
+        cols: &[Option<TileColumn<'_>>],
+        slots: &[usize],
+    ) -> DataFusionResult<()> {
+        let label = match rider_spec.kind {
+            RiderKind::Min { .. } => "MIN(col)",
+            RiderKind::Max { .. } => "MAX(col)",
+            _ => {
+                return Err(DataFusionError::Internal(format!(
+                    "mismatched columnar rider kind {:?}",
+                    rider_spec.kind
+                )));
+            }
+        };
+        let col = Self::resolve_rider_col(rider_spec, cols, label)?;
+        match (&rider_spec.kind, self) {
+            (RiderKind::Min { .. }, Self::MinI64 { vals, has_val }) => {
+                Self::fold_extrema(vals, has_val, slots, |r| col.extract_i64(r), |v, c| v < c)
+            }
+            (RiderKind::Max { .. }, Self::MaxI64 { vals, has_val }) => {
+                Self::fold_extrema(vals, has_val, slots, |r| col.extract_i64(r), |v, c| v > c)
+            }
+            (RiderKind::Min { .. }, Self::MinU64 { vals, has_val }) => {
+                Self::fold_extrema(vals, has_val, slots, |r| col.extract_u64(r), |v, c| v < c)
+            }
+            (RiderKind::Max { .. }, Self::MaxU64 { vals, has_val }) => {
+                Self::fold_extrema(vals, has_val, slots, |r| col.extract_u64(r), |v, c| v > c)
+            }
+            (RiderKind::Min { .. }, Self::MinF64 { vals, has_val }) => Self::fold_extrema(
+                vals,
+                has_val,
+                slots,
+                |r| col.extract_f64(r),
+                |v, c| v.total_cmp(&c) == std::cmp::Ordering::Less,
+            ),
+            (RiderKind::Max { .. }, Self::MaxF64 { vals, has_val }) => Self::fold_extrema(
+                vals,
+                has_val,
+                slots,
+                |r| col.extract_f64(r),
+                |v, c| v.total_cmp(&c) == std::cmp::Ordering::Greater,
+            ),
+            (kind, _) => Err(DataFusionError::Internal(format!(
+                "mismatched columnar rider kind {kind:?}"
+            ))),
+        }
+    }
+
     /// Folds an entire `num_rows` tile for one rider column directly into
     /// dense group slots `slots[..num_rows]` without per-row [`RiderKind`] or
     /// [`RiderState`] enum dispatch.
@@ -365,220 +622,41 @@ impl WorkerRiderCol {
         num_rows: usize,
     ) -> DataFusionResult<()> {
         let slots = &slots[..num_rows];
-        let get_col = |label: &str| -> DataFusionResult<&TileColumn<'_>> {
-            let col_idx = rider_spec.col_idx.ok_or_else(|| {
-                DataFusionError::Internal(format!("{label} rider missing col_idx"))
-            })?;
-            cols.get(col_idx).and_then(Option::as_ref).ok_or_else(|| {
-                DataFusionError::Internal(format!(
-                    "missing rider column {col_idx} in fused distinct tile"
-                ))
-            })
-        };
         match (&rider_spec.kind, self) {
             (RiderKind::CountStar, Self::Count(counts)) => {
                 for &slot in slots {
                     counts[slot] = counts[slot].wrapping_add(1);
                 }
+                Ok(())
             }
             (RiderKind::Count { .. }, Self::Count(counts)) => {
-                let col = get_col("COUNT(col)")?;
-                match col {
-                    TileColumn::I8(t) if matches!(t.validity, TileValidity::AllValid) => {
-                        for &slot in slots {
-                            counts[slot] = counts[slot].wrapping_add(1);
-                        }
-                    }
-                    TileColumn::I16(t) if matches!(t.validity, TileValidity::AllValid) => {
-                        for &slot in slots {
-                            counts[slot] = counts[slot].wrapping_add(1);
-                        }
-                    }
-                    TileColumn::I32(t) if matches!(t.validity, TileValidity::AllValid) => {
-                        for &slot in slots {
-                            counts[slot] = counts[slot].wrapping_add(1);
-                        }
-                    }
-                    TileColumn::I64(t) if matches!(t.validity, TileValidity::AllValid) => {
-                        for &slot in slots {
-                            counts[slot] = counts[slot].wrapping_add(1);
-                        }
-                    }
-                    TileColumn::U8(t) if matches!(t.validity, TileValidity::AllValid) => {
-                        for &slot in slots {
-                            counts[slot] = counts[slot].wrapping_add(1);
-                        }
-                    }
-                    TileColumn::U16(t) if matches!(t.validity, TileValidity::AllValid) => {
-                        for &slot in slots {
-                            counts[slot] = counts[slot].wrapping_add(1);
-                        }
-                    }
-                    TileColumn::U32(t) if matches!(t.validity, TileValidity::AllValid) => {
-                        for &slot in slots {
-                            counts[slot] = counts[slot].wrapping_add(1);
-                        }
-                    }
-                    TileColumn::U64(t) if matches!(t.validity, TileValidity::AllValid) => {
-                        for &slot in slots {
-                            counts[slot] = counts[slot].wrapping_add(1);
-                        }
-                    }
-                    _ => {
-                        for (r, &slot) in slots.iter().enumerate() {
-                            if !col.is_null(r) {
-                                counts[slot] = counts[slot].wrapping_add(1);
-                            }
-                        }
-                    }
-                }
+                let col = Self::resolve_rider_col(rider_spec, cols, "COUNT(col)")?;
+                Self::fold_count_col(counts, col, slots);
+                Ok(())
             }
             (RiderKind::Sum { .. }, Self::SumI64 { sums, has_val }) => {
-                let col = get_col("SUM(col)")?;
-                if let Some(vals) = col.as_contiguous_i64_slice(num_rows) {
-                    for (&slot, &v) in slots.iter().zip(vals) {
-                        sums[slot] = sums[slot].wrapping_add(v);
-                        has_val[slot] = true;
-                    }
-                } else if let Some(vals) = col.as_contiguous_i32_slice(num_rows) {
-                    for (&slot, &v) in slots.iter().zip(vals) {
-                        sums[slot] = sums[slot].wrapping_add(i64::from(v));
-                        has_val[slot] = true;
-                    }
-                } else {
-                    for (r, &slot) in slots.iter().enumerate() {
-                        if let Some(v) = col.extract_i64(r)? {
-                            sums[slot] = sums[slot].wrapping_add(v);
-                            has_val[slot] = true;
-                        }
-                    }
-                }
+                let col = Self::resolve_rider_col(rider_spec, cols, "SUM(col)")?;
+                Self::fold_sum_i64(sums, has_val, col, slots)
             }
             (RiderKind::Sum { .. }, Self::SumU64 { sums, has_val }) => {
-                let col = get_col("SUM(col)")?;
-                for (r, &slot) in slots.iter().enumerate() {
-                    if let Some(v) = col.extract_u64(r)? {
-                        sums[slot] = sums[slot].wrapping_add(v);
-                        has_val[slot] = true;
-                    }
-                }
+                let col = Self::resolve_rider_col(rider_spec, cols, "SUM(col)")?;
+                Self::fold_sum_u64(sums, has_val, col, slots)
             }
             (RiderKind::Sum { .. }, Self::SumF64 { sums, has_val }) => {
-                let col = get_col("SUM(col)")?;
-                if let Some(vals) = col.as_contiguous_f64_slice(num_rows) {
-                    for (&slot, &v) in slots.iter().zip(vals) {
-                        sums[slot] += v;
-                        has_val[slot] = true;
-                    }
-                } else {
-                    for (r, &slot) in slots.iter().enumerate() {
-                        if let Some(v) = col.extract_f64(r)? {
-                            sums[slot] += v;
-                            has_val[slot] = true;
-                        }
-                    }
-                }
+                let col = Self::resolve_rider_col(rider_spec, cols, "SUM(col)")?;
+                Self::fold_sum_f64(sums, has_val, col, slots)
             }
             (RiderKind::Avg { .. }, Self::Avg { sums, counts }) => {
-                let col = get_col("AVG(col)")?;
-                if let Some(vals) = col.as_contiguous_i64_slice(num_rows) {
-                    for (&slot, &v) in slots.iter().zip(vals) {
-                        sums[slot] += v as f64;
-                        counts[slot] = counts[slot].saturating_add(1);
-                    }
-                } else if let Some(vals) = col.as_contiguous_i32_slice(num_rows) {
-                    for (&slot, &v) in slots.iter().zip(vals) {
-                        sums[slot] += f64::from(v);
-                        counts[slot] = counts[slot].saturating_add(1);
-                    }
-                } else if let Some(vals) = col.as_contiguous_f64_slice(num_rows) {
-                    for (&slot, &v) in slots.iter().zip(vals) {
-                        sums[slot] += v;
-                        counts[slot] = counts[slot].saturating_add(1);
-                    }
-                } else {
-                    for (r, &slot) in slots.iter().enumerate() {
-                        if let Some(v) = col.extract_f64(r)? {
-                            sums[slot] += v;
-                            counts[slot] = counts[slot].saturating_add(1);
-                        }
-                    }
-                }
+                let col = Self::resolve_rider_col(rider_spec, cols, "AVG(col)")?;
+                Self::fold_avg(sums, counts, col, slots)
             }
-            (RiderKind::Min { .. }, Self::MinI64 { vals, has_val }) => {
-                let col = get_col("MIN(col)")?;
-                for (r, &slot) in slots.iter().enumerate() {
-                    if let Some(v) = col.extract_i64(r)? {
-                        if !has_val[slot] || v < vals[slot] {
-                            vals[slot] = v;
-                        }
-                        has_val[slot] = true;
-                    }
-                }
+            (RiderKind::Min { .. } | RiderKind::Max { .. }, this) => {
+                this.fold_extrema_tile(rider_spec, cols, slots)
             }
-            (RiderKind::Max { .. }, Self::MaxI64 { vals, has_val }) => {
-                let col = get_col("MAX(col)")?;
-                for (r, &slot) in slots.iter().enumerate() {
-                    if let Some(v) = col.extract_i64(r)? {
-                        if !has_val[slot] || v > vals[slot] {
-                            vals[slot] = v;
-                        }
-                        has_val[slot] = true;
-                    }
-                }
-            }
-            (RiderKind::Min { .. }, Self::MinU64 { vals, has_val }) => {
-                let col = get_col("MIN(col)")?;
-                for (r, &slot) in slots.iter().enumerate() {
-                    if let Some(v) = col.extract_u64(r)? {
-                        if !has_val[slot] || v < vals[slot] {
-                            vals[slot] = v;
-                        }
-                        has_val[slot] = true;
-                    }
-                }
-            }
-            (RiderKind::Max { .. }, Self::MaxU64 { vals, has_val }) => {
-                let col = get_col("MAX(col)")?;
-                for (r, &slot) in slots.iter().enumerate() {
-                    if let Some(v) = col.extract_u64(r)? {
-                        if !has_val[slot] || v > vals[slot] {
-                            vals[slot] = v;
-                        }
-                        has_val[slot] = true;
-                    }
-                }
-            }
-            (RiderKind::Min { .. }, Self::MinF64 { vals, has_val }) => {
-                let col = get_col("MIN(col)")?;
-                for (r, &slot) in slots.iter().enumerate() {
-                    if let Some(v) = col.extract_f64(r)? {
-                        if !has_val[slot] || v.total_cmp(&vals[slot]) == std::cmp::Ordering::Less {
-                            vals[slot] = v;
-                        }
-                        has_val[slot] = true;
-                    }
-                }
-            }
-            (RiderKind::Max { .. }, Self::MaxF64 { vals, has_val }) => {
-                let col = get_col("MAX(col)")?;
-                for (r, &slot) in slots.iter().enumerate() {
-                    if let Some(v) = col.extract_f64(r)? {
-                        if !has_val[slot] || v.total_cmp(&vals[slot]) == std::cmp::Ordering::Greater
-                        {
-                            vals[slot] = v;
-                        }
-                        has_val[slot] = true;
-                    }
-                }
-            }
-            (kind, _) => {
-                return Err(DataFusionError::Internal(format!(
-                    "mismatched columnar rider kind {kind:?}"
-                )));
-            }
+            (kind, _) => Err(DataFusionError::Internal(format!(
+                "mismatched columnar rider kind {kind:?}"
+            ))),
         }
-        Ok(())
     }
 }
 
@@ -857,8 +935,32 @@ impl<K: MergeGroupKey> WorkerGroupTable<K> {
     }
 }
 
-impl WorkerGroupTable<Int64GroupKey> {
-    /// Resolves dense group slots for `num_rows` [`Int64GroupKey`]s into
+/// Integer group keys supporting `O(1)` dense slot caching during worker ingest.
+pub(super) trait DenseIntGroupKey: MergeGroupKey + PartialEq {
+    /// Returns the dense table slot index when this key is a small non-negative integer.
+    fn dense_index(self) -> Option<usize>;
+}
+
+impl DenseIntGroupKey for super::Int32GroupKey {
+    #[inline]
+    fn dense_index(self) -> Option<usize> {
+        let v = self.0?;
+        let idx = usize::try_from(v).ok()?;
+        (idx < DENSE_INT_GROUP_LIMIT).then_some(idx)
+    }
+}
+
+impl DenseIntGroupKey for Int64GroupKey {
+    #[inline]
+    fn dense_index(self) -> Option<usize> {
+        let v = self.0?;
+        let idx = usize::try_from(v).ok()?;
+        (idx < DENSE_INT_GROUP_LIMIT).then_some(idx)
+    }
+}
+
+impl<K: DenseIntGroupKey> WorkerGroupTable<K> {
+    /// Resolves dense group slots for `num_rows` integer keys into
     /// `slots_out`, checking a hoisted 1-register consecutive-run cache first,
     /// then a lazily pre-admitted dense direct-index lookup array for small
     /// non-negative integer keys (`0..DENSE_INT_GROUP_LIMIT`, e.g. `RegionID`
@@ -872,9 +974,9 @@ impl WorkerGroupTable<Int64GroupKey> {
     /// # Panics
     ///
     /// Panics if a worker accumulates more than `u32::MAX - 1` distinct groups.
-    pub(super) fn resolve_int64_slots_batch(
+    pub(super) fn resolve_int_slots_batch(
         &mut self,
-        row_keys: &[Int64GroupKey],
+        row_keys: &[K],
         row_hashes: &[u64],
         num_rows: usize,
         slots_out: &mut Vec<usize>,
@@ -892,11 +994,7 @@ impl WorkerGroupTable<Int64GroupKey> {
                 slots_out.push(last_slot);
                 continue;
             }
-            if let Int64GroupKey(Some(v)) = key
-                && v >= 0
-                && let Ok(idx) = usize::try_from(v)
-                && idx < DENSE_INT_GROUP_LIMIT
-            {
+            if let Some(idx) = key.dense_index() {
                 if !self.dense_slots.is_empty() {
                     let cached = self.dense_slots[idx];
                     if cached != UNRESOLVED {
@@ -920,11 +1018,7 @@ impl WorkerGroupTable<Int64GroupKey> {
                     if budget.pre_admit(dense_bytes).is_ok() {
                         let mut dense = vec![UNRESOLVED; DENSE_INT_GROUP_LIMIT];
                         for (s, &k) in self.keys.iter().enumerate() {
-                            if let Int64GroupKey(Some(kv)) = k
-                                && kv >= 0
-                                && let Ok(ki) = usize::try_from(kv)
-                                && ki < DENSE_INT_GROUP_LIMIT
-                            {
+                            if let Some(ki) = k.dense_index() {
                                 dense[ki] =
                                     u32::try_from(s).expect("worker group slot fits in u32");
                             }
@@ -946,8 +1040,9 @@ impl WorkerGroupTable<Int64GroupKey> {
 }
 
 /// Specialized worker-local distinct + rider storage separating zero-overhead
-/// global (`()`), specialized primitive integer ([`Int64GroupKey`]), and
-/// general ([`FusedGroupKey`]) aggregation with immediate columnar rider folding.
+/// global (`()`), specialized narrow integer ([`super::Int32GroupKey`]),
+/// specialized wide integer ([`Int64GroupKey`]), and general
+/// ([`FusedGroupKey`]) aggregation with immediate columnar rider folding.
 pub(super) enum DistinctStreamSet {
     /// Global (`group_col.is_none()`) state using zero-size `()` keys and
     /// direct scalar rider folding (empty `riders` when `spec.riders.is_empty()`).
@@ -959,6 +1054,14 @@ pub(super) enum DistinctStreamSet {
         /// Compact 16-byte `(val_hash, dict_id, code)` streams for global
         /// `COUNT(DISTINCT bytes)` dictionary domains (`len == streams.len()`).
         dict_streams: Vec<GlobalDictStream>,
+    },
+    /// Specialized narrow primitive integer grouped state keyed by compact
+    /// 8-byte [`super::Int32GroupKey`].
+    GroupedInt32 {
+        /// Compact per-worker group table keyed by [`super::Int32GroupKey`].
+        groups: WorkerGroupTable<super::Int32GroupKey>,
+        /// Isolated grouped distinct streams keyed by [`super::Int32GroupKey`].
+        streams: Vec<TypedDistinctStream<super::Int32GroupKey>>,
     },
     /// Specialized primitive integer/temporal grouped state keyed by compact
     /// [`Int64GroupKey`] (zero [`FusedGroupKey`] enum dispatch).
@@ -999,6 +1102,7 @@ impl DistinctStreamSet {
         match self {
             Self::Global { streams, .. } => typed(streams, stats),
             Self::Grouped { streams, .. } => typed(streams, stats),
+            Self::GroupedInt32 { streams, .. } => typed(streams, stats),
             Self::GroupedInt64 { streams, .. } => typed(streams, stats),
             Self::GroupedDict { streams, .. } => {
                 for stream in streams {
@@ -1026,6 +1130,11 @@ impl DistinctStreamSet {
                     ds.release_dedup_front();
                 }
             }
+            Self::GroupedInt32 { streams, .. } => {
+                for s in streams {
+                    s.release_dedup_front();
+                }
+            }
             Self::GroupedInt64 { streams, .. } => {
                 for s in streams {
                     s.release_dedup_front();
@@ -1041,6 +1150,43 @@ impl DistinctStreamSet {
                     s.release_dedup_front();
                 }
             }
+        }
+    }
+
+    /// Returns `(local_duplicate_hits, emitted_pairs)` across all distinct
+    /// streams owned by this worker.
+    pub(super) fn distinct_ingest_counts(&self) -> (usize, usize) {
+        match self {
+            Self::Global { streams, .. } => streams.iter().fold((0, 0), |(h, e), s| {
+                (
+                    h.saturating_add(s.local_duplicate_hits()),
+                    e.saturating_add(s.emitted_pairs()),
+                )
+            }),
+            Self::GroupedInt32 { streams, .. } => streams.iter().fold((0, 0), |(h, e), s| {
+                (
+                    h.saturating_add(s.local_duplicate_hits()),
+                    e.saturating_add(s.emitted_pairs()),
+                )
+            }),
+            Self::GroupedInt64 { streams, .. } => streams.iter().fold((0, 0), |(h, e), s| {
+                (
+                    h.saturating_add(s.local_duplicate_hits()),
+                    e.saturating_add(s.emitted_pairs()),
+                )
+            }),
+            Self::GroupedDict { streams, .. } => streams.iter().fold((0, 0), |(h, e), s| {
+                (
+                    h.saturating_add(s.local_duplicate_hits()),
+                    e.saturating_add(s.scattered_pairs()),
+                )
+            }),
+            Self::Grouped { streams, .. } => streams.iter().fold((0, 0), |(h, e), s| {
+                (
+                    h.saturating_add(s.local_duplicate_hits()),
+                    e.saturating_add(s.emitted_pairs()),
+                )
+            }),
         }
     }
 
@@ -1064,6 +1210,13 @@ impl DistinctStreamSet {
                 rider_bytes
                     .saturating_add(dist_bytes)
                     .saturating_add(dict_bytes)
+            }
+            Self::GroupedInt32 { groups, streams } => {
+                let dist_bytes: usize = streams
+                    .iter()
+                    .map(TypedDistinctStream::allocated_bytes)
+                    .sum();
+                groups.allocated_bytes().saturating_add(dist_bytes)
             }
             Self::GroupedInt64 { groups, streams } => {
                 let dist_bytes: usize = streams

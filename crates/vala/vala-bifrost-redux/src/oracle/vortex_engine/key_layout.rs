@@ -1710,7 +1710,7 @@ pub(crate) fn decode_german_str_array(
             }
         }
     }
-    let mut decoder = StrOutputDecoder::with_capacity(scratch);
+    let mut decoder = StrOutputDecoder::with_capacity_and_scratch(scratch, fp_scratch);
     macro_rules! build_utf8 {
         ($builder:expr) => {{
             let mut b = $builder;
@@ -1809,6 +1809,57 @@ impl FixedKeySchema {
     }
 }
 
+/// Remaps a compacted dictionary slice `offset..offset + len` into an Arrow [`ArrayRef`].
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if code visitation or Arrow conversion fails.
+fn compacted_dict_to_arrow_slice(
+    codes: &super::vector::DictCodes,
+    codes_validity: &vortex::mask::Mask,
+    comp: &super::dict_eval::CompactedDict,
+    offset: usize,
+    len: usize,
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<ArrayRef> {
+    let remap = comp.remap.as_slice();
+    let mut remapped_codes = Vec::with_capacity(len);
+    let mut valid_bits = Vec::with_capacity(len);
+    let mut any_null = false;
+    super::vector::visit_dict_codes(codes, offset, len, ctx, |r, code| {
+        if codes_validity.value(offset + r) {
+            let cid = remap[code];
+            if cid == super::dict_eval::COMPACT_NULL_ID {
+                remapped_codes.push(0u32);
+                valid_bits.push(false);
+                any_null = true;
+            } else {
+                remapped_codes.push(cid);
+                valid_bits.push(true);
+            }
+        } else {
+            remapped_codes.push(0u32);
+            valid_bits.push(false);
+            any_null = true;
+        }
+    })?;
+    let validity = if any_null {
+        vortex::array::validity::Validity::from_iter(valid_bits)
+    } else {
+        vortex::array::validity::Validity::NonNullable
+    };
+    let codes_arr = vortex::array::arrays::PrimitiveArray::new(
+        vortex::buffer::Buffer::from(remapped_codes),
+        validity,
+    )
+    .into_array();
+    let dict = vortex::array::arrays::DictArray::try_new(codes_arr, comp.unique_values.clone())
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    dict.into_array()
+        .execute_arrow(None, ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))
+}
+
 /// Converts one [`VortexColumn`] segment slice into an Arrow [`ArrayRef`] cast to
 /// `target_type` for the `RowBytes` fallback path.
 ///
@@ -1879,46 +1930,7 @@ pub(crate) fn vortex_col_to_arrow_slice(
             len,
         } => {
             if let Some(comp) = compacted {
-                let remap = comp.remap.as_slice();
-                let mut remapped_codes = Vec::with_capacity(*len);
-                let mut valid_bits = Vec::with_capacity(*len);
-                let mut any_null = false;
-                let off = *offset;
-                super::vector::visit_dict_codes(codes, off, *len, ctx, |r, code| {
-                    if codes_validity.value(off + r) {
-                        let cid = remap[code];
-                        if cid == super::dict_eval::COMPACT_NULL_ID {
-                            remapped_codes.push(0u32);
-                            valid_bits.push(false);
-                            any_null = true;
-                        } else {
-                            remapped_codes.push(cid);
-                            valid_bits.push(true);
-                        }
-                    } else {
-                        remapped_codes.push(0u32);
-                        valid_bits.push(false);
-                        any_null = true;
-                    }
-                })?;
-                let validity = if any_null {
-                    vortex::array::validity::Validity::from_iter(valid_bits)
-                } else {
-                    vortex::array::validity::Validity::NonNullable
-                };
-                let codes_arr = vortex::array::arrays::PrimitiveArray::new(
-                    vortex::buffer::Buffer::from(remapped_codes),
-                    validity,
-                )
-                .into_array();
-                let dict = vortex::array::arrays::DictArray::try_new(
-                    codes_arr,
-                    comp.unique_values.clone(),
-                )
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                dict.into_array()
-                    .execute_arrow(None, ctx)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+                compacted_dict_to_arrow_slice(codes, codes_validity, comp, *offset, *len, ctx)?
             } else {
                 let dict =
                     vortex::array::arrays::DictArray::try_new(codes.to_array_ref(), values.clone())

@@ -1,86 +1,62 @@
-/// Returns `true` when a narrow ordered Top-K scan with a numeric/temporal
-/// leading sort key has proven exact sort-key bounds making the scan
-/// bound-prunable in [`VortexTopKScanExec`] (either via Option-A ZoneWalk /
-/// exact multi-granule `PreparedFileIndex` bounds on at least one unsliced
-/// file, or exact per-file min/max statistics across multiple unsliced files).
-fn has_narrow_numeric_top_k_advantage(
-    file_scan_config: &FileScanConfig,
-    raw_schema: &SchemaRef,
+/// Returns `true` when at least one unsliced file without a pre-existing
+/// access plan carries ZoneWalk-eligible or exact multi-granule
+/// `PreparedFileIndex` bounds for `leading_field_id`.
+fn has_evidence_prunable_file(
+    coalesced_files: &[(usize, datafusion::datasource::listing::PartitionedFile)],
+    leading_field_id: u32,
+    leading_dt: &DataType,
     leading_sort: &PhysicalSortExpr,
 ) -> bool {
-    let Some(leading_col) = (leading_sort.expr.as_ref() as &dyn Any).downcast_ref::<Column>()
-    else {
-        return false;
-    };
-    let Some(leading_field) = raw_schema.fields().get(leading_col.index()) else {
-        return false;
-    };
-    let leading_dt = leading_field.data_type();
-    if !is_numeric_orderable_top_k_key(leading_dt) {
-        return false;
-    }
-
-    let coalesced_files =
-        super::top_k_scan::coalesce_full_file_ranges(&file_scan_config.file_groups);
-
-    if let Some(leading_field_id) = leading_field
-        .metadata()
-        .get("PARQUET:field_id")
-        .and_then(|raw| raw.parse::<u32>().ok())
-    {
-        let evidence_prunable = coalesced_files.iter().any(|(_, file)| {
-            file.range.is_none()
-                && file
-                    .extensions
-                    .get::<vortex_datafusion::VortexAccessPlan>()
-                    .is_none()
-                && file
-                    .extensions
-                    .get::<super::top_k_scan::PartSortEvidence>()
-                    .is_some_and(|ev| {
-                        let has_multi_granules = ev.prepared_index.as_ref().is_some_and(|idx| {
-                            idx.columns
-                                .iter()
-                                .find(|c| c.col_id == leading_field_id)
-                                .is_some_and(|col| col.granules.len() > 1)
-                        });
-                        if (coalesced_files.len() > 1 || has_multi_granules)
-                            && matches!(
-                                super::top_k_scan::evaluate_part_zone_walk(
-                                    ev,
-                                    leading_field_id,
-                                    leading_dt,
-                                    leading_sort.options,
-                                ),
-                                super::top_k_scan::ZoneWalkEligibility::Eligible { .. }
-                            )
-                        {
-                            return true;
-                        }
-                        ev.prepared_index.as_ref().is_some_and(|idx| {
-                            idx.columns
-                                .iter()
-                                .find(|c| c.col_id == leading_field_id)
-                                .is_some_and(|col| {
-                                    col.granules.len() > 1 && col.granules.iter().all(|g| g.exact)
-                                })
-                        })
+    coalesced_files.iter().any(|(_, file)| {
+        file.range.is_none()
+            && file
+                .extensions
+                .get::<vortex_datafusion::VortexAccessPlan>()
+                .is_none()
+            && file
+                .extensions
+                .get::<super::top_k_scan::PartSortEvidence>()
+                .is_some_and(|ev| {
+                    let has_multi_granules = ev.prepared_index.as_ref().is_some_and(|idx| {
+                        idx.columns
+                            .iter()
+                            .find(|c| c.col_id == leading_field_id)
+                            .is_some_and(|col| col.granules.len() > 1)
+                    });
+                    if (coalesced_files.len() > 1 || has_multi_granules)
+                        && matches!(
+                            super::top_k_scan::evaluate_part_zone_walk(
+                                ev,
+                                leading_field_id,
+                                leading_dt,
+                                leading_sort.options,
+                            ),
+                            super::top_k_scan::ZoneWalkEligibility::Eligible { .. }
+                        )
+                    {
+                        return true;
+                    }
+                    ev.prepared_index.as_ref().is_some_and(|idx| {
+                        idx.columns
+                            .iter()
+                            .find(|c| c.col_id == leading_field_id)
+                            .is_some_and(|col| {
+                                col.granules.len() > 1 && col.granules.iter().all(|g| g.exact)
+                            })
                     })
-        });
-        if evidence_prunable {
-            return true;
-        }
-    }
+                })
+    })
+}
 
-    // Check whether multiple unsliced files carry exact per-file leading-key
-    // bounds (`min_value` for ASC, `max_value` for DESC, plus exact null count
-    // when `NULLS FIRST` on a nullable column) so the scan is bound-prunable.
-    let Ok(file_col_idx) = file_scan_config
-        .file_schema()
-        .index_of(leading_field.name())
-    else {
-        return false;
-    };
+/// Returns `true` when multiple unsliced files carry exact per-file leading-key
+/// bounds (`min_value` for ASC, `max_value` for DESC, plus exact null count
+/// when `NULLS FIRST` on a nullable column) so the scan is bound-prunable.
+fn has_exact_bounded_multi_file_stats(
+    coalesced_files: &[(usize, datafusion::datasource::listing::PartitionedFile)],
+    file_col_idx: usize,
+    leading_field: &arrow::datatypes::Field,
+    leading_sort: &PhysicalSortExpr,
+) -> bool {
     let exact_bounded_files = coalesced_files
         .iter()
         .filter(|(_, file)| {
@@ -119,18 +95,58 @@ fn has_narrow_numeric_top_k_advantage(
     exact_bounded_files > 1
 }
 
+/// Returns `true` when a narrow ordered Top-K scan with a numeric/temporal
+/// leading sort key has proven exact sort-key bounds making the scan
+/// bound-prunable in [`VortexTopKScanExec`] (either via Option-A ZoneWalk /
+/// exact multi-granule `PreparedFileIndex` bounds on at least one unsliced
+/// file, or exact per-file min/max statistics across multiple unsliced files).
+fn has_narrow_numeric_top_k_advantage(
+    file_scan_config: &FileScanConfig,
+    raw_schema: &SchemaRef,
+    leading_sort: &PhysicalSortExpr,
+) -> bool {
+    let Some(leading_col) = (leading_sort.expr.as_ref() as &dyn Any).downcast_ref::<Column>()
+    else {
+        return false;
+    };
+    let Some(leading_field) = raw_schema.fields().get(leading_col.index()) else {
+        return false;
+    };
+    let leading_dt = leading_field.data_type();
+    if !is_numeric_orderable_top_k_key(leading_dt) {
+        return false;
+    }
+
+    let coalesced_files =
+        super::top_k_scan::coalesce_full_file_ranges(&file_scan_config.file_groups);
+
+    if let Some(leading_field_id) = leading_field
+        .metadata()
+        .get("PARQUET:field_id")
+        .and_then(|raw| raw.parse::<u32>().ok())
+        && has_evidence_prunable_file(&coalesced_files, leading_field_id, leading_dt, leading_sort)
+    {
+        return true;
+    }
+
+    let Ok(file_col_idx) = file_scan_config
+        .file_schema()
+        .index_of(leading_field.name())
+    else {
+        return false;
+    };
+    has_exact_bounded_multi_file_stats(&coalesced_files, file_col_idx, leading_field, leading_sort)
+}
+
 // ---------------------------------------------------------------------------
 // Journey 3.6b: Unordered grouped LIMIT K completion
 // ---------------------------------------------------------------------------
 
-/// Attempts to fuse an unordered grouped `LIMIT K` subtree
-/// (`GlobalLimitExec(skip=0, fetch=Some(K))`, `LocalLimitExec(K)`,
-/// `CoalescePartitionsExec(fetch=Some(K))`, or `AggregateExec(fetch=Some(K))`)
-/// over a Vortex leaf into [`FusedUnorderedLimitExec`].
-fn try_fuse_unordered_grouped_limit(
+/// Peels a limit/coalesce/projection wrapper above an unordered grouped
+/// `AggregateExec`, returning `(effective_limit, outer_agg, proj_map)`.
+fn peel_unordered_limit_root(
     node: &Arc<dyn ExecutionPlan>,
-) -> Option<Arc<dyn ExecutionPlan>> {
-    let out_schema = node.schema();
+) -> Option<(usize, &AggregateExec, Option<Vec<usize>>)> {
     let (limit, mut cur) = if let Some(glim) = node.downcast_ref::<GlobalLimitExec>() {
         if glim.skip() != 0 {
             return None;
@@ -145,7 +161,6 @@ fn try_fuse_unordered_grouped_limit(
         (agg.fetch()?, node)
     };
 
-    // Peel optional CoalescePartitionsExec / LocalLimitExec / ProjectionExec above AggregateExec.
     let mut proj_map: Option<Vec<usize>> = None;
     let mut effective_limit = limit;
     loop {
@@ -173,6 +188,49 @@ fn try_fuse_unordered_grouped_limit(
     if let Some(agg_fetch) = outer_agg.fetch() {
         effective_limit = effective_limit.min(agg_fetch);
     }
+    Some((effective_limit, outer_agg, proj_map))
+}
+
+/// Builds and validates the output column map for [`FusedUnorderedLimitExec`].
+fn map_unordered_limit_output_cols(
+    proj_map: Option<Vec<usize>>,
+    group_len: usize,
+    out_schema: &SchemaRef,
+) -> Option<Vec<TwoPassOutputCol>> {
+    let agg_indices: Vec<usize> = match proj_map {
+        Some(m) => m,
+        None => (0..=group_len).collect(),
+    };
+    if agg_indices.len() != out_schema.fields().len() {
+        return None;
+    }
+    let mut output_col_map = Vec::with_capacity(agg_indices.len());
+    for (out_idx, &agg_idx) in agg_indices.iter().enumerate() {
+        match agg_idx.cmp(&group_len) {
+            std::cmp::Ordering::Equal => {
+                if *out_schema.field(out_idx).data_type() != DataType::Int64 {
+                    return None;
+                }
+                output_col_map.push(TwoPassOutputCol::CountStar);
+            }
+            std::cmp::Ordering::Less => {
+                output_col_map.push(TwoPassOutputCol::GroupCol(agg_idx));
+            }
+            std::cmp::Ordering::Greater => return None,
+        }
+    }
+    Some(output_col_map)
+}
+
+/// Attempts to fuse an unordered grouped `LIMIT K` subtree
+/// (`GlobalLimitExec(skip=0, fetch=Some(K))`, `LocalLimitExec(K)`,
+/// `CoalescePartitionsExec(fetch=Some(K))`, or `AggregateExec(fetch=Some(K))`)
+/// over a Vortex leaf into [`FusedUnorderedLimitExec`].
+fn try_fuse_unordered_grouped_limit(
+    node: &Arc<dyn ExecutionPlan>,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let out_schema = node.schema();
+    let (effective_limit, outer_agg, proj_map) = peel_unordered_limit_root(node)?;
 
     let bottom_agg = match outer_agg.mode() {
         AggregateMode::Final | AggregateMode::FinalPartitioned => {
@@ -212,28 +270,7 @@ fn try_fuse_unordered_grouped_limit(
         group_scan_cols.push((col.index(), dt));
     }
 
-    let agg_indices: Vec<usize> = match proj_map {
-        Some(m) => m,
-        None => (0..=group_len).collect(),
-    };
-    if agg_indices.len() != out_schema.fields().len() {
-        return None;
-    }
-    let mut output_col_map = Vec::with_capacity(agg_indices.len());
-    for (out_idx, &agg_idx) in agg_indices.iter().enumerate() {
-        match agg_idx.cmp(&group_len) {
-            std::cmp::Ordering::Equal => {
-                if *out_schema.field(out_idx).data_type() != DataType::Int64 {
-                    return None;
-                }
-                output_col_map.push(TwoPassOutputCol::CountStar);
-            }
-            std::cmp::Ordering::Less => {
-                output_col_map.push(TwoPassOutputCol::GroupCol(agg_idx));
-            }
-            std::cmp::Ordering::Greater => return None,
-        }
-    }
+    let output_col_map = map_unordered_limit_output_cols(proj_map, group_len, &out_schema)?;
 
     let has_filter = leaf.vortex_source.predicate().is_some();
     Some(Arc::new(FusedUnorderedLimitExec::from_spec(
@@ -498,6 +535,49 @@ fn identify_builtin_scalar_aggr(
     }
 }
 
+/// Converts a built-in `MIN`/`MAX` aggregate argument into its [`ScalarAggKind`].
+fn match_scalar_minmax_aggr(
+    builtin: BuiltinScalarAggr,
+    args: &[Arc<dyn PhysicalExpr>],
+    leaf: &MatchedLeaf,
+    needed_scan_cols: &mut Vec<usize>,
+) -> Option<ScalarAggKind> {
+    if args.len() != 1 {
+        return None;
+    }
+    let (col_idx, field) = resolve_direct_scan_col(&args[0], leaf, None, needed_scan_cols)?;
+    let dt = field.data_type().clone();
+    if is_str_or_bin_type(&dt) {
+        Some(if builtin == BuiltinScalarAggr::Min {
+            ScalarAggKind::MinBytes {
+                col_idx,
+                data_type: dt,
+            }
+        } else {
+            ScalarAggKind::MaxBytes {
+                col_idx,
+                data_type: dt,
+            }
+        })
+    } else if is_minmax_numeric_type(&dt) {
+        Some(if builtin == BuiltinScalarAggr::Min {
+            ScalarAggKind::Min {
+                col_idx,
+                data_type: dt,
+                input_nullable: field.is_nullable(),
+            }
+        } else {
+            ScalarAggKind::Max {
+                col_idx,
+                data_type: dt,
+                input_nullable: field.is_nullable(),
+            }
+        })
+    } else {
+        None
+    }
+}
+
 /// Converts one DataFusion [`AggregateFunctionExpr`] into a [`ScalarAggKind`].
 fn match_scalar_aggr(
     aggr: &Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>,
@@ -536,10 +616,7 @@ fn match_scalar_aggr(
             let (col_idx, field) =
                 resolve_direct_scan_col(&args[0], leaf, Some(&output_type), needed_scan_cols)?;
             let input_type = field.data_type().clone();
-            if !is_numeric_agg_input(&input_type) {
-                return None;
-            }
-            Some(ScalarAggKind::Sum {
+            is_numeric_agg_input(&input_type).then_some(ScalarAggKind::Sum {
                 col_idx,
                 input_type,
                 output_type,
@@ -557,51 +634,14 @@ fn match_scalar_aggr(
                 needed_scan_cols,
             )?;
             let input_type = field.data_type().clone();
-            if !is_numeric_agg_input(&input_type) {
-                return None;
-            }
-            Some(ScalarAggKind::Avg {
+            is_numeric_agg_input(&input_type).then_some(ScalarAggKind::Avg {
                 col_idx,
                 input_type,
                 input_nullable: field.is_nullable(),
             })
         }
         BuiltinScalarAggr::Min | BuiltinScalarAggr::Max => {
-            if args.len() != 1 {
-                return None;
-            }
-            let (col_idx, field) = resolve_direct_scan_col(&args[0], leaf, None, needed_scan_cols)?;
-            let dt = field.data_type().clone();
-            if is_str_or_bin_type(&dt) {
-                Some(if builtin == BuiltinScalarAggr::Min {
-                    ScalarAggKind::MinBytes {
-                        col_idx,
-                        data_type: dt,
-                    }
-                } else {
-                    ScalarAggKind::MaxBytes {
-                        col_idx,
-                        data_type: dt,
-                    }
-                })
-            } else if is_minmax_numeric_type(&dt) {
-                Some(if builtin == BuiltinScalarAggr::Min {
-                    ScalarAggKind::Min {
-                        col_idx,
-                        data_type: dt,
-                        input_nullable: field.is_nullable(),
-                    }
-                } else {
-                    ScalarAggKind::Max {
-                        col_idx,
-                        data_type: dt,
-                        input_nullable: field.is_nullable(),
-                    }
-                })
-            } else {
-                None
-            }
+            match_scalar_minmax_aggr(builtin, &args, leaf, needed_scan_cols)
         }
     }
 }
-

@@ -686,6 +686,68 @@ impl<'a, K> StreamingTopK<'a, K> {
         }
     }
 
+    /// Returns `true` when the heap is not yet full or the candidate beats the
+    /// current worst entry at `heap[0]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates lazy dictionary resolution failures.
+    #[inline]
+    fn beats_worst(
+        &mut self,
+        slots: &[AccSlot],
+        key_sort_val: &impl Fn(usize) -> BorrowedSortVal<'a>,
+    ) -> DataFusionResult<bool> {
+        if self.heap.len() < self.limit {
+            return Ok(true);
+        }
+        let Some(worst) = self.heap.first() else {
+            return Ok(true);
+        };
+        let mut ord = Ordering::Equal;
+        for (sc, worst_val) in self.sort_cols.iter().zip(&worst.sort_vals) {
+            let cand =
+                eval_borrowed_sort_col(*sc, self.num_key_cols, self.aggs, key_sort_val, slots);
+            ord = cand.cmp_against(
+                worst_val,
+                self.store,
+                sc.descending,
+                sc.nulls_first,
+                &mut self.left_scratch,
+                &mut self.right_scratch,
+            )?;
+            if ord != Ordering::Equal {
+                break;
+            }
+        }
+        Ok(ord == Ordering::Less)
+    }
+
+    /// Restores the max-heap invariant by sifting the entry at `i` upward.
+    ///
+    /// # Errors
+    ///
+    /// Propagates lazy dictionary resolution failures during comparisons.
+    #[inline]
+    fn sift_up(&mut self, mut i: usize) -> DataFusionResult<()> {
+        while i > 0 {
+            let parent = (i - 1) / 2;
+            if !self.heap[i]
+                .cmp_order(
+                    &self.heap[parent],
+                    &mut self.left_scratch,
+                    &mut self.right_scratch,
+                )?
+                .is_gt()
+            {
+                break;
+            }
+            self.heap.swap(i, parent);
+            i = parent;
+        }
+        Ok(())
+    }
+
     /// Considers one finalized group `(key, slots)` with zero heap allocations
     /// on rejection, charging newly admitted entries against `tracked`.
     ///
@@ -706,34 +768,11 @@ impl<'a, K> StreamingTopK<'a, K> {
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<()> {
-        if self.limit == 0 {
+        if self.limit == 0 || self.fast_gate.fast_reject(slots) {
             return Ok(());
         }
-        if self.fast_gate.fast_reject(slots) {
+        if !self.beats_worst(slots, &key_sort_val)? {
             return Ok(());
-        }
-        if self.heap.len() >= self.limit
-            && let Some(worst) = self.heap.first()
-        {
-            let mut ord = Ordering::Equal;
-            for (sc, worst_val) in self.sort_cols.iter().zip(&worst.sort_vals) {
-                let cand =
-                    eval_borrowed_sort_col(*sc, self.num_key_cols, self.aggs, &key_sort_val, slots);
-                ord = cand.cmp_against(
-                    worst_val,
-                    self.store,
-                    sc.descending,
-                    sc.nulls_first,
-                    &mut self.left_scratch,
-                    &mut self.right_scratch,
-                )?;
-                if ord != Ordering::Equal {
-                    break;
-                }
-            }
-            if ord != Ordering::Less {
-                return Ok(());
-            }
         }
 
         // Pre-admit projected entry and heap backing growth BEFORE
@@ -785,7 +824,7 @@ impl<'a, K> StreamingTopK<'a, K> {
             slots: slots.to_vec(),
         };
         self.retained_bytes = self.retained_bytes.saturating_add(entry.owned_bytes());
-        let mut i = self.heap.len();
+        let i = self.heap.len();
         self.heap.push(entry);
         if replacing {
             self.heap.swap(0, i);
@@ -795,21 +834,7 @@ impl<'a, K> StreamingTopK<'a, K> {
                 &mut self.right_scratch,
             )?;
         } else {
-            while i > 0 {
-                let parent = (i - 1) / 2;
-                if !self.heap[i]
-                    .cmp_order(
-                        &self.heap[parent],
-                        &mut self.left_scratch,
-                        &mut self.right_scratch,
-                    )?
-                    .is_gt()
-                {
-                    break;
-                }
-                self.heap.swap(i, parent);
-                i = parent;
-            }
+            self.sift_up(i)?;
         }
         if self.heap.len() == self.limit
             && let Some(worst) = self.heap.first()
@@ -841,6 +866,7 @@ impl<'a, K> StreamingTopK<'a, K> {
             entries.swap(0, end);
             HeapEntry::sift_down(&mut entries[..end], &mut left_scratch, &mut right_scratch)?;
         }
+        drop((left_scratch, right_scratch));
         let n = entries.len();
         let num_aggs = self.aggs.len();
         let out_bytes = n.saturating_mul(size_of::<K>()).saturating_add(
@@ -971,7 +997,10 @@ mod tests {
                 } else {
                     result.expect("candidate");
                 }
-                assert_eq!(scratch.reserved(), 0);
+                assert!(
+                    scratch.reserved() <= buffers * first.len(),
+                    "live reusable comparison scratch must stay within scratch pool budget"
+                );
             }
             if buffers == 2 {
                 let (keys, _) = selector.finish(&mut tracked, 0).expect("sorted");
@@ -1045,6 +1074,43 @@ mod tests {
     /// # Panics
     ///
     /// Panics if an oversized request mutates the selector or leaks a charge.
+    /// Verifies lazy-mode (`limit > TOP_K_HEAP_LIMIT`) candidate refusal before
+    /// allocating the backing heap.
+    ///
+    /// # Panics
+    ///
+    /// Panics if lazy refusal allocates or leaks memory.
+    fn assert_lazy_topk_refuses_before_allocating(aggs: &[AggKind], store: &StrStore<'_>) {
+        let overflow_spec = TopKSpec {
+            limit: TOP_K_HEAP_LIMIT + 16,
+            sort_cols: Arc::from([TopKSortCol {
+                output_col: 1,
+                descending: true,
+                nulls_first: false,
+            }]),
+        };
+        let overflow_init = size_of::<TopKSortCol>();
+        let overflow_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(overflow_init));
+        let mut overflow_res = TrackedReservation::new("vortex_topk_overflow", &overflow_pool);
+        let mut overflow_topk =
+            StreamingTopK::<usize>::try_new(&overflow_spec, 1, aggs, store, &mut overflow_res, 0)
+                .expect("overflow TopK metadata fits");
+        let ov_err = overflow_topk
+            .push_candidate(
+                0,
+                &[AccSlot { lo: 5, hi: 0 }],
+                |_| BorrowedSortVal::I64(Some(0)),
+                &mut overflow_res,
+                0,
+            )
+            .expect_err("lazy heap allocation must fail pre-admission");
+        assert!(matches!(ov_err, DataFusionError::ResourcesExhausted(_)));
+        assert!(overflow_topk.heap.is_empty());
+        drop(overflow_topk);
+        drop(overflow_res);
+        assert_eq!(overflow_pool.reserved(), 0);
+    }
+
     #[test]
     fn streaming_top_k_rejects_oversized_construction_and_candidate_insertion_before_allocating() {
         let store = StrStore::new(&[], &[]);
@@ -1118,35 +1184,6 @@ mod tests {
         drop(bounded_res);
         assert_eq!(bounded_pool.reserved(), 0);
 
-        // 3. Lazy mode (`limit > TOP_K_HEAP_LIMIT`): candidate insertion
-        //    requiring lazy heap allocation must fail BEFORE allocating.
-        let overflow_spec = TopKSpec {
-            limit: TOP_K_HEAP_LIMIT + 16,
-            sort_cols: Arc::from([TopKSortCol {
-                output_col: 1,
-                descending: true,
-                nulls_first: false,
-            }]),
-        };
-        let overflow_init = size_of::<TopKSortCol>();
-        let overflow_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(overflow_init));
-        let mut overflow_res = TrackedReservation::new("vortex_topk_overflow", &overflow_pool);
-        let mut overflow_topk =
-            StreamingTopK::<usize>::try_new(&overflow_spec, 1, &aggs, &store, &mut overflow_res, 0)
-                .expect("overflow TopK metadata fits");
-        let ov_err = overflow_topk
-            .push_candidate(
-                0,
-                &[AccSlot { lo: 5, hi: 0 }],
-                |_| BorrowedSortVal::I64(Some(0)),
-                &mut overflow_res,
-                0,
-            )
-            .expect_err("lazy heap allocation must fail pre-admission");
-        assert!(matches!(ov_err, DataFusionError::ResourcesExhausted(_)));
-        assert!(overflow_topk.heap.is_empty());
-        drop(overflow_topk);
-        drop(overflow_res);
-        assert_eq!(overflow_pool.reserved(), 0);
+        assert_lazy_topk_refuses_before_allocating(&aggs, &store);
     }
 }

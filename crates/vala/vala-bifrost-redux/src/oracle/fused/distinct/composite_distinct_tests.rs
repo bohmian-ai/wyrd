@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use arrow::array::{Array as _, BinaryViewArray, StringViewArray};
+use arrow::array::{Array, BinaryViewArray, StringViewArray};
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::DataFusionError;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
@@ -34,8 +34,8 @@ use crate::oracle::vortex_engine::key_layout::{CompactFixed64StrKey, GroupKey};
 use crate::oracle::vortex_engine::merge::MergeTable;
 use crate::oracle::vortex_engine::partitions::ScatterSpec;
 use crate::oracle::vortex_scan::{
-    CachedFrontCodedFingerprintsEntry, fp128_bytes, reset_front_coded_resolve_metrics,
-    snapshot_front_coded_resolve_metrics,
+    CachedFrontCodedFingerprintsEntry, FrontCodedResolveScratch, fp128_bytes,
+    reset_front_coded_resolve_metrics, snapshot_front_coded_resolve_metrics,
 };
 use crate::storage::CachedDecodedVarBinView;
 use crate::storage::file_cache::DictFingerprintTable;
@@ -60,6 +60,13 @@ fn make_front_coded_entry(
     })
 }
 
+/// Verifies corrupt front-coded restart blocks surface `DataFusionError::External`
+/// with zero retained memory.
+///
+/// # Panics
+///
+/// Panics if dictionary registration fails, the corrupt lookup does not return
+/// `DataFusionError::External`, or the test memory pool retains bytes on drop.
 fn assert_front_coded_corrupt_block_returns_external() {
     let corrupt_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
     let corrupt_entry = make_front_coded_entry(
@@ -89,12 +96,99 @@ fn assert_front_coded_corrupt_block_returns_external() {
     assert_eq!(corrupt_pool.reserved(), 0);
 }
 
+/// Verifies owner-fold cross-dictionary equality refuses under a zero-byte
+/// front-coded pool and leaves both pools at zero reserved bytes.
+///
+/// # Panics
+///
+/// Panics if the owner-fold does not return `ResourcesExhausted` or either pool
+/// retains reserved bytes after cleanup.
+fn assert_front_coded_owner_fold_oom_refusal(
+    owner_pool: &Arc<dyn MemoryPool>,
+    zero_pool: &Arc<dyn MemoryPool>,
+    reg: &DictRegistry,
+    k0: DictCodeRef,
+    k1: DictCodeRef,
+) {
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let arena = ByteArena::new();
+    let ph = combine_pair_hash(0x1234_5678_u64, 42);
+    let chunks = vec![vec![
+        DictDistinctPair::new(k0, 1_i64, ph),
+        DictDistinctPair::new(k1, 1_i64, ph),
+    ]];
+    let mut scratch = PairScratch::<DictDedupScratch<i64>>::new(16, 64 * 1024);
+    let share = test_owner_share(owner_pool, 1);
+    let ctx = DedupContext {
+        arena: &arena,
+        hasher: &hasher,
+        memory_pool: owner_pool,
+        ingest_res: None,
+        max_dedup_threads: 1,
+        cancel: None,
+        partition_plan: PartitionPlan::with_bits(5),
+        owner_share: share,
+        phase_grant: None,
+        workers_probe: None,
+    };
+    let fold_res = dedup_dict_partition_counts(
+        &chunks,
+        DistinctOwnerFilter::root(5),
+        &mut scratch,
+        reg,
+        &ctx,
+        |_, _, _| Ok(()),
+    );
+    assert!(matches!(
+        fold_res,
+        Err(DataFusionError::ResourcesExhausted(_))
+    ));
+    drop(scratch);
+    assert_eq!(owner_pool.reserved(), 0);
+    assert_eq!(zero_pool.reserved(), 0);
+}
+
+/// Verifies equal-count Top-K tie-breaking refuses under a zero-byte
+/// front-coded pool and leaves both pools at zero reserved bytes.
+///
+/// # Panics
+///
+/// Panics if heap construction or first offer fails, the tie-break does not
+/// return `ResourcesExhausted`, or either pool retains reserved bytes.
+fn assert_front_coded_topk_tie_break_oom_refusal(
+    owner_pool: &Arc<dyn MemoryPool>,
+    zero_pool: &Arc<dyn MemoryPool>,
+    reg: &DictRegistry,
+    k0: DictCodeRef,
+    k1: DictCodeRef,
+) {
+    let spec = DistinctTopKSpec {
+        order_by: DistinctTopKOrderBy::DistinctCount(0),
+        descending: true,
+        nulls_first: false,
+        key_tie_break: Some((false, false)),
+        limit: 1,
+        offset: 0,
+    };
+    let mut heap_res = TrackedReservation::new("p1_01_topk", owner_pool);
+    let mut heap = CompositeCountTopKHeap::try_new(spec, reg, &mut heap_res).expect("heap");
+    heap.try_offer(CompositeCountWinner { key: k0, count: 5 }, &mut heap_res)
+        .expect("first winner");
+    let tie_res = heap.try_offer(CompositeCountWinner { key: k1, count: 5 }, &mut heap_res);
+    assert!(matches!(
+        tie_res,
+        Err(DataFusionError::ResourcesExhausted(_))
+    ));
+    drop(heap);
+    drop(heap_res);
+    assert_eq!(owner_pool.reserved(), 0);
+    assert_eq!(zero_pool.reserved(), 0);
+}
+
 /// P1-01: Front-coded OOM refusal in owner-fold equality and equal-count Top-K
 /// ordering, plus corrupt restart-block propagation with zero retained pool.
 #[test]
 fn front_coded_owner_fold_topk_refusal_and_corrupt_block() {
-    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-    let arena = ByteArena::new();
     let owner_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
     let zero_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(0));
 
@@ -122,64 +216,75 @@ fn front_coded_owner_fold_topk_refusal_and_corrupt_block() {
 
     let k0 = DictCodeRef::new(d0, 0);
     let k1 = DictCodeRef::new(d1, 0);
-    let ph = combine_pair_hash(0x1234_5678_u64, 42);
-    let chunks = vec![vec![
-        DictDistinctPair::new(k0, 1_i64, ph),
-        DictDistinctPair::new(k1, 1_i64, ph),
-    ]];
-    let mut scratch = PairScratch::<DictDedupScratch<i64>>::new(16, 64 * 1024);
-    let share = test_owner_share(&owner_pool, 1);
-    let ctx = DedupContext {
-        arena: &arena,
-        hasher: &hasher,
-        memory_pool: &owner_pool,
-        ingest_res: None,
-        max_dedup_threads: 1,
-        cancel: None,
-        partition_plan: PartitionPlan::with_bits(5),
-        owner_share: share,
-        phase_grant: None,
-        workers_probe: None,
-    };
-    let fold_res = dedup_dict_partition_counts(
-        &chunks,
-        DistinctOwnerFilter::root(5),
-        &mut scratch,
-        &reg,
-        &ctx,
-        |_, _, _| Ok(()),
-    );
-    assert!(matches!(
-        fold_res,
-        Err(DataFusionError::ResourcesExhausted(_))
-    ));
-    drop(scratch);
-    assert_eq!(owner_pool.reserved(), 0);
-    assert_eq!(zero_pool.reserved(), 0);
-
-    let spec = DistinctTopKSpec {
-        order_by: DistinctTopKOrderBy::DistinctCount(0),
-        descending: true,
-        nulls_first: false,
-        key_tie_break: Some((false, false)),
-        limit: 1,
-        offset: 0,
-    };
-    let mut heap_res = TrackedReservation::new("p1_01_topk", &owner_pool);
-    let mut heap = CompositeCountTopKHeap::try_new(spec, &reg, &mut heap_res).expect("heap");
-    heap.try_offer(CompositeCountWinner { key: k0, count: 5 }, &mut heap_res)
-        .expect("first winner");
-    let tie_res = heap.try_offer(CompositeCountWinner { key: k1, count: 5 }, &mut heap_res);
-    assert!(matches!(
-        tie_res,
-        Err(DataFusionError::ResourcesExhausted(_))
-    ));
-    drop(heap);
-    drop(heap_res);
-    assert_eq!(owner_pool.reserved(), 0);
-    assert_eq!(zero_pool.reserved(), 0);
-
+    assert_front_coded_owner_fold_oom_refusal(&owner_pool, &zero_pool, &reg, k0, k1);
+    assert_front_coded_topk_tie_break_oom_refusal(&owner_pool, &zero_pool, &reg, k0, k1);
     assert_front_coded_corrupt_block_returns_external();
+}
+
+/// Runs one composite-interning funding case with the requested byte
+/// `shortfall` below exact growth admission.
+///
+/// # Errors
+///
+/// Returns `DataFusionError::ResourcesExhausted` when `shortfall > 0` or if
+/// registry/group memory admission fails.
+///
+/// # Panics
+///
+/// Panics if accounting, group length, repeat-intern deduplication, or pool
+/// cleanup assertions fail.
+fn run_composite_intern_funding_case(shortfall: usize) -> Result<(), DataFusionError> {
+    let mut reg = DictRegistry::for_worker(0);
+    let init_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+    let mut init_res = FusedReservation::new("p1_02_setup", &init_pool);
+    let mut init_budget = IngestBudget::new(&mut init_res, 0);
+    let comp_id = reg.register_composite(&mut init_budget)?;
+    drop(init_res);
+
+    let mut groups = DictWorkerGroupTable::new(&[]);
+    let expected_growth = reg
+        .composite_growth_bytes_for_one(comp_id)
+        .saturating_add(flat_tag_table_next_growth_peak(&groups.table))
+        .saturating_add(vec_growth_bytes_for(&groups.keys, 1))
+        .saturating_add(vec_growth_bytes_for(&groups.hashes, 1));
+    let limit = expected_growth.saturating_sub(shortfall);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+    let mut res = FusedReservation::new("p1_02_case", &pool);
+    let mut budget = IngestBudget::new(&mut res, 0);
+    let before = budget.accounted;
+    let mut owned_id = None;
+    let mut cmp_scratch = DictComparisonScratch::new();
+    let parts = [
+        BorrowedCompositePart::Resolved(CompositePart::Signed(7)),
+        BorrowedCompositePart::Resolved(CompositePart::Unsigned(99)),
+    ];
+    let mut state = CompositeInternState {
+        registry: &mut reg,
+        composite_dict_id: comp_id,
+        owned_bytes_dict_id: &mut owned_id,
+        scratch: &mut cmp_scratch,
+    };
+    let first = groups.try_intern_composite(parts, 0xCAFE, &mut state, &mut budget);
+    if shortfall > 0 {
+        assert!(matches!(first, Err(DataFusionError::ResourcesExhausted(_))));
+        assert_eq!(groups.len(), 0);
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+        return Err(first.unwrap_err());
+    }
+    let (first_key, first_slot) = first?;
+    assert_eq!(budget.accounted - before, expected_growth);
+    assert_eq!(groups.len(), 1);
+    let after_first = budget.accounted;
+
+    let (second_key, second_slot) =
+        groups.try_intern_composite(parts, 0xCAFE, &mut state, &mut budget)?;
+    assert_eq!(second_key, first_key);
+    assert_eq!(second_slot, first_slot);
+    assert_eq!(budget.accounted, after_first);
+    drop(res);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
 }
 
 /// P1-02: Composite identity growth is admitted once in `try_intern_composite`;
@@ -187,63 +292,9 @@ fn front_coded_owner_fold_topk_refusal_and_corrupt_block() {
 /// fails with `ResourcesExhausted` before mutating groups or registry.
 #[test]
 fn composite_intern_exact_funding_and_one_byte_short() {
-    let run_case = |shortfall: usize| -> Result<(), DataFusionError> {
-        let mut reg = DictRegistry::for_worker(0);
-        let init_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
-        let mut init_res = FusedReservation::new("p1_02_setup", &init_pool);
-        let mut init_budget = IngestBudget::new(&mut init_res, 0);
-        let comp_id = reg.register_composite(&mut init_budget)?;
-        drop(init_res);
-
-        let mut groups = DictWorkerGroupTable::new(&[]);
-        let expected_growth = reg
-            .composite_growth_bytes_for_one(comp_id)
-            .saturating_add(flat_tag_table_next_growth_peak(&groups.table))
-            .saturating_add(vec_growth_bytes_for(&groups.keys, 1))
-            .saturating_add(vec_growth_bytes_for(&groups.hashes, 1));
-        let limit = expected_growth.saturating_sub(shortfall);
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
-        let mut res = FusedReservation::new("p1_02_case", &pool);
-        let mut budget = IngestBudget::new(&mut res, 0);
-        let before = budget.accounted;
-        let mut owned_id = None;
-        let mut cmp_scratch = DictComparisonScratch::new();
-        let parts = [
-            BorrowedCompositePart::Resolved(CompositePart::Signed(7)),
-            BorrowedCompositePart::Resolved(CompositePart::Unsigned(99)),
-        ];
-        let mut state = CompositeInternState {
-            registry: &mut reg,
-            composite_dict_id: comp_id,
-            owned_bytes_dict_id: &mut owned_id,
-            scratch: &mut cmp_scratch,
-        };
-        let first = groups.try_intern_composite(parts, 0xCAFE, &mut state, &mut budget);
-        if shortfall > 0 {
-            assert!(matches!(first, Err(DataFusionError::ResourcesExhausted(_))));
-            assert_eq!(groups.len(), 0);
-            drop(res);
-            assert_eq!(pool.reserved(), 0);
-            return Err(first.unwrap_err());
-        }
-        let (first_key, first_slot) = first?;
-        assert_eq!(budget.accounted - before, expected_growth);
-        assert_eq!(groups.len(), 1);
-        let after_first = budget.accounted;
-
-        let (second_key, second_slot) =
-            groups.try_intern_composite(parts, 0xCAFE, &mut state, &mut budget)?;
-        assert_eq!(second_key, first_key);
-        assert_eq!(second_slot, first_slot);
-        assert_eq!(budget.accounted, after_first);
-        drop(res);
-        assert_eq!(pool.reserved(), 0);
-        Ok(())
-    };
-
-    run_case(0).expect("exact funding must succeed");
+    run_composite_intern_funding_case(0).expect("exact funding must succeed");
     assert!(matches!(
-        run_case(1),
+        run_composite_intern_funding_case(1),
         Err(DataFusionError::ResourcesExhausted(_))
     ));
 }
@@ -416,6 +467,45 @@ fn compact_topk_final_groups_exact_funding_refusal_and_cancel() {
     assert_topk_final_groups_underfunded_and_cancelled(&reg, &winners, spec, exact_peak);
 }
 
+/// Verifies emitted view-array rows match `payloads` for `Utf8View` or
+/// `BinaryView`.
+///
+/// # Panics
+///
+/// Panics if `dt` is not `Utf8View`/`BinaryView`, the downcast fails, or any
+/// row's bytes differ from `payloads`.
+fn assert_view_column_payloads(dt: &DataType, col: &dyn Array, payloads: &[Vec<u8>]) {
+    match dt {
+        DataType::Utf8View => {
+            let col = col
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .expect("utf8view");
+            for (i, expected) in payloads.iter().enumerate() {
+                assert_eq!(col.value(i).as_bytes(), expected.as_slice());
+            }
+        }
+        DataType::BinaryView => {
+            let col = col
+                .as_any()
+                .downcast_ref::<BinaryViewArray>()
+                .expect("binaryview");
+            for (i, expected) in payloads.iter().enumerate() {
+                assert_eq!(col.value(i), expected.as_slice());
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Verifies exact-budget emission and one-byte-short refusal for a single
+/// Arrow view data type (`Utf8View` or `BinaryView`).
+///
+/// # Panics
+///
+/// Panics if size estimation or exact-budget emission fails, one-byte-short
+/// emission does not return `ResourcesExhausted`, emitted bytes exceed the
+/// estimate, payloads mismatch, or pools retain bytes after drop.
 fn assert_view_counterexample_for_type(
     dt: &DataType,
     reg: &DictRegistry,
@@ -469,29 +559,7 @@ fn assert_view_counterexample_for_type(
         batch.get_array_memory_size()
     );
     assert_eq!(batch_res.reserved_bytes(), batch.get_array_memory_size());
-    match dt {
-        DataType::Utf8View => {
-            let col = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringViewArray>()
-                .expect("utf8view");
-            for (i, expected) in payloads.iter().enumerate() {
-                assert_eq!(col.value(i).as_bytes(), expected.as_slice());
-            }
-        }
-        DataType::BinaryView => {
-            let col = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<BinaryViewArray>()
-                .expect("binaryview");
-            for (i, expected) in payloads.iter().enumerate() {
-                assert_eq!(col.value(i), expected.as_slice());
-            }
-        }
-        _ => unreachable!(),
-    }
+    assert_view_column_payloads(dt, batch.column(1).as_ref(), payloads);
     drop(batch_res);
     assert_eq!(ok_pool.reserved(), 0);
 }
@@ -654,6 +722,39 @@ fn assert_vortex_engine_mixed_front_coded_corruption(
     assert_eq!(ok_pool.reserved(), 0);
 }
 
+/// Verifies equal mixed front-coded and ordinary `(u128, HashedGermanStr)`
+/// keys coalesce into one [`MergeTable`] slot and release all reservations.
+///
+/// # Panics
+///
+/// Panics if either probe fails, the second key inserts a duplicate slot, or
+/// `ok_pool` retains bytes after dropping the merge table.
+fn assert_vortex_engine_mixed_front_coded_merge_table(
+    ok_pool: &Arc<dyn MemoryPool>,
+    store: &StrStore<'_>,
+    hasher: &LocalByteHasher,
+    fc_gs: GermanStr,
+    ordinary_gs: GermanStr,
+    sh: u64,
+) {
+    let aggs = [AggKind::CountStar];
+    let mut m_res = TrackedReservation::new("p1_01_merge_ok", ok_pool);
+    let mut table = MergeTable::<(u128, HashedGermanStr)>::new(&aggs);
+    let w_fc = (99_u128, HashedGermanStr::new(fc_gs, sh));
+    let w_ord = (99_u128, HashedGermanStr::new(ordinary_gs, sh));
+    let wh = w_fc.hash_key(store, hasher);
+    let (s0, ins0) = table
+        .try_probe_or_insert(w_fc, wh, &aggs, store, hasher, (&mut m_res, 0))
+        .expect("insert fc");
+    let (s1, ins1) = table
+        .try_probe_or_insert(w_ord, wh, &aggs, store, hasher, (&mut m_res, 0))
+        .expect("probe ord");
+    assert!(ins0 && !ins1 && s0 == s1);
+    drop(table);
+    drop(m_res);
+    assert_eq!(ok_pool.reserved(), 0);
+}
+
 /// P1-01 + P2-01 (`vortex_engine`): Equal mixed front-coded and ordinary
 /// `FixedPlusStr` keys coalesce through actual ingest (`WorkerKeyState`) and
 /// merge (`MergeTable`) probes, repeat 4,096 mixed comparisons with 2 scratch
@@ -718,22 +819,14 @@ fn vortex_engine_mixed_front_coded_ingest_merge_scratch_and_errors() {
     assert_eq!(count_sum, 4_096);
     drop(finished);
 
-    let mut m_res = TrackedReservation::new("p1_01_merge_ok", &ok_pool);
-    let mut table = MergeTable::<(u128, HashedGermanStr)>::new(&aggs);
-    let w_fc = (99_u128, HashedGermanStr::new(fc_gs, sh));
-    let w_ord = (99_u128, HashedGermanStr::new(ordinary_gs, sh));
-    let wh = w_fc.hash_key(&store, &hasher);
-    let (s0, ins0) = table
-        .try_probe_or_insert(w_fc, wh, &aggs, &store, &hasher, (&mut m_res, 0))
-        .expect("insert fc");
-    let (s1, ins1) = table
-        .try_probe_or_insert(w_ord, wh, &aggs, &store, &hasher, (&mut m_res, 0))
-        .expect("probe ord");
-    assert!(ins0 && !ins1 && s0 == s1);
-    drop(table);
-    drop(m_res);
-    assert_eq!(ok_pool.reserved(), 0);
-
+    assert_vortex_engine_mixed_front_coded_merge_table(
+        &ok_pool,
+        &store,
+        &hasher,
+        fc_gs,
+        ordinary_gs,
+        sh,
+    );
     assert_vortex_engine_mixed_front_coded_oom(&ok_pool, payload, fp, k_fc, k_ord, h, &arena);
     assert_vortex_engine_mixed_front_coded_corruption(&ok_pool, fp, k_ord, h, &arena);
 }
@@ -890,6 +983,50 @@ fn assert_evolving_snapshot_funded_ingest(
     assert_eq!(ok_pool.reserved(), 0);
 }
 
+/// Registers a corrupt front-coded dictionary into an evolving snapshot and
+/// verifies comparison surfaces `DataFusionError::External` while reusing the
+/// caller's resolve scratches.
+///
+/// # Panics
+///
+/// Panics if dictionary registration fails or the corrupt comparison does not
+/// return `DataFusionError::External`.
+fn assert_evolving_snapshot_corrupt_block_external(
+    ok_pool: &Arc<dyn MemoryPool>,
+    reg: &SharedBorrowedDictRegistry,
+    arena: &StrArena,
+    fp: [u64; 2],
+    ordinary_gs: GermanStr,
+    left_sc: &mut Option<FrontCodedResolveScratch>,
+    right_sc: &mut Option<FrontCodedResolveScratch>,
+) {
+    let session = vortex::session::VortexSession::empty();
+    let corrupt_entry = make_front_coded_entry(
+        &[b"\x00abc", b"\x7fcorrupt-prefix-len"],
+        vec![[1, 1], fp],
+        Some(Arc::clone(ok_pool)),
+    );
+    let corrupt_src = VarBinViewArray::from_iter_bin([b"corrupt".as_slice()]).into_array();
+    let corrupt_slot = reg
+        .register_front_coded_fingerprints(&corrupt_src, corrupt_entry, &session)
+        .expect("register corrupt dict");
+    let dicts_v3 = reg.snapshot();
+    let store_v3 = StrStore::single(&dicts_v3, arena.as_slice());
+    let corrupt_gs = GermanStr::from_fp128_dict_entry(corrupt_slot, 1, fp[1]);
+    assert!(matches!(
+        store_v3.try_cmp_non_null_with_scratch(corrupt_gs, ordinary_gs, left_sc, right_sc),
+        Err(DataFusionError::External(_))
+    ));
+}
+
+/// Verifies resident-vs-ordinary and funded front-coded ordering across
+/// evolving snapshots, then checks corrupt-block `External` error propagation
+/// with zero retained pool.
+///
+/// # Panics
+///
+/// Panics if dictionary registration fails, ordering comparisons disagree, the
+/// corrupt lookup does not return `External`, or `ok_pool` retains bytes.
 fn assert_evolving_snapshot_ordering_and_corrupt(
     payload: &[u8],
     fp: [u64; 2],
@@ -951,28 +1088,16 @@ fn assert_evolving_snapshot_ordering_and_corrupt(
         std::cmp::Ordering::Greater
     );
 
-    let corrupt_entry = make_front_coded_entry(
-        &[b"\x00abc", b"\x7fcorrupt-prefix-len"],
-        vec![[1, 1], fp],
-        Some(Arc::clone(&ok_pool)),
+    assert_evolving_snapshot_corrupt_block_external(
+        &ok_pool,
+        &reg,
+        arena,
+        fp,
+        ordinary_gs,
+        &mut left_sc,
+        &mut right_sc,
     );
-    let corrupt_src = VarBinViewArray::from_iter_bin([b"corrupt".as_slice()]).into_array();
-    let corrupt_slot = reg
-        .register_front_coded_fingerprints(&corrupt_src, corrupt_entry, &session)
-        .expect("register corrupt dict");
-    let dicts_v3 = reg.snapshot();
-    let store_v3 = StrStore::single(&dicts_v3, arena.as_slice());
-    let corrupt_gs = GermanStr::from_fp128_dict_entry(corrupt_slot, 1, fp[1]);
-    assert!(matches!(
-        store_v3.try_cmp_non_null_with_scratch(
-            corrupt_gs,
-            ordinary_gs,
-            &mut left_sc,
-            &mut right_sc,
-        ),
-        Err(DataFusionError::External(_))
-    ));
-    drop((left_sc, right_sc, dicts_v1, dicts_v2, dicts_v3, reg));
+    drop((left_sc, right_sc, dicts_v1, dicts_v2, reg));
     assert_eq!(ok_pool.reserved(), 0);
 }
 

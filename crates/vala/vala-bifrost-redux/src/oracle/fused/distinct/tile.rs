@@ -1,11 +1,14 @@
 use super::{
     Arc, Array, BoundedStringInterner, ByteArena, CachedDecodedVarBinView, DataFusionError,
-    DataFusionResult, DataType, Date32Array, Date64Array, FlatDict, Float64Array, FusedGroupKey,
-    IngestBudget, Int8Array, Int16Array, Int32Array, Int64Array, LocalByteHasher, Mask,
+    DataFusionResult, DataType, Date32Array, Date32Type, Date64Array, Date64Type, DictTileRef,
+    FlatDict, Float64Array, FusedGroupKey, IngestBudget, Int8Array, Int8Type, Int16Array,
+    Int16Type, Int32Array, Int32Type, Int64Array, Int64Type, LocalByteHasher, Mask, PrimitiveArray,
     PrimitiveTile, RetainedFlatDict, TileValidity, TimeUnit, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
-    UInt16Array, UInt32Array, UInt64Array, extract_bytes_value, extract_f64_value,
-    extract_group_key, extract_i32_value, extract_i64_value, extract_u64_value,
+    TimestampMicrosecondType, TimestampMillisecondArray, TimestampMillisecondType,
+    TimestampNanosecondArray, TimestampNanosecondType, TimestampSecondArray, TimestampSecondType,
+    UInt8Array, UInt8Type, UInt16Array, UInt16Type, UInt32Array, UInt32Type, UInt64Array,
+    UInt64Type, extract_bytes_value, extract_f64_value, extract_group_key, extract_i32_value,
+    extract_i64_value, extract_u64_value,
 };
 #[cfg(test)]
 use super::{DistinctScalar, RiderState};
@@ -692,6 +695,63 @@ impl TileColumn<'_> {
         }
     }
 
+    /// Resolves a sliced Arrow primitive integer/temporal array into a
+    /// [`ResolvedIntValues`] view covering `range`.
+    #[inline]
+    fn resolve_arrow_int_values(
+        array: &dyn Array,
+        range: std::ops::Range<usize>,
+    ) -> Option<ResolvedIntValues<'_>> {
+        /// Downcasts `array` to `PrimitiveArray<T>` and slices its native values buffer.
+        #[inline]
+        fn slice_values<T: arrow::datatypes::ArrowPrimitiveType>(
+            array: &dyn Array,
+            range: std::ops::Range<usize>,
+        ) -> Option<&[T::Native]> {
+            array
+                .as_any()
+                .downcast_ref::<PrimitiveArray<T>>()?
+                .values()
+                .get(range)
+        }
+
+        match array.data_type() {
+            DataType::Int8 => slice_values::<Int8Type>(array, range).map(ResolvedIntValues::I8),
+            DataType::Int16 => slice_values::<Int16Type>(array, range).map(ResolvedIntValues::I16),
+            DataType::Int32 => slice_values::<Int32Type>(array, range).map(ResolvedIntValues::I32),
+            DataType::Date32 => {
+                slice_values::<Date32Type>(array, range).map(ResolvedIntValues::I32)
+            }
+            DataType::Int64 => slice_values::<Int64Type>(array, range).map(ResolvedIntValues::I64),
+            DataType::Date64 => {
+                slice_values::<Date64Type>(array, range).map(ResolvedIntValues::I64)
+            }
+            DataType::Timestamp(TimeUnit::Second, _) => {
+                slice_values::<TimestampSecondType>(array, range).map(ResolvedIntValues::I64)
+            }
+            DataType::Timestamp(TimeUnit::Millisecond, _) => {
+                slice_values::<TimestampMillisecondType>(array, range).map(ResolvedIntValues::I64)
+            }
+            DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                slice_values::<TimestampMicrosecondType>(array, range).map(ResolvedIntValues::I64)
+            }
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                slice_values::<TimestampNanosecondType>(array, range).map(ResolvedIntValues::I64)
+            }
+            DataType::UInt8 => slice_values::<UInt8Type>(array, range).map(ResolvedIntValues::U8),
+            DataType::UInt16 => {
+                slice_values::<UInt16Type>(array, range).map(ResolvedIntValues::U16)
+            }
+            DataType::UInt32 => {
+                slice_values::<UInt32Type>(array, range).map(ResolvedIntValues::U32)
+            }
+            DataType::UInt64 => {
+                slice_values::<UInt64Type>(array, range).map(ResolvedIntValues::U64)
+            }
+            _ => None,
+        }
+    }
+
     /// Resolves this column once per tile into a [`ResolvedNullablePrimCol`]
     /// (covering both prepared primitive tiles and nullable Arrow integer/temporal
     /// arrays) so per-row ingestion avoids repeated `data_type()` matching and
@@ -750,107 +810,7 @@ impl TileColumn<'_> {
                 ancestor_mask,
             } => {
                 let end = offset.checked_add(num_rows)?;
-                let values = match array.data_type() {
-                    DataType::Int8 => ResolvedIntValues::I8(
-                        array
-                            .as_any()
-                            .downcast_ref::<Int8Array>()?
-                            .values()
-                            .get(*offset..end)?,
-                    ),
-                    DataType::Int16 => ResolvedIntValues::I16(
-                        array
-                            .as_any()
-                            .downcast_ref::<Int16Array>()?
-                            .values()
-                            .get(*offset..end)?,
-                    ),
-                    DataType::Int32 => ResolvedIntValues::I32(
-                        array
-                            .as_any()
-                            .downcast_ref::<Int32Array>()?
-                            .values()
-                            .get(*offset..end)?,
-                    ),
-                    DataType::Date32 => ResolvedIntValues::I32(
-                        array
-                            .as_any()
-                            .downcast_ref::<Date32Array>()?
-                            .values()
-                            .get(*offset..end)?,
-                    ),
-                    DataType::Int64 => ResolvedIntValues::I64(
-                        array
-                            .as_any()
-                            .downcast_ref::<Int64Array>()?
-                            .values()
-                            .get(*offset..end)?,
-                    ),
-                    DataType::Date64 => ResolvedIntValues::I64(
-                        array
-                            .as_any()
-                            .downcast_ref::<Date64Array>()?
-                            .values()
-                            .get(*offset..end)?,
-                    ),
-                    DataType::Timestamp(TimeUnit::Second, _) => ResolvedIntValues::I64(
-                        array
-                            .as_any()
-                            .downcast_ref::<TimestampSecondArray>()?
-                            .values()
-                            .get(*offset..end)?,
-                    ),
-                    DataType::Timestamp(TimeUnit::Millisecond, _) => ResolvedIntValues::I64(
-                        array
-                            .as_any()
-                            .downcast_ref::<TimestampMillisecondArray>()?
-                            .values()
-                            .get(*offset..end)?,
-                    ),
-                    DataType::Timestamp(TimeUnit::Microsecond, _) => ResolvedIntValues::I64(
-                        array
-                            .as_any()
-                            .downcast_ref::<TimestampMicrosecondArray>()?
-                            .values()
-                            .get(*offset..end)?,
-                    ),
-                    DataType::Timestamp(TimeUnit::Nanosecond, _) => ResolvedIntValues::I64(
-                        array
-                            .as_any()
-                            .downcast_ref::<TimestampNanosecondArray>()?
-                            .values()
-                            .get(*offset..end)?,
-                    ),
-                    DataType::UInt8 => ResolvedIntValues::U8(
-                        array
-                            .as_any()
-                            .downcast_ref::<UInt8Array>()?
-                            .values()
-                            .get(*offset..end)?,
-                    ),
-                    DataType::UInt16 => ResolvedIntValues::U16(
-                        array
-                            .as_any()
-                            .downcast_ref::<UInt16Array>()?
-                            .values()
-                            .get(*offset..end)?,
-                    ),
-                    DataType::UInt32 => ResolvedIntValues::U32(
-                        array
-                            .as_any()
-                            .downcast_ref::<UInt32Array>()?
-                            .values()
-                            .get(*offset..end)?,
-                    ),
-                    DataType::UInt64 => ResolvedIntValues::U64(
-                        array
-                            .as_any()
-                            .downcast_ref::<UInt64Array>()?
-                            .values()
-                            .get(*offset..end)?,
-                    ),
-                    _ => return None,
-                };
+                let values = Self::resolve_arrow_int_values(*array, *offset..end)?;
                 let nulls = array.nulls().filter(|_| array.null_count() > 0);
                 let validity = if nulls.is_none() && ancestor_mask.is_none() {
                     ResolvedPrimValidity::AllValid
@@ -1249,4 +1209,106 @@ impl TileColumn<'_> {
             }
         }
     }
+
+    /// Returns `(DictTileRef, DictCodeTile)` when this column is a flat or
+    /// `VarBinView` dictionary column.
+    #[inline]
+    pub(super) fn as_dict_tile(&self) -> Option<(DictTileRef<'_>, DictCodeTile<'_>)> {
+        match self {
+            Self::DictFlatU32 { dict, codes } => {
+                Some((DictTileRef::Flat(dict), DictCodeTile::U32(codes)))
+            }
+            Self::DictFlatU16 { dict, codes } => {
+                Some((DictTileRef::Flat(dict), DictCodeTile::U16(codes)))
+            }
+            Self::DictFlatU8 { dict, codes } => {
+                Some((DictTileRef::Flat(dict), DictCodeTile::U8(codes)))
+            }
+            Self::DictVarBinViewU32 {
+                dict,
+                validity,
+                entry_hashes,
+                codes,
+            } => Some((
+                DictTileRef::VarBinView {
+                    dict,
+                    validity,
+                    entry_hashes: *entry_hashes,
+                },
+                DictCodeTile::U32(codes),
+            )),
+            Self::DictVarBinViewU16 {
+                dict,
+                validity,
+                entry_hashes,
+                codes,
+            } => Some((
+                DictTileRef::VarBinView {
+                    dict,
+                    validity,
+                    entry_hashes: *entry_hashes,
+                },
+                DictCodeTile::U16(codes),
+            )),
+            Self::DictVarBinViewU8 {
+                dict,
+                validity,
+                entry_hashes,
+                codes,
+            } => Some((
+                DictTileRef::VarBinView {
+                    dict,
+                    validity,
+                    entry_hashes: *entry_hashes,
+                },
+                DictCodeTile::U8(codes),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Returns `(DictTileRef, DictCodeTile)` for any dictionary-encoded column,
+    /// including lazy front-coded dictionaries used by composite keys.
+    #[inline]
+    pub(super) fn as_dict_tile_any(&self) -> Option<(DictTileRef<'_>, DictCodeTile<'_>)> {
+        if let Some(pair) = self.as_dict_tile() {
+            return Some(pair);
+        }
+        match self {
+            Self::DictFrontCodedU32 { dict, codes } => {
+                Some((DictTileRef::FrontCoded(dict), DictCodeTile::U32(codes)))
+            }
+            Self::DictFrontCodedU16 { dict, codes } => {
+                Some((DictTileRef::FrontCoded(dict), DictCodeTile::U16(codes)))
+            }
+            Self::DictFrontCodedU8 { dict, codes } => {
+                Some((DictTileRef::FrontCoded(dict), DictCodeTile::U8(codes)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `(&RetainedFlatDict, DictCodeTile)` when this column is backed by
+    /// a [`RetainedFlatDict`].
+    #[inline]
+    pub(super) fn as_flat_dict_tile(&self) -> Option<(&RetainedFlatDict, DictCodeTile<'_>)> {
+        match self {
+            Self::DictFlatU32 { dict, codes } => Some((dict, DictCodeTile::U32(codes))),
+            Self::DictFlatU16 { dict, codes } => Some((dict, DictCodeTile::U16(codes))),
+            Self::DictFlatU8 { dict, codes } => Some((dict, DictCodeTile::U8(codes))),
+            _ => None,
+        }
+    }
+}
+
+/// Borrowed dictionary code tile parameterized by integer code width so callers
+/// dispatch once per tile instead of expanding per-width macros.
+#[derive(Clone, Copy)]
+pub(super) enum DictCodeTile<'a> {
+    /// 32-bit unsigned dictionary codes.
+    U32(&'a PrimitiveTile<'a, u32>),
+    /// 16-bit unsigned dictionary codes.
+    U16(&'a PrimitiveTile<'a, u16>),
+    /// 8-bit unsigned dictionary codes.
+    U8(&'a PrimitiveTile<'a, u8>),
 }

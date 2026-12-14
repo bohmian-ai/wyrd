@@ -1,17 +1,10 @@
-/// `OpenedVortexFileCache` charges actual retained footer,
-/// seal metadata, and schema bytes, refuses caching when the ledger cannot
-/// cover an entry, holds its charge independently after ordinary
-/// `FileMetadataCache` eviction, and releases only when the final `Arc`
-/// owner drops.
+/// Builds a wide 24-column, 16,384-row sealed Vortex payload whose retained
+/// footer and schema materially exceed the old flat estimate.
 ///
 /// # Panics
 ///
-/// Panics if accounting undercharges, eviction drops the reservation early,
-/// final-owner drop leaks bytes, or over-budget entries are cached.
-#[tokio::test]
-async fn opened_vortex_file_cache_charges_retained_memory_refuses_and_releases_on_final_owner() {
-    // Build a wide (24-column) multi-zone file so footer + schema materially
-    // exceed the old flat `4096 + 32 * segment_count` estimate.
+/// Panics if row/column conversions overflow `i64` or batch construction fails.
+fn build_wide_accounting_vortex_bytes() -> Bytes {
     const ROWS: usize = 16_384;
     const COLS: usize = 24;
     let fields: Vec<Field> = (0..COLS)
@@ -35,21 +28,24 @@ async fn opened_vortex_file_cache_charges_retained_memory_refuses_and_releases_o
         })
         .collect();
     let batch = RecordBatch::try_new(schema, arrays).expect("wide batch");
-    let bytes = Bytes::from(write_sealed(
+    Bytes::from(write_sealed(
         &batch,
         &["wide_metric_column_00"],
         *FIXTURE_TENANT,
-    ));
-    let size = bytes.len() as u64;
+    ))
+}
 
-    let dir = tempfile::tempdir().expect("tempdir");
-    let oracle = crate::resources::OracleResources::for_test();
-    let used = || {
-        oracle
-            .snapshot()
-            .expect("snapshot")
-            .oracle_memory_used_bytes
-    };
+/// Constructs a local [`BifrostStorage`] backed by `root` and wired to
+/// `oracle`'s metadata caches.
+///
+/// # Panics
+///
+/// Panics if policy resolution, local storage setup, or oracle cache wiring
+/// fails.
+fn build_oracle_local_storage(
+    root: &std::path::Path,
+    oracle: &crate::resources::OracleResources,
+) -> Arc<BifrostStorage> {
     let managed_bytes = oracle
         .snapshot()
         .expect("snapshot")
@@ -61,106 +57,45 @@ async fn opened_vortex_file_cache_charges_retained_memory_refuses_and_releases_o
         true,
     )
     .expect("storage policy");
-    let storage = Arc::new(
+    Arc::new(
         BifrostStorage::new(
             &wyrd_storage::BackendConfig::Local {
-                root: dir.path().to_path_buf(),
+                root: root.to_path_buf(),
             },
             policy,
         )
         .expect("storage")
         .with_oracle_caches(&oracle.metadata())
         .expect("oracle caches"),
-    );
-    let path = Path::from("tenant/wide_accounting.vortex");
-    storage
-        .objects()
-        .put(&path, bytes.clone().into())
-        .await
-        .expect("put wide file");
+    )
+}
 
+/// Verifies that opening a sealed Vortex file when the oracle metadata ledger
+/// lacks `expected_charge` succeeds uncached without admitting to
+/// [`OpenedVortexFileCache`] and releases all bytes cleanly on drop.
+///
+/// # Panics
+///
+/// Panics if the over-budget open fails, admits an entry to the cache, or
+/// leaks memory after clearing caches and dropping reservations.
+async fn assert_over_budget_open_refuses_caching(
+    storage: &BifrostStorage,
+    oracle: &crate::resources::OracleResources,
+    bytes: Bytes,
+    expected_charge: usize,
+    idle: usize,
+) {
+    let used = || {
+        oracle
+            .snapshot()
+            .expect("snapshot")
+            .oracle_memory_used_bytes
+    };
     let meta_cache = storage.metadata_cache().expect("metadata cache");
     let data_cache = storage.data_cache();
     let resources = storage.metadata_resources();
-    let idle = used();
+    let size = bytes.len() as u64;
 
-    let entry = open_cached_vortex_file(
-        storage.objects(),
-        meta_cache,
-        data_cache,
-        resources,
-        *FIXTURE_TENANT,
-        path.to_string(),
-        size,
-    )
-    .await
-    .expect("open wide file");
-    // Exercise ephemeral sizing_reader and drop it; entry must not retain
-    // unbounded decoded zone maps across queries.
-    let reader = entry.sizing_reader().expect("ephemeral sizing reader");
-    drop(reader);
-
-    let expected_charge = estimate_opened_file_bytes(
-        &CachedVortexMetadata::new(entry.file()),
-        entry.storage_schema(),
-        entry.sizing_summary(),
-        entry.dict_slice_coords(),
-    );
-    assert_eq!(entry.charged_bytes(), expected_charge);
-    assert!(
-        entry.charged_bytes() > 4_096 + entry.file().footer().segment_map().len() * 32,
-        "wide file charge ({}) must exceed flat heuristic",
-        entry.charged_bytes()
-    );
-
-    // Evict ordinary FileMetadataCache and RangeCache entries;
-    // OpenedVortexFileCache must retain its own ledger charge for the wide file.
-    meta_cache.clear();
-    if let Some(dc) = data_cache {
-        dc.clear_for_test();
-    }
-    assert_eq!(
-        used(),
-        idle + expected_charge,
-        "OpenedVortexFileCache must hold its own ledger charge after FooterCache eviction"
-    );
-
-    // Obtain an execution-facing CachedFileMetadataEntry through
-    // OpenedFileMetadataCache before evicting the cache and dropping `entry`.
-    let exec_cache = OpenedFileMetadataCache {
-        inner: Arc::clone(meta_cache),
-        tenant: *FIXTURE_TENANT,
-    };
-    let exec_meta = exec_cache
-        .get(&path)
-        .expect("execution metadata cache must hit OpenedVortexFileCache");
-    assert!(
-        exec_meta
-            .file_metadata
-            .as_any()
-            .downcast_ref::<CachedVortexMetadata>()
-            .is_some(),
-        "ChargedOpenedFileMetadata must expose CachedVortexMetadata via as_any()"
-    );
-
-    // Evict from OpenedVortexFileCache and drop `entry` while execution
-    // still retains `exec_meta`: the ledger charge must remain held.
-    opened_vortex_file_cache().invalidate_and_sync(&path, *FIXTURE_TENANT);
-    drop(entry);
-    assert_eq!(
-        used(),
-        idle + expected_charge,
-        "reservation must stay alive while execution retains CachedFileMetadataEntry"
-    );
-    drop(exec_meta);
-    assert_eq!(
-        used(),
-        idle,
-        "dropping final execution metadata owner must release the full reservation"
-    );
-
-    // Refusal under budget: leave fewer bytes than `expected_charge` and
-    // verify open_cached_vortex_file still succeeds without caching.
     let path2 = Path::from("tenant/wide_refused.vortex");
     storage
         .objects()
@@ -204,66 +139,190 @@ async fn opened_vortex_file_cache_charges_retained_memory_refuses_and_releases_o
     assert_eq!(used(), idle);
 }
 
-/// Physical execution (`VortexSource` / `VortexOpener`) reuses
-/// the validated `OpenedVortexFileCache` across two separate scans even
-/// after ordinary `FileMetadataCache` eviction, while preserving per-query
-/// `bytes_scanned`, `cache_writes = false`, and tenant isolation.
+/// Verifies that an execution-facing [`OpenedFileMetadataCache`] handle keeps
+/// the ledger reservation alive across cache eviction and dropping `entry`,
+/// releasing the full reservation only when the final owner drops.
 ///
 /// # Panics
 ///
-/// Panics if the second physical scan re-reads the footer, fails to record
-/// an execution cache hit, reports zero `bytes_scanned`, admits segments
-/// when `cache_writes = false`, or leaks entries across tenants.
-#[tokio::test]
-async fn vortex_execution_reuses_opened_file_cache_across_two_physical_scans() {
-    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
-    use datafusion::datasource::source::DataSourceExec;
-    use datafusion::execution::object_store::ObjectStoreUrl;
-    use datafusion::physical_plan::ExecutionPlan;
+/// Panics if the execution metadata cache misses, does not expose
+/// [`CachedVortexMetadata`], drops the reservation early, or leaks bytes.
+fn assert_exec_meta_holds_charge_until_final_drop(
+    meta_cache: &Arc<FileMetadataCache>,
+    path: &Path,
+    entry: Arc<CachedOpenedVortexFile>,
+    oracle: &crate::resources::OracleResources,
+    idle: usize,
+    expected_charge: usize,
+) {
+    let used = || {
+        oracle
+            .snapshot()
+            .expect("snapshot")
+            .oracle_memory_used_bytes
+    };
+    let exec_cache = OpenedFileMetadataCache {
+        inner: Arc::clone(meta_cache),
+        store: None,
+        tenant: *FIXTURE_TENANT,
+    };
+    let exec_meta = exec_cache
+        .get(path)
+        .expect("execution metadata cache must hit OpenedVortexFileCache");
+    assert!(
+        exec_meta
+            .file_metadata
+            .as_any()
+            .downcast_ref::<CachedVortexMetadata>()
+            .is_some(),
+        "ChargedOpenedFileMetadata must expose CachedVortexMetadata via as_any()"
+    );
 
-    let batch = large_batch(2_000);
-    let bytes = Bytes::from(write_sealed(&batch, &["name"], *FIXTURE_TENANT));
+    opened_vortex_file_cache().invalidate_and_sync(path, *FIXTURE_TENANT);
+    drop(entry);
+    assert_eq!(
+        used(),
+        idle + expected_charge,
+        "reservation must stay alive while execution retains CachedFileMetadataEntry"
+    );
+    drop(exec_meta);
+    assert_eq!(
+        used(),
+        idle,
+        "dropping final execution metadata owner must release the full reservation"
+    );
+}
+
+/// `OpenedVortexFileCache` charges actual retained footer,
+/// seal metadata, and schema bytes, refuses caching when the ledger cannot
+/// cover an entry, holds its charge independently after ordinary
+/// `FileMetadataCache` eviction, and releases only when the final `Arc`
+/// owner drops.
+///
+/// # Panics
+///
+/// Panics if accounting undercharges, eviction drops the reservation early,
+/// final-owner drop leaks bytes, or over-budget entries are cached.
+#[tokio::test]
+async fn opened_vortex_file_cache_charges_retained_memory_refuses_and_releases_on_final_owner() {
+    let bytes = build_wide_accounting_vortex_bytes();
     let size = bytes.len() as u64;
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let log = Arc::new(ReadLog::default());
-    let warehouse = logged_warehouse(dir.path(), &log);
-    let path = Path::from("tenant/exec_reuse.vortex");
-    warehouse
-        .storage()
-        .objects()
-        .put(&path, bytes.into())
-        .await
-        .expect("put vortex file");
-
-    let run_scan = |tenant: DataTenantId, cache_writes: bool| -> Arc<dyn ExecutionPlan> {
-        let source = vortex_source_with_options(
-            &HotObjects::Warehouse(Arc::clone(&warehouse)),
-            tenant,
-            &batch.schema(),
-            cache_writes,
-            Some(1),
-        );
-        let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
-            .with_file_group(FileGroup::new(vec![PartitionedFile::new(
-                path.to_string(),
-                size,
-            )]))
-            .build();
-        DataSourceExec::from_data_source(config)
+    let oracle = crate::resources::OracleResources::for_test();
+    let used = || {
+        oracle
+            .snapshot()
+            .expect("snapshot")
+            .oracle_memory_used_bytes
     };
-
-    let ctx = datafusion::prelude::SessionContext::new();
-    // Scan 1 (cold): populates OpenedVortexFileCache and RangeCache.
-    let plan1 = run_scan(*FIXTURE_TENANT, true);
-    let batches1 = datafusion::physical_plan::collect(Arc::clone(&plan1), ctx.task_ctx())
+    let storage = build_oracle_local_storage(dir.path(), &oracle);
+    let path = Path::from("tenant/wide_accounting.vortex");
+    storage
+        .objects()
+        .put(&path, bytes.clone().into())
         .await
-        .expect("scan 1");
-    assert_eq!(
-        batches1.iter().map(RecordBatch::num_rows).sum::<usize>(),
-        2_000
+        .expect("put wide file");
+
+    let meta_cache = storage.metadata_cache().expect("metadata cache");
+    let data_cache = storage.data_cache();
+    let resources = storage.metadata_resources();
+    let idle = used();
+
+    let entry = open_cached_vortex_file(
+        storage.objects(),
+        meta_cache,
+        data_cache,
+        resources,
+        *FIXTURE_TENANT,
+        path.to_string(),
+        size,
+    )
+    .await
+    .expect("open wide file");
+    let reader = entry.sizing_reader().expect("ephemeral sizing reader");
+    drop(reader);
+
+    let expected_charge = estimate_opened_file_bytes(
+        &CachedVortexMetadata::new(entry.file()),
+        entry.storage_schema(),
+        entry.sizing_summary(),
+        entry.dict_slice_coords(),
+    );
+    assert_eq!(entry.charged_bytes(), expected_charge);
+    assert!(
+        entry.charged_bytes() > 4_096 + entry.file().footer().segment_map().len() * 32,
+        "wide file charge ({}) must exceed flat heuristic",
+        entry.charged_bytes()
     );
 
+    meta_cache.clear();
+    if let Some(dc) = data_cache {
+        dc.clear_for_test();
+    }
+    assert_eq!(
+        used(),
+        idle + expected_charge,
+        "OpenedVortexFileCache must hold its own ledger charge after FooterCache eviction"
+    );
+
+    assert_exec_meta_holds_charge_until_final_drop(
+        meta_cache,
+        &path,
+        entry,
+        &oracle,
+        idle,
+        expected_charge,
+    );
+    assert_over_budget_open_refuses_caching(&storage, &oracle, bytes, expected_charge, idle).await;
+}
+
+/// Builds a 1-lane physical `DataSourceExec` scan over `path` in `warehouse`
+/// for `tenant` with the given `cache_writes` policy.
+fn build_exec_reuse_scan_plan(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    schema: &SchemaRef,
+    path: &Path,
+    size: u64,
+    tenant: DataTenantId,
+    cache_writes: bool,
+) -> Arc<dyn ExecutionPlan> {
+    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+
+    let source = vortex_source_with_options(
+        &HotObjects::Warehouse(Arc::clone(warehouse)),
+        tenant,
+        schema,
+        cache_writes,
+        Some(1),
+    );
+    let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+        .with_file_group(FileGroup::new(vec![PartitionedFile::new(
+            path.to_string(),
+            size,
+        )]))
+        .build();
+    DataSourceExec::from_data_source(config)
+}
+
+/// Clears `FileMetadataCache`, runs a warm scan with `cache_writes = false`,
+/// and asserts it hits [`OpenedVortexFileCache`] with zero store IO and
+/// non-zero per-query `bytes_scanned`.
+///
+/// # Panics
+///
+/// Panics if the warm scan fails, re-reads metadata or segments from the store,
+/// misses [`OpenedVortexFileCache`], or reports zero `bytes_scanned`.
+async fn assert_warm_exec_scan_reuses_opened_file_cache(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    schema: &SchemaRef,
+    path: &Path,
+    size: u64,
+    log: &ReadLog,
+    ctx: &datafusion::prelude::SessionContext,
+) {
     // Evict ordinary FooterCache so Scan 2 can only avoid store footer IO
     // by hitting OpenedVortexFileCache directly in execution!
     warehouse
@@ -278,7 +337,7 @@ async fn vortex_execution_reuses_opened_file_cache_across_two_physical_scans() {
     // Scan 2 (warm, fresh VortexSource, cache_writes=false): must hit
     // OpenedVortexFileCache in execution with zero store IO and report its
     // own per-query bytes_scanned.
-    let plan2 = run_scan(*FIXTURE_TENANT, false);
+    let plan2 = build_exec_reuse_scan_plan(warehouse, schema, path, size, *FIXTURE_TENANT, false);
     let batches2 = datafusion::physical_plan::collect(Arc::clone(&plan2), ctx.task_ctx())
         .await
         .expect("scan 2");
@@ -310,13 +369,57 @@ async fn vortex_execution_reuses_opened_file_cache_across_two_physical_scans() {
         bytes_scanned > 0,
         "Scan 2 must still report per-query bytes_scanned"
     );
+}
+
+/// Physical execution (`VortexSource` / `VortexOpener`) reuses
+/// the validated `OpenedVortexFileCache` across two separate scans even
+/// after ordinary `FileMetadataCache` eviction, while preserving per-query
+/// `bytes_scanned`, `cache_writes = false`, and tenant isolation.
+///
+/// # Panics
+///
+/// Panics if the second physical scan re-reads the footer, fails to record
+/// an execution cache hit, reports zero `bytes_scanned`, admits segments
+/// when `cache_writes = false`, or leaks entries across tenants.
+#[tokio::test]
+async fn vortex_execution_reuses_opened_file_cache_across_two_physical_scans() {
+    let batch = large_batch(2_000);
+    let schema = batch.schema();
+    let bytes = Bytes::from(write_sealed(&batch, &["name"], *FIXTURE_TENANT));
+    let size = bytes.len() as u64;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = Arc::new(ReadLog::default());
+    let warehouse = logged_warehouse(dir.path(), &log);
+    let path = Path::from("tenant/exec_reuse.vortex");
+    warehouse
+        .storage()
+        .objects()
+        .put(&path, bytes.into())
+        .await
+        .expect("put vortex file");
+
+    let ctx = datafusion::prelude::SessionContext::new();
+    // Scan 1 (cold): populates OpenedVortexFileCache and RangeCache.
+    let plan1 = build_exec_reuse_scan_plan(&warehouse, &schema, &path, size, *FIXTURE_TENANT, true);
+    let batches1 = datafusion::physical_plan::collect(Arc::clone(&plan1), ctx.task_ctx())
+        .await
+        .expect("scan 1");
+    assert_eq!(
+        batches1.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        2_000
+    );
+
+    assert_warm_exec_scan_reuses_opened_file_cache(&warehouse, &schema, &path, size, &log, &ctx)
+        .await;
 
     // Clear RangeCache and run with cache_writes=false: segments must NOT
     // be admitted back into RangeCache while OpenedVortexFileCache still
     // serves the footer.
     let data_cache = warehouse.storage().data_cache().expect("data cache");
     data_cache.clear_for_test();
-    let plan3 = run_scan(*FIXTURE_TENANT, false);
+    let plan3 =
+        build_exec_reuse_scan_plan(&warehouse, &schema, &path, size, *FIXTURE_TENANT, false);
     let batches3 = datafusion::physical_plan::collect(plan3, ctx.task_ctx())
         .await
         .expect("scan 3 with cache_writes=false");
@@ -333,7 +436,8 @@ async fn vortex_execution_reuses_opened_file_cache_across_two_physical_scans() {
     // NOT hit FIXTURE_TENANT's OpenedVortexFileCache entry and must fail
     // with QueryTenantInvariant.
     let wrong_tenant = DataTenantId::new_v7();
-    let plan_wrong = run_scan(wrong_tenant, true);
+    let plan_wrong =
+        build_exec_reuse_scan_plan(&warehouse, &schema, &path, size, wrong_tenant, true);
     let err = datafusion::physical_plan::collect(plan_wrong, ctx.task_ctx())
         .await
         .expect_err("wrong tenant scan must fail");
@@ -343,18 +447,15 @@ async fn vortex_execution_reuses_opened_file_cache_across_two_physical_scans() {
     );
 }
 
-/// A real cold segment read through the production
-/// `StaleMarkingReads` + `SegmentCacheSourceAdapter` + `CachedSegments`
-/// stack achieves true zero-copy pointer identity and shares one ledger
-/// reservation across eviction until the final owner drops.
-///
-/// # Panics
-///
-/// Panics if the cold segment read copies, double-charges, releases its
-/// charge on eviction while the scan holds the buffer, or leaks on drop.
-#[tokio::test]
-async fn production_cold_segment_read_is_zero_copy_and_shares_charge_lifetime() {
-    use object_store::memory::InMemory;
+/// Builds the production `StaleMarkingReads` + `SegmentCacheSourceAdapter` +
+/// `CachedSegments` stack over `store` and `cache` for a single aligned read
+/// of `length` bytes at `path`.
+fn build_cold_segment_zero_copy_adapter(
+    store: Arc<dyn ObjectStore>,
+    cache: Arc<RangeCache>,
+    path: &Path,
+    length: usize,
+) -> Arc<dyn SegmentSource> {
     use vortex::layout::segments::SegmentCacheSourceAdapter;
 
     /// Minimal `SegmentSource` performing a single aligned read via `reads`.
@@ -369,6 +470,46 @@ async fn production_cold_segment_read_is_zero_copy_and_shares_charge_lifetime() 
             self.reads.read_at(0, self.length, Alignment::new(64))
         }
     }
+
+    let session = bifrost_session(laned_vortex_runtime());
+    let reads: Arc<dyn VortexReadAt> = Arc::new(StaleMarkingReads {
+        inner: Arc::new(ObjectStoreReadAt::new_with_allocator(
+            store,
+            path.clone(),
+            session.handle(),
+            session.allocator(),
+        )),
+        ranges: Some(Arc::clone(&cache)),
+        cache_writes: true,
+        path_hash: *blake3::hash(path.as_ref().as_bytes()).as_bytes(),
+        counters: None,
+    });
+
+    Arc::new(SegmentCacheSourceAdapter::new(
+        Arc::new(CachedSegments {
+            cache: Some(cache),
+            immutable_file_cache: None,
+            tenant: None,
+            object: ObjectIdentity::from_path(path.as_ref(), None),
+            path: Arc::from(path.as_ref()),
+            cache_writes: true,
+        }),
+        Arc::new(SingleReadSegmentSource { reads, length }),
+    ))
+}
+
+/// A real cold segment read through the production
+/// `StaleMarkingReads` + `SegmentCacheSourceAdapter` + `CachedSegments`
+/// stack achieves true zero-copy pointer identity and shares one ledger
+/// reservation across eviction until the final owner drops.
+///
+/// # Panics
+///
+/// Panics if the cold segment read copies, double-charges, releases its
+/// charge on eviction while the scan holds the buffer, or leaks on drop.
+#[tokio::test]
+async fn production_cold_segment_read_is_zero_copy_and_shares_charge_lifetime() {
+    use object_store::memory::InMemory;
 
     let oracle = crate::resources::OracleResources::for_test();
     let used = || {
@@ -387,34 +528,8 @@ async fn production_cold_segment_read_is_zero_copy_and_shares_charge_lifetime() 
         .await
         .expect("put segment object");
 
-    let session = bifrost_session(laned_vortex_runtime());
-    let reads: Arc<dyn VortexReadAt> = Arc::new(StaleMarkingReads {
-        inner: Arc::new(ObjectStoreReadAt::new_with_allocator(
-            Arc::clone(&store),
-            path.clone(),
-            session.handle(),
-            session.allocator(),
-        )),
-        ranges: Some(Arc::clone(&cache)),
-        cache_writes: true,
-        path_hash: *blake3::hash(path.as_ref().as_bytes()).as_bytes(),
-    });
-
-    let adapter = SegmentCacheSourceAdapter::new(
-        Arc::new(CachedSegments {
-            cache: Some(Arc::clone(&cache)),
-            immutable_file_cache: None,
-            tenant: None,
-            object: ObjectIdentity::from_path(path.as_ref(), None),
-            path: Arc::from(path.as_ref()),
-            cache_writes: true,
-        }),
-        Arc::new(SingleReadSegmentSource {
-            reads,
-            length: payload.len(),
-        }),
-    );
-
+    let adapter =
+        build_cold_segment_zero_copy_adapter(store, Arc::clone(&cache), &path, payload.len());
     let returned = adapter
         .request(SegmentId::from(0))
         .await
@@ -641,6 +756,28 @@ async fn s3_post_wrapper_layer1_cache_pins_charge_across_eviction_and_isolates_t
     assert_eq!(oracle_mem(), 0);
 }
 
+/// Spawns one single-flight follower task waiting on `key` in `cache` with an
+/// optional cancellation token, incrementing `builds` if it runs its fallback.
+fn spawn_s4_prepared_index_follower(
+    cache: Arc<ImmutableFileCache>,
+    key: PreparedIndexKey,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+    builds: Arc<std::sync::atomic::AtomicUsize>,
+) -> tokio::task::JoinHandle<Result<CacheOutcome<PreparedFileIndex>, CacheAdmissionError<()>>> {
+    tokio::spawn(async move {
+        cache
+            .get_or_insert_prepared_index_async(key, 256, cancel.as_ref(), || async move {
+                builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok::<_, ()>(PreparedFileIndex {
+                    row_count: 999,
+                    granule_rows: 8_192,
+                    columns: Vec::new(),
+                })
+            })
+            .await
+    })
+}
+
 /// S4 proof: cancelling a follower waiting at `get_or_insert_prepared_index_async`
 /// exits promptly with `CacheAdmissionError::Cancelled` without starting
 /// uncached work, while the held leader still delivers the cached result to
@@ -683,41 +820,15 @@ async fn s4_cancelled_follower_exits_while_leader_serves_sibling_follower() {
 
     // Spawn a follower that gets cancelled while the leader is still held.
     let cancel_token = tokio_util::sync::CancellationToken::new();
-    let cancelled_follower = {
-        let cache = Arc::clone(&file_cache);
-        let token = cancel_token.clone();
-        let builds = Arc::clone(&builds);
-        tokio::spawn(async move {
-            cache
-                .get_or_insert_prepared_index_async(key, 256, Some(&token), || async move {
-                    builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok::<_, ()>(PreparedFileIndex {
-                        row_count: 999,
-                        granule_rows: 8_192,
-                        columns: Vec::new(),
-                    })
-                })
-                .await
-        })
-    };
-
+    let cancelled_follower = spawn_s4_prepared_index_follower(
+        Arc::clone(&file_cache),
+        key,
+        Some(cancel_token.clone()),
+        Arc::clone(&builds),
+    );
     // Spawn an active sibling follower that must receive the leader's result.
-    let active_follower = {
-        let cache = Arc::clone(&file_cache);
-        let builds = Arc::clone(&builds);
-        tokio::spawn(async move {
-            cache
-                .get_or_insert_prepared_index_async(key, 256, None, || async move {
-                    builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok::<_, ()>(PreparedFileIndex {
-                        row_count: 999,
-                        granule_rows: 8_192,
-                        columns: Vec::new(),
-                    })
-                })
-                .await
-        })
-    };
+    let active_follower =
+        spawn_s4_prepared_index_follower(Arc::clone(&file_cache), key, None, Arc::clone(&builds));
 
     tokio::task::yield_now().await;
     cancel_token.cancel();
@@ -747,184 +858,197 @@ async fn s4_cancelled_follower_exits_while_leader_serves_sibling_follower() {
     );
 }
 
-/// S5 proof: `build_prepared_file_index_from_file` reads real per-granule
-/// zoned auxiliary statistics (including partial final granule, exact i128
-/// sums > i64::MAX, null/NaN counts, dict code bounds, and stable Iceberg
-/// `PARQUET:field_id` mapping).
-#[tokio::test]
-async fn s5_prepared_file_index_populates_real_granules_nan_sum_i128_and_dict_code_ranges() {
-    use arrow::array::{Float64Array, TimestampMicrosecondArray};
-    use arrow::datatypes::TimeUnit;
-    use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
-    use std::collections::HashMap;
-    use vortex::VortexSessionDefault as _;
-    use vortex::array::IntoArray as _;
-    use vortex::array::arrays::StructArray;
-    use vortex::array::dtype::FieldNames;
-    use vortex::array::validity::Validity;
-    use vortex::file::{OpenOptionsSessionExt as _, WriteOptionsSessionExt as _};
+/// Builds an Arrow [`Field`] tagged with an Iceberg `PARQUET:field_id`.
+fn s5_field_with_id(name: &str, dt: DataType, nullable: bool, id: i32) -> Field {
+    Field::new(name, dt, nullable).with_metadata(HashMap::from([(
+        PARQUET_FIELD_ID.to_owned(),
+        id.to_string(),
+    )]))
+}
 
-    use crate::tables::fields::PARQUET_FIELD_ID;
-    use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
-
-    /// Writes `batches` into a sealed two-layer Zstd-wrapped Vortex file
-    /// configured with explicit dictionary slice row and byte bounds.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `batches` is empty, `dict_max_rows` overflows `u32`, or
-    /// Arrow-to-Vortex encoding or sealing fails.
-    async fn write_sealed_two_layer_sliced(
-        batches: &[RecordBatch],
-        dict_max_rows: usize,
-        dict_max_bytes: usize,
-        object_identity: &str,
-        tenant: DataTenantId,
-    ) -> Bytes {
-        use vortex::arrow::ArrowSessionExt as _;
-        use vortex::compressor::BtrBlocksCompressorBuilder;
-        use vortex::file::WriteStrategyBuilder;
-        use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
-        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
-
-        let schema = batches[0].schema();
-        let storage = storage_schema(&schema);
-        let session =
-            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-        let strategy = WriteStrategyBuilder::from_session(&session)
-            .with_row_block_size(8_192)
-            .with_data_block_target_bytes(None)
-            .with_segment_row_multiple(8_192)
-            .with_flat_strategy(Arc::new(FlatLayoutStrategy::default().with_zstd_wrap(true)))
-            .with_dict_options(DictLayoutOptions {
-                constraints: DictLayoutConstraints {
-                    max_bytes: dict_max_bytes,
-                    max_len: u32::try_from(dict_max_rows).expect("fits u32"),
-                },
-                probe_len: 8_192,
-                strings_only: true,
-                max_ndv_ratio: Some(0.65),
-                max_rows: Some(dict_max_rows),
-                sort_values: true,
-            })
-            .with_btrblocks_builder(
-                BtrBlocksCompressorBuilder::from_session(&session)
-                    .with_compact()
-                    .exclude_zstd(),
-            )
-            .build();
-        let mut dtype_opt = None;
-        let mut vortex_batches = Vec::with_capacity(batches.len());
-        for b in batches {
-            let cols = b
-                .columns()
-                .iter()
-                .zip(storage.fields())
-                .map(|(col, field)| {
-                    if col.data_type() == field.data_type() {
-                        Ok(Arc::clone(col))
-                    } else {
-                        arrow::compute::cast(col, field.data_type())
-                    }
-                })
-                .collect::<Result<Vec<arrow::array::ArrayRef>, _>>()
-                .expect("cast batch");
-            let casted = RecordBatch::try_new(Arc::clone(&storage), cols).expect("casted");
-            let arr = session
-                .arrow()
-                .from_arrow_record_batch(casted, &storage)
-                .expect("arrow to vortex");
-            if dtype_opt.is_none() {
-                dtype_opt = Some(arr.dtype().clone());
+/// Casts `batch` columns to match `storage` and converts it into a Vortex array.
+///
+/// # Panics
+///
+/// Panics if casting, `RecordBatch` construction, or Arrow-to-Vortex conversion
+/// fails.
+fn cast_batch_to_vortex(
+    session: &VortexSession,
+    batch: &RecordBatch,
+    storage: &SchemaRef,
+) -> vortex::array::ArrayRef {
+    let cols = batch
+        .columns()
+        .iter()
+        .zip(storage.fields())
+        .map(|(col, field)| {
+            if col.data_type() == field.data_type() {
+                Ok(Arc::clone(col))
+            } else {
+                arrow::compute::cast(col, field.data_type())
             }
-            vortex_batches.push(arr);
-        }
-        let mut sink = Vec::new();
-        let mut writer = session
-            .write_options()
-            .include_nested_statistics()
-            .with_strategy(strategy)
-            .writer(&mut sink, dtype_opt.expect("dtype"));
-        for arr in vortex_batches {
-            writer.push(arr).await.expect("push batch");
-        }
-        let seal =
-            crate::vortex::VortexSeal::new(&schema, object_identity.to_owned(), tenant, None);
-        let _ = writer
-            .finish_with_metadata(seal.segments().expect("seal segments"))
-            .await
-            .expect("finish sealed");
-        Bytes::from(sink)
-    }
+        })
+        .collect::<Result<Vec<arrow::array::ArrayRef>, _>>()
+        .expect("cast batch");
+    let casted = RecordBatch::try_new(Arc::clone(storage), cols).expect("casted");
+    session
+        .arrow()
+        .from_arrow_record_batch(casted, storage)
+        .expect("arrow to vortex")
+}
 
-    let n = 10_000_usize; // 8,192 full granule + 1,808 partial final granule
-    let field_with_id = |name: &str, dt: DataType, nullable: bool, id: i32| {
-        Field::new(name, dt, nullable).with_metadata(HashMap::from([(
-            PARQUET_FIELD_ID.to_owned(),
-            id.to_string(),
-        )]))
-    };
-    let schema = Arc::new(Schema::new(vec![
-        field_with_id(
+/// Writes `batches` into a sealed two-layer Zstd-wrapped Vortex file configured
+/// with explicit dictionary slice row and byte bounds.
+///
+/// # Panics
+///
+/// Panics if `batches` is empty, `dict_max_rows` overflows `u32`, or
+/// Arrow-to-Vortex encoding or sealing fails.
+async fn write_sealed_two_layer_sliced(
+    batches: &[RecordBatch],
+    dict_max_rows: usize,
+    dict_max_bytes: usize,
+    object_identity: &str,
+    tenant: DataTenantId,
+) -> Bytes {
+    let schema = batches[0].schema();
+    let storage = storage_schema(&schema);
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let strategy = WriteStrategyBuilder::from_session(&session)
+        .with_row_block_size(8_192)
+        .with_data_block_target_bytes(None)
+        .with_segment_row_multiple(8_192)
+        .with_flat_strategy(Arc::new(FlatLayoutStrategy::default().with_zstd_wrap(true)))
+        .with_dict_options(DictLayoutOptions {
+            constraints: DictLayoutConstraints {
+                max_bytes: dict_max_bytes,
+                max_len: u32::try_from(dict_max_rows).expect("fits u32"),
+            },
+            probe_len: 8_192,
+            strings_only: true,
+            max_ndv_ratio: Some(0.65),
+            max_rows: Some(dict_max_rows),
+            sort_values: true,
+        })
+        .with_btrblocks_builder(
+            BtrBlocksCompressorBuilder::from_session(&session)
+                .with_compact()
+                .exclude_zstd(),
+        )
+        .build();
+    let vortex_batches: Vec<_> = batches
+        .iter()
+        .map(|b| cast_batch_to_vortex(&session, b, &storage))
+        .collect();
+    let dtype = vortex_batches[0].dtype().clone();
+    let mut sink = Vec::new();
+    let mut writer = session
+        .write_options()
+        .include_nested_statistics()
+        .with_strategy(strategy)
+        .writer(&mut sink, dtype);
+    for arr in vortex_batches {
+        writer.push(arr).await.expect("push batch");
+    }
+    let seal = crate::vortex::VortexSeal::new(&schema, object_identity.to_owned(), tenant, None);
+    let _ = writer
+        .finish_with_metadata(seal.segments().expect("seal segments"))
+        .await
+        .expect("finish sealed");
+    Bytes::from(sink)
+}
+
+/// Returns the 8-column Arrow schema with stable Iceberg field IDs used by
+/// the primary S5 prepared-file-index fixture.
+fn s5_primary_index_schema() -> SchemaRef {
+    use arrow::datatypes::TimeUnit;
+
+    Arc::new(Schema::new(vec![
+        s5_field_with_id(
             "wyrd_ingested_at",
             DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             false,
             101,
         ),
-        field_with_id("big_id", DataType::Int64, false, 202),
-        field_with_id("metric", DataType::Float64, true, 303),
-        field_with_id("category", DataType::Utf8, false, 404),
-        field_with_id("long_note", DataType::Utf8, true, 505),
-        field_with_id("exact_64", DataType::Utf8, true, 606),
-        field_with_id("all_null_note", DataType::Utf8, true, 707),
-        field_with_id("all_null_int", DataType::Int64, true, 808),
-    ]));
+        s5_field_with_id("big_id", DataType::Int64, false, 202),
+        s5_field_with_id("metric", DataType::Float64, true, 303),
+        s5_field_with_id("category", DataType::Utf8, false, 404),
+        s5_field_with_id("long_note", DataType::Utf8, true, 505),
+        s5_field_with_id("exact_64", DataType::Utf8, true, 606),
+        s5_field_with_id("all_null_note", DataType::Utf8, true, 707),
+        s5_field_with_id("all_null_int", DataType::Int64, true, 808),
+    ]))
+}
+
+/// Writes `batch` using two-layer compact [`BifrostVortexWriter`] options with
+/// `wyrd_ingested_at` as the time column and returns the raw sealed bytes.
+///
+/// # Panics
+///
+/// Panics if opening, writing, or finishing the writer fails.
+fn write_s5_primary_vortex(schema: &Schema, batch: &RecordBatch) -> Vec<u8> {
+    use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
+
+    let mut writer = BifrostVortexWriter::try_new_with_options(
+        Vec::new(),
+        schema,
+        "test-s5-prepared-index",
+        VortexWriterOptions {
+            time_column: Some("wyrd_ingested_at"),
+            two_layer_compact: true,
+            ..VortexWriterOptions::default()
+        },
+    )
+    .expect("open s5 writer");
+    writer.write(batch).expect("write s5 batch");
+    writer
+        .finish(*FIXTURE_TENANT, None)
+        .expect("finish s5 file")
+        .2
+}
+
+/// Builds the 8-column, `n`-row primary S5 fixture exercising `i128` sums,
+/// NaN/null counts, sorted dict code ranges, >64-byte truncated UTF-8 bounds,
+/// exact 64-byte UTF-8 bounds, and all-null columns.
+///
+/// # Panics
+///
+/// Panics if row counts overflow or writing the sealed Vortex file fails.
+fn build_s5_primary_index_fixture(n: usize) -> (SchemaRef, Vec<i64>, u32, u32, Vec<u8>) {
+    use arrow::array::{Float64Array, TimestampMicrosecondArray};
+
+    let schema = s5_primary_index_schema();
     let n_i64 = i64::try_from(n).expect("n fits i64");
     let ts: Vec<i64> = (0..n_i64).map(|i| 1_700_000_000_000_000 + i).collect();
     // Each row is ~2e15 so 8,192 rows sum to ~1.6e19 > i64::MAX (~9.2e18).
     let big_ids: Vec<i64> = (0..n_i64).map(|i| 2_000_000_000_000_000 + i).collect();
     let metrics: Vec<Option<f64>> = (0..n)
-        .map(|i| {
-            if i % 10 == 0 {
-                None
-            } else if i % 10 == 1 {
-                Some(f64::NAN)
-            } else {
-                Some(i as f64 * 0.5)
-            }
+        .map(|i| match i % 10 {
+            0 => None,
+            1 => Some(f64::NAN),
+            _ => Some(i as f64 * 0.5),
         })
         .collect();
     let categories: Vec<String> = (0..n).map(|i| format!("cat-{:02}", i % 16)).collect();
-    // >64-byte strings so `BoundedMinV2` / `BoundedMaxV2` truncate bounds while recording known nulls.
     let long_pad = "x".repeat(72);
     let long_notes: Vec<Option<String>> = (0..n)
-        .map(|i| {
-            if i % 25 == 0 {
-                None
-            } else {
-                Some(format!("note-{:04}-{long_pad}-tail-{:02}", i % 32, i % 7))
-            }
-        })
+        .map(|i| (i % 25 != 0).then(|| format!("note-{:04}-{long_pad}-tail-{:02}", i % 32, i % 7)))
         .collect();
     let expected_long_nulls =
         u32::try_from(long_notes.iter().filter(|v| v.is_none()).count()).expect("nulls fit u32");
-    // Exact 64-byte control strings: must stay exact (not truncated) with known nulls.
     let exact_pad = "e".repeat(55);
     let exact_64_vals: Vec<Option<String>> = (0..n)
         .map(|i| {
-            if i % 20 == 0 {
-                None
-            } else {
+            (i % 20 != 0).then(|| {
                 let s = format!("ex-{:06}{exact_pad}", i % 16);
                 debug_assert_eq!(s.len(), 64);
-                Some(s)
-            }
+                s
+            })
         })
         .collect();
     let expected_exact_nulls =
         u32::try_from(exact_64_vals.iter().filter(|v| v.is_none()).count()).expect("nulls fit u32");
-    let all_null_notes: Vec<Option<String>> = vec![None; n];
-    let all_null_ints: Vec<Option<i64>> = vec![None; n];
 
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -935,36 +1059,29 @@ async fn s5_prepared_file_index_populates_real_granules_nan_sum_i128_and_dict_co
             Arc::new(StringArray::from(categories)),
             Arc::new(StringArray::from(long_notes)),
             Arc::new(StringArray::from(exact_64_vals)),
-            Arc::new(StringArray::from(all_null_notes)),
-            Arc::new(Int64Array::from(all_null_ints)),
+            Arc::new(StringArray::from(vec![None::<String>; n])),
+            Arc::new(Int64Array::from(vec![None::<i64>; n])),
         ],
     )
     .expect("build s5 batch");
-
-    let mut writer = BifrostVortexWriter::try_new_with_options(
-        Vec::new(),
-        schema.as_ref(),
-        "test-s5-prepared-index",
-        VortexWriterOptions {
-            time_column: Some("wyrd_ingested_at"),
-            two_layer_compact: true,
-            ..VortexWriterOptions::default()
-        },
+    let raw_bytes = write_s5_primary_vortex(schema.as_ref(), &batch);
+    (
+        schema,
+        big_ids,
+        expected_long_nulls,
+        expected_exact_nulls,
+        raw_bytes,
     )
-    .expect("open s5 writer");
-    writer.write(&batch).expect("write s5 batch");
-    let (_, _, raw_bytes) = writer
-        .finish(*FIXTURE_TENANT, None)
-        .expect("finish s5 file");
+}
 
-    let session = oracle_vortex_session();
-    let file = session
-        .open_options()
-        .include_metadata()
-        .open_buffer(ByteBuffer::from(raw_bytes))
-        .expect("open s5 vortex file");
-
-    let index = build_prepared_file_index_from_file(&file, Some(schema.as_ref()), &session).await;
+/// Asserts primary S5 field IDs, `big_id` exact `i128` sums, `metric` null and
+/// NaN granule counts, and `category` dictionary code ranges.
+///
+/// # Panics
+///
+/// Panics if granule geometry, `i128` sums, NaN/null counts, or dictionary
+/// code bounds deviate from expected values.
+fn assert_s5_numeric_and_dict_granules(index: &PreparedFileIndex, big_ids: &[i64], n: usize) {
     assert_eq!(index.row_count, n as u64);
     assert_eq!(index.granule_rows, 8_192);
     assert_eq!(index.columns.len(), 8);
@@ -1005,7 +1122,22 @@ async fn s5_prepared_file_index_populates_real_granules_nan_sum_i128_and_dict_co
     assert_eq!(cat_col.granules.len(), 2);
     assert_eq!(cat_col.granules[0].dict_code_range, Some((0, 15)));
     assert_eq!(cat_col.granules[1].dict_code_range, Some((0, 15)));
+}
 
+/// Asserts truncated >64-byte UTF-8 bounds (`exact = false`), exact 64-byte
+/// UTF-8 control bounds (`exact = true`), and all-null UTF-8 / `Int64` file
+/// statistics on `index`.
+///
+/// # Panics
+///
+/// Panics if exactness flags, bounds presence, or null counts deviate from
+/// expected values.
+fn assert_s5_utf8_and_null_file_stats(
+    index: &PreparedFileIndex,
+    expected_long_nulls: u32,
+    expected_exact_nulls: u32,
+    n: usize,
+) {
     // R4 FIND-R12-07 truncated vs exact-at-limit UTF-8 bounds:
     // long_note (field 505) has >64-byte strings truncated by BoundedMinV2/BoundedMaxV2:
     // bounds remain usable (Some) and null_count is known, but exact MUST be false.
@@ -1058,21 +1190,28 @@ async fn s5_prepared_file_index_populates_real_granules_nan_sum_i128_and_dict_co
     );
     assert!(all_null_int_col.file_stats.sum_i128.is_none());
     assert!(!all_null_int_col.file_stats.sum_overflow);
+}
 
-    // R3 FIND-R12-07 Case 2: real flat-then-dictionary file with partial final
-    // granule and projected/reordered fields read through the real opener path.
+/// Builds the flat-then-dictionary sealed fixture for S5 Case 2 with
+/// `flat_len` unique flat rows followed by `dict_len` dictionary-coded rows.
+///
+/// # Panics
+///
+/// Panics if lengths overflow `i64` or batch construction fails.
+async fn build_s5_flat_then_dict_fixture(flat_len: usize, dict_len: usize) -> (SchemaRef, Bytes) {
+    use arrow::array::TimestampMicrosecondArray;
+    use arrow::datatypes::TimeUnit;
+
     let mixed_schema = Arc::new(Schema::new(vec![
-        field_with_id(
+        s5_field_with_id(
             "wyrd_ingested_at",
             DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             false,
             11,
         ),
-        field_with_id("label", DataType::Utf8, false, 22),
-        field_with_id("seq_id", DataType::Int64, false, 33),
+        s5_field_with_id("label", DataType::Utf8, false, 22),
+        s5_field_with_id("seq_id", DataType::Int64, false, 33),
     ]));
-    let flat_len = 8_192_usize;
-    let dict_len = 4_096_usize; // partial second granule
     let flat_i64 = i64::try_from(flat_len).expect("flat_len fits i64");
     let dict_i64 = i64::try_from(dict_len).expect("dict_len fits i64");
     let batch_flat = RecordBatch::try_new(
@@ -1126,56 +1265,28 @@ async fn s5_prepared_file_index_populates_real_granules_nan_sum_i128_and_dict_co
         *FIXTURE_TENANT,
     )
     .await;
+    (mixed_schema, mixed_bytes)
+}
 
-    let dir = tempfile::tempdir().expect("tempdir");
-    let log = Arc::new(ReadLog::default());
-    let warehouse = logged_warehouse(dir.path(), &log);
-    let mixed_path = Path::from("tenant/r3_flat_then_dict.vortex");
-    warehouse
-        .storage()
-        .objects()
-        .put(&mixed_path, mixed_bytes.clone().into())
-        .await
-        .expect("put mixed vortex");
-
-    // R4 FIND-R12-07 Case 2: Prime the real Oracle planning/footer path FIRST
-    // (`open_cached_vortex_file`, as called by `OracleTableProvider::cache_footers`)
-    // with zoned statistics segments still uncached in RangeCache, then open via
-    // the normal governed reader.
-    let meta_cache = warehouse.storage().metadata_cache().expect("meta cache");
-    let primed_entry = open_cached_vortex_file(
-        warehouse.storage().objects(),
-        meta_cache,
-        warehouse.storage().data_cache(),
-        warehouse.storage().metadata_resources(),
-        *FIXTURE_TENANT,
-        mixed_path.to_string(),
-        mixed_bytes.len() as u64,
-    )
-    .await
-    .expect("footer-first planner prime");
-    assert!(
-        primed_entry.prepared_index().is_none(),
-        "footer-first sizing entry starts without a prepared index"
-    );
-    // Ensure zoned statistics segments are uncached in RangeCache while keeping
-    // the sizing-only opened-file entry live in OpenedVortexFileCache.
-    warehouse
-        .storage()
-        .data_cache()
-        .expect("data cache")
-        .clear_for_test();
-
-    // Drive real opener with reordered/projected fields [seq_id(33), label(22)].
-    let proj_schema = Arc::new(Schema::new(vec![
-        mixed_schema.field(2).clone(),
-        mixed_schema.field(1).clone(),
-    ]));
+/// Builds a projection-pushed hot scan plan projecting reordered columns
+/// `[seq_id(33), label(22)]` from `mixed_path`.
+///
+/// # Panics
+///
+/// Panics if constructing the scan, wrapping with `ProjectionExec`, or running
+/// `ProjectionPushdown` fails.
+fn build_s5_projected_scan_plan(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    mixed_schema: &SchemaRef,
+    mixed_path: &Path,
+    mixed_len: usize,
+    total_rows: usize,
+) -> Arc<dyn ExecutionPlan> {
     let opts = crate::resources::OracleSessionShape::for_test().config_options();
     let source = vortex_source_with_options(
-        &HotObjects::Warehouse(Arc::clone(&warehouse)),
+        &HotObjects::Warehouse(Arc::clone(warehouse)),
         *FIXTURE_TENANT,
-        &mixed_schema,
+        mixed_schema,
         true,
         None,
     );
@@ -1183,14 +1294,14 @@ async fn s5_prepared_file_index_populates_real_granules_nan_sum_i128_and_dict_co
         source,
         vec![super::super::exec::HotFileSource {
             location: mixed_path.to_string(),
-            size_bytes: mixed_bytes.len(),
-            row_count: Some((flat_len + dict_len) as u64),
+            size_bytes: mixed_len,
+            row_count: Some(total_rows as u64),
             event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
                 crate::catalog::event_time::EventTimeBoundsDefect::Missing,
             ),
         }],
-        &HotObjects::Warehouse(Arc::clone(&warehouse)),
-        &mixed_schema,
+        &HotObjects::Warehouse(Arc::clone(warehouse)),
+        mixed_schema,
         None,
         &Arc::new(opts.clone()),
         None,
@@ -1216,18 +1327,77 @@ async fn s5_prepared_file_index_populates_real_granules_nan_sum_i128_and_dict_co
         )
         .expect("projection"),
     );
+    datafusion::physical_optimizer::projection_pushdown::ProjectionPushdown::new()
+        .optimize(projected_exec, &opts)
+        .expect("projection pushdown")
+}
+
+/// Primes the footer-first planner cache without zoned statistics cached in
+/// `RangeCache`, then executes a projected/reordered opener scan over
+/// `mixed_path`.
+///
+/// # Panics
+///
+/// Panics if footer priming, projection pushdown, scan execution, or output
+/// schema/row count verification fails.
+async fn run_s5_projected_opener_scan(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    mixed_schema: &SchemaRef,
+    mixed_path: &Path,
+    mixed_len: usize,
+    total_rows: usize,
+) {
+    let meta_cache = warehouse.storage().metadata_cache().expect("meta cache");
+    let primed_entry = open_cached_vortex_file(
+        warehouse.storage().objects(),
+        meta_cache,
+        warehouse.storage().data_cache(),
+        warehouse.storage().metadata_resources(),
+        *FIXTURE_TENANT,
+        mixed_path.to_string(),
+        mixed_len as u64,
+    )
+    .await
+    .expect("footer-first planner prime");
+    assert!(
+        primed_entry.prepared_index().is_none(),
+        "footer-first sizing entry starts without a prepared index"
+    );
+    warehouse
+        .storage()
+        .data_cache()
+        .expect("data cache")
+        .clear_for_test();
+
+    let proj_schema = Arc::new(Schema::new(vec![
+        mixed_schema.field(2).clone(),
+        mixed_schema.field(1).clone(),
+    ]));
     let projected_scan =
-        datafusion::physical_optimizer::projection_pushdown::ProjectionPushdown::new()
-            .optimize(projected_exec, &opts)
-            .expect("projection pushdown");
+        build_s5_projected_scan_plan(warehouse, mixed_schema, mixed_path, mixed_len, total_rows);
     let ctx = datafusion::prelude::SessionContext::new();
     let out_batches = datafusion::physical_plan::collect(projected_scan, ctx.task_ctx())
         .await
         .expect("execute projected opener scan");
     assert_eq!(out_batches[0].schema(), proj_schema);
-    let total_rows: usize = out_batches.iter().map(RecordBatch::num_rows).sum();
-    assert_eq!(total_rows, flat_len + dict_len);
+    let scanned_rows: usize = out_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(scanned_rows, total_rows);
+}
 
+/// Asserts that the flat-then-dictionary opener scan published a shared
+/// [`PreparedFileIndex`] across `ImmutableFileCache`, `OpenedVortexFileCache`,
+/// and `OpenedFileMetadataCache` with exact per-granule dict code ranges.
+///
+/// # Panics
+///
+/// Panics if cache publication, pointer sharing, Iceberg field IDs, or granule
+/// dict code ranges diverge.
+fn assert_s5_flat_then_dict_prepared_index(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    mixed_path: &Path,
+    mixed_len: u64,
+) {
+    let meta_cache = warehouse.storage().metadata_cache().expect("meta cache");
     let file_cache = warehouse
         .storage()
         .immutable_file_cache()
@@ -1240,28 +1410,18 @@ async fn s5_prepared_file_index_populates_real_granules_nan_sum_i128_and_dict_co
         .get_prepared_index(&mixed_key)
         .expect("real opener scan must populate PreparedFileIndex in ImmutableFileCache");
     let opened_entry = opened_vortex_file_cache()
-        .get(
-            meta_cache,
-            &mixed_path,
-            *FIXTURE_TENANT,
-            mixed_bytes.len() as u64,
-        )
+        .get(meta_cache, mixed_path, *FIXTURE_TENANT, mixed_len)
         .expect("real opener scan must populate OpenedVortexFileCache");
-    let opener_prepared = opened_entry
-        .prepared_index()
-        .expect("footer-primed CachedOpenedVortexFile must publish and expose PreparedFileIndex after governed scan");
+    let opener_prepared = opened_entry.prepared_index().expect(
+        "footer-primed CachedOpenedVortexFile must publish and expose PreparedFileIndex after governed scan",
+    );
     assert!(
         Arc::ptr_eq(&mixed_entry, opener_prepared),
         "opener PreparedFileIndex must point to the exact admitted cache entry"
     );
     // Second real consumer must observe the exact same published PreparedFileIndex.
     let second_consumer = opened_vortex_file_cache()
-        .get(
-            meta_cache,
-            &mixed_path,
-            *FIXTURE_TENANT,
-            mixed_bytes.len() as u64,
-        )
+        .get(meta_cache, mixed_path, *FIXTURE_TENANT, mixed_len)
         .expect("second consumer lookup");
     let second_prepared = second_consumer
         .prepared_index()
@@ -1272,9 +1432,10 @@ async fn s5_prepared_file_index_populates_real_granules_nan_sum_i128_and_dict_co
     );
     let exec_meta = OpenedFileMetadataCache {
         inner: Arc::clone(meta_cache),
+        store: None,
         tenant: *FIXTURE_TENANT,
     }
-    .get(&mixed_path)
+    .get(mixed_path)
     .expect("execution metadata cache adapter must surface CachedOpenedVortexFile");
     assert_eq!(
         exec_meta
@@ -1312,9 +1473,24 @@ async fn s5_prepared_file_index_populates_real_granules_nan_sum_i128_and_dict_co
         Some((0, 7)),
         "dictionary slice partial granule 8192..12288 must keep real code bounds (0, 7)"
     );
+}
 
-    // R3 FIND-R12-07 Case 3: legacy file without zone statistics preserves
-    // unavailable / inexact markers rather than fabricating exact zeros.
+/// Verifies S5 Case 3: a legacy Vortex file written without zoned statistics
+/// preserves unavailable / inexact granule markers rather than fabricating
+/// exact zeros.
+///
+/// # Panics
+///
+/// Panics if writing/opening the legacy file fails or granule metadata reports
+/// exact or populated counts.
+async fn verify_s5_legacy_file_without_zoned_stats() {
+    use vortex::VortexSessionDefault as _;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::StructArray;
+    use vortex::array::dtype::FieldNames;
+    use vortex::array::validity::Validity;
+    use vortex::file::OpenOptionsSessionExt as _;
+
     let vx_session = vortex::session::VortexSession::default();
     let legacy_arr = StructArray::try_new(
         FieldNames::from(["val"]),
@@ -1327,9 +1503,7 @@ async fn s5_prepared_file_index_populates_real_granules_nan_sum_i128_and_dict_co
     let mut legacy_bytes = Vec::new();
     vx_session
         .write_options()
-        .with_strategy(Arc::new(
-            vortex::layout::layouts::flat::writer::FlatLayoutStrategy::default(),
-        ))
+        .with_strategy(Arc::new(FlatLayoutStrategy::default()))
         .write(&mut legacy_bytes, legacy_arr.to_array_stream())
         .await
         .expect("write raw legacy vortex");
@@ -1351,19 +1525,27 @@ async fn s5_prepared_file_index_populates_real_granules_nan_sum_i128_and_dict_co
     assert_eq!(legacy_index.columns[0].granules[0].non_null, None);
     assert_eq!(legacy_index.columns[0].granules[0].null_count, None);
     assert_eq!(legacy_index.columns[0].granules[0].nan_count, None);
+}
 
-    // R4 FIND-R12-07 Case 4: real byte-cap rollover inside a parent granule with
-    // differing adjacent code extrema. Granule 0 (0..8192) rolls over mid-granule
-    // across two distinct dictionaries; granule 1 (8192..16384) is covered by one
-    // complete matching dictionary slice.
+/// Builds the two-granule byte-cap dictionary rollover fixture where granule 0
+/// rolls over across two dictionaries mid-granule and granule 1 aligns to one
+/// complete dictionary slice.
+///
+/// # Panics
+///
+/// Panics if batch construction or sealed writing fails.
+async fn build_s5_rollover_fixture() -> (SchemaRef, Bytes) {
+    use arrow::array::TimestampMicrosecondArray;
+    use arrow::datatypes::TimeUnit;
+
     let rollover_schema = Arc::new(Schema::new(vec![
-        field_with_id(
+        s5_field_with_id(
             "wyrd_ingested_at",
             DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             false,
             71,
         ),
-        field_with_id("bucket", DataType::Utf8, false, 72),
+        s5_field_with_id("bucket", DataType::Utf8, false, 72),
     ]));
     let g0_first_half: Vec<String> = (0..4_096)
         .map(|i| format!("rollover-slice0-{:02}-{}", i % 16, "a".repeat(60)))
@@ -1402,12 +1584,26 @@ async fn s5_prepared_file_index_populates_real_granules_nan_sum_i128_and_dict_co
         *FIXTURE_TENANT,
     )
     .await;
+    (rollover_schema, rollover_bytes)
+}
+
+/// Verifies S5 Case 4: a mid-granule byte-cap dictionary rollover leaves the
+/// straddling parent granule's `dict_code_range` as `None` while preserving
+/// exact code bounds for the aligned subsequent granule.
+///
+/// # Panics
+///
+/// Panics if the writer produces fewer than 3 dictionary slices or granule
+/// dictionary code bounds deviate from contract.
+async fn verify_s5_byte_cap_rollover_case(session: &VortexSession) {
+    use vortex::file::OpenOptionsSessionExt as _;
+
+    let (rollover_schema, rollover_bytes) = build_s5_rollover_fixture().await;
     let rollover_file = session
         .open_options()
         .include_metadata()
         .open_buffer(ByteBuffer::from(rollover_bytes))
         .expect("open rollover file");
-    // Verify the writer actually produced >=2 Dict slices inside parent granule 0.
     let dict_slice_count = rollover_file
         .footer()
         .layout()
@@ -1424,7 +1620,7 @@ async fn s5_prepared_file_index_populates_real_granules_nan_sum_i128_and_dict_co
     let rollover_index = build_prepared_file_index_from_file(
         &rollover_file,
         Some(rollover_schema.as_ref()),
-        &session,
+        session,
     )
     .await;
     let bucket_col = rollover_index
@@ -1443,5 +1639,151 @@ async fn s5_prepared_file_index_populates_real_granules_nan_sum_i128_and_dict_co
         bucket_col.granules[1].dict_code_range,
         Some((0, 5)),
         "parent granule covered by one complete matching dictionary slice must retain exact code range (0, 5)"
+    );
+}
+
+/// S5 proof: `build_prepared_file_index_from_file` reads real per-granule
+/// zoned auxiliary statistics (including partial final granule, exact i128
+/// sums > i64::MAX, null/NaN counts, dict code bounds, and stable Iceberg
+/// `PARQUET:field_id` mapping).
+#[tokio::test]
+async fn s5_prepared_file_index_populates_real_granules_nan_sum_i128_and_dict_code_ranges() {
+    use vortex::file::OpenOptionsSessionExt as _;
+
+    const N: usize = 10_000; // 8,192 full granule + 1,808 partial final granule
+    let (schema, big_ids, expected_long_nulls, expected_exact_nulls, raw_bytes) =
+        build_s5_primary_index_fixture(N);
+
+    let session = oracle_vortex_session();
+    let file = session
+        .open_options()
+        .include_metadata()
+        .open_buffer(ByteBuffer::from(raw_bytes))
+        .expect("open s5 vortex file");
+
+    let index = build_prepared_file_index_from_file(&file, Some(schema.as_ref()), &session).await;
+    assert_s5_numeric_and_dict_granules(&index, &big_ids, N);
+    assert_s5_utf8_and_null_file_stats(&index, expected_long_nulls, expected_exact_nulls, N);
+
+    // R3/R4 FIND-R12-07 Case 2: real flat-then-dictionary file with partial final
+    // granule and projected/reordered fields read through the real opener path.
+    let flat_len = 8_192_usize;
+    let dict_len = 4_096_usize;
+    let (mixed_schema, mixed_bytes) = build_s5_flat_then_dict_fixture(flat_len, dict_len).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = Arc::new(ReadLog::default());
+    let warehouse = logged_warehouse(dir.path(), &log);
+    let mixed_path = Path::from("tenant/r3_flat_then_dict.vortex");
+    warehouse
+        .storage()
+        .objects()
+        .put(&mixed_path, mixed_bytes.clone().into())
+        .await
+        .expect("put mixed vortex");
+    run_s5_projected_opener_scan(
+        &warehouse,
+        &mixed_schema,
+        &mixed_path,
+        mixed_bytes.len(),
+        flat_len + dict_len,
+    )
+    .await;
+    assert_s5_flat_then_dict_prepared_index(&warehouse, &mixed_path, mixed_bytes.len() as u64);
+
+    // R3 FIND-R12-07 Case 3: legacy file without zone statistics.
+    verify_s5_legacy_file_without_zoned_stats().await;
+
+    // R4 FIND-R12-07 Case 4: mid-granule byte-cap dictionary rollover.
+    verify_s5_byte_cap_rollover_case(&session).await;
+}
+
+/// Verifies `extract_i128_from_scalar` dispatches strictly by [`vortex::dtype::PType`]
+/// across all primitive types without panicking on exact-type assertions, and
+/// proves end-to-end [`build_prepared_file_index_from_file`] handles unsigned
+/// sums exceeding `i64::MAX` (and `u64::MAX`) accurately.
+///
+/// # Panics
+///
+/// Panics if any primitive scalar panics or returns an incorrect `i128` sum.
+#[tokio::test]
+async fn prepared_index_ptype_dispatch_and_unsigned_sum_exceeding_i64_max() {
+    use arrow::array::UInt64Array;
+    use vortex::array::dtype::{DType, Nullability, PType};
+    use vortex::array::scalar::Scalar;
+    use vortex::file::OpenOptionsSessionExt as _;
+
+    // 1. Direct `PType` dispatch across every primitive type (no panic on non-i64).
+    let above_i64_max: u64 = (i64::MAX as u64) + 1_000;
+    assert_eq!(extract_i128_from_scalar(&Scalar::from(-7_i8)), Some(-7));
+    assert_eq!(
+        extract_i128_from_scalar(&Scalar::from(-300_i16)),
+        Some(-300)
+    );
+    assert_eq!(
+        extract_i128_from_scalar(&Scalar::from(-70_000_i32)),
+        Some(-70_000)
+    );
+    assert_eq!(
+        extract_i128_from_scalar(&Scalar::from(i64::MIN)),
+        Some(i128::from(i64::MIN))
+    );
+    assert_eq!(extract_i128_from_scalar(&Scalar::from(200_u8)), Some(200));
+    assert_eq!(
+        extract_i128_from_scalar(&Scalar::from(50_000_u16)),
+        Some(50_000)
+    );
+    assert_eq!(
+        extract_i128_from_scalar(&Scalar::from(3_000_000_000_u32)),
+        Some(3_000_000_000)
+    );
+    assert_eq!(
+        extract_i128_from_scalar(&Scalar::from(above_i64_max)),
+        Some(i128::from(above_i64_max))
+    );
+    assert_eq!(
+        extract_i128_from_scalar(&Scalar::from(u64::MAX)),
+        Some(i128::from(u64::MAX))
+    );
+    assert_eq!(extract_i128_from_scalar(&Scalar::from(1.5_f32)), None);
+    assert_eq!(extract_i128_from_scalar(&Scalar::from(2.5_f64)), None);
+    assert_eq!(
+        extract_i128_from_scalar(&Scalar::null(DType::Primitive(
+            PType::U64,
+            Nullability::Nullable
+        ))),
+        None
+    );
+
+    // 2. End-to-end persisted Vortex file with `UInt64` sums exceeding `i64::MAX`
+    //    and exceeding `u64::MAX`.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("u_over_i64", DataType::UInt64, false),
+        Field::new("u_over_u64", DataType::UInt64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(UInt64Array::from(vec![i64::MAX as u64, 1_000_u64, 42_u64])),
+            Arc::new(UInt64Array::from(vec![u64::MAX, 10_u64, 5_u64])),
+        ],
+    )
+    .expect("unsigned sum batch");
+    let raw = write_sealed(&batch, &[], *FIXTURE_TENANT);
+    let session = oracle_vortex_session();
+    let file = session
+        .open_options()
+        .open_buffer(ByteBuffer::from(raw))
+        .expect("open unsigned sum vortex file");
+    let index = build_prepared_file_index_from_file(&file, Some(schema.as_ref()), &session).await;
+    assert_eq!(index.columns.len(), 2);
+    assert_eq!(
+        index.columns[0].file_stats.sum_i128,
+        Some(i128::from(i64::MAX) + 1_042),
+        "u64 sum exceeding i64::MAX must extract exact i128 without panicking"
+    );
+    assert_eq!(
+        index.columns[1].file_stats.sum_i128,
+        Some(i128::from(u64::MAX) + 15),
+        "u64 sum exceeding u64::MAX must extract exact i128 via sum_i128"
     );
 }

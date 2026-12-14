@@ -841,7 +841,6 @@ impl<K: GroupKey> SealedSpillRun<K> {
         let file = CpuLanes::off_lane(|| File::open(path)).map_err(spill_io_err)?;
         let mut reader = BufReader::with_capacity(SPILL_IO_BUF_BYTES, file);
         let mut acc_buf: Vec<AccSlot> = Vec::with_capacity(aggs.len());
-        let worker_idx = self.worker_idx;
         let mut cur_pos = 0u64;
 
         while idx != NO_FRAME {
@@ -850,240 +849,330 @@ impl<K: GroupKey> SealedSpillRun<K> {
             })?;
             idx = next;
             check_cancel(cancel)?;
-            let target_i64 = i64::try_from(offset)
-                .map_err(|_| DataFusionError::Execution("spill offset exceeded i64".to_owned()))?;
-            let cur_i64 = i64::try_from(cur_pos)
-                .map_err(|_| DataFusionError::Execution("spill cursor exceeded i64".to_owned()))?;
-            let delta = target_i64.checked_sub(cur_i64).ok_or_else(|| {
-                DataFusionError::Execution("spill seek delta overflowed".to_owned())
-            })?;
-            if delta != 0 {
-                CpuLanes::off_lane(|| reader.seek_relative(delta)).map_err(spill_io_err)?;
-            }
-            let mut header = [0u8; 7];
-            CpuLanes::off_lane(|| reader.read_exact(&mut header)).map_err(spill_io_err)?;
-            let tag = header[0];
-            let frame_part = u16::from_le_bytes([header[1], header[2]]) as usize;
-            let payload_len = u32::from_le_bytes([header[3], header[4], header[5], header[6]]);
-            if frame_part != partition {
-                return Err(DataFusionError::Execution(
-                    "spill frame partition mismatch at indexed offset".to_owned(),
-                ));
-            }
-            let payload_usize = payload_len as usize;
-            cur_pos = offset
-                .saturating_add(7)
-                .saturating_add(u64::from(payload_len));
+            let (tag, payload_usize) =
+                seek_and_read_frame_header(&mut reader, &mut cur_pos, offset, partition)?;
 
-            match tag {
-                TAG_FLUSHED => {
-                    if payload_usize < 8 {
-                        return Err(DataFusionError::Execution(
-                            "spill flushed frame payload truncated".to_owned(),
-                        ));
-                    }
-                    let num_aggs = CpuLanes::off_lane(|| read_u32(&mut reader))
-                        .map_err(spill_io_err)? as usize;
-                    let len = CpuLanes::off_lane(|| read_u32(&mut reader)).map_err(spill_io_err)?
-                        as usize;
-                    let rec_bytes = num_aggs
-                        .checked_mul(16)
-                        .and_then(|a| a.checked_add(key_w))
-                        .ok_or_else(|| {
-                            DataFusionError::Execution(
-                                "spill flushed record width overflow".to_owned(),
-                            )
-                        })?;
-                    let expected = len
-                        .checked_mul(rec_bytes)
-                        .and_then(|b| b.checked_add(8))
-                        .ok_or_else(|| {
-                            DataFusionError::Execution("spill flushed payload overflow".to_owned())
-                        })?;
-                    if expected != payload_usize {
-                        return Err(DataFusionError::Execution(
-                            "spill flushed frame length mismatch".to_owned(),
-                        ));
-                    }
-                    acc_buf.resize(num_aggs, AccSlot { lo: 0, hi: 0 });
-                    for _ in 0..len {
-                        let k = CpuLanes::off_lane(|| K::read_spill_bytes(&mut reader))
-                            .map_err(spill_io_err)?
-                            .tag_arena_id(worker_idx);
-                        for (ai, slot) in acc_buf.iter_mut().enumerate() {
-                            let lo = CpuLanes::off_lane(|| read_u64(&mut reader))
-                                .map_err(spill_io_err)?;
-                            let hi = CpuLanes::off_lane(|| read_u64(&mut reader))
-                                .map_err(spill_io_err)?;
-                            *slot = AccSlot { lo, hi };
-                            if let Some(kind) = aggs.get(ai) {
-                                slot.tag_arena_id(kind, worker_idx);
-                            }
-                        }
-                        if !on_item(SpillPartitionItem::Flushed(k, &acc_buf))? {
-                            return Ok(());
-                        }
-                    }
-                }
+            let keep_going = match tag {
+                TAG_FLUSHED => self.stream_flushed_frame(
+                    &mut reader,
+                    payload_usize,
+                    key_w,
+                    aggs,
+                    &mut acc_buf,
+                    &mut on_item,
+                )?,
                 TAG_SCATTER_RLE => {
-                    if payload_usize < 4 {
-                        return Err(DataFusionError::Execution(
-                            "spill RLE frame payload truncated".to_owned(),
-                        ));
-                    }
-                    let len = CpuLanes::off_lane(|| read_u32(&mut reader)).map_err(spill_io_err)?
-                        as usize;
-                    let expected = len
-                        .checked_mul(key_w.saturating_add(2))
-                        .and_then(|b| b.checked_add(4))
-                        .ok_or_else(|| {
-                            DataFusionError::Execution("spill RLE payload overflow".to_owned())
-                        })?;
-                    if expected != payload_usize {
-                        return Err(DataFusionError::Execution(
-                            "spill RLE frame length mismatch".to_owned(),
-                        ));
-                    }
-                    for _ in 0..len {
-                        let k = CpuLanes::off_lane(|| K::read_spill_bytes(&mut reader))
-                            .map_err(spill_io_err)?
-                            .tag_arena_id(worker_idx);
-                        let rl =
-                            CpuLanes::off_lane(|| read_u16(&mut reader)).map_err(spill_io_err)?;
-                        if !on_item(SpillPartitionItem::KeyCount(k, u64::from(rl)))? {
-                            return Ok(());
-                        }
-                    }
+                    self.stream_scatter_rle_frame(&mut reader, payload_usize, key_w, &mut on_item)?
                 }
                 TAG_SCATTER_KEYS => {
-                    if payload_usize < 4 {
-                        return Err(DataFusionError::Execution(
-                            "spill key frame payload truncated".to_owned(),
-                        ));
-                    }
-                    let len = CpuLanes::off_lane(|| read_u32(&mut reader)).map_err(spill_io_err)?
-                        as usize;
-                    let expected = len
-                        .checked_mul(key_w)
-                        .and_then(|b| b.checked_add(4))
-                        .ok_or_else(|| {
-                            DataFusionError::Execution("spill key payload overflow".to_owned())
-                        })?;
-                    if expected != payload_usize {
-                        return Err(DataFusionError::Execution(
-                            "spill key frame length mismatch".to_owned(),
-                        ));
-                    }
-                    for _ in 0..len {
-                        let k = CpuLanes::off_lane(|| K::read_spill_bytes(&mut reader))
-                            .map_err(spill_io_err)?
-                            .tag_arena_id(worker_idx);
-                        if !on_item(SpillPartitionItem::KeyCount(k, 1))? {
-                            return Ok(());
-                        }
-                    }
+                    self.stream_scatter_keys_frame(&mut reader, payload_usize, key_w, &mut on_item)?
                 }
-                TAG_SCATTER_COLS => {
-                    if payload_usize < 8 {
-                        return Err(DataFusionError::Execution(
-                            "spill scatter_cols frame payload truncated".to_owned(),
-                        ));
-                    }
-                    let len = CpuLanes::off_lane(|| read_u32(&mut reader)).map_err(spill_io_err)?
-                        as usize;
-                    let ncols = CpuLanes::off_lane(|| read_u32(&mut reader))
-                        .map_err(spill_io_err)? as usize;
-                    if ncols == 0 {
-                        return Err(DataFusionError::Execution(
-                            "spill scatter_cols frame has zero columns".to_owned(),
-                        ));
-                    }
-                    let mut remaining = payload_usize - 8;
-                    let key_wire = len.checked_mul(key_w).ok_or_else(|| {
-                        DataFusionError::Execution(
-                            "spill scatter_cols key width overflow".to_owned(),
-                        )
-                    })?;
-                    if key_wire > remaining {
-                        return Err(DataFusionError::Execution(
-                            "spill scatter_cols key count exceeds frame payload".to_owned(),
-                        ));
-                    }
-                    remaining -= key_wire;
-                    if ncols.checked_mul(5).is_none_or(|min_c| min_c > remaining) {
-                        return Err(DataFusionError::Execution(
-                            "spill scatter_cols column count exceeds frame payload".to_owned(),
-                        ));
-                    }
-                    let keys_heap = len.checked_mul(size_of::<K>()).ok_or_else(|| {
-                        DataFusionError::Execution(
-                            "spill scatter_cols keys heap overflow".to_owned(),
-                        )
-                    })?;
-                    let cols_heap =
-                        ncols
-                            .checked_mul(size_of::<TypedScatterCol>())
-                            .ok_or_else(|| {
-                                DataFusionError::Execution(
-                                    "spill scatter_cols cols heap overflow".to_owned(),
-                                )
-                            })?;
-                    let mut frame_res = refill_res.map(TrackedReservation::new_empty);
-                    if let Some(res) = frame_res.as_mut() {
-                        res.try_grow(keys_heap.saturating_add(cols_heap))?;
-                    }
-                    let mut keys = Vec::with_capacity(len);
-                    for _ in 0..len {
-                        keys.push(
-                            CpuLanes::off_lane(|| K::read_spill_bytes(&mut reader))
-                                .map_err(spill_io_err)?,
-                        );
-                    }
-                    let mut cols = Vec::with_capacity(ncols);
-                    for _ in 0..ncols {
-                        let col = CpuLanes::off_lane(|| {
-                            TypedScatterCol::read_spill(&mut reader, &mut remaining, &mut |bytes| {
-                                if let Some(res) = frame_res.as_mut() {
-                                    res.try_grow(bytes)?;
-                                }
-                                Ok(())
-                            })
-                        })?;
-                        if col.len() != len {
-                            return Err(DataFusionError::Execution(
-                                "spill scatter_cols column length does not match key count"
-                                    .to_owned(),
-                            ));
-                        }
-                        cols.push(col);
-                    }
-                    if remaining != 0 {
-                        return Err(DataFusionError::Execution(
-                            "spill scatter_cols frame has unconsumed trailing bytes".to_owned(),
-                        ));
-                    }
-                    let mut block = PartitionScatter {
-                        keys,
-                        run_lens: Vec::new(),
-                        cols,
-                        depot: None,
-                    };
-                    block.tag_arena_id(worker_idx);
-                    let keep_going = on_item(SpillPartitionItem::ScatterBlock(block))?;
-                    drop(frame_res);
-                    if !keep_going {
-                        return Ok(());
-                    }
-                }
+                TAG_SCATTER_COLS => self.stream_scatter_cols_frame(
+                    &mut reader,
+                    payload_usize,
+                    key_w,
+                    refill_res,
+                    &mut on_item,
+                )?,
                 _ => {
                     return Err(DataFusionError::Execution(
                         "invalid spill frame tag".to_owned(),
                     ));
                 }
+            };
+            if !keep_going {
+                return Ok(());
             }
         }
         Ok(())
     }
+
+    /// Decodes one `TAG_FLUSHED` frame from `reader`, tagging arena-backed keys
+    /// and accumulators with [`Self::worker_idx`], and streams each entry to
+    /// `on_item`. Returns `Ok(false)` when `on_item` requests early stop.
+    ///
+    /// # Errors
+    ///
+    /// Propagates framing validation, spill I/O, or callback errors.
+    fn stream_flushed_frame(
+        &self,
+        reader: &mut BufReader<File>,
+        payload_usize: usize,
+        key_w: usize,
+        aggs: &[AggKind],
+        acc_buf: &mut Vec<AccSlot>,
+        on_item: &mut impl FnMut(SpillPartitionItem<'_, K>) -> DataFusionResult<bool>,
+    ) -> DataFusionResult<bool> {
+        if payload_usize < 8 {
+            return Err(DataFusionError::Execution(
+                "spill flushed frame payload truncated".to_owned(),
+            ));
+        }
+        let num_aggs = CpuLanes::off_lane(|| read_u32(reader)).map_err(spill_io_err)? as usize;
+        let len = CpuLanes::off_lane(|| read_u32(reader)).map_err(spill_io_err)? as usize;
+        let rec_bytes = num_aggs
+            .checked_mul(16)
+            .and_then(|a| a.checked_add(key_w))
+            .ok_or_else(|| {
+                DataFusionError::Execution("spill flushed record width overflow".to_owned())
+            })?;
+        let expected = len
+            .checked_mul(rec_bytes)
+            .and_then(|b| b.checked_add(8))
+            .ok_or_else(|| {
+                DataFusionError::Execution("spill flushed payload overflow".to_owned())
+            })?;
+        if expected != payload_usize {
+            return Err(DataFusionError::Execution(
+                "spill flushed frame length mismatch".to_owned(),
+            ));
+        }
+        acc_buf.resize(num_aggs, AccSlot { lo: 0, hi: 0 });
+        for _ in 0..len {
+            let k = CpuLanes::off_lane(|| K::read_spill_bytes(reader))
+                .map_err(spill_io_err)?
+                .tag_arena_id(self.worker_idx);
+            for (ai, slot) in acc_buf.iter_mut().enumerate() {
+                let lo = CpuLanes::off_lane(|| read_u64(reader)).map_err(spill_io_err)?;
+                let hi = CpuLanes::off_lane(|| read_u64(reader)).map_err(spill_io_err)?;
+                *slot = AccSlot { lo, hi };
+                if let Some(kind) = aggs.get(ai) {
+                    slot.tag_arena_id(kind, self.worker_idx);
+                }
+            }
+            if !on_item(SpillPartitionItem::Flushed(k, acc_buf))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Decodes one `TAG_SCATTER_RLE` frame from `reader` and streams each
+    /// `(key, run_len)` entry to `on_item`. Returns `Ok(false)` on early stop.
+    ///
+    /// # Errors
+    ///
+    /// Propagates framing validation, spill I/O, or callback errors.
+    fn stream_scatter_rle_frame(
+        &self,
+        reader: &mut BufReader<File>,
+        payload_usize: usize,
+        key_w: usize,
+        on_item: &mut impl FnMut(SpillPartitionItem<'_, K>) -> DataFusionResult<bool>,
+    ) -> DataFusionResult<bool> {
+        if payload_usize < 4 {
+            return Err(DataFusionError::Execution(
+                "spill RLE frame payload truncated".to_owned(),
+            ));
+        }
+        let len = CpuLanes::off_lane(|| read_u32(reader)).map_err(spill_io_err)? as usize;
+        let expected = len
+            .checked_mul(key_w.saturating_add(2))
+            .and_then(|b| b.checked_add(4))
+            .ok_or_else(|| DataFusionError::Execution("spill RLE payload overflow".to_owned()))?;
+        if expected != payload_usize {
+            return Err(DataFusionError::Execution(
+                "spill RLE frame length mismatch".to_owned(),
+            ));
+        }
+        for _ in 0..len {
+            let k = CpuLanes::off_lane(|| K::read_spill_bytes(reader))
+                .map_err(spill_io_err)?
+                .tag_arena_id(self.worker_idx);
+            let rl = CpuLanes::off_lane(|| read_u16(reader)).map_err(spill_io_err)?;
+            if !on_item(SpillPartitionItem::KeyCount(k, u64::from(rl)))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Decodes one `TAG_SCATTER_KEYS` frame from `reader` and streams each
+    /// unit-count key to `on_item`. Returns `Ok(false)` on early stop.
+    ///
+    /// # Errors
+    ///
+    /// Propagates framing validation, spill I/O, or callback errors.
+    fn stream_scatter_keys_frame(
+        &self,
+        reader: &mut BufReader<File>,
+        payload_usize: usize,
+        key_w: usize,
+        on_item: &mut impl FnMut(SpillPartitionItem<'_, K>) -> DataFusionResult<bool>,
+    ) -> DataFusionResult<bool> {
+        if payload_usize < 4 {
+            return Err(DataFusionError::Execution(
+                "spill key frame payload truncated".to_owned(),
+            ));
+        }
+        let len = CpuLanes::off_lane(|| read_u32(reader)).map_err(spill_io_err)? as usize;
+        let expected = len
+            .checked_mul(key_w)
+            .and_then(|b| b.checked_add(4))
+            .ok_or_else(|| DataFusionError::Execution("spill key payload overflow".to_owned()))?;
+        if expected != payload_usize {
+            return Err(DataFusionError::Execution(
+                "spill key frame length mismatch".to_owned(),
+            ));
+        }
+        for _ in 0..len {
+            let k = CpuLanes::off_lane(|| K::read_spill_bytes(reader))
+                .map_err(spill_io_err)?
+                .tag_arena_id(self.worker_idx);
+            if !on_item(SpillPartitionItem::KeyCount(k, 1))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Decodes one `TAG_SCATTER_COLS` frame under `refill_res`, delivers the
+    /// tagged [`PartitionScatter`] block to `on_item`, and releases the frame
+    /// reservation immediately afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Propagates framing validation, memory-admission refusal, spill I/O, or
+    /// callback errors.
+    fn stream_scatter_cols_frame(
+        &self,
+        reader: &mut BufReader<File>,
+        payload_usize: usize,
+        key_w: usize,
+        refill_res: Option<&TrackedReservation>,
+        on_item: &mut impl FnMut(SpillPartitionItem<'_, K>) -> DataFusionResult<bool>,
+    ) -> DataFusionResult<bool> {
+        let (len, ncols, mut remaining, initial_heap) =
+            read_scatter_cols_header::<K>(reader, payload_usize, key_w)?;
+        let mut frame_res = refill_res.map(TrackedReservation::new_empty);
+        if let Some(res) = frame_res.as_mut() {
+            res.try_grow(initial_heap)?;
+        }
+        let mut keys = Vec::with_capacity(len);
+        for _ in 0..len {
+            keys.push(CpuLanes::off_lane(|| K::read_spill_bytes(reader)).map_err(spill_io_err)?);
+        }
+        let mut cols = Vec::with_capacity(ncols);
+        for _ in 0..ncols {
+            let col = CpuLanes::off_lane(|| {
+                TypedScatterCol::read_spill(reader, &mut remaining, &mut |bytes| {
+                    if let Some(res) = frame_res.as_mut() {
+                        res.try_grow(bytes)?;
+                    }
+                    Ok(())
+                })
+            })?;
+            if col.len() != len {
+                return Err(DataFusionError::Execution(
+                    "spill scatter_cols column length does not match key count".to_owned(),
+                ));
+            }
+            cols.push(col);
+        }
+        if remaining != 0 {
+            return Err(DataFusionError::Execution(
+                "spill scatter_cols frame has unconsumed trailing bytes".to_owned(),
+            ));
+        }
+        let mut block = PartitionScatter {
+            keys,
+            run_lens: Vec::new(),
+            cols,
+            depot: None,
+        };
+        block.tag_arena_id(self.worker_idx);
+        let keep_going = on_item(SpillPartitionItem::ScatterBlock(block))?;
+        drop(frame_res);
+        Ok(keep_going)
+    }
+}
+
+/// Seeks `reader` from `*cur_pos` to `offset`, reads and validates the 7-byte
+/// frame header against `expected_partition`, advances `*cur_pos` past the
+/// frame payload, and returns `(tag, payload_usize)`.
+///
+/// # Errors
+///
+/// Propagates offset overflow, seek/read I/O errors, or partition mismatch.
+fn seek_and_read_frame_header(
+    reader: &mut BufReader<File>,
+    cur_pos: &mut u64,
+    offset: u64,
+    expected_partition: usize,
+) -> DataFusionResult<(u8, usize)> {
+    let target_i64 = i64::try_from(offset)
+        .map_err(|_| DataFusionError::Execution("spill offset exceeded i64".to_owned()))?;
+    let cur_i64 = i64::try_from(*cur_pos)
+        .map_err(|_| DataFusionError::Execution("spill cursor exceeded i64".to_owned()))?;
+    let delta = target_i64
+        .checked_sub(cur_i64)
+        .ok_or_else(|| DataFusionError::Execution("spill seek delta overflowed".to_owned()))?;
+    if delta != 0 {
+        CpuLanes::off_lane(|| reader.seek_relative(delta)).map_err(spill_io_err)?;
+    }
+    let mut header = [0u8; 7];
+    CpuLanes::off_lane(|| reader.read_exact(&mut header)).map_err(spill_io_err)?;
+    let tag = header[0];
+    let frame_part = u16::from_le_bytes([header[1], header[2]]) as usize;
+    let payload_len = u32::from_le_bytes([header[3], header[4], header[5], header[6]]);
+    if frame_part != expected_partition {
+        return Err(DataFusionError::Execution(
+            "spill frame partition mismatch at indexed offset".to_owned(),
+        ));
+    }
+    *cur_pos = offset
+        .saturating_add(7)
+        .saturating_add(u64::from(payload_len));
+    Ok((tag, payload_len as usize))
+}
+
+/// Reads and validates the `(len, ncols)` header of a `TAG_SCATTER_COLS` frame,
+/// returning `(len, ncols, remaining_col_bytes, initial_heap_bytes)`.
+///
+/// # Errors
+///
+/// Propagates framing truncation, count/width overflow, or spill I/O errors.
+fn read_scatter_cols_header<K>(
+    reader: &mut BufReader<File>,
+    payload_usize: usize,
+    key_w: usize,
+) -> DataFusionResult<(usize, usize, usize, usize)> {
+    if payload_usize < 8 {
+        return Err(DataFusionError::Execution(
+            "spill scatter_cols frame payload truncated".to_owned(),
+        ));
+    }
+    let len = CpuLanes::off_lane(|| read_u32(reader)).map_err(spill_io_err)? as usize;
+    let ncols = CpuLanes::off_lane(|| read_u32(reader)).map_err(spill_io_err)? as usize;
+    if ncols == 0 {
+        return Err(DataFusionError::Execution(
+            "spill scatter_cols frame has zero columns".to_owned(),
+        ));
+    }
+    let mut remaining = payload_usize - 8;
+    let key_wire = len.checked_mul(key_w).ok_or_else(|| {
+        DataFusionError::Execution("spill scatter_cols key width overflow".to_owned())
+    })?;
+    if key_wire > remaining {
+        return Err(DataFusionError::Execution(
+            "spill scatter_cols key count exceeds frame payload".to_owned(),
+        ));
+    }
+    remaining -= key_wire;
+    if ncols.checked_mul(5).is_none_or(|min_c| min_c > remaining) {
+        return Err(DataFusionError::Execution(
+            "spill scatter_cols column count exceeds frame payload".to_owned(),
+        ));
+    }
+    let keys_heap = len.checked_mul(size_of::<K>()).ok_or_else(|| {
+        DataFusionError::Execution("spill scatter_cols keys heap overflow".to_owned())
+    })?;
+    let cols_heap = ncols
+        .checked_mul(size_of::<TypedScatterCol>())
+        .ok_or_else(|| {
+            DataFusionError::Execution("spill scatter_cols cols heap overflow".to_owned())
+        })?;
+    Ok((len, ncols, remaining, keys_heap.saturating_add(cols_heap)))
 }
 
 /// Validates that `frame_count` can be assigned as a non-sentinel `u32`

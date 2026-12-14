@@ -87,6 +87,9 @@ pub(crate) struct ControlledObjectStore {
     /// Optional object path bypassed directly to `inner` (used for sequential
     /// Phase A pilot reads before parallel Phase B workers enter the barrier).
     bypass_path: Option<String>,
+    /// Optional per-execution worker observer gating barrier/park interception
+    /// so pre-worker coordinator reads cannot trip worker overlap barriers.
+    worker_observer: Option<ExecutionLifecycleObserver>,
     /// Total read calls observed.
     read_calls: AtomicUsize,
 }
@@ -124,6 +127,7 @@ impl ControlledObjectStore {
             fail_on_read_ordinal: None,
             fail_on_path: None,
             bypass_path: None,
+            worker_observer: None,
             read_calls: AtomicUsize::new(0),
         }
     }
@@ -167,6 +171,25 @@ impl ControlledObjectStore {
     pub(crate) fn with_bypass_path(mut self, path: impl Into<String>) -> Self {
         self.bypass_path = Some(path.into());
         self
+    }
+
+    /// Configures the store to engage its overlap barrier and park gate only
+    /// while `observer.live_workers() > 0`, so coordinator pre-worker reads
+    /// cannot satisfy or trip worker-level synchronization gates.
+    #[must_use]
+    pub(crate) fn with_worker_observer(mut self, observer: ExecutionLifecycleObserver) -> Self {
+        self.worker_observer = Some(observer);
+        self
+    }
+
+    /// Returns `true` when `location` should bypass barrier/park/active
+    /// gating.
+    fn should_bypass(&self, location: &ObjectPath) -> bool {
+        self.bypass_path.as_deref() == Some(location.as_ref())
+            || self
+                .worker_observer
+                .as_ref()
+                .is_some_and(|obs| obs.live_workers() == 0)
     }
 
     /// Returns the observed peak simultaneous active-worker read count.
@@ -259,7 +282,7 @@ impl ObjectStore for ControlledObjectStore {
         location: &ObjectPath,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        if self.bypass_path.as_deref() == Some(location.as_ref()) {
+        if self.should_bypass(location) {
             return self.inner.get_opts(location, options).await;
         }
         let _guard = self.enter_read(location).await?;
@@ -271,7 +294,7 @@ impl ObjectStore for ControlledObjectStore {
         location: &ObjectPath,
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
-        if self.bypass_path.as_deref() == Some(location.as_ref()) {
+        if self.should_bypass(location) {
             return self.inner.get_ranges(location, ranges).await;
         }
         let _guard = self.enter_read(location).await?;
@@ -409,10 +432,6 @@ thread_local! {
     /// Heap allocation statistics recorded on the current thread while
     /// [`THREAD_ALLOC_ACTIVE`] is `true`.
     static THREAD_ALLOC_STATS: Cell<AllocStats> = const { Cell::new(AllocStats::ZERO) };
-    /// Nesting depth of active [`run_in_worker_hot_loop_scope`] regions on the
-    /// current thread. Only allocations on threads with depth `> 0` are routed
-    /// into [`WORKER_SCOPE_ALLOCS`].
-    static WORKER_HOT_LOOP_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Whether a [`WorkerAllocScope`] is currently observing worker hot-loop
@@ -423,9 +442,49 @@ static WORKER_SCOPE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// inside a [`run_in_worker_hot_loop_scope`] call.
 static WORKER_SCOPE_ALLOCS: AtomicUsize = AtomicUsize::new(0);
 
-/// Aggregated top-level hot-loop spans entered across all worker threads while
-/// [`WORKER_SCOPE_ACTIVE`] is `true`.
+/// Aggregated top-level kernel hot-loop spans entered across all worker
+/// threads while [`WORKER_SCOPE_ACTIVE`] is `true`.
 static WORKER_SCOPE_SPANS: AtomicUsize = AtomicUsize::new(0);
+
+/// Aggregated top-level non-kernel setup/recycle spans entered via
+/// [`run_in_worker_setup_scope`] while [`WORKER_SCOPE_ACTIVE`] is `true`.
+static WORKER_SCOPE_SETUP_SPANS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of one-shot test heap allocations armed for kernel-only injection
+/// inside [`run_in_worker_hot_loop_scope`] (negative-control proof that the
+/// zero-alloc gate fails whenever any worker allocates inside an instrumented
+/// kernel hot loop, and never consumed by non-kernel setup/recycle spans).
+static WORKER_SCOPE_INJECT_ALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of armed allocations actually injected inside a kernel hot-loop span
+/// during the active [`WorkerAllocScope`].
+static WORKER_SCOPE_KERNEL_INJECTIONS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Nesting depth of active [`run_in_worker_setup_scope`] regions on the
+    /// current thread.
+    static WORKER_SETUP_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// RAII guard decrementing [`WORKER_SETUP_DEPTH`] on exit or unwind.
+struct WorkerSetupDepthGuard;
+
+impl Drop for WorkerSetupDepthGuard {
+    fn drop(&mut self) {
+        let _ = WORKER_SETUP_DEPTH.try_with(|depth| {
+            depth.set(depth.get().saturating_sub(1));
+        });
+    }
+}
+
+/// Returns `true` when the current thread is inside an active
+/// [`run_in_worker_setup_scope`] region.
+#[inline]
+fn in_worker_setup_scope() -> bool {
+    WORKER_SETUP_DEPTH
+        .try_with(|depth| depth.get() > 0)
+        .unwrap_or(false)
+}
 
 /// Process-wide async mutex serializing [`WorkerAllocScope`] owners so
 /// concurrent tests never interleave worker-scope counters.
@@ -540,11 +599,11 @@ fn record_thread_allocation(kind: AllocKind) {
             });
         }
     });
-    let _ = WORKER_HOT_LOOP_DEPTH.try_with(|depth| {
-        if depth.get() > 0 && WORKER_SCOPE_ACTIVE.load(Ordering::Relaxed) {
-            WORKER_SCOPE_ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
-    });
+    if (super::worker_span::in_worker_hot_loop() || in_worker_setup_scope())
+        && WORKER_SCOPE_ACTIVE.load(Ordering::Relaxed)
+    {
+        WORKER_SCOPE_ALLOCS.fetch_add(1, Ordering::Relaxed);
+    }
     if PROCESS_SCOPE_ACTIVE.load(Ordering::Relaxed) {
         match kind {
             AllocKind::Alloc(bytes) => {
@@ -699,64 +758,285 @@ impl WorkerAllocScope {
         let lock = WORKER_SCOPE_MUTEX.lock().await;
         WORKER_SCOPE_ALLOCS.store(0, Ordering::SeqCst);
         WORKER_SCOPE_SPANS.store(0, Ordering::SeqCst);
+        WORKER_SCOPE_SETUP_SPANS.store(0, Ordering::SeqCst);
+        WORKER_SCOPE_INJECT_ALLOCS.store(0, Ordering::SeqCst);
+        WORKER_SCOPE_KERNEL_INJECTIONS.store(0, Ordering::SeqCst);
         WORKER_SCOPE_ACTIVE.store(true, Ordering::SeqCst);
         Self { _lock: lock }
     }
 
+    /// Arms `count` one-shot heap allocations to be performed inside the next
+    /// `count` kernel-only entries to [`run_in_worker_hot_loop_scope`] across
+    /// worker threads (never consumed by [`run_in_worker_setup_scope`]).
+    pub(crate) fn arm_injected_worker_allocations(&self, count: usize) {
+        WORKER_SCOPE_INJECT_ALLOCS.store(count, Ordering::SeqCst);
+    }
+
     /// Returns total heap allocations (`alloc`, `alloc_zeroed`, `realloc`)
-    /// aggregated across all worker threads inside hot-loop scopes since this
-    /// scope was entered.
+    /// aggregated across all worker threads inside hot-loop and setup scopes
+    /// since this scope was entered.
     #[must_use]
     pub(crate) fn observed_allocs(&self) -> usize {
         WORKER_SCOPE_ALLOCS.load(Ordering::SeqCst)
     }
 
-    /// Returns total top-level hot-loop spans entered across all worker
+    /// Returns total top-level kernel hot-loop spans entered across all worker
     /// threads since this scope was entered.
     #[must_use]
     pub(crate) fn observed_spans(&self) -> usize {
         WORKER_SCOPE_SPANS.load(Ordering::SeqCst)
+    }
+
+    /// Returns total top-level non-kernel setup/recycle spans entered across
+    /// all worker threads since this scope was entered.
+    #[must_use]
+    pub(crate) fn observed_setup_spans(&self) -> usize {
+        WORKER_SCOPE_SETUP_SPANS.load(Ordering::SeqCst)
+    }
+
+    /// Returns total armed allocations actually injected inside kernel hot-loop
+    /// spans since this scope was entered.
+    #[must_use]
+    pub(crate) fn observed_kernel_injections(&self) -> usize {
+        WORKER_SCOPE_KERNEL_INJECTIONS.load(Ordering::SeqCst)
     }
 }
 
 impl Drop for WorkerAllocScope {
     fn drop(&mut self) {
         WORKER_SCOPE_ACTIVE.store(false, Ordering::SeqCst);
+        WORKER_SCOPE_INJECT_ALLOCS.store(0, Ordering::SeqCst);
     }
 }
 
-/// RAII guard decrementing [`WORKER_HOT_LOOP_DEPTH`] on exit or unwind.
-struct WorkerHotLoopGuard;
+/// Returns `true` when a [`WorkerAllocScope`] is currently active.
+#[inline]
+pub(crate) fn is_worker_alloc_scope_active() -> bool {
+    WORKER_SCOPE_ACTIVE.load(Ordering::Acquire)
+}
 
-impl Drop for WorkerHotLoopGuard {
-    fn drop(&mut self) {
-        let _ = WORKER_HOT_LOOP_DEPTH.try_with(|depth| {
-            depth.set(depth.get().saturating_sub(1));
-        });
+/// Records one top-level kernel span on [`WorkerAllocScope`] and performs any
+/// armed negative-control kernel-only allocation injection.
+#[inline]
+pub(crate) fn record_worker_alloc_scope_span_and_inject() {
+    WORKER_SCOPE_SPANS.fetch_add(1, Ordering::AcqRel);
+    if WORKER_SCOPE_INJECT_ALLOCS
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+        .is_ok()
+    {
+        WORKER_SCOPE_KERNEL_INJECTIONS.fetch_add(1, Ordering::AcqRel);
+        let injected = std::hint::black_box(Box::new(0xA110_C001_u64));
+        std::hint::black_box(*injected);
     }
 }
 
-/// Runs `f` inside a worker hot-loop allocation-observation region.
+/// Runs `f` inside a non-kernel setup/recycle allocation-observation region.
 ///
-/// When a [`WorkerAllocScope`] is active, entering a top-level region on the
-/// current thread increments [`WORKER_SCOPE_SPANS`] and routes every global
-/// heap allocation made on this thread during `f` into
-/// [`WORKER_SCOPE_ALLOCS`]. When no [`WorkerAllocScope`] is active, executes
-/// `f` with a single atomic load and zero heap allocation.
-pub(crate) fn run_in_worker_hot_loop_scope<R>(f: impl FnOnce() -> R) -> R {
+/// Heap allocations inside `f` are still attributed to
+/// [`WorkerAllocScope::observed_allocs`], but entering this region records a
+/// separate setup span ([`WorkerAllocScope::observed_setup_spans`]), does not
+/// increment kernel activation ([`WorkerAllocScope::observed_spans`]), and
+/// never consumes armed kernel-only allocation injections.
+pub(crate) fn run_in_worker_setup_scope<R>(f: impl FnOnce() -> R) -> R {
     if !WORKER_SCOPE_ACTIVE.load(Ordering::Acquire) {
         return f();
     }
-    let prev_depth = WORKER_HOT_LOOP_DEPTH.with(|depth| {
+    let prev_depth = WORKER_SETUP_DEPTH.with(|depth| {
         let prev = depth.get();
         depth.set(prev.saturating_add(1));
         prev
     });
     if prev_depth == 0 {
-        WORKER_SCOPE_SPANS.fetch_add(1, Ordering::AcqRel);
+        WORKER_SCOPE_SETUP_SPANS.fetch_add(1, Ordering::AcqRel);
     }
-    let _guard = WorkerHotLoopGuard;
+    let _guard = WorkerSetupDepthGuard;
     f()
+}
+
+/// Runs `f` inside a worker hot-loop allocation-observation region.
+///
+/// Delegates to [`super::worker_span::run_in_worker_hot_loop_scope`] so both
+/// [`WorkerAllocScope`] (in unit tests) and [`super::WorkerSpanScope`] (under
+/// `test-support`) observe the same worker hot-loop spans.
+#[inline]
+pub(crate) fn run_in_worker_hot_loop_scope<R>(f: impl FnOnce() -> R) -> R {
+    super::worker_span::run_in_worker_hot_loop_scope(f)
+}
+
+/// Shared atomic counters for one execution's worker and scheduler-claim
+/// lifecycle observer.
+#[derive(Debug, Default)]
+struct ExecutionLifecycleInner {
+    /// Currently live workers entered via [`ExecutionLifecycleObserver::enter_worker`].
+    live_workers: AtomicUsize,
+    /// Peak simultaneously live workers observed during this execution.
+    peak_workers: AtomicUsize,
+    /// Total worker entries recorded during this execution.
+    total_workers: AtomicUsize,
+    /// Currently live scheduler claims entered via [`ExecutionLifecycleObserver::enter_claim`].
+    live_claims: AtomicUsize,
+    /// Peak simultaneously live scheduler claims observed during this execution.
+    peak_claims: AtomicUsize,
+    /// Total scheduler claims recorded during this execution.
+    total_claims: AtomicUsize,
+}
+
+/// RAII guard for one live worker task attached to an
+/// [`ExecutionLifecycleObserver`].
+#[derive(Debug)]
+pub(crate) struct WorkerGuard {
+    /// Owning per-execution lifecycle state.
+    inner: Arc<ExecutionLifecycleInner>,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.inner.live_workers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// RAII guard for one live scheduler claim attached to an
+/// [`ExecutionLifecycleObserver`].
+#[derive(Debug)]
+pub(crate) struct ClaimGuard {
+    /// Owning per-execution lifecycle state.
+    inner: Arc<ExecutionLifecycleInner>,
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        self.inner.live_claims.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Per-execution lifecycle observer tracking live, peak, and total workers and
+/// scheduler claims independently of object-store request overlap.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExecutionLifecycleObserver {
+    /// Shared per-execution atomic counters.
+    inner: Arc<ExecutionLifecycleInner>,
+}
+
+impl ExecutionLifecycleObserver {
+    /// Creates a fresh zeroed observer for one operator execution.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records worker task entry and returns an RAII [`WorkerGuard`] that
+    /// decrements `live_workers` on normal exit or abort.
+    #[must_use]
+    pub(crate) fn enter_worker(&self) -> WorkerGuard {
+        self.inner.total_workers.fetch_add(1, Ordering::SeqCst);
+        let live = self.inner.live_workers.fetch_add(1, Ordering::SeqCst) + 1;
+        self.inner.peak_workers.fetch_max(live, Ordering::SeqCst);
+        WorkerGuard {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// Records acquisition of one scheduler claim and returns an RAII
+    /// [`ClaimGuard`] that decrements `live_claims` when the claim finishes or
+    /// is dropped.
+    #[must_use]
+    pub(crate) fn enter_claim(&self) -> ClaimGuard {
+        self.inner.total_claims.fetch_add(1, Ordering::SeqCst);
+        let live = self.inner.live_claims.fetch_add(1, Ordering::SeqCst) + 1;
+        self.inner.peak_claims.fetch_max(live, Ordering::SeqCst);
+        ClaimGuard {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// Returns the number of currently live workers.
+    #[must_use]
+    pub(crate) fn live_workers(&self) -> usize {
+        self.inner.live_workers.load(Ordering::SeqCst)
+    }
+
+    /// Returns the peak number of simultaneously live workers observed.
+    #[must_use]
+    pub(crate) fn peak_workers(&self) -> usize {
+        self.inner.peak_workers.load(Ordering::SeqCst)
+    }
+
+    /// Returns the total number of worker entries observed.
+    #[must_use]
+    pub(crate) fn total_workers(&self) -> usize {
+        self.inner.total_workers.load(Ordering::SeqCst)
+    }
+
+    /// Returns the number of currently live scheduler claims.
+    #[must_use]
+    pub(crate) fn live_claims(&self) -> usize {
+        self.inner.live_claims.load(Ordering::SeqCst)
+    }
+
+    /// Returns the total number of scheduler claims observed.
+    #[must_use]
+    pub(crate) fn total_claims(&self) -> usize {
+        self.inner.total_claims.load(Ordering::SeqCst)
+    }
+}
+
+/// Active per-execution [`ExecutionLifecycleObserver`] slot bound by
+/// [`ExecutionLifecycleScope`].
+static ACTIVE_LIFECYCLE_OBSERVER: std::sync::RwLock<Option<ExecutionLifecycleObserver>> =
+    std::sync::RwLock::new(None);
+
+/// Process-wide async mutex serializing [`ExecutionLifecycleScope`] owners so
+/// concurrent tests never observe another execution's workers or claims.
+static LIFECYCLE_SCOPE_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Scoped installer binding a fresh [`ExecutionLifecycleObserver`] to one
+/// operator execution and clearing the binding on drop.
+pub(crate) struct ExecutionLifecycleScope {
+    /// Exclusive lock preventing concurrent scopes from overlapping.
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+    /// Fresh per-execution observer bound while this scope is alive.
+    observer: ExecutionLifecycleObserver,
+}
+
+impl ExecutionLifecycleScope {
+    /// Acquires exclusive ownership of the test lifecycle hook and installs a
+    /// fresh zeroed [`ExecutionLifecycleObserver`].
+    pub(crate) async fn enter() -> Self {
+        let lock = LIFECYCLE_SCOPE_MUTEX.lock().await;
+        let observer = ExecutionLifecycleObserver::new();
+        if let Ok(mut slot) = ACTIVE_LIFECYCLE_OBSERVER.write() {
+            *slot = Some(observer.clone());
+        }
+        Self {
+            _lock: lock,
+            observer,
+        }
+    }
+
+    /// Returns the per-execution [`ExecutionLifecycleObserver`] installed by
+    /// this scope.
+    #[must_use]
+    pub(crate) const fn observer(&self) -> &ExecutionLifecycleObserver {
+        &self.observer
+    }
+}
+
+impl Drop for ExecutionLifecycleScope {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = ACTIVE_LIFECYCLE_OBSERVER.write() {
+            *slot = None;
+        }
+    }
+}
+
+/// Returns a clone of the currently installed per-execution
+/// [`ExecutionLifecycleObserver`], if any.
+#[must_use]
+pub(crate) fn active_execution_lifecycle_observer() -> Option<ExecutionLifecycleObserver> {
+    ACTIVE_LIFECYCLE_OBSERVER
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone())
 }
 
 #[cfg(test)]
@@ -908,5 +1188,19 @@ mod tests {
             allocs_before_zero,
             "zero-alloc worker hot-loop work must not increment aggregated allocs"
         );
+        drop(scope);
+
+        // 4. Scoped WorkerSpanScope observes cross-thread spans independently without a global allocator.
+        let span_scope = super::super::WorkerSpanScope::enter().await;
+        assert_eq!(span_scope.observed_spans(), 0);
+        let span_sum = tokio::task::spawn_blocking(|| {
+            super::super::worker_span::run_in_worker_hot_loop_scope(|| (0_u64..16).sum::<u64>())
+        })
+        .await
+        .expect("join span worker");
+        assert_eq!(span_sum, 120);
+        assert_eq!(span_scope.observed_spans(), 1);
+        span_scope.reset();
+        assert_eq!(span_scope.observed_spans(), 0);
     }
 }

@@ -152,7 +152,7 @@ pub(crate) enum SharedPreparedFileIndex {
     Charged(Arc<ChargedEntry<PreparedFileIndex>>),
     /// Standalone uncharged index constructed directly by unit tests without a
     /// backing [`crate::storage::file_cache::ImmutableFileCache`].
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     Uncharged(Arc<PreparedFileIndex>),
 }
 
@@ -165,7 +165,7 @@ impl SharedPreparedFileIndex {
     }
 
     /// Wraps a standalone uncharged [`PreparedFileIndex`] for unit tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub(crate) fn from_uncharged(index: PreparedFileIndex) -> Self {
         Self::Uncharged(Arc::new(index))
@@ -177,7 +177,7 @@ impl SharedPreparedFileIndex {
     pub(crate) fn as_index(&self) -> &PreparedFileIndex {
         match self {
             Self::Charged(entry) => entry.value(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Uncharged(index) => index.as_ref(),
         }
     }
@@ -411,6 +411,68 @@ pub(crate) struct PlannedGranule {
     pub(crate) eligible_sorted: bool,
 }
 
+/// Test-only record capturing the exact per-part [`ZoneWalkEligibility`]
+/// decisions selected by [`plan_option_a_granule_order`] during production
+/// scheduler execution.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ZoneWalkPlanDecision {
+    /// Leading Iceberg field ID evaluated by the scheduler.
+    pub(crate) leading_field_id: u32,
+    /// Query leading sort options evaluated by the scheduler.
+    pub(crate) leading_opts: SortOptions,
+    /// Per-part eligibility decisions in input part order.
+    pub(crate) decisions: Vec<ZoneWalkEligibility>,
+}
+
+/// Process-wide test observer storing recent [`ZoneWalkPlanDecision`] entries
+/// emitted by [`plan_option_a_granule_order`].
+#[cfg(test)]
+static ZONE_WALK_PLAN_DECISIONS: std::sync::LazyLock<std::sync::Mutex<Vec<ZoneWalkPlanDecision>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+/// Records one production scheduler [`plan_option_a_granule_order`] decision
+/// batch for test assertions.
+#[cfg(test)]
+fn record_zone_walk_plan_decision(
+    leading_field_id: u32,
+    leading_opts: SortOptions,
+    decisions: Vec<ZoneWalkEligibility>,
+) {
+    let mut guard = ZONE_WALK_PLAN_DECISIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= 256 {
+        guard.clear();
+    }
+    guard.push(ZoneWalkPlanDecision {
+        leading_field_id,
+        leading_opts,
+        decisions,
+    });
+}
+
+/// Drains and returns all recorded [`ZoneWalkPlanDecision`] entries matching
+/// `leading_field_id` since the prior drain.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn take_zone_walk_plan_decisions(leading_field_id: u32) -> Vec<ZoneWalkPlanDecision> {
+    let mut guard = ZONE_WALK_PLAN_DECISIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut matched = Vec::new();
+    let mut remaining = Vec::new();
+    for entry in guard.drain(..) {
+        if entry.leading_field_id == leading_field_id {
+            matched.push(entry);
+        } else {
+            remaining.push(entry);
+        }
+    }
+    *guard = remaining;
+    matched
+}
+
 /// Plans Option-A cross-part granule visit order using each part's own
 /// [`PartSortEvidence`].
 ///
@@ -429,9 +491,14 @@ pub(crate) fn plan_option_a_granule_order(
 ) -> Vec<PlannedGranule> {
     let mut eligible_granules = Vec::new();
     let mut declined_parts = Vec::new();
+    #[cfg(test)]
+    let mut observed_decisions = Vec::with_capacity(parts.len());
 
     for (part_idx, part) in parts.iter().enumerate() {
-        match evaluate_part_zone_walk(part, leading_field_id, leading_dt, leading_opts) {
+        let eligibility = evaluate_part_zone_walk(part, leading_field_id, leading_dt, leading_opts);
+        #[cfg(test)]
+        observed_decisions.push(eligibility);
+        match eligibility {
             ZoneWalkEligibility::Eligible { direction } => {
                 let Some(index) = &part.prepared_index else {
                     declined_parts.push(PlannedGranule {
@@ -487,6 +554,8 @@ pub(crate) fn plan_option_a_granule_order(
             }
         }
     }
+    #[cfg(test)]
+    record_zone_walk_plan_decision(leading_field_id, leading_opts, observed_decisions);
 
     eligible_granules.sort_by(|a, b| match (&a.best_possible, &b.best_possible) {
         (Some(va), Some(vb)) => va

@@ -67,13 +67,14 @@ fn ingest_directory_growth() {
     }
 }
 
-/// Verifies [`RegionDepot`] reuses the exact resident backing allocation
-/// across `take`/`put` cycles, enforces oldest-first global LRU eviction
-/// across size classes within its byte cap, drops oversized returns without
-/// evicting resident buffers, and settles [`TrackedReservation`] to zero on
-/// drop and OOM through [`PooledBytes`] and [`PooledVec`].
-#[test]
-fn region_depot_reuses_resident_buffers_and_respects_budget_eviction() {
+/// Verifies basic `take`/`put` pointer reuse, global oldest-first LRU eviction
+/// under a 24 KiB cap, and oversized-return rejection without evicting parked
+/// entries.
+///
+/// # Panics
+///
+/// Panics if pointer reuse, parked byte totals, or eviction counts differ.
+fn assert_depot_basic_reuse_and_lru_eviction() {
     let depot = RegionDepot::with_max_bytes(24 * 1024);
 
     // 1. First take allocates (miss), put parks, second take reuses exact pointer.
@@ -139,9 +140,16 @@ fn region_depot_reuses_resident_buffers_and_respects_budget_eviction() {
     assert_eq!(depot.parked_bytes(), REGION_MIN);
     assert_eq!(depot.evictions(), evictions_before + 1);
     depot.put(reused_16);
+}
 
-    // 3. RAII PooledBytes & PooledVec charge TrackedReservation while live and
-    // settle pool.reserved() to 0 on drop and OOM.
+/// Verifies RAII [`PooledBytes`] and [`PooledVec`] charge reservations while
+/// live and settle `pool.reserved()` to zero on drop and OOM.
+///
+/// # Panics
+///
+/// Panics if reservations do not match capacity, OOM is not rejected, or
+/// pointer reuse fails.
+fn assert_pooled_raii_reservations_and_oom() {
     let pool_depot = RegionDepot::with_max_bytes(24 * 1024);
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024));
     {
@@ -192,9 +200,16 @@ fn region_depot_reuses_resident_buffers_and_respects_budget_eviction() {
         assert_eq!(pool.reserved(), 4 * 1024);
     }
     assert_eq!(pool.reserved(), 0);
+}
 
-    // 4. Non-power-of-two buffers >= REGION_MIN park in their floor class, while
-    // a tight pool's bounded lease never hands out an oversized buffer.
+/// Verifies floor-class parking for non-power-of-two buffers and simultaneous
+/// old + new overlap admission during replacement growth.
+///
+/// # Panics
+///
+/// Panics if bounded leases exceed the tight pool or replacement growth
+/// misaccounts overlap bytes.
+fn assert_depot_floor_class_and_replacement_overlap() {
     let exact_depot = RegionDepot::with_max_bytes(64 * 1024);
     let non_pow2 = Vec::<u8>::with_capacity(6 * 1024);
     exact_depot.put(non_pow2);
@@ -212,8 +227,6 @@ fn region_depot_reuses_resident_buffers_and_respects_budget_eviction() {
     }
     assert_eq!(tight_4k_pool.reserved(), 0);
 
-    // 5. Replacement growth pre-admits simultaneous old + new overlap peak
-    // (4 KiB + 8 KiB = 12 KiB) and reconciles back down to 8 KiB after parking old.
     let no_overlap_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024));
     {
         let mut pb =
@@ -245,6 +258,18 @@ fn region_depot_reuses_resident_buffers_and_respects_budget_eviction() {
         );
     }
     assert_eq!(overlap_pool.reserved(), 0);
+}
+
+/// Verifies [`RegionDepot`] reuses the exact resident backing allocation
+/// across `take`/`put` cycles, enforces oldest-first global LRU eviction
+/// across size classes within its byte cap, drops oversized returns without
+/// evicting resident buffers, and settles [`TrackedReservation`] to zero on
+/// drop and OOM through [`PooledBytes`] and [`PooledVec`].
+#[test]
+fn region_depot_reuses_resident_buffers_and_respects_budget_eviction() {
+    assert_depot_basic_reuse_and_lru_eviction();
+    assert_pooled_raii_reservations_and_oom();
+    assert_depot_floor_class_and_replacement_overlap();
 }
 
 /// Verifies [`estimate_flat_tag_table_bytes`] matches
@@ -373,16 +398,14 @@ async fn retained_batch_stream_holds_reservation_until_next_poll_eof_or_drop() {
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Verifies [`RegionDepot`] reuses compatible backing storage across
-/// distinct key types (same `(align, size)` and larger-multiple-to-smaller
-/// with matching alignment), enforces nearby-class near-fit (`<= 1/8`
-/// slack) and covering-region (`<= 4x`) boundaries, respects alignment
-/// isolation, evicts oldest entries under pressure, accounts for live
-/// overlap on replacement growth, and transfers reservations cleanly
-/// (falling back to exact allocation when a tight pool cannot cover a
-/// larger parked region).
-#[test]
-fn region_depot_reuses_compatible_storage_across_key_types() {
+/// Verifies same-alignment cross-type and cross-size pointer reuse plus
+/// alignment isolation between align-8 and align-16 buckets.
+///
+/// # Panics
+///
+/// Panics if compatible storage is not reused or incompatible alignment is
+/// shared.
+fn assert_depot_cross_type_and_alignment_reuse() {
     let depot = RegionDepot::with_max_bytes(256 * 1024);
 
     // 1. Cross-type reuse for same (align=8, size=8): u64 -> i64.
@@ -429,10 +452,16 @@ fn region_depot_reuses_compatible_storage_across_key_types() {
     );
     assert_eq!(depot.allocs(), allocs_before_u128);
     drop(v_u128);
+}
 
-    // 3. Nearby-class (`c.saturating_sub(1)..=(c + 1)`) near-fit (<= 1/8)
-    //    and covering-region (<= 4x within `c + 1`) boundaries, plus
-    //    rejection beyond `c + 1`.
+/// Verifies nearby-class covering reuse, `c + 1` search cutoff, and fallback
+/// `typed_buckets` recovery for non-carrier element sizes, returning the depot
+/// with its parked 12 KiB slab for fit-before-recharge testing.
+///
+/// # Panics
+///
+/// Panics if nearby-class boundaries or `typed_buckets` recovery fail.
+fn assert_depot_nearby_class_and_typed_fallback() -> RegionDepot {
     let fit_depot = RegionDepot::with_max_bytes(256 * 1024);
     // Park a 12 KiB u8 slab (class 1 = 8 KiB..16 KiB - 1).
     let b12 = fit_depot.take(12 * 1024);
@@ -451,8 +480,11 @@ fn region_depot_reuses_compatible_storage_across_key_types() {
     assert_eq!(fit_depot.allocs(), allocs_before_cover);
     fit_depot.put(cover_4k);
 
-    // Park a 16 KiB slab (class 2) and ask for 4 KiB (class 0 -> searches 0..=1):
-    // class 2 is past c + 1 -> MUST NOT reuse 16 KiB.
+    // Park a 16 KiB byte slab (class 2) and ask for 4 KiB:
+    // - byte-region covering-fit (`c - 1..=c + 1`, `<= 4x`) refuses class 2
+    //   for `take(4 KiB)` and leaves the 16 KiB slab parked;
+    // - typed unbounded checkout (`take_vec`, `max_bytes = usize::MAX`) searches
+    //   through the final compatible class while `take_vec_bounded` refuses oversized.
     let cap_depot = RegionDepot::with_max_bytes(256 * 1024);
     let b16 = cap_depot.take(16 * 1024);
     let b16_ptr = b16.as_ptr() as usize;
@@ -461,9 +493,45 @@ fn region_depot_reuses_compatible_storage_across_key_types() {
     assert_ne!(
         fresh_4k.as_ptr() as usize,
         b16_ptr,
-        "4 KiB ask must not search beyond class c + 1"
+        "4 KiB byte ask must not steal parked 16 KiB slab in class c + 2"
     );
     assert_eq!(fresh_4k.capacity(), 4 * 1024);
+    let reused_16k = cap_depot.take(16 * 1024);
+    assert_eq!(reused_16k.as_ptr() as usize, b16_ptr);
+
+    let vec_depot = RegionDepot::with_max_bytes(512 * 1024);
+    let v256 = Vec::<u64>::with_capacity(256 * 1024 / size_of::<u64>());
+    let v256_ptr = v256.as_ptr() as usize;
+    vec_depot.put_vec(v256);
+    let bounded_32k = vec_depot.take_vec_bounded::<u64>(4_096, 32 * 1024);
+    assert_ne!(bounded_32k.as_ptr() as usize, v256_ptr);
+    let unbounded_32k = vec_depot.take_vec::<u64>(4_096);
+    assert_eq!(
+        unbounded_32k.as_ptr() as usize,
+        v256_ptr,
+        "unbounded typed checkout must reuse preserved 256 KiB slab beyond 4x"
+    );
+
+    // Repeat the 32 KiB -> 256 KiB reuse test for typed `u8`:
+    // bounded typed and raw-byte checkouts preserve the 256 KiB slab, while
+    // unbounded `take_vec::<u8>` reuses it across classes beyond 4x.
+    let u8_256 = Vec::<u8>::with_capacity(256 * 1024);
+    let u8_256_ptr = u8_256.as_ptr() as usize;
+    vec_depot.put_vec(u8_256);
+    let bounded_u8_32k = vec_depot.take_vec_bounded::<u8>(32 * 1024, 32 * 1024);
+    assert_ne!(bounded_u8_32k.as_ptr() as usize, u8_256_ptr);
+    let raw_u8_32k = vec_depot.take(32 * 1024);
+    assert_ne!(
+        raw_u8_32k.as_ptr() as usize,
+        u8_256_ptr,
+        "raw-byte checkout must keep the 4x covering ceiling and leave 256 KiB parked"
+    );
+    let unbounded_u8_32k = vec_depot.take_vec::<u8>(32 * 1024);
+    assert_eq!(
+        unbounded_u8_32k.as_ptr() as usize,
+        u8_256_ptr,
+        "unbounded typed u8 checkout must reuse preserved 256 KiB slab beyond 4x"
+    );
 
     // 4. Fallback `typed_buckets` recovery for unsupported carrier sizes
     //    (e.g. `[u64; 5]`, 40 bytes, align 8): park and recover exact pointer.
@@ -481,13 +549,19 @@ fn region_depot_reuses_compatible_storage_across_key_types() {
     );
     assert_eq!(fb_depot.allocs(), fb_allocs);
     drop(fb2);
+    fit_depot
+}
 
-    // 5. Fit-before-recharge under PooledVec + replacement live overlap:
-    //    - Taking a 4 KiB lease when a 12 KiB covering slab is parked fits
-    //      the slab down to 4 KiB before charging a tight 4 KiB pool.
+/// Verifies fit-before-recharge under a tight 4 KiB pool, live overlap OOM
+/// during replacement growth, and LRU eviction across aligned buckets.
+///
+/// # Panics
+///
+/// Panics if reservation bounds or pressure eviction limits fail.
+fn assert_depot_fit_before_recharge_overlap_and_lru(fit_depot: &RegionDepot) {
     let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024));
     {
-        let leased = PooledVec::<u8>::try_take(&fit_depot, 4 * 1024, "fit_4k", &tight_pool)
+        let leased = PooledVec::<u8>::try_take(fit_depot, 4 * 1024, "fit_4k", &tight_pool)
             .expect("fitted covering region must fit inside 4 KiB pool");
         assert_eq!(leased.capacity(), 4 * 1024);
         assert_eq!(leased.reserved_bytes(), 4 * 1024);
@@ -495,8 +569,6 @@ fn region_depot_reuses_compatible_storage_across_key_types() {
     }
     assert_eq!(tight_pool.reserved(), 0);
 
-    //    - Replacement growth pre-admits `old + next` live overlap (4 + 8 = 12 KiB)
-    //      and fails cleanly in an 8 KiB pool while succeeding in a 12 KiB pool.
     let overlap_depot = RegionDepot::with_max_bytes(256 * 1024);
     let no_overlap_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024));
     {
@@ -512,7 +584,6 @@ fn region_depot_reuses_compatible_storage_across_key_types() {
     }
     assert_eq!(no_overlap_pool.reserved(), 0);
 
-    // 6. Pressure eviction across aligned buckets stays within max_bytes.
     let lru_depot = RegionDepot::with_max_bytes(24 * 1024);
     let a = lru_depot.take_vec::<u64>(1_024); // 8 KiB
     lru_depot.put_vec(a);
@@ -522,6 +593,21 @@ fn region_depot_reuses_compatible_storage_across_key_types() {
     lru_depot.put_vec(c);
     assert!(lru_depot.parked_bytes() <= lru_depot.max_bytes());
     assert!(lru_depot.evictions() >= 1);
+}
+
+/// Verifies [`RegionDepot`] reuses compatible backing storage across
+/// distinct key types (same `(align, size)` and larger-multiple-to-smaller
+/// with matching alignment), enforces bounded checkout refusal alongside
+/// unbounded cross-class reuse, respects alignment
+/// isolation, evicts oldest entries under pressure, accounts for live
+/// overlap on replacement growth, and transfers reservations cleanly
+/// (falling back to exact allocation when a tight pool cannot cover a
+/// larger parked region).
+#[test]
+fn region_depot_reuses_compatible_storage_across_key_types() {
+    assert_depot_cross_type_and_alignment_reuse();
+    let fit_depot = assert_depot_nearby_class_and_typed_fallback();
+    assert_depot_fit_before_recharge_overlap_and_lru(&fit_depot);
 }
 
 /// Reported [`MemoryLimit`] mode for [`CustomLimitPool`].
@@ -1216,21 +1302,15 @@ fn independent_grants_enforce_separate_budgets() {
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Realistic-scale contract covering byte-governed memory reclaim, depot
-/// pressure trim, layout-aware engine ingest sizing, dense u32 eligibility,
-/// and partition budget packing.
-#[test]
-fn byte_governed_memory_depot_and_engine_ingest_contract() {
-    use crate::oracle::hash_partition::{
-        PARTITION_SLICE_BYTES, PartitionPlan, SubSplitFilter, batch_region_bytes,
-        pack_partitions_within_budget, t1_open_bytes_with_default,
-    };
+/// Verifies governed depot trimming under merge-grant pressure and dense `u32`
+/// table eligibility, ingestion, and sparse outlier rejection.
+///
+/// # Panics
+///
+/// Panics if pressure trim, sub-1 MiB shrink, or dense `u32` checks fail.
+fn assert_governed_depot_pressure_trim_and_dense_u32() {
     use crate::oracle::vortex_engine::agg_state::AggKind;
-    use crate::oracle::vortex_engine::german_str::StrArena;
-    use crate::oracle::vortex_engine::ingest::{
-        DenseU32Table, WorkerKeyState, l2_max_entries_for_budget,
-    };
-    use crate::oracle::vortex_engine::partitions::ScatterSpec;
+    use crate::oracle::vortex_engine::ingest::DenseU32Table;
 
     // 1. Governed depot shrinks under admission and allocation pressure and settles to 0.
     let raw: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
@@ -1272,71 +1352,182 @@ fn byte_governed_memory_depot_and_engine_ingest_contract() {
         0,
         "sparse outlying key must trigger hash fallback rather than allocating sparse table"
     );
+}
 
-    // 3. Layout-aware L2 capacity scales past 16,384 under large grants, respects
-    //    real pooled worker grant budgeting, and executes constrained-grant
-    //    disk-backed spill + production refill with exact group & count recovery.
-    assert!(l2_max_entries_for_budget(4, 1, 16, 16 << 20) > 16_384);
-    assert!(t1_open_bytes_with_default(512 << 10, 30_000, 32) <= PARTITION_SLICE_BYTES);
-    let scatter = ScatterSpec::build(&aggs);
-    let arena = StrArena::default();
-    let spill_raw: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 10));
-    let (spill_depot, spill_pool) = RegionDepot::for_pool(spill_raw);
-    let scratch_dir = tempfile::tempdir().expect("scratch dir");
-    let scratch_ledger = wyrd_runtime::resources::ByteLedger::new(16 << 20);
-    let (spill_factory, _lazy_disk) =
-        crate::oracle::spill::charged_spill_factory(scratch_dir.path(), 8 << 20, &scratch_ledger)
-            .expect("charged spill factory");
-    let disk_manager = Arc::new(
-        datafusion::execution::disk_manager::DiskManagerBuilder::default()
-            .with_temp_file_factory(spill_factory)
-            .build()
-            .expect("disk manager"),
-    );
-    let plan = PartitionPlan::with_bits(3);
-    let mut state = WorkerKeyState::<u32>::new_with_plan_and_depot(
-        &aggs,
-        &scatter,
-        Some(&spill_pool),
-        Some(Arc::clone(&spill_depot)),
-        plan,
-    )
-    .expect("pooled worker state")
-    .with_disk_manager(Arc::clone(&disk_manager));
-    let mut expected_counts = std::collections::HashMap::<u32, u64>::new();
-    for row in 0..20_000u64 {
-        let k = (row % 6_000) as u32;
-        let h = u64::from(k).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        state.ingest_count_only_row(k, h, &aggs, &[], &arena);
-        *expected_counts.entry(k).or_insert(0) += 1;
-        assert!(spill_pool.reserved() <= 64 << 10);
+/// Inserts `(count, sum)` pairs from `batches` with schema `(UInt32, Int64,
+/// Int64)` into `out`.
+///
+/// # Panics
+///
+/// Panics if the batch columns do not match `(UInt32, Int64, Int64)`.
+fn collect_u32_count_sum_batches(
+    batches: &[RecordBatch],
+    out: &mut std::collections::HashMap<u32, (i64, i64)>,
+) {
+    use arrow::array::UInt32Array;
+
+    for batch in batches {
+        let ks = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .expect("k");
+        let cs = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("cnt");
+        let ss = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("sum");
+        for i in 0..batch.num_rows() {
+            out.insert(ks.value(i), (cs.value(i), ss.value(i)));
+        }
     }
-    assert!(
-        state.spilled_bytes() > 0 && state.spilled_records() > 0,
-        "constrained-grant ingest must spill blocks to disk"
-    );
-    assert!(
-        scratch_ledger.used() > 0,
-        "spill must charge the process scratch ledger"
-    );
-    let mut finished = state.finish(0, &aggs).expect("production finish");
-    let spill = finished.spill.take().expect("sealed spill run");
+}
 
-    // 3a. Drive spilled COUNT(*) recovery through real production merge refill
-    //     (including bounded group capacity + 8-way recursive subdivision).
-    {
-        use arrow::array::{ArrayRef, Int64Array, UInt32Array};
-        use arrow::datatypes::{DataType, Field, Schema};
+/// Shared constrained-grant spill harness owning the scratch directory,
+/// byte ledger, disk manager, region depot, and memory pool.
+struct SpillContractEnv {
+    /// Scratch directory kept alive for spill files.
+    _scratch_dir: tempfile::TempDir,
+    /// Lazy disk guard returned by `charged_spill_factory`.
+    _lazy_disk: crate::oracle::spill::LazySpillDisk,
+    /// Process scratch byte ledger verifying spill cleanup.
+    scratch_ledger: wyrd_runtime::resources::ByteLedger,
+    /// Configured `DiskManager` backed by the charged spill factory.
+    disk_manager: Arc<datafusion::execution::disk_manager::DiskManager>,
+    /// Governed depot bound to `spill_pool`.
+    spill_depot: Arc<RegionDepot>,
+    /// Constrained 64 KiB memory pool forcing active disk spill.
+    spill_pool: Arc<dyn MemoryPool>,
+    /// Shared 8-partition plan (`bits = 3`).
+    plan: crate::oracle::hash_partition::PartitionPlan,
+}
+
+/// Finished inline-key worker parts, sealed spill run, and expected per-key
+/// `(count, sum)` totals.
+type InlineKeySpillFixture = (
+    crate::oracle::vortex_engine::ingest::FinishedWorkerParts<u128>,
+    Arc<crate::oracle::vortex_engine::ingest::spill::SealedSpillRun<u128>>,
+    std::collections::HashMap<u32, (i64, i64)>,
+);
+
+/// Sealed typed-scatter spill run and expected per-key `(count, sum)` totals.
+type TypedScatterSpillFixture = (
+    Arc<crate::oracle::vortex_engine::ingest::spill::SealedSpillRun<u32>>,
+    std::collections::HashMap<u32, (i64, i64)>,
+);
+
+impl SpillContractEnv {
+    /// Constructs a 64 KiB constrained-grant spill test environment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the tempdir, spill factory, or disk manager cannot be built.
+    fn new() -> Self {
+        let spill_raw: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 10));
+        let (spill_depot, spill_pool) = RegionDepot::for_pool(spill_raw);
+        let scratch_dir = tempfile::tempdir().expect("scratch dir");
+        let scratch_ledger = wyrd_runtime::resources::ByteLedger::new(16 << 20);
+        let (spill_factory, lazy_disk) = crate::oracle::spill::charged_spill_factory(
+            scratch_dir.path(),
+            8 << 20,
+            &scratch_ledger,
+        )
+        .expect("charged spill factory");
+        let disk_manager = Arc::new(
+            datafusion::execution::disk_manager::DiskManagerBuilder::default()
+                .with_temp_file_factory(spill_factory)
+                .build()
+                .expect("disk manager"),
+        );
+        Self {
+            _scratch_dir: scratch_dir,
+            _lazy_disk: lazy_disk,
+            scratch_ledger,
+            disk_manager,
+            spill_depot,
+            spill_pool,
+            plan: crate::oracle::hash_partition::PartitionPlan::with_bits(3),
+        }
+    }
+
+    /// Drives constrained-grant `COUNT(*)` ingest into disk spill and returns
+    /// the finished worker parts, sealed spill run, and expected counts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if ingest exceeds the 64 KiB pool, fails to spill, or fails to
+    /// finish.
+    fn ingest_count_star_spill(
+        &self,
+        aggs: &[crate::oracle::vortex_engine::agg_state::AggKind],
+        scatter: &crate::oracle::vortex_engine::partitions::ScatterSpec,
+    ) -> (
+        crate::oracle::vortex_engine::ingest::FinishedWorkerParts<u32>,
+        Arc<crate::oracle::vortex_engine::ingest::spill::SealedSpillRun<u32>>,
+        std::collections::HashMap<u32, u64>,
+    ) {
+        use crate::oracle::vortex_engine::german_str::StrArena;
+        use crate::oracle::vortex_engine::ingest::WorkerKeyState;
+
+        let arena = StrArena::default();
+        let mut state = WorkerKeyState::<u32>::new_with_plan_and_depot(
+            aggs,
+            scatter,
+            Some(&self.spill_pool),
+            Some(Arc::clone(&self.spill_depot)),
+            self.plan,
+        )
+        .expect("pooled worker state")
+        .with_disk_manager(Arc::clone(&self.disk_manager));
+        let mut expected_counts = std::collections::HashMap::<u32, u64>::new();
+        for row in 0..20_000u64 {
+            let k = (row % 6_000) as u32;
+            let h = u64::from(k).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            state.ingest_count_only_row(k, h, aggs, &[], &arena);
+            *expected_counts.entry(k).or_insert(0) += 1;
+            assert!(self.spill_pool.reserved() <= 64 << 10);
+        }
+        assert!(
+            state.spilled_bytes() > 0 && state.spilled_records() > 0,
+            "constrained-grant ingest must spill blocks to disk"
+        );
+        assert!(
+            self.scratch_ledger.used() > 0,
+            "spill must charge the process scratch ledger"
+        );
+        let mut finished = state.finish(0, aggs).expect("production finish");
+        let spill = finished.spill.take().expect("sealed spill run");
+        (finished, spill, expected_counts)
+    }
+
+    /// Drives spilled `COUNT(*)` recovery through production merge refill with
+    /// bounded group capacity and verifies exact per-key counts and full
+    /// resource settlement.
+    ///
+    /// # Panics
+    ///
+    /// Panics if recovered counts differ or pool/scratch bytes remain non-zero.
+    fn assert_spilled_count_star_recovery(&self) {
+        use arrow::array::{ArrayRef, UInt32Array};
         use datafusion::common::hash_utils::LocalByteHasher;
 
-        use crate::oracle::vortex_engine::agg_state::AggregateOutputMode;
+        use crate::oracle::vortex_engine::agg_state::{AggKind, AggregateOutputMode};
         use crate::oracle::vortex_engine::german_str::{BYTE_HASHER_SEED, StrStore};
         use crate::oracle::vortex_engine::memory::IngestReservationPool;
         use crate::oracle::vortex_engine::merge::{
             MergeContext, execute_merge_partition_at_with_max_groups,
         };
-        use crate::oracle::vortex_engine::partitions::PartitionInput;
+        use crate::oracle::vortex_engine::partitions::{PartitionInput, ScatterSpec};
         use crate::oracle::vortex_engine::top_k::BorrowedSortVal;
+
+        let aggs = [AggKind::CountStar];
+        let scatter = ScatterSpec::build(&aggs);
+        let (mut finished, spill, expected_counts) = self.ingest_count_star_spill(&aggs, &scatter);
 
         let merge_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
         let mut tracked = TrackedReservation::new("contract_count_merge", &merge_pool);
@@ -1361,7 +1552,7 @@ fn byte_governed_memory_depot_and_engine_ingest_contract() {
             ingest_res: &ingest_res,
         };
         let mut recovered = std::collections::HashMap::<u32, u64>::new();
-        for p in 0..plan.num_partitions() {
+        for p in 0..self.plan.num_partitions() {
             let inp = PartitionInput::<u32> {
                 flushed: std::mem::take(&mut finished.flushed[p]),
                 scattered: std::mem::take(&mut finished.scattered[p]),
@@ -1369,7 +1560,7 @@ fn byte_governed_memory_depot_and_engine_ingest_contract() {
                 null_acc: None,
             };
             let batches = execute_merge_partition_at_with_max_groups(
-                (p, plan.radix_shift()),
+                (p, self.plan.radix_shift()),
                 inp,
                 &merge_ctx,
                 &mut tracked,
@@ -1404,73 +1595,49 @@ fn byte_governed_memory_depot_and_engine_ingest_contract() {
         );
         drop(tracked);
         assert_eq!(merge_pool.reserved(), 0);
+        drop(spill);
+        drop(finished);
+        self.spill_depot.trim();
+        assert_eq!(self.spill_pool.reserved(), 0);
+        assert_eq!(self.scratch_ledger.used(), 0);
     }
-    drop(spill);
-    drop(finished);
-    spill_depot.trim();
-    assert_eq!(spill_pool.reserved(), 0);
-    assert_eq!(scratch_ledger.used(), 0);
 
-    // 3b. Drive spilled inline-in-key COUNT(*) + SUM(i64) AND typed scatter
-    //     columns (TAG_SCATTER_COLS) through real production merge refill.
-    {
-        use arrow::array::{ArrayRef, Int64Array, UInt32Array};
-        use arrow::datatypes::{DataType, Field, Schema};
-        use datafusion::common::hash_utils::LocalByteHasher;
-
-        use crate::oracle::vortex_engine::agg_state::{
-            AggregateOutputMode, NullableVec, TypedScatterCol,
-        };
-        use crate::oracle::vortex_engine::german_str::{BYTE_HASHER_SEED, StrStore};
-        use crate::oracle::vortex_engine::key_layout::{FixedKeySchema, GroupKey, KeyLayout};
-        use crate::oracle::vortex_engine::memory::IngestReservationPool;
-        use crate::oracle::vortex_engine::merge::{
-            MergeContext, execute_merge_partition_at_with_max_groups,
-        };
-        use crate::oracle::vortex_engine::partitions::{PartitionInput, PartitionScatter};
-        use crate::oracle::vortex_engine::top_k::BorrowedSortVal;
-
-        let sum_aggs = [
-            AggKind::CountStar,
-            AggKind::Sum {
-                proj_col: 1,
-                input_type: DataType::Int64,
-                output_type: DataType::Int64,
-                input_nullable: false,
-            },
-        ];
-        let key_cols = [(0usize, Arc::new(Field::new("k", DataType::UInt32, false)))];
-        let mut layout = KeyLayout::FixedU64(
-            FixedKeySchema::try_new(&[(0, DataType::UInt32, false)], 64, false).expect("schema"),
-        );
-        let inline_scatter =
-            ScatterSpec::build_with_inline(&sum_aggs, &[None, None], &key_cols, &mut layout);
-        let sum_shift = inline_scatter
-            .inline_payload
-            .as_ref()
-            .expect("inline payload active")
-            .cols[0]
-            .fixed_col
-            .bit_offset;
+    /// Drives inline-in-key `COUNT(*) + SUM(i64)` scatter bursts into spill and
+    /// returns the finished parts, sealed spill run, and expected per-key
+    /// `(count, sum)` pairs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if worker initialization, spilling, or finish fails.
+    fn ingest_inline_key_spill(
+        &self,
+        sum_aggs: &[crate::oracle::vortex_engine::agg_state::AggKind],
+        inline_scatter: &crate::oracle::vortex_engine::partitions::ScatterSpec,
+        sum_shift: u32,
+        hasher: &datafusion::common::hash_utils::LocalByteHasher,
+    ) -> InlineKeySpillFixture {
+        use crate::oracle::vortex_engine::german_str::StrStore;
+        use crate::oracle::vortex_engine::ingest::WorkerKeyState;
+        use crate::oracle::vortex_engine::key_layout::GroupKey;
 
         let mut inline_state = WorkerKeyState::<u128>::new_with_plan_and_depot(
-            &sum_aggs,
-            &inline_scatter,
-            Some(&spill_pool),
-            Some(Arc::clone(&spill_depot)),
-            plan,
+            sum_aggs,
+            inline_scatter,
+            Some(&self.spill_pool),
+            Some(Arc::clone(&self.spill_depot)),
+            self.plan,
         )
         .expect("inline worker")
-        .with_disk_manager(Arc::clone(&disk_manager));
-        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        .with_disk_manager(Arc::clone(&self.disk_manager));
         let mut expected_inline = std::collections::HashMap::<u32, (i64, i64)>::new();
-        let mut part_bufs: Vec<Vec<u128>> = vec![Vec::new(); plan.num_partitions()];
+        let mut part_bufs: Vec<Vec<u128>> = vec![Vec::new(); self.plan.num_partitions()];
+        let empty_store = StrStore::single(&[], &[]);
         for row in 0..6_000u64 {
             let k = (row % 500) as u32;
             let val = i64::try_from((row % 53) + 1).expect("fits") - 20;
             let pure_k = u128::from(k);
-            let h = pure_k.hash_key(&StrStore::single(&[], &[]), &hasher);
-            let p = plan.partition_for_hash(h);
+            let h = pure_k.hash_key(&empty_store, hasher);
+            let p = self.plan.partition_for_hash(h);
             part_bufs[p].push(pure_k | (u128::from(val.cast_unsigned()) << sum_shift));
             let entry = expected_inline.entry(k).or_insert((0, 0));
             entry.0 += 1;
@@ -1487,88 +1654,51 @@ fn byte_governed_memory_depot_and_engine_ingest_contract() {
             }
         }
         assert!(inline_state.spilled_bytes() > 0);
-        let mut inline_fin = inline_state.finish(0, &sum_aggs).expect("inline finish");
+        let mut inline_fin = inline_state.finish(0, sum_aggs).expect("inline finish");
         let inline_spill = inline_fin.spill.take().expect("inline spill");
-        let merge_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
-        let mut tracked = TrackedReservation::new("contract_inline_merge", &merge_pool);
-        let store = StrStore::single(&[], &[]);
-        let out_schema = Arc::new(Schema::new(vec![
-            Field::new("k", DataType::UInt32, false),
-            Field::new("cnt", DataType::Int64, false),
-            Field::new("sum", DataType::Int64, true),
-        ]));
-        let ingest_res = IngestReservationPool::default();
-        let merge_ctx = MergeContext {
-            aggs: &sum_aggs,
-            scatter_spec: &inline_scatter,
-            mode: AggregateOutputMode::Final,
-            having: &[],
-            top_k: None,
-            num_key_cols: 1,
-            arrow_rows: false,
-            output_schema: &out_schema,
-            store: &store,
-            hasher: &hasher,
-            ingest_res: &ingest_res,
-        };
-        let mut actual_inline = std::collections::HashMap::<u32, (i64, i64)>::new();
-        for p in 0..plan.num_partitions() {
-            let inp = PartitionInput::<u128> {
-                flushed: std::mem::take(&mut inline_fin.flushed[p]),
-                scattered: std::mem::take(&mut inline_fin.scattered[p]),
-                spills: vec![Arc::clone(&inline_spill)],
-                null_acc: None,
-            };
-            let batches = execute_merge_partition_at_with_max_groups(
-                (p, plan.radix_shift()),
-                inp,
-                &merge_ctx,
-                &mut tracked,
-                64,
-                &|k_opt, _| {
-                    BorrowedSortVal::U64(Some(u64::from(
-                        u32::try_from(k_opt.expect("non-null") & 0xffff_ffff).expect("u32"),
-                    )))
-                },
-                &|ks| {
-                    let vals: Vec<u32> = ks
-                        .iter()
-                        .map(|k| u32::try_from(k.expect("non-null") & 0xffff_ffff).expect("u32"))
-                        .collect();
-                    Ok(vec![Arc::new(UInt32Array::from(vals)) as ArrayRef])
-                },
-            )
-            .expect("inline merge");
-            for batch in &batches {
-                let ks = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<UInt32Array>()
-                    .expect("k");
-                let cs = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .expect("cnt");
-                let ss = batch
-                    .column(2)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .expect("sum");
-                for i in 0..batch.num_rows() {
-                    actual_inline.insert(ks.value(i), (cs.value(i), ss.value(i)));
-                }
-            }
-        }
-        assert_eq!(actual_inline, expected_inline);
-        drop(inline_spill);
-        drop(inline_fin);
+        (inline_fin, inline_spill, expected_inline)
+    }
+}
 
-        // Typed scatter columns (TAG_SCATTER_COLS) through real production merge refill.
-        let typed_scatter = ScatterSpec::build(&sum_aggs);
-        assert!(!typed_scatter.cols.is_empty());
+/// Returns the `[COUNT(*), SUM(Int64)]` aggregate descriptor pair used by
+/// inline-key and typed-scatter spill recovery tests.
+fn count_sum_aggs() -> [crate::oracle::vortex_engine::agg_state::AggKind; 2] {
+    use crate::oracle::vortex_engine::agg_state::AggKind;
+
+    [
+        AggKind::CountStar,
+        AggKind::Sum {
+            proj_col: 1,
+            input_type: DataType::Int64,
+            output_type: DataType::Int64,
+            input_nullable: false,
+        },
+    ]
+}
+
+/// Returns the `(k: UInt32, cnt: Int64, sum: Int64?)` output schema for
+/// `COUNT(*) + SUM(i64)` spill-merge tests.
+fn count_sum_output_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("k", DataType::UInt32, false),
+        Field::new("cnt", DataType::Int64, false),
+        Field::new("sum", DataType::Int64, true),
+    ]))
+}
+
+impl SpillContractEnv {
+    /// Writes a 512-row typed `I64` scatter spill run and returns the sealed
+    /// run together with expected per-key `(count, sum)` totals.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the spill store cannot be created, written, or sealed.
+    fn write_typed_scatter_spill(&self) -> TypedScatterSpillFixture {
+        use crate::oracle::vortex_engine::agg_state::{NullableVec, TypedScatterCol};
+        use crate::oracle::vortex_engine::partitions::PartitionScatter;
+
         let mut typed_store = crate::oracle::vortex_engine::ingest::spill::SpillStore::<u32>::new(
-            &disk_manager,
+            &self.disk_manager,
             1,
             None,
         )
@@ -1603,12 +1733,150 @@ fn byte_governed_memory_depot_and_engine_ingest_contract() {
                 .finish_writing(0, None, None)
                 .expect("seal typed"),
         );
+        (typed_sealed, expected_typed)
+    }
+
+    /// Drives spilled inline-in-key `COUNT(*) + SUM(i64)` through production
+    /// merge refill and verifies exact recovery.
+    ///
+    /// # Panics
+    ///
+    /// Panics if inline payload activation, merge recovery, or cleanup fails.
+    fn assert_inline_key_spill_recovery(&self) {
+        use arrow::array::{ArrayRef, UInt32Array};
+        use datafusion::common::hash_utils::LocalByteHasher;
+
+        use crate::oracle::vortex_engine::agg_state::AggregateOutputMode;
+        use crate::oracle::vortex_engine::german_str::{BYTE_HASHER_SEED, StrStore};
+        use crate::oracle::vortex_engine::key_layout::{FixedKeySchema, KeyLayout};
+        use crate::oracle::vortex_engine::memory::IngestReservationPool;
+        use crate::oracle::vortex_engine::merge::{
+            MergeContext, execute_merge_partition_at_with_max_groups,
+        };
+        use crate::oracle::vortex_engine::partitions::{PartitionInput, ScatterSpec};
+        use crate::oracle::vortex_engine::top_k::BorrowedSortVal;
+
+        let sum_aggs = count_sum_aggs();
+        let key_cols = [(0usize, Arc::new(Field::new("k", DataType::UInt32, false)))];
+        let mut layout = KeyLayout::FixedU64(
+            FixedKeySchema::try_new(&[(0, DataType::UInt32, false)], 64, false).expect("schema"),
+        );
+        let inline_scatter =
+            ScatterSpec::build_with_inline(&sum_aggs, &[None, None], &key_cols, &mut layout);
+        let sum_shift = inline_scatter
+            .inline_payload
+            .as_ref()
+            .expect("inline payload active")
+            .cols[0]
+            .fixed_col
+            .bit_offset;
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let (mut inline_fin, inline_spill, expected_inline) =
+            self.ingest_inline_key_spill(&sum_aggs, &inline_scatter, u32::from(sum_shift), &hasher);
+
+        let merge_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+        let mut tracked = TrackedReservation::new("contract_inline_merge", &merge_pool);
+        let store = StrStore::single(&[], &[]);
+        let out_schema = count_sum_output_schema();
+        let ingest_res = IngestReservationPool::default();
+        let merge_ctx = MergeContext {
+            aggs: &sum_aggs,
+            scatter_spec: &inline_scatter,
+            mode: AggregateOutputMode::Final,
+            having: &[],
+            top_k: None,
+            num_key_cols: 1,
+            arrow_rows: false,
+            output_schema: &out_schema,
+            store: &store,
+            hasher: &hasher,
+            ingest_res: &ingest_res,
+        };
+        let mut actual_inline = std::collections::HashMap::<u32, (i64, i64)>::new();
+        for p in 0..self.plan.num_partitions() {
+            let inp = PartitionInput::<u128> {
+                flushed: std::mem::take(&mut inline_fin.flushed[p]),
+                scattered: std::mem::take(&mut inline_fin.scattered[p]),
+                spills: vec![Arc::clone(&inline_spill)],
+                null_acc: None,
+            };
+            let batches = execute_merge_partition_at_with_max_groups(
+                (p, self.plan.radix_shift()),
+                inp,
+                &merge_ctx,
+                &mut tracked,
+                64,
+                &|k_opt, _| {
+                    BorrowedSortVal::U64(Some(u64::from(
+                        u32::try_from(k_opt.expect("non-null") & 0xffff_ffff).expect("u32"),
+                    )))
+                },
+                &|ks| {
+                    let vals: Vec<u32> = ks
+                        .iter()
+                        .map(|k| u32::try_from(k.expect("non-null") & 0xffff_ffff).expect("u32"))
+                        .collect();
+                    Ok(vec![Arc::new(UInt32Array::from(vals)) as ArrayRef])
+                },
+            )
+            .expect("inline merge");
+            collect_u32_count_sum_batches(&batches, &mut actual_inline);
+        }
+        assert_eq!(actual_inline, expected_inline);
+        drop(inline_spill);
+        drop(inline_fin);
+        drop(tracked);
+        assert_eq!(merge_pool.reserved(), 0);
+        self.spill_depot.trim();
+        assert_eq!(self.spill_pool.reserved(), 0);
+        assert_eq!(self.scratch_ledger.used(), 0);
+    }
+
+    /// Drives typed scatter columns (`TAG_SCATTER_COLS`) through spill and
+    /// production merge refill and verifies exact recovery and cleanup.
+    ///
+    /// # Panics
+    ///
+    /// Panics if typed scatter spill write, merge refill, or cleanup fails.
+    fn assert_typed_scatter_spill_recovery(&self) {
+        use arrow::array::{ArrayRef, UInt32Array};
+        use datafusion::common::hash_utils::LocalByteHasher;
+
+        use crate::oracle::vortex_engine::agg_state::AggregateOutputMode;
+        use crate::oracle::vortex_engine::german_str::{BYTE_HASHER_SEED, StrStore};
+        use crate::oracle::vortex_engine::memory::IngestReservationPool;
+        use crate::oracle::vortex_engine::merge::{
+            MergeContext, execute_merge_partition_at_with_max_groups,
+        };
+        use crate::oracle::vortex_engine::partitions::{PartitionInput, ScatterSpec};
+        use crate::oracle::vortex_engine::top_k::BorrowedSortVal;
+
+        let sum_aggs = count_sum_aggs();
+        let typed_scatter = ScatterSpec::build(&sum_aggs);
+        assert!(!typed_scatter.cols.is_empty());
+        let (typed_sealed, expected_typed) = self.write_typed_scatter_spill();
+
+        let merge_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+        let mut tracked = TrackedReservation::new("contract_typed_merge", &merge_pool);
+        let store = StrStore::single(&[], &[]);
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let out_schema = count_sum_output_schema();
+        let ingest_res = IngestReservationPool::default();
         let typed_ctx = MergeContext {
+            aggs: &sum_aggs,
             scatter_spec: &typed_scatter,
-            ..merge_ctx
+            mode: AggregateOutputMode::Final,
+            having: &[],
+            top_k: None,
+            num_key_cols: 1,
+            arrow_rows: false,
+            output_schema: &out_schema,
+            store: &store,
+            hasher: &hasher,
+            ingest_res: &ingest_res,
         };
         let typed_batches = execute_merge_partition_at_with_max_groups(
-            (0, plan.radix_shift()),
+            (0, self.plan.radix_shift()),
             PartitionInput {
                 spills: vec![typed_sealed],
                 ..Default::default()
@@ -1624,77 +1892,86 @@ fn byte_governed_memory_depot_and_engine_ingest_contract() {
         )
         .expect("typed scatter merge");
         let mut actual_typed = std::collections::HashMap::<u32, (i64, i64)>::new();
-        for batch in &typed_batches {
-            let ks = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .expect("k");
-            let cs = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("cnt");
-            let ss = batch
-                .column(2)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("sum");
-            for i in 0..batch.num_rows() {
-                actual_typed.insert(ks.value(i), (cs.value(i), ss.value(i)));
-            }
-        }
+        collect_u32_count_sum_batches(&typed_batches, &mut actual_typed);
         assert_eq!(actual_typed, expected_typed);
         drop(tracked);
         assert_eq!(merge_pool.reserved(), 0);
-        spill_depot.trim();
-        assert_eq!(spill_pool.reserved(), 0);
-        assert_eq!(scratch_ledger.used(), 0);
+        self.spill_depot.trim();
+        assert_eq!(self.spill_pool.reserved(), 0);
+        assert_eq!(self.scratch_ledger.used(), 0);
     }
 
-    // 4. Real CancellationToken mid-spill aborts production ingest/finish,
-    //    deletes the spill file, and releases 100% of governed memory & scratch.
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let mut cancel_state = WorkerKeyState::<u32>::new_with_plan_and_depot(
-        &aggs,
-        &scatter,
-        Some(&spill_pool),
-        Some(Arc::clone(&spill_depot)),
-        plan,
-    )
-    .expect("cancel worker state")
-    .with_disk_manager(disk_manager)
-    .with_cancel(cancel.clone());
-    for row in 0..16_000u64 {
-        let k = (row % 5_000) as u32;
-        let h = u64::from(k).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        cancel_state.ingest_count_only_row(k, h, &aggs, &[], &arena);
-        assert!(spill_pool.reserved() <= 64 << 10);
+    /// Verifies that cancelling a `CancellationToken` mid-spill aborts ingest,
+    /// deletes spill files, and returns pool and scratch bytes to zero.
+    ///
+    /// # Panics
+    ///
+    /// Panics if ingest does not spill before cancel, cancellation error is
+    /// not propagated, or memory/scratch leaks remain.
+    fn assert_cancel_mid_spill_cleanup(&self) {
+        use crate::oracle::vortex_engine::agg_state::AggKind;
+        use crate::oracle::vortex_engine::german_str::StrArena;
+        use crate::oracle::vortex_engine::ingest::WorkerKeyState;
+        use crate::oracle::vortex_engine::partitions::ScatterSpec;
+
+        let aggs = [AggKind::CountStar];
+        let scatter = ScatterSpec::build(&aggs);
+        let arena = StrArena::default();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut cancel_state = WorkerKeyState::<u32>::new_with_plan_and_depot(
+            &aggs,
+            &scatter,
+            Some(&self.spill_pool),
+            Some(Arc::clone(&self.spill_depot)),
+            self.plan,
+        )
+        .expect("cancel worker state")
+        .with_disk_manager(Arc::clone(&self.disk_manager))
+        .with_cancel(cancel.clone());
+        for row in 0..16_000u64 {
+            let k = (row % 5_000) as u32;
+            let h = u64::from(k).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            cancel_state.ingest_count_only_row(k, h, &aggs, &[], &arena);
+            assert!(self.spill_pool.reserved() <= 64 << 10);
+        }
+        assert!(
+            cancel_state.spilled_bytes() > 0,
+            "cancellation test must reach active disk spill before cancel"
+        );
+        cancel.cancel();
+        for row in 16_000..17_000u64 {
+            let k = (row % 5_000) as u32;
+            let h = u64::from(k).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            cancel_state.ingest_count_only_row(k, h, &aggs, &[], &arena);
+        }
+        let cancel_err = cancel_state
+            .finish(0, &aggs)
+            .err()
+            .expect("cancelled spill must propagate error");
+        assert!(
+            matches!(
+                cancel_err,
+                datafusion::error::DataFusionError::Execution(ref msg) if msg.contains("cancelled")
+            ),
+            "expected cancellation error, got {cancel_err}"
+        );
+        self.spill_depot.trim();
+        assert_eq!(self.spill_pool.reserved(), 0);
+        assert_eq!(self.scratch_ledger.used(), 0);
     }
-    assert!(
-        cancel_state.spilled_bytes() > 0,
-        "cancellation test must reach active disk spill before cancel"
-    );
-    cancel.cancel();
-    for row in 16_000..17_000u64 {
-        let k = (row % 5_000) as u32;
-        let h = u64::from(k).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        cancel_state.ingest_count_only_row(k, h, &aggs, &[], &arena);
-    }
-    let cancel_err = cancel_state
-        .finish(0, &aggs)
-        .err()
-        .expect("cancelled spill must propagate error");
-    assert!(
-        matches!(
-            cancel_err,
-            datafusion::error::DataFusionError::Execution(ref msg) if msg.contains("cancelled")
-        ),
-        "expected cancellation error, got {cancel_err}"
-    );
-    spill_depot.trim();
-    assert_eq!(spill_pool.reserved(), 0);
-    assert_eq!(scratch_ledger.used(), 0);
+}
+
+/// Verifies continuous checkout ownership, merge layout fit with stepped OOM
+/// floor refusal, and partition batch packing with sub-split routing.
+///
+/// # Panics
+///
+/// Panics if checkout reservations, leader region shares, OOM floor refusal,
+/// or partition packing deviate from budget bounds.
+fn assert_continuous_checkout_and_merge_layout_fit() {
+    use crate::oracle::hash_partition::{
+        SubSplitFilter, batch_region_bytes, pack_partitions_within_budget,
+    };
 
     // 5. Continuous checkout ownership: checking out a parked buffer admits
     //    its actual backing capacity BEFORE releasing the depot reservation.
@@ -1754,11 +2031,31 @@ fn byte_governed_memory_depot_and_engine_ingest_contract() {
     fit_depot.trim();
     assert_eq!(fit_pool.reserved(), 0);
 
-    // 6. Partition batch packing and sub-split routing stay within budget.
+    // Partition batch packing and sub-split routing stay within budget.
     let two = batch_region_bytes(3200, 16, 0);
     let mut packed = Vec::new();
     pack_partitions_within_budget(&[1600, 1600, 1600, 1600], 16, 0, two, &mut packed);
     assert_eq!(packed.len(), 2);
     let root = SubSplitFilter::root_with_limit(11, 64);
     assert!(root.can_refine());
+}
+
+/// Realistic-scale contract covering byte-governed memory reclaim, depot
+/// pressure trim, layout-aware engine ingest sizing, dense u32 eligibility,
+/// and partition budget packing.
+#[test]
+fn byte_governed_memory_depot_and_engine_ingest_contract() {
+    use crate::oracle::hash_partition::{PARTITION_SLICE_BYTES, t1_open_bytes_with_default};
+    use crate::oracle::vortex_engine::ingest::l2_max_entries_for_budget;
+
+    assert_governed_depot_pressure_trim_and_dense_u32();
+    assert!(l2_max_entries_for_budget(4, 1, 16, 16 << 20) > 16_384);
+    assert!(t1_open_bytes_with_default(512 << 10, 30_000, 32) <= PARTITION_SLICE_BYTES);
+
+    let env = SpillContractEnv::new();
+    env.assert_spilled_count_star_recovery();
+    env.assert_inline_key_spill_recovery();
+    env.assert_typed_scatter_spill_recovery();
+    env.assert_cancel_mid_spill_cleanup();
+    assert_continuous_checkout_and_merge_layout_fit();
 }

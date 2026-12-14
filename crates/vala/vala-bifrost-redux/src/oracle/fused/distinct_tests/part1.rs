@@ -229,22 +229,14 @@ fn acceptance_3_4_single_and_partial_final() {
     );
 }
 
-#[test]
-fn dictionary_encoded_distinct_and_group_keys() {
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-    let dict_dt = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
-    assert_eq!(
-        DistinctValKind::from_data_type(&dict_dt),
-        Some(DistinctValKind::Bytes)
-    );
-
+/// Builds two dictionary-encoded `(grp, key, val)` batches whose dictionary
+/// code assignments are reversed across batches.
+fn build_reversed_dict_batches(dict_dt: &DataType) -> (RecordBatch, RecordBatch) {
     let schema = Arc::new(Schema::new(vec![
         Field::new("grp", dict_dt.clone(), true),
         Field::new("key", dict_dt.clone(), true),
         Field::new("val", DataType::Int64, true),
     ]));
-
-    // Batch 1 dictionary: grp values ["a", "b"], key values ["x", "y"] -> "x" is code 0.
     let b1 = RecordBatch::try_new(
         Arc::clone(&schema),
         vec![
@@ -266,8 +258,6 @@ fn dictionary_encoded_distinct_and_group_keys() {
         ],
     )
     .expect("b1");
-
-    // Batch 2 dictionary has REVERSED codes: grp ["b", "a"], key ["y", "x"] -> "x" is code 1!
     let b2 = RecordBatch::try_new(
         schema,
         vec![
@@ -289,7 +279,18 @@ fn dictionary_encoded_distinct_and_group_keys() {
         ],
     )
     .expect("b2");
+    (b1, b2)
+}
 
+#[test]
+fn dictionary_encoded_distinct_and_group_keys() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let dict_dt = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+    assert_eq!(
+        DistinctValKind::from_data_type(&dict_dt),
+        Some(DistinctValKind::Bytes)
+    );
+    let (b1, b2) = build_reversed_dict_batches(&dict_dt);
     let spec = FusedDistinctSpec {
         group_cols: vec![(0, dict_dt.clone())],
         distincts: vec![DistinctColSpec {
@@ -463,6 +464,35 @@ fn distinct_oom_returns_error_and_releases_reservations() {
     );
 }
 
+/// Asserts that `out` contains a single consolidated global row `(cnt_d, sum, cnt)`.
+fn assert_global_distinct_rider_row(out: &RecordBatch, cnt_d: i64, sum: i64, cnt: i64) {
+    assert_eq!(out.num_rows(), 1, "global must emit 1 consolidated row");
+    assert_eq!(
+        out.column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count distinct")
+            .value(0),
+        cnt_d
+    );
+    assert_eq!(
+        out.column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("sum")
+            .value(0),
+        sum
+    );
+    assert_eq!(
+        out.column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count star")
+            .value(0),
+        cnt
+    );
+}
+
 #[test]
 fn global_count_distinct_and_riders_single_and_partial_final() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
@@ -470,30 +500,19 @@ fn global_count_distinct_and_riders_single_and_partial_final() {
         Field::new("k", DataType::Int64, true),
         Field::new("v", DataType::Int64, true),
     ]));
-    let batch1 = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(Int64Array::from(vec![Some(1)])),
-            Arc::new(Int64Array::from(vec![Some(10)])),
-        ],
-    )
-    .expect("batch1");
-    let batch2 = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(Int64Array::from(vec![Some(2)])),
-            Arc::new(Int64Array::from(vec![Some(20)])),
-        ],
-    )
-    .expect("batch2");
-    let combined = RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(Int64Array::from(vec![Some(1), Some(2)])),
-            Arc::new(Int64Array::from(vec![Some(10), Some(20)])),
-        ],
-    )
-    .expect("combined");
+    let mk_batch = |ks: Vec<Option<i64>>, vs: Vec<Option<i64>>| {
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ks)),
+                Arc::new(Int64Array::from(vs)),
+            ],
+        )
+        .expect("batch")
+    };
+    let batch1 = mk_batch(vec![Some(1)], vec![Some(10)]);
+    let batch2 = mk_batch(vec![Some(2)], vec![Some(20)]);
+    let combined = mk_batch(vec![Some(1), Some(2)], vec![Some(10), Some(20)]);
 
     let make_spec = |mode| FusedDistinctSpec {
         group_cols: Vec::new(),
@@ -518,7 +537,6 @@ fn global_count_distinct_and_riders_single_and_partial_final() {
         output_mode: mode,
     };
 
-    // 1. Single mode over (1, 10), (2, 20) -> single global row (2, 30, 2).
     let mut single = FusedDistinctAggregator::new(
         make_spec(AggregateOutputMode::Single),
         Arc::clone(&pool),
@@ -526,41 +544,9 @@ fn global_count_distinct_and_riders_single_and_partial_final() {
     );
     single.ingest_batch(&combined).expect("single ingest");
     let single_out = single.finish_final().expect("single finish");
-    assert_eq!(
-        single_out.num_rows(),
-        1,
-        "global must emit 1 consolidated row"
-    );
-    assert_eq!(
-        single_out
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("count distinct")
-            .value(0),
-        2
-    );
-    assert_eq!(
-        single_out
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("sum")
-            .value(0),
-        30
-    );
-    assert_eq!(
-        single_out
-            .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("count star")
-            .value(0),
-        2
-    );
+    assert_global_distinct_rider_row(&single_out, 2, 30, 2);
     assert_eq!(pool.reserved(), 0);
 
-    // 2. Partial -> Final mode across two partial workers.
     let mut p1 = FusedDistinctAggregator::new(
         make_spec(AggregateOutputMode::Partial),
         Arc::clone(&pool),
@@ -587,51 +573,17 @@ fn global_count_distinct_and_riders_single_and_partial_final() {
     final_agg.merge_partial(s1).expect("merge s1");
     final_agg.merge_partial(s2).expect("merge s2");
     let final_out = final_agg.finish_final().expect("final finish");
-    assert_eq!(
-        final_out.num_rows(),
-        1,
-        "global Partial->Final must emit 1 consolidated row"
-    );
-    assert_eq!(
-        final_out
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("count distinct")
-            .value(0),
-        2
-    );
-    assert_eq!(
-        final_out
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("sum")
-            .value(0),
-        30
-    );
-    assert_eq!(
-        final_out
-            .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("count star")
-            .value(0),
-        2
-    );
+    assert_global_distinct_rider_row(&final_out, 2, 30, 2);
     assert_eq!(pool.reserved(), 0);
 }
 
-#[test]
-fn minmax_riders_emit_exact_admitted_arrow_types() {
+/// Builds the multi-type `MIN`/`MAX` rider input batch and [`FusedDistinctSpec`].
+fn build_minmax_rider_types_fixture(ts_dt: &DataType) -> (RecordBatch, FusedDistinctSpec) {
     use arrow::array::{
         Date32Array, Date64Array, Float32Array, Int8Array, Int16Array, TimestampMicrosecondArray,
         UInt8Array, UInt16Array, UInt32Array,
     };
-    use arrow::datatypes::TimeUnit;
 
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-    let ts_dt = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")));
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int32, true),
         Field::new("c_i8", DataType::Int8, true),
@@ -665,7 +617,14 @@ fn minmax_riders_emit_exact_admitted_arrow_types() {
         ],
     )
     .expect("batch");
-
+    let min = |col_idx, dt| RiderColSpec {
+        col_idx: Some(col_idx),
+        kind: RiderKind::Min { data_type: dt },
+    };
+    let max = |col_idx, dt| RiderColSpec {
+        col_idx: Some(col_idx),
+        kind: RiderKind::Max { data_type: dt },
+    };
     let spec = FusedDistinctSpec {
         group_cols: Vec::new(),
         distincts: vec![DistinctColSpec {
@@ -674,165 +633,66 @@ fn minmax_riders_emit_exact_admitted_arrow_types() {
             val_kind: DistinctValKind::I32,
         }],
         riders: vec![
-            RiderColSpec {
-                col_idx: Some(1),
-                kind: RiderKind::Min {
-                    data_type: DataType::Int8,
-                },
-            },
-            RiderColSpec {
-                col_idx: Some(2),
-                kind: RiderKind::Max {
-                    data_type: DataType::Int16,
-                },
-            },
-            RiderColSpec {
-                col_idx: Some(3),
-                kind: RiderKind::Min {
-                    data_type: DataType::Int32,
-                },
-            },
-            RiderColSpec {
-                col_idx: Some(4),
-                kind: RiderKind::Min {
-                    data_type: DataType::UInt8,
-                },
-            },
-            RiderColSpec {
-                col_idx: Some(5),
-                kind: RiderKind::Max {
-                    data_type: DataType::UInt16,
-                },
-            },
-            RiderColSpec {
-                col_idx: Some(6),
-                kind: RiderKind::Max {
-                    data_type: DataType::UInt32,
-                },
-            },
-            RiderColSpec {
-                col_idx: Some(7),
-                kind: RiderKind::Min {
-                    data_type: DataType::Float32,
-                },
-            },
-            RiderColSpec {
-                col_idx: Some(8),
-                kind: RiderKind::Max {
-                    data_type: DataType::Date32,
-                },
-            },
-            RiderColSpec {
-                col_idx: Some(9),
-                kind: RiderKind::Min {
-                    data_type: DataType::Date64,
-                },
-            },
-            RiderColSpec {
-                col_idx: Some(10),
-                kind: RiderKind::Max {
-                    data_type: ts_dt.clone(),
-                },
-            },
+            min(1, DataType::Int8),
+            max(2, DataType::Int16),
+            min(3, DataType::Int32),
+            min(4, DataType::UInt8),
+            max(5, DataType::UInt16),
+            max(6, DataType::UInt32),
+            min(7, DataType::Float32),
+            max(8, DataType::Date32),
+            min(9, DataType::Date64),
+            max(10, ts_dt.clone()),
         ],
         output_mode: AggregateOutputMode::Single,
     };
+    (batch, spec)
+}
+
+/// Asserts column `idx` of `out` has Arrow data type `dt` and downcast scalar
+/// value `expected` at row 0.
+fn assert_col0_prim<A>(out: &RecordBatch, idx: usize, dt: &DataType, expected: A::Native)
+where
+    A: arrow::array::ArrowPrimitiveType,
+    A::Native: PartialEq + std::fmt::Debug,
+{
+    assert_eq!(out.column(idx).data_type(), dt);
+    assert_eq!(
+        out.column(idx)
+            .as_any()
+            .downcast_ref::<arrow::array::PrimitiveArray<A>>()
+            .expect("primitive col")
+            .value(0),
+        expected
+    );
+}
+
+#[test]
+fn minmax_riders_emit_exact_admitted_arrow_types() {
+    use arrow::datatypes::{
+        Date32Type, Date64Type, Float32Type, Int8Type, Int16Type, Int32Type, TimeUnit,
+        TimestampMicrosecondType, UInt8Type, UInt16Type, UInt32Type,
+    };
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let ts_dt = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")));
+    let (batch, spec) = build_minmax_rider_types_fixture(&ts_dt);
 
     let mut agg = FusedDistinctAggregator::new(spec, Arc::clone(&pool), None);
     agg.ingest_batch(&batch).expect("ingest");
     let out = agg.finish_final().expect("finish");
 
     assert_eq!(out.num_rows(), 1);
-    assert_eq!(out.column(1).data_type(), &DataType::Int8);
-    assert_eq!(
-        out.column(1)
-            .as_any()
-            .downcast_ref::<Int8Array>()
-            .expect("i8")
-            .value(0),
-        -5
-    );
-    assert_eq!(out.column(2).data_type(), &DataType::Int16);
-    assert_eq!(
-        out.column(2)
-            .as_any()
-            .downcast_ref::<Int16Array>()
-            .expect("i16")
-            .value(0),
-        200
-    );
-    assert_eq!(out.column(3).data_type(), &DataType::Int32);
-    assert_eq!(
-        out.column(3)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .expect("i32")
-            .value(0),
-        -1000
-    );
-    assert_eq!(out.column(4).data_type(), &DataType::UInt8);
-    assert_eq!(
-        out.column(4)
-            .as_any()
-            .downcast_ref::<UInt8Array>()
-            .expect("u8")
-            .value(0),
-        3
-    );
-    assert_eq!(out.column(5).data_type(), &DataType::UInt16);
-    assert_eq!(
-        out.column(5)
-            .as_any()
-            .downcast_ref::<UInt16Array>()
-            .expect("u16")
-            .value(0),
-        90
-    );
-    assert_eq!(out.column(6).data_type(), &DataType::UInt32);
-    assert_eq!(
-        out.column(6)
-            .as_any()
-            .downcast_ref::<UInt32Array>()
-            .expect("u32")
-            .value(0),
-        900
-    );
-    assert_eq!(out.column(7).data_type(), &DataType::Float32);
-    assert_eq!(
-        out.column(7)
-            .as_any()
-            .downcast_ref::<Float32Array>()
-            .expect("f32")
-            .value(0),
-        1.5_f32
-    );
-    assert_eq!(out.column(8).data_type(), &DataType::Date32);
-    assert_eq!(
-        out.column(8)
-            .as_any()
-            .downcast_ref::<Date32Array>()
-            .expect("d32")
-            .value(0),
-        19_500
-    );
-    assert_eq!(out.column(9).data_type(), &DataType::Date64);
-    assert_eq!(
-        out.column(9)
-            .as_any()
-            .downcast_ref::<Date64Array>()
-            .expect("d64")
-            .value(0),
-        1_000_000
-    );
-    assert_eq!(out.column(10).data_type(), &ts_dt);
-    assert_eq!(
-        out.column(10)
-            .as_any()
-            .downcast_ref::<TimestampMicrosecondArray>()
-            .expect("ts")
-            .value(0),
-        500
-    );
+    assert_col0_prim::<Int8Type>(&out, 1, &DataType::Int8, -5);
+    assert_col0_prim::<Int16Type>(&out, 2, &DataType::Int16, 200);
+    assert_col0_prim::<Int32Type>(&out, 3, &DataType::Int32, -1000);
+    assert_col0_prim::<UInt8Type>(&out, 4, &DataType::UInt8, 3);
+    assert_col0_prim::<UInt16Type>(&out, 5, &DataType::UInt16, 90);
+    assert_col0_prim::<UInt32Type>(&out, 6, &DataType::UInt32, 900);
+    assert_col0_prim::<Float32Type>(&out, 7, &DataType::Float32, 1.5_f32);
+    assert_col0_prim::<Date32Type>(&out, 8, &DataType::Date32, 19_500);
+    assert_col0_prim::<Date64Type>(&out, 9, &DataType::Date64, 1_000_000);
+    assert_col0_prim::<TimestampMicrosecondType>(&out, 10, &ts_dt, 500);
     assert_eq!(pool.reserved(), 0);
 }
 
@@ -952,14 +812,13 @@ fn merged_output_retains_reservation_until_dropped() {
     );
 
     let output = super::merge_workers_to_retained(
-        agg.spec.clone(),
+        super::MergeParallelConfig::for_test(
+            agg.spec.clone(),
+            AggregateOutputMode::Single,
+            Arc::clone(&pool),
+            1,
+        ),
         vec![agg],
-        AggregateOutputMode::Single,
-        Arc::clone(&pool),
-        1,
-        None,
-        None,
-        None,
     )
     .expect("merge_workers_to_retained");
     assert!(
@@ -1043,45 +902,9 @@ fn global_zero_rider_uses_unit_stream_and_preserves_empty_and_all_null() {
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Proves grouped 0-rider distinct tracks only all-NULL distinct groups in
-/// its compact presence table, and Q09-style riders fold immediately into
-/// unique per-worker group slots with zero per-row rider scatter.
-#[test]
-fn grouped_zero_rider_presence_and_immediate_q09_rider_folding() {
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
-    let n = 10_000usize;
-    let mut regions = Vec::with_capacity(n);
-    let mut users = Vec::with_capacity(n);
-    let mut vals = Vec::with_capacity(n);
-    for i in 0..n {
-        let region = i64::try_from(i % 5).expect("0..5");
-        regions.push(region);
-        // Region 4 has ONLY NULL distinct values; regions 0..4 have 10 unique users each.
-        if region == 4 {
-            users.push(None);
-        } else {
-            users.push(Some(i64::try_from((i / 5) % 10).expect("0..10")));
-        }
-        vals.push(i64::try_from((i % 7) + 1).expect("1..7"));
-    }
-
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("region", DataType::Int64, false),
-        Field::new("uid", DataType::Int64, true),
-        Field::new("val", DataType::Int64, false),
-    ]));
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(Int64Array::from(regions)),
-            Arc::new(Int64Array::from(users)),
-            Arc::new(Int64Array::from(vals.clone())),
-        ],
-    )
-    .expect("batch");
-
-    // 1. Q08-style grouped distinct with 0 riders:
-    //    only the all-NULL group (region 4) enters the compact presence table.
+/// Verifies Q08-style 0-rider distinct tracks only the all-NULL group in its
+/// compact presence table and preserves count `0` for region `4`.
+fn assert_q08_zero_rider_presence(pool: &Arc<dyn MemoryPool>, batch: &RecordBatch) {
     let q08_spec = FusedDistinctSpec {
         group_cols: vec![(0, DataType::Int64)],
         distincts: vec![DistinctColSpec {
@@ -1092,13 +915,9 @@ fn grouped_zero_rider_presence_and_immediate_q09_rider_folding() {
         riders: Vec::new(),
         output_mode: AggregateOutputMode::Single,
     };
-    let mut q08_agg = FusedDistinctAggregator::new(q08_spec, Arc::clone(&pool), None);
-    q08_agg.ingest_batch(&batch).expect("ingest q08");
-    assert_eq!(
-        q08_agg.worker_group_count(),
-        1,
-        "grouped 0-rider distinct must track ONLY all-null distinct groups, never 10K raw rows"
-    );
+    let mut q08_agg = FusedDistinctAggregator::new(q08_spec, Arc::clone(pool), None);
+    q08_agg.ingest_batch(batch).expect("ingest q08");
+    assert_eq!(q08_agg.worker_group_count(), 1);
     let q08_out = q08_agg.finish_final().expect("finish q08");
     assert_eq!(q08_out.num_rows(), 5);
     let g_col = q08_out
@@ -1118,15 +937,17 @@ fn grouped_zero_rider_presence_and_immediate_q09_rider_folding() {
     for reg in 0..4i64 {
         assert_eq!(q08_map.get(&reg), Some(&10));
     }
-    assert_eq!(
-        q08_map.get(&4),
-        Some(&0),
-        "all-null distinct group must be preserved with count 0"
-    );
+    assert_eq!(q08_map.get(&4), Some(&0));
     assert_eq!(pool.reserved(), 0);
+}
 
-    // 2. Q09-style grouped distinct WITH SUM, COUNT(*), AVG riders:
-    //    folded immediately into 5 worker-local group slots (NOT 10,000 rider rows!).
+/// Verifies Q09-style grouped distinct with `SUM`/`COUNT(*)`/`AVG` riders
+/// folds immediately into 5 worker-local slots and emits exact results.
+fn assert_q09_immediate_rider_folding(
+    pool: &Arc<dyn MemoryPool>,
+    batch: &RecordBatch,
+    vals: &[i64],
+) {
     let q09_spec = FusedDistinctSpec {
         group_cols: vec![(0, DataType::Int64)],
         distincts: vec![DistinctColSpec {
@@ -1155,13 +976,9 @@ fn grouped_zero_rider_presence_and_immediate_q09_rider_folding() {
         ],
         output_mode: AggregateOutputMode::Single,
     };
-    let mut q09_agg = FusedDistinctAggregator::new(q09_spec, Arc::clone(&pool), None);
-    q09_agg.ingest_batch(&batch).expect("ingest q09");
-    assert_eq!(
-        q09_agg.worker_group_count(),
-        5,
-        "Q09 riders must fold immediately into 5 unique group accumulators, never 10K rows"
-    );
+    let mut q09_agg = FusedDistinctAggregator::new(q09_spec, Arc::clone(pool), None);
+    q09_agg.ingest_batch(batch).expect("ingest q09");
+    assert_eq!(q09_agg.worker_group_count(), 5);
     let q09_out = q09_agg.finish_final().expect("finish q09");
     assert_eq!(q09_out.num_rows(), 5);
     let g_col = q09_out
@@ -1205,41 +1022,48 @@ fn grouped_zero_rider_presence_and_immediate_q09_rider_folding() {
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Proves generation-based dictionary-code deduplication skips repeated
-/// codes before byte resolution/copy/hash for both global (`Q05`) and
-/// grouped (`Q10`/`Q13`) dictionary columns while preserving exact
-/// cross-dictionary byte equality.
+/// Proves grouped 0-rider distinct tracks only all-NULL distinct groups in
+/// its compact presence table, and Q09-style riders fold immediately into
+/// unique per-worker group slots with zero per-row rider scatter.
 #[test]
-fn dict_code_dedup_skips_repeated_codes_and_preserves_cross_dict_equality() {
-    use crate::storage::file_cache::UncachedFlatDictReservation;
-    use vortex::buffer::Buffer;
+fn grouped_zero_rider_presence_and_immediate_q09_rider_folding() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
+    let n = 10_000usize;
+    let mut regions = Vec::with_capacity(n);
+    let mut users = Vec::with_capacity(n);
+    let mut vals = Vec::with_capacity(n);
+    for i in 0..n {
+        let region = i64::try_from(i % 5).expect("0..5");
+        regions.push(region);
+        users.push((region != 4).then(|| i64::try_from((i / 5) % 10).expect("0..10")));
+        vals.push(i64::try_from((i % 7) + 1).expect("1..7"));
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("region", DataType::Int64, false),
+        Field::new("uid", DataType::Int64, true),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(regions)),
+            Arc::new(Int64Array::from(users)),
+            Arc::new(Int64Array::from(vals.clone())),
+        ],
+    )
+    .expect("batch");
 
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    assert_q08_zero_rider_presence(&pool, &batch);
+    assert_q09_immediate_rider_folding(&pool, &batch, &vals);
+}
 
-    // Dict 1: ["alpha", "beta", "gamma"]
-    let dict1 = RetainedFlatDict::Uncached(Arc::new(UncachedFlatDictReservation {
-        flat: FlatDict {
-            offsets: Buffer::from_iter([0u32, 5, 9, 14]),
-            bytes: b"alphabetagamma".to_vec(),
-            is_binary: false,
-            is_sorted: true,
-            empty_code: None,
-        },
-        reservation: None,
-    }));
-    // Dict 2: ["gamma", "delta", "alpha"] (overlapping values at different codes!)
-    let dict2 = RetainedFlatDict::Uncached(Arc::new(UncachedFlatDictReservation {
-        flat: FlatDict {
-            offsets: Buffer::from_iter([0u32, 5, 10, 15]),
-            bytes: b"gammadeltaalpha".to_vec(),
-            is_binary: false,
-            is_sorted: false,
-            empty_code: None,
-        },
-        reservation: None,
-    }));
-
-    // 1. Global string distinct (Q05-style): 2 tiles on dict1 + 1 tile on dict2.
+/// Verifies global string dictionary code-dedup skips repeated codes across
+/// tiles and preserves cross-dictionary byte equality.
+fn assert_global_dict_code_dedup(
+    pool: &Arc<dyn MemoryPool>,
+    dict1: &RetainedFlatDict,
+    dict2: &RetainedFlatDict,
+) {
     let global_spec = FusedDistinctSpec {
         group_cols: Vec::new(),
         distincts: vec![DistinctColSpec {
@@ -1250,7 +1074,7 @@ fn dict_code_dedup_skips_repeated_codes_and_preserves_cross_dict_equality() {
         riders: Vec::new(),
         output_mode: AggregateOutputMode::Single,
     };
-    let mut g_agg = FusedDistinctAggregator::new(global_spec, Arc::clone(&pool), None);
+    let mut g_agg = FusedDistinctAggregator::new(global_spec, Arc::clone(pool), None);
     let codes_tile_1: Vec<u32> = (0..1_000)
         .map(|i| u32::try_from(i % 3).expect("0..3"))
         .collect();
@@ -1269,34 +1093,25 @@ fn dict_code_dedup_skips_repeated_codes_and_preserves_cross_dict_equality() {
         .ingest_tile(
             1_000,
             &[Some(TileColumn::DictFlatU32 {
-                dict: &dict1,
+                dict: dict1,
                 codes: tile1,
             })],
         )
         .expect("ingest dict1 tile1");
-    // Same dictionary on tile2: all 1,000 codes already seen -> 0 new arena bytes!
     let arena_after_t1 = g_agg.arena_len_bytes();
     assert_eq!(arena_after_t1, b"alphabetagamma".len());
     g_agg
         .ingest_tile(
             1_000,
             &[Some(TileColumn::DictFlatU32 {
-                dict: &dict1,
+                dict: dict1,
                 codes: tile2,
             })],
         )
         .expect("ingest dict1 tile2");
-    assert_eq!(
-        g_agg.arena_len_bytes(),
-        arena_after_t1,
-        "second tile sharing dict1 must copy 0 bytes into arena"
-    );
-    assert_eq!(
-        g_agg.dict_code_dedup_skips(),
-        1_997,
-        "2,000 rows over 3 dict codes must skip 1,997 repeated code lookups"
-    );
-    // Switch to dict2 (3 codes, 2 overlapping with dict1 + 1 new "delta"):
+    assert_eq!(g_agg.arena_len_bytes(), arena_after_t1);
+    assert_eq!(g_agg.dict_code_dedup_skips(), 1_997);
+
     let codes_dict2: Vec<u32> = (0..600)
         .map(|i| u32::try_from(i % 3).expect("0..3"))
         .collect();
@@ -1304,7 +1119,7 @@ fn dict_code_dedup_skips_repeated_codes_and_preserves_cross_dict_equality() {
         .ingest_tile(
             600,
             &[Some(TileColumn::DictFlatU32 {
-                dict: &dict2,
+                dict: dict2,
                 codes: PrimitiveTile {
                     values: &codes_dict2,
                     validity: TileValidity::AllValid,
@@ -1314,8 +1129,7 @@ fn dict_code_dedup_skips_repeated_codes_and_preserves_cross_dict_equality() {
         .expect("ingest dict2");
     assert_eq!(
         g_agg.arena_len_bytes(),
-        b"alphabetagamma".len() + b"gammadeltaalpha".len(),
-        "each dictionary interns each unique code at most once"
+        b"alphabetagamma".len() + b"gammadeltaalpha".len()
     );
     assert_eq!(g_agg.dict_code_dedup_skips(), 1_997 + 597);
     let g_out = g_agg.finish_final().expect("finish global dict");
@@ -1324,13 +1138,17 @@ fn dict_code_dedup_skips_repeated_codes_and_preserves_cross_dict_equality() {
         .as_any()
         .downcast_ref::<Int64Array>()
         .expect("cnt");
-    // Exact cross-dictionary union: {"alpha", "beta", "gamma", "delta"} = 4.
     assert_eq!(cnts.value(0), 4);
     assert_eq!(pool.reserved(), 0);
+}
 
-    // 2. Grouped dictionary group-key + dictionary distinct column (Q10/Q13-style):
-    //    proves BOTH group and distinct DictCodeCaches skip repeated codes
-    //    and preserve cross-dictionary byte equality.
+/// Verifies grouped dictionary group-key + distinct code-dedup skips repeated
+/// codes in O(1) and merges overlapping values across distinct dictionaries.
+fn assert_grouped_dict_code_dedup(
+    pool: &Arc<dyn MemoryPool>,
+    dict1: &RetainedFlatDict,
+    dict2: &RetainedFlatDict,
+) {
     let grouped_spec = FusedDistinctSpec {
         group_cols: vec![(0, DataType::Utf8)],
         distincts: vec![DistinctColSpec {
@@ -1341,67 +1159,40 @@ fn dict_code_dedup_skips_repeated_codes_and_preserves_cross_dict_equality() {
         riders: Vec::new(),
         output_mode: AggregateOutputMode::Single,
     };
-    let mut grp_agg = FusedDistinctAggregator::new(grouped_spec, Arc::clone(&pool), None);
-    let grp_codes_1: Vec<u32> = (0..600)
+    let mut grp_agg = FusedDistinctAggregator::new(grouped_spec, Arc::clone(pool), None);
+    let grp_codes: Vec<u32> = (0..600)
         .map(|i| u32::try_from(i % 3).expect("0..3"))
         .collect();
-    let dist_codes_1: Vec<u32> = (0..600)
+    let dist_codes: Vec<u32> = (0..600)
         .map(|i| u32::try_from((i / 3) % 3).expect("0..3"))
         .collect();
-    grp_agg
-        .ingest_tile(
-            600,
-            &[
-                Some(TileColumn::DictFlatU32 {
-                    dict: &dict1,
-                    codes: PrimitiveTile {
-                        values: &grp_codes_1,
-                        validity: TileValidity::AllValid,
-                    },
-                }),
-                Some(TileColumn::DictFlatU32 {
-                    dict: &dict1,
-                    codes: PrimitiveTile {
-                        values: &dist_codes_1,
-                        validity: TileValidity::AllValid,
-                    },
-                }),
-            ],
-        )
-        .expect("ingest grouped dict1");
-    assert_eq!(
-        grp_agg.dict_code_dedup_skips(),
-        (600 - 3) + (600 - 3),
-        "grouped group+distinct dict caches must skip all repeated codes in O(1)"
-    );
-    let arena_after_dict1 = grp_agg.arena_len_bytes();
-    assert_eq!(
-        arena_after_dict1,
-        b"alphabetagamma".len(),
-        "dict group keys use zero-copy DictCodeRef (0 arena bytes); only the Bytes distinct column interns once per unique code"
-    );
-    // Second tile on dict2 (overlapping "alpha"/"gamma" + new "delta"):
-    grp_agg
-        .ingest_tile(
-            600,
-            &[
-                Some(TileColumn::DictFlatU32 {
-                    dict: &dict2,
-                    codes: PrimitiveTile {
-                        values: &grp_codes_1,
-                        validity: TileValidity::AllValid,
-                    },
-                }),
-                Some(TileColumn::DictFlatU32 {
-                    dict: &dict2,
-                    codes: PrimitiveTile {
-                        values: &dist_codes_1,
-                        validity: TileValidity::AllValid,
-                    },
-                }),
-            ],
-        )
-        .expect("ingest grouped dict2");
+    for dict in [dict1, dict2] {
+        grp_agg
+            .ingest_tile(
+                600,
+                &[
+                    Some(TileColumn::DictFlatU32 {
+                        dict,
+                        codes: PrimitiveTile {
+                            values: &grp_codes,
+                            validity: TileValidity::AllValid,
+                        },
+                    }),
+                    Some(TileColumn::DictFlatU32 {
+                        dict,
+                        codes: PrimitiveTile {
+                            values: &dist_codes,
+                            validity: TileValidity::AllValid,
+                        },
+                    }),
+                ],
+            )
+            .expect("ingest grouped dict");
+        if std::ptr::eq(dict, dict1) {
+            assert_eq!(grp_agg.dict_code_dedup_skips(), (600 - 3) + (600 - 3));
+            assert_eq!(grp_agg.arena_len_bytes(), b"alphabetagamma".len());
+        }
+    }
     let grp_out = grp_agg.finish_final().expect("finish grouped dict");
     let g_col = grp_out
         .column(0)
@@ -1417,141 +1208,109 @@ fn dict_code_dedup_skips_repeated_codes_and_preserves_cross_dict_equality() {
     for r in 0..grp_out.num_rows() {
         by_grp.insert(g_col.value(r).to_owned(), d_col.value(r));
     }
-    // "alpha" & "gamma" appear in both dicts -> union of all 4 distinct strings!
     assert_eq!(by_grp.get("alpha"), Some(&4));
     assert_eq!(by_grp.get("gamma"), Some(&4));
-    // "beta" only in dict1 -> 3 distinct strings; "delta" only in dict2 -> 3 distinct strings.
     assert_eq!(by_grp.get("beta"), Some(&3));
     assert_eq!(by_grp.get("delta"), Some(&3));
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Proves `ingest_tile` retains charged headroom without per-tile shrink
-/// thrash and strictly pre-admits both initial scratch and subsequent
-/// 8,192-pair block-roll allocations before mutating state.
+/// Proves generation-based dictionary-code deduplication skips repeated
+/// codes before byte resolution/copy/hash for both global (`Q05`) and
+/// grouped (`Q10`/`Q13`) dictionary columns while preserving exact
+/// cross-dictionary byte equality.
 #[test]
-fn no_per_tile_reservation_shrink_thrash_and_tight_oom_pre_admission() {
-    use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+fn dict_code_dedup_skips_repeated_codes_and_preserves_cross_dict_equality() {
+    use crate::storage::file_cache::UncachedFlatDictReservation;
+    use vortex::buffer::Buffer;
 
-    /// Test-only [`MemoryPool`] wrapper counting grow and shrink calls.
-    #[derive(Debug)]
-    struct CountingPool {
-        /// Underlying greedy memory pool.
-        inner: GreedyMemoryPool,
-        /// Total `grow` / `try_grow` calls observed.
-        grows: AtomicUsize,
-        /// Total `shrink` calls observed.
-        shrinks: AtomicUsize,
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let dict1 = RetainedFlatDict::Uncached(Arc::new(UncachedFlatDictReservation {
+        flat: FlatDict {
+            offsets: Buffer::from_iter([0u32, 5, 9, 14]),
+            bytes: b"alphabetagamma".to_vec(),
+            is_binary: false,
+            is_sorted: true,
+            empty_code: None,
+        },
+        reservation: None,
+    }));
+    let dict2 = RetainedFlatDict::Uncached(Arc::new(UncachedFlatDictReservation {
+        flat: FlatDict {
+            offsets: Buffer::from_iter([0u32, 5, 10, 15]),
+            bytes: b"gammadeltaalpha".to_vec(),
+            is_binary: false,
+            is_sorted: false,
+            empty_code: None,
+        },
+        reservation: None,
+    }));
+    assert_global_dict_code_dedup(&pool, &dict1, &dict2);
+    assert_grouped_dict_code_dedup(&pool, &dict1, &dict2);
+}
+
+/// Test-only [`MemoryPool`] wrapper counting `grow`/`try_grow` and `shrink` calls.
+#[derive(Debug)]
+struct CountingShrinkPool {
+    /// Underlying greedy memory pool.
+    inner: GreedyMemoryPool,
+    /// Total `grow` / `try_grow` calls observed.
+    grows: AtomicUsize,
+    /// Total `shrink` calls observed.
+    shrinks: AtomicUsize,
+}
+
+impl std::fmt::Display for CountingShrinkPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CountingShrinkPool")
     }
+}
 
-    impl std::fmt::Display for CountingPool {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "CountingPool")
-        }
+impl MemoryPool for CountingShrinkPool {
+    fn name(&self) -> &'static str {
+        "CountingShrinkPool"
     }
-
-    impl MemoryPool for CountingPool {
-        fn name(&self) -> &'static str {
-            "CountingPool"
-        }
-        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
-            self.grows.fetch_add(1, Ordering::Relaxed);
-            self.inner.grow(reservation, additional);
-        }
-        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
-            self.shrinks.fetch_add(1, Ordering::Relaxed);
-            self.inner.shrink(reservation, shrink);
-        }
-        fn try_grow(
-            &self,
-            reservation: &MemoryReservation,
-            additional: usize,
-        ) -> DataFusionResult<()> {
-            self.grows.fetch_add(1, Ordering::Relaxed);
-            self.inner.try_grow(reservation, additional)
-        }
-        fn reserved(&self) -> usize {
-            self.inner.reserved()
-        }
-        fn memory_limit(&self) -> datafusion::execution::memory_pool::MemoryLimit {
-            self.inner.memory_limit()
-        }
-        fn register(&self, consumer: &MemoryConsumer) {
-            self.inner.register(consumer);
-        }
-        fn unregister(&self, consumer: &MemoryConsumer) {
-            self.inner.unregister(consumer);
-        }
+    fn grow(
+        &self,
+        reservation: &datafusion::execution::memory_pool::MemoryReservation,
+        additional: usize,
+    ) {
+        self.grows.fetch_add(1, Ordering::Relaxed);
+        self.inner.grow(reservation, additional);
     }
-
-    let counting = Arc::new(CountingPool {
-        inner: GreedyMemoryPool::new(64 * 1024 * 1024),
-        grows: AtomicUsize::new(0),
-        shrinks: AtomicUsize::new(0),
-    });
-    let pool: Arc<dyn MemoryPool> = Arc::clone(&counting) as Arc<dyn MemoryPool>;
-    let spec = FusedDistinctSpec {
-        group_cols: vec![(0, DataType::Int64)],
-        distincts: vec![DistinctColSpec {
-            col_idx: 1,
-            data_type: DataType::Int64,
-            val_kind: DistinctValKind::I64,
-        }],
-        riders: vec![RiderColSpec {
-            col_idx: None,
-            kind: RiderKind::CountStar,
-        }],
-        output_mode: AggregateOutputMode::Single,
-    };
-    let mut agg = FusedDistinctAggregator::new(spec.clone(), Arc::clone(&pool), None);
-    let grps: Vec<i64> = (0..1_024).map(|i| i % 8).collect();
-    let vals: Vec<i64> = (0..1_024).map(|i| i % 64).collect();
-    for _ in 0..16 {
-        let cols = [
-            Some(TileColumn::I64(PrimitiveTile {
-                values: &grps,
-                validity: TileValidity::AllValid,
-            })),
-            Some(TileColumn::I64(PrimitiveTile {
-                values: &vals,
-                validity: TileValidity::AllValid,
-            })),
-        ];
-        agg.ingest_tile(1_024, &cols).expect("ingest tile");
+    fn shrink(
+        &self,
+        reservation: &datafusion::execution::memory_pool::MemoryReservation,
+        shrink: usize,
+    ) {
+        self.shrinks.fetch_add(1, Ordering::Relaxed);
+        self.inner.shrink(reservation, shrink);
     }
-    assert_eq!(
-        counting.shrinks.load(Ordering::Relaxed),
-        0,
-        "ingest_tile must retain charged headroom and never shrink/regrow per tile"
-    );
-    let out = agg.finish_final().expect("finish");
-    assert_eq!(out.num_rows(), 8);
-    assert_eq!(pool.reserved(), 0);
+    fn try_grow(
+        &self,
+        reservation: &datafusion::execution::memory_pool::MemoryReservation,
+        additional: usize,
+    ) -> DataFusionResult<()> {
+        self.grows.fetch_add(1, Ordering::Relaxed);
+        self.inner.try_grow(reservation, additional)
+    }
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+    fn memory_limit(&self) -> datafusion::execution::memory_pool::MemoryLimit {
+        self.inner.memory_limit()
+    }
+    fn register(&self, consumer: &datafusion::execution::memory_pool::MemoryConsumer) {
+        self.inner.register(consumer);
+    }
+    fn unregister(&self, consumer: &datafusion::execution::memory_pool::MemoryConsumer) {
+        self.inner.unregister(consumer);
+    }
+}
 
-    // Tight OOM pool fails before initial scratch allocation and settles back to 0.
-    let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
-    let mut oom_agg = FusedDistinctAggregator::new(spec, Arc::clone(&tiny_pool), None);
-    let cols = [
-        Some(TileColumn::I64(PrimitiveTile {
-            values: &grps,
-            validity: TileValidity::AllValid,
-        })),
-        Some(TileColumn::I64(PrimitiveTile {
-            values: &vals,
-            validity: TileValidity::AllValid,
-        })),
-    ];
-    let err = oom_agg
-        .ingest_tile(1_024, &cols)
-        .expect_err("64-byte pool must reject pre-admission");
-    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
-    assert_eq!(oom_agg.consumed_rows(), 0);
-    drop(oom_agg);
-    assert_eq!(tiny_pool.reserved(), 0);
-
-    // Boundary OOM: global integer distinct with a 1 KiB pool accepts the
-    // 768-byte initial directories, then MUST refuse the 8,192-pair
-    // block roll (`8_192 * 8 = 65_536 B`) BEFORE allocating it.
+/// Verifies tight boundary OOM pre-admission on the 64 KiB block roll and
+/// zero-rider presence table insert without mutating state or leaking bytes.
+fn assert_boundary_block_roll_and_presence_oom() {
     let global_spec = FusedDistinctSpec {
         group_cols: Vec::new(),
         distincts: vec![DistinctColSpec {
@@ -1594,15 +1353,10 @@ fn no_per_tile_reservation_shrink_thrash_and_tight_oom_pre_admission() {
             .all(|block| block.capacity() == 0)
     );
     assert!(stream.completed_parts.iter().all(Vec::is_empty));
-    assert!(
-        boundary_agg.all_stream_lasts_none(),
-        "stream.last must remain unchanged when block pre-admission fails"
-    );
+    assert!(boundary_agg.all_stream_lasts_none());
     drop(boundary_agg);
     assert_eq!(boundary_pool.reserved(), 0);
 
-    // Zero-rider presence boundary OOM: pool admits scratch for 1 row
-    // (`32 + 8 = 40 B`), then refuses the group-presence table insert.
     let presence_spec = FusedDistinctSpec {
         group_cols: vec![(0, DataType::Int64)],
         distincts: vec![DistinctColSpec {
@@ -1639,13 +1393,81 @@ fn no_per_tile_reservation_shrink_thrash_and_tight_oom_pre_admission() {
     assert_eq!(presence_pool.reserved(), 0);
 }
 
-/// Proves parallel 32-partition merge width-invariance across `W = 1, 2, 4`,
-/// bounded eight-way parallel refinement for both `Single`
-/// count dedup and `Partial` value dedup on `>= 512K` pairs, and clean
-/// cancellation settlement.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn parallel_merge_width_invariance_and_large_bucket_dedup() {
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+/// Proves `ingest_tile` retains charged headroom without per-tile shrink
+/// thrash and strictly pre-admits both initial scratch and subsequent
+/// 8,192-pair block-roll allocations before mutating state.
+#[test]
+fn no_per_tile_reservation_shrink_thrash_and_tight_oom_pre_admission() {
+    let counting = Arc::new(CountingShrinkPool {
+        inner: GreedyMemoryPool::new(64 * 1024 * 1024),
+        grows: AtomicUsize::new(0),
+        shrinks: AtomicUsize::new(0),
+    });
+    let pool: Arc<dyn MemoryPool> = Arc::clone(&counting) as Arc<dyn MemoryPool>;
+    let spec = FusedDistinctSpec {
+        group_cols: vec![(0, DataType::Int64)],
+        distincts: vec![DistinctColSpec {
+            col_idx: 1,
+            data_type: DataType::Int64,
+            val_kind: DistinctValKind::I64,
+        }],
+        riders: vec![RiderColSpec {
+            col_idx: None,
+            kind: RiderKind::CountStar,
+        }],
+        output_mode: AggregateOutputMode::Single,
+    };
+    let mut agg = FusedDistinctAggregator::new(spec.clone(), Arc::clone(&pool), None);
+    let grps: Vec<i64> = (0..1_024).map(|i| i % 8).collect();
+    let vals: Vec<i64> = (0..1_024).map(|i| i % 64).collect();
+    for _ in 0..16 {
+        let cols = [
+            Some(TileColumn::I64(PrimitiveTile {
+                values: &grps,
+                validity: TileValidity::AllValid,
+            })),
+            Some(TileColumn::I64(PrimitiveTile {
+                values: &vals,
+                validity: TileValidity::AllValid,
+            })),
+        ];
+        agg.ingest_tile(1_024, &cols).expect("ingest tile");
+    }
+    assert_eq!(counting.shrinks.load(Ordering::Relaxed), 0);
+    let out = agg.finish_final().expect("finish");
+    assert_eq!(out.num_rows(), 8);
+    assert_eq!(pool.reserved(), 0);
+
+    let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
+    let mut oom_agg = FusedDistinctAggregator::new(spec, Arc::clone(&tiny_pool), None);
+    let cols = [
+        Some(TileColumn::I64(PrimitiveTile {
+            values: &grps,
+            validity: TileValidity::AllValid,
+        })),
+        Some(TileColumn::I64(PrimitiveTile {
+            values: &vals,
+            validity: TileValidity::AllValid,
+        })),
+    ];
+    let err = oom_agg
+        .ingest_tile(1_024, &cols)
+        .expect_err("64-byte pool must reject pre-admission");
+    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+    assert_eq!(oom_agg.consumed_rows(), 0);
+    drop(oom_agg);
+    assert_eq!(tiny_pool.reserved(), 0);
+
+    assert_boundary_block_roll_and_presence_oom();
+}
+
+/// Independent oracle map for `assert_parallel_merge_width_invariance`:
+/// `group -> (distinct_count, sum, count_star)`.
+type WidthInvarianceOracle = HashMap<Option<String>, (i64, i64, i64)>;
+
+/// Builds the 4,000-row batch, spec, and independent oracle for
+/// `assert_parallel_merge_width_invariance`.
+fn build_width_invariance_fixture() -> (RecordBatch, FusedDistinctSpec, WidthInvarianceOracle) {
     let schema = Arc::new(Schema::new(vec![
         Field::new("grp", DataType::Utf8, true),
         Field::new("uid", DataType::Int64, true),
@@ -1653,29 +1475,16 @@ async fn parallel_merge_width_invariance_and_large_bucket_dedup() {
     ]));
     let n = 4_000usize;
     let groups: Vec<Option<String>> = (0..n)
-        .map(|i| {
-            if i % 50 == 0 {
-                None
-            } else {
-                Some(format!("g{}", i % 12))
-            }
-        })
+        .map(|i| (!i.is_multiple_of(50)).then(|| format!("g{}", i % 12)))
         .collect();
     let uids: Vec<Option<i64>> = (0..n)
-        .map(|i| {
-            if i % 12 == 11 {
-                None
-            } else {
-                Some(i64::try_from((i * 17) % 250).expect("fits"))
-            }
-        })
+        .map(|i| (i % 12 != 11).then(|| i64::try_from((i * 17) % 250).expect("fits")))
         .collect();
     let vals: Vec<i64> = (0..n)
         .map(|i| i64::try_from((i % 19) + 1).expect("fits"))
         .collect();
-
     let full_batch = RecordBatch::try_new(
-        Arc::clone(&schema),
+        schema,
         vec![
             Arc::new(StringArray::from(groups)),
             Arc::new(Int64Array::from(uids)),
@@ -1683,7 +1492,6 @@ async fn parallel_merge_width_invariance_and_large_bucket_dedup() {
         ],
     )
     .expect("full batch");
-
     let spec = FusedDistinctSpec {
         group_cols: vec![(0, DataType::Utf8)],
         distincts: vec![DistinctColSpec {
@@ -1707,57 +1515,57 @@ async fn parallel_merge_width_invariance_and_large_bucket_dedup() {
         output_mode: AggregateOutputMode::Single,
     };
 
-    // Independent oracle computed directly from the generated input arrays
-    // (not by comparing wider widths only to W=1).
     let mut expected_oracle: HashMap<Option<String>, (i64, i64, i64)> = HashMap::new();
-    {
-        let mut distinct_sets: HashMap<Option<String>, std::collections::HashSet<i64>> =
-            HashMap::new();
-        for i in 0..n {
-            let g = if i % 50 == 0 {
-                None
-            } else {
-                Some(format!("g{}", i % 12))
-            };
-            let v = i64::try_from((i % 19) + 1).expect("fits");
-            let entry = expected_oracle.entry(g.clone()).or_insert((0, 0, 0));
-            entry.1 += v;
-            entry.2 += 1;
-            if i % 12 != 11 {
-                distinct_sets
-                    .entry(g)
-                    .or_default()
-                    .insert(i64::try_from((i * 17) % 250).expect("fits"));
-            }
-        }
-        for (g, set) in distinct_sets {
-            if let Some(entry) = expected_oracle.get_mut(&g) {
-                entry.0 = i64::try_from(set.len()).expect("fits");
-            }
+    let mut distinct_sets: HashMap<Option<String>, std::collections::HashSet<i64>> = HashMap::new();
+    for i in 0..n {
+        let g = (!i.is_multiple_of(50)).then(|| format!("g{}", i % 12));
+        let v = i64::try_from((i % 19) + 1).expect("fits");
+        let entry = expected_oracle.entry(g.clone()).or_insert((0, 0, 0));
+        entry.1 += v;
+        entry.2 += 1;
+        if i % 12 != 11 {
+            distinct_sets
+                .entry(g)
+                .or_default()
+                .insert(i64::try_from((i * 17) % 250).expect("fits"));
         }
     }
+    for (g, set) in distinct_sets {
+        if let Some(entry) = expected_oracle.get_mut(&g) {
+            entry.0 = i64::try_from(set.len()).expect("fits");
+        }
+    }
+    (full_batch, spec, expected_oracle)
+}
+
+/// Verifies `merge_workers_parallel` produces exact parity against an
+/// independent oracle across widths `W = 1, 2, 4` and releases all memory.
+async fn assert_parallel_merge_width_invariance(pool: &Arc<dyn MemoryPool>) {
+    let (full_batch, spec, expected_oracle) = build_width_invariance_fixture();
+    let n = full_batch.num_rows();
 
     for width in [1usize, 2, 4] {
         let chunk_len = n / width;
-        let mut workers = Vec::with_capacity(width);
-        for w in 0..width {
-            let start = w * chunk_len;
-            let len = if w + 1 == width { n - start } else { chunk_len };
-            let slice = full_batch.slice(start, len);
-            let mut agg = FusedDistinctAggregator::new_for_worker(
-                spec.clone(),
-                Arc::clone(&pool),
-                None,
-                u32::try_from(w).expect("fits"),
-            );
-            agg.ingest_batch(&slice).expect("ingest slice");
-            workers.push(agg);
-        }
+        let workers = (0..width)
+            .map(|w| {
+                let start = w * chunk_len;
+                let len = if w + 1 == width { n - start } else { chunk_len };
+                let mut agg = FusedDistinctAggregator::new_for_worker(
+                    spec.clone(),
+                    Arc::clone(pool),
+                    None,
+                    u32::try_from(w).expect("fits"),
+                );
+                agg.ingest_batch(&full_batch.slice(start, len))
+                    .expect("ingest slice");
+                agg
+            })
+            .collect();
         let (out, out_res) = merge_workers_parallel(
             spec.clone(),
             workers,
             AggregateOutputMode::Single,
-            Arc::clone(&pool),
+            Arc::clone(pool),
             width,
             None,
             None,
@@ -1768,7 +1576,6 @@ async fn parallel_merge_width_invariance_and_large_bucket_dedup() {
         assert_eq!(pool.reserved(), out.get_array_memory_size());
         drop(out_res);
         assert_eq!(pool.reserved(), 0);
-
         let g_arr = out
             .column(0)
             .as_any()
@@ -1789,47 +1596,39 @@ async fn parallel_merge_width_invariance_and_large_bucket_dedup() {
             .as_any()
             .downcast_ref::<Int64Array>()
             .expect("cnt");
-        let mut map = HashMap::new();
-        for r in 0..out.num_rows() {
-            let k = (!g_arr.is_null(r)).then(|| g_arr.value(r).to_owned());
-            map.insert(k, (d_arr.value(r), s_arr.value(r), c_arr.value(r)));
-        }
-        assert_eq!(
-            map, expected_oracle,
-            "parallel merge width={width} must match independent oracle"
-        );
+        let map: HashMap<_, _> = (0..out.num_rows())
+            .map(|r| {
+                let k = (!g_arr.is_null(r)).then(|| g_arr.value(r).to_owned());
+                (k, (d_arr.value(r), s_arr.value(r), c_arr.value(r)))
+            })
+            .collect();
+        assert_eq!(map, expected_oracle);
     }
+}
 
-    // Parallel owner refinement on >= 512K pairs (`DISTINCT_PARALLEL_THRESHOLD`)
-    // for BOTH Single/Final (`dedup_counts`) and Partial (`dedup_values`).
-    let arena = ByteArena::new();
-    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-    let pair_count: usize = 512_000 + 4_096;
-    let pairs: Vec<super::DistinctPair<(), i64>> = (0..pair_count)
-        .map(|i| {
-            super::DistinctPair::from_key_val(
-                (),
-                i64::try_from(i % 100_000).expect("fits"),
-                &arena,
-                &hasher,
-            )
-        })
-        .collect();
+/// Verifies bounded 8-way parallel owner refinement for global and grouped
+/// `dedup_counts`/`dedup_values` on `>= 512K` pairs.
+fn assert_parallel_owner_refinement_512k(
+    pool: &Arc<dyn MemoryPool>,
+    arena: &ByteArena,
+    hasher: &LocalByteHasher,
+    pairs: &[super::DistinctPair<(), i64>],
+) {
     let plan = PartitionPlan::default_plan();
     let seq_ctx = super::DedupContext {
-        arena: &arena,
-        hasher: &hasher,
-        memory_pool: &pool,
+        arena,
+        hasher,
+        memory_pool: pool,
         ingest_res: None,
         max_dedup_threads: 1,
         cancel: None,
         partition_plan: plan,
-        owner_share: test_owner_share(&pool, 1),
+        owner_share: test_owner_share(pool, 1),
         phase_grant: None,
         workers_probe: None,
     };
     let mut seq_total = 0u64;
-    DistinctPartitionChunks::I64(vec![pairs.clone()])
+    DistinctPartitionChunks::I64(vec![pairs.to_vec()])
         .dedup_counts(&seq_ctx, |(), delta| {
             seq_total += delta;
             Ok(())
@@ -1837,19 +1636,20 @@ async fn parallel_merge_width_invariance_and_large_bucket_dedup() {
         .expect("seq dedup");
     let par_probe = AtomicUsize::new(0);
     let par_ctx = super::DedupContext {
-        arena: &arena,
-        hasher: &hasher,
-        memory_pool: &pool,
-        ingest_res: None,
         max_dedup_threads: 12,
-        cancel: None,
-        partition_plan: plan,
-        owner_share: super::bounded_test_share(&pool, 2 << 20),
-        phase_grant: None,
+        owner_share: super::bounded_test_share(pool, 2 << 20),
         workers_probe: Some(&par_probe),
+        ..seq_ctx
     };
+    let check_parallel = || {
+        assert_eq!(par_ctx.child_workers(), 8);
+        let active = par_probe.swap(0, Ordering::SeqCst);
+        assert!((2..=8).contains(&active), "active workers: {active}");
+        assert_eq!(pool.reserved(), 0);
+    };
+
     let mut par_total = 0u64;
-    DistinctPartitionChunks::I64(vec![pairs.clone()])
+    DistinctPartitionChunks::I64(vec![pairs.to_vec()])
         .dedup_counts(&par_ctx, |(), delta| {
             par_total += delta;
             Ok(())
@@ -1857,16 +1657,10 @@ async fn parallel_merge_width_invariance_and_large_bucket_dedup() {
         .expect("par dedup");
     assert_eq!(seq_total, 100_000);
     assert_eq!(par_total, seq_total);
-    let check_parallel = || {
-        assert_eq!(par_ctx.child_workers(), 8);
-        let active = par_probe.swap(0, Ordering::SeqCst);
-        assert!((2..=8).contains(&active), "active workers: {active}");
-        assert_eq!(pool.reserved(), 0);
-    };
     check_parallel();
 
     let mut partial = Vec::new();
-    DistinctPartitionChunks::I64(vec![pairs.clone()])
+    DistinctPartitionChunks::I64(vec![pairs.to_vec()])
         .dedup_values(&par_ctx, |(), scalar| {
             let super::DistinctScalar::I64(value) = scalar else {
                 panic!("expected i64")
@@ -1879,13 +1673,13 @@ async fn parallel_merge_width_invariance_and_large_bucket_dedup() {
     assert!(partial.into_iter().eq(0..100_000));
     check_parallel();
 
-    let grouped_pairs: Vec<super::DistinctPair<FusedGroupKey, i64>> = (0..pair_count)
+    let grouped_pairs: Vec<super::DistinctPair<FusedGroupKey, i64>> = (0..pairs.len())
         .map(|i| {
             super::DistinctPair::from_key_val(
                 FusedGroupKey::Int64(Some(i64::try_from(i % 16).expect("0..16"))),
                 i64::try_from((i / 16) % 2_000).expect("fits"),
-                &arena,
-                &hasher,
+                arena,
+                hasher,
             )
         })
         .collect();
@@ -1920,22 +1714,27 @@ async fn parallel_merge_width_invariance_and_large_bucket_dedup() {
             .eq((0..16).flat_map(|g| (0..2_000).map(move |v| (g, v))))
     );
     check_parallel();
+}
 
-    // In-flight inner-loop cancellation proof through the caller-level
-    // `DistinctPartitionChunks::dedup_values` entry point: cancel the token
-    // from the callback on the first emitted value so `dedup_bucket_with`
-    // must observe cancellation at its 4,096-pair inner-loop check mid-bucket
-    // (~9,375 pairs per sub-bucket) and settle all reservations back to 0.
+/// Verifies inner-loop `dedup_values` cancellation and live parallel
+/// `dedup_counts` cancellation both abort cleanly with zero residual pool.
+fn assert_dedup_inflight_and_live_parallel_cancel(
+    pool: &Arc<dyn MemoryPool>,
+    arena: &ByteArena,
+    hasher: &LocalByteHasher,
+    pairs: Vec<super::DistinctPair<(), i64>>,
+) {
+    let plan = PartitionPlan::default_plan();
     let active_cancel = CancellationToken::new();
     let active_ctx = super::DedupContext {
-        arena: &arena,
-        hasher: &hasher,
-        memory_pool: &pool,
+        arena,
+        hasher,
+        memory_pool: pool,
         ingest_res: None,
         max_dedup_threads: 1,
         cancel: Some(&active_cancel),
         partition_plan: plan,
-        owner_share: test_owner_share(&pool, 1),
+        owner_share: test_owner_share(pool, 1),
         phase_grant: None,
         workers_probe: None,
     };
@@ -1950,20 +1749,10 @@ async fn parallel_merge_width_invariance_and_large_bucket_dedup() {
             Ok(())
         },
     );
-    assert!(
-        matches!(cancel_res, Err(DataFusionError::Execution(_))),
-        "in-flight inner-loop cancellation must interrupt dedup_values mid-bucket, got {cancel_res:?}"
-    );
-    assert!(
-        emitted_before_cancel > 0 && emitted_before_cancel < 4_096,
-        "dedup_values must abort inside the 4,096-pair inner loop (emitted={emitted_before_cancel})"
-    );
+    assert!(matches!(cancel_res, Err(DataFusionError::Execution(_))));
+    assert!(emitted_before_cancel > 0 && emitted_before_cancel < 4_096);
     assert_eq!(pool.reserved(), 0);
 
-    // Live (non-pre-cancelled) parallel cancellation through
-    // `DistinctPartitionChunks::dedup_counts` with `max_dedup_threads = 4`:
-    // wait until >= 2 workers have actively started work before cancelling
-    // a fresh token, then assert Execution error and 0 settlement.
     let live_cancel = CancellationToken::new();
     let live_workers = Arc::new(AtomicUsize::new(0));
     let cancel_trigger = live_cancel.clone();
@@ -1976,29 +1765,192 @@ async fn parallel_merge_width_invariance_and_large_bucket_dedup() {
         cancel_trigger.cancel();
     });
     let par_cancel_ctx = super::DedupContext {
-        arena: &arena,
-        hasher: &hasher,
-        memory_pool: &pool,
-        ingest_res: None,
         max_dedup_threads: 4,
         cancel: Some(&live_cancel),
-        partition_plan: plan,
-        owner_share: par_ctx.owner_share,
-        phase_grant: None,
+        owner_share: super::bounded_test_share(pool, 2 << 20),
         workers_probe: Some(&live_workers),
+        ..active_ctx
     };
     let par_cancel_res =
         DistinctPartitionChunks::I64(vec![pairs]).dedup_counts(&par_cancel_ctx, |(), _| Ok(()));
     cancel_thread.join().expect("cancel trigger thread");
-    assert!(
-        live_workers.load(Ordering::SeqCst) >= 1,
-        "parallel dedup workers must have started before live cancel fired"
-    );
-    assert!(
-        matches!(par_cancel_res, Err(DataFusionError::Execution(_))),
-        "live cancelled parallel dedup_counts must return Execution error, got {par_cancel_res:?}"
-    );
+    assert!(live_workers.load(Ordering::SeqCst) >= 1);
+    assert!(matches!(par_cancel_res, Err(DataFusionError::Execution(_))));
     assert_eq!(pool.reserved(), 0);
+}
+
+/// Proves parallel 32-partition merge width-invariance across `W = 1, 2, 4`,
+/// bounded eight-way parallel refinement for both `Single`
+/// count dedup and `Partial` value dedup on `>= 512K` pairs, and clean
+/// cancellation settlement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_merge_width_invariance_and_large_bucket_dedup() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+    assert_parallel_merge_width_invariance(&pool).await;
+
+    let arena = ByteArena::new();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let pair_count: usize = 512_000 + 4_096;
+    let pairs: Vec<super::DistinctPair<(), i64>> = (0..pair_count)
+        .map(|i| {
+            super::DistinctPair::from_key_val(
+                (),
+                i64::try_from(i % 100_000).expect("fits"),
+                &arena,
+                &hasher,
+            )
+        })
+        .collect();
+    assert_parallel_owner_refinement_512k(&pool, &arena, &hasher, &pairs);
+    assert_dedup_inflight_and_live_parallel_cancel(&pool, &arena, &hasher, pairs);
+}
+
+/// Pool wrapper enforcing a 2-worker [`std::sync::Barrier`] rendezvous during
+/// `FusedDistinct::merge_partition` allocations and optional leader OOM injection.
+#[derive(Debug)]
+struct BarrierMergeCapPool {
+    /// Underlying peak-tracking memory pool.
+    inner: Arc<crate::oracle::fused::test_support::PeakTrackingPool>,
+    /// Whether the merge-stage rendezvous probe is armed.
+    armed: std::sync::atomic::AtomicBool,
+    /// Whether the barrier leader injects `ResourcesExhausted` after rendezvous.
+    fail_on_leader: std::sync::atomic::AtomicBool,
+    /// Two-thread barrier proving genuine concurrent merge-worker overlap.
+    barrier: Arc<std::sync::Barrier>,
+    /// Number of merge-worker threads that have claimed a slot on `barrier`.
+    rendezvous_claimed: AtomicUsize,
+    /// Number of merge-worker threads currently inside the rendezvous window.
+    in_flight_merge_workers: AtomicUsize,
+    /// Peak simultaneous merge-worker threads observed inside the rendezvous window.
+    peak_concurrent_merge_workers: AtomicUsize,
+    /// Count of merge-partition `try_grow` allocations admitted by sibling workers.
+    merge_grows_admitted: AtomicUsize,
+}
+
+impl BarrierMergeCapPool {
+    /// Constructs an unarmed barrier-probe pool wrapping `inner`.
+    fn new(
+        inner: Arc<crate::oracle::fused::test_support::PeakTrackingPool>,
+        fail_on_leader: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            armed: std::sync::atomic::AtomicBool::new(false),
+            fail_on_leader: std::sync::atomic::AtomicBool::new(fail_on_leader),
+            barrier: Arc::new(std::sync::Barrier::new(2)),
+            rendezvous_claimed: AtomicUsize::new(0),
+            in_flight_merge_workers: AtomicUsize::new(0),
+            peak_concurrent_merge_workers: AtomicUsize::new(0),
+            merge_grows_admitted: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl std::fmt::Display for BarrierMergeCapPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BarrierMergeCapPool")
+    }
+}
+
+impl MemoryPool for BarrierMergeCapPool {
+    fn name(&self) -> &'static str {
+        "BarrierMergeCapPool"
+    }
+    fn grow(
+        &self,
+        reservation: &datafusion::execution::memory_pool::MemoryReservation,
+        additional: usize,
+    ) {
+        self.inner.grow(reservation, additional);
+    }
+    fn shrink(
+        &self,
+        reservation: &datafusion::execution::memory_pool::MemoryReservation,
+        shrink: usize,
+    ) {
+        self.inner.shrink(reservation, shrink);
+    }
+    fn try_grow(
+        &self,
+        reservation: &datafusion::execution::memory_pool::MemoryReservation,
+        additional: usize,
+    ) -> DataFusionResult<()> {
+        if self.armed.load(Ordering::SeqCst)
+            && reservation
+                .consumer()
+                .name()
+                .starts_with("FusedDistinct::merge_partition")
+        {
+            let slot = self.rendezvous_claimed.fetch_add(1, Ordering::SeqCst);
+            if slot < 2 {
+                let cur = self.in_flight_merge_workers.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak_concurrent_merge_workers
+                    .fetch_max(cur, Ordering::SeqCst);
+                let wait_res = self.barrier.wait();
+                self.in_flight_merge_workers.fetch_sub(1, Ordering::SeqCst);
+                if wait_res.is_leader() && self.fail_on_leader.load(Ordering::SeqCst) {
+                    return Err(DataFusionError::ResourcesExhausted(
+                        "injected live parallel merge OOM after 2-worker barrier rendezvous"
+                            .to_owned(),
+                    ));
+                }
+            }
+            self.inner.try_grow(reservation, additional)?;
+            self.merge_grows_admitted.fetch_add(1, Ordering::SeqCst);
+            return Ok(());
+        }
+        self.inner.try_grow(reservation, additional)
+    }
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+    fn register(&self, consumer: &datafusion::execution::memory_pool::MemoryConsumer) {
+        self.inner.register(consumer);
+    }
+    fn unregister(&self, consumer: &datafusion::execution::memory_pool::MemoryConsumer) {
+        self.inner.unregister(consumer);
+    }
+}
+
+/// Builds 4 ingested worker aggregators (4,000 rows each) for barrier-merge tests.
+fn build_barrier_merge_workers(
+    spec: &FusedDistinctSpec,
+    pool: &Arc<dyn MemoryPool>,
+) -> Vec<FusedDistinctAggregator> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("grp", DataType::Int64, false),
+        Field::new("uid", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    (0..4usize)
+        .map(|w| {
+            let n = 4_000usize;
+            let grps: Vec<i64> = (0..n)
+                .map(|i| i64::try_from(w * 4_000 + i).expect("fits"))
+                .collect();
+            let uids: Vec<i64> = (0..n)
+                .map(|i| i64::try_from(w * 20_000 + i * 3).expect("fits"))
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(grps)),
+                    Arc::new(Int64Array::from(uids)),
+                    Arc::new(Int64Array::from(vec![7_i64; n])),
+                ],
+            )
+            .expect("batch");
+            let mut agg = FusedDistinctAggregator::new_for_worker(
+                spec.clone(),
+                Arc::clone(pool),
+                None,
+                u32::try_from(w).expect("fits"),
+            );
+            agg.ingest_batch(&batch)
+                .expect("ingest before merge rendezvous");
+            agg
+        })
+        .collect()
 }
 
 /// Proves with a real [`std::sync::Barrier`] rendezvous that `>= 2`
@@ -2008,97 +1960,7 @@ async fn parallel_merge_width_invariance_and_large_bucket_dedup() {
 /// cancels and drains all siblings and settles memory reservations to 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn large_parallel_merge_post_ingest_oom_aborts_siblings_and_settles_zero() {
-    use std::sync::Barrier;
-    use std::sync::atomic::AtomicBool;
-
-    use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
-
     use crate::oracle::fused::test_support::PeakTrackingPool;
-
-    /// Pool wrapper that lets ingest and rider handoff succeed, enforces a
-    /// real 2-worker [`Barrier`] rendezvous when `FusedDistinct::merge_partition`
-    /// workers enter `try_grow` (recording peak concurrent merge workers),
-    /// and optionally injects `ResourcesExhausted` on the barrier leader
-    /// while the sibling merge worker is actively live.
-    #[derive(Debug)]
-    struct BarrierMergeCapPool {
-        /// Underlying peak-tracking memory pool.
-        inner: Arc<PeakTrackingPool>,
-        /// Whether the merge-stage rendezvous probe is armed.
-        armed: AtomicBool,
-        /// Whether the barrier leader should inject `ResourcesExhausted`
-        /// after proving `>= 2` merge workers overlapped.
-        fail_on_leader: AtomicBool,
-        /// Two-thread barrier proving genuine concurrent merge-worker overlap.
-        barrier: Arc<Barrier>,
-        /// Number of merge-worker threads that have claimed a slot on `barrier`.
-        rendezvous_claimed: AtomicUsize,
-        /// Number of merge-worker threads currently inside the rendezvous window.
-        in_flight_merge_workers: AtomicUsize,
-        /// Peak simultaneous merge-worker threads observed inside the rendezvous window.
-        peak_concurrent_merge_workers: AtomicUsize,
-        /// Count of merge-partition `try_grow` allocations admitted by sibling
-        /// workers during parallel merge.
-        merge_grows_admitted: AtomicUsize,
-    }
-
-    impl std::fmt::Display for BarrierMergeCapPool {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "BarrierMergeCapPool")
-        }
-    }
-
-    impl MemoryPool for BarrierMergeCapPool {
-        fn name(&self) -> &'static str {
-            "BarrierMergeCapPool"
-        }
-        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
-            self.inner.grow(reservation, additional);
-        }
-        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
-            self.inner.shrink(reservation, shrink);
-        }
-        fn try_grow(
-            &self,
-            reservation: &MemoryReservation,
-            additional: usize,
-        ) -> DataFusionResult<()> {
-            if self.armed.load(Ordering::SeqCst)
-                && reservation
-                    .consumer()
-                    .name()
-                    .starts_with("FusedDistinct::merge_partition")
-            {
-                let slot = self.rendezvous_claimed.fetch_add(1, Ordering::SeqCst);
-                if slot < 2 {
-                    let cur = self.in_flight_merge_workers.fetch_add(1, Ordering::SeqCst) + 1;
-                    self.peak_concurrent_merge_workers
-                        .fetch_max(cur, Ordering::SeqCst);
-                    let wait_res = self.barrier.wait();
-                    self.in_flight_merge_workers.fetch_sub(1, Ordering::SeqCst);
-                    if wait_res.is_leader() && self.fail_on_leader.load(Ordering::SeqCst) {
-                        return Err(DataFusionError::ResourcesExhausted(
-                            "injected live parallel merge OOM after 2-worker barrier rendezvous"
-                                .to_owned(),
-                        ));
-                    }
-                }
-                self.inner.try_grow(reservation, additional)?;
-                self.merge_grows_admitted.fetch_add(1, Ordering::SeqCst);
-                return Ok(());
-            }
-            self.inner.try_grow(reservation, additional)
-        }
-        fn reserved(&self) -> usize {
-            self.inner.reserved()
-        }
-        fn register(&self, consumer: &MemoryConsumer) {
-            self.inner.register(consumer);
-        }
-        fn unregister(&self, consumer: &MemoryConsumer) {
-            self.inner.unregister(consumer);
-        }
-    }
 
     let spec = FusedDistinctSpec {
         group_cols: vec![(0, DataType::Int64)],
@@ -2123,63 +1985,13 @@ async fn large_parallel_merge_post_ingest_oom_aborts_siblings_and_settles_zero()
         output_mode: AggregateOutputMode::Single,
     };
 
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("grp", DataType::Int64, false),
-        Field::new("uid", DataType::Int64, false),
-        Field::new("val", DataType::Int64, false),
-    ]));
-
-    let build_workers = |pool: &Arc<dyn MemoryPool>| -> Vec<FusedDistinctAggregator> {
-        let mut workers = Vec::with_capacity(4);
-        for w in 0..4usize {
-            let n = 4_000usize;
-            let grps: Vec<i64> = (0..n)
-                .map(|i| i64::try_from(w * 4_000 + i).expect("fits"))
-                .collect();
-            let uids: Vec<i64> = (0..n)
-                .map(|i| i64::try_from(w * 20_000 + i * 3).expect("fits"))
-                .collect();
-            let vals: Vec<i64> = vec![7_i64; n];
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int64Array::from(grps)),
-                    Arc::new(Int64Array::from(uids)),
-                    Arc::new(Int64Array::from(vals)),
-                ],
-            )
-            .expect("batch");
-            let mut agg = FusedDistinctAggregator::new_for_worker(
-                spec.clone(),
-                Arc::clone(pool),
-                None,
-                u32::try_from(w).expect("fits"),
-            );
-            agg.ingest_batch(&batch)
-                .expect("ingest must succeed before merge rendezvous is armed");
-            workers.push(agg);
-        }
-        workers
-    };
-
-    // --- Part 1: Happy-path merge-worker concurrency probe (>= 2 workers overlap via Barrier) ---
     let ok_peak = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
         256 * 1024 * 1024,
     ))));
-    let ok_probe = Arc::new(BarrierMergeCapPool {
-        inner: Arc::clone(&ok_peak),
-        armed: AtomicBool::new(false),
-        fail_on_leader: AtomicBool::new(false),
-        barrier: Arc::new(Barrier::new(2)),
-        rendezvous_claimed: AtomicUsize::new(0),
-        in_flight_merge_workers: AtomicUsize::new(0),
-        peak_concurrent_merge_workers: AtomicUsize::new(0),
-        merge_grows_admitted: AtomicUsize::new(0),
-    });
+    let ok_probe = BarrierMergeCapPool::new(ok_peak, false);
     let ok_pool: Arc<dyn MemoryPool> = Arc::clone(&ok_probe) as Arc<dyn MemoryPool>;
-    let ok_workers = build_workers(&ok_pool);
+    let ok_workers = build_barrier_merge_workers(&spec, &ok_pool);
     ok_probe.armed.store(true, Ordering::SeqCst);
-
     let (ok_batch, ok_res) = merge_workers_parallel(
         spec.clone(),
         ok_workers,
@@ -2195,11 +2007,7 @@ async fn large_parallel_merge_post_ingest_oom_aborts_siblings_and_settles_zero()
         ok_probe
             .peak_concurrent_merge_workers
             .load(Ordering::SeqCst)
-            >= 2,
-        "parallel merge must prove >= 2 merge workers overlap concurrently (peak={})",
-        ok_probe
-            .peak_concurrent_merge_workers
-            .load(Ordering::SeqCst)
+            >= 2
     );
     assert_eq!(ok_batch.num_rows(), 16_000);
     assert_eq!(ok_res.reserved(), ok_batch.get_array_memory_size());
@@ -2207,29 +2015,15 @@ async fn large_parallel_merge_post_ingest_oom_aborts_siblings_and_settles_zero()
     drop(ok_res);
     assert_eq!(ok_pool.reserved(), 0);
 
-    // --- Part 2: Live post-ingest OOM injected at the 2-worker Barrier rendezvous ---
     let oom_peak = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
         256 * 1024 * 1024,
     ))));
-    let oom_probe = Arc::new(BarrierMergeCapPool {
-        inner: Arc::clone(&oom_peak),
-        armed: AtomicBool::new(false),
-        fail_on_leader: AtomicBool::new(true),
-        barrier: Arc::new(Barrier::new(2)),
-        rendezvous_claimed: AtomicUsize::new(0),
-        in_flight_merge_workers: AtomicUsize::new(0),
-        peak_concurrent_merge_workers: AtomicUsize::new(0),
-        merge_grows_admitted: AtomicUsize::new(0),
-    });
+    let oom_probe = BarrierMergeCapPool::new(Arc::clone(&oom_peak), true);
     let oom_pool: Arc<dyn MemoryPool> = Arc::clone(&oom_probe) as Arc<dyn MemoryPool>;
-    let oom_workers = build_workers(&oom_pool);
+    let oom_workers = build_barrier_merge_workers(&spec, &oom_pool);
     let post_ingest_reserved = oom_pool.reserved();
-    assert!(
-        post_ingest_reserved > 0,
-        "workers must hold live ingest reservations before merge"
-    );
+    assert!(post_ingest_reserved > 0);
     oom_probe.armed.store(true, Ordering::SeqCst);
-
     let err = merge_workers_parallel(
         spec,
         oom_workers,
@@ -2242,29 +2036,14 @@ async fn large_parallel_merge_post_ingest_oom_aborts_siblings_and_settles_zero()
     .await
     .map(|(b, _)| b)
     .expect_err("armed barrier leader must inject ResourcesExhausted during parallel merge");
-    assert!(
-        matches!(err, DataFusionError::ResourcesExhausted(_)),
-        "expected ResourcesExhausted, got {err:?}"
-    );
+    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
     assert!(
         oom_probe
             .peak_concurrent_merge_workers
             .load(Ordering::SeqCst)
-            >= 2,
-        "OOM must fire only after >= 2 merge workers genuinely overlapped via Barrier (peak={})",
-        oom_probe
-            .peak_concurrent_merge_workers
-            .load(Ordering::SeqCst)
+            >= 2
     );
-    assert_eq!(
-        oom_pool.reserved(),
-        0,
-        "all ingest, handoff, and sibling merge reservations must settle to 0 after merge OOM"
-    );
-    assert!(
-        oom_probe.merge_grows_admitted.load(Ordering::SeqCst) >= 1,
-        "sibling merge worker must have admitted a live merge reservation before unwinding"
-    );
+    assert_eq!(oom_pool.reserved(), 0);
+    assert!(oom_probe.merge_grows_admitted.load(Ordering::SeqCst) >= 1);
     assert!(oom_peak.peak_reserved() >= post_ingest_reserved);
 }
-

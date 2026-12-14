@@ -1,5 +1,7 @@
 //! Worker scatter and replay accounting tests.
 
+use super::super::super::german_str::HashedGermanStr;
+use super::super::RedecodeCtx;
 use super::*;
 
 /// Scatter cancellation polls only at physical block rollover boundaries,
@@ -7,134 +9,145 @@ use super::*;
 #[test]
 fn scatter_cancellation_polls_only_at_block_boundaries() {
     use crate::oracle::fused::test_support::count_thread_allocation_stats;
-    use datafusion::execution::memory_pool::GreedyMemoryPool;
-    use std::sync::Arc;
 
     let (_, control) = count_thread_allocation_stats(|| std::hint::black_box(vec![0_u8; 4096]));
     assert!(control.total_calls() >= 1);
     assert!(control.allocated_bytes >= 4096);
 
-    // Non-RLE singleton bursts across four full blocks, then cancel.
-    {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
-        let cancel = CancellationToken::new();
-        let mut worker = WorkerKeyState::<u64>::new_with_plan(
-            &[],
-            &ScatterSpec::build(&[]),
-            Some(&pool),
-            PartitionPlan::default_plan(),
-        )
-        .expect("worker")
-        .with_cancel(cancel.clone());
+    assert_non_rle_scatter_cancellation_boundaries();
+    assert_rle_scatter_cancellation_boundaries();
+}
 
-        let block_len = worker.block_records[0];
-        assert_eq!(block_len, 4_088);
+/// Verifies non-RLE singleton bursts poll cancellation strictly on block
+/// rollovers and leave reservations clean on cancellation.
+fn assert_non_rle_scatter_cancellation_boundaries() {
+    use crate::oracle::fused::test_support::count_thread_allocation_stats;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use std::sync::Arc;
 
-        SCATTER_CANCEL_POLLS.set(0);
-        worker.push_scatter_keys_burst(0, &[0]);
-        assert_eq!(SCATTER_CANCEL_POLLS.get(), 1);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let cancel = CancellationToken::new();
+    let mut worker = WorkerKeyState::<u64>::new_with_plan(
+        &[],
+        &ScatterSpec::build(&[]),
+        Some(&pool),
+        PartitionPlan::default_plan(),
+    )
+    .expect("worker")
+    .with_cancel(cancel.clone());
 
-        let ((), stats) = count_thread_allocation_stats(|| {
-            for k in 1..block_len as u64 {
-                worker.push_scatter_keys_burst(0, &[k]);
-            }
-        });
-        assert_eq!(stats.total_calls(), 0);
-        assert_eq!(stats.allocated_bytes + stats.reallocated_bytes, 0);
-        assert_eq!(SCATTER_CANCEL_POLLS.get(), 1);
+    let block_len = worker.block_records[0];
+    assert_eq!(block_len, 4_088);
 
-        for k in (block_len as u64)..(4 * block_len) as u64 {
+    SCATTER_CANCEL_POLLS.set(0);
+    worker.push_scatter_keys_burst(0, &[0]);
+    assert_eq!(SCATTER_CANCEL_POLLS.get(), 1);
+
+    let ((), stats) = count_thread_allocation_stats(|| {
+        for k in 1..block_len as u64 {
             worker.push_scatter_keys_burst(0, &[k]);
         }
-        assert_eq!(SCATTER_CANCEL_POLLS.get(), 4);
-        assert_eq!(worker.completed_scatter_parts[0].len(), 3);
-        assert_eq!(worker.scatter_parts[0].keys.len(), block_len);
-        let retained_keys: usize = worker.completed_scatter_parts[0]
-            .iter()
-            .map(|part| part.keys.len())
-            .sum::<usize>()
-            + worker.scatter_parts[0].keys.len();
-        assert_eq!(retained_keys, 4 * block_len);
+    });
+    assert_eq!(stats.total_calls(), 0);
+    assert_eq!(stats.allocated_bytes + stats.reallocated_bytes, 0);
+    assert_eq!(SCATTER_CANCEL_POLLS.get(), 1);
 
-        let bytes_before_cancel = worker.allocated_bytes();
-        let reserved_before_cancel = pool.reserved();
-        cancel.cancel();
-        worker.push_scatter_keys_burst(0, &[u64::MAX]);
-
-        assert_eq!(SCATTER_CANCEL_POLLS.get(), 5);
-        assert!(
-            matches!(
-                &worker.oom_err,
-                Some(DataFusionError::Execution(msg)) if msg == "query cancelled"
-            ),
-            "expected query cancelled error, got {:?}",
-            worker.oom_err
-        );
-        assert_eq!(worker.completed_scatter_parts[0].len(), 3);
-        assert_eq!(worker.scatter_parts[0].keys.len(), block_len);
-        assert_eq!(worker.allocated_bytes(), bytes_before_cancel);
-        assert_eq!(pool.reserved(), reserved_before_cancel);
-
-        drop(worker);
-        assert_eq!(pool.reserved(), 0);
+    for k in (block_len as u64)..(4 * block_len) as u64 {
+        worker.push_scatter_keys_burst(0, &[k]);
     }
+    assert_eq!(SCATTER_CANCEL_POLLS.get(), 4);
+    assert_eq!(worker.completed_scatter_parts[0].len(), 3);
+    assert_eq!(worker.scatter_parts[0].keys.len(), block_len);
+    let retained_keys: usize = worker.completed_scatter_parts[0]
+        .iter()
+        .map(|part| part.keys.len())
+        .sum::<usize>()
+        + worker.scatter_parts[0].keys.len();
+    assert_eq!(retained_keys, 4 * block_len);
 
-    // RLE singleton bursts across two full blocks with run length 3, then cancel.
-    {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
-        let cancel = CancellationToken::new();
-        let mut worker = WorkerKeyState::<u64>::new_with_plan(
-            &[],
-            &ScatterSpec::build(&[]),
-            Some(&pool),
-            PartitionPlan::default_plan(),
-        )
-        .expect("worker")
-        .with_cancel(cancel.clone());
+    let bytes_before_cancel = worker.allocated_bytes();
+    let reserved_before_cancel = pool.reserved();
+    cancel.cancel();
+    worker.push_scatter_keys_burst(0, &[u64::MAX]);
 
-        let block_len = worker.block_records[1];
-        SCATTER_CANCEL_POLLS.set(0);
-        worker.push_scatter_rle_burst(0, &[0], &[3]);
-        assert_eq!(SCATTER_CANCEL_POLLS.get(), 1);
+    assert_eq!(SCATTER_CANCEL_POLLS.get(), 5);
+    assert!(
+        matches!(
+            &worker.oom_err,
+            Some(DataFusionError::Execution(msg)) if msg == "query cancelled"
+        ),
+        "expected query cancelled error, got {:?}",
+        worker.oom_err
+    );
+    assert_eq!(worker.completed_scatter_parts[0].len(), 3);
+    assert_eq!(worker.scatter_parts[0].keys.len(), block_len);
+    assert_eq!(worker.allocated_bytes(), bytes_before_cancel);
+    assert_eq!(pool.reserved(), reserved_before_cancel);
 
-        let ((), stats) = count_thread_allocation_stats(|| {
-            for k in 1..block_len as u64 {
-                worker.push_scatter_rle_burst(0, &[k], &[3]);
-            }
-        });
-        assert_eq!(stats.total_calls(), 0);
-        assert_eq!(stats.allocated_bytes + stats.reallocated_bytes, 0);
-        assert_eq!(SCATTER_CANCEL_POLLS.get(), 1);
+    drop(worker);
+    assert_eq!(pool.reserved(), 0);
+}
 
-        for k in (block_len as u64)..(2 * block_len) as u64 {
+/// Verifies RLE singleton bursts poll cancellation strictly on block rollovers
+/// and leave reservations clean on cancellation.
+fn assert_rle_scatter_cancellation_boundaries() {
+    use crate::oracle::fused::test_support::count_thread_allocation_stats;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use std::sync::Arc;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let cancel = CancellationToken::new();
+    let mut worker = WorkerKeyState::<u64>::new_with_plan(
+        &[],
+        &ScatterSpec::build(&[]),
+        Some(&pool),
+        PartitionPlan::default_plan(),
+    )
+    .expect("worker")
+    .with_cancel(cancel.clone());
+
+    let block_len = worker.block_records[1];
+    SCATTER_CANCEL_POLLS.set(0);
+    worker.push_scatter_rle_burst(0, &[0], &[3]);
+    assert_eq!(SCATTER_CANCEL_POLLS.get(), 1);
+
+    let ((), stats) = count_thread_allocation_stats(|| {
+        for k in 1..block_len as u64 {
             worker.push_scatter_rle_burst(0, &[k], &[3]);
         }
-        assert_eq!(SCATTER_CANCEL_POLLS.get(), 2);
-        assert_eq!(worker.completed_scatter_parts[0].len(), 1);
-        assert_eq!(worker.scatter_parts[0].keys.len(), block_len);
+    });
+    assert_eq!(stats.total_calls(), 0);
+    assert_eq!(stats.allocated_bytes + stats.reallocated_bytes, 0);
+    assert_eq!(SCATTER_CANCEL_POLLS.get(), 1);
 
-        let bytes_before_cancel = worker.allocated_bytes();
-        let reserved_before_cancel = pool.reserved();
-        cancel.cancel();
-        worker.push_scatter_rle_burst(0, &[u64::MAX], &[3]);
-
-        assert_eq!(SCATTER_CANCEL_POLLS.get(), 3);
-        assert!(
-            matches!(
-                &worker.oom_err,
-                Some(DataFusionError::Execution(msg)) if msg == "query cancelled"
-            ),
-            "expected query cancelled error, got {:?}",
-            worker.oom_err
-        );
-        assert_eq!(worker.completed_scatter_parts[0].len(), 1);
-        assert_eq!(worker.scatter_parts[0].keys.len(), block_len);
-        assert_eq!(worker.allocated_bytes(), bytes_before_cancel);
-        assert_eq!(pool.reserved(), reserved_before_cancel);
-
-        drop(worker);
-        assert_eq!(pool.reserved(), 0);
+    for k in (block_len as u64)..(2 * block_len) as u64 {
+        worker.push_scatter_rle_burst(0, &[k], &[3]);
     }
+    assert_eq!(SCATTER_CANCEL_POLLS.get(), 2);
+    assert_eq!(worker.completed_scatter_parts[0].len(), 1);
+    assert_eq!(worker.scatter_parts[0].keys.len(), block_len);
+
+    let bytes_before_cancel = worker.allocated_bytes();
+    let reserved_before_cancel = pool.reserved();
+    cancel.cancel();
+    worker.push_scatter_rle_burst(0, &[u64::MAX], &[3]);
+
+    assert_eq!(SCATTER_CANCEL_POLLS.get(), 3);
+    assert!(
+        matches!(
+            &worker.oom_err,
+            Some(DataFusionError::Execution(msg)) if msg == "query cancelled"
+        ),
+        "expected query cancelled error, got {:?}",
+        worker.oom_err
+    );
+    assert_eq!(worker.completed_scatter_parts[0].len(), 1);
+    assert_eq!(worker.scatter_parts[0].keys.len(), block_len);
+    assert_eq!(worker.allocated_bytes(), bytes_before_cancel);
+    assert_eq!(pool.reserved(), reserved_before_cancel);
+
+    drop(worker);
+    assert_eq!(pool.reserved(), 0);
 }
 
 /// Pooled capacity rounding and oversized bursts must not enlarge logical blocks.
@@ -754,29 +767,140 @@ fn wide_scatter_scratch_refuses_before_bank_replacement() {
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Empty strings route SUM payloads through a separate lane whose scratch
-/// must retire before its blocks and the two slot directories enter merge.
-#[test]
-fn wide_empty_string_scatter_transfers_only_live_backing() {
+/// Scatters one 3-row empty-string `SUM` segment into `worker`'s wide
+/// `FixedPlusStr` empty-string lane and verifies segment accounting.
+fn run_wide_empty_string_scatter_ingest(
+    worker: &mut super::super::WorkerState,
+    tracked: &mut TrackedReservation,
+    aggs: &[AggKind],
+    spec: &ScatterSpec,
+    pool: &Arc<dyn MemoryPool>,
+    plan: PartitionPlan,
+) {
     use super::super::super::{
-        assemble_ingest_partitions,
         german_str::{BYTE_HASHER_SEED, GermanStr, SharedBorrowedDictRegistry},
         ingest::{FixedPlusStrLane, SegmentScratchBufs, WorkerState},
-        key_layout::KeyLayout,
-        memory::IngestReservationPool,
-        merge::MergeAdmission,
-        partitions::{FixedPlusStrPartitions, IngestPartitions},
         vector::{DecodedSegment, DictValuesCache, VortexColumn},
     };
-    use arrow::datatypes::{DataType, Field};
-    use datafusion::{
-        common::hash_utils::LocalByteHasher, execution::memory_pool::GreedyMemoryPool,
-    };
-    use std::sync::Arc;
+    use datafusion::common::hash_utils::LocalByteHasher;
     use vortex::{
         array::{arrays::PrimitiveArray, validity::Validity},
         buffer::Buffer,
     };
+
+    let WorkerState::FixedPlusStr(fps) = worker else {
+        panic!("composite worker")
+    };
+    let FixedPlusStrLane::U64 { empty_str, .. } = &mut fps.lane else {
+        panic!("narrow lane")
+    };
+    WorkerKeyState::empty_lane(empty_str, aggs, spec, Some(pool), plan)
+        .expect("empty lane")
+        .enter_scatter_mode();
+    let mut bufs = SegmentScratchBufs {
+        u64_keys: vec![1, 2, 3],
+        str_keys: vec![(GermanStr::from_inline(b""), 0); 3],
+        ..Default::default()
+    };
+    let seg = DecodedSegment {
+        columns: vec![VortexColumn::Primitive {
+            array: PrimitiveArray::new(Buffer::from(vec![1_i64, 2, 3]), Validity::NonNullable),
+            validity: vortex::mask::Mask::new_true(3),
+            offset: 0,
+            len: 3,
+        }],
+        len: 3,
+    };
+    let mut scratch = WorkerScratch {
+        shared_dicts: &SharedBorrowedDictRegistry::new(pool, false),
+        local_dicts: &mut Vec::new(),
+        arena: &mut StrArena::new(),
+        hasher: &LocalByteHasher::with_seed(BYTE_HASHER_SEED),
+        dict_cache: &mut DictValuesCache::default(),
+        shared_eval: None,
+        ctx: &mut vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty()),
+    };
+    fps.ingest_batched(&seg, aggs, spec, &mut scratch, &mut bufs)
+        .expect("payload scatter");
+    worker.take_oom_err().expect("scatter admitted");
+    let retained = worker.allocated_bytes();
+    worker
+        .reconcile_scatter_preadmit(tracked, retained + bufs.unreserved_bytes(), false)
+        .expect("segment accounting");
+    assert_eq!(pool.reserved(), retained + bufs.allocated_bytes());
+}
+
+/// Transfers `worker` into merge partitions and verifies exact live backing
+/// and merge-admission reservation accounting.
+fn assert_wide_empty_string_merge_transfer(
+    mut worker: super::super::WorkerState,
+    mut tracked: TrackedReservation,
+    layout: &super::super::super::key_layout::KeyLayout,
+    aggs: &[AggKind],
+    pool: &Arc<dyn MemoryPool>,
+    (plan, limit): (PartitionPlan, usize),
+) {
+    use super::super::super::{
+        assemble_ingest_partitions,
+        memory::IngestReservationPool,
+        merge::MergeAdmission,
+        partitions::{FixedPlusStrPartitions, IngestPartitions},
+    };
+
+    worker
+        .reconcile_scatter_preadmit(&mut tracked, worker.allocated_bytes(), true)
+        .expect("final worker accounting");
+    let mut ingest = IngestReservationPool::with_capacity(pool, 4).expect("directory");
+    ingest.push_worker(tracked);
+    worker.take_scatter_reservations(&ingest).expect("transfer");
+    let mut data = assemble_ingest_partitions(
+        vec![worker],
+        layout,
+        aggs,
+        &StrStore::new(&[], &[]),
+        plan.num_partitions(),
+        pool,
+        &ingest,
+    )
+    .expect("assembly");
+    let IngestPartitions::FixedPlusStr {
+        lanes: FixedPlusStrPartitions::U64 { main, empty_str },
+        ..
+    } = &mut data
+    else {
+        panic!("narrow partitions")
+    };
+    let mut live = size_of_val(main.as_ref())
+        + size_of_val(empty_str.as_ref())
+        + ingest.capacity() * size_of::<TrackedReservation>();
+    let mut rows = 0;
+    for slot in empty_str.iter_mut() {
+        let input = slot.get_mut().expect("exclusive").as_ref().expect("input");
+        live += input.scattered.capacity() * size_of::<PartitionScatter<u64>>();
+        for block in &input.scattered {
+            rows += block.keys.len();
+            live += block.allocated_bytes() + size_of_val(block.cols.as_slice());
+        }
+    }
+    assert_eq!(rows, 3);
+    assert_eq!(pool.reserved(), live);
+    // Leave exactly 1 KiB so the grant takes half the remaining headroom.
+    let peer = MemoryConsumer::new("peer").register(pool);
+    peer.try_grow(limit - live - 1024).expect("peer allocation");
+    let admission = MergeAdmission::acquire(&mut data, aggs, None, pool, 1).expect("merge");
+    assert_eq!(pool.reserved(), limit - 512);
+    drop((admission, peer));
+    assert_eq!(pool.reserved(), live);
+}
+
+/// Empty strings route SUM payloads through a separate lane whose scratch
+/// must retire before its blocks and the two slot directories enter merge.
+#[test]
+fn wide_empty_string_scatter_transfers_only_live_backing() {
+    use super::super::super::{ingest::WorkerState, key_layout::KeyLayout};
+    use arrow::datatypes::{DataType, Field};
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use std::sync::Arc;
 
     let plan = PartitionPlan::with_bits(11);
     let limit = 16 << 20;
@@ -795,93 +919,7 @@ fn wide_empty_string_scatter_transfers_only_live_backing() {
     let mut worker =
         WorkerState::new_with_plan(&layout, &aggs, &spec, None, Some(&pool), plan).expect("worker");
     let mut tracked = TrackedReservation::new("worker", &pool);
-    {
-        let WorkerState::FixedPlusStr(fps) = &mut worker else {
-            panic!("composite worker")
-        };
-        let FixedPlusStrLane::U64 { empty_str, .. } = &mut fps.lane else {
-            panic!("narrow lane")
-        };
-        WorkerKeyState::empty_lane(empty_str, &aggs, &spec, Some(&pool), plan)
-            .expect("empty lane")
-            .enter_scatter_mode();
-        let mut bufs = SegmentScratchBufs {
-            u64_keys: vec![1, 2, 3],
-            str_keys: vec![(GermanStr::from_inline(b""), 0); 3],
-            ..Default::default()
-        };
-        let seg = DecodedSegment {
-            columns: vec![VortexColumn::Primitive {
-                array: PrimitiveArray::new(Buffer::from(vec![1_i64, 2, 3]), Validity::NonNullable),
-                validity: vortex::mask::Mask::new_true(3),
-                offset: 0,
-                len: 3,
-            }],
-            len: 3,
-        };
-        let mut scratch = WorkerScratch {
-            shared_dicts: &SharedBorrowedDictRegistry::new(&pool, false),
-            local_dicts: &mut Vec::new(),
-            arena: &mut StrArena::new(),
-            hasher: &LocalByteHasher::with_seed(BYTE_HASHER_SEED),
-            dict_cache: &mut DictValuesCache::default(),
-            shared_eval: None,
-            ctx: &mut vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty()),
-        };
-        fps.ingest_batched(&seg, &aggs, &spec, &mut scratch, &mut bufs)
-            .expect("payload scatter");
-        worker.take_oom_err().expect("scatter admitted");
-        let retained = worker.allocated_bytes();
-        worker
-            .reconcile_scatter_preadmit(&mut tracked, retained + bufs.unreserved_bytes(), false)
-            .expect("segment accounting");
-        assert_eq!(pool.reserved(), retained + bufs.allocated_bytes());
-    }
-    {
-        worker
-            .reconcile_scatter_preadmit(&mut tracked, worker.allocated_bytes(), true)
-            .expect("final worker accounting");
-        let mut ingest = IngestReservationPool::with_capacity(&pool, 4).expect("directory");
-        ingest.push_worker(tracked);
-        worker.take_scatter_reservations(&ingest).expect("transfer");
-        let mut data = assemble_ingest_partitions(
-            vec![worker],
-            &layout,
-            &aggs,
-            &StrStore::new(&[], &[]),
-            plan.num_partitions(),
-            &pool,
-            &ingest,
-        )
-        .expect("assembly");
-        let IngestPartitions::FixedPlusStr {
-            lanes: FixedPlusStrPartitions::U64 { main, empty_str },
-            ..
-        } = &mut data
-        else {
-            panic!("narrow partitions")
-        };
-        let mut live = size_of_val(main.as_ref())
-            + size_of_val(empty_str.as_ref())
-            + ingest.capacity() * size_of::<TrackedReservation>();
-        let mut rows = 0;
-        for slot in empty_str.iter_mut() {
-            let input = slot.get_mut().expect("exclusive").as_ref().expect("input");
-            live += input.scattered.capacity() * size_of::<PartitionScatter<u64>>();
-            for block in &input.scattered {
-                rows += block.keys.len();
-                live += block.allocated_bytes() + size_of_val(block.cols.as_slice());
-            }
-        }
-        assert_eq!(rows, 3);
-        assert_eq!(pool.reserved(), live);
-        // Leave exactly 1 KiB so the grant takes half the remaining headroom.
-        let peer = MemoryConsumer::new("peer").register(&pool);
-        peer.try_grow(limit - live - 1024).expect("peer allocation");
-        let admission = MergeAdmission::acquire(&mut data, &aggs, None, &pool, 1).expect("merge");
-        assert_eq!(pool.reserved(), limit - 512);
-        drop((admission, peer));
-        assert_eq!(pool.reserved(), live);
-    }
+    run_wide_empty_string_scatter_ingest(&mut worker, &mut tracked, &aggs, &spec, &pool, plan);
+    assert_wide_empty_string_merge_transfer(worker, tracked, &layout, &aggs, &pool, (plan, limit));
     assert_eq!(pool.reserved(), 0);
 }

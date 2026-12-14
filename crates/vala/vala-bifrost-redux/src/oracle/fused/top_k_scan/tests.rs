@@ -309,196 +309,67 @@ async fn top_k_scan_limit_zero_and_offset_past_end() {
     assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
 }
 
-/// Proves Option-A overlapping parts pruning legality:
-/// - Cannot stop early / prune a second file or later granule whose best
-///   leading key equals the heap worst (a better secondary key may exist!).
-/// - Can prune strictly worse exact granules.
-/// - Respects `NULLS FIRST` vs `NULLS LAST`, float `NaN` in `DESC`, and
-///   declines whenever `exact == false` or sort metadata is missing/mismatched.
-#[test]
-fn option_a_overlapping_parts_pruning_null_order_and_inexact_decline() {
-    let asc_nulls_last = SortOptions {
-        descending: false,
-        nulls_first: false,
-    };
-    let asc_nulls_first = SortOptions {
-        descending: false,
-        nulls_first: true,
-    };
-    let desc_nulls_last = SortOptions {
-        descending: true,
-        nulls_first: false,
-    };
-
-    // Part 0: sorted on col 1 ASC NULLS LAST, granule 0 = [a, a]
-    let part0 = PartSortEvidence {
+/// Constructs an ASC NULLS LAST [`PartSortEvidence`] for column `1` from
+/// explicit granule statistics.
+fn make_asc_part_sort_evidence(
+    row_count: u64,
+    granule_rows: u32,
+    file_stats: GranuleStats,
+    granules: Vec<GranuleStats>,
+) -> PartSortEvidence {
+    PartSortEvidence {
         sort_columns: vec![PartSortColumn {
             field_id: 1,
             descending: false,
             nulls_first: false,
         }],
         prepared_index: Some(SharedPreparedFileIndex::from_uncharged(PreparedFileIndex {
-            row_count: 2,
-            granule_rows: 8192,
+            row_count,
+            granule_rows,
             columns: vec![PreparedColumnStats {
                 col_id: 1,
-                file_stats: make_granule(
-                    (0, 2),
-                    Some(StatScalar::Bytes(b"a".to_vec())),
-                    Some(StatScalar::Bytes(b"a".to_vec())),
-                    Some(2),
-                    Some(0),
-                    true,
-                ),
-                granules: vec![make_granule(
-                    (0, 2),
-                    Some(StatScalar::Bytes(b"a".to_vec())),
-                    Some(StatScalar::Bytes(b"a".to_vec())),
-                    Some(2),
-                    Some(0),
-                    true,
-                )],
+                file_stats,
+                granules,
             }],
         })),
-    };
+    }
+}
 
-    // Part 1: overlapping leading key! Granule 0 = [a, b], Granule 1 = [c, d].
-    let g1_overlap = make_granule(
-        (0, 3),
-        Some(StatScalar::Bytes(b"a".to_vec())),
-        Some(StatScalar::Bytes(b"b".to_vec())),
-        Some(3),
+/// Constructs an exact string-bounded [`GranuleStats`] with zero nulls.
+fn make_exact_str_granule(range: (u64, u64), min: &str, max: &str) -> GranuleStats {
+    let rows = u32::try_from(range.1 - range.0).expect("fits u32");
+    make_granule(
+        range,
+        Some(StatScalar::Bytes(min.as_bytes().to_vec())),
+        Some(StatScalar::Bytes(max.as_bytes().to_vec())),
+        Some(rows),
         Some(0),
         true,
-    );
-    let g1_strictly_worse = make_granule(
-        (3, 5),
-        Some(StatScalar::Bytes(b"c".to_vec())),
-        Some(StatScalar::Bytes(b"d".to_vec())),
-        Some(2),
-        Some(0),
-        true,
-    );
-    let part1 = PartSortEvidence {
-        sort_columns: vec![PartSortColumn {
-            field_id: 1,
-            descending: false,
-            nulls_first: false,
-        }],
-        prepared_index: Some(SharedPreparedFileIndex::from_uncharged(PreparedFileIndex {
-            row_count: 5,
-            granule_rows: 8192,
-            columns: vec![PreparedColumnStats {
-                col_id: 1,
-                file_stats: make_granule(
-                    (0, 5),
-                    Some(StatScalar::Bytes(b"a".to_vec())),
-                    Some(StatScalar::Bytes(b"d".to_vec())),
-                    Some(5),
-                    Some(0),
-                    true,
-                ),
-                granules: vec![g1_overlap.clone(), g1_strictly_worse.clone()],
-            }],
-        })),
-    };
+    )
+}
 
-    // Both overlapping parts are eligible and scheduled in best-bound order.
-    let planned = plan_option_a_granule_order(&[part0, part1], 1, &DataType::Utf8, asc_nulls_last);
-    assert_eq!(planned.len(), 3);
-    assert_eq!(planned[0].part_idx, 0);
-    assert_eq!(planned[1].part_idx, 1);
-    assert_eq!(planned[1].granule_idx, 0);
-    assert_eq!(planned[2].part_idx, 1);
-    assert_eq!(planned[2].granule_idx, 1);
-
-    // When heap worst leading key is "a":
-    // - Overlapping granule [a, b] MUST NOT be pruned (secondary tie could win!).
-    // - Strictly worse granule [c, d] CAN be pruned.
-    let worst_a = SortVal::Bytes(b"a".to_vec());
-    assert!(
-        !can_prune_granule(&g1_overlap, &DataType::Utf8, &worst_a, asc_nulls_last),
-        "overlapping granule with equal leading key must not be pruned"
-    );
-    assert!(
-        can_prune_granule(
-            &g1_strictly_worse,
-            &DataType::Utf8,
-            &worst_a,
-            asc_nulls_last
-        ),
-        "strictly worse exact granule must be prunable"
-    );
-
-    // NULLS FIRST: granule with null_count > 0 or unknown null_count CANNOT be pruned when worst is non-null.
-    let g_with_null = make_granule(
-        (0, 2),
-        Some(StatScalar::Bytes(b"z".to_vec())),
-        Some(StatScalar::Bytes(b"z".to_vec())),
-        Some(1),
-        Some(1),
-        true,
-    );
-    assert!(!can_prune_granule(
-        &g_with_null,
-        &DataType::Utf8,
-        &worst_a,
-        asc_nulls_first
-    ));
-    // Under NULLS LAST, the same granule's best non-null is "z" > "a", so it CAN be pruned.
-    assert!(can_prune_granule(
-        &g_with_null,
-        &DataType::Utf8,
-        &worst_a,
-        asc_nulls_last
-    ));
-
-    // All-null granule under NULLS LAST is strictly worse than any non-null worst.
-    let g_all_null = make_granule((0, 2), None, None, Some(0), Some(2), true);
-    assert!(can_prune_granule(
-        &g_all_null,
-        &DataType::Utf8,
-        &worst_a,
-        asc_nulls_last
-    ));
-    assert!(!can_prune_granule(
-        &g_all_null,
-        &DataType::Utf8,
-        &worst_a,
-        asc_nulls_first
-    ));
-
-    // Inexact granule (`exact == false`) MUST NEVER be pruned and MUST decline ZoneWalk.
+/// Verifies Option-A decline reasons (inexact stats, missing sort metadata,
+/// null-order mismatch) and float DESC NaN safety.
+fn assert_option_a_decline_and_float_nan(
+    g1_strictly_worse: GranuleStats,
+    worst_a: &SortVal,
+    asc_nulls_last: SortOptions,
+    asc_nulls_first: SortOptions,
+    desc_nulls_last: SortOptions,
+) {
     let mut g_inexact = g1_strictly_worse;
     g_inexact.exact = false;
     assert!(!can_prune_granule(
         &g_inexact,
         &DataType::Utf8,
-        &worst_a,
+        worst_a,
         asc_nulls_last
     ));
-    let inexact_part = PartSortEvidence {
-        sort_columns: vec![PartSortColumn {
-            field_id: 1,
-            descending: false,
-            nulls_first: false,
-        }],
-        prepared_index: Some(SharedPreparedFileIndex::from_uncharged(PreparedFileIndex {
-            row_count: 2,
-            granule_rows: 8192,
-            columns: vec![PreparedColumnStats {
-                col_id: 1,
-                file_stats: g_inexact.clone(),
-                granules: vec![g_inexact],
-            }],
-        })),
-    };
+    let inexact_part = make_asc_part_sort_evidence(2, 8192, g_inexact.clone(), vec![g_inexact]);
     assert_eq!(
         evaluate_part_zone_walk(&inexact_part, 1, &DataType::Utf8, asc_nulls_last),
         ZoneWalkEligibility::Declined(ZoneWalkDeclineReason::InexactStatistics)
     );
-
-    // Missing sort metadata declines cleanly.
     let unsorted_part = PartSortEvidence {
         sort_columns: Vec::new(),
         prepared_index: None,
@@ -507,8 +378,6 @@ fn option_a_overlapping_parts_pruning_null_order_and_inexact_decline() {
         evaluate_part_zone_walk(&unsorted_part, 1, &DataType::Utf8, asc_nulls_last),
         ZoneWalkEligibility::Declined(ZoneWalkDeclineReason::MissingSortMetadata)
     );
-
-    // Null order mismatch (ASC NULLS LAST part vs ASC NULLS FIRST query) declines cleanly.
     let mismatched_null_part = PartSortEvidence {
         sort_columns: vec![PartSortColumn {
             field_id: 1,
@@ -522,7 +391,6 @@ fn option_a_overlapping_parts_pruning_null_order_and_inexact_decline() {
         ZoneWalkEligibility::Declined(ZoneWalkDeclineReason::NullOrderMismatch)
     );
 
-    // Float DESC with unknown/nonzero NaN count must not prune against finite worst.
     let mut g_float_nan = make_granule(
         (0, 2),
         Some(StatScalar::F64(1.0)),
@@ -540,9 +408,114 @@ fn option_a_overlapping_parts_pruning_null_order_and_inexact_decline() {
     ));
 }
 
-/// Proves dictionary-encoded Top-K counts row occurrences (NOT unique codes!).
-#[tokio::test]
-async fn top_k_scan_dictionary_counts_occurrences_not_unique_codes() {
+#[test]
+fn option_a_overlapping_parts_pruning_null_order_and_inexact_decline() {
+    let asc_nulls_last = SortOptions {
+        descending: false,
+        nulls_first: false,
+    };
+    let asc_nulls_first = SortOptions {
+        descending: false,
+        nulls_first: true,
+    };
+    let desc_nulls_last = SortOptions {
+        descending: true,
+        nulls_first: false,
+    };
+
+    let part0 = make_asc_part_sort_evidence(
+        2,
+        8192,
+        make_exact_str_granule((0, 2), "a", "a"),
+        vec![make_exact_str_granule((0, 2), "a", "a")],
+    );
+    let g1_overlap = make_exact_str_granule((0, 3), "a", "b");
+    let g1_strictly_worse = make_exact_str_granule((3, 5), "c", "d");
+    let part1 = make_asc_part_sort_evidence(
+        5,
+        8192,
+        make_exact_str_granule((0, 5), "a", "d"),
+        vec![g1_overlap.clone(), g1_strictly_worse.clone()],
+    );
+
+    let planned = plan_option_a_granule_order(&[part0, part1], 1, &DataType::Utf8, asc_nulls_last);
+    assert_eq!(planned.len(), 3);
+    assert_eq!(
+        (
+            planned[0].part_idx,
+            planned[1].part_idx,
+            planned[1].granule_idx
+        ),
+        (0, 1, 0)
+    );
+    assert_eq!((planned[2].part_idx, planned[2].granule_idx), (1, 1));
+
+    let worst_a = SortVal::Bytes(b"a".to_vec());
+    assert!(!can_prune_granule(
+        &g1_overlap,
+        &DataType::Utf8,
+        &worst_a,
+        asc_nulls_last
+    ));
+    assert!(can_prune_granule(
+        &g1_strictly_worse,
+        &DataType::Utf8,
+        &worst_a,
+        asc_nulls_last
+    ));
+
+    let g_with_null = make_granule(
+        (0, 2),
+        Some(StatScalar::Bytes(b"z".to_vec())),
+        Some(StatScalar::Bytes(b"z".to_vec())),
+        Some(1),
+        Some(1),
+        true,
+    );
+    assert!(!can_prune_granule(
+        &g_with_null,
+        &DataType::Utf8,
+        &worst_a,
+        asc_nulls_first
+    ));
+    assert!(can_prune_granule(
+        &g_with_null,
+        &DataType::Utf8,
+        &worst_a,
+        asc_nulls_last
+    ));
+
+    let g_all_null = make_granule((0, 2), None, None, Some(0), Some(2), true);
+    assert!(can_prune_granule(
+        &g_all_null,
+        &DataType::Utf8,
+        &worst_a,
+        asc_nulls_last
+    ));
+    assert!(!can_prune_granule(
+        &g_all_null,
+        &DataType::Utf8,
+        &worst_a,
+        asc_nulls_first
+    ));
+
+    assert_option_a_decline_and_float_nan(
+        g1_strictly_worse,
+        &worst_a,
+        asc_nulls_last,
+        asc_nulls_first,
+        desc_nulls_last,
+    );
+}
+
+/// Writes a 6-row dictionary-encoded Vortex file where `"a"` occurs 4 times
+/// and `"b"` occurs 2 times, returning `(SessionContext, FileScanConfig, VortexSource, SchemaRef)`.
+async fn build_dict_occurrence_vortex_fixture() -> (
+    datafusion::prelude::SessionContext,
+    FileScanConfig,
+    VortexSource,
+    SchemaRef,
+) {
     use datafusion::datasource::listing::{
         ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
     };
@@ -553,7 +526,6 @@ async fn top_k_scan_dictionary_counts_occurrences_not_unique_codes() {
     use object_store::path::Path as ObjPath;
     use url::Url;
 
-    // Build a Vortex DictArray where code 0 ("a") occurs 4 times and code 1 ("b") occurs 2 times.
     let dict_values = VarBinViewArray::from_iter_str(["a", "b"]).into_array();
     let codes = PrimitiveArray::from_iter([0u32, 0, 1, 0, 1, 0]).into_array();
     let dict_col = DictArray::try_new(codes, dict_values)
@@ -629,14 +601,20 @@ async fn top_k_scan_dictionary_counts_occurrences_not_unique_codes() {
         .downcast_ref::<VortexSource>()
         .expect("VortexSource")
         .clone();
+    (ctx, fsc, vs, plan.schema())
+}
 
+/// Proves dictionary-encoded Top-K counts row occurrences (NOT unique codes!).
+#[tokio::test]
+async fn top_k_scan_dictionary_counts_occurrences_not_unique_codes() {
+    let (ctx, fsc, vs, plan_schema) = build_dict_occurrence_vortex_fixture().await;
     let sort_exprs = LexOrdering::new(vec![PhysicalSortExpr::new(
         Arc::new(Column::new("key", 0)),
         SortOptions::default(),
     )])
     .expect("sort");
     let exec = Arc::new(
-        VortexTopKScanExec::try_new(sort_exprs, 0, 3, fsc, vs, plan.schema(), None)
+        VortexTopKScanExec::try_new(sort_exprs, 0, 3, fsc, vs, plan_schema, None)
             .expect("top-k scan"),
     );
     let batches = collect(Arc::clone(&exec) as Arc<dyn ExecutionPlan>, ctx.task_ctx())
@@ -670,11 +648,6 @@ async fn top_k_scan_zone_walk_prunes_strictly_worse_granules_while_preserving_se
         Field::new("secondary", DataType::Int64, false),
         Field::new("id", DataType::Int64, false),
     ]));
-    // 4 logical granules in one persisted file sorted on `key` ASC:
-    //   G0 [0..2): ("a", 4, 40), ("a", 3, 30)
-    //   G1 [2..5): ("a", 1, 11), ("a", 2, 20), ("b", 1, 10)  <- secondary winner in later granule!
-    //   G2 [5..7): ("c", 1, 100), ("d", 1, 200)               <- strictly worse than "a" -> pruned!
-    //   G3 [7..9): ("e", 1, 300), ("f", 1, 400)               <- strictly worse than "a" -> pruned!
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
         vec![
@@ -690,70 +663,21 @@ async fn top_k_scan_zone_walk_prunes_strictly_worse_granules_while_preserving_se
     .expect("multi-granule batch");
 
     let (ctx, mut fsc, vs, scan_schema) = setup_vortex_scan_fixture(&[batch], None).await;
-    // Single worker ensures deterministic granule-by-granule ZoneWalk.
-    let single_cfg = datafusion::prelude::SessionConfig::new().with_target_partitions(1);
     let single_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
-        single_cfg,
+        datafusion::prelude::SessionConfig::new().with_target_partitions(1),
         Arc::clone(&ctx.runtime_env()),
     );
-
-    let prepared_index = SharedPreparedFileIndex::from_uncharged(PreparedFileIndex {
-        row_count: 9,
-        granule_rows: 2,
-        columns: vec![PreparedColumnStats {
-            col_id: 1,
-            file_stats: make_granule(
-                (0, 9),
-                Some(StatScalar::Bytes(b"a".to_vec())),
-                Some(StatScalar::Bytes(b"f".to_vec())),
-                Some(9),
-                Some(0),
-                true,
-            ),
-            granules: vec![
-                make_granule(
-                    (0, 2),
-                    Some(StatScalar::Bytes(b"a".to_vec())),
-                    Some(StatScalar::Bytes(b"a".to_vec())),
-                    Some(2),
-                    Some(0),
-                    true,
-                ),
-                make_granule(
-                    (2, 5),
-                    Some(StatScalar::Bytes(b"a".to_vec())),
-                    Some(StatScalar::Bytes(b"b".to_vec())),
-                    Some(3),
-                    Some(0),
-                    true,
-                ),
-                make_granule(
-                    (5, 7),
-                    Some(StatScalar::Bytes(b"c".to_vec())),
-                    Some(StatScalar::Bytes(b"d".to_vec())),
-                    Some(2),
-                    Some(0),
-                    true,
-                ),
-                make_granule(
-                    (7, 9),
-                    Some(StatScalar::Bytes(b"e".to_vec())),
-                    Some(StatScalar::Bytes(b"f".to_vec())),
-                    Some(2),
-                    Some(0),
-                    true,
-                ),
-            ],
-        }],
-    });
-    let evidence = PartSortEvidence {
-        sort_columns: vec![PartSortColumn {
-            field_id: 1,
-            descending: false,
-            nulls_first: false,
-        }],
-        prepared_index: Some(prepared_index),
-    };
+    let evidence = make_asc_part_sort_evidence(
+        9,
+        2,
+        make_exact_str_granule((0, 9), "a", "f"),
+        vec![
+            make_exact_str_granule((0, 2), "a", "a"),
+            make_exact_str_granule((2, 5), "a", "b"),
+            make_exact_str_granule((5, 7), "c", "d"),
+            make_exact_str_granule((7, 9), "e", "f"),
+        ],
+    );
     for group in &mut fsc.file_groups {
         let files: Vec<PartitionedFile> = group
             .iter()
@@ -767,21 +691,13 @@ async fn top_k_scan_zone_walk_prunes_strictly_worse_granules_while_preserving_se
         *group = datafusion::datasource::physical_plan::FileGroup::new(files);
     }
 
+    let asc = SortOptions {
+        descending: false,
+        nulls_first: false,
+    };
     let sort_exprs = LexOrdering::new(vec![
-        PhysicalSortExpr::new(
-            Arc::new(Column::new("key", 0)),
-            SortOptions {
-                descending: false,
-                nulls_first: false,
-            },
-        ),
-        PhysicalSortExpr::new(
-            Arc::new(Column::new("secondary", 1)),
-            SortOptions {
-                descending: false,
-                nulls_first: false,
-            },
-        ),
+        PhysicalSortExpr::new(Arc::new(Column::new("key", 0)), asc),
+        PhysicalSortExpr::new(Arc::new(Column::new("secondary", 1)), asc),
     ])
     .expect("lex ordering");
 
@@ -971,16 +887,16 @@ async fn fuse_worker_vortex_plans_fuses_top_k_scan_preserving_metric_topology() 
 /// [`VortexTopKScanExec`] (retaining vectorized `SortExec(fetch=K)` with
 /// exact ordered results), while wide Q23 (`SELECT *`) and genuinely
 /// deferred-payload queries admit [`VortexTopKScanExec`].
-#[tokio::test]
-async fn capability_admission_admits_q24_q25_q26_q23_and_deferred_payload() {
-    /// Returns `true` when `plan` or any descendant is a [`VortexTopKScanExec`].
-    fn contains_top_k(plan: &Arc<dyn ExecutionPlan>) -> bool {
-        if plan.downcast_ref::<VortexTopKScanExec>().is_some() {
-            return true;
-        }
-        plan.children().into_iter().any(contains_top_k)
+/// Returns `true` when `plan` or any descendant is a [`VortexTopKScanExec`].
+fn plan_contains_top_k(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    if plan.downcast_ref::<VortexTopKScanExec>().is_some() {
+        return true;
     }
+    plan.children().into_iter().any(plan_contains_top_k)
+}
 
+/// Builds the 4-row test batch used by [`capability_admission_admits_q24_q25_q26_q23_and_deferred_payload`].
+fn build_capability_admission_batch() -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("event_time", DataType::Int64, false),
         Field::new("search_phrase", DataType::Utf8, false),
@@ -989,8 +905,8 @@ async fn capability_admission_admits_q24_q25_q26_q23_and_deferred_payload() {
         Field::new("payload2", DataType::Int64, false),
         Field::new("keep", DataType::Boolean, false),
     ]));
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
+    RecordBatch::try_new(
+        schema,
         vec![
             Arc::new(Int64Array::from(vec![30, 10, 20, 40])),
             Arc::new(StringArray::from(vec!["beta", "", "alpha", "gamma"])),
@@ -1007,13 +923,14 @@ async fn capability_admission_admits_q24_q25_q26_q23_and_deferred_payload() {
             ])),
         ],
     )
-    .expect("batch");
+    .expect("batch")
+}
 
+#[tokio::test]
+async fn capability_admission_admits_q24_q25_q26_q23_and_deferred_payload() {
+    let batch = build_capability_admission_batch();
     let (ctx, _, _, _) = setup_vortex_scan_fixture(&[batch], None).await;
 
-    // Narrow Q24/Q25/Q26 shapes without exact pruning bounds or deferred
-    // payload must retain vectorized `SortExec(fetch=K)` AND execute with
-    // exact ordered result parity.
     for (label, sql, expected_phrases) in [
         (
             "Q24",
@@ -1040,7 +957,7 @@ async fn capability_admission_admits_q24_q25_q26_q23_and_deferred_payload() {
             .expect("plan");
         let fused = super::super::planner::fuse_vortex_plans(plan);
         assert!(
-            !contains_top_k(&fused),
+            !plan_contains_top_k(&fused),
             "{label} unbounded narrow query without deferred payload must retain SortExec: {sql}"
         );
         let out_schema = fused.schema();
@@ -1058,7 +975,6 @@ async fn capability_admission_admits_q24_q25_q26_q23_and_deferred_payload() {
         );
     }
 
-    // Wide Q23 (`SELECT *`) and genuinely deferred-payload query must admit VortexTopKScanExec.
     for (label, sql) in [
         (
             "Q23",
@@ -1078,7 +994,7 @@ async fn capability_admission_admits_q24_q25_q26_q23_and_deferred_payload() {
             .expect("plan");
         let fused = super::super::planner::fuse_vortex_plans(plan);
         assert!(
-            contains_top_k(&fused),
+            plan_contains_top_k(&fused),
             "{label} query with deferred payload must admit VortexTopKScanExec: {sql}"
         );
     }

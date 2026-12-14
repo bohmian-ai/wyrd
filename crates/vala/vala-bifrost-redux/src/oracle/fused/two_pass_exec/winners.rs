@@ -5,6 +5,53 @@ impl WinningRows {
         self.counts.len()
     }
 
+    /// Computes exact total retained heap bytes across winning key columns,
+    /// counts, riders, string arena, and dictionary registry.
+    fn allocated_bytes(&self) -> usize {
+        self.cols
+            .iter()
+            .map(CompactKeyCol::allocated_bytes)
+            .sum::<usize>()
+            .saturating_add(self.counts.capacity().saturating_mul(size_of::<u64>()))
+            .saturating_add(
+                self.riders
+                    .capacity()
+                    .saturating_mul(size_of::<RiderState>()),
+            )
+            .saturating_add(self.arena.allocated_bytes())
+            .saturating_add(self.dicts.allocated_bytes())
+    }
+
+    /// Scans `winning_slots` in `table` to compute required arena bytes and
+    /// mark which dictionary slots are referenced by winning rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+    fn scan_table_requirements(
+        table: &CompositeGroupTable,
+        winning_slots: &[usize],
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<(usize, Vec<bool>)> {
+        let mut arena_needed = 0usize;
+        let mut used_dict_slots = vec![false; table.dicts.dicts().len()];
+        for (i, &slot) in winning_slots.iter().enumerate() {
+            if (i & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            for col in &table.cols {
+                arena_needed =
+                    arena_needed.saturating_add(col.extra_arena_bytes_at(slot, &table.arena));
+                if let CompactKeyCol::Bytes(v) = col
+                    && let Some(CompactBytesKey::Dict { dict_slot, .. }) = v[slot]
+                {
+                    used_dict_slots[dict_slot as usize] = true;
+                }
+            }
+        }
+        Ok((arena_needed, used_dict_slots))
+    }
+
     /// Copies ONLY `winning_slots` from `table` into a compact [`WinningRows`]
     /// governed by its own [`FusedReservation`] so the caller can drop `table`
     /// immediately afterwards, preserving zero-copy dictionary representatives
@@ -29,22 +76,8 @@ impl WinningRows {
         if used_flags_bytes > 0 {
             reservation.sync(used_flags_bytes)?;
         }
-        let mut arena_needed = 0usize;
-        let mut used_dict_slots = vec![false; src_dict_len];
-        for (i, &slot) in winning_slots.iter().enumerate() {
-            if (i & CANCEL_POLL_MASK) == 0 {
-                check_cancelled(cancel)?;
-            }
-            for col in &table.cols {
-                arena_needed =
-                    arena_needed.saturating_add(col.extra_arena_bytes_at(slot, &table.arena));
-                if let CompactKeyCol::Bytes(v) = col
-                    && let Some(CompactBytesKey::Dict { dict_slot, .. }) = v[slot]
-                {
-                    used_dict_slots[dict_slot as usize] = true;
-                }
-            }
-        }
+        let (arena_needed, used_dict_slots) =
+            Self::scan_table_requirements(table, winning_slots, cancel)?;
         let dict_count = used_dict_slots.iter().filter(|&&b| b).count();
         let dict_payload_bytes: usize = used_dict_slots
             .iter()
@@ -109,24 +142,147 @@ impl WinningRows {
             }
         }
         drop(dict_slot_map);
-        let actual: usize = cols
-            .iter()
-            .map(CompactKeyCol::allocated_bytes)
-            .sum::<usize>()
-            .saturating_add(counts.capacity().saturating_mul(size_of::<u64>()))
-            .saturating_add(riders.capacity().saturating_mul(size_of::<RiderState>()))
-            .saturating_add(arena.allocated_bytes())
-            .saturating_add(dicts.allocated_bytes());
-        reservation.sync_exact(actual)?;
-        Ok(Self {
+        let mut out = Self {
             cols,
             counts,
             riders,
             num_riders,
             arena,
             dicts,
-            _reservation: reservation,
-        })
+            reservation,
+        };
+        let actual = out.allocated_bytes();
+        out.reservation.sync_exact(actual)?;
+        Ok(out)
+    }
+
+    /// Scans `refs` across `parts` to measure arena bytes, upper-bound
+    /// dictionary reference count, and dictionary payload bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+    fn measure_winner_refs_requirements(
+        parts: &[Self],
+        refs: &[(usize, usize)],
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<(usize, usize, usize)> {
+        let mut arena_needed = 0usize;
+        let mut raw_ref_count = 0usize;
+        let mut dict_payload_upper_bound = 0usize;
+        for (i, &(p_idx, row_idx)) in refs.iter().enumerate() {
+            if (i & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            let part = &parts[p_idx];
+            for col in &part.cols {
+                arena_needed =
+                    arena_needed.saturating_add(col.extra_arena_bytes_at(row_idx, &part.arena));
+                if let CompactKeyCol::Bytes(v) = col
+                    && let Some(CompactBytesKey::Dict { dict_slot, .. }) = v[row_idx]
+                {
+                    raw_ref_count = raw_ref_count.saturating_add(1);
+                    dict_payload_upper_bound = dict_payload_upper_bound
+                        .saturating_add(part.dicts.get(dict_slot).owned_heap_bytes());
+                }
+            }
+        }
+        Ok((arena_needed, raw_ref_count, dict_payload_upper_bound))
+    }
+
+    /// Registers only the dictionaries referenced by `refs` into `dicts` and
+    /// returns the sparse `(part_idx, src_slot) -> dst_slot` remap table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+    fn register_winner_ref_dicts(
+        parts: &[Self],
+        refs: &[(usize, usize)],
+        raw_ref_count: usize,
+        dicts: &mut DictRegistry,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<HashMap<(usize, u32), u32>> {
+        let mut remap: HashMap<(usize, u32), u32> = HashMap::with_capacity(raw_ref_count);
+        let mut registered = 0usize;
+        for (i, &(p_idx, row_idx)) in refs.iter().enumerate() {
+            if (i & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            let part = &parts[p_idx];
+            for col in &part.cols {
+                if let CompactKeyCol::Bytes(v) = col
+                    && let Some(CompactBytesKey::Dict { dict_slot, .. }) = v[row_idx]
+                    && let std::collections::hash_map::Entry::Vacant(e) =
+                        remap.entry((p_idx, dict_slot))
+                {
+                    if (registered & DICT_CANCEL_POLL_MASK) == 0 {
+                        check_cancelled(cancel)?;
+                    }
+                    let dst_slot = dicts.register(part.dicts.get(dict_slot).clone());
+                    e.insert(dst_slot);
+                    registered = registered.saturating_add(1);
+                }
+            }
+        }
+        Ok(remap)
+    }
+
+    /// Appends one winning key row `(p_idx, row_idx)` from `part` into `cols`
+    /// and `arena`, remapping zero-copy dictionary slots through `remap`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] on column family mismatch.
+    fn copy_winner_ref_row(
+        cols: &mut [CompactKeyCol],
+        part: &Self,
+        p_idx: usize,
+        row_idx: usize,
+        arena: &mut StringArena,
+        remap: &HashMap<(usize, u32), u32>,
+    ) -> DataFusionResult<()> {
+        for (dst_col, src_col) in cols.iter_mut().zip(&part.cols) {
+            match (dst_col, src_col) {
+                (CompactKeyCol::Int64(dst), CompactKeyCol::Int64(src)) => {
+                    dst.push(src[row_idx]);
+                }
+                (CompactKeyCol::UInt64(dst), CompactKeyCol::UInt64(src)) => {
+                    dst.push(src[row_idx]);
+                }
+                (CompactKeyCol::Bool(dst), CompactKeyCol::Bool(src)) => {
+                    dst.push(src[row_idx]);
+                }
+                (CompactKeyCol::Bytes(dst), CompactKeyCol::Bytes(src)) => match src[row_idx] {
+                    None => dst.push(None),
+                    Some(CompactBytesKey::Arena(k)) => {
+                        let mut buf = [0u8; INLINE_STR_MAX];
+                        let bytes = k.as_bytes(&part.arena, &mut buf);
+                        dst.push(Some(CompactBytesKey::Arena(
+                            HashedStringKey::from_bytes_with_hash(bytes, k.hash(), arena),
+                        )));
+                    }
+                    Some(CompactBytesKey::Dict {
+                        hash,
+                        dict_slot,
+                        code,
+                    }) => {
+                        let mapped = remap[&(p_idx, dict_slot)];
+                        dst.push(Some(CompactBytesKey::Dict {
+                            hash,
+                            dict_slot: mapped,
+                            code,
+                        }));
+                    }
+                },
+                _ => {
+                    return Err(DataFusionError::Internal(
+                        "winning rows compaction column type mismatch".to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Compacts a slice of `(part_idx, row_idx)` winner references from `parts`
@@ -153,31 +309,9 @@ impl WinningRows {
         let num_cols = parts.first().map_or(0, |p| p.cols.len());
         let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass2_winners", pool);
 
-        // Pass 1: measure arena bytes and collect ONLY `(part_idx, dict_slot)`
-        // pairs actually referenced by selected winning rows.
-        let mut arena_needed = 0usize;
-        let mut raw_ref_count = 0usize;
-        let mut dict_payload_upper_bound = 0usize;
-        for (i, &(p_idx, row_idx)) in refs.iter().enumerate() {
-            if (i & CANCEL_POLL_MASK) == 0 {
-                check_cancelled(cancel)?;
-            }
-            let part = &parts[p_idx];
-            for col in &part.cols {
-                arena_needed =
-                    arena_needed.saturating_add(col.extra_arena_bytes_at(row_idx, &part.arena));
-                if let CompactKeyCol::Bytes(v) = col
-                    && let Some(CompactBytesKey::Dict { dict_slot, .. }) = v[row_idx]
-                {
-                    raw_ref_count = raw_ref_count.saturating_add(1);
-                    dict_payload_upper_bound = dict_payload_upper_bound
-                        .saturating_add(part.dicts.get(dict_slot).owned_heap_bytes());
-                }
-            }
-        }
+        let (arena_needed, raw_ref_count, dict_payload_upper_bound) =
+            Self::measure_winner_refs_requirements(parts, refs, cancel)?;
 
-        // Pre-admit output vectors, arena, referenced dictionary registry, and
-        // temporary sparse remap table BEFORE allocating any of them.
         let col_vec_bytes: usize = parts.first().map_or(0, |p| {
             p.cols
                 .iter()
@@ -202,28 +336,8 @@ impl WinningRows {
             .saturating_add(remap_bytes);
         reservation.sync(est_bytes)?;
 
-        let mut remap: HashMap<(usize, u32), u32> = HashMap::with_capacity(raw_ref_count);
-        let mut registered = 0usize;
-        for (i, &(p_idx, row_idx)) in refs.iter().enumerate() {
-            if (i & CANCEL_POLL_MASK) == 0 {
-                check_cancelled(cancel)?;
-            }
-            let part = &parts[p_idx];
-            for col in &part.cols {
-                if let CompactKeyCol::Bytes(v) = col
-                    && let Some(CompactBytesKey::Dict { dict_slot, .. }) = v[row_idx]
-                    && let std::collections::hash_map::Entry::Vacant(e) =
-                        remap.entry((p_idx, dict_slot))
-                {
-                    if (registered & DICT_CANCEL_POLL_MASK) == 0 {
-                        check_cancelled(cancel)?;
-                    }
-                    let dst_slot = dicts.register(part.dicts.get(dict_slot).clone());
-                    e.insert(dst_slot);
-                    registered = registered.saturating_add(1);
-                }
-            }
-        }
+        let remap =
+            Self::register_winner_ref_dicts(parts, refs, raw_ref_count, &mut dicts, cancel)?;
 
         let mut cols: Vec<CompactKeyCol> = if let Some(first) = parts.first() {
             first
@@ -242,46 +356,7 @@ impl WinningRows {
                 check_cancelled(cancel)?;
             }
             let part = &parts[p_idx];
-            for (dst_col, src_col) in cols.iter_mut().zip(&part.cols) {
-                match (dst_col, src_col) {
-                    (CompactKeyCol::Int64(dst), CompactKeyCol::Int64(src)) => {
-                        dst.push(src[row_idx]);
-                    }
-                    (CompactKeyCol::UInt64(dst), CompactKeyCol::UInt64(src)) => {
-                        dst.push(src[row_idx]);
-                    }
-                    (CompactKeyCol::Bool(dst), CompactKeyCol::Bool(src)) => {
-                        dst.push(src[row_idx]);
-                    }
-                    (CompactKeyCol::Bytes(dst), CompactKeyCol::Bytes(src)) => match src[row_idx] {
-                        None => dst.push(None),
-                        Some(CompactBytesKey::Arena(k)) => {
-                            let mut buf = [0u8; INLINE_STR_MAX];
-                            let bytes = k.as_bytes(&part.arena, &mut buf);
-                            dst.push(Some(CompactBytesKey::Arena(
-                                HashedStringKey::from_bytes_with_hash(bytes, k.hash(), &mut arena),
-                            )));
-                        }
-                        Some(CompactBytesKey::Dict {
-                            hash,
-                            dict_slot,
-                            code,
-                        }) => {
-                            let mapped = remap[&(p_idx, dict_slot)];
-                            dst.push(Some(CompactBytesKey::Dict {
-                                hash,
-                                dict_slot: mapped,
-                                code,
-                            }));
-                        }
-                    },
-                    _ => {
-                        return Err(DataFusionError::Internal(
-                            "winning rows compaction column type mismatch".to_owned(),
-                        ));
-                    }
-                }
-            }
+            Self::copy_winner_ref_row(&mut cols, part, p_idx, row_idx, &mut arena, &remap)?;
             counts.push(part.counts[row_idx]);
             if num_riders > 0 {
                 let base = row_idx * num_riders;
@@ -289,24 +364,18 @@ impl WinningRows {
             }
         }
         drop(remap);
-        let actual: usize = cols
-            .iter()
-            .map(CompactKeyCol::allocated_bytes)
-            .sum::<usize>()
-            .saturating_add(counts.capacity().saturating_mul(size_of::<u64>()))
-            .saturating_add(riders.capacity().saturating_mul(size_of::<RiderState>()))
-            .saturating_add(arena.allocated_bytes())
-            .saturating_add(dicts.allocated_bytes());
-        reservation.sync_exact(actual)?;
-        Ok(Self {
+        let mut out = Self {
             cols,
             counts,
             riders,
             num_riders,
             arena,
             dicts,
-            _reservation: reservation,
-        })
+            reservation,
+        };
+        let actual = out.allocated_bytes();
+        out.reservation.sync_exact(actual)?;
+        Ok(out)
     }
 
     /// Estimates output Arrow batch bytes for `indices` across every unique
@@ -431,6 +500,72 @@ fn exact_view_builder_block_bytes(
     total_bytes
 }
 
+/// Estimates Arrow output buffer + conversion bytes for one rider column of
+/// `dt` across `num_rows`.
+fn estimate_rider_output_col_bytes(
+    dt: &DataType,
+    num_rows: usize,
+    null_bitmap_bytes: usize,
+) -> usize {
+    let elem_pair = match dt {
+        DataType::Int8 | DataType::UInt8 => size_of::<Option<i8>>() + size_of::<i8>(),
+        DataType::Int16 | DataType::UInt16 => size_of::<Option<i16>>() + size_of::<i16>(),
+        DataType::Int32 | DataType::UInt32 | DataType::Float32 | DataType::Date32 => {
+            size_of::<Option<i32>>() + size_of::<i32>()
+        }
+        _ => size_of::<Option<i64>>() + size_of::<i64>(),
+    };
+    num_rows
+        .saturating_mul(elem_pair)
+        .saturating_add(null_bitmap_bytes)
+        .saturating_add(64)
+}
+
+/// Estimates Arrow output buffer + conversion bytes for one group key column of
+/// `dt` at `pos` across `num_rows`.
+fn estimate_group_output_col_bytes(
+    dt: &DataType,
+    num_rows: usize,
+    null_bitmap_bytes: usize,
+    pos: usize,
+    bytes_for_group: &mut impl FnMut(usize, bool) -> usize,
+) -> usize {
+    match dt {
+        DataType::Utf8 | DataType::Binary => bytes_for_group(pos, false)
+            .saturating_add(num_rows.saturating_add(1).saturating_mul(size_of::<i32>()))
+            .saturating_add(null_bitmap_bytes)
+            .saturating_add(64),
+        DataType::LargeUtf8 | DataType::LargeBinary => bytes_for_group(pos, false)
+            .saturating_add(num_rows.saturating_add(1).saturating_mul(size_of::<i64>()))
+            .saturating_add(null_bitmap_bytes)
+            .saturating_add(64),
+        DataType::Utf8View | DataType::BinaryView => bytes_for_group(pos, true)
+            .saturating_add(num_rows.saturating_mul(16))
+            .saturating_add(null_bitmap_bytes)
+            .saturating_add(128),
+        DataType::Boolean => num_rows
+            .div_ceil(8)
+            .saturating_add(null_bitmap_bytes)
+            .saturating_add(64),
+        DataType::Int8 | DataType::UInt8 => num_rows
+            .saturating_mul(size_of::<Option<i8>>() + size_of::<i8>())
+            .saturating_add(null_bitmap_bytes)
+            .saturating_add(64),
+        DataType::Int16 | DataType::UInt16 => num_rows
+            .saturating_mul(size_of::<Option<i16>>() + size_of::<i16>())
+            .saturating_add(null_bitmap_bytes)
+            .saturating_add(64),
+        DataType::Int32 | DataType::UInt32 | DataType::Date32 => num_rows
+            .saturating_mul(size_of::<Option<i32>>() + size_of::<i32>())
+            .saturating_add(null_bitmap_bytes)
+            .saturating_add(64),
+        _ => num_rows
+            .saturating_mul(size_of::<Option<i64>>() + size_of::<i64>())
+            .saturating_add(null_bitmap_bytes)
+            .saturating_add(64),
+    }
+}
+
 /// Shared accurate output Arrow allocation estimator covering every unique
 /// projected column in `spec.output_col_map` (buffers, offsets, null bitmaps,
 /// alignment, exact Next-Fit fixed view-builder blocks, and temporary
@@ -456,7 +591,6 @@ fn estimate_output_batch_bytes_inner(
                     continue;
                 }
                 seen_count = true;
-                // `Vec<i64>` -> `Int64Array::from` + 64B alignment headroom.
                 total = total
                     .saturating_add(num_rows.saturating_mul(size_of::<i64>()))
                     .saturating_add(64);
@@ -467,27 +601,11 @@ fn estimate_output_batch_bytes_inner(
                 }
                 seen_rider[r_idx] = true;
                 let dt = spec.output_schema.field(out_idx).data_type();
-                let col_est = match dt {
-                    DataType::Int8 | DataType::UInt8 => num_rows
-                        .saturating_mul(size_of::<Option<i8>>() + size_of::<i8>())
-                        .saturating_add(null_bitmap_bytes)
-                        .saturating_add(64),
-                    DataType::Int16 | DataType::UInt16 => num_rows
-                        .saturating_mul(size_of::<Option<i16>>() + size_of::<i16>())
-                        .saturating_add(null_bitmap_bytes)
-                        .saturating_add(64),
-                    DataType::Int32 | DataType::UInt32 | DataType::Float32 | DataType::Date32 => {
-                        num_rows
-                            .saturating_mul(size_of::<Option<i32>>() + size_of::<i32>())
-                            .saturating_add(null_bitmap_bytes)
-                            .saturating_add(64)
-                    }
-                    _ => num_rows
-                        .saturating_mul(size_of::<Option<i64>>() + size_of::<i64>())
-                        .saturating_add(null_bitmap_bytes)
-                        .saturating_add(64),
-                };
-                total = total.saturating_add(col_est);
+                total = total.saturating_add(estimate_rider_output_col_bytes(
+                    dt,
+                    num_rows,
+                    null_bitmap_bytes,
+                ));
             }
             TwoPassOutputCol::GroupCol(pos) => {
                 if seen_group[pos] {
@@ -495,54 +613,13 @@ fn estimate_output_batch_bytes_inner(
                 }
                 seen_group[pos] = true;
                 let dt = spec.output_schema.field(out_idx).data_type();
-                let col_est = match dt {
-                    DataType::Utf8 | DataType::Binary => {
-                        let payload = bytes_for_group(pos, false);
-                        payload
-                            .saturating_add(
-                                num_rows.saturating_add(1).saturating_mul(size_of::<i32>()),
-                            )
-                            .saturating_add(null_bitmap_bytes)
-                            .saturating_add(64)
-                    }
-                    DataType::LargeUtf8 | DataType::LargeBinary => {
-                        let payload = bytes_for_group(pos, false);
-                        payload
-                            .saturating_add(
-                                num_rows.saturating_add(1).saturating_mul(size_of::<i64>()),
-                            )
-                            .saturating_add(null_bitmap_bytes)
-                            .saturating_add(64)
-                    }
-                    DataType::Utf8View | DataType::BinaryView => {
-                        let block_bytes = bytes_for_group(pos, true);
-                        block_bytes
-                            .saturating_add(num_rows.saturating_mul(16))
-                            .saturating_add(null_bitmap_bytes)
-                            .saturating_add(128)
-                    }
-                    DataType::Boolean => num_rows
-                        .div_ceil(8)
-                        .saturating_add(null_bitmap_bytes)
-                        .saturating_add(64),
-                    DataType::Int8 | DataType::UInt8 => num_rows
-                        .saturating_mul(size_of::<Option<i8>>() + size_of::<i8>())
-                        .saturating_add(null_bitmap_bytes)
-                        .saturating_add(64),
-                    DataType::Int16 | DataType::UInt16 => num_rows
-                        .saturating_mul(size_of::<Option<i16>>() + size_of::<i16>())
-                        .saturating_add(null_bitmap_bytes)
-                        .saturating_add(64),
-                    DataType::Int32 | DataType::UInt32 | DataType::Date32 => num_rows
-                        .saturating_mul(size_of::<Option<i32>>() + size_of::<i32>())
-                        .saturating_add(null_bitmap_bytes)
-                        .saturating_add(64),
-                    _ => num_rows
-                        .saturating_mul(size_of::<Option<i64>>() + size_of::<i64>())
-                        .saturating_add(null_bitmap_bytes)
-                        .saturating_add(64),
-                };
-                total = total.saturating_add(col_est);
+                total = total.saturating_add(estimate_group_output_col_bytes(
+                    dt,
+                    num_rows,
+                    null_bitmap_bytes,
+                    pos,
+                    &mut bytes_for_group,
+                ));
             }
         }
     }
@@ -1185,8 +1262,391 @@ fn pre_admit_pass2_aux(
     Ok(settled)
 }
 
-/// Consumes one [`VortexScanBatch`] in Pass 2, probing `admission` on the raw
-/// scalar column BEFORE decoding composite columns and using Vortex `take` on
+/// Returns `true` when `dt` is a variable-length string or binary Arrow type.
+#[inline]
+fn is_varlen_arrow_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+    )
+}
+
+/// Consumes an already-decoded Pass-2 Arrow [`RecordBatch`], filtering rows by
+/// `bctx.admission` before aggregating surviving groups.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, decode error, or memory
+/// exhaustion.
+fn consume_pass2_arrow_batch(
+    rb: &RecordBatch,
+    scalar_scan_col: usize,
+    bctx: &mut Pass2BatchCtx<'_>,
+) -> DataFusionResult<()> {
+    let num_rows = rb.num_rows();
+    if num_rows == 0 {
+        return Ok(());
+    }
+    bctx.admitted_rows.clear();
+    let _base_aux = pre_admit_pass2_aux(bctx, num_rows, false)?;
+    collect_admitted_rows_arrow(
+        rb.column(scalar_scan_col).as_ref(),
+        None,
+        bctx.admission,
+        bctx.admitted_rows,
+        bctx.cancel,
+    )?;
+    if let Some(d) = bctx.diag {
+        // Direct Arrow batches already carry decoded composite columns,
+        // so count all rows as decoded and zero as rejected before decode.
+        d.pass2_decoded_composite_rows.add(num_rows);
+        d.generic_decode_spans.add(1);
+    }
+    if bctx.admitted_rows.is_empty() {
+        return Ok(());
+    }
+    let group_arrays: Vec<&dyn Array> = bctx
+        .spec
+        .group_scan_cols
+        .iter()
+        .map(|&(scan_col, _)| rb.column(scan_col).as_ref())
+        .collect();
+    let rider_arrays: Vec<Option<&dyn Array>> = bctx
+        .spec
+        .riders
+        .iter()
+        .map(|r| r.col_idx.map(|scan_col| rb.column(scan_col).as_ref()))
+        .collect();
+    if let Some(d) = bctx.diag
+        && group_arrays
+            .iter()
+            .any(|arr| is_varlen_arrow_type(arr.data_type()))
+    {
+        d.full_string_fallback_rows.add(bctx.admitted_rows.len());
+    }
+    aggregate_admitted_arrow_rows(
+        &group_arrays,
+        &rider_arrays,
+        None,
+        bctx.admitted_rows,
+        bctx.shards,
+        bctx.cancel,
+    )
+}
+
+/// Decodes Pass-2 group columns for surviving rows of `struct_arr` over
+/// `base_span`, preserving zero-copy Vortex dictionary slices and returning
+/// `(col_inputs, reused_full_scalar)`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on Vortex/Arrow decode failure or memory
+/// exhaustion.
+fn decode_pass2_group_cols(
+    struct_arr: &StructArray,
+    base_span: std::ops::Range<usize>,
+    scalar_arrow: Option<&ArrayRef>,
+    take_indices: Option<&VortexArrayRef>,
+    bctx: &mut Pass2BatchCtx<'_>,
+) -> DataFusionResult<(Vec<Pass2ColData>, bool)> {
+    let base_off = base_span.start;
+    let base_len = base_span.len();
+    let use_take = take_indices.is_some();
+    let surviving = bctx.admitted_rows.len();
+    let mut col_inputs: Vec<Pass2ColData> = Vec::with_capacity(bctx.spec.group_scan_cols.len());
+    let mut reused_full_scalar = false;
+    let mut saw_full_string_fallback = false;
+
+    for (pos, &(scan_col, _)) in bctx.spec.group_scan_cols.iter().enumerate() {
+        if pos == bctx.spec.scalar_group_pos
+            && let Some(arr) = scalar_arrow
+        {
+            col_inputs.push(Pass2ColData::Arrow(Arc::clone(arr)));
+            reused_full_scalar = use_take;
+            continue;
+        }
+        let field_arr = struct_arr.unmasked_field(scan_col);
+        let sliced = if base_off == 0 && base_len == field_arr.len() {
+            field_arr.clone()
+        } else {
+            field_arr
+                .slice(base_off..base_off + base_len)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+        };
+        let unwrapped = unwrap_shared(sliced.clone());
+        if let Some(dict_arr) = unwrapped.as_opt::<Dict>()
+            && let Some(dict_slice) = resolve_pass2_dict_values_slice(dict_arr.values(), bctx.ctx)?
+        {
+            let codes_arr = dict_arr.codes().clone();
+            let target_codes = if let Some(idx_arr) = take_indices {
+                codes_arr
+                    .take(idx_arr.clone())
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+            } else {
+                codes_arr
+            };
+            let arrow_codes = target_codes
+                .execute_arrow(None, bctx.ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let dict_slot = bctx.shards.register_worker_dict(dict_slice)?;
+            col_inputs.push(Pass2ColData::Dict {
+                codes: arrow_codes,
+                dict_slot,
+            });
+            continue;
+        }
+        let target = if let Some(idx_arr) = take_indices {
+            sliced
+                .take(idx_arr.clone())
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+        } else {
+            sliced
+        };
+        let arrow_col = target
+            .execute_arrow(None, bctx.ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        if is_varlen_arrow_type(arrow_col.data_type()) {
+            saw_full_string_fallback = true;
+        }
+        col_inputs.push(Pass2ColData::Arrow(arrow_col));
+    }
+    if saw_full_string_fallback && let Some(d) = bctx.diag {
+        d.full_string_fallback_rows.add(surviving);
+    }
+    Ok((col_inputs, reused_full_scalar))
+}
+
+/// Decodes Pass-2 scalar rider columns for surviving rows of `struct_arr` over
+/// `base_span`, reusing already-decoded Arrow group or rider columns when they
+/// share a `scan_col`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on Vortex/Arrow decode failure.
+fn decode_pass2_rider_cols(
+    struct_arr: &StructArray,
+    base_span: std::ops::Range<usize>,
+    col_inputs: &[Pass2ColData],
+    reused_full_scalar: bool,
+    take_indices: Option<&VortexArrayRef>,
+    bctx: &mut Pass2BatchCtx<'_>,
+) -> DataFusionResult<Vec<Option<Pass2RiderCol>>> {
+    let base_off = base_span.start;
+    let base_len = base_span.len();
+    let use_take = take_indices.is_some();
+    let mut rider_cols: Vec<Option<Pass2RiderCol>> = Vec::with_capacity(bctx.spec.riders.len());
+    for (r_idx, rider) in bctx.spec.riders.iter().enumerate() {
+        let Some(scan_col) = rider.col_idx else {
+            rider_cols.push(None);
+            continue;
+        };
+        if let Some(prev) =
+            bctx.spec.riders[..r_idx]
+                .iter()
+                .enumerate()
+                .find_map(|(prev_idx, prev_r)| {
+                    (prev_r.col_idx == Some(scan_col))
+                        .then(|| rider_cols[prev_idx].as_ref())
+                        .flatten()
+                })
+        {
+            rider_cols.push(Some(prev.clone()));
+            continue;
+        }
+        if let Some((g_pos, Pass2ColData::Arrow(arr))) = bctx
+            .spec
+            .group_scan_cols
+            .iter()
+            .enumerate()
+            .find_map(|(pos, &(g_col, _))| (g_col == scan_col).then(|| (pos, &col_inputs[pos])))
+        {
+            let is_full_span =
+                !use_take || (reused_full_scalar && g_pos == bctx.spec.scalar_group_pos);
+            rider_cols.push(Some(Pass2RiderCol {
+                array: Arc::clone(arr),
+                is_full_span,
+            }));
+            continue;
+        }
+        let field_arr = struct_arr.unmasked_field(scan_col);
+        let sliced = if base_off == 0 && base_len == field_arr.len() {
+            field_arr.clone()
+        } else {
+            field_arr
+                .slice(base_off..base_off + base_len)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+        };
+        let target = if let Some(idx_arr) = take_indices {
+            sliced
+                .take(idx_arr.clone())
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+        } else {
+            sliced
+        };
+        let arrow_col = target
+            .execute_arrow(None, bctx.ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        rider_cols.push(Some(Pass2RiderCol {
+            array: arrow_col,
+            is_full_span: !use_take,
+        }));
+    }
+    Ok(rider_cols)
+}
+
+/// Decodes surviving composite group and rider columns for `span` (using
+/// Vortex `take` when only a subset of rows survived) and aggregates them into
+/// `bctx.shards`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, decode error, or memory
+/// exhaustion.
+fn decode_and_aggregate_pass2_span(
+    struct_arr: &StructArray,
+    span: std::ops::Range<usize>,
+    base_aux: usize,
+    scalar_arrow: Option<&ArrayRef>,
+    ancestor_mask: Option<&vortex::mask::Mask>,
+    bctx: &mut Pass2BatchCtx<'_>,
+) -> DataFusionResult<()> {
+    let surviving = bctx.admitted_rows.len();
+    let use_take = surviving < span.len();
+    let take_bytes = if use_take {
+        surviving.saturating_mul(size_of::<u32>())
+    } else {
+        0
+    };
+    if take_bytes > 0 {
+        bctx.aux_reservation
+            .sync(base_aux.saturating_add(take_bytes))?;
+    }
+    let take_indices: Option<VortexArrayRef> = use_take
+        .then(|| PrimitiveArray::from_iter(bctx.admitted_rows.iter().copied()).into_array());
+
+    let (col_inputs, reused_full_scalar) = decode_pass2_group_cols(
+        struct_arr,
+        span.clone(),
+        scalar_arrow,
+        take_indices.as_ref(),
+        bctx,
+    )?;
+    let rider_cols = decode_pass2_rider_cols(
+        struct_arr,
+        span,
+        &col_inputs,
+        reused_full_scalar,
+        take_indices.as_ref(),
+        bctx,
+    )?;
+
+    drop(take_indices);
+    if take_bytes > 0 {
+        bctx.aux_reservation.sync_exact(base_aux)?;
+    }
+
+    if use_take {
+        aggregate_taken_pass2_cols(
+            &col_inputs,
+            &rider_cols,
+            reused_full_scalar.then_some(bctx.spec.scalar_group_pos),
+            ancestor_mask,
+            bctx.admitted_rows,
+            bctx.shards,
+            bctx.cancel,
+        )
+    } else {
+        aggregate_admitted_pass2_cols(
+            &col_inputs,
+            &rider_cols,
+            ancestor_mask,
+            bctx.admitted_rows,
+            bctx.shards,
+            bctx.cancel,
+        )
+    }
+}
+
+/// Consumes one peeled Vortex struct span in Pass 2: probes only the scalar
+/// column first, short-circuits on zero survivors, and decodes only surviving
+/// rows of composite group and rider columns via Vortex `take`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, decode error, or memory
+/// exhaustion.
+fn consume_pass2_vortex_span(
+    leaf: VortexArrayRef,
+    base_off: usize,
+    base_len: usize,
+    scalar_scan_col: usize,
+    bctx: &mut Pass2BatchCtx<'_>,
+) -> DataFusionResult<()> {
+    check_cancelled(bctx.cancel)?;
+    let struct_arr = leaf
+        .execute::<StructArray>(bctx.ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let struct_validity = struct_arr
+        .as_ref()
+        .validity()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let base_ancestor = if base_off == 0 && base_len == struct_arr.len() {
+        struct_validity
+    } else {
+        slice_validity(&struct_validity, base_off, base_len)?
+    };
+
+    bctx.admitted_rows.clear();
+    let base_aux = pre_admit_pass2_aux(bctx, base_len, true)?;
+    let scalar_arrow = probe_vortex_scalar_column(
+        struct_arr.unmasked_field(scalar_scan_col),
+        base_off,
+        base_len,
+        &base_ancestor,
+        bctx,
+    )?;
+
+    let surviving = bctx.admitted_rows.len();
+    let rejected = base_len.saturating_sub(surviving);
+    if let Some(d) = bctx.diag
+        && rejected > 0
+    {
+        d.pass2_rejected_before_decode.add(rejected);
+    }
+    if surviving == 0 {
+        return Ok(());
+    }
+    if let Some(d) = bctx.diag {
+        d.pass2_decoded_composite_rows.add(surviving);
+    }
+
+    let ancestor_mask = match &base_ancestor {
+        Validity::NonNullable | Validity::AllValid => None,
+        _ => Some(
+            base_ancestor
+                .execute_mask(base_len, bctx.ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+        ),
+    };
+
+    decode_and_aggregate_pass2_span(
+        &struct_arr,
+        base_off..base_off + base_len,
+        base_aux,
+        scalar_arrow.as_ref(),
+        ancestor_mask.as_ref(),
+        bctx,
+    )
+}
+
+/// Consumes one Pass-2 scan batch: probes ONLY the scalar column first,
+/// short-circuits zero-survivor spans without decoding any composite column,
+/// and decodes ONLY surviving rows of composite columns via Vortex `take` on
 /// mixed spans so rejected rows are NEVER decoded into Arrow composite strings.
 ///
 /// # Errors
@@ -1199,65 +1659,7 @@ fn consume_pass2_scan_batch(
 ) -> DataFusionResult<()> {
     let (scalar_scan_col, _) = bctx.spec.group_scan_cols[bctx.spec.scalar_group_pos];
     match batch {
-        VortexScanBatch::Arrow(rb) => {
-            if rb.num_rows() == 0 {
-                return Ok(());
-            }
-            let num_rows = rb.num_rows();
-            bctx.admitted_rows.clear();
-            let _base_aux = pre_admit_pass2_aux(bctx, num_rows, false)?;
-            collect_admitted_rows_arrow(
-                rb.column(scalar_scan_col).as_ref(),
-                None,
-                bctx.admission,
-                bctx.admitted_rows,
-                bctx.cancel,
-            )?;
-            if let Some(d) = bctx.diag {
-                // Direct Arrow batches already carry decoded composite columns,
-                // so count all rows as decoded and zero as rejected before decode.
-                d.pass2_decoded_composite_rows.add(num_rows);
-                d.generic_decode_spans.add(1);
-            }
-            if bctx.admitted_rows.is_empty() {
-                return Ok(());
-            }
-            let group_arrays: Vec<&dyn Array> = bctx
-                .spec
-                .group_scan_cols
-                .iter()
-                .map(|&(scan_col, _)| rb.column(scan_col).as_ref())
-                .collect();
-            let rider_arrays: Vec<Option<&dyn Array>> = bctx
-                .spec
-                .riders
-                .iter()
-                .map(|r| r.col_idx.map(|scan_col| rb.column(scan_col).as_ref()))
-                .collect();
-            if let Some(d) = bctx.diag
-                && group_arrays.iter().any(|arr| {
-                    matches!(
-                        arr.data_type(),
-                        DataType::Utf8
-                            | DataType::LargeUtf8
-                            | DataType::Utf8View
-                            | DataType::Binary
-                            | DataType::LargeBinary
-                            | DataType::BinaryView
-                    )
-                })
-            {
-                d.full_string_fallback_rows.add(bctx.admitted_rows.len());
-            }
-            aggregate_admitted_arrow_rows(
-                &group_arrays,
-                &rider_arrays,
-                None,
-                bctx.admitted_rows,
-                bctx.shards,
-                bctx.cancel,
-            )
-        }
+        VortexScanBatch::Arrow(rb) => consume_pass2_arrow_batch(&rb, scalar_scan_col, bctx),
         VortexScanBatch::Vortex(chunk) => {
             if chunk.is_empty() {
                 return Ok(());
@@ -1268,240 +1670,7 @@ fn consume_pass2_scan_batch(
                 if base_len == 0 {
                     continue;
                 }
-                check_cancelled(bctx.cancel)?;
-                let struct_arr = leaf
-                    .execute::<StructArray>(bctx.ctx)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                let struct_validity = struct_arr
-                    .as_ref()
-                    .validity()
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                let base_ancestor = if base_off == 0 && base_len == struct_arr.len() {
-                    struct_validity
-                } else {
-                    slice_validity(&struct_validity, base_off, base_len)?
-                };
-
-                // 1. Probe ONLY the scalar column first (prepared primitive
-                //    tiles when available, or single-column Arrow decode).
-                // Pre-admit auxiliary buffers on the dedicated `aux_reservation`.
-                bctx.admitted_rows.clear();
-                let base_aux = pre_admit_pass2_aux(bctx, base_len, true)?;
-                let scalar_arrow = probe_vortex_scalar_column(
-                    struct_arr.unmasked_field(scalar_scan_col),
-                    base_off,
-                    base_len,
-                    &base_ancestor,
-                    bctx,
-                )?;
-
-                let surviving = bctx.admitted_rows.len();
-                let rejected = base_len.saturating_sub(surviving);
-                if let Some(d) = bctx.diag
-                    && rejected > 0
-                {
-                    d.pass2_rejected_before_decode.add(rejected);
-                }
-
-                // Short-circuit: zero admitted rows in this span -> NEVER decode
-                // any composite string/binary column!
-                if surviving == 0 {
-                    continue;
-                }
-
-                if let Some(d) = bctx.diag {
-                    d.pass2_decoded_composite_rows.add(surviving);
-                }
-
-                let ancestor_mask = match &base_ancestor {
-                    Validity::NonNullable | Validity::AllValid => None,
-                    _ => Some(
-                        base_ancestor
-                            .execute_mask(base_len, bctx.ctx)
-                            .map_err(|e| DataFusionError::External(Box::new(e)))?,
-                    ),
-                };
-
-                // 2. Decode ONLY surviving rows of composite columns via Vortex
-                //    `take` when `surviving < base_len` so rejected rows never
-                //    undergo string decoding! Pre-admit the copied take-index
-                //    buffer (`4 * surviving` bytes) before allocating and keep
-                //    it charged until `take_indices` drops.
-                let use_take = surviving < base_len;
-                let take_bytes = if use_take {
-                    surviving.saturating_mul(size_of::<u32>())
-                } else {
-                    0
-                };
-                if take_bytes > 0 {
-                    bctx.aux_reservation
-                        .sync(base_aux.saturating_add(take_bytes))?;
-                }
-                let take_indices: Option<VortexArrayRef> = use_take.then(|| {
-                    PrimitiveArray::from_iter(bctx.admitted_rows.iter().copied()).into_array()
-                });
-
-                let mut col_inputs: Vec<Pass2ColData> =
-                    Vec::with_capacity(bctx.spec.group_scan_cols.len());
-                let mut reused_full_scalar = false;
-                let mut saw_full_string_fallback = false;
-                for (pos, &(scan_col, _)) in bctx.spec.group_scan_cols.iter().enumerate() {
-                    if pos == bctx.spec.scalar_group_pos
-                        && let Some(arr) = scalar_arrow.as_ref()
-                    {
-                        col_inputs.push(Pass2ColData::Arrow(Arc::clone(arr)));
-                        reused_full_scalar = use_take;
-                        continue;
-                    }
-                    let field_arr = struct_arr.unmasked_field(scan_col);
-                    let sliced = if base_off == 0 && base_len == field_arr.len() {
-                        field_arr.clone()
-                    } else {
-                        field_arr
-                            .slice(base_off..base_off + base_len)
-                            .map_err(|e| DataFusionError::External(Box::new(e)))?
-                    };
-                    // Zero-copy dictionary fast path: if the column is a Vortex
-                    // `Dict` over string/binary values, retain the dictionary
-                    // slice in `worker_dicts` and decode ONLY the integer codes
-                    // (never materializing dictionary strings into Arrow or
-                    // `StringArena` during Pass 2).
-                    let unwrapped = unwrap_shared(sliced.clone());
-                    if let Some(dict_arr) = unwrapped.as_opt::<Dict>()
-                        && let Some(dict_slice) =
-                            resolve_pass2_dict_values_slice(dict_arr.values(), bctx.ctx)?
-                    {
-                        let codes_arr = dict_arr.codes().clone();
-                        let target_codes = if let Some(ref idx_arr) = take_indices {
-                            codes_arr
-                                .take(idx_arr.clone())
-                                .map_err(|e| DataFusionError::External(Box::new(e)))?
-                        } else {
-                            codes_arr
-                        };
-                        let arrow_codes = target_codes
-                            .execute_arrow(None, bctx.ctx)
-                            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                        let dict_slot = bctx.shards.register_worker_dict(dict_slice)?;
-                        col_inputs.push(Pass2ColData::Dict {
-                            codes: arrow_codes,
-                            dict_slot,
-                        });
-                        continue;
-                    }
-                    let target = if let Some(ref idx_arr) = take_indices {
-                        sliced
-                            .take(idx_arr.clone())
-                            .map_err(|e| DataFusionError::External(Box::new(e)))?
-                    } else {
-                        sliced
-                    };
-                    let arrow_col = target
-                        .execute_arrow(None, bctx.ctx)
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    if matches!(
-                        arrow_col.data_type(),
-                        DataType::Utf8
-                            | DataType::LargeUtf8
-                            | DataType::Utf8View
-                            | DataType::Binary
-                            | DataType::LargeBinary
-                            | DataType::BinaryView
-                    ) {
-                        saw_full_string_fallback = true;
-                    }
-                    col_inputs.push(Pass2ColData::Arrow(arrow_col));
-                }
-                if saw_full_string_fallback && let Some(d) = bctx.diag {
-                    d.full_string_fallback_rows.add(surviving);
-                }
-
-                // 3. Decode ONLY surviving rows of ordinary scalar rider columns
-                //    (never projected in Pass 1!), reusing any already-decoded
-                //    Arrow array for the same `scan_col`.
-                let mut rider_cols: Vec<Option<Pass2RiderCol>> =
-                    Vec::with_capacity(bctx.spec.riders.len());
-                for (r_idx, rider) in bctx.spec.riders.iter().enumerate() {
-                    let Some(scan_col) = rider.col_idx else {
-                        rider_cols.push(None);
-                        continue;
-                    };
-                    // Reuse an earlier rider column that decoded the same `scan_col`.
-                    if let Some(prev) = bctx.spec.riders[..r_idx].iter().enumerate().find_map(
-                        |(prev_idx, prev_r)| {
-                            (prev_r.col_idx == Some(scan_col))
-                                .then(|| rider_cols[prev_idx].as_ref())
-                                .flatten()
-                        },
-                    ) {
-                        rider_cols.push(Some(prev.clone()));
-                        continue;
-                    }
-                    // Reuse an already-decoded Arrow group column for the same `scan_col`.
-                    if let Some((g_pos, Pass2ColData::Arrow(arr))) =
-                        bctx.spec.group_scan_cols.iter().enumerate().find_map(
-                            |(pos, &(g_col, _))| {
-                                (g_col == scan_col).then(|| (pos, &col_inputs[pos]))
-                            },
-                        )
-                    {
-                        let is_full_span = !use_take
-                            || (reused_full_scalar && g_pos == bctx.spec.scalar_group_pos);
-                        rider_cols.push(Some(Pass2RiderCol {
-                            array: Arc::clone(arr),
-                            is_full_span,
-                        }));
-                        continue;
-                    }
-                    let field_arr = struct_arr.unmasked_field(scan_col);
-                    let sliced = if base_off == 0 && base_len == field_arr.len() {
-                        field_arr.clone()
-                    } else {
-                        field_arr
-                            .slice(base_off..base_off + base_len)
-                            .map_err(|e| DataFusionError::External(Box::new(e)))?
-                    };
-                    let target = if let Some(ref idx_arr) = take_indices {
-                        sliced
-                            .take(idx_arr.clone())
-                            .map_err(|e| DataFusionError::External(Box::new(e)))?
-                    } else {
-                        sliced
-                    };
-                    let arrow_col = target
-                        .execute_arrow(None, bctx.ctx)
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    rider_cols.push(Some(Pass2RiderCol {
-                        array: arrow_col,
-                        is_full_span: !use_take,
-                    }));
-                }
-
-                drop(take_indices);
-                if take_bytes > 0 {
-                    bctx.aux_reservation.sync_exact(base_aux)?;
-                }
-
-                if use_take {
-                    aggregate_taken_pass2_cols(
-                        &col_inputs,
-                        &rider_cols,
-                        reused_full_scalar.then_some(bctx.spec.scalar_group_pos),
-                        ancestor_mask.as_ref(),
-                        bctx.admitted_rows,
-                        bctx.shards,
-                        bctx.cancel,
-                    )?;
-                } else {
-                    aggregate_admitted_pass2_cols(
-                        &col_inputs,
-                        &rider_cols,
-                        ancestor_mask.as_ref(),
-                        bctx.admitted_rows,
-                        bctx.shards,
-                        bctx.cancel,
-                    )?;
-                }
+                consume_pass2_vortex_span(leaf, base_off, base_len, scalar_scan_col, bctx)?;
             }
             Ok(())
         }

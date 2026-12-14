@@ -571,36 +571,18 @@ fn sum_recorder_profile_metric(counters: &HashMap<String, u64>, metric_name: &st
         .sum()
 }
 
-/// Real-file seam proof for Acceptance 3.3 and REQ-011:
-///
-/// 1. Writes two real `WYRD_2026_12_0` Vortex files with filtered-out repeats
-///    so both admit sorted front-coded `DictLayout`s:
-///    - File 1: `["A", "a"]` (selected: `A`, `a`, `NULL`).
-///    - File 2: `["a", "b"]` (selected: `a`, `b`).
-/// 2. Pre-query asserts both files' real dictionary value orders, that `"a"`
-///    has different codes across slices (`1` vs `0`), and that code `0` denotes
-///    different values across slices (`"A"` vs `"a"`).
-/// 3. Executes `SELECT LOWER(val) AS k, COUNT(*) AS c, MIN(val) AS m FROM t
-///    WHERE keep = true GROUP BY LOWER(val)` through `fuse_vortex_plans` and
-///    asserts exact multiset `{(NULL, 1, NULL), ("a", 3, "A"), ("b", 1, "b")}`.
-/// 4. Asserts REQ-011 work counts: `code_domain_rows > 0`,
-///    `deferred_materializations > 0`, and `full_string_fallback_rows == 0`,
-///    folded faithfully through `QueryProfile`.
-/// 5. Repeats with a different eligible expression (`UPPER(val)`) to prove
-///    typed lowering rather than SQL-string matching.
+/// Writes two real two-layer Vortex files whose `val` columns persist sorted
+/// front-coded `DictLayout`s with differing local codes for `"a"` and differing
+/// values at code `0`, uploads them, and returns `(schema, files)`.
 ///
 /// # Panics
 ///
-/// Panics if either file fails to emit a real dictionary, if cross-slice code
-/// order invariants do not hold, if SQL results diverge, or if REQ-011
-/// code-domain / deferred-materialization work counts are missing.
-#[tokio::test]
-async fn dictionary_group_cross_slice_lower_count_min_and_work_counts() {
-    let _work_diag = super::profile::enable_work_diagnostics_for_test().await;
-    let fixture = RealFileFixture::new();
-    let tenant = DataTenantId::new_v7();
-
-    // File 1: selected (A, a, NULL) + 4 unselected repeats -> NDV = 2/7 <= 0.65 -> ["A", "a"].
+/// Panics if either file fails to emit the expected `DictLayout`, if cross-slice
+/// code invariants fail, or if object-store upload fails.
+async fn prepare_cross_slice_dict_files(
+    fixture: &RealFileFixture,
+    tenant: DataTenantId,
+) -> (SchemaRef, Vec<(String, usize)>) {
     let batch1 = build_keep_val_batch(
         1_700_000_000_000_000,
         &[
@@ -615,7 +597,6 @@ async fn dictionary_group_cross_slice_lower_count_min_and_work_counts() {
         "keep",
         "val",
     );
-    // File 2: selected (a, b) + 4 unselected repeats -> NDV = 2/6 <= 0.65 -> ["a", "b"].
     let batch2 = build_keep_val_batch(
         1_700_000_001_000_000,
         &[
@@ -633,7 +614,6 @@ async fn dictionary_group_cross_slice_lower_count_min_and_work_counts() {
     let file1_bytes = write_two_layer_vortex(&batch1, tenant, "dict-group-slice-1");
     let file2_bytes = write_two_layer_vortex(&batch2, tenant, "dict-group-slice-2");
 
-    // Pre-query assertion (REQUIRED): inspect both real written DictLayouts/FlatDicts.
     let dict1 = inspect_real_dict_values(&file1_bytes, 2, "file1").await;
     let dict2 = inspect_real_dict_values(&file2_bytes, 2, "file2").await;
     let dict1_non_null: Vec<&str> = dict1.iter().filter_map(Option::as_deref).collect();
@@ -687,12 +667,128 @@ async fn dictionary_group_cross_slice_lower_count_min_and_work_counts() {
         (rel1.to_owned(), file1_bytes.len()),
         (rel2.to_owned(), file2_bytes.len()),
     ];
-    let sql = "SELECT LOWER(val) AS k, COUNT(*) AS c, MIN(val) AS m FROM t WHERE keep = true GROUP BY LOWER(val)";
+    (batch1.schema(), files)
+}
 
+/// Asserts REQ-011 dictionary-domain work counts on `fused_plan` and verifies
+/// `QueryProfile::fold_root` folds both counters faithfully.
+///
+/// # Panics
+///
+/// Panics if code-domain or deferred-materialization counts are zero, if
+/// fallback rows are nonzero, or if `QueryProfile` folding disagrees.
+fn assert_cross_slice_lower_work_counts(fused_plan: &dyn ExecutionPlan) {
+    let code_domain_rows = sum_plan_count_metric(fused_plan, CODE_DOMAIN_ROWS_METRIC);
+    let deferred_mats = sum_plan_count_metric(fused_plan, DEFERRED_MATERIALIZATIONS_METRIC);
+    let fallback_rows = sum_plan_count_metric(fused_plan, FULL_STRING_FALLBACK_ROWS_METRIC);
+    assert!(
+        code_domain_rows > 0,
+        "eligible dictionary-domain group-by must report {CODE_DOMAIN_ROWS_METRIC} > 0, got {code_domain_rows}"
+    );
+    assert!(
+        deferred_mats > 0,
+        "eligible dictionary-domain group-by with LOWER+MIN must report {DEFERRED_MATERIALIZATIONS_METRIC} > 0, got {deferred_mats}"
+    );
+    assert_eq!(
+        fallback_rows, 0,
+        "fully eligible dictionary-domain group-by must report {FULL_STRING_FALLBACK_ROWS_METRIC} == 0, got {fallback_rows}"
+    );
+
+    let recorder = wyrd_bench::BenchmarkRecorder::default();
+    metrics::with_local_recorder(&recorder, || {
+        let profile = QueryProfile::new();
+        profile.fold_root(fused_plan);
+        drop(profile);
+    });
+    let counters = recorder.snapshot().counters;
+    assert_eq!(
+        sum_recorder_profile_metric(&counters, CODE_DOMAIN_ROWS_METRIC),
+        code_domain_rows,
+        "QueryProfile must fold {CODE_DOMAIN_ROWS_METRIC} faithfully: {counters:?}"
+    );
+    assert_eq!(
+        sum_recorder_profile_metric(&counters, DEFERRED_MATERIALIZATIONS_METRIC),
+        deferred_mats,
+        "QueryProfile must fold {DEFERRED_MATERIALIZATIONS_METRIC} faithfully: {counters:?}"
+    );
+}
+
+/// Verifies typed lowering for `UPPER(val)` over the cross-slice dictionary
+/// fixture, asserting exact results and code-domain/deferred-materialization metrics.
+///
+/// # Panics
+///
+/// Panics if execution fails, results diverge, or work counts disagree.
+async fn assert_cross_slice_upper_lowering(
+    warehouse: Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+    schema: SchemaRef,
+    files: Vec<(String, usize)>,
+) {
+    let upper_sql = "SELECT UPPER(val) AS uk, COUNT(*) AS cnt, MIN(val) AS min_raw FROM t WHERE keep = true GROUP BY UPPER(val)";
+    let (upper_plan, upper_batches) =
+        execute_multi_file_sql(warehouse, tenant, schema, files, upper_sql, true)
+            .await
+            .expect("execute fused UPPER dictionary-group plan");
+    assert_eq!(
+        collect_sorted_key_count_min(&upper_batches),
+        vec![
+            (None, 1, None),
+            (Some("A".to_owned()), 3, Some("A".to_owned())),
+            (Some("B".to_owned()), 1, Some("b".to_owned())),
+        ],
+        "UPPER(val) grouped query must produce exact multiset"
+    );
+    assert!(
+        sum_plan_count_metric(upper_plan.as_ref(), CODE_DOMAIN_ROWS_METRIC) > 0,
+        "UPPER(val) typed lowering must report {CODE_DOMAIN_ROWS_METRIC} > 0"
+    );
+    assert!(
+        sum_plan_count_metric(upper_plan.as_ref(), DEFERRED_MATERIALIZATIONS_METRIC) > 0,
+        "UPPER(val) typed lowering must report {DEFERRED_MATERIALIZATIONS_METRIC} > 0"
+    );
+    assert_eq!(
+        sum_plan_count_metric(upper_plan.as_ref(), FULL_STRING_FALLBACK_ROWS_METRIC),
+        0,
+        "UPPER(val) on eligible dictionaries must report {FULL_STRING_FALLBACK_ROWS_METRIC} == 0"
+    );
+}
+
+/// Real-file seam proof for Acceptance 3.3 and REQ-011:
+///
+/// 1. Writes two real `WYRD_2026_12_0` Vortex files with filtered-out repeats
+///    so both admit sorted front-coded `DictLayout`s:
+///    - File 1: `["A", "a"]` (selected: `A`, `a`, `NULL`).
+///    - File 2: `["a", "b"]` (selected: `a`, `b`).
+/// 2. Pre-query asserts both files' real dictionary value orders, that `"a"`
+///    has different codes across slices (`1` vs `0`), and that code `0` denotes
+///    different values across slices (`"A"` vs `"a"`).
+/// 3. Executes `SELECT LOWER(val) AS k, COUNT(*) AS c, MIN(val) AS m FROM t
+///    WHERE keep = true GROUP BY LOWER(val)` through `fuse_vortex_plans` and
+///    asserts exact multiset `{(NULL, 1, NULL), ("a", 3, "A"), ("b", 1, "b")}`.
+/// 4. Asserts REQ-011 work counts: `code_domain_rows > 0`,
+///    `deferred_materializations > 0`, and `full_string_fallback_rows == 0`,
+///    folded faithfully through `QueryProfile`.
+/// 5. Repeats with a different eligible expression (`UPPER(val)`) to prove
+///    typed lowering rather than SQL-string matching.
+///
+/// # Panics
+///
+/// Panics if either file fails to emit a real dictionary, if cross-slice code
+/// order invariants do not hold, if SQL results diverge, or if REQ-011
+/// code-domain / deferred-materialization work counts are missing.
+#[tokio::test]
+async fn dictionary_group_cross_slice_lower_count_min_and_work_counts() {
+    let _work_diag = super::profile::enable_work_diagnostics_for_test().await;
+    let fixture = RealFileFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let (schema, files) = prepare_cross_slice_dict_files(&fixture, tenant).await;
+
+    let sql = "SELECT LOWER(val) AS k, COUNT(*) AS c, MIN(val) AS m FROM t WHERE keep = true GROUP BY LOWER(val)";
     let (_baseline_plan, baseline_batches) = execute_multi_file_sql(
         Arc::clone(&fixture.warehouse),
         tenant,
-        batch1.schema(),
+        Arc::clone(&schema),
         files.clone(),
         sql,
         false,
@@ -702,7 +798,7 @@ async fn dictionary_group_cross_slice_lower_count_min_and_work_counts() {
     let (fused_plan, fused_batches) = execute_multi_file_sql(
         Arc::clone(&fixture.warehouse),
         tenant,
-        batch1.schema(),
+        Arc::clone(&schema),
         files.clone(),
         sql,
         true,
@@ -726,79 +822,8 @@ async fn dictionary_group_cross_slice_lower_count_min_and_work_counts() {
         "fused dictionary-domain execution must match expected multiset"
     );
 
-    // Assert REQ-011 work counts on executed plan.
-    let code_domain_rows = sum_plan_count_metric(fused_plan.as_ref(), CODE_DOMAIN_ROWS_METRIC);
-    let deferred_mats =
-        sum_plan_count_metric(fused_plan.as_ref(), DEFERRED_MATERIALIZATIONS_METRIC);
-    let fallback_rows =
-        sum_plan_count_metric(fused_plan.as_ref(), FULL_STRING_FALLBACK_ROWS_METRIC);
-    assert!(
-        code_domain_rows > 0,
-        "eligible dictionary-domain group-by must report {CODE_DOMAIN_ROWS_METRIC} > 0, got {code_domain_rows}"
-    );
-    assert!(
-        deferred_mats > 0,
-        "eligible dictionary-domain group-by with LOWER+MIN must report {DEFERRED_MATERIALIZATIONS_METRIC} > 0, got {deferred_mats}"
-    );
-    assert_eq!(
-        fallback_rows, 0,
-        "fully eligible dictionary-domain group-by must report {FULL_STRING_FALLBACK_ROWS_METRIC} == 0, got {fallback_rows}"
-    );
-
-    // Verify QueryProfile folds the pinned REQ-011 counters faithfully.
-    let recorder = wyrd_bench::BenchmarkRecorder::default();
-    metrics::with_local_recorder(&recorder, || {
-        let profile = QueryProfile::new();
-        profile.fold_root(fused_plan.as_ref());
-        drop(profile);
-    });
-    let counters = recorder.snapshot().counters;
-    assert_eq!(
-        sum_recorder_profile_metric(&counters, CODE_DOMAIN_ROWS_METRIC),
-        code_domain_rows,
-        "QueryProfile must fold {CODE_DOMAIN_ROWS_METRIC} faithfully: {counters:?}"
-    );
-    assert_eq!(
-        sum_recorder_profile_metric(&counters, DEFERRED_MATERIALIZATIONS_METRIC),
-        deferred_mats,
-        "QueryProfile must fold {DEFERRED_MATERIALIZATIONS_METRIC} faithfully: {counters:?}"
-    );
-
-    // Typed lowering check: different eligible transform (`UPPER(val)`) on the
-    // same two real dictionaries must also activate code-domain + deferred work.
-    let upper_sql = "SELECT UPPER(val) AS uk, COUNT(*) AS cnt, MIN(val) AS min_raw FROM t WHERE keep = true GROUP BY UPPER(val)";
-    let (upper_plan, upper_batches) = execute_multi_file_sql(
-        Arc::clone(&fixture.warehouse),
-        tenant,
-        batch1.schema(),
-        files,
-        upper_sql,
-        true,
-    )
-    .await
-    .expect("execute fused UPPER dictionary-group plan");
-    assert_eq!(
-        collect_sorted_key_count_min(&upper_batches),
-        vec![
-            (None, 1, None),
-            (Some("A".to_owned()), 3, Some("A".to_owned())),
-            (Some("B".to_owned()), 1, Some("b".to_owned())),
-        ],
-        "UPPER(val) grouped query must produce exact multiset"
-    );
-    assert!(
-        sum_plan_count_metric(upper_plan.as_ref(), CODE_DOMAIN_ROWS_METRIC) > 0,
-        "UPPER(val) typed lowering must report {CODE_DOMAIN_ROWS_METRIC} > 0"
-    );
-    assert!(
-        sum_plan_count_metric(upper_plan.as_ref(), DEFERRED_MATERIALIZATIONS_METRIC) > 0,
-        "UPPER(val) typed lowering must report {DEFERRED_MATERIALIZATIONS_METRIC} > 0"
-    );
-    assert_eq!(
-        sum_plan_count_metric(upper_plan.as_ref(), FULL_STRING_FALLBACK_ROWS_METRIC),
-        0,
-        "UPPER(val) on eligible dictionaries must report {FULL_STRING_FALLBACK_ROWS_METRIC} == 0"
-    );
+    assert_cross_slice_lower_work_counts(fused_plan.as_ref());
+    assert_cross_slice_upper_lowering(Arc::clone(&fixture.warehouse), tenant, schema, files).await;
 }
 
 /// Real-file seam proof for REQ-011 full-string fallback accounting:
@@ -896,6 +921,156 @@ async fn dictionary_group_flat_string_fallback_reports_fallback_rows() {
     );
 }
 
+/// Writes a fallible-cast dictionary test file, asserts `"not_an_int"` resides
+/// in the persisted `DictLayout`, uploads it, and returns `(schema, files)`.
+///
+/// # Panics
+///
+/// Panics if the `DictLayout` lacks `"not_an_int"` or upload fails.
+async fn write_fallible_dict_file(
+    fixture: &RealFileFixture,
+    tenant: DataTenantId,
+    base_ts: i64,
+    rows: &[(bool, Option<&str>)],
+    label: &str,
+    rel_path: &str,
+) -> (SchemaRef, Vec<(String, usize)>) {
+    let batch = build_keep_val_batch(base_ts, rows, "keep", "val");
+    let bytes = write_two_layer_vortex(&batch, tenant, label);
+    let dict = inspect_real_dict_values(&bytes, 2, label).await;
+    assert!(
+        dict.iter().any(|v| v.as_deref() == Some("not_an_int")),
+        "{label}: fallible value must reside in the real DictLayout: {dict:?}"
+    );
+    fixture
+        .warehouse
+        .storage()
+        .objects()
+        .put(&ObjectPath::from(rel_path), bytes.clone().into())
+        .await
+        .expect("put fallible dict file");
+    (batch.schema(), vec![(rel_path.to_owned(), bytes.len())])
+}
+
+/// Verifies Case A of fallible-expression semantics: `"not_an_int"` lives in
+/// the dictionary only on unselected (`keep = false`) rows, so both baseline
+/// and fused execution succeed in the dictionary code domain.
+///
+/// # Panics
+///
+/// Panics if execution fails, results disagree, or code-domain rows are zero.
+async fn assert_unselected_fallible_succeeds(
+    fixture: &RealFileFixture,
+    tenant: DataTenantId,
+    sql: &str,
+) {
+    let (schema, unselected_files) = write_fallible_dict_file(
+        fixture,
+        tenant,
+        1_700_000_020_000_000,
+        &[
+            (true, Some("10")),
+            (true, Some("20")),
+            (true, Some("10")),
+            (false, Some("not_an_int")),
+            (false, Some("not_an_int")),
+            (false, Some("10")),
+            (false, Some("20")),
+        ],
+        "dict-fallible-unselected",
+        "tenant/dict_fallible_unselected.vortex",
+    )
+    .await;
+
+    let (_, baseline_ok) = execute_multi_file_sql(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        Arc::clone(&schema),
+        unselected_files.clone(),
+        sql,
+        false,
+    )
+    .await
+    .expect("baseline DataFusion must succeed when fallible value is unselected");
+    let (fused_ok_plan, fused_ok) = execute_multi_file_sql(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        schema,
+        unselected_files,
+        sql,
+        true,
+    )
+    .await
+    .expect("fused dictionary-domain plan must succeed when fallible value is unselected");
+    let expected_ok = vec![(Some(10), 2), (Some(20), 1)];
+    assert_eq!(collect_sorted_int_count(&baseline_ok), expected_ok);
+    assert_eq!(collect_sorted_int_count(&fused_ok), expected_ok);
+    let unselected_code_rows =
+        sum_plan_count_metric(fused_ok_plan.as_ref(), CODE_DOMAIN_ROWS_METRIC);
+    assert!(
+        unselected_code_rows > 0,
+        "unselected-fallible CAST success must execute in the dictionary code domain ({CODE_DOMAIN_ROWS_METRIC} > 0), got {unselected_code_rows}"
+    );
+}
+
+/// Verifies Case B of fallible-expression semantics: `"not_an_int"` is on a
+/// selected (`keep = true`) row, so both baseline and fused execution fail
+/// with a cast error naming `"not_an_int"`.
+///
+/// # Panics
+///
+/// Panics if either execution succeeds or fails without naming `"not_an_int"`.
+async fn assert_selected_fallible_errors(
+    fixture: &RealFileFixture,
+    tenant: DataTenantId,
+    sql: &str,
+) {
+    let (schema, selected_files) = write_fallible_dict_file(
+        fixture,
+        tenant,
+        1_700_000_030_000_000,
+        &[
+            (true, Some("10")),
+            (true, Some("not_an_int")),
+            (false, Some("10")),
+            (false, Some("10")),
+            (false, Some("not_an_int")),
+            (false, Some("not_an_int")),
+        ],
+        "dict-fallible-selected",
+        "tenant/dict_fallible_selected.vortex",
+    )
+    .await;
+
+    let baseline_err = execute_multi_file_sql(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        Arc::clone(&schema),
+        selected_files.clone(),
+        sql,
+        false,
+    )
+    .await
+    .expect_err("baseline DataFusion must fail when fallible value is selected");
+    let fused_err = execute_multi_file_sql(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        schema,
+        selected_files,
+        sql,
+        true,
+    )
+    .await
+    .expect_err("fused dictionary-domain plan must fail when fallible value is selected");
+
+    let baseline_msg = baseline_err.to_string();
+    let fused_msg = fused_err.to_string();
+    assert!(
+        baseline_msg.contains("not_an_int") && fused_msg.contains("not_an_int"),
+        "both baseline and fused errors must report the invalid cast value: baseline={baseline_msg:?} fused={fused_msg:?}"
+    );
+}
+
 /// Real-file seam proof for Acceptance 3.3 fallible-expression semantics:
 ///
 /// Uses the same predicate (`WHERE keep = true`) and fallible operation
@@ -920,137 +1095,36 @@ async fn dictionary_group_fallible_expression_unselected_succeeds_selected_error
     let tenant = DataTenantId::new_v7();
     let sql = "SELECT CAST(val AS INT) AS k, COUNT(*) AS c FROM t WHERE keep = true GROUP BY CAST(val AS INT)";
 
-    // Case A: invalid string "not_an_int" is in the real dictionary, but only
-    // on filtered-out (`keep = false`) rows.
-    let unselected_batch = build_keep_val_batch(
-        1_700_000_020_000_000,
-        &[
-            (true, Some("10")),
-            (true, Some("20")),
-            (true, Some("10")),
-            (false, Some("not_an_int")),
-            (false, Some("not_an_int")),
-            (false, Some("10")),
-            (false, Some("20")),
-        ],
-        "keep",
-        "val",
-    );
-    let unselected_bytes =
-        write_two_layer_vortex(&unselected_batch, tenant, "dict-fallible-unselected");
-    let unselected_dict =
-        inspect_real_dict_values(&unselected_bytes, 2, "fallible-unselected").await;
-    assert!(
-        unselected_dict
-            .iter()
-            .any(|v| v.as_deref() == Some("not_an_int")),
-        "unselected fallible value must reside in the real DictLayout: {unselected_dict:?}"
-    );
-    let unselected_rel = "tenant/dict_fallible_unselected.vortex";
-    fixture
-        .warehouse
-        .storage()
-        .objects()
-        .put(
-            &ObjectPath::from(unselected_rel),
-            unselected_bytes.clone().into(),
-        )
-        .await
-        .expect("put unselected fallible file");
-    let unselected_files = vec![(unselected_rel.to_owned(), unselected_bytes.len())];
+    assert_unselected_fallible_succeeds(&fixture, tenant, sql).await;
+    assert_selected_fallible_errors(&fixture, tenant, sql).await;
+}
 
-    let (_, baseline_ok) = execute_multi_file_sql(
-        Arc::clone(&fixture.warehouse),
-        tenant,
-        unselected_batch.schema(),
-        unselected_files.clone(),
-        sql,
-        false,
-    )
-    .await
-    .expect("baseline DataFusion must succeed when fallible value is unselected");
-    let (fused_ok_plan, fused_ok) = execute_multi_file_sql(
-        Arc::clone(&fixture.warehouse),
-        tenant,
-        unselected_batch.schema(),
-        unselected_files,
-        sql,
-        true,
-    )
-    .await
-    .expect("fused dictionary-domain plan must succeed when fallible value is unselected");
-    let expected_ok = vec![(Some(10), 2), (Some(20), 1)];
-    assert_eq!(collect_sorted_int_count(&baseline_ok), expected_ok);
-    assert_eq!(collect_sorted_int_count(&fused_ok), expected_ok);
-    let unselected_code_rows =
-        sum_plan_count_metric(fused_ok_plan.as_ref(), CODE_DOMAIN_ROWS_METRIC);
-    assert!(
-        unselected_code_rows > 0,
-        "unselected-fallible CAST success must execute in the dictionary code domain ({CODE_DOMAIN_ROWS_METRIC} > 0), got {unselected_code_rows}"
-    );
-
-    // Case B: invalid string "not_an_int" is selected (`keep = true`).
-    let selected_batch = build_keep_val_batch(
-        1_700_000_030_000_000,
-        &[
-            (true, Some("10")),
-            (true, Some("not_an_int")),
-            (false, Some("10")),
-            (false, Some("10")),
-            (false, Some("not_an_int")),
-            (false, Some("not_an_int")),
-        ],
-        "keep",
-        "val",
-    );
-    let selected_bytes = write_two_layer_vortex(&selected_batch, tenant, "dict-fallible-selected");
-    let selected_dict = inspect_real_dict_values(&selected_bytes, 2, "fallible-selected").await;
-    assert!(
-        selected_dict
-            .iter()
-            .any(|v| v.as_deref() == Some("not_an_int")),
-        "selected fallible value must reside in the real DictLayout: {selected_dict:?}"
-    );
-    let selected_rel = "tenant/dict_fallible_selected.vortex";
-    fixture
-        .warehouse
-        .storage()
-        .objects()
-        .put(
-            &ObjectPath::from(selected_rel),
-            selected_bytes.clone().into(),
-        )
-        .await
-        .expect("put selected fallible file");
-    let selected_files = vec![(selected_rel.to_owned(), selected_bytes.len())];
-
-    let baseline_err = execute_multi_file_sql(
-        Arc::clone(&fixture.warehouse),
-        tenant,
-        selected_batch.schema(),
-        selected_files.clone(),
-        sql,
-        false,
-    )
-    .await
-    .expect_err("baseline DataFusion must fail when fallible value is selected");
-    let fused_err = execute_multi_file_sql(
-        Arc::clone(&fixture.warehouse),
-        tenant,
-        selected_batch.schema(),
-        selected_files,
-        sql,
-        true,
-    )
-    .await
-    .expect_err("fused dictionary-domain plan must fail when fallible value is selected");
-
-    let baseline_msg = baseline_err.to_string();
-    let fused_msg = fused_err.to_string();
-    assert!(
-        baseline_msg.contains("not_an_int") && fused_msg.contains("not_an_int"),
-        "both baseline and fused errors must report the invalid cast value: baseline={baseline_msg:?} fused={fused_msg:?}"
-    );
+/// Probes `buckets` for an exact byte-equal `HashedGermanStr` slot, inserting
+/// `key` into a new slot when no existing entry matches.
+///
+/// # Panics
+///
+/// Panics if `GroupKey::try_eq_key` returns an error.
+fn probe_or_insert_forced_hash_key(
+    key: HashedGermanStr,
+    store: &StrStore<'_>,
+    hasher: &LocalByteHasher,
+    cmp_scratch: &mut crate::oracle::vortex_engine::german_str::StrComparisonScratch,
+    keys: &mut Vec<HashedGermanStr>,
+    buckets: &mut HashMap<u64, Vec<usize>>,
+) -> (usize, bool) {
+    let h = key.hash_key(store, hasher);
+    let entry = buckets.entry(h).or_default();
+    if let Some(&slot) = entry
+        .iter()
+        .find(|&&slot| keys[slot].try_eq_key(key, store, cmp_scratch).expect("eq"))
+    {
+        return (slot, false);
+    }
+    let slot = keys.len();
+    keys.push(key);
+    entry.push(slot);
+    (slot, true)
 }
 
 /// Unit proof for Acceptance 3.3 value-identity collision safety:
@@ -1080,8 +1154,6 @@ fn dictionary_group_value_identity_forced_hash_collision_stays_distinct() {
         GermanStr::from_bytes_in_arena(b"beta", &mut arena),
         FORCED_HASH,
     );
-    // Same 4-byte prefix ("same") and same byte length (23) so `len` and
-    // `prefix4` fast-paths both match and exact byte equality decides.
     let long_a = HashedGermanStr::new(
         GermanStr::from_bytes_in_arena(b"same_prefix_collision_A", &mut arena),
         FORCED_HASH,
@@ -1092,8 +1164,6 @@ fn dictionary_group_value_identity_forced_hash_collision_stays_distinct() {
     );
 
     let store = StrStore::single(&[], arena.as_slice());
-
-    // All four keys report the identical forced 64-bit hash.
     let mut cmp_scratch = crate::oracle::vortex_engine::german_str::StrComparisonScratch::default();
     for key in [inline_a, inline_b, long_a, long_b] {
         assert_eq!(key.hash_key(&store, &hasher), FORCED_HASH);
@@ -1103,62 +1173,48 @@ fn dictionary_group_value_identity_forced_hash_collision_stays_distinct() {
         );
     }
 
-    // Distinct byte strings MUST stay distinct under exact byte comparison
-    // despite identical forced 64-bit hash.
-    assert!(
-        !inline_a
-            .try_eq_key(inline_b, &store, &mut cmp_scratch)
-            .expect("eq")
-    );
-    assert!(
-        !long_a
-            .try_eq_key(long_b, &store, &mut cmp_scratch)
-            .expect("eq")
-    );
-    assert!(
-        !inline_a
-            .try_eq_key(long_a, &store, &mut cmp_scratch)
-            .expect("eq")
-    );
-    assert!(
-        !inline_b
-            .try_eq_key(long_b, &store, &mut cmp_scratch)
-            .expect("eq")
-    );
+    for (lhs, rhs) in [
+        (inline_a, inline_b),
+        (long_a, long_b),
+        (inline_a, long_a),
+        (inline_b, long_b),
+    ] {
+        assert!(!lhs.try_eq_key(rhs, &store, &mut cmp_scratch).expect("eq"));
+    }
 
-    // Hash-indexed group table probing by `(hash_key, try_eq_key)` must assign
-    // four distinct slots and resolve re-probes back to their exact slot.
     let mut keys: Vec<HashedGermanStr> = Vec::new();
     let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
-    let mut probe_or_insert = |key: HashedGermanStr| -> (usize, bool) {
-        let h = key.hash_key(&store, &hasher);
-        let entry = buckets.entry(h).or_default();
-        if let Some(&slot) = entry.iter().find(|&&slot| {
-            keys[slot]
-                .try_eq_key(key, &store, &mut cmp_scratch)
-                .expect("eq")
-        }) {
-            return (slot, false);
-        }
-        let slot = keys.len();
-        keys.push(key);
-        entry.push(slot);
-        (slot, true)
-    };
+    let probe =
+        |k: HashedGermanStr,
+         keys: &mut Vec<HashedGermanStr>,
+         buckets: &mut HashMap<u64, Vec<usize>>,
+         scratch: &mut crate::oracle::vortex_engine::german_str::StrComparisonScratch| {
+            probe_or_insert_forced_hash_key(k, &store, &hasher, scratch, keys, buckets)
+        };
 
-    let (slot_ia, ins_ia) = probe_or_insert(inline_a);
-    let (slot_ib, ins_ib) = probe_or_insert(inline_b);
-    let (slot_la, ins_la) = probe_or_insert(long_a);
-    let (slot_lb, ins_lb) = probe_or_insert(long_b);
+    let (slot_ia, ins_ia) = probe(inline_a, &mut keys, &mut buckets, &mut cmp_scratch);
+    let (slot_ib, ins_ib) = probe(inline_b, &mut keys, &mut buckets, &mut cmp_scratch);
+    let (slot_la, ins_la) = probe(long_a, &mut keys, &mut buckets, &mut cmp_scratch);
+    let (slot_lb, ins_lb) = probe(long_b, &mut keys, &mut buckets, &mut cmp_scratch);
     assert!(ins_ia && ins_ib && ins_la && ins_lb);
 
-    // Re-probing each colliding key must hit its exact original slot.
-    assert_eq!(probe_or_insert(inline_a), (slot_ia, false));
-    assert_eq!(probe_or_insert(inline_b), (slot_ib, false));
-    assert_eq!(probe_or_insert(long_a), (slot_la, false));
-    assert_eq!(probe_or_insert(long_b), (slot_lb, false));
+    assert_eq!(
+        probe(inline_a, &mut keys, &mut buckets, &mut cmp_scratch),
+        (slot_ia, false)
+    );
+    assert_eq!(
+        probe(inline_b, &mut keys, &mut buckets, &mut cmp_scratch),
+        (slot_ib, false)
+    );
+    assert_eq!(
+        probe(long_a, &mut keys, &mut buckets, &mut cmp_scratch),
+        (slot_la, false)
+    );
+    assert_eq!(
+        probe(long_b, &mut keys, &mut buckets, &mut cmp_scratch),
+        (slot_lb, false)
+    );
 
-    drop(probe_or_insert);
     assert_eq!(
         keys.len(),
         4,
@@ -1203,34 +1259,17 @@ async fn execute_fused_multi_file_sql_with_pool(
     Ok((plan, batches))
 }
 
-/// REQ-004 bounded multi-file `GreedyMemoryPool` pressure proof for Journey 3.3:
-///
-/// 1. Writes two real `WYRD_2026_12_0` dictionary-encoded Vortex files with
-///    large disjoint sets of long string groups (200 distinct 128-byte keys
-///    per file, 400 total merged groups).
-/// 2. Runs sequentially (`target_partitions = 1`) so file 1 completes and hands
-///    off to `final_acc` before file 2 starts: asserts multi-file peak live
-///    reservation strictly exceeds single-file peak (proving `FusedReservation`
-///    is carried across handoff and `final_acc` remains charged across files
-///    through emission) and settles back to `0`.
-/// 3. Runs with a bounded `GreedyMemoryPool` sized above single-file peak but
-///    below the retained multi-file merged peak: asserts typed
-///    `DataFusionError::ResourcesExhausted` refusal and eventual `0`-byte
-///    settlement.
+/// Writes two real two-layer Vortex files holding 200 disjoint ~128-byte keys
+/// each (400 total), asserts both persist real `DictLayout`s of size 200,
+/// uploads them, and returns `(schema, files)`.
 ///
 /// # Panics
 ///
-/// Panics if either file fails to persist a real `DictLayout`, if retained
-/// multi-file charges do not exceed single-file charges, if tight merged pool
-/// fails to refuse with `ResourcesExhausted`, or if any pool fails to settle
-/// to `0` bytes.
-#[tokio::test]
-async fn dictionary_group_multi_file_memory_reservation_pressure_and_settlement() {
-    let fixture = RealFileFixture::new();
-    let tenant = DataTenantId::new_v7();
-
-    // 200 distinct ~128-byte keys per file, each repeated 3x (NDV/rows = 0.33 <= 0.65)
-    // so both files persist real sorted front-coded DictLayouts.
+/// Panics if either file fails to emit a 200-entry `DictLayout` or upload fails.
+async fn prepare_disjoint_long_key_dict_files(
+    fixture: &RealFileFixture,
+    tenant: DataTenantId,
+) -> (SchemaRef, Vec<(String, usize)>) {
     let keys_f1: Vec<String> = (0..200)
         .map(|i| format!("file1_group_{i:04}_{}", "a".repeat(110)))
         .collect();
@@ -1264,7 +1303,6 @@ async fn dictionary_group_multi_file_memory_reservation_pressure_and_settlement(
     let file1_bytes = write_two_layer_vortex(&batch1, tenant, "dict-mem-pressure-1");
     let file2_bytes = write_two_layer_vortex(&batch2, tenant, "dict-mem-pressure-2");
 
-    // Pre-query assertion: both files must persist real DictLayouts.
     let dict1 = inspect_real_dict_values(&file1_bytes, 2, "mem-pressure-f1").await;
     let dict2 = inspect_real_dict_values(&file2_bytes, 2, "mem-pressure-f2").await;
     assert_eq!(dict1.len(), 200);
@@ -1287,19 +1325,47 @@ async fn dictionary_group_multi_file_memory_reservation_pressure_and_settlement(
         .await
         .expect("put file2");
 
-    let sql = "SELECT LOWER(val) AS k, COUNT(*) AS c, MIN(val) AS m FROM t WHERE keep = true GROUP BY LOWER(val)";
     let files = vec![
         (rel1.to_owned(), file1_bytes.len()),
         (rel2.to_owned(), file2_bytes.len()),
     ];
+    (batch1.schema(), files)
+}
 
-    // 1. Measure single-file peak reservation.
+/// REQ-004 bounded multi-file `GreedyMemoryPool` pressure proof for Journey 3.3:
+///
+/// 1. Writes two real `WYRD_2026_12_0` dictionary-encoded Vortex files with
+///    large disjoint sets of long string groups (200 distinct 128-byte keys
+///    per file, 400 total merged groups).
+/// 2. Runs sequentially (`target_partitions = 1`) so file 1 completes and hands
+///    off to `final_acc` before file 2 starts: asserts multi-file peak live
+///    reservation strictly exceeds single-file peak (proving `FusedReservation`
+///    is carried across handoff and `final_acc` remains charged across files
+///    through emission) and settles back to `0`.
+/// 3. Runs with a bounded `GreedyMemoryPool` sized above single-file peak but
+///    below the retained multi-file merged peak: asserts typed
+///    `DataFusionError::ResourcesExhausted` refusal and eventual `0`-byte
+///    settlement.
+///
+/// # Panics
+///
+/// Panics if either file fails to persist a real `DictLayout`, if retained
+/// multi-file charges do not exceed single-file charges, if tight merged pool
+/// fails to refuse with `ResourcesExhausted`, or if any pool fails to settle
+/// to `0` bytes.
+#[tokio::test]
+async fn dictionary_group_multi_file_memory_reservation_pressure_and_settlement() {
+    let fixture = RealFileFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let (schema, files) = prepare_disjoint_long_key_dict_files(&fixture, tenant).await;
+    let sql = "SELECT LOWER(val) AS k, COUNT(*) AS c, MIN(val) AS m FROM t WHERE keep = true GROUP BY LOWER(val)";
+
     let single_pool = Arc::new(PeakTrackingMemoryPool::new(64 * 1024 * 1024));
     let (_, single_batches) = execute_fused_multi_file_sql_with_pool(
         Arc::clone(&fixture.warehouse),
         tenant,
-        batch1.schema(),
-        vec![(rel1.to_owned(), file1_bytes.len())],
+        Arc::clone(&schema),
+        vec![files[0].clone()],
         sql,
         Arc::clone(&single_pool) as Arc<dyn MemoryPool>,
         1,
@@ -1314,13 +1380,11 @@ async fn dictionary_group_multi_file_memory_reservation_pressure_and_settlement(
     );
     assert_eq!(single_pool.reserved(), 0);
 
-    // 2. Multi-file sequential (`target_partitions = 1`): final_acc must stay
-    // charged across file handoff and merge, so peak > single-file peak.
     let multi_pool = Arc::new(PeakTrackingMemoryPool::new(64 * 1024 * 1024));
     let (_, multi_batches) = execute_fused_multi_file_sql_with_pool(
         Arc::clone(&fixture.warehouse),
         tenant,
-        batch1.schema(),
+        Arc::clone(&schema),
         files.clone(),
         sql,
         Arc::clone(&multi_pool) as Arc<dyn MemoryPool>,
@@ -1344,14 +1408,12 @@ async fn dictionary_group_multi_file_memory_reservation_pressure_and_settlement(
         "ample multi-file pool must settle to 0 bytes after completion"
     );
 
-    // 3. Tight pool sized above single-file peak but below multi-file merged peak:
-    // must refuse with ResourcesExhausted and settle back to 0.
     let tight_limit = single_peak + (multi_peak - single_peak) / 2;
     let tight_pool = Arc::new(PeakTrackingMemoryPool::new(tight_limit));
     let err = execute_fused_multi_file_sql_with_pool(
         Arc::clone(&fixture.warehouse),
         tenant,
-        batch1.schema(),
+        schema,
         files,
         sql,
         Arc::clone(&tight_pool) as Arc<dyn MemoryPool>,
@@ -1399,26 +1461,44 @@ fn has_projection_over_fused_dict_group(plan: &Arc<dyn ExecutionPlan>) -> bool {
         .any(has_projection_over_fused_dict_group)
 }
 
-/// Real-file SQL proof for Q33 (`SELECT url, COUNT(*) AS c ... ORDER BY c DESC LIMIT 10`)
-/// and Q34 (`SELECT 1, url, COUNT(*) AS c ... GROUP BY 1, url ORDER BY c DESC LIMIT 10`):
+/// Extracts `(url, count)` pairs and total emitted UTF-8 buffer byte length
+/// from `(Utf8, Int64)` batches while preserving exact row order.
 ///
-/// 1. Asserts the executed `FusedDictGroupExec` carries the exact
-///    `DictTopKSpec` (including through `ProjectionExec` for Q34 and in `Final`
-///    mode across multiple files).
-/// 2. Verifies exact ordered output against an independent oracle (preserving
-///    `ORDER BY` order, NOT sorted lines).
-/// 3. Verifies bounded string materialization and 0-byte pool settlement via
-///    `oracle/fused/test_support::PeakTrackingPool`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn q33_and_q34_real_sql_push_exact_dict_top_k_spec_and_preserve_order() {
-    use crate::oracle::fused::dictionary::countwalk::DictTopKSpec;
-    use crate::oracle::fused::test_support::PeakTrackingPool;
+/// # Panics
+///
+/// Panics if column 0 is not `StringArray` or column 1 is not `Int64Array`.
+fn collect_ordered_url_counts(batches: &[RecordBatch]) -> (Vec<(String, i64)>, usize) {
+    let mut rows = Vec::new();
+    let mut emitted_str_bytes = 0_usize;
+    for b in batches {
+        let urls = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("url");
+        let cnts = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("c");
+        emitted_str_bytes += urls.value_data().len();
+        for r in 0..b.num_rows() {
+            rows.push((urls.value(r).to_owned(), cnts.value(r)));
+        }
+    }
+    (rows, emitted_str_bytes)
+}
 
-    let fixture = RealFileFixture::new();
-    let tenant = DataTenantId::new_v7();
-
-    // 150 distinct 120-byte URLs across two files; the top 15 URLs have
-    // strictly distinct counts so ORDER BY c DESC is uniquely ordered.
+/// Writes two real Vortex files for Q33/Q34 with 150 distinct 120-byte URLs
+/// (top 15 strictly distinct counts) and returns `(schema, files, expected_top10)`.
+///
+/// # Panics
+///
+/// Panics if writing or uploading either file fails.
+async fn prepare_q33_q34_url_files(
+    fixture: &RealFileFixture,
+    tenant: DataTenantId,
+) -> (SchemaRef, Vec<(String, usize)>, Vec<(String, i64)>) {
     let urls: Vec<String> = (0..150_usize)
         .map(|i| format!("https://example.com/q33-q34/url/{i:04}/{}", "u".repeat(80)))
         .collect();
@@ -1438,7 +1518,7 @@ async fn q33_and_q34_real_sql_push_exact_dict_top_k_spec_and_preserve_order() {
     }
     let mut expected_ordered: Vec<(String, i64)> = oracle.into_iter().collect();
     expected_ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let expected_top10 = &expected_ordered[..10];
+    let expected_top10 = expected_ordered[..10].to_vec();
 
     let batch1 = build_keep_val_batch(1_700_000_060_000_000, &rows_f1, "keep", "url");
     let batch2 = build_keep_val_batch(1_700_000_070_000_000, &rows_f2, "keep", "url");
@@ -1466,17 +1546,34 @@ async fn q33_and_q34_real_sql_push_exact_dict_top_k_spec_and_preserve_order() {
         (rel1.to_owned(), bytes1.len()),
         (rel2.to_owned(), bytes2.len()),
     ];
+    (schema, files, expected_top10)
+}
 
-    // 1. Q33: `SELECT url, COUNT(*) AS c FROM t GROUP BY url ORDER BY c DESC LIMIT 10`
+/// Verifies Q33 dictionary Top-K pushdown, bounded 10-row emission, exact
+/// ordered parity, bounded string materialization, and 0-byte pool settlement.
+///
+/// # Panics
+///
+/// Panics if Q33 fails, Top-K metadata disagrees, output differs, or pool leaks.
+async fn assert_q33_dict_top_k(
+    warehouse: Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+    schema: SchemaRef,
+    files: Vec<(String, usize)>,
+    expected_top10: &[(String, i64)],
+) {
+    use crate::oracle::fused::dictionary::countwalk::DictTopKSpec;
+    use crate::oracle::fused::test_support::PeakTrackingPool;
+
     let q33_sql = "SELECT url, COUNT(*) AS c FROM t GROUP BY url ORDER BY c DESC LIMIT 10";
     let q33_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
         64 * 1024 * 1024,
     ))));
     let (q33_plan, q33_batches) = execute_fused_multi_file_sql_with_pool(
-        Arc::clone(&fixture.warehouse),
+        warehouse,
         tenant,
-        Arc::clone(&schema),
-        files.clone(),
+        schema,
+        files,
         q33_sql,
         Arc::clone(&q33_pool) as Arc<dyn MemoryPool>,
         2,
@@ -1504,24 +1601,7 @@ async fn q33_and_q34_real_sql_push_exact_dict_top_k_spec_and_preserve_order() {
         Some(10),
         "FusedDictGroupExec itself must emit only 10 rows into Arrow before outer SortExec"
     );
-    let mut q33_actual: Vec<(String, i64)> = Vec::new();
-    let mut q33_emitted_str_bytes = 0_usize;
-    for b in &q33_batches {
-        let urls = b
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("url");
-        let cnts = b
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("c");
-        q33_emitted_str_bytes += urls.value_data().len();
-        for r in 0..b.num_rows() {
-            q33_actual.push((urls.value(r).to_owned(), cnts.value(r)));
-        }
-    }
+    let (q33_actual, q33_emitted_str_bytes) = collect_ordered_url_counts(&q33_batches);
     assert_eq!(
         q33_actual.as_slice(),
         expected_top10,
@@ -1533,17 +1613,34 @@ async fn q33_and_q34_real_sql_push_exact_dict_top_k_spec_and_preserve_order() {
         "Q33 must materialize only the 10 winning strings"
     );
     assert_eq!(q33_pool.reserved(), 0);
+}
 
-    // 2. Q34: `SELECT 1, url, COUNT(*) AS c FROM t GROUP BY 1, url ORDER BY c DESC LIMIT 10`
+/// Verifies Q34 Top-K pushdown through `ProjectionExec`, exact ordered output,
+/// bounded string materialization, and 0-byte pool settlement.
+///
+/// # Panics
+///
+/// Panics if `ProjectionExec` is missing above `FusedDictGroupExec`, Top-K
+/// metadata disagrees, output differs, or pool leaks.
+async fn assert_q34_dict_top_k(
+    warehouse: Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+    schema: SchemaRef,
+    files: Vec<(String, usize)>,
+    expected_top10: &[(String, i64)],
+) {
+    use crate::oracle::fused::dictionary::countwalk::DictTopKSpec;
+    use crate::oracle::fused::test_support::PeakTrackingPool;
+
     let q34_sql = "SELECT 1, url, COUNT(*) AS c FROM t GROUP BY 1, url ORDER BY c DESC LIMIT 10";
     let q34_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
         64 * 1024 * 1024,
     ))));
     let (q34_plan, q34_batches) = execute_fused_multi_file_sql_with_pool(
-        Arc::clone(&fixture.warehouse),
+        warehouse,
         tenant,
-        Arc::clone(&schema),
-        files.clone(),
+        schema,
+        files,
         q34_sql,
         Arc::clone(&q34_pool) as Arc<dyn MemoryPool>,
         2,
@@ -1602,6 +1699,7 @@ async fn q33_and_q34_real_sql_push_exact_dict_top_k_spec_and_preserve_order() {
         .iter()
         .map(|(u, c)| (1, u.clone(), *c))
         .collect();
+    let expected_top10_str_bytes: usize = expected_top10.iter().map(|(u, _)| u.len()).sum();
     assert_eq!(
         q34_actual, expected_q34,
         "Q34 output must match oracle in exact ORDER BY c DESC order"
@@ -1611,9 +1709,44 @@ async fn q33_and_q34_real_sql_push_exact_dict_top_k_spec_and_preserve_order() {
         "Q34 must materialize only the 10 winning strings"
     );
     assert_eq!(q34_pool.reserved(), 0);
+}
 
-    // 3. Q34 with secondary tie-break `ORDER BY c DESC, url ASC LIMIT 10`:
-    //    must remap secondary sort column through `ProjectionExec` to group key.
+/// Real-file SQL proof for Q33 (`SELECT url, COUNT(*) AS c ... ORDER BY c DESC LIMIT 10`)
+/// and Q34 (`SELECT 1, url, COUNT(*) AS c ... GROUP BY 1, url ORDER BY c DESC LIMIT 10`):
+///
+/// 1. Asserts the executed `FusedDictGroupExec` carries the exact
+///    `DictTopKSpec` (including through `ProjectionExec` for Q34 and in `Final`
+///    mode across multiple files).
+/// 2. Verifies exact ordered output against an independent oracle (preserving
+///    `ORDER BY` order, NOT sorted lines).
+/// 3. Verifies bounded string materialization and 0-byte pool settlement via
+///    `oracle/fused/test_support::PeakTrackingPool`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q33_and_q34_real_sql_push_exact_dict_top_k_spec_and_preserve_order() {
+    use crate::oracle::fused::dictionary::countwalk::DictTopKSpec;
+    use crate::oracle::fused::test_support::PeakTrackingPool;
+
+    let fixture = RealFileFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let (schema, files, expected_top10) = prepare_q33_q34_url_files(&fixture, tenant).await;
+
+    assert_q33_dict_top_k(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        Arc::clone(&schema),
+        files.clone(),
+        &expected_top10,
+    )
+    .await;
+    assert_q34_dict_top_k(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        Arc::clone(&schema),
+        files.clone(),
+        &expected_top10,
+    )
+    .await;
+
     let q34_tie_sql =
         "SELECT 1, url, COUNT(*) AS c FROM t GROUP BY 1, url ORDER BY c DESC, url ASC LIMIT 10";
     let q34_tie_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
@@ -1644,16 +1777,16 @@ async fn q33_and_q34_real_sql_push_exact_dict_top_k_spec_and_preserve_order() {
     assert_eq!(q34_tie_pool.reserved(), 0);
 }
 
-/// Real-file SQL proof for large-offset dictionary Top-K
-/// (`LIMIT 10 OFFSET 1000` -> retention bound `1010`).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn large_offset_dict_sql_pushes_limit_plus_offset_retention_bound() {
-    use crate::oracle::fused::dictionary::countwalk::DictTopKSpec;
-    use crate::oracle::fused::test_support::PeakTrackingPool;
-
-    let fixture = RealFileFixture::new();
-    let tenant = DataTenantId::new_v7();
-
+/// Writes the 1,200-URL fixture used by the large-offset dictionary Top-K test
+/// and returns `(schema, files, expected_slice_1000_to_1010)`.
+///
+/// # Panics
+///
+/// Panics if writing or uploading the fixture file fails.
+async fn prepare_large_offset_dict_file(
+    fixture: &RealFileFixture,
+    tenant: DataTenantId,
+) -> (SchemaRef, Vec<(String, usize)>, Vec<(String, i64)>) {
     let urls: Vec<String> = (0..1_200_usize)
         .map(|i| format!("https://example.com/offset/url/{i:05}"))
         .collect();
@@ -1674,7 +1807,6 @@ async fn large_offset_dict_sql_pushes_limit_plus_offset_retention_bound() {
     }
     let mut expected_ordered: Vec<(String, i64)> = oracle.into_iter().collect();
     expected_ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let expected_slice = &expected_ordered[1000..1010];
 
     let batch = build_keep_val_batch(1_700_000_080_000_000, &rows, "keep", "url");
     let schema = batch.schema();
@@ -1687,6 +1819,23 @@ async fn large_offset_dict_sql_pushes_limit_plus_offset_retention_bound() {
         .put(&ObjectPath::from(rel), bytes.clone().into())
         .await
         .expect("put large_offset_dict");
+    (
+        schema,
+        vec![(rel.to_owned(), bytes.len())],
+        expected_ordered[1000..1010].to_vec(),
+    )
+}
+
+/// Real-file SQL proof for large-offset dictionary Top-K
+/// (`LIMIT 10 OFFSET 1000` -> retention bound `1010`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_offset_dict_sql_pushes_limit_plus_offset_retention_bound() {
+    use crate::oracle::fused::dictionary::countwalk::DictTopKSpec;
+    use crate::oracle::fused::test_support::PeakTrackingPool;
+
+    let fixture = RealFileFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let (schema, files, expected_slice) = prepare_large_offset_dict_file(&fixture, tenant).await;
 
     let sql = "SELECT url, COUNT(*) AS c FROM t GROUP BY url ORDER BY c DESC, url ASC LIMIT 10 OFFSET 1000";
     let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
@@ -1696,7 +1845,7 @@ async fn large_offset_dict_sql_pushes_limit_plus_offset_retention_bound() {
         Arc::clone(&fixture.warehouse),
         tenant,
         schema,
-        vec![(rel.to_owned(), bytes.len())],
+        files,
         sql,
         Arc::clone(&pool) as Arc<dyn MemoryPool>,
         2,
@@ -1726,76 +1875,51 @@ async fn large_offset_dict_sql_pushes_limit_plus_offset_retention_bound() {
         "large-offset FusedDictGroupExec itself must emit only 1010 rows into Arrow before outer SortExec/GlobalLimitExec"
     );
 
-    let mut actual: Vec<(String, i64)> = Vec::new();
-    for b in &batches {
-        let urls = b
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("url");
-        let cnts = b
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("c");
-        for r in 0..b.num_rows() {
-            actual.push((urls.value(r).to_owned(), cnts.value(r)));
-        }
-    }
+    let (actual, _) = collect_ordered_url_counts(&batches);
     assert_eq!(
         actual.as_slice(),
-        expected_slice,
+        expected_slice.as_slice(),
         "LIMIT 10 OFFSET 1000 output must match oracle slice 1000..1010 in exact order"
     );
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Real-file SQL proof for Q28-shaped length-derived dictionary aggregate
-/// riders on [`FusedDictGroupExec`]:
+/// Row tuple for Q28 (`key, avg_len, count, min_referer`) parity assertions.
+type Q28Row = (Option<String>, Option<f64>, i64, Option<String>);
+
+/// Row tuple for the full `LENGTH`/`OCTET_LENGTH` aggregate matrix assertions.
+type LengthMatrixRow = (
+    Option<String>,
+    Option<f64>,
+    Option<f64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i32>,
+    Option<i32>,
+    i64,
+);
+
+/// Writes the two-file Q28 referer fixture (ASCII, multi-byte UTF-8, empty
+/// strings, and `NULL`s), uploads both files, and returns `(schema, files)`.
 ///
-/// 1. Asserts `SELECT REGEXP_REPLACE(referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS k,
-///    AVG(LENGTH(referer)) AS l, COUNT(*) AS c, MIN(referer) FROM t WHERE referer <> ''
-///    GROUP BY k HAVING COUNT(*) > N ORDER BY l DESC LIMIT K` selects
-///    `FusedDictGroupExec` (never falling back to `VortexAggregateExec`).
-/// 2. Verifies exact row-by-row parity against ordinary DataFusion execution
-///    across multi-file Vortex inputs containing ASCII URLs, multi-byte UTF-8
-///    URLs (`char_length != octet_length`), empty strings, and `NULL`s.
-/// 3. Verifies `AVG`/`SUM`/`MIN`/`MAX` of both `LENGTH` (`char_length`) and
-///    `OCTET_LENGTH` (`byte_length`), `NULL` preservation when `count == 0`,
-///    and `pool.reserved() == 0` on both normal completion and OOM refusal.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn q28_dict_length_rider_selects_fused_exec_and_matches_datafusion_parity() {
-    use crate::oracle::fused::test_support::PeakTrackingPool;
-
-    type Q28Row = (Option<String>, Option<f64>, i64, Option<String>);
-    type MatrixRow = (
-        Option<String>,
-        Option<f64>,
-        Option<f64>,
-        Option<i64>,
-        Option<i64>,
-        Option<i32>,
-        Option<i32>,
-        i64,
-    );
-
-    let fixture = RealFileFixture::new();
-    let tenant = DataTenantId::new_v7();
-
+/// # Panics
+///
+/// Panics if writing or uploading either file fails.
+async fn prepare_q28_referer_files(
+    fixture: &RealFileFixture,
+    tenant: DataTenantId,
+) -> (SchemaRef, Vec<(String, usize)>) {
     let mut rows_f1: Vec<(bool, Option<&str>)> = Vec::new();
     let mut rows_f2: Vec<(bool, Option<&str>)> = Vec::new();
 
-    // Host 1: ASCII URLs (www. + non-www. collapse into same derived host).
     for _ in 0..8 {
         rows_f1.push((true, Some("https://www.alpha.example/short/1")));
         rows_f2.push((true, Some("http://alpha.example/much/longer/path/22222")));
     }
-    // Host 2: Multi-byte UTF-8 URLs where char_length != octet_length.
     for _ in 0..6 {
         rows_f1.push((true, Some("https://www.café.example/über/日本語/a")));
         rows_f2.push((true, Some("https://café.example/résumé/🚀/bbbbbb")));
     }
-    // Host 3: Very long ASCII URLs (highest AVG(LENGTH), survives HAVING).
     for _ in 0..7 {
         rows_f1.push((
             true,
@@ -1806,17 +1930,14 @@ async fn q28_dict_length_rider_selects_fused_exec_and_matches_datafusion_parity(
             Some("https://gamma.example/another/long/segment/0123456789/klmnopqrst"),
         ));
     }
-    // Host 4: Below HAVING COUNT(*) > 5 threshold (total 4 rows).
     for _ in 0..2 {
         rows_f1.push((true, Some("https://tiny.example/x")));
         rows_f2.push((true, Some("https://tiny.example/yy")));
     }
-    // Host 5: Medium-length URLs with multi-byte emoji (survives HAVING).
     for _ in 0..5 {
         rows_f1.push((true, Some("http://delta.example/🌟🌟🌟/p")));
         rows_f2.push((true, Some("http://www.delta.example/🌟/qqqqqqq")));
     }
-    // Empty strings and NULLs across both files.
     for _ in 0..4 {
         rows_f1.push((true, Some("")));
         rows_f2.push((true, Some("")));
@@ -1850,21 +1971,56 @@ async fn q28_dict_length_rider_selects_fused_exec_and_matches_datafusion_parity(
         (rel1.to_owned(), bytes1.len()),
         (rel2.to_owned(), bytes2.len()),
     ];
+    (schema, files)
+}
 
-    // 1) Exact Q28 shape: REGEXP_REPLACE + AVG(LENGTH) + COUNT(*) + MIN + WHERE + HAVING + ORDER BY l DESC + LIMIT.
-    let q28_sql = "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
-                   AVG(LENGTH(referer)) AS l, \
-                   COUNT(*) AS c, \
-                   MIN(referer) AS m \
-                   FROM t \
-                   WHERE referer <> '' \
-                   GROUP BY k \
-                   HAVING COUNT(*) > 5 \
-                   ORDER BY l DESC, k ASC \
-                   LIMIT 3";
+/// Extracts Q28 output rows `(k, AVG(LENGTH), COUNT(*), MIN(referer))` in order.
+///
+/// # Panics
+///
+/// Panics if Arrow column types do not match `(Utf8, Float64, Int64, Utf8)`.
+fn extract_q28_rows(batches: &[RecordBatch]) -> Vec<Q28Row> {
+    let mut out = Vec::new();
+    for b in batches {
+        let avgs = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("AVG(LENGTH) must be Float64");
+        let cnts = b
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("COUNT(*) must be Int64");
+        for r in 0..b.num_rows() {
+            out.push((
+                opt_str_at(b.column(0).as_ref(), r),
+                (!avgs.is_null(r)).then(|| avgs.value(r)),
+                cnts.value(r),
+                opt_str_at(b.column(3).as_ref(), r),
+            ));
+        }
+    }
+    out
+}
+
+/// Executes Q28 on both baseline DataFusion and fused `FusedDictGroupExec`,
+/// asserting fused selection, 0-byte pool settlement, and row-by-row parity.
+///
+/// # Panics
+///
+/// Panics if `FusedDictGroupExec` is not selected, pool retains bytes, or rows diverge.
+async fn assert_q28_exact_parity(
+    warehouse: Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+    schema: SchemaRef,
+    files: Vec<(String, usize)>,
+    q28_sql: &str,
+) {
+    use crate::oracle::fused::test_support::PeakTrackingPool;
 
     let (_, ref_batches) = execute_multi_file_sql(
-        Arc::clone(&fixture.warehouse),
+        Arc::clone(&warehouse),
         tenant,
         Arc::clone(&schema),
         files.clone(),
@@ -1878,10 +2034,10 @@ async fn q28_dict_length_rider_selects_fused_exec_and_matches_datafusion_parity(
         64 * 1024 * 1024,
     ))));
     let (fused_plan, fused_batches) = execute_fused_multi_file_sql_with_pool(
-        Arc::clone(&fixture.warehouse),
+        warehouse,
         tenant,
-        Arc::clone(&schema),
-        files.clone(),
+        schema,
+        files,
         q28_sql,
         Arc::clone(&pool) as Arc<dyn MemoryPool>,
         2,
@@ -1900,32 +2056,8 @@ async fn q28_dict_length_rider_selects_fused_exec_and_matches_datafusion_parity(
         "memory pool must settle to 0 after Q28 execution"
     );
 
-    let extract_q28 = |batches: &[RecordBatch]| -> Vec<Q28Row> {
-        let mut out = Vec::new();
-        for b in batches {
-            let avgs = b
-                .column(1)
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .expect("AVG(LENGTH) must be Float64");
-            let cnts = b
-                .column(2)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("COUNT(*) must be Int64");
-            for r in 0..b.num_rows() {
-                out.push((
-                    opt_str_at(b.column(0).as_ref(), r),
-                    (!avgs.is_null(r)).then(|| avgs.value(r)),
-                    cnts.value(r),
-                    opt_str_at(b.column(3).as_ref(), r),
-                ));
-            }
-        }
-        out
-    };
-    let ref_rows = extract_q28(&ref_batches);
-    let fused_rows = extract_q28(&fused_batches);
+    let ref_rows = extract_q28_rows(&ref_batches);
+    let fused_rows = extract_q28_rows(&fused_batches);
     assert_eq!(ref_rows.len(), 3, "Q28 LIMIT 3 must return 3 rows");
     assert_eq!(fused_rows.len(), ref_rows.len());
     for (i, (f, r)) in fused_rows.iter().zip(ref_rows.iter()).enumerate() {
@@ -1941,9 +2073,82 @@ async fn q28_dict_length_rider_selects_fused_exec_and_matches_datafusion_parity(
             (fv, rv) => panic!("Q28 row {i} AVG(LENGTH) null mismatch: fused={fv:?} vs ref={rv:?}"),
         }
     }
+}
 
-    // 2) Full length-rider matrix: AVG/SUM/MIN/MAX of LENGTH vs OCTET_LENGTH
-    //    including NULLs, empty strings, and multi-byte UTF-8.
+/// Extracts rows from the full `LENGTH`/`OCTET_LENGTH` aggregate matrix query.
+///
+/// # Panics
+///
+/// Panics if Arrow column types disagree with the matrix projection schema.
+fn extract_length_matrix_rows(batches: &[RecordBatch]) -> Vec<LengthMatrixRow> {
+    let mut out = Vec::new();
+    for b in batches {
+        let avg_c = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("avg_c");
+        let avg_b = b
+            .column(2)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("avg_b");
+        let sum_c = b
+            .column(3)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("sum_c");
+        let sum_b = b
+            .column(4)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("sum_b");
+        let min_c = b
+            .column(5)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("min_c");
+        let max_b = b
+            .column(6)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("max_b");
+        let cnt = b
+            .column(7)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("cnt");
+        for r in 0..b.num_rows() {
+            out.push((
+                opt_str_at(b.column(0).as_ref(), r),
+                (!avg_c.is_null(r)).then(|| avg_c.value(r)),
+                (!avg_b.is_null(r)).then(|| avg_b.value(r)),
+                (!sum_c.is_null(r)).then(|| sum_c.value(r)),
+                (!sum_b.is_null(r)).then(|| sum_b.value(r)),
+                (!min_c.is_null(r)).then(|| min_c.value(r)),
+                (!max_b.is_null(r)).then(|| max_b.value(r)),
+                cnt.value(r),
+            ));
+        }
+    }
+    out
+}
+
+/// Executes the full `LENGTH`/`OCTET_LENGTH` matrix query and asserts exact
+/// DataFusion parity plus `NULL`, empty-string, and multi-byte UTF-8 semantics.
+///
+/// # Panics
+///
+/// Panics if `FusedDictGroupExec` is not selected, results diverge, or edge
+/// groups (`NULL`, `""`, multi-byte UTF-8) violate expected semantics.
+async fn assert_length_matrix_parity(
+    warehouse: Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+    schema: SchemaRef,
+    files: Vec<(String, usize)>,
+) {
+    use crate::oracle::fused::test_support::PeakTrackingPool;
+
     let matrix_sql = "SELECT referer, \
                       AVG(LENGTH(referer)) AS avg_c, \
                       AVG(OCTET_LENGTH(referer)) AS avg_b, \
@@ -1957,7 +2162,7 @@ async fn q28_dict_length_rider_selects_fused_exec_and_matches_datafusion_parity(
                       ORDER BY referer ASC NULLS LAST";
 
     let (_, ref_matrix_batches) = execute_multi_file_sql(
-        Arc::clone(&fixture.warehouse),
+        Arc::clone(&warehouse),
         tenant,
         Arc::clone(&schema),
         files.clone(),
@@ -1971,10 +2176,10 @@ async fn q28_dict_length_rider_selects_fused_exec_and_matches_datafusion_parity(
         64 * 1024 * 1024,
     ))));
     let (matrix_plan, fused_matrix_batches) = execute_fused_multi_file_sql_with_pool(
-        Arc::clone(&fixture.warehouse),
+        warehouse,
         tenant,
-        Arc::clone(&schema),
-        files.clone(),
+        schema,
+        files,
         matrix_sql,
         Arc::clone(&matrix_pool) as Arc<dyn MemoryPool>,
         2,
@@ -1988,67 +2193,13 @@ async fn q28_dict_length_rider_selects_fused_exec_and_matches_datafusion_parity(
     );
     assert_eq!(matrix_pool.reserved(), 0);
 
-    let extract_matrix = |batches: &[RecordBatch]| -> Vec<MatrixRow> {
-        let mut out = Vec::new();
-        for b in batches {
-            let avg_c = b
-                .column(1)
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .expect("avg_c");
-            let avg_b = b
-                .column(2)
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .expect("avg_b");
-            let sum_c = b
-                .column(3)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("sum_c");
-            let sum_b = b
-                .column(4)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("sum_b");
-            let min_c = b
-                .column(5)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .expect("min_c");
-            let max_b = b
-                .column(6)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .expect("max_b");
-            let cnt = b
-                .column(7)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("cnt");
-            for r in 0..b.num_rows() {
-                out.push((
-                    opt_str_at(b.column(0).as_ref(), r),
-                    (!avg_c.is_null(r)).then(|| avg_c.value(r)),
-                    (!avg_b.is_null(r)).then(|| avg_b.value(r)),
-                    (!sum_c.is_null(r)).then(|| sum_c.value(r)),
-                    (!sum_b.is_null(r)).then(|| sum_b.value(r)),
-                    (!min_c.is_null(r)).then(|| min_c.value(r)),
-                    (!max_b.is_null(r)).then(|| max_b.value(r)),
-                    cnt.value(r),
-                ));
-            }
-        }
-        out
-    };
-    let ref_matrix = extract_matrix(&ref_matrix_batches);
-    let fused_matrix = extract_matrix(&fused_matrix_batches);
+    let ref_matrix = extract_length_matrix_rows(&ref_matrix_batches);
+    let fused_matrix = extract_length_matrix_rows(&fused_matrix_batches);
     assert_eq!(
         fused_matrix, ref_matrix,
         "length matrix must match DataFusion row-for-row"
     );
 
-    // Verify NULL group emits NULL for all length aggs and non-zero COUNT(*).
     let null_row = fused_matrix
         .iter()
         .find(|r| r.0.is_none())
@@ -2061,7 +2212,6 @@ async fn q28_dict_length_rider_selects_fused_exec_and_matches_datafusion_parity(
     assert_eq!(null_row.6, None);
     assert_eq!(null_row.7, 8);
 
-    // Verify empty string group emits 0.0 / 0.
     let empty_row = fused_matrix
         .iter()
         .find(|r| r.0.as_deref() == Some(""))
@@ -2074,7 +2224,6 @@ async fn q28_dict_length_rider_selects_fused_exec_and_matches_datafusion_parity(
     assert_eq!(empty_row.6, Some(0));
     assert_eq!(empty_row.7, 8);
 
-    // Verify multi-byte UTF-8 row has distinct char_length and octet_length.
     let utf8_row = fused_matrix
         .iter()
         .find(|r| r.0.as_deref() == Some("https://café.example/résumé/🚀/bbbbbb"))
@@ -2083,8 +2232,55 @@ async fn q28_dict_length_rider_selects_fused_exec_and_matches_datafusion_parity(
         utf8_row.1 < utf8_row.2 && utf8_row.3 < utf8_row.4,
         "multi-byte UTF-8 char_length must be strictly less than octet_length: {utf8_row:?}"
     );
+}
 
-    // 3) Strict OOM refusal on Q28 settles memory pool to 0 bytes.
+/// Real-file SQL proof for Q28-shaped length-derived dictionary aggregate
+/// riders on [`FusedDictGroupExec`]:
+///
+/// 1. Asserts `SELECT REGEXP_REPLACE(referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS k,
+///    AVG(LENGTH(referer)) AS l, COUNT(*) AS c, MIN(referer) FROM t WHERE referer <> ''
+///    GROUP BY k HAVING COUNT(*) > N ORDER BY l DESC LIMIT K` selects
+///    `FusedDictGroupExec` (never falling back to `VortexAggregateExec`).
+/// 2. Verifies exact row-by-row parity against ordinary DataFusion execution
+///    across multi-file Vortex inputs containing ASCII URLs, multi-byte UTF-8
+///    URLs (`char_length != octet_length`), empty strings, and `NULL`s.
+/// 3. Verifies `AVG`/`SUM`/`MIN`/`MAX` of both `LENGTH` (`char_length`) and
+///    `OCTET_LENGTH` (`byte_length`), `NULL` preservation when `count == 0`,
+///    and `pool.reserved() == 0` on both normal completion and OOM refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q28_dict_length_rider_selects_fused_exec_and_matches_datafusion_parity() {
+    use crate::oracle::fused::test_support::PeakTrackingPool;
+
+    let fixture = RealFileFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let (schema, files) = prepare_q28_referer_files(&fixture, tenant).await;
+
+    let q28_sql = "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
+                   AVG(LENGTH(referer)) AS l, \
+                   COUNT(*) AS c, \
+                   MIN(referer) AS m \
+                   FROM t \
+                   WHERE referer <> '' \
+                   GROUP BY k \
+                   HAVING COUNT(*) > 5 \
+                   ORDER BY l DESC, k ASC \
+                   LIMIT 3";
+    assert_q28_exact_parity(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        Arc::clone(&schema),
+        files.clone(),
+        q28_sql,
+    )
+    .await;
+    assert_length_matrix_parity(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        Arc::clone(&schema),
+        files.clone(),
+    )
+    .await;
+
     let tight_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(64))));
     let oom = execute_fused_multi_file_sql_with_pool(
         Arc::clone(&fixture.warehouse),

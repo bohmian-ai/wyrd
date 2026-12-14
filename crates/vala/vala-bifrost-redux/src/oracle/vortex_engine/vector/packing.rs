@@ -1,23 +1,27 @@
 //! Fixed-width key bit-packing into `u128` words.
 
 use arrow::array::{
-    Array as _, BooleanArray, Date32Array, Date64Array, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, TimestampMicrosecondArray, TimestampMillisecondArray,
-    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
-    UInt64Array,
+    Array as _, ArrowPrimitiveType, BooleanArray, Date32Array, Date64Array, Float32Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    PrimitiveArray as ArrowPrimitiveArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use arrow::datatypes::{DataType, TimeUnit};
+use arrow::datatypes::{
+    DataType, Date32Type, Date64Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+    Int64Type, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use vortex::array::ExecutionCtx;
 use vortex::array::arrays::PrimitiveArray;
-use vortex::dtype::{DType, PType};
+use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
+use vortex::dtype::{DType, NativePType, PType};
 use vortex::encodings::fastlanes::{FL_CHUNK_SIZE, unpack_primitive_chunks};
+use vortex::mask::Mask;
 use vortex::scalar::Scalar;
 
 use super::super::key_layout::FixedKeyCol;
-use super::dictionary::DictValuesCache;
+use super::dictionary::{CachedPrimDict, DictValuesCache};
 use super::read::{read_arrow_i64, visit_dict_codes, visit_run_ends};
-use super::{DecodedSegment, VortexColumn};
+use super::{DecodedSegment, DictCodes, VortexColumn};
 
 macro_rules! downcast_prim {
     ($array:expr, $idx:expr, $ty:ty, $f:expr) => {
@@ -66,814 +70,926 @@ pub(crate) fn pack_fixed_col_into_u128(
     dict_cache: &mut DictValuesCache,
     ctx: &mut ExecutionCtx,
     out: &mut Vec<u128>,
-    mut out_valid: Option<&mut Vec<u8>>,
+    out_valid: Option<&mut Vec<u8>>,
 ) -> DataFusionResult<bool> {
-    let is_first = mode.is_first;
-    let canonicalize_floats = mode.canonicalize_floats;
     let col = &seg.columns[key_col.proj_col];
-    let dt = &key_col.data_type;
-    let len = seg.len;
-    let mask = if key_col.bit_width == 64 {
-        u64::MAX
-    } else {
-        (1u64 << key_col.bit_width) - 1
-    };
-    let null_mask = key_col.null_bit.map_or(0u128, |nb| 1u128 << nb);
-    let shift = key_col.bit_offset;
-    if is_first {
-        out.clear();
-        out.reserve(len);
-    }
-    if let Some(v) = out_valid.as_deref_mut() {
-        v.clear();
-    }
-    let mut any_null = false;
+    let mut packer = FixedColPacker::new(key_col, seg.len, mode, out, out_valid);
+    packer.pack_column(col, &key_col.data_type, dict_cache, ctx)?;
+    Ok(packer.any_null)
+}
 
-    macro_rules! pack_slice {
-        ($slice:expr, $validity:expr, $off:expr, $to_bits:expr) => {{
-            let vals = &$slice[$off..$off + len];
-            if $validity.all_true() {
-                if is_first {
-                    if null_mask == 0 && shift == 0 {
-                        out.extend(vals.iter().map(|&v| u128::from(($to_bits)(v) & mask)));
+/// Stateful bit-packer that encodes one fixed-width [`VortexColumn`] into
+/// `u128` words and optional per-row validity bytes.
+struct FixedColPacker<'a> {
+    is_first: bool,
+    canonicalize_floats: bool,
+    len: usize,
+    mask: u64,
+    null_mask: u128,
+    shift: u8,
+    out: &'a mut Vec<u128>,
+    out_valid: Option<&'a mut Vec<u8>>,
+    any_null: bool,
+}
+
+impl<'a> FixedColPacker<'a> {
+    /// Initializes output buffers and bit-packing parameters for one column segment.
+    fn new(
+        key_col: &FixedKeyCol,
+        len: usize,
+        mode: PackColMode,
+        out: &'a mut Vec<u128>,
+        mut out_valid: Option<&'a mut Vec<u8>>,
+    ) -> Self {
+        let mask = if key_col.bit_width == 64 {
+            u64::MAX
+        } else {
+            (1u64 << key_col.bit_width) - 1
+        };
+        let null_mask = key_col.null_bit.map_or(0u128, |nb| 1u128 << nb);
+        if mode.is_first {
+            out.clear();
+            out.reserve(len);
+        }
+        if let Some(v) = out_valid.as_deref_mut() {
+            v.clear();
+        }
+        Self {
+            is_first: mode.is_first,
+            canonicalize_floats: mode.canonicalize_floats,
+            len,
+            mask,
+            null_mask,
+            shift: key_col.bit_offset,
+            out,
+            out_valid,
+            any_null: false,
+        }
+    }
+
+    /// Encodes `bits` into the target bit position with the column's validity bit.
+    #[inline]
+    fn word(&self, bits: u64) -> u128 {
+        self.null_mask | (u128::from(bits & self.mask) << self.shift)
+    }
+
+    /// Dispatches packing across the concrete [`VortexColumn`] representation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if packed integer unpacking or primitive
+    /// dictionary decoding fails.
+    fn pack_column(
+        &mut self,
+        col: &VortexColumn,
+        dt: &DataType,
+        dict_cache: &mut DictValuesCache,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<()> {
+        match col {
+            VortexColumn::Primitive {
+                array,
+                validity,
+                offset,
+                ..
+            } => self.pack_primitive(array, validity, *offset),
+            VortexColumn::PackedPrimitive {
+                array,
+                validity,
+                offset,
+                ..
+            } => self.pack_packed_primitive(array, validity, *offset, ctx)?,
+            VortexColumn::RunEnd {
+                ends,
+                values,
+                values_validity,
+                offset,
+                ..
+            } => self.pack_run_end(ends, values, values_validity, *offset),
+            VortexColumn::Constant { scalar, .. } => self.pack_constant(scalar, dt),
+            VortexColumn::Dict {
+                codes,
+                codes_validity,
+                values,
+                offset,
+                ..
+            } => {
+                let cached = dict_cache.get_or_decode_prim(values, ctx)?;
+                self.pack_dict(codes, codes_validity, *offset, cached, ctx)?;
+            }
+            VortexColumn::OnPair { .. } => self.pack_all_null(),
+            VortexColumn::ArrowFallback { array, offset, .. } => {
+                self.pack_arrow_fallback(array.as_ref(), *offset, dt);
+            }
+        }
+        Ok(())
+    }
+
+    /// Packs a contiguous primitive slice with optional null tracking.
+    #[inline]
+    fn pack_slice<T: Copy>(
+        &mut self,
+        slice: &[T],
+        validity: &Mask,
+        off: usize,
+        to_bits: impl Fn(T) -> u64,
+    ) {
+        let vals = &slice[off..off + self.len];
+        if validity.all_true() {
+            self.pack_valid_slice(vals, to_bits);
+            return;
+        }
+        if let Some(valid_out) = self.out_valid.as_deref_mut() {
+            valid_out.reserve(self.len);
+            for (r, &v) in vals.iter().enumerate() {
+                if validity.value(off + r) {
+                    let w = self.null_mask | (u128::from(to_bits(v) & self.mask) << self.shift);
+                    if self.is_first {
+                        self.out.push(w);
                     } else {
-                        out.extend(
-                            vals.iter()
-                                .map(|&v| null_mask | (u128::from(($to_bits)(v) & mask) << shift)),
-                        );
+                        self.out[r] |= w;
                     }
+                    valid_out.push(1);
                 } else {
-                    for (word, &v) in out.iter_mut().zip(vals.iter()) {
-                        let bits: u64 = ($to_bits)(v);
-                        *word |= null_mask | (u128::from(bits & mask) << shift);
+                    if self.is_first {
+                        self.out.push(0);
                     }
-                }
-            } else if let Some(valid_out) = out_valid.as_deref_mut() {
-                valid_out.reserve(len);
-                if is_first {
-                    for (r, &v) in vals.iter().enumerate() {
-                        if $validity.value($off + r) {
-                            let bits: u64 = ($to_bits)(v);
-                            out.push(null_mask | (u128::from(bits & mask) << shift));
-                            valid_out.push(1);
-                        } else {
-                            out.push(0);
-                            valid_out.push(0);
-                            any_null = true;
-                        }
-                    }
-                } else {
-                    for (r, &v) in vals.iter().enumerate() {
-                        if $validity.value($off + r) {
-                            let bits: u64 = ($to_bits)(v);
-                            out[r] |= null_mask | (u128::from(bits & mask) << shift);
-                            valid_out.push(1);
-                        } else {
-                            valid_out.push(0);
-                            any_null = true;
-                        }
-                    }
-                }
-            } else if is_first {
-                for (r, &v) in vals.iter().enumerate() {
-                    if $validity.value($off + r) {
-                        let bits: u64 = ($to_bits)(v);
-                        out.push(null_mask | (u128::from(bits & mask) << shift));
-                    } else {
-                        out.push(0);
-                    }
-                }
-            } else {
-                for (r, &v) in vals.iter().enumerate() {
-                    if $validity.value($off + r) {
-                        let bits: u64 = ($to_bits)(v);
-                        out[r] |= null_mask | (u128::from(bits & mask) << shift);
-                    }
+                    valid_out.push(0);
+                    self.any_null = true;
                 }
             }
-        }};
-    }
-
-    macro_rules! pack_dict_with_vals {
-        ($codes:expr, $codes_val:expr, $off:expr, $dict_val:expr, $dvals:expr, $to_bits:expr) => {{
-            let both_valid = $codes_val.all_true() && $dict_val.all_true();
-            if both_valid {
-                if is_first {
-                    visit_dict_codes($codes, $off, len, ctx, |_, code| {
-                        let bits: u64 = ($to_bits)($dvals[code]);
-                        out.push(null_mask | (u128::from(bits & mask) << shift));
-                    })?;
-                } else {
-                    visit_dict_codes($codes, $off, len, ctx, |r, code| {
-                        let bits: u64 = ($to_bits)($dvals[code]);
-                        out[r] |= null_mask | (u128::from(bits & mask) << shift);
-                    })?;
-                }
-            } else if let Some(valid_out) = out_valid.as_deref_mut() {
-                valid_out.reserve(len);
-                if is_first {
-                    visit_dict_codes($codes, $off, len, ctx, |r, code| {
-                        if $codes_val.value($off + r) && $dict_val.value(code) {
-                            let bits: u64 = ($to_bits)($dvals[code]);
-                            out.push(null_mask | (u128::from(bits & mask) << shift));
-                            valid_out.push(1);
-                        } else {
-                            out.push(0);
-                            valid_out.push(0);
-                            any_null = true;
-                        }
-                    })?;
-                } else {
-                    visit_dict_codes($codes, $off, len, ctx, |r, code| {
-                        if $codes_val.value($off + r) && $dict_val.value(code) {
-                            let bits: u64 = ($to_bits)($dvals[code]);
-                            out[r] |= null_mask | (u128::from(bits & mask) << shift);
-                            valid_out.push(1);
-                        } else {
-                            valid_out.push(0);
-                            any_null = true;
-                        }
-                    })?;
-                }
-            } else if is_first {
-                visit_dict_codes($codes, $off, len, ctx, |r, code| {
-                    if $codes_val.value($off + r) && $dict_val.value(code) {
-                        let bits: u64 = ($to_bits)($dvals[code]);
-                        out.push(null_mask | (u128::from(bits & mask) << shift));
+        } else {
+            for (r, &v) in vals.iter().enumerate() {
+                if validity.value(off + r) {
+                    let w = self.word(to_bits(v));
+                    if self.is_first {
+                        self.out.push(w);
                     } else {
-                        out.push(0);
+                        self.out[r] |= w;
                     }
-                })?;
-            } else {
-                visit_dict_codes($codes, $off, len, ctx, |r, code| {
-                    if $codes_val.value($off + r) && $dict_val.value(code) {
-                        let bits: u64 = ($to_bits)($dvals[code]);
-                        out[r] |= null_mask | (u128::from(bits & mask) << shift);
-                    }
-                })?;
-            }
-        }};
-    }
-
-    match col {
-        VortexColumn::Primitive {
-            array,
-            validity,
-            offset,
-            ..
-        } => {
-            let off = *offset;
-            match array.ptype() {
-                PType::I8 => {
-                    pack_slice!(array.as_slice::<i8>(), validity, off, |v: i8| u64::from(
-                        v.cast_unsigned()
-                    ));
-                }
-                PType::I16 => {
-                    pack_slice!(array.as_slice::<i16>(), validity, off, |v: i16| u64::from(
-                        v.cast_unsigned()
-                    ));
-                }
-                PType::I32 => {
-                    pack_slice!(array.as_slice::<i32>(), validity, off, |v: i32| u64::from(
-                        v.cast_unsigned()
-                    ));
-                }
-                PType::I64 => {
-                    pack_slice!(array.as_slice::<i64>(), validity, off, i64::cast_unsigned);
-                }
-                PType::U8 => {
-                    pack_slice!(array.as_slice::<u8>(), validity, off, u64::from);
-                }
-                PType::U16 => {
-                    pack_slice!(array.as_slice::<u16>(), validity, off, u64::from);
-                }
-                PType::U32 => {
-                    pack_slice!(array.as_slice::<u32>(), validity, off, u64::from);
-                }
-                PType::U64 => {
-                    pack_slice!(array.as_slice::<u64>(), validity, off, |v: u64| v);
-                }
-                PType::F32 => {
-                    if canonicalize_floats {
-                        pack_slice!(array.as_slice::<f32>(), validity, off, |v: f32| u64::from(
-                            canonical_f32_bits(v)
-                        ));
-                    } else {
-                        pack_slice!(array.as_slice::<f32>(), validity, off, |v: f32| u64::from(
-                            v.to_bits()
-                        ));
-                    }
-                }
-                PType::F64 => {
-                    if canonicalize_floats {
-                        pack_slice!(array.as_slice::<f64>(), validity, off, canonical_f64_bits);
-                    } else {
-                        pack_slice!(array.as_slice::<f64>(), validity, off, f64::to_bits);
-                    }
-                }
-                PType::F16 => {
-                    if is_first {
-                        out.resize(len, 0);
-                    }
+                } else if self.is_first {
+                    self.out.push(0);
                 }
             }
         }
-        VortexColumn::PackedPrimitive {
-            array,
-            validity,
-            offset,
-            ..
-        } => {
-            let off = *offset;
-            let sliced = if off == 0 && len == array.len() {
-                array.clone()
+    }
+
+    /// Fast path for packing a contiguous slice known to contain no nulls.
+    #[inline]
+    fn pack_valid_slice<T: Copy>(&mut self, vals: &[T], to_bits: impl Fn(T) -> u64) {
+        let mask = self.mask;
+        let null_mask = self.null_mask;
+        let shift = self.shift;
+        if self.is_first {
+            if null_mask == 0 && shift == 0 {
+                self.out
+                    .extend(vals.iter().map(|&v| u128::from(to_bits(v) & mask)));
             } else {
-                array
-                    .slice(off..off + len)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?
-            };
-            if !validity.all_true()
-                && let Some(valid_out) = out_valid.as_deref_mut()
-            {
-                valid_out.reserve(len);
+                self.out.extend(
+                    vals.iter()
+                        .map(|&v| null_mask | (u128::from(to_bits(v) & mask) << shift)),
+                );
             }
-            macro_rules! pack_packed_int {
-                ($ty:ty, $to_bits:expr) => {{
-                    let mut scratch = [<$ty>::default(); FL_CHUNK_SIZE];
-                    let mut row_idx = 0usize;
-                    unpack_primitive_chunks(&sliced, &mut scratch, ctx, |chunk| {
-                        if validity.all_true() {
-                            if is_first {
-                                for &v in chunk {
-                                    let bits: u64 = ($to_bits)(v);
-                                    out.push(null_mask | (u128::from(bits & mask) << shift));
-                                }
-                            } else {
-                                for &v in chunk {
-                                    let bits: u64 = ($to_bits)(v);
-                                    out[row_idx] |= null_mask | (u128::from(bits & mask) << shift);
-                                    row_idx += 1;
-                                }
-                            }
-                        } else if let Some(valid_out) = out_valid.as_deref_mut() {
-                            for &v in chunk {
-                                if validity.value(off + row_idx) {
-                                    let bits: u64 = ($to_bits)(v);
-                                    let word = null_mask | (u128::from(bits & mask) << shift);
-                                    if is_first {
-                                        out.push(word);
-                                    } else {
-                                        out[row_idx] |= word;
-                                    }
-                                    valid_out.push(1);
-                                } else {
-                                    if is_first {
-                                        out.push(0);
-                                    }
-                                    valid_out.push(0);
-                                    any_null = true;
-                                }
-                                row_idx += 1;
-                            }
-                        } else {
-                            for &v in chunk {
-                                if validity.value(off + row_idx) {
-                                    let bits: u64 = ($to_bits)(v);
-                                    let word = null_mask | (u128::from(bits & mask) << shift);
-                                    if is_first {
-                                        out.push(word);
-                                    } else {
-                                        out[row_idx] |= word;
-                                    }
-                                } else if is_first {
-                                    out.push(0);
-                                }
-                                row_idx += 1;
-                            }
-                        }
+        } else {
+            for (word, &v) in self.out.iter_mut().zip(vals.iter()) {
+                *word |= null_mask | (u128::from(to_bits(v) & mask) << shift);
+            }
+        }
+    }
+
+    /// Packs a Vortex [`PrimitiveArray`] across all supported [`PType`] variants.
+    fn pack_primitive(&mut self, array: &PrimitiveArray, validity: &Mask, off: usize) {
+        match array.ptype() {
+            PType::I8 => {
+                self.pack_slice(array.as_slice::<i8>(), validity, off, |v| {
+                    u64::from(v.cast_unsigned())
+                });
+            }
+            PType::I16 => {
+                self.pack_slice(array.as_slice::<i16>(), validity, off, |v| {
+                    u64::from(v.cast_unsigned())
+                });
+            }
+            PType::I32 => {
+                self.pack_slice(array.as_slice::<i32>(), validity, off, |v| {
+                    u64::from(v.cast_unsigned())
+                });
+            }
+            PType::I64 => {
+                self.pack_slice(array.as_slice::<i64>(), validity, off, i64::cast_unsigned);
+            }
+            PType::U8 => self.pack_slice(array.as_slice::<u8>(), validity, off, u64::from),
+            PType::U16 => self.pack_slice(array.as_slice::<u16>(), validity, off, u64::from),
+            PType::U32 => self.pack_slice(array.as_slice::<u32>(), validity, off, u64::from),
+            PType::U64 => self.pack_slice(array.as_slice::<u64>(), validity, off, |v| v),
+            PType::F32 => {
+                let canon = self.canonicalize_floats;
+                self.pack_slice(array.as_slice::<f32>(), validity, off, |v| {
+                    f32_packed_bits(v, canon)
+                });
+            }
+            PType::F64 => {
+                let canon = self.canonicalize_floats;
+                self.pack_slice(array.as_slice::<f64>(), validity, off, |v| {
+                    f64_packed_bits(v, canon)
+                });
+            }
+            PType::F16 => {
+                if self.is_first {
+                    self.out.resize(self.len, 0);
+                }
+            }
+        }
+    }
+
+    /// Packs only integer [`PType`] variants of a decoded [`PrimitiveArray`].
+    fn pack_primitive_ints(&mut self, array: &PrimitiveArray, validity: &Mask, off: usize) {
+        match array.ptype() {
+            PType::I8 => {
+                self.pack_slice(array.as_slice::<i8>(), validity, off, |v| {
+                    u64::from(v.cast_unsigned())
+                });
+            }
+            PType::I16 => {
+                self.pack_slice(array.as_slice::<i16>(), validity, off, |v| {
+                    u64::from(v.cast_unsigned())
+                });
+            }
+            PType::I32 => {
+                self.pack_slice(array.as_slice::<i32>(), validity, off, |v| {
+                    u64::from(v.cast_unsigned())
+                });
+            }
+            PType::I64 => {
+                self.pack_slice(array.as_slice::<i64>(), validity, off, i64::cast_unsigned);
+            }
+            PType::U8 => self.pack_slice(array.as_slice::<u8>(), validity, off, u64::from),
+            PType::U16 => self.pack_slice(array.as_slice::<u16>(), validity, off, u64::from),
+            PType::U32 => self.pack_slice(array.as_slice::<u32>(), validity, off, u64::from),
+            PType::U64 => self.pack_slice(array.as_slice::<u64>(), validity, off, |v| v),
+            _ => {
+                if self.is_first {
+                    self.out.resize(self.len, 0);
+                }
+            }
+        }
+    }
+
+    /// Packs a streamable bit-packed primitive column, falling back to full
+    /// execution when FastLanes chunk unpacking declines the encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if slicing, chunk unpacking, or fallback
+    /// array execution fails.
+    fn pack_packed_primitive(
+        &mut self,
+        array: &VortexArrayRef,
+        validity: &Mask,
+        off: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<()> {
+        let sliced = if off == 0 && self.len == array.len() {
+            array.clone()
+        } else {
+            array
+                .slice(off..off + self.len)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+        };
+        if !validity.all_true()
+            && let Some(valid_out) = self.out_valid.as_deref_mut()
+        {
+            valid_out.reserve(self.len);
+        }
+        if !self.try_unpack_packed_ints(&sliced, validity, off, ctx)? {
+            let prim = sliced
+                .execute::<PrimitiveArray>(ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let val_slice = validity.slice(off..off + self.len);
+            self.pack_primitive_ints(&prim, &val_slice, 0);
+        }
+        Ok(())
+    }
+
+    /// Attempts FastLanes chunk unpacking for integer bit-packed arrays.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if chunk unpacking fails.
+    fn try_unpack_packed_ints(
+        &mut self,
+        sliced: &VortexArrayRef,
+        validity: &Mask,
+        off: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<bool> {
+        let mut row_idx = 0usize;
+        let map_err = |e| DataFusionError::External(Box::new(e));
+        match sliced.dtype() {
+            DType::Primitive(PType::I8, _) => {
+                let mut s = [0i8; FL_CHUNK_SIZE];
+                unpack_primitive_chunks(sliced, &mut s, ctx, |c| {
+                    self.pack_chunk(c, validity, off, &mut row_idx, |v| {
+                        u64::from(v.cast_unsigned())
+                    });
+                })
+                .map_err(map_err)
+            }
+            DType::Primitive(PType::I16, _) => {
+                let mut s = [0i16; FL_CHUNK_SIZE];
+                unpack_primitive_chunks(sliced, &mut s, ctx, |c| {
+                    self.pack_chunk(c, validity, off, &mut row_idx, |v| {
+                        u64::from(v.cast_unsigned())
+                    });
+                })
+                .map_err(map_err)
+            }
+            DType::Primitive(PType::I32, _) => {
+                let mut s = [0i32; FL_CHUNK_SIZE];
+                unpack_primitive_chunks(sliced, &mut s, ctx, |c| {
+                    self.pack_chunk(c, validity, off, &mut row_idx, |v| {
+                        u64::from(v.cast_unsigned())
+                    });
+                })
+                .map_err(map_err)
+            }
+            DType::Primitive(PType::I64, _) => {
+                let mut s = [0i64; FL_CHUNK_SIZE];
+                unpack_primitive_chunks(sliced, &mut s, ctx, |c| {
+                    self.pack_chunk(c, validity, off, &mut row_idx, i64::cast_unsigned);
+                })
+                .map_err(map_err)
+            }
+            DType::Primitive(PType::U8, _) => {
+                let mut s = [0u8; FL_CHUNK_SIZE];
+                unpack_primitive_chunks(sliced, &mut s, ctx, |c| {
+                    self.pack_chunk(c, validity, off, &mut row_idx, u64::from);
+                })
+                .map_err(map_err)
+            }
+            DType::Primitive(PType::U16, _) => {
+                let mut s = [0u16; FL_CHUNK_SIZE];
+                unpack_primitive_chunks(sliced, &mut s, ctx, |c| {
+                    self.pack_chunk(c, validity, off, &mut row_idx, u64::from);
+                })
+                .map_err(map_err)
+            }
+            DType::Primitive(PType::U32, _) => {
+                let mut s = [0u32; FL_CHUNK_SIZE];
+                unpack_primitive_chunks(sliced, &mut s, ctx, |c| {
+                    self.pack_chunk(c, validity, off, &mut row_idx, u64::from);
+                })
+                .map_err(map_err)
+            }
+            DType::Primitive(PType::U64, _) => {
+                let mut s = [0u64; FL_CHUNK_SIZE];
+                unpack_primitive_chunks(sliced, &mut s, ctx, |c| {
+                    self.pack_chunk(c, validity, off, &mut row_idx, |v| v);
+                })
+                .map_err(map_err)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Packs one unpacked FastLanes chunk into the output buffers.
+    #[inline]
+    fn pack_chunk<T: Copy>(
+        &mut self,
+        chunk: &[T],
+        validity: &Mask,
+        off: usize,
+        row_idx: &mut usize,
+        to_bits: impl Fn(T) -> u64,
+    ) {
+        if validity.all_true() {
+            for &v in chunk {
+                let w = self.word(to_bits(v));
+                if self.is_first {
+                    self.out.push(w);
+                } else {
+                    self.out[*row_idx] |= w;
+                    *row_idx += 1;
+                }
+            }
+            return;
+        }
+        if let Some(valid_out) = self.out_valid.as_deref_mut() {
+            for &v in chunk {
+                if validity.value(off + *row_idx) {
+                    let w = self.null_mask | (u128::from(to_bits(v) & self.mask) << self.shift);
+                    if self.is_first {
+                        self.out.push(w);
+                    } else {
+                        self.out[*row_idx] |= w;
+                    }
+                    valid_out.push(1);
+                } else {
+                    if self.is_first {
+                        self.out.push(0);
+                    }
+                    valid_out.push(0);
+                    self.any_null = true;
+                }
+                *row_idx += 1;
+            }
+        } else {
+            for &v in chunk {
+                if validity.value(off + *row_idx) {
+                    let w = self.word(to_bits(v));
+                    if self.is_first {
+                        self.out.push(w);
+                    } else {
+                        self.out[*row_idx] |= w;
+                    }
+                } else if self.is_first {
+                    self.out.push(0);
+                }
+                *row_idx += 1;
+            }
+        }
+    }
+
+    /// Packs a run-end encoded column across all supported [`PType`] variants.
+    fn pack_run_end(
+        &mut self,
+        ends: &PrimitiveArray,
+        values: &PrimitiveArray,
+        values_validity: &Mask,
+        off: usize,
+    ) {
+        match values.ptype() {
+            PType::I8 => {
+                self.pack_run_end_slice(ends, values.as_slice::<i8>(), values_validity, off, |v| {
+                    u64::from(v.cast_unsigned())
+                });
+            }
+            PType::I16 => {
+                self.pack_run_end_slice(
+                    ends,
+                    values.as_slice::<i16>(),
+                    values_validity,
+                    off,
+                    |v| u64::from(v.cast_unsigned()),
+                );
+            }
+            PType::I32 => {
+                self.pack_run_end_slice(
+                    ends,
+                    values.as_slice::<i32>(),
+                    values_validity,
+                    off,
+                    |v| u64::from(v.cast_unsigned()),
+                );
+            }
+            PType::I64 => self.pack_run_end_slice(
+                ends,
+                values.as_slice::<i64>(),
+                values_validity,
+                off,
+                i64::cast_unsigned,
+            ),
+            PType::U8 => {
+                self.pack_run_end_slice(
+                    ends,
+                    values.as_slice::<u8>(),
+                    values_validity,
+                    off,
+                    u64::from,
+                );
+            }
+            PType::U16 => {
+                self.pack_run_end_slice(
+                    ends,
+                    values.as_slice::<u16>(),
+                    values_validity,
+                    off,
+                    u64::from,
+                );
+            }
+            PType::U32 => {
+                self.pack_run_end_slice(
+                    ends,
+                    values.as_slice::<u32>(),
+                    values_validity,
+                    off,
+                    u64::from,
+                );
+            }
+            PType::U64 => {
+                self.pack_run_end_slice(
+                    ends,
+                    values.as_slice::<u64>(),
+                    values_validity,
+                    off,
+                    |v| v,
+                );
+            }
+            PType::F32 => {
+                let canon = self.canonicalize_floats;
+                self.pack_run_end_slice(
+                    ends,
+                    values.as_slice::<f32>(),
+                    values_validity,
+                    off,
+                    |v| f32_packed_bits(v, canon),
+                );
+            }
+            PType::F64 => {
+                let canon = self.canonicalize_floats;
+                self.pack_run_end_slice(
+                    ends,
+                    values.as_slice::<f64>(),
+                    values_validity,
+                    off,
+                    |v| f64_packed_bits(v, canon),
+                );
+            }
+            PType::F16 => {
+                if self.is_first {
+                    self.out.resize(self.len, 0);
+                }
+            }
+        }
+    }
+
+    /// Packs one typed run-end values slice into the output buffers.
+    #[inline]
+    fn pack_run_end_slice<T: Copy>(
+        &mut self,
+        ends: &PrimitiveArray,
+        vals: &[T],
+        values_validity: &Mask,
+        off: usize,
+        to_bits: impl Fn(T) -> u64,
+    ) {
+        let all_valid = values_validity.all_true();
+        let is_first = self.is_first;
+        let mask = self.mask;
+        let null_mask = self.null_mask;
+        let shift = self.shift;
+        if let Some(valid_out) = self.out_valid.as_deref_mut() {
+            valid_out.reserve(self.len);
+        }
+        visit_run_ends(ends, off, self.len, |run_idx, row_start, run_len| {
+            if all_valid || values_validity.value(run_idx) {
+                let word = null_mask | (u128::from(to_bits(vals[run_idx]) & mask) << shift);
+                if is_first {
+                    self.out.resize(self.out.len() + run_len, word);
+                } else if word != 0 {
+                    for w in &mut self.out[row_start..row_start + run_len] {
+                        *w |= word;
+                    }
+                }
+                if let Some(valid_out) = self.out_valid.as_deref_mut() {
+                    valid_out.resize(valid_out.len() + run_len, 1);
+                }
+            } else {
+                if is_first {
+                    self.out.resize(self.out.len() + run_len, 0);
+                }
+                if let Some(valid_out) = self.out_valid.as_deref_mut() {
+                    valid_out.resize(valid_out.len() + run_len, 0);
+                    self.any_null = true;
+                }
+            }
+        });
+    }
+
+    /// Packs a constant scalar column across all `self.len` rows.
+    fn pack_constant(&mut self, scalar: &Scalar, dt: &DataType) {
+        let opt_bits = scalar_as_fixed_bits(scalar, dt, self.canonicalize_floats);
+        let word = opt_bits.map_or(0u128, |bits| self.word(bits));
+        if self.is_first {
+            self.out.resize(self.len, word);
+        } else if word != 0 {
+            for w in self.out.iter_mut() {
+                *w |= word;
+            }
+        }
+        if opt_bits.is_none() && self.len > 0 {
+            if let Some(valid_out) = self.out_valid.as_deref_mut() {
+                valid_out.resize(self.len, 0);
+            }
+            self.any_null = true;
+        }
+    }
+
+    /// Marks every row as null (used for non-fixed encodings such as `OnPair`).
+    fn pack_all_null(&mut self) {
+        if self.is_first {
+            self.out.resize(self.len, 0);
+        }
+        if self.len > 0 {
+            if let Some(valid_out) = self.out_valid.as_deref_mut() {
+                valid_out.resize(self.len, 0);
+            }
+            self.any_null = true;
+        }
+    }
+
+    /// Packs a primitive dictionary column across all supported [`PType`] variants.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if dictionary code visitation fails.
+    fn pack_dict(
+        &mut self,
+        codes: &DictCodes,
+        codes_val: &Mask,
+        off: usize,
+        cached: &CachedPrimDict,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<()> {
+        match cached.values.ptype() {
+            PType::I8 => self.pack_dict_typed::<i8>(codes, codes_val, off, cached, ctx, |v| {
+                u64::from(v.cast_unsigned())
+            }),
+            PType::I16 => self.pack_dict_typed::<i16>(codes, codes_val, off, cached, ctx, |v| {
+                u64::from(v.cast_unsigned())
+            }),
+            PType::I32 => self.pack_dict_typed::<i32>(codes, codes_val, off, cached, ctx, |v| {
+                u64::from(v.cast_unsigned())
+            }),
+            PType::I64 => {
+                self.pack_dict_typed::<i64>(codes, codes_val, off, cached, ctx, i64::cast_unsigned)
+            }
+            PType::U8 => self.pack_dict_typed::<u8>(codes, codes_val, off, cached, ctx, u64::from),
+            PType::U16 => {
+                self.pack_dict_typed::<u16>(codes, codes_val, off, cached, ctx, u64::from)
+            }
+            PType::U32 => {
+                self.pack_dict_typed::<u32>(codes, codes_val, off, cached, ctx, u64::from)
+            }
+            PType::U64 => self.pack_dict_typed::<u64>(codes, codes_val, off, cached, ctx, |v| v),
+            PType::F32 => {
+                let canon = self.canonicalize_floats;
+                self.pack_dict_typed::<f32>(codes, codes_val, off, cached, ctx, |v| {
+                    u64::from(if canon {
+                        canonical_f32_bits(v)
+                    } else {
+                        v.to_bits()
                     })
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?
-                }};
+                })
             }
-            let handled = match sliced.dtype() {
-                DType::Primitive(PType::I8, _) => {
-                    pack_packed_int!(i8, |v: i8| u64::from(v.cast_unsigned()))
+            PType::F64 => {
+                let canon = self.canonicalize_floats;
+                self.pack_dict_typed::<f64>(codes, codes_val, off, cached, ctx, |v| {
+                    if canon {
+                        canonical_f64_bits(v)
+                    } else {
+                        v.to_bits()
+                    }
+                })
+            }
+            PType::F16 => {
+                if self.is_first {
+                    self.out.resize(self.len, 0);
                 }
-                DType::Primitive(PType::I16, _) => {
-                    pack_packed_int!(i16, |v: i16| u64::from(v.cast_unsigned()))
-                }
-                DType::Primitive(PType::I32, _) => {
-                    pack_packed_int!(i32, |v: i32| u64::from(v.cast_unsigned()))
-                }
-                DType::Primitive(PType::I64, _) => pack_packed_int!(i64, i64::cast_unsigned),
-                DType::Primitive(PType::U8, _) => pack_packed_int!(u8, u64::from),
-                DType::Primitive(PType::U16, _) => pack_packed_int!(u16, u64::from),
-                DType::Primitive(PType::U32, _) => pack_packed_int!(u32, u64::from),
-                DType::Primitive(PType::U64, _) => pack_packed_int!(u64, |v: u64| v),
-                _ => false,
-            };
-            if !handled {
-                let prim = sliced
-                    .execute::<PrimitiveArray>(ctx)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                let val_slice = validity.slice(off..off + len);
-                match prim.ptype() {
-                    PType::I8 => {
-                        pack_slice!(prim.as_slice::<i8>(), val_slice, 0, |v: i8| u64::from(
-                            v.cast_unsigned()
-                        ));
-                    }
-                    PType::I16 => {
-                        pack_slice!(prim.as_slice::<i16>(), val_slice, 0, |v: i16| u64::from(
-                            v.cast_unsigned()
-                        ));
-                    }
-                    PType::I32 => {
-                        pack_slice!(prim.as_slice::<i32>(), val_slice, 0, |v: i32| u64::from(
-                            v.cast_unsigned()
-                        ));
-                    }
-                    PType::I64 => {
-                        pack_slice!(prim.as_slice::<i64>(), val_slice, 0, i64::cast_unsigned);
-                    }
-                    PType::U8 => {
-                        pack_slice!(prim.as_slice::<u8>(), val_slice, 0, u64::from);
-                    }
-                    PType::U16 => {
-                        pack_slice!(prim.as_slice::<u16>(), val_slice, 0, u64::from);
-                    }
-                    PType::U32 => {
-                        pack_slice!(prim.as_slice::<u32>(), val_slice, 0, u64::from);
-                    }
-                    PType::U64 => {
-                        pack_slice!(prim.as_slice::<u64>(), val_slice, 0, |v: u64| v);
-                    }
-                    _ => {
-                        if is_first {
-                            out.resize(len, 0);
-                        }
-                    }
-                }
+                Ok(())
             }
         }
-        VortexColumn::RunEnd {
-            ends,
-            values,
-            values_validity,
-            offset,
-            ..
-        } => {
-            let off = *offset;
-            let all_valid = values_validity.all_true();
-            macro_rules! pack_runend {
-                ($vals:expr, $to_bits:expr) => {{
-                    let vals = $vals;
-                    if let Some(valid_out) = out_valid {
-                        valid_out.reserve(len);
-                        visit_run_ends(ends, off, len, |run_idx, row_start, run_len| {
-                            if all_valid || values_validity.value(run_idx) {
-                                let bits: u64 = ($to_bits)(vals[run_idx]);
-                                let word = null_mask | (u128::from(bits & mask) << shift);
-                                if is_first {
-                                    out.resize(out.len() + run_len, word);
-                                } else if word != 0 {
-                                    for w in &mut out[row_start..row_start + run_len] {
-                                        *w |= word;
-                                    }
-                                }
-                                valid_out.resize(valid_out.len() + run_len, 1);
-                            } else {
-                                if is_first {
-                                    out.resize(out.len() + run_len, 0);
-                                }
-                                valid_out.resize(valid_out.len() + run_len, 0);
-                                any_null = true;
-                            }
-                        });
-                    } else {
-                        visit_run_ends(ends, off, len, |run_idx, row_start, run_len| {
-                            if all_valid || values_validity.value(run_idx) {
-                                let bits: u64 = ($to_bits)(vals[run_idx]);
-                                let word = null_mask | (u128::from(bits & mask) << shift);
-                                if is_first {
-                                    out.resize(out.len() + run_len, word);
-                                } else if word != 0 {
-                                    for w in &mut out[row_start..row_start + run_len] {
-                                        *w |= word;
-                                    }
-                                }
-                            } else if is_first {
-                                out.resize(out.len() + run_len, 0);
-                            }
-                        });
-                    }
-                }};
-            }
-            match values.ptype() {
-                PType::I8 => {
-                    pack_runend!(values.as_slice::<i8>(), |v: i8| u64::from(
-                        v.cast_unsigned()
-                    ));
-                }
-                PType::I16 => {
-                    pack_runend!(values.as_slice::<i16>(), |v: i16| u64::from(
-                        v.cast_unsigned()
-                    ));
-                }
-                PType::I32 => {
-                    pack_runend!(values.as_slice::<i32>(), |v: i32| u64::from(
-                        v.cast_unsigned()
-                    ));
-                }
-                PType::I64 => {
-                    pack_runend!(values.as_slice::<i64>(), i64::cast_unsigned);
-                }
-                PType::U8 => {
-                    pack_runend!(values.as_slice::<u8>(), u64::from);
-                }
-                PType::U16 => {
-                    pack_runend!(values.as_slice::<u16>(), u64::from);
-                }
-                PType::U32 => {
-                    pack_runend!(values.as_slice::<u32>(), u64::from);
-                }
-                PType::U64 => {
-                    pack_runend!(values.as_slice::<u64>(), |v: u64| v);
-                }
-                PType::F32 => {
-                    if canonicalize_floats {
-                        pack_runend!(values.as_slice::<f32>(), |v: f32| u64::from(
-                            canonical_f32_bits(v)
-                        ));
-                    } else {
-                        pack_runend!(values.as_slice::<f32>(), |v: f32| u64::from(v.to_bits()));
-                    }
-                }
-                PType::F64 => {
-                    if canonicalize_floats {
-                        pack_runend!(values.as_slice::<f64>(), canonical_f64_bits);
-                    } else {
-                        pack_runend!(values.as_slice::<f64>(), f64::to_bits);
-                    }
-                }
-                PType::F16 => {
-                    if is_first {
-                        out.resize(len, 0);
-                    }
-                }
-            }
-        }
-        VortexColumn::Constant { scalar, .. } => {
-            let opt_bits = scalar_as_fixed_bits(scalar, dt, canonicalize_floats);
-            let word =
-                opt_bits.map_or(0u128, |bits| null_mask | (u128::from(bits & mask) << shift));
-            if is_first {
-                out.resize(len, word);
-            } else if word != 0 {
-                for w in out.iter_mut() {
-                    *w |= word;
-                }
-            }
-            if opt_bits.is_none() && len > 0 {
-                if let Some(valid_out) = out_valid {
-                    valid_out.resize(len, 0);
-                }
-                any_null = true;
-            }
-        }
-        VortexColumn::Dict {
-            codes,
-            codes_validity,
-            values,
-            offset,
-            ..
-        } => {
-            let off = *offset;
-            let cached = dict_cache.get_or_decode_prim(values, ctx)?;
-            match cached.values.ptype() {
-                PType::I8 => {
-                    let dvals = cached.values.as_slice::<i8>();
-                    pack_dict_with_vals!(
-                        codes,
-                        codes_validity,
-                        off,
-                        cached.validity,
-                        dvals,
-                        |v: i8| u64::from(v.cast_unsigned())
-                    );
-                }
-                PType::I16 => {
-                    let dvals = cached.values.as_slice::<i16>();
-                    pack_dict_with_vals!(
-                        codes,
-                        codes_validity,
-                        off,
-                        cached.validity,
-                        dvals,
-                        |v: i16| u64::from(v.cast_unsigned())
-                    );
-                }
-                PType::I32 => {
-                    let dvals = cached.values.as_slice::<i32>();
-                    pack_dict_with_vals!(
-                        codes,
-                        codes_validity,
-                        off,
-                        cached.validity,
-                        dvals,
-                        |v: i32| u64::from(v.cast_unsigned())
-                    );
-                }
-                PType::I64 => {
-                    let dvals = cached.values.as_slice::<i64>();
-                    pack_dict_with_vals!(
-                        codes,
-                        codes_validity,
-                        off,
-                        cached.validity,
-                        dvals,
-                        i64::cast_unsigned
-                    );
-                }
-                PType::U8 => {
-                    let dvals = cached.values.as_slice::<u8>();
-                    pack_dict_with_vals!(
-                        codes,
-                        codes_validity,
-                        off,
-                        cached.validity,
-                        dvals,
-                        u64::from
-                    );
-                }
-                PType::U16 => {
-                    let dvals = cached.values.as_slice::<u16>();
-                    pack_dict_with_vals!(
-                        codes,
-                        codes_validity,
-                        off,
-                        cached.validity,
-                        dvals,
-                        u64::from
-                    );
-                }
-                PType::U32 => {
-                    let dvals = cached.values.as_slice::<u32>();
-                    pack_dict_with_vals!(
-                        codes,
-                        codes_validity,
-                        off,
-                        cached.validity,
-                        dvals,
-                        u64::from
-                    );
-                }
-                PType::U64 => {
-                    let dvals = cached.values.as_slice::<u64>();
-                    pack_dict_with_vals!(
-                        codes,
-                        codes_validity,
-                        off,
-                        cached.validity,
-                        dvals,
-                        |v: u64| v
-                    );
-                }
-                PType::F32 => {
-                    let dvals = cached.values.as_slice::<f32>();
-                    if canonicalize_floats {
-                        pack_dict_with_vals!(
-                            codes,
-                            codes_validity,
-                            off,
-                            cached.validity,
-                            dvals,
-                            |v: f32| u64::from(canonical_f32_bits(v))
-                        );
-                    } else {
-                        pack_dict_with_vals!(
-                            codes,
-                            codes_validity,
-                            off,
-                            cached.validity,
-                            dvals,
-                            |v: f32| u64::from(v.to_bits())
-                        );
-                    }
-                }
-                PType::F64 => {
-                    let dvals = cached.values.as_slice::<f64>();
-                    if canonicalize_floats {
-                        pack_dict_with_vals!(
-                            codes,
-                            codes_validity,
-                            off,
-                            cached.validity,
-                            dvals,
-                            canonical_f64_bits
-                        );
-                    } else {
-                        pack_dict_with_vals!(
-                            codes,
-                            codes_validity,
-                            off,
-                            cached.validity,
-                            dvals,
-                            f64::to_bits
-                        );
-                    }
-                }
-                PType::F16 => {
-                    if is_first {
-                        out.resize(len, 0);
-                    }
-                }
-            }
-        }
-        VortexColumn::OnPair { .. } => {
-            if is_first {
-                out.resize(len, 0);
-            }
-            if len > 0 {
-                if let Some(valid_out) = out_valid {
-                    valid_out.resize(len, 0);
-                }
-                any_null = true;
-            }
-        }
-        VortexColumn::ArrowFallback { array, offset, .. } => {
-            let arr = array.as_ref();
-            let off = *offset;
-            let no_nulls = arr.null_count() == 0;
+    }
 
-            macro_rules! pack_arrow_prim {
-                ($arr_ty:ty, $to_bits:expr) => {{
-                    if let Some(typed) = arr.as_any().downcast_ref::<$arr_ty>() {
-                        let vals = &typed.values()[off..off + len];
-                        if no_nulls {
-                            if is_first {
-                                if null_mask == 0 && shift == 0 {
-                                    out.extend(
-                                        vals.iter().map(|&v| u128::from(($to_bits)(v) & mask)),
-                                    );
-                                } else {
-                                    out.extend(vals.iter().map(|&v| {
-                                        null_mask | (u128::from(($to_bits)(v) & mask) << shift)
-                                    }));
-                                }
-                            } else {
-                                for (word, &v) in out.iter_mut().zip(vals.iter()) {
-                                    let bits: u64 = ($to_bits)(v);
-                                    *word |= null_mask | (u128::from(bits & mask) << shift);
-                                }
-                            }
-                        } else if let Some(valid_out) = out_valid.as_deref_mut() {
-                            valid_out.reserve(len);
-                            if is_first {
-                                for (r, &v) in vals.iter().enumerate() {
-                                    if typed.is_valid(off + r) {
-                                        let bits: u64 = ($to_bits)(v);
-                                        out.push(null_mask | (u128::from(bits & mask) << shift));
-                                        valid_out.push(1);
-                                    } else {
-                                        out.push(0);
-                                        valid_out.push(0);
-                                        any_null = true;
-                                    }
-                                }
-                            } else {
-                                for (r, &v) in vals.iter().enumerate() {
-                                    if typed.is_valid(off + r) {
-                                        let bits: u64 = ($to_bits)(v);
-                                        out[r] |= null_mask | (u128::from(bits & mask) << shift);
-                                        valid_out.push(1);
-                                    } else {
-                                        valid_out.push(0);
-                                        any_null = true;
-                                    }
-                                }
-                            }
-                        } else if is_first {
-                            for (r, &v) in vals.iter().enumerate() {
-                                if typed.is_valid(off + r) {
-                                    let bits: u64 = ($to_bits)(v);
-                                    out.push(null_mask | (u128::from(bits & mask) << shift));
-                                } else {
-                                    out.push(0);
-                                }
-                            }
-                        } else {
-                            for (r, &v) in vals.iter().enumerate() {
-                                if typed.is_valid(off + r) {
-                                    let bits: u64 = ($to_bits)(v);
-                                    out[r] |= null_mask | (u128::from(bits & mask) << shift);
-                                }
-                            }
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                }};
-            }
-
-            let handled = match dt {
-                DataType::Int8 => {
-                    pack_arrow_prim!(Int8Array, |v: i8| u64::from(v.cast_unsigned()))
+    /// Packs one typed primitive dictionary into the output buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if dictionary code visitation fails.
+    #[inline]
+    fn pack_dict_typed<T: NativePType>(
+        &mut self,
+        codes: &DictCodes,
+        codes_val: &Mask,
+        off: usize,
+        cached: &CachedPrimDict,
+        ctx: &mut ExecutionCtx,
+        to_bits: impl Fn(T) -> u64,
+    ) -> DataFusionResult<()> {
+        let dvals = cached.values.as_slice::<T>();
+        let dict_val = &cached.validity;
+        let is_first = self.is_first;
+        let mask = self.mask;
+        let null_mask = self.null_mask;
+        let shift = self.shift;
+        if codes_val.all_true() && dict_val.all_true() {
+            return visit_dict_codes(codes, off, self.len, ctx, |r, code| {
+                let w = null_mask | (u128::from(to_bits(dvals[code]) & mask) << shift);
+                if is_first {
+                    self.out.push(w);
+                } else {
+                    self.out[r] |= w;
                 }
-                DataType::Int16 => {
-                    pack_arrow_prim!(Int16Array, |v: i16| u64::from(v.cast_unsigned()))
-                }
-                DataType::Int32 => {
-                    pack_arrow_prim!(Int32Array, |v: i32| u64::from(v.cast_unsigned()))
-                }
-                DataType::Int64 => pack_arrow_prim!(Int64Array, i64::cast_unsigned),
-                DataType::UInt8 => pack_arrow_prim!(UInt8Array, u64::from),
-                DataType::UInt16 => pack_arrow_prim!(UInt16Array, u64::from),
-                DataType::UInt32 => pack_arrow_prim!(UInt32Array, u64::from),
-                DataType::UInt64 => pack_arrow_prim!(UInt64Array, |v: u64| v),
-                DataType::Date32 => {
-                    pack_arrow_prim!(Date32Array, |v: i32| u64::from(v.cast_unsigned()))
-                }
-                DataType::Date64 => pack_arrow_prim!(Date64Array, i64::cast_unsigned),
-                DataType::Timestamp(TimeUnit::Second, _) => {
-                    pack_arrow_prim!(TimestampSecondArray, i64::cast_unsigned)
-                }
-                DataType::Timestamp(TimeUnit::Millisecond, _) => {
-                    pack_arrow_prim!(TimestampMillisecondArray, i64::cast_unsigned)
-                }
-                DataType::Timestamp(TimeUnit::Microsecond, _) => {
-                    pack_arrow_prim!(TimestampMicrosecondArray, i64::cast_unsigned)
-                }
-                DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-                    pack_arrow_prim!(TimestampNanosecondArray, i64::cast_unsigned)
-                }
-                DataType::Float32 => {
-                    if canonicalize_floats {
-                        pack_arrow_prim!(Float32Array, |v: f32| u64::from(canonical_f32_bits(v)))
-                    } else {
-                        pack_arrow_prim!(Float32Array, |v: f32| u64::from(v.to_bits()))
-                    }
-                }
-                DataType::Float64 => {
-                    if canonicalize_floats {
-                        pack_arrow_prim!(Float64Array, canonical_f64_bits)
-                    } else {
-                        pack_arrow_prim!(Float64Array, f64::to_bits)
-                    }
-                }
-                _ => false,
-            };
-
-            if !handled {
-                if let Some(valid_out) = out_valid {
-                    valid_out.reserve(len);
+            });
+        }
+        if let Some(valid_out) = self.out_valid.as_deref_mut() {
+            valid_out.reserve(self.len);
+            visit_dict_codes(codes, off, self.len, ctx, |r, code| {
+                if codes_val.value(off + r) && dict_val.value(code) {
+                    let w = null_mask | (u128::from(to_bits(dvals[code]) & mask) << shift);
                     if is_first {
-                        for r in 0..len {
-                            if let Some(bits) =
-                                read_arrow_fixed_bits(arr, off + r, dt, canonicalize_floats)
-                            {
-                                out.push(null_mask | (u128::from(bits & mask) << shift));
-                                valid_out.push(1);
-                            } else {
-                                out.push(0);
-                                valid_out.push(0);
-                                any_null = true;
-                            }
-                        }
+                        self.out.push(w);
                     } else {
-                        for (r, word) in out.iter_mut().enumerate().take(len) {
-                            if let Some(bits) =
-                                read_arrow_fixed_bits(arr, off + r, dt, canonicalize_floats)
-                            {
-                                *word |= null_mask | (u128::from(bits & mask) << shift);
-                                valid_out.push(1);
-                            } else {
-                                valid_out.push(0);
-                                any_null = true;
-                            }
-                        }
+                        self.out[r] |= w;
+                    }
+                    valid_out.push(1);
+                } else {
+                    if is_first {
+                        self.out.push(0);
+                    }
+                    valid_out.push(0);
+                    self.any_null = true;
+                }
+            })
+        } else {
+            visit_dict_codes(codes, off, self.len, ctx, |r, code| {
+                if codes_val.value(off + r) && dict_val.value(code) {
+                    let w = null_mask | (u128::from(to_bits(dvals[code]) & mask) << shift);
+                    if is_first {
+                        self.out.push(w);
+                    } else {
+                        self.out[r] |= w;
                     }
                 } else if is_first {
-                    for r in 0..len {
-                        let word = read_arrow_fixed_bits(arr, off + r, dt, canonicalize_floats)
-                            .map_or(0u128, |bits| null_mask | (u128::from(bits & mask) << shift));
-                        out.push(word);
+                    self.out.push(0);
+                }
+            })
+        }
+    }
+
+    /// Packs an Arrow fallback column using typed primitive fast paths when
+    /// available and row-wise decoding otherwise.
+    fn pack_arrow_fallback(&mut self, arr: &dyn arrow::array::Array, off: usize, dt: &DataType) {
+        let handled = match dt {
+            DataType::Int8 => {
+                self.pack_arrow_prim::<Int8Type>(arr, off, |v| u64::from(v.cast_unsigned()))
+            }
+            DataType::Int16 => {
+                self.pack_arrow_prim::<Int16Type>(arr, off, |v| u64::from(v.cast_unsigned()))
+            }
+            DataType::Int32 => {
+                self.pack_arrow_prim::<Int32Type>(arr, off, |v| u64::from(v.cast_unsigned()))
+            }
+            DataType::Int64 => self.pack_arrow_prim::<Int64Type>(arr, off, i64::cast_unsigned),
+            DataType::UInt8 => self.pack_arrow_prim::<UInt8Type>(arr, off, u64::from),
+            DataType::UInt16 => self.pack_arrow_prim::<UInt16Type>(arr, off, u64::from),
+            DataType::UInt32 => self.pack_arrow_prim::<UInt32Type>(arr, off, u64::from),
+            DataType::UInt64 => self.pack_arrow_prim::<UInt64Type>(arr, off, |v| v),
+            DataType::Date32 => {
+                self.pack_arrow_prim::<Date32Type>(arr, off, |v| u64::from(v.cast_unsigned()))
+            }
+            DataType::Date64 => self.pack_arrow_prim::<Date64Type>(arr, off, i64::cast_unsigned),
+            DataType::Timestamp(TimeUnit::Second, _) => {
+                self.pack_arrow_prim::<TimestampSecondType>(arr, off, i64::cast_unsigned)
+            }
+            DataType::Timestamp(TimeUnit::Millisecond, _) => {
+                self.pack_arrow_prim::<TimestampMillisecondType>(arr, off, i64::cast_unsigned)
+            }
+            DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                self.pack_arrow_prim::<TimestampMicrosecondType>(arr, off, i64::cast_unsigned)
+            }
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                self.pack_arrow_prim::<TimestampNanosecondType>(arr, off, i64::cast_unsigned)
+            }
+            DataType::Float32 => {
+                let canon = self.canonicalize_floats;
+                self.pack_arrow_prim::<Float32Type>(arr, off, |v| {
+                    u64::from(if canon {
+                        canonical_f32_bits(v)
+                    } else {
+                        v.to_bits()
+                    })
+                })
+            }
+            DataType::Float64 => {
+                let canon = self.canonicalize_floats;
+                self.pack_arrow_prim::<Float64Type>(arr, off, |v| {
+                    if canon {
+                        canonical_f64_bits(v)
+                    } else {
+                        v.to_bits()
                     }
+                })
+            }
+            _ => false,
+        };
+        if !handled {
+            self.pack_arrow_generic(arr, off, dt);
+        }
+    }
+
+    /// Downcasts `arr` to an Arrow [`ArrowPrimitiveArray<A>`] and packs it directly.
+    #[inline]
+    fn pack_arrow_prim<A: ArrowPrimitiveType>(
+        &mut self,
+        arr: &dyn arrow::array::Array,
+        off: usize,
+        to_bits: impl Fn(A::Native) -> u64,
+    ) -> bool {
+        let Some(typed) = arr.as_any().downcast_ref::<ArrowPrimitiveArray<A>>() else {
+            return false;
+        };
+        let vals = &typed.values()[off..off + self.len];
+        if arr.null_count() == 0 {
+            self.pack_valid_slice(vals, to_bits);
+            return true;
+        }
+        if let Some(valid_out) = self.out_valid.as_deref_mut() {
+            valid_out.reserve(self.len);
+            for (r, &v) in vals.iter().enumerate() {
+                if typed.is_valid(off + r) {
+                    let w = self.null_mask | (u128::from(to_bits(v) & self.mask) << self.shift);
+                    if self.is_first {
+                        self.out.push(w);
+                    } else {
+                        self.out[r] |= w;
+                    }
+                    valid_out.push(1);
                 } else {
-                    for (r, word) in out.iter_mut().enumerate().take(len) {
-                        if let Some(bits) =
-                            read_arrow_fixed_bits(arr, off + r, dt, canonicalize_floats)
-                        {
-                            *word |= null_mask | (u128::from(bits & mask) << shift);
-                        }
+                    if self.is_first {
+                        self.out.push(0);
                     }
+                    valid_out.push(0);
+                    self.any_null = true;
+                }
+            }
+        } else {
+            for (r, &v) in vals.iter().enumerate() {
+                if typed.is_valid(off + r) {
+                    let w = self.word(to_bits(v));
+                    if self.is_first {
+                        self.out.push(w);
+                    } else {
+                        self.out[r] |= w;
+                    }
+                } else if self.is_first {
+                    self.out.push(0);
+                }
+            }
+        }
+        true
+    }
+
+    /// Generic row-wise Arrow fallback packer for non-primitive fixed types (e.g. `Boolean`).
+    fn pack_arrow_generic(&mut self, arr: &dyn arrow::array::Array, off: usize, dt: &DataType) {
+        let canon = self.canonicalize_floats;
+        let is_first = self.is_first;
+        let mask = self.mask;
+        let null_mask = self.null_mask;
+        let shift = self.shift;
+        if let Some(valid_out) = self.out_valid.as_deref_mut() {
+            valid_out.reserve(self.len);
+            for r in 0..self.len {
+                if let Some(bits) = read_arrow_fixed_bits(arr, off + r, dt, canon) {
+                    let w = null_mask | (u128::from(bits & mask) << shift);
+                    if is_first {
+                        self.out.push(w);
+                    } else {
+                        self.out[r] |= w;
+                    }
+                    valid_out.push(1);
+                } else {
+                    if is_first {
+                        self.out.push(0);
+                    }
+                    valid_out.push(0);
+                    self.any_null = true;
+                }
+            }
+        } else if is_first {
+            for r in 0..self.len {
+                let w = read_arrow_fixed_bits(arr, off + r, dt, canon)
+                    .map_or(0u128, |bits| null_mask | (u128::from(bits & mask) << shift));
+                self.out.push(w);
+            }
+        } else {
+            for (r, word) in self.out.iter_mut().enumerate().take(self.len) {
+                if let Some(bits) = read_arrow_fixed_bits(arr, off + r, dt, canon) {
+                    *word |= null_mask | (u128::from(bits & mask) << shift);
                 }
             }
         }
     }
-    Ok(any_null)
+}
+
+/// Converts an `f32` to packed `u64` bits, optionally canonicalizing `-0.0` and `NaN`.
+#[inline]
+fn f32_packed_bits(v: f32, canonicalize_floats: bool) -> u64 {
+    u64::from(if canonicalize_floats {
+        canonical_f32_bits(v)
+    } else {
+        v.to_bits()
+    })
+}
+
+/// Converts an `f64` to packed `u64` bits, optionally canonicalizing `-0.0` and `NaN`.
+#[inline]
+fn f64_packed_bits(v: f64, canonicalize_floats: bool) -> u64 {
+    if canonicalize_floats {
+        canonical_f64_bits(v)
+    } else {
+        v.to_bits()
+    }
 }
 
 /// Canonicalizes `f32` bits for SQL grouping equality (`-0.0 -> +0.0`, all `NaN` identical).

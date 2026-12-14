@@ -17,23 +17,30 @@ struct StaleMarkingReads {
     /// Precomputed BLAKE3 digest of the warehouse object path for O(1)
     /// [`StorageOrigin`] provenance tagging on every host read.
     path_hash: [u8; 32],
+    /// Optional scan lifecycle counters recording actual store bytes read.
+    counters: Option<Arc<ScanLifecycleCounters>>,
 }
 
 impl StaleMarkingReads {
     /// Stages a freshly read host buffer for zero-copy cache admission when
-    /// `ranges` is attached and `cache_writes` is enabled, and tags every
-    /// non-empty host buffer with its warehouse [`StorageOrigin`].
+    /// `ranges` is attached and `cache_writes` is enabled, records actual
+    /// bytes read into `counters`, and tags every non-empty host buffer with
+    /// its warehouse [`StorageOrigin`].
     fn wrap_read_handle(
         ranges: Option<&RangeCache>,
         cache_writes: bool,
         path_hash: [u8; 32],
         file_offset: u64,
+        counters: Option<&ScanLifecycleCounters>,
         handle: BufferHandle,
     ) -> BufferHandle {
         if !handle.is_on_host() {
             return handle;
         }
         let mut buf = handle.unwrap_host();
+        if let Some(counters) = counters {
+            counters.record_bytes_read(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+        }
         if cache_writes && let Some(ranges) = ranges {
             buf = ranges.prepare_segment_read(buf);
         }
@@ -99,6 +106,7 @@ impl VortexReadAt for StaleMarkingReads {
         let ranges = self.ranges.clone();
         let cache_writes = self.cache_writes;
         let path_hash = self.path_hash;
+        let counters = self.counters.clone();
         self.inner
             .read_at(offset, length, alignment)
             .map(move |read| {
@@ -108,6 +116,7 @@ impl VortexReadAt for StaleMarkingReads {
                         cache_writes,
                         path_hash,
                         offset,
+                        counters.as_deref(),
                         handle,
                     )
                 })
@@ -126,6 +135,7 @@ impl VortexReadAt for StaleMarkingReads {
         let ranges = self.ranges.clone();
         let cache_writes = self.cache_writes;
         let path_hash = self.path_hash;
+        let counters = self.counters.clone();
         self.inner
             .read_ranges(requests)
             .map(move |(request, read)| {
@@ -137,6 +147,7 @@ impl VortexReadAt for StaleMarkingReads {
                             cache_writes,
                             path_hash,
                             offset,
+                            counters.as_deref(),
                             handle,
                         )
                     })
@@ -522,7 +533,9 @@ impl vortex::layout::layouts::flat::SegmentUnwrapCache for ImmutableSegmentUnwra
 
 /// Extracts canonical [`SegmentIdentity`] from any host buffer owned by
 /// `array` before eager `VarBinViewArray` canonicalization drops provenance.
-fn extract_segment_identity_from_array(array: &vortex::array::ArrayRef) -> Option<SegmentIdentity> {
+pub(crate) fn extract_segment_identity_from_array(
+    array: &vortex::array::ArrayRef,
+) -> Option<SegmentIdentity> {
     let mut stack = vec![array.clone()];
     let mut visited = 0_usize;
     while let Some(node) = stack.pop() {
@@ -713,5 +726,1270 @@ impl SegmentSource for CacheOnlySegments {
             )),
         };
         std::future::ready(result).boxed()
+    }
+}
+
+/// Strictly metadata-only [`SegmentSource`] attached to cached sizing handles
+/// when no [`RangeCache`] is configured so [`CachedOpenedVortexFile`] never
+/// retains a live object-store reader, query metrics, or execution allocator.
+struct MetadataOnlySegments;
+
+impl SegmentSource for MetadataOnlySegments {
+    fn request(&self, id: SegmentId) -> SegmentFuture {
+        std::future::ready(Err(vortex::error::vortex_err!(
+            "segment {} unavailable on metadata-only sizing handle",
+            *id
+        )))
+        .boxed()
+    }
+}
+
+/// Accounting snapshot separating a [`DecodeBufferDepot`]'s configured budget
+/// capacity from actual allocation and resident parked bytes.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeDepotReport {
+    /// Budget-derived configured retention ceiling (`managed_memory_bytes / 32`).
+    pub configured_capacity_bytes: usize,
+    /// Governed capacity currently reserved in the resource ledger.
+    pub reserved_capacity_bytes: usize,
+    /// Parked backing bytes currently retained inside the depot.
+    pub resident_bytes: usize,
+    /// Backing allocator calls issued since the last reset.
+    pub backing_alloc_calls: u64,
+    /// Backing bytes allocated since the last reset.
+    pub backing_alloc_bytes: u64,
+    /// Warm buffer checkouts satisfied from parked depot slabs.
+    pub pool_hits: u64,
+    /// Buffer checkouts that missed the depot and called the backing allocator.
+    pub pool_misses: u64,
+}
+
+/// Captures a [`DecodeDepotReport`] distinguishing configured capacity from
+/// live allocation and resident bytes on `depot`.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn decode_depot_report(depot: &DecodeBufferDepot) -> DecodeDepotReport {
+    let stats = depot.stats();
+    DecodeDepotReport {
+        configured_capacity_bytes: depot.max_retained_bytes(),
+        reserved_capacity_bytes: depot.reserved_bytes(),
+        resident_bytes: stats.retained_bytes,
+        backing_alloc_calls: stats.backing_alloc_calls,
+        backing_alloc_bytes: stats.backing_alloc_bytes,
+        pool_hits: stats.pool_hits,
+        pool_misses: stats.pool_misses,
+    }
+}
+
+/// Logical granule size in rows for adaptive gather-to-whole crossover and
+/// cross-part positional gathering.
+pub const ADAPTIVE_GRANULE_ROWS: usize = 8_192;
+
+/// Logical frame size in rows tracked per granule to estimate gather seek cost.
+pub const ADAPTIVE_FRAME_ROWS: usize = 1_024;
+
+/// Estimated per-row sequential decode cost unit for whole-granule decoding.
+const WHOLE_DECODE_COST_PER_ROW: u64 = 4;
+
+/// Estimated per-position random gather cost unit.
+const GATHER_COST_PER_POSITION: u64 = 12;
+
+/// Estimated seek/page-setup cost unit per newly touched 1,024-row frame.
+const GATHER_COST_PER_FRAME: u64 = 256;
+
+/// Fixed dispatch overhead per gather invocation on a granule.
+const GATHER_COST_PER_CALL: u64 = 64;
+
+/// Decodes `array.slice(range)` to canonical form and intersects optional
+/// `parent_validity`, short-circuiting all-null windows without touching child
+/// pages.
+///
+/// # Errors
+///
+/// Returns a Vortex error if slicing, canonical execution, or masking fails.
+fn decode_masked_slice(
+    array: &vortex::array::ArrayRef,
+    range: std::ops::Range<usize>,
+    parent_validity: Option<&vortex::mask::Mask>,
+    child_all_null: bool,
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> VortexResult<vortex::array::ArrayRef> {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{BoolArray, ConstantArray};
+    use vortex::array::builtins::ArrayBuiltins as _;
+    use vortex::array::validity::Validity;
+    use vortex::scalar::Scalar;
+
+    let parent_window = parent_validity.map(|m| m.slice(range.clone()));
+    let out_dtype = if parent_window.is_some() {
+        array.dtype().as_nullable()
+    } else {
+        array.dtype().clone()
+    };
+    let parent_all_null = parent_window
+        .as_ref()
+        .is_some_and(vortex::mask::Mask::all_false);
+    if parent_all_null || child_all_null {
+        return Ok(ConstantArray::new(Scalar::null(out_dtype), range.len()).into_array());
+    }
+
+    let sliced = array.slice(range)?;
+    let decoded = sliced
+        .execute::<vortex::array::Canonical>(ctx)?
+        .into_array();
+    match parent_window {
+        Some(parent_mask) if !parent_mask.all_true() => {
+            let bool_mask =
+                BoolArray::new(parent_mask.to_bit_buffer(), Validity::NonNullable).into_array();
+            Ok(decoded
+                .mask(bool_mask)?
+                .execute::<vortex::array::Canonical>(ctx)?
+                .into_array())
+        }
+        Some(_) if !decoded.dtype().is_nullable() => {
+            let bool_mask = BoolArray::new(
+                vortex::buffer::BitBuffer::new_set(decoded.len()),
+                Validity::NonNullable,
+            )
+            .into_array();
+            Ok(decoded
+                .mask(bool_mask)?
+                .execute::<vortex::array::Canonical>(ctx)?
+                .into_array())
+        }
+        _ => Ok(decoded),
+    }
+}
+
+/// Structural fingerprint of a column or parent validity representation used by
+/// [`PreparedDecodeLane`] to detect incompatible validity transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaneValidityShape {
+    /// Non-nullable physical type with no validity bitmap.
+    NonNullable,
+    /// Nullable type whose validity mask is all-valid.
+    AllValid,
+    /// Nullable type whose validity mask is all-null.
+    AllInvalid,
+    /// Nullable type backed by a concrete bit-buffer validity mask.
+    BitMask {
+        /// Base allocation address of the bit buffer.
+        ptr: usize,
+        /// Starting bit offset in the bit buffer.
+        offset: usize,
+        /// Logical row count covered by the bit buffer.
+        len: usize,
+    },
+}
+
+impl LaneValidityShape {
+    /// Extracts the structural validity fingerprint from `mask` and `nullable`.
+    #[must_use]
+    fn from_mask(nullable: bool, mask: &vortex::mask::Mask) -> Self {
+        if !nullable {
+            return Self::NonNullable;
+        }
+        match mask {
+            vortex::mask::Mask::AllTrue(_) => Self::AllValid,
+            vortex::mask::Mask::AllFalse(_) => Self::AllInvalid,
+            vortex::mask::Mask::Values(vals) => {
+                let bits = vals.bit_buffer();
+                Self::BitMask {
+                    ptr: bits.inner().as_ptr().addr(),
+                    offset: bits.offset(),
+                    len: bits.len(),
+                }
+            }
+        }
+    }
+}
+
+/// Execution mode for one granule inside [`PreparedDecodeLane`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdaptiveGranuleMode {
+    /// Serving requested positions via selective positional gathering.
+    Gather,
+    /// Materialized the full granule once and reusing it for subsequent reads.
+    WholeGranule,
+}
+
+/// Point-in-time adaptive telemetry for one granule in [`PreparedDecodeLane`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptiveGranuleSnapshot {
+    /// Zero-based granule index within the bound column.
+    pub granule_idx: usize,
+    /// Current adaptive execution mode for this granule.
+    pub mode: AdaptiveGranuleMode,
+    /// Cumulative requested row positions targeting this granule.
+    pub cumulative_requested_positions: usize,
+    /// Number of distinct 1,024-row frames touched so far in this granule.
+    pub touched_frames: usize,
+    /// Cumulative gather invocations targeting this granule while in gather mode.
+    pub gather_calls: usize,
+    /// Observed local row span (`max_row - min_row + 1`) across requests.
+    pub max_span: usize,
+    /// Cumulative estimated gather cost units.
+    pub estimated_gather_cost: u64,
+    /// Estimated whole-granule decode cost units.
+    pub whole_decode_cost: u64,
+    /// Number of whole-granule decodes performed (`0` or `1`).
+    pub whole_decode_count: usize,
+    /// Number of subsequent requests served directly from the populated whole granule.
+    pub whole_reuse_count: usize,
+    /// Number of rows materialized in the cached whole-granule buffer (`0` in gather mode).
+    pub decoded_rows: usize,
+}
+
+/// Aggregate adaptive decode report across all granules of a [`PreparedDecodeLane`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdaptiveLaneReport {
+    /// Total rows in the currently bound column.
+    pub total_rows: usize,
+    /// Total logical granules covering the bound column.
+    pub granule_count: usize,
+    /// Actual `Gather -> WholeGranule` transitions performed on the bound column.
+    pub transitions_to_whole: usize,
+    /// Number of granules currently in [`AdaptiveGranuleMode::WholeGranule`].
+    pub whole_granules_decoded: usize,
+    /// Sum of whole-granule materializations performed across all granules.
+    pub total_whole_decode_ops: usize,
+    /// Sum of requests reused directly from populated whole granules.
+    pub total_whole_reuse_ops: usize,
+    /// Sum of gather invocations recorded across all granules.
+    pub total_gather_calls: usize,
+    /// Total rows covered by populated whole-granule buffers.
+    pub decoded_coverage_rows: usize,
+}
+
+/// Persistent per-granule adaptive gather-to-whole crossover state.
+struct GranuleAdaptiveState {
+    /// Current execution mode for this granule.
+    mode: AdaptiveGranuleMode,
+    /// Cumulative requested positions across gather calls for this granule.
+    cumulative_requested_positions: usize,
+    /// Bitmask of distinct 1,024-row frames touched in this granule.
+    touched_frames_mask: u64,
+    /// Count of distinct 1,024-row frames touched in this granule.
+    touched_frames_count: usize,
+    /// Cumulative gather invocations targeting this granule before crossover.
+    gather_calls: usize,
+    /// Minimum local row index observed in this granule (`usize::MAX` if untouched).
+    min_span_start: usize,
+    /// Exclusive maximum local row index observed in this granule (`0` if untouched).
+    max_span_end: usize,
+    /// Last call epoch touching this granule (avoids per-call scratch allocation).
+    last_call_epoch: u64,
+    /// Populated whole-granule canonical array (materialized once on crossover).
+    whole_decoded: Option<vortex::array::ArrayRef>,
+    /// Number of whole-granule decodes performed (`0` or `1`).
+    whole_decode_count: usize,
+    /// Number of requests served directly from [`Self::whole_decoded`].
+    whole_reuse_count: usize,
+}
+
+impl Default for GranuleAdaptiveState {
+    fn default() -> Self {
+        Self {
+            mode: AdaptiveGranuleMode::Gather,
+            cumulative_requested_positions: 0,
+            touched_frames_mask: 0,
+            touched_frames_count: 0,
+            gather_calls: 0,
+            min_span_start: usize::MAX,
+            max_span_end: 0,
+            last_call_epoch: 0,
+            whole_decoded: None,
+            whole_decode_count: 0,
+            whole_reuse_count: 0,
+        }
+    }
+}
+
+impl GranuleAdaptiveState {
+    /// Computes the minimum observed row span required before allowing
+    /// gather-to-whole crossover on a granule of `granule_len` rows.
+    #[must_use]
+    const fn min_sample_span(granule_len: usize) -> usize {
+        let quarter = granule_len / 4;
+        if quarter > ADAPTIVE_FRAME_ROWS {
+            quarter
+        } else if granule_len > ADAPTIVE_FRAME_ROWS {
+            ADAPTIVE_FRAME_ROWS + 1
+        } else {
+            granule_len
+        }
+    }
+
+    /// Computes whole-granule decode cost units for `granule_len` rows.
+    #[must_use]
+    const fn whole_decode_cost(granule_len: usize) -> u64 {
+        (granule_len as u64).saturating_mul(WHOLE_DECODE_COST_PER_ROW)
+    }
+
+    /// Returns the observed local row span across all requests targeting this granule.
+    #[must_use]
+    const fn max_span(&self) -> usize {
+        self.max_span_end.saturating_sub(self.min_span_start)
+    }
+
+    /// Computes cumulative estimated gather cost units from positions, newly
+    /// touched 1,024-row frames, and gather calls.
+    #[must_use]
+    const fn estimated_gather_cost(&self) -> u64 {
+        (self.cumulative_requested_positions as u64)
+            .saturating_mul(GATHER_COST_PER_POSITION)
+            .saturating_add(
+                (self.touched_frames_count as u64).saturating_mul(GATHER_COST_PER_FRAME),
+            )
+            .saturating_add((self.gather_calls as u64).saturating_mul(GATHER_COST_PER_CALL))
+    }
+
+    /// Records one local row offset in `0..ADAPTIVE_GRANULE_ROWS`.
+    #[inline]
+    fn record_position(&mut self, local_offset: usize) {
+        self.cumulative_requested_positions = self.cumulative_requested_positions.saturating_add(1);
+        let frame_idx = (local_offset / ADAPTIVE_FRAME_ROWS).min(63);
+        let bit = 1_u64 << frame_idx;
+        if (self.touched_frames_mask & bit) == 0 {
+            self.touched_frames_mask |= bit;
+            self.touched_frames_count = self.touched_frames_count.saturating_add(1);
+        }
+        if local_offset < self.min_span_start {
+            self.min_span_start = local_offset;
+        }
+        let end = local_offset.saturating_add(1);
+        if end > self.max_span_end {
+            self.max_span_end = end;
+        }
+    }
+
+    /// Returns `true` when this granule has reached the minimum sample span and
+    /// cumulative estimated gather cost has reached whole-granule decode cost.
+    #[must_use]
+    const fn should_crossover(&self, granule_len: usize) -> bool {
+        if granule_len == 0 {
+            return false;
+        }
+        self.max_span() >= Self::min_sample_span(granule_len)
+            && self.estimated_gather_cost() >= Self::whole_decode_cost(granule_len)
+    }
+
+    /// Builds a point-in-time [`AdaptiveGranuleSnapshot`].
+    #[must_use]
+    fn snapshot(&self, granule_idx: usize, granule_len: usize) -> AdaptiveGranuleSnapshot {
+        AdaptiveGranuleSnapshot {
+            granule_idx,
+            mode: self.mode,
+            cumulative_requested_positions: self.cumulative_requested_positions,
+            touched_frames: self.touched_frames_count,
+            gather_calls: self.gather_calls,
+            max_span: self.max_span(),
+            estimated_gather_cost: self.estimated_gather_cost(),
+            whole_decode_cost: Self::whole_decode_cost(granule_len),
+            whole_decode_count: self.whole_decode_count,
+            whole_reuse_count: self.whole_reuse_count,
+            decoded_rows: self
+                .whole_decoded
+                .as_ref()
+                .map_or(0, vortex::array::ArrayRef::len),
+        }
+    }
+}
+
+/// Execution-local prepared decode lane retaining the bound encoded child
+/// array, binding metadata, and persistent per-granule adaptive
+/// gather-to-whole crossover state across compatible windows and probes of one
+/// encoded Vortex column.
+///
+/// Rebinds automatically whenever immutable file identity, encoded child
+/// identity, dictionary slice, physical type, or parent/child validity
+/// representation changes; advances compatible windows and gathers without
+/// rebuilding compatible lane state, constructing a thread-local
+/// [`vortex::array::RepeatedArrayProbe`] per synchronous gather wave so the
+/// lane remains `Send + Sync` across async worker boundaries.
+pub struct PreparedDecodeLane {
+    /// Immutable file identity currently bound to this lane.
+    file_identity: Option<ObjectIdentity>,
+    /// Dictionary slice coordinates `(col_id, dict_slice_id)` bound to this lane.
+    dict_slice: Option<(u32, u32)>,
+    /// Physical Vortex dtype currently bound to this lane.
+    physical_dtype: Option<vortex::dtype::DType>,
+    /// Child validity representation currently bound to this lane.
+    child_validity_shape: Option<LaneValidityShape>,
+    /// Optional parent validity representation currently bound to this lane.
+    parent_validity_shape: Option<LaneValidityShape>,
+    /// Optional parent validity mask intersected onto decoded windows and probes.
+    parent_validity: Option<vortex::mask::Mask>,
+    /// Retained handle to the currently bound encoded child array.
+    array: Option<vortex::array::ArrayRef>,
+    /// Persistent per-granule adaptive gather-to-whole crossover states.
+    granules: Vec<GranuleAdaptiveState>,
+    /// Monotonic probe-call epoch for zero-allocation per-granule touch tracking.
+    call_epoch: u64,
+    /// Cumulative number of `Gather -> WholeGranule` transitions performed on
+    /// the currently bound column.
+    transitions_to_whole: usize,
+    /// Cumulative number of lane bindings/rebinds performed.
+    rebind_count: usize,
+    /// Cumulative number of windows decoded through this lane.
+    windows_decoded: usize,
+}
+
+impl Default for PreparedDecodeLane {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PreparedDecodeLane {
+    /// Creates an unbound [`PreparedDecodeLane`] with zero retained allocations.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            file_identity: None,
+            dict_slice: None,
+            physical_dtype: None,
+            child_validity_shape: None,
+            parent_validity_shape: None,
+            parent_validity: None,
+            array: None,
+            granules: Vec::new(),
+            call_epoch: 0,
+            transitions_to_whole: 0,
+            rebind_count: 0,
+            windows_decoded: 0,
+        }
+    }
+
+    /// Binds `array` with its `(file_identity, dict_slice, parent_validity)`
+    /// context, returning `Ok(true)` if preparation was rebuilt due to an
+    /// identity or validity change, or `Ok(false)` when compatible state was
+    /// reused without rebuilding.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if evaluating `array`'s validity mask fails or
+    /// if `parent_validity` length disagrees with `array.len()`.
+    pub fn bind(
+        &mut self,
+        array: &vortex::array::ArrayRef,
+        file_identity: Option<ObjectIdentity>,
+        dict_slice: Option<(u32, u32)>,
+        parent_validity: Option<&vortex::mask::Mask>,
+        ctx: &mut vortex::array::ExecutionCtx,
+    ) -> VortexResult<bool> {
+        if let Some(parent) = parent_validity
+            && parent.len() != array.len()
+        {
+            return Err(vortex::error::vortex_err!(
+                "prepared lane parent validity length {} does not match child length {}",
+                parent.len(),
+                array.len()
+            ));
+        }
+        let child_mask = array.validity()?.execute_mask(array.len(), ctx)?;
+        let child_shape = LaneValidityShape::from_mask(array.dtype().is_nullable(), &child_mask);
+        let parent_shape = parent_validity.map(|m| LaneValidityShape::from_mask(true, m));
+
+        let compatible = self
+            .array
+            .as_ref()
+            .is_some_and(|bound| vortex::array::ArrayRef::ptr_eq(bound, array))
+            && self.file_identity == file_identity
+            && self.dict_slice == dict_slice
+            && self.physical_dtype.as_ref() == Some(array.dtype())
+            && self.child_validity_shape == Some(child_shape)
+            && self.parent_validity_shape == parent_shape;
+        if compatible {
+            return Ok(false);
+        }
+
+        let granule_count = array.len().div_ceil(ADAPTIVE_GRANULE_ROWS);
+        self.file_identity = file_identity;
+        self.dict_slice = dict_slice;
+        self.physical_dtype = Some(array.dtype().clone());
+        self.child_validity_shape = Some(child_shape);
+        self.parent_validity_shape = parent_shape;
+        self.parent_validity = parent_validity.cloned();
+        self.array = Some(array.clone());
+        self.granules.clear();
+        self.granules
+            .resize_with(granule_count, GranuleAdaptiveState::default);
+        self.call_epoch = 0;
+        self.transitions_to_whole = 0;
+        self.rebind_count = self.rebind_count.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Decodes row window `range` from the currently bound lane using `ctx`'s
+    /// allocator-equipped session without rebuilding compatible preparation.
+    ///
+    /// When `range` lies entirely inside a granule that has already crossed over
+    /// to [`AdaptiveGranuleMode::WholeGranule`], slices the cached whole-granule
+    /// buffer directly without re-decoding. Otherwise decodes `range` directly,
+    /// preserving sliced offsets, partial final tiles, all-null windows, and
+    /// parent-plus-child validity intersection.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if the lane is unbound, `range` is out of bounds,
+    /// or decoding fails.
+    pub fn decode_window(
+        &mut self,
+        range: std::ops::Range<usize>,
+        ctx: &mut vortex::array::ExecutionCtx,
+    ) -> VortexResult<vortex::array::ArrayRef> {
+        let array = self
+            .array
+            .as_ref()
+            .ok_or_else(|| vortex::error::vortex_err!("prepared decode lane is not bound"))?
+            .clone();
+        if range.start > range.end || range.end > array.len() {
+            return Err(vortex::error::vortex_err!(
+                "prepared lane window {:?} out of bounds for len {}",
+                range,
+                array.len()
+            ));
+        }
+        if !range.is_empty() {
+            let start_g = range.start / ADAPTIVE_GRANULE_ROWS;
+            let end_g = (range.end - 1) / ADAPTIVE_GRANULE_ROWS;
+            if start_g == end_g
+                && let Some(granule) = self.granules.get_mut(start_g)
+                && let Some(whole) = granule.whole_decoded.as_ref()
+            {
+                let base = start_g.saturating_mul(ADAPTIVE_GRANULE_ROWS);
+                let sliced = whole.slice((range.start - base)..(range.end - base))?;
+                granule.whole_reuse_count = granule.whole_reuse_count.saturating_add(1);
+                self.windows_decoded = self.windows_decoded.saturating_add(1);
+                return Ok(sliced);
+            }
+        }
+        let child_all_null = self.child_validity_shape == Some(LaneValidityShape::AllInvalid);
+        let masked = decode_masked_slice(
+            &array,
+            range,
+            self.parent_validity.as_ref(),
+            child_all_null,
+            ctx,
+        )?;
+        self.windows_decoded = self.windows_decoded.saturating_add(1);
+        Ok(masked)
+    }
+
+    /// Updates persistent per-granule adaptive gather counters for `positions`
+    /// and materializes any granule whose sample span and cumulative gather cost
+    /// cross over to whole-granule decode.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if materializing a crossed-over granule fails.
+    fn update_adaptive_granules(
+        &mut self,
+        positions: &[usize],
+        total_len: usize,
+        ctx: &mut vortex::array::ExecutionCtx,
+    ) -> VortexResult<()> {
+        if positions.is_empty() {
+            return Ok(());
+        }
+        self.call_epoch = self.call_epoch.wrapping_add(1).max(1);
+        let epoch = self.call_epoch;
+        let mut min_g = usize::MAX;
+        let mut max_g = 0_usize;
+        for &pos in positions {
+            let g_idx = pos / ADAPTIVE_GRANULE_ROWS;
+            let local = pos % ADAPTIVE_GRANULE_ROWS;
+            let granule = &mut self.granules[g_idx];
+            if granule.last_call_epoch != epoch {
+                granule.last_call_epoch = epoch;
+                if granule.mode == AdaptiveGranuleMode::WholeGranule {
+                    granule.whole_reuse_count = granule.whole_reuse_count.saturating_add(1);
+                } else {
+                    granule.gather_calls = granule.gather_calls.saturating_add(1);
+                }
+            }
+            if granule.mode == AdaptiveGranuleMode::Gather {
+                granule.record_position(local);
+            }
+            min_g = min_g.min(g_idx);
+            max_g = max_g.max(g_idx);
+        }
+
+        let array = self
+            .array
+            .as_ref()
+            .ok_or_else(|| vortex::error::vortex_err!("prepared decode lane is not bound"))?
+            .clone();
+        let child_all_null = self.child_validity_shape == Some(LaneValidityShape::AllInvalid);
+        for g_idx in min_g..=max_g {
+            let granule_start = g_idx.saturating_mul(ADAPTIVE_GRANULE_ROWS);
+            let granule_end = granule_start
+                .saturating_add(ADAPTIVE_GRANULE_ROWS)
+                .min(total_len);
+            let granule_len = granule_end.saturating_sub(granule_start);
+            let should_switch = {
+                let granule = &self.granules[g_idx];
+                granule.last_call_epoch == epoch
+                    && granule.mode == AdaptiveGranuleMode::Gather
+                    && granule.should_crossover(granule_len)
+            };
+            if should_switch {
+                let whole = decode_masked_slice(
+                    &array,
+                    granule_start..granule_end,
+                    self.parent_validity.as_ref(),
+                    child_all_null,
+                    ctx,
+                )?;
+                let granule = &mut self.granules[g_idx];
+                granule.mode = AdaptiveGranuleMode::WholeGranule;
+                granule.whole_decoded = Some(whole);
+                granule.whole_decode_count = granule.whole_decode_count.saturating_add(1);
+                self.transitions_to_whole = self.transitions_to_whole.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Probes arbitrary `positions` in exact request order (including
+    /// nonmonotonic indices and duplicates) into reusable buffer `out`,
+    /// intersecting any bound parent validity, rejecting out-of-bounds positions
+    /// upfront, and applying persistent per-granule adaptive gather-to-whole
+    /// crossover automatically.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if the lane is unbound, any position is out of
+    /// bounds, or decoding fails.
+    pub fn probe_positions_into(
+        &mut self,
+        positions: &[usize],
+        out: &mut Vec<vortex::scalar::Scalar>,
+        ctx: &mut vortex::array::ExecutionCtx,
+    ) -> VortexResult<()> {
+        use vortex::scalar::Scalar;
+
+        let (array, len, out_dtype) = {
+            let bound = self
+                .array
+                .as_ref()
+                .ok_or_else(|| vortex::error::vortex_err!("prepared decode lane is not bound"))?;
+            let dtype = if self.parent_validity.is_some() {
+                bound.dtype().as_nullable()
+            } else {
+                bound.dtype().clone()
+            };
+            (bound.clone(), bound.len(), dtype)
+        };
+        for &pos in positions {
+            if pos >= len {
+                return Err(vortex::error::vortex_err!(
+                    "row position {pos} out of bounds for lane length {len}"
+                ));
+            }
+        }
+        out.clear();
+        if positions.is_empty() {
+            return Ok(());
+        }
+        out.reserve(positions.len().saturating_sub(out.capacity()));
+
+        self.update_adaptive_granules(positions, len, ctx)?;
+
+        let has_parent = self.parent_validity.is_some();
+        let mut probe = vortex::array::RepeatedArrayProbe::new(array);
+        for &pos in positions {
+            let g_idx = pos / ADAPTIVE_GRANULE_ROWS;
+            let local = pos % ADAPTIVE_GRANULE_ROWS;
+            if let Some(whole) = self.granules[g_idx].whole_decoded.as_ref() {
+                out.push(whole.execute_scalar(local, ctx)?);
+                continue;
+            }
+            if let Some(parent) = self.parent_validity.as_ref()
+                && !parent.value(pos)
+            {
+                out.push(Scalar::null(out_dtype.clone()));
+                continue;
+            }
+            let scalar = probe.execute_scalar(pos, ctx)?;
+            if has_parent && !scalar.dtype().is_nullable() {
+                out.push(scalar.into_nullable());
+            } else {
+                out.push(scalar);
+            }
+        }
+        Ok(())
+    }
+
+    /// Probes arbitrary `positions` in exact request order (including
+    /// nonmonotonic indices and duplicates) with automatic per-granule adaptive
+    /// gather-to-whole crossover, intersecting any bound parent validity and
+    /// rejecting out-of-bounds positions upfront.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if the lane is unbound, any position is out of
+    /// bounds, or scalar probing fails.
+    pub fn probe_positions(
+        &mut self,
+        positions: &[usize],
+        ctx: &mut vortex::array::ExecutionCtx,
+    ) -> VortexResult<Vec<vortex::scalar::Scalar>> {
+        let mut out = Vec::with_capacity(positions.len());
+        self.probe_positions_into(positions, &mut out, ctx)?;
+        Ok(out)
+    }
+
+    /// Returns a point-in-time adaptive execution report across all granules on
+    /// the currently bound column.
+    #[must_use]
+    pub fn adaptive_report(&self) -> AdaptiveLaneReport {
+        let total_rows = self.array.as_ref().map_or(0, vortex::array::ArrayRef::len);
+        let mut whole_granules_decoded = 0_usize;
+        let mut total_whole_decode_ops = 0_usize;
+        let mut total_whole_reuse_ops = 0_usize;
+        let mut total_gather_calls = 0_usize;
+        let mut decoded_coverage_rows = 0_usize;
+        for g in &self.granules {
+            if g.mode == AdaptiveGranuleMode::WholeGranule {
+                whole_granules_decoded = whole_granules_decoded.saturating_add(1);
+            }
+            total_whole_decode_ops = total_whole_decode_ops.saturating_add(g.whole_decode_count);
+            total_whole_reuse_ops = total_whole_reuse_ops.saturating_add(g.whole_reuse_count);
+            total_gather_calls = total_gather_calls.saturating_add(g.gather_calls);
+            if let Some(whole) = g.whole_decoded.as_ref() {
+                decoded_coverage_rows = decoded_coverage_rows.saturating_add(whole.len());
+            }
+        }
+        AdaptiveLaneReport {
+            total_rows,
+            granule_count: self.granules.len(),
+            transitions_to_whole: self.transitions_to_whole,
+            whole_granules_decoded,
+            total_whole_decode_ops,
+            total_whole_reuse_ops,
+            total_gather_calls,
+            decoded_coverage_rows,
+        }
+    }
+
+    /// Returns the adaptive snapshot for granule `granule_idx`, or `None` if
+    /// out of bounds or unbound.
+    #[must_use]
+    pub fn granule_snapshot(&self, granule_idx: usize) -> Option<AdaptiveGranuleSnapshot> {
+        let total_rows = self.array.as_ref()?.len();
+        let granule = self.granules.get(granule_idx)?;
+        let start = granule_idx.saturating_mul(ADAPTIVE_GRANULE_ROWS);
+        let end = start.saturating_add(ADAPTIVE_GRANULE_ROWS).min(total_rows);
+        Some(granule.snapshot(granule_idx, end.saturating_sub(start)))
+    }
+
+    /// Returns the exact decoded bytes currently retained inside materialized
+    /// whole-granule buffers on this lane.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        self.granules
+            .iter()
+            .filter_map(|g| g.whole_decoded.as_ref())
+            .map(|arr| usize::try_from(arr.nbytes()).unwrap_or(usize::MAX))
+            .fold(0_usize, usize::saturating_add)
+    }
+
+    /// Returns the cumulative number of lane bindings/rebinds performed.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub const fn rebind_count(&self) -> usize {
+        self.rebind_count
+    }
+
+    /// Returns the cumulative number of windows decoded through this lane.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub const fn windows_decoded(&self) -> usize {
+        self.windows_decoded
+    }
+
+    /// Releases any retained probe state, populated whole-granule buffers, and
+    /// parent validity masks immediately.
+    pub fn clear(&mut self) {
+        self.file_identity = None;
+        self.dict_slice = None;
+        self.physical_dtype = None;
+        self.child_validity_shape = None;
+        self.parent_validity_shape = None;
+        self.parent_validity = None;
+        self.array = None;
+        self.granules = Vec::new();
+        self.call_epoch = 0;
+        self.transitions_to_whole = 0;
+    }
+}
+
+/// Typed error returned by [`CrossPartPositionalGatherer`].
+#[derive(Debug, thiserror::Error)]
+pub enum PositionalGatherError {
+    /// One or more requested global row positions exceed the total rows across
+    /// all bound parts.
+    #[error(
+        "global row position {position} at request index {request_index} is out of bounds for total rows {total_rows}"
+    )]
+    PositionOutOfBounds {
+        /// Zero-based index inside the caller's request slice.
+        request_index: usize,
+        /// Invalid global row position.
+        position: u64,
+        /// Total rows across all bound parts.
+        total_rows: u64,
+    },
+    /// Bound part columns have incompatible physical dtypes or invalid parent
+    /// validity lengths.
+    #[error("incompatible parts for cross-part positional gather: {detail}")]
+    IncompatibleParts {
+        /// Human-readable reason.
+        detail: String,
+    },
+    /// Underlying Vortex error while decoding a touched granule.
+    #[error("vortex decode error during cross-part positional gather: {0}")]
+    Decode(#[from] vortex::error::VortexError),
+}
+
+/// One encoded part column (with optional parent validity mask) participating
+/// in [`CrossPartPositionalGatherer`].
+#[derive(Clone)]
+pub struct GatherPartColumn {
+    /// Encoded Vortex column array for this part.
+    array: vortex::array::ArrayRef,
+    /// Optional parent validity mask intersected onto decoded granules.
+    parent_validity: Option<vortex::mask::Mask>,
+    /// Logical granule row width partitioning this part.
+    granule_rows: usize,
+}
+
+impl GatherPartColumn {
+    /// Creates a [`GatherPartColumn`] using the default [`ADAPTIVE_GRANULE_ROWS`]
+    /// (`8,192`-row) granule partitioning.
+    #[must_use]
+    pub fn new(
+        array: vortex::array::ArrayRef,
+        parent_validity: Option<vortex::mask::Mask>,
+    ) -> Self {
+        Self {
+            array,
+            parent_validity,
+            granule_rows: ADAPTIVE_GRANULE_ROWS,
+        }
+    }
+
+    /// Overrides the logical granule width in rows (clamped to `>= 1`).
+    #[must_use]
+    pub fn with_granule_rows(mut self, granule_rows: usize) -> Self {
+        self.granule_rows = granule_rows.max(1);
+        self
+    }
+
+    /// Returns the number of rows in this part column.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.array.len()
+    }
+
+    /// Returns `true` when this part column has zero rows.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.array.is_empty()
+    }
+}
+
+/// Resolved routing entry inside [`CrossPartPositionalGatherer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResolvedGatherEntry {
+    /// Index of the owning part.
+    part_idx: usize,
+    /// Zero-based local granule index within `parts[part_idx]`.
+    local_granule: usize,
+    /// Local row offset within the decoded granule (`0..granule_len`).
+    granule_offset: usize,
+    /// Original request index for scatter-back in exact caller order.
+    output_index: usize,
+}
+
+/// Touched-granule telemetry returned by [`CrossPartPositionalGatherer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossPartGatherStats {
+    /// Exact count of distinct `(part, local_granule)` granules decoded once.
+    pub granules_decoded: usize,
+    /// Per-part count of distinct granules decoded (`len == parts.len()`).
+    pub granules_decoded_per_part: Vec<usize>,
+}
+
+/// Full result returned by [`CrossPartPositionalGatherer::gather_positions`].
+#[derive(Debug)]
+pub struct CrossPartGatherResult {
+    /// Gathered values in exact caller request order preserving duplicates and
+    /// child-plus-parent validity.
+    pub values: Vec<vortex::scalar::Scalar>,
+    /// Exact count of distinct `(part, local_granule)` granules decoded once.
+    pub granules_decoded: usize,
+    /// Per-part count of distinct granules decoded (`len == parts.len()`).
+    pub granules_decoded_per_part: Vec<usize>,
+}
+
+/// Reusable cross-part positional gatherer that validates every global row
+/// position upfront before decoding, resolves `(part, local_granule, offset,
+/// output_index)`, groups requests by `(part, local_granule)` in reusable
+/// scratch, decodes each touched granule strictly once, and scatters values and
+/// validity back to exact caller request order preserving duplicates.
+#[derive(Default)]
+pub struct CrossPartPositionalGatherer {
+    /// Cumulative ending global row offsets per part for `O(log P)` resolution.
+    part_end_offsets: Vec<u64>,
+    /// Reusable grouped routing scratch sorted by `(part_idx, local_granule)`.
+    resolved: Vec<ResolvedGatherEntry>,
+    /// Reusable per-part touched-granule counters.
+    per_part_granules: Vec<usize>,
+}
+
+impl CrossPartPositionalGatherer {
+    /// Creates an empty [`CrossPartPositionalGatherer`] with zero upfront
+    /// heap allocation.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            part_end_offsets: Vec::new(),
+            resolved: Vec::new(),
+            per_part_granules: Vec::new(),
+        }
+    }
+
+    /// Validates `parts` and `global_positions`, resolves every global position
+    /// to `(part_idx, local_granule, granule_offset, output_index)`, and groups
+    /// `self.resolved` by `(part_idx, local_granule)` using reusable scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PositionalGatherError::IncompatibleParts`] if part dtypes or
+    /// parent-validity lengths disagree, or
+    /// [`PositionalGatherError::PositionOutOfBounds`] if any global position
+    /// exceeds total rows (strictly before any granule decode).
+    fn prepare_and_resolve(
+        &mut self,
+        parts: &[GatherPartColumn],
+        global_positions: &[u64],
+    ) -> Result<(Option<vortex::dtype::DType>, bool), PositionalGatherError> {
+        self.part_end_offsets.clear();
+        self.resolved.clear();
+        self.per_part_granules.clear();
+        self.part_end_offsets.reserve_exact(parts.len());
+        self.per_part_granules.reserve_exact(parts.len());
+        self.per_part_granules.resize(parts.len(), 0);
+
+        let mut total_rows = 0_u64;
+        let mut base_dtype: Option<vortex::dtype::DType> = None;
+        let mut any_nullable = false;
+        for (idx, part) in parts.iter().enumerate() {
+            if let Some(parent) = part.parent_validity.as_ref()
+                && parent.len() != part.array.len()
+            {
+                return Err(PositionalGatherError::IncompatibleParts {
+                    detail: format!(
+                        "part {idx} parent validity len {} != array len {}",
+                        parent.len(),
+                        part.array.len()
+                    ),
+                });
+            }
+            let part_base = part.array.dtype().as_nonnullable();
+            if let Some(expected) = base_dtype.as_ref() {
+                if expected != &part_base {
+                    return Err(PositionalGatherError::IncompatibleParts {
+                        detail: format!("part {idx} dtype {part_base:?} != expected {expected:?}"),
+                    });
+                }
+            } else {
+                base_dtype = Some(part_base);
+            }
+            any_nullable |= part.array.dtype().is_nullable() || part.parent_validity.is_some();
+            total_rows =
+                total_rows.saturating_add(u64::try_from(part.array.len()).unwrap_or(u64::MAX));
+            self.part_end_offsets.push(total_rows);
+        }
+
+        // Step 1: Validate every global position strictly before decoding.
+        for (request_index, &position) in global_positions.iter().enumerate() {
+            if position >= total_rows {
+                return Err(PositionalGatherError::PositionOutOfBounds {
+                    request_index,
+                    position,
+                    total_rows,
+                });
+            }
+        }
+
+        // Step 2: Resolve each global position into `(part, local_granule, offset, output_index)`.
+        self.resolved.reserve_exact(global_positions.len());
+        for (output_index, &position) in global_positions.iter().enumerate() {
+            let part_idx = self
+                .part_end_offsets
+                .partition_point(|&end| end <= position);
+            let part_start = if part_idx == 0 {
+                0
+            } else {
+                self.part_end_offsets[part_idx - 1]
+            };
+            let local_row = usize::try_from(position.saturating_sub(part_start))
+                .expect("validated local row offset fits in usize");
+            let granule_rows = parts[part_idx].granule_rows;
+            self.resolved.push(ResolvedGatherEntry {
+                part_idx,
+                local_granule: local_row / granule_rows,
+                granule_offset: local_row % granule_rows,
+                output_index,
+            });
+        }
+
+        // Step 3: Group by `(part_idx, local_granule)` in place.
+        self.resolved
+            .sort_unstable_by_key(|e| (e.part_idx, e.local_granule, e.granule_offset));
+
+        let out_dtype = base_dtype.map(|d| if any_nullable { d.as_nullable() } else { d });
+        Ok((out_dtype, any_nullable))
+    }
+
+    /// Gathers `global_positions` across `parts` into reusable buffer `out`,
+    /// decoding each touched `(part, local_granule)` strictly once and
+    /// scattering values and validity back to exact caller request order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PositionalGatherError::PositionOutOfBounds`] before decoding
+    /// if any requested position is out of bounds,
+    /// [`PositionalGatherError::IncompatibleParts`] if part dtypes disagree, or
+    /// [`PositionalGatherError::Decode`] on underlying Vortex decode failure.
+    pub fn gather_positions_into(
+        &mut self,
+        parts: &[GatherPartColumn],
+        global_positions: &[u64],
+        out: &mut Vec<vortex::scalar::Scalar>,
+        ctx: &mut vortex::array::ExecutionCtx,
+    ) -> Result<CrossPartGatherStats, PositionalGatherError> {
+        use vortex::scalar::Scalar;
+
+        let (out_dtype_opt, any_nullable) = self.prepare_and_resolve(parts, global_positions)?;
+        out.clear();
+        if global_positions.is_empty() {
+            return Ok(CrossPartGatherStats {
+                granules_decoded: 0,
+                granules_decoded_per_part: self.per_part_granules.clone(),
+            });
+        }
+        let out_dtype = out_dtype_opt.ok_or_else(|| PositionalGatherError::IncompatibleParts {
+            detail: "no part columns supplied".to_owned(),
+        })?;
+        let placeholder_dtype = out_dtype.as_nullable();
+        out.resize_with(global_positions.len(), || {
+            Scalar::null(placeholder_dtype.clone())
+        });
+
+        let mut granules_decoded = 0_usize;
+        let mut cursor = 0_usize;
+        while cursor < self.resolved.len() {
+            let first = self.resolved[cursor];
+            let mut run_end = cursor + 1;
+            while run_end < self.resolved.len()
+                && self.resolved[run_end].part_idx == first.part_idx
+                && self.resolved[run_end].local_granule == first.local_granule
+            {
+                run_end += 1;
+            }
+            let part = &parts[first.part_idx];
+            let g_start = first.local_granule.saturating_mul(part.granule_rows);
+            let g_end = g_start
+                .saturating_add(part.granule_rows)
+                .min(part.array.len());
+            let decoded_granule = decode_masked_slice(
+                &part.array,
+                g_start..g_end,
+                part.parent_validity.as_ref(),
+                false,
+                ctx,
+            )?;
+            granules_decoded = granules_decoded.saturating_add(1);
+            self.per_part_granules[first.part_idx] =
+                self.per_part_granules[first.part_idx].saturating_add(1);
+
+            for entry in &self.resolved[cursor..run_end] {
+                let scalar = decoded_granule.execute_scalar(entry.granule_offset, ctx)?;
+                out[entry.output_index] = if any_nullable && !scalar.dtype().is_nullable() {
+                    scalar.into_nullable()
+                } else {
+                    scalar
+                };
+            }
+            cursor = run_end;
+        }
+
+        Ok(CrossPartGatherStats {
+            granules_decoded,
+            granules_decoded_per_part: self.per_part_granules.clone(),
+        })
+    }
+
+    /// Gathers `global_positions` across `parts`, decoding each touched granule
+    /// strictly once and returning values in exact caller request order along
+    /// with actual touched-granule counts.
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`Self::gather_positions_into`].
+    pub fn gather_positions(
+        &mut self,
+        parts: &[GatherPartColumn],
+        global_positions: &[u64],
+        ctx: &mut vortex::array::ExecutionCtx,
+    ) -> Result<CrossPartGatherResult, PositionalGatherError> {
+        let mut values = Vec::with_capacity(global_positions.len());
+        let stats = self.gather_positions_into(parts, global_positions, &mut values, ctx)?;
+        Ok(CrossPartGatherResult {
+            values,
+            granules_decoded: stats.granules_decoded,
+            granules_decoded_per_part: stats.granules_decoded_per_part,
+        })
+    }
+
+    /// Gathers primitive `i64` values and validity bits across `parts` into
+    /// reusable caller buffers (`out_values`, `out_valid`), decoding each
+    /// touched granule strictly once with zero per-position `Scalar` boxing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PositionalGatherError::PositionOutOfBounds`] before decoding
+    /// if any requested position is out of bounds,
+    /// [`PositionalGatherError::IncompatibleParts`] if part dtypes are not
+    /// `Int64`, or [`PositionalGatherError::Decode`] on decode failure.
+    pub fn gather_i64_positions_into(
+        &mut self,
+        parts: &[GatherPartColumn],
+        global_positions: &[u64],
+        out_values: &mut Vec<i64>,
+        out_valid: &mut Vec<bool>,
+        ctx: &mut vortex::array::ExecutionCtx,
+    ) -> Result<CrossPartGatherStats, PositionalGatherError> {
+        use vortex::array::arrays::PrimitiveArray;
+        use vortex::dtype::{DType, PType};
+
+        let (out_dtype_opt, _) = self.prepare_and_resolve(parts, global_positions)?;
+        out_values.clear();
+        out_valid.clear();
+        if global_positions.is_empty() {
+            return Ok(CrossPartGatherStats {
+                granules_decoded: 0,
+                granules_decoded_per_part: self.per_part_granules.clone(),
+            });
+        }
+        if !matches!(
+            out_dtype_opt.as_ref().map(DType::as_nonnullable),
+            Some(DType::Primitive(PType::I64, _))
+        ) {
+            return Err(PositionalGatherError::IncompatibleParts {
+                detail: format!("expected I64 part columns, got {out_dtype_opt:?}"),
+            });
+        }
+        out_values.resize(global_positions.len(), 0);
+        out_valid.resize(global_positions.len(), false);
+
+        let mut granules_decoded = 0_usize;
+        let mut cursor = 0_usize;
+        while cursor < self.resolved.len() {
+            let first = self.resolved[cursor];
+            let mut run_end = cursor + 1;
+            while run_end < self.resolved.len()
+                && self.resolved[run_end].part_idx == first.part_idx
+                && self.resolved[run_end].local_granule == first.local_granule
+            {
+                run_end += 1;
+            }
+            let part = &parts[first.part_idx];
+            let g_start = first.local_granule.saturating_mul(part.granule_rows);
+            let g_end = g_start
+                .saturating_add(part.granule_rows)
+                .min(part.array.len());
+            let decoded_granule = decode_masked_slice(
+                &part.array,
+                g_start..g_end,
+                part.parent_validity.as_ref(),
+                false,
+                ctx,
+            )?;
+            let prim = decoded_granule.execute::<PrimitiveArray>(ctx)?;
+            let vals = prim.as_slice::<i64>();
+            let mask = prim.validity()?.execute_mask(prim.len(), ctx)?;
+            granules_decoded = granules_decoded.saturating_add(1);
+            self.per_part_granules[first.part_idx] =
+                self.per_part_granules[first.part_idx].saturating_add(1);
+
+            for entry in &self.resolved[cursor..run_end] {
+                let valid = mask.value(entry.granule_offset);
+                out_valid[entry.output_index] = valid;
+                if valid {
+                    out_values[entry.output_index] = vals[entry.granule_offset];
+                }
+            }
+            cursor = run_end;
+        }
+
+        Ok(CrossPartGatherStats {
+            granules_decoded,
+            granules_decoded_per_part: self.per_part_granules.clone(),
+        })
+    }
+
+    /// Returns a checked byte upper bound for internal resolution scratch
+    /// (`part_end_offsets`, `resolved`, `per_part_granules`, and the returned
+    /// per-part counter snapshot) covering `num_parts` parts and
+    /// `num_positions` requested global positions, or `None` on overflow.
+    #[must_use]
+    pub const fn checked_estimate_scratch_bytes(
+        num_parts: usize,
+        num_positions: usize,
+    ) -> Option<usize> {
+        let Some(first_part_bytes) =
+            std::mem::size_of::<u64>().checked_add(std::mem::size_of::<usize>())
+        else {
+            return None;
+        };
+        let Some(per_part_bytes) = first_part_bytes.checked_add(std::mem::size_of::<usize>())
+        else {
+            return None;
+        };
+        let Some(parts_total) = num_parts.checked_mul(per_part_bytes) else {
+            return None;
+        };
+        let Some(resolved_total) =
+            num_positions.checked_mul(std::mem::size_of::<ResolvedGatherEntry>())
+        else {
+            return None;
+        };
+        parts_total.checked_add(resolved_total)
+    }
+
+    /// Returns a conservative byte upper bound for internal resolution scratch
+    /// (`part_end_offsets`, `resolved`, `per_part_granules`, and the returned
+    /// per-part counter snapshot) covering `num_parts` parts and
+    /// `num_positions` requested global positions.
+    #[must_use]
+    pub const fn estimate_scratch_bytes(num_parts: usize, num_positions: usize) -> usize {
+        match Self::checked_estimate_scratch_bytes(num_parts, num_positions) {
+            Some(bytes) => bytes,
+            None => usize::MAX,
+        }
+    }
+
+    /// Releases all retained scratch buffer capacity immediately.
+    pub fn clear(&mut self) {
+        self.part_end_offsets = Vec::new();
+        self.resolved = Vec::new();
+        self.per_part_granules = Vec::new();
     }
 }

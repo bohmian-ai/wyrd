@@ -1,57 +1,63 @@
-/// Verifies Wave K2 invariants end-to-end:
-/// 1. [`MorselScheduler::try_new_per_file_reserved`] with 18 files and 16
-///    workers keeps the first 16 files whole and splits the last 2 tail
-///    files into 8 contiguous byte-range slices each (and with 4 files / 16
-///    workers splits all 4 files into 4 slices each), with exact
-///    `FusedReservation` pre-admission and zero leaks.
-/// 2. [`Pass1PrimScatter`] chains partition-count-adaptive [`oracle_region_depot`]
-///    blocks (`32 KiB` for `<= 128` partitions) with zero geometric
-///    reallocation, returns blocks to the depot during merge and drop,
-///    matches DataFusion SQL parity end-to-end across tail-split files, and
-///    settles `pool.reserved() == 0` on both success and OOM.
+/// Builds a synthetic [`FileScanConfig`] with `count` single-file [`FileGroup`]s.
 ///
 /// # Panics
 ///
-/// Panics if fixture construction, scheduler pre-admission, tail-split
-/// unit or row-identity coverage, fixed-size block pointer stability,
-/// depot reuse, OOM rejection, SQL parity, or zero-reservation settlement
-/// assertions fail.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tail_split_saturates_workers_and_pass1_blocks_avoid_geometric_realloc() {
-    use crate::oracle::fused::admission::{
-        DomainCoverage, ExpressionFallibility, HavingClause, PrimaryOrderKind, ScalarKeyMembership,
-        TwoPassEligibilityInput,
-    };
-    use crate::oracle::fused::spec::AggregateOutputMode;
-    use crate::oracle::vortex_scan::oracle_vortex_session;
-    use datafusion::datasource::listing::PartitionedFile;
-    use datafusion::datasource::object_store::ObjectStoreUrl;
-    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
-
-    // --- Part A: MorselScheduler::try_new_per_file_reserved tail splitting ---
-    let sched_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
-    let source = Arc::new(VortexSource::new(
-        Arc::clone(&sched_schema).into(),
-        oracle_vortex_session(),
-    ));
-    let file_size: u64 = 64 * 1024 * 1024; // 64 MiB
-
-    // 18 files / 16 workers -> first 16 whole, last 2 split into 8 slices each (32 units).
-    let groups_18: Vec<FileGroup> = (0..18_usize)
-        .map(|i| {
-            FileGroup::new(vec![PartitionedFile::new(
-                format!("part_{i:02}.vortex"),
-                file_size,
-            )])
-        })
+/// Panics if `url` fails to parse as an [`ObjectStoreUrl`].
+fn build_synthetic_vortex_scan_cfg(
+    source: &Arc<VortexSource>,
+    url: &str,
+    count: usize,
+    file_size: u64,
+    make_name: impl Fn(usize) -> String,
+) -> FileScanConfig {
+    let groups: Vec<FileGroup> = (0..count)
+        .map(|i| FileGroup::new(vec![PartitionedFile::new(make_name(i), file_size)]))
         .collect();
-    let cfg_18 = FileScanConfigBuilder::new(
-        ObjectStoreUrl::parse("memory://tail-split-18").expect("url"),
-        Arc::clone(&source) as Arc<dyn FileSource>,
+    FileScanConfigBuilder::new(
+        ObjectStoreUrl::parse(url).expect("url"),
+        Arc::clone(source) as Arc<dyn FileSource>,
     )
-    .with_file_groups(groups_18)
-    .build();
+    .with_file_groups(groups)
+    .build()
+}
 
+/// Asserts that `morsels` carry contiguous non-empty [`FileRange`]s covering `0..file_size`
+/// for `expected_path`.
+///
+/// # Panics
+///
+/// Panics if any morsel has a mismatched path, missing/non-contiguous range, or incomplete coverage.
+fn assert_contiguous_tail_ranges(morsels: &[Morsel], expected_path: &str, file_size: u64) {
+    let mut prev_end = 0_i64;
+    for m in morsels {
+        assert_eq!(m.file.object_meta.location.as_ref(), expected_path);
+        let r = m
+            .file
+            .range
+            .as_ref()
+            .expect("split file morsels must carry byte FileRange");
+        assert_eq!(r.start, prev_end, "tail slices must be contiguous");
+        assert!(r.end > r.start, "tail slices must be non-empty");
+        prev_end = r.end;
+    }
+    assert_eq!(
+        prev_end,
+        i64::try_from(file_size).expect("fits"),
+        "tail slices must cover the full file"
+    );
+}
+
+/// Verifies 18 files / 16 workers rejects `est - 1`, admits `est`, keeps 16 whole files,
+/// splits the last 2 tail files into 8 slices each, and settles to 0.
+///
+/// # Panics
+///
+/// Panics if pre-admission, unit count, tail-slice geometry, or memory settlement fails.
+fn assert_tail_split_scheduler_18_files(source: &Arc<VortexSource>, file_size: u64) {
+    let cfg_18 =
+        build_synthetic_vortex_scan_cfg(source, "memory://tail-split-18", 18, file_size, |i| {
+            format!("part_{i:02}.vortex")
+        });
     let workers = 16_usize;
     let est_18 = MorselScheduler::estimated_per_file_bytes(&cfg_18, workers);
     let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(est_18 - 1));
@@ -90,44 +96,30 @@ async fn tail_split_saturates_workers_and_pass1_blocks_avoid_geometric_realloc()
     }
     for (tail_offset, file_idx) in [(16_usize, 16_usize), (24_usize, 17_usize)] {
         let expected_path = format!("part_{file_idx:02}.vortex");
-        let mut prev_end = 0_i64;
-        for m in &morsels_18[tail_offset..tail_offset + 8] {
-            assert_eq!(m.file.object_meta.location.as_ref(), expected_path);
-            let r = m
-                .file
-                .range
-                .as_ref()
-                .expect("tail file morsels must carry byte FileRange");
-            assert_eq!(r.start, prev_end, "tail slices must be contiguous");
-            assert!(r.end > r.start, "tail slices must be non-empty");
-            prev_end = r.end;
-        }
-        assert_eq!(
-            prev_end,
-            i64::try_from(file_size).expect("fits"),
-            "tail slices must cover the full file"
+        assert_contiguous_tail_ranges(
+            &morsels_18[tail_offset..tail_offset + 8],
+            &expected_path,
+            file_size,
         );
     }
     drop(morsels_18);
     drop(sched_18);
     drop(res_18);
     assert_eq!(pool_18.reserved(), 0);
+}
 
-    // 4 files / 16 workers -> all 4 files split into 4 slices each (16 units).
-    let groups_4: Vec<FileGroup> = (0..4_usize)
-        .map(|i| {
-            FileGroup::new(vec![PartitionedFile::new(
-                format!("small_{i}.vortex"),
-                file_size,
-            )])
-        })
-        .collect();
-    let cfg_4 = FileScanConfigBuilder::new(
-        ObjectStoreUrl::parse("memory://tail-split-4").expect("url"),
-        Arc::clone(&source) as Arc<dyn FileSource>,
-    )
-    .with_file_groups(groups_4)
-    .build();
+/// Verifies 4 files / 16 workers splits all 4 files into 4 slices each, while
+/// divisible 16 files / 16 workers keeps all 16 files indivisible.
+///
+/// # Panics
+///
+/// Panics if unit counts, split geometry, or zero-reservation settlement fail.
+fn assert_tail_split_scheduler_4_and_16_files(source: &Arc<VortexSource>, file_size: u64) {
+    let workers = 16_usize;
+    let cfg_4 =
+        build_synthetic_vortex_scan_cfg(source, "memory://tail-split-4", 4, file_size, |i| {
+            format!("small_{i}.vortex")
+        });
     let est_4 = MorselScheduler::estimated_per_file_bytes(&cfg_4, workers);
     let pool_4: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(est_4));
     let mut res_4 = FusedReservation::new("tail-split-4", &pool_4);
@@ -144,40 +136,21 @@ async fn tail_split_saturates_workers_and_pass1_blocks_avoid_geometric_realloc()
     }
     for file_idx in 0..4_usize {
         let expected_path = format!("small_{file_idx}.vortex");
-        let mut prev_end = 0_i64;
-        for m in &morsels_4[file_idx * 4..(file_idx + 1) * 4] {
-            assert_eq!(m.file.object_meta.location.as_ref(), expected_path);
-            let r = m
-                .file
-                .range
-                .as_ref()
-                .expect("all 4 files must be split when num_files < workers");
-            assert_eq!(r.start, prev_end);
-            assert!(r.end > r.start);
-            prev_end = r.end;
-        }
-        assert_eq!(prev_end, i64::try_from(file_size).expect("fits"));
+        assert_contiguous_tail_ranges(
+            &morsels_4[file_idx * 4..(file_idx + 1) * 4],
+            &expected_path,
+            file_size,
+        );
     }
     drop(morsels_4);
     drop(sched_4);
     drop(res_4);
     assert_eq!(pool_4.reserved(), 0);
 
-    // Divisible 16 files / 16 workers -> all 16 stay indivisible whole files.
-    let groups_16: Vec<FileGroup> = (0..16_usize)
-        .map(|i| {
-            FileGroup::new(vec![PartitionedFile::new(
-                format!("even_{i:02}.vortex"),
-                file_size,
-            )])
-        })
-        .collect();
-    let cfg_16 = FileScanConfigBuilder::new(
-        ObjectStoreUrl::parse("memory://tail-split-16").expect("url"),
-        Arc::clone(&source) as Arc<dyn FileSource>,
-    )
-    .with_file_groups(groups_16)
-    .build();
+    let cfg_16 =
+        build_synthetic_vortex_scan_cfg(source, "memory://tail-split-16", 16, file_size, |i| {
+            format!("even_{i:02}.vortex")
+        });
     let est_16 = MorselScheduler::estimated_per_file_bytes(&cfg_16, workers);
     let pool_16: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(est_16));
     let mut res_16 = FusedReservation::new("tail-split-16", &pool_16);
@@ -194,23 +167,20 @@ async fn tail_split_saturates_workers_and_pass1_blocks_avoid_geometric_realloc()
     drop(sched_16);
     drop(res_16);
     assert_eq!(pool_16.reserved(), 0);
+}
 
-    // Small tails use the same worker geometry as large tails.
+/// Verifies small 1 MiB tail files use the exact same 8-slice worker geometry as large tails.
+///
+/// # Panics
+///
+/// Panics if slice geometry or zero-reservation settlement fails.
+fn assert_tail_split_scheduler_small_tail(source: &Arc<VortexSource>) {
+    let workers = 16_usize;
     let small_size: u64 = 1024 * 1024;
-    let groups_small: Vec<FileGroup> = (0..18_usize)
-        .map(|i| {
-            FileGroup::new(vec![PartitionedFile::new(
-                format!("tiny_{i:02}.vortex"),
-                small_size,
-            )])
-        })
-        .collect();
-    let cfg_small = FileScanConfigBuilder::new(
-        ObjectStoreUrl::parse("memory://tail-split-small").expect("url"),
-        source as Arc<dyn FileSource>,
-    )
-    .with_file_groups(groups_small)
-    .build();
+    let cfg_small =
+        build_synthetic_vortex_scan_cfg(source, "memory://tail-split-small", 18, small_size, |i| {
+            format!("tiny_{i:02}.vortex")
+        });
     let est_small = MorselScheduler::estimated_per_file_bytes(&cfg_small, workers);
     let pool_small: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(est_small));
     let mut res_small = FusedReservation::new("tail-split-small", &pool_small);
@@ -238,35 +208,14 @@ async fn tail_split_saturates_workers_and_pass1_blocks_avoid_geometric_realloc()
     drop(sched_small);
     drop(res_small);
     assert_eq!(pool_small.reserved(), 0);
+}
 
-    // --- Part B: Pass1PrimScatter adaptive RegionDepot blocks ---
-    let expected_block_elems = pass1_scatter_block_elems(4);
-    assert_eq!(
-        expected_block_elems, PASS1_SCATTER_BLOCK_ELEMS_SMALL_PARTS,
-        "4 partitions must select 32 KiB (4,096 u64) blocks"
-    );
-    let scatter_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-    let mut scatter = Pass1PrimScatter::<i64>::try_new(
-        4,
-        8,
-        SecondaryScalarOrder::Asc { nulls_first: false },
-        &scatter_pool,
-    )
-    .expect("scatter init");
-    for k in 0..24_000_i64 {
-        let is_dup = k < 10;
-        scatter
-            .record_run(k, k.cast_unsigned(), is_dup)
-            .expect("record run");
-    }
-    scatter.record_null();
-
-    let first_chained_part = scatter
-        .shards
-        .iter()
-        .position(|s| !s.full.is_empty())
-        .expect("24,000 keys across 4 partitions must chain multiple 32 KiB blocks");
-    let first_block_ptr = scatter.shards[first_chained_part].full[0].as_ptr();
+/// Asserts every retired and active tail block in `scatter` has fixed `expected_block_elems` capacity.
+///
+/// # Panics
+///
+/// Panics if any retired block is under-filled or any block capacity differs.
+fn assert_scatter_block_capacities(scatter: &Pass1PrimScatter<i64>, expected_block_elems: usize) {
     for shard in &scatter.shards {
         for block in &shard.full {
             assert_eq!(
@@ -288,7 +237,43 @@ async fn tail_split_saturates_workers_and_pass1_blocks_avoid_geometric_realloc()
             );
         }
     }
-    // Push 4,000 more keys; already-chained block pointer must never move (zero realloc/copy).
+}
+
+/// Verifies `Pass1PrimScatter` chains fixed 32 KiB blocks with pointer stability,
+/// admits repeated + NULL keys, settles to 0, and parks consumed blocks in `oracle_region_depot`.
+///
+/// # Panics
+///
+/// Panics if block sizing, pointer stability, admission, settlement, or depot reuse fails.
+async fn assert_pass1_prim_scatter_pointer_stability_and_depot() {
+    let expected_block_elems = pass1_scatter_block_elems(4);
+    assert_eq!(
+        expected_block_elems, PASS1_SCATTER_BLOCK_ELEMS_SMALL_PARTS,
+        "4 partitions must select 32 KiB (4,096 u64) blocks"
+    );
+    let scatter_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let mut scatter = Pass1PrimScatter::<i64>::try_new(
+        4,
+        8,
+        SecondaryScalarOrder::Asc { nulls_first: false },
+        &scatter_pool,
+    )
+    .expect("scatter init");
+    for k in 0..24_000_i64 {
+        scatter
+            .record_run(k, k.cast_unsigned(), k < 10)
+            .expect("record run");
+    }
+    scatter.record_null();
+
+    let first_chained_part = scatter
+        .shards
+        .iter()
+        .position(|s| !s.full.is_empty())
+        .expect("24,000 keys across 4 partitions must chain multiple 32 KiB blocks");
+    let first_block_ptr = scatter.shards[first_chained_part].full[0].as_ptr();
+    assert_scatter_block_capacities(&scatter, expected_block_elems);
+
     for k in 24_000..28_000_i64 {
         scatter
             .record_run(k, k.cast_unsigned(), false)
@@ -300,20 +285,8 @@ async fn tail_split_saturates_workers_and_pass1_blocks_avoid_geometric_realloc()
         "retired block must never be reallocated or copied on further pushes"
     );
 
-    let admission_spec = TwoPassAdmissionSpec::try_new(TwoPassEligibilityInput {
-        output_mode: AggregateOutputMode::Single,
-        domain_coverage: DomainCoverage::Complete,
-        total_selected_files: 1,
-        total_selected_partitions: 1,
-        scalar_key_membership: ScalarKeyMembership::InFinalGroupKey,
-        primary_order: PrimaryOrderKind::CountStarDesc,
-        secondary_scalar_order: Some(SecondaryScalarOrder::Asc { nulls_first: false }),
-        having_clause: HavingClause::Absent,
-        expression_fallibility: ExpressionFallibility::Infallible,
-        limit: 8,
-        offset: 0,
-    })
-    .expect("spec");
+    let admission_spec =
+        default_two_pass_admission_spec(1, 8, 0, SecondaryScalarOrder::Asc { nulls_first: false });
     let admit_set = finalize_pass1_prim_scatter(
         vec![scatter],
         4,
@@ -346,8 +319,15 @@ async fn tail_split_saturates_workers_and_pass1_blocks_avoid_geometric_realloc()
         oracle_region_depot().parked_bytes() >= expected_block_elems * size_of::<u64>(),
         "merge workers must return consumed adaptive blocks to oracle_region_depot"
     );
+}
 
-    // OOM path: tight pool refuses block lease before allocation and settles to 0 on drop.
+/// Verifies tight-pool OOM refuses `Pass1PrimScatter` block leases before allocation and settles to 0.
+///
+/// # Panics
+///
+/// Panics if OOM is not triggered, returns a non-OOM error, or leaks reserved bytes.
+fn assert_pass1_prim_scatter_oom_settlement() {
+    let expected_block_elems = pass1_scatter_block_elems(4);
     let oom_limit =
         4 * size_of::<Pass1PrimShard>() + 2 * expected_block_elems * size_of::<u64>() + 128;
     let oom_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(oom_limit));
@@ -376,11 +356,11 @@ async fn tail_split_saturates_workers_and_pass1_blocks_avoid_geometric_realloc()
         0,
         "OOM scatter pool must settle to 0 after drop"
     );
+}
 
-    // End-to-end SQL parity across 6 files / 4 workers (exercising tail-split + 4 KiB blocks).
-    let fixture = ParityFixture::new();
-    let tenant = DataTenantId::new_v7();
-    let table_schema = Arc::new(Schema::new(vec![
+/// Returns the 4-column `(ts, watch_id, url, phrase)` schema for tail-split SQL parity fixtures.
+fn tail_split_events_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
         Field::new(
             "ts",
             DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
@@ -389,7 +369,19 @@ async fn tail_split_saturates_workers_and_pass1_blocks_avoid_geometric_realloc()
         Field::new("watch_id", DataType::Int64, true),
         Field::new("url", DataType::Utf8, false),
         Field::new("phrase", DataType::Utf8, false),
-    ]));
+    ]))
+}
+
+/// Writes 6 Vortex files (1,500 rows each) exercising tail-split + adaptive Pass-1 blocks.
+///
+/// # Panics
+///
+/// Panics if batch construction or Vortex file writing fails.
+async fn write_k2_tail_blocks_files(
+    fixture: &ParityFixture,
+    tenant: DataTenantId,
+    table_schema: &SchemaRef,
+) -> Vec<(String, usize)> {
     let mut files = Vec::with_capacity(6);
     for f_idx in 0..6_usize {
         let rows = 1_500_usize;
@@ -415,7 +407,7 @@ async fn tail_split_saturates_workers_and_pass1_blocks_avoid_geometric_realloc()
             }
         }
         let rb = RecordBatch::try_new(
-            Arc::clone(&table_schema),
+            Arc::clone(table_schema),
             vec![
                 Arc::new(
                     TimestampMicrosecondArray::from(
@@ -431,107 +423,86 @@ async fn tail_split_saturates_workers_and_pass1_blocks_avoid_geometric_realloc()
             ],
         )
         .expect("batch");
-        let rel_path = format!("tenant/k2_tail_blocks_f{f_idx}.vortex");
-        let mut writer = BifrostVortexWriter::try_new_with_options(
-            Vec::new(),
-            rb.schema_ref(),
-            &rel_path,
-            VortexWriterOptions {
-                time_column: Some("ts"),
-                two_layer_compact: false,
-                ..VortexWriterOptions::default()
-            },
-        )
-        .expect("writer");
-        writer.write(&rb).expect("write");
-        let (_, _, raw_bytes) = writer.finish(tenant, None).expect("finish");
-        let bytes = Bytes::from(raw_bytes);
-        let len = bytes.len();
-        fixture
-            .warehouse
-            .storage()
-            .objects()
-            .put(&ObjectPath::from(rel_path.as_str()), bytes.into())
-            .await
-            .expect("put");
-        files.push((rel_path, len));
+        let file = fixture
+            .write_vortex_batch(
+                tenant,
+                &format!("tenant/k2_tail_blocks_f{f_idx}.vortex"),
+                &rb,
+            )
+            .await;
+        files.push(file);
     }
+    files
+}
 
-    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
-    ctx.register_table(
-        "events",
-        Arc::new(MultiFileTable {
-            schema: Arc::clone(&table_schema),
-            warehouse: Arc::clone(&fixture.warehouse),
-            tenant,
-            files,
-            max_partitions: Some(4),
-        }),
-    )
-    .expect("register");
-    let sql = "SELECT watch_id, url, phrase, COUNT(*) AS c \
-               FROM events GROUP BY watch_id, url, phrase \
-               ORDER BY c DESC, watch_id ASC LIMIT 12";
-    let baseline = ctx
-        .sql(sql)
-        .await
-        .expect("sql")
-        .create_physical_plan()
-        .await
-        .expect("plan");
+/// Runs `sql` through both DataFusion baseline and `FusedTwoPassTopKExec` and checks parity and 0 leak.
+///
+/// # Panics
+///
+/// Panics if fusion declines, outputs differ, or memory leaks.
+async fn assert_fused_topk_sql_parity(ctx: &SessionContext, sql: &str, task_id: &str) {
+    let baseline = plan_sql(ctx, sql).await;
     let fused = fuse_vortex_plans(Arc::clone(&baseline));
     let display = format!("{}", displayable(fused.as_ref()).indent(true));
     assert!(
         display.contains("FusedTwoPassTopKExec"),
         "query must fuse into FusedTwoPassTopKExec, got:\n{display}"
     );
-
     let e2e_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-    let runtime = Arc::new(
-        datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&e2e_pool))
-            .build()
-            .expect("runtime"),
-    );
-    let task_ctx = Arc::new(TaskContext::new(
-        None,
-        "k2_tail_blocks_e2e".to_owned(),
-        ctx.copied_config(),
-        HashMap::new(),
-        HashMap::new(),
-        HashMap::new(),
-        HashMap::new(),
-        runtime,
-    ));
+    let task_ctx = make_pool_task_ctx(ctx, task_id, &e2e_pool);
     let expected = collect(baseline, Arc::clone(&task_ctx))
         .await
         .expect("baseline");
     let actual = collect(fused, task_ctx).await.expect("fused");
-    let expected_str = format!(
-        "{}",
-        arrow::util::pretty::pretty_format_batches(&expected).expect("fmt expected")
+    assert_batches_pretty_eq(
+        &actual,
+        &expected,
+        &format!("SQL parity mismatch for: {sql}"),
     );
-    let actual_str = format!(
-        "{}",
-        arrow::util::pretty::pretty_format_batches(&actual).expect("fmt actual")
-    );
-    assert_eq!(actual_str, expected_str);
     drop(expected);
     drop(actual);
     assert_eq!(e2e_pool.reserved(), 0);
+}
 
-    // One row range supplies four workers. Verify every row identity after scanning.
-    let split_rows = 600_000_usize;
-    let split_schema = Arc::new(Schema::new(vec![
-        Field::new(
-            "ts",
-            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-            false,
-        ),
-        Field::new("row_id", DataType::Int64, false),
-    ]));
+/// Verifies end-to-end SQL parity across 6 files / 4 workers (tail-split + adaptive blocks).
+///
+/// # Panics
+///
+/// Panics if fixture creation, fusion, SQL parity, or zero-reservation settlement fails.
+async fn assert_tail_split_e2e_sql_parity() {
+    let fixture = ParityFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let table_schema = tail_split_events_schema();
+    let files = write_k2_tail_blocks_files(&fixture, tenant, &table_schema).await;
+
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+    MultiFileTable {
+        schema: table_schema,
+        warehouse: Arc::clone(&fixture.warehouse),
+        tenant,
+        files,
+        max_partitions: Some(4),
+    }
+    .register(&ctx, "events");
+    let sql = "SELECT watch_id, url, phrase, COUNT(*) AS c \
+               FROM events GROUP BY watch_id, url, phrase \
+               ORDER BY c DESC, watch_id ASC LIMIT 12";
+    assert_fused_topk_sql_parity(&ctx, sql, "k2_tail_blocks_e2e").await;
+}
+
+/// Writes one 600,000-row Vortex file with sequential `row_id`s for real row-range tail-split checks.
+///
+/// # Panics
+///
+/// Panics if batch construction or Vortex file writing fails.
+async fn write_real_row_range_split_file(
+    fixture: &ParityFixture,
+    tenant: DataTenantId,
+    split_schema: &SchemaRef,
+    split_rows: usize,
+) -> (String, u64) {
     let split_rb = RecordBatch::try_new(
-        Arc::clone(&split_schema),
+        Arc::clone(split_schema),
         vec![
             Arc::new(
                 TimestampMicrosecondArray::from(
@@ -549,27 +520,79 @@ async fn tail_split_saturates_workers_and_pass1_blocks_avoid_geometric_realloc()
         ],
     )
     .expect("split batch");
-    let split_rel = "tenant/k2_real_row_range_tail_split.vortex";
-    let mut split_writer = BifrostVortexWriter::try_new_with_options(
-        Vec::new(),
-        split_rb.schema_ref(),
-        split_rel,
-        VortexWriterOptions {
-            time_column: Some("ts"),
-            two_layer_compact: false,
-            ..VortexWriterOptions::default()
-        },
-    )
-    .expect("split writer");
-    split_writer.write(&split_rb).expect("write split batch");
-    let (_, _, split_raw) = split_writer.finish(tenant, None).expect("finish split");
-    let split_bytes = Bytes::from(split_raw);
-    let split_len = u64::try_from(split_bytes.len()).expect("fits");
-    let obj_store = fixture.warehouse.storage().objects();
-    obj_store
-        .put(&ObjectPath::from(split_rel), split_bytes.into())
+    let (rel_path, size) = fixture
+        .write_vortex_batch(
+            tenant,
+            "tenant/k2_real_row_range_tail_split.vortex",
+            &split_rb,
+        )
+        .await;
+    (rel_path, u64::try_from(size).expect("fits"))
+}
+
+/// Scans one scheduled [`Morsel`] through `split_source` and appends its `row_id` values to `out`.
+///
+/// # Panics
+///
+/// Panics if opening the scan stream, decoding batches, or downcasting column 1 fails.
+async fn collect_morsel_row_ids(
+    split_source: &VortexSource,
+    obj_store: &Arc<dyn ObjectStore>,
+    split_cfg: &FileScanConfig,
+    morsel: Morsel,
+    out: &mut Vec<i64>,
+) {
+    let mut stream = split_source
+        .open_scan_batches(
+            Arc::clone(obj_store),
+            split_cfg,
+            morsel.group_idx,
+            morsel.file,
+        )
+        .expect("open split morsel")
         .await
-        .expect("put split vortex");
+        .expect("await split stream");
+    let mut vx_ctx = oracle_vortex_session().create_execution_ctx();
+    while let Some(batch) = stream.next().await {
+        let rb = match batch.expect("split batch") {
+            VortexScanBatch::Arrow(rb) => rb,
+            VortexScanBatch::Vortex(arr) => {
+                let arrow_arr = arr.execute_arrow(None, &mut vx_ctx).expect("to arrow");
+                let struct_arr = arrow_arr
+                    .as_any()
+                    .downcast_ref::<arrow::array::StructArray>()
+                    .expect("struct batch");
+                RecordBatch::from(struct_arr)
+            }
+        };
+        let col = rb
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("row_id Int64Array");
+        out.extend_from_slice(col.values());
+    }
+}
+
+/// Splits one real 600,000-row Vortex file across 4 workers and verifies exact row-identity coverage.
+///
+/// # Panics
+///
+/// Panics if scanning misses/duplicates any row ID or leaves memory reserved.
+async fn assert_real_row_range_tail_split_identity() {
+    let fixture = ParityFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let split_rows = 600_000_usize;
+    let split_schema = Arc::new(Schema::new(vec![
+        Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new("row_id", DataType::Int64, false),
+    ]));
+    let (split_rel, split_len) =
+        write_real_row_range_split_file(&fixture, tenant, &split_schema, split_rows).await;
 
     let mut split_pf = PartitionedFile::new(split_rel, split_len);
     split_pf.extensions.insert(
@@ -591,40 +614,20 @@ async fn tail_split_saturates_workers_and_pass1_blocks_avoid_geometric_realloc()
     let split_sched = MorselScheduler::try_new_per_file_reserved(&split_cfg, 4, 0, &mut split_res)
         .expect("admit real row-range split scheduler");
     assert_eq!(split_sched.total_units(), 4);
+
+    let obj_store = fixture.warehouse.storage().objects();
     let mut scanned_ids: Vec<i64> = Vec::with_capacity(split_rows);
     let mut sub_morsel_count = 0_usize;
     while let Some(morsel) = split_sched.next_for_worker(0) {
         sub_morsel_count += 1;
-        let mut stream = split_source
-            .open_scan_batches(
-                Arc::clone(obj_store),
-                &split_cfg,
-                morsel.group_idx,
-                morsel.file,
-            )
-            .expect("open split morsel")
-            .await
-            .expect("await split stream");
-        let mut vx_ctx = oracle_vortex_session().create_execution_ctx();
-        while let Some(batch) = stream.next().await {
-            let rb = match batch.expect("split batch") {
-                VortexScanBatch::Arrow(rb) => rb,
-                VortexScanBatch::Vortex(arr) => {
-                    let arrow_arr = arr.execute_arrow(None, &mut vx_ctx).expect("to arrow");
-                    let struct_arr = arrow_arr
-                        .as_any()
-                        .downcast_ref::<arrow::array::StructArray>()
-                        .expect("struct batch");
-                    RecordBatch::from(struct_arr)
-                }
-            };
-            let col = rb
-                .column(1)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("row_id Int64Array");
-            scanned_ids.extend_from_slice(col.values());
-        }
+        collect_morsel_row_ids(
+            &split_source,
+            obj_store,
+            &split_cfg,
+            morsel,
+            &mut scanned_ids,
+        )
+        .await;
     }
     assert_eq!(sub_morsel_count, 4);
     assert_eq!(
@@ -643,6 +646,399 @@ async fn tail_split_saturates_workers_and_pass1_blocks_avoid_geometric_realloc()
     drop(split_sched);
     drop(split_res);
     assert_eq!(split_pool.reserved(), 0);
+}
+
+/// Verifies Wave K2 invariants end-to-end:
+/// 1. [`MorselScheduler::try_new_per_file_reserved`] with 18 files and 16
+///    workers keeps the first 16 files whole and splits the last 2 tail
+///    files into 8 contiguous byte-range slices each (and with 4 files / 16
+///    workers splits all 4 files into 4 slices each), with exact
+///    `FusedReservation` pre-admission and zero leaks.
+/// 2. [`Pass1PrimScatter`] chains partition-count-adaptive [`oracle_region_depot`]
+///    blocks (`32 KiB` for `<= 128` partitions) with zero geometric
+///    reallocation, returns blocks to the depot during merge and drop,
+///    matches DataFusion SQL parity end-to-end across tail-split files, and
+///    settles `pool.reserved() == 0` on both success and OOM.
+///
+/// # Panics
+///
+/// Panics if fixture construction, scheduler pre-admission, tail-split
+/// unit or row-identity coverage, fixed-size block pointer stability,
+/// depot reuse, OOM rejection, SQL parity, or zero-reservation settlement
+/// assertions fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tail_split_saturates_workers_and_pass1_blocks_avoid_geometric_realloc() {
+    let sched_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let source = Arc::new(VortexSource::new(
+        Arc::clone(&sched_schema).into(),
+        oracle_vortex_session(),
+    ));
+    let file_size: u64 = 64 * 1024 * 1024; // 64 MiB
+
+    assert_tail_split_scheduler_18_files(&source, file_size);
+    assert_tail_split_scheduler_4_and_16_files(&source, file_size);
+    assert_tail_split_scheduler_small_tail(&source);
+    assert_pass1_prim_scatter_pointer_stability_and_depot().await;
+    assert_pass1_prim_scatter_oom_settlement();
+    assert_tail_split_e2e_sql_parity().await;
+    assert_real_row_range_tail_split_identity().await;
+}
+
+/// Verifies adaptive block capacities and strictly lower block turnover than fixed 4 KiB blocks.
+///
+/// # Panics
+///
+/// Panics if retired/tail capacities mismatch or turnover is not strictly reduced.
+fn assert_adaptive_block_turnover(
+    scatter: &Pass1PrimScatter<i64>,
+    num_partitions: usize,
+    expected_elems: usize,
+) {
+    const FIXED_4K_ELEMS: usize = 512;
+
+    let mut actual_blocks = 0usize;
+    let mut fixed_4k_blocks = 0usize;
+    let mut retired_blocks = 0usize;
+    for shard in &scatter.shards {
+        for block in &shard.full {
+            assert_eq!(
+                block.capacity(),
+                expected_elems,
+                "retired block capacity mismatch for num_partitions={num_partitions}"
+            );
+            assert_eq!(
+                block.len(),
+                expected_elems,
+                "retired block must be completely filled for num_partitions={num_partitions}"
+            );
+            retired_blocks += 1;
+        }
+        if !shard.cur.is_empty() {
+            assert_eq!(
+                shard.cur.capacity(),
+                expected_elems,
+                "active tail block capacity mismatch for num_partitions={num_partitions}"
+            );
+        }
+        actual_blocks += shard.full.len() + usize::from(shard.cur.capacity() > 0);
+        fixed_4k_blocks += shard.total_len().div_ceil(FIXED_4K_ELEMS);
+    }
+    assert!(
+        retired_blocks > 0,
+        "realistic scatter workload for num_partitions={num_partitions} must retire blocks"
+    );
+    assert!(
+        actual_blocks < fixed_4k_blocks,
+        "adaptive blocks ({actual_blocks}) must allocate strictly fewer blocks than fixed 4 KiB ({fixed_4k_blocks}) for num_partitions={num_partitions}"
+    );
+}
+
+/// Verifies adaptive block sizing, turnover reduction, admission exactness, and 0 settlement
+/// for a single `num_partitions` regime.
+///
+/// # Panics
+///
+/// Panics if block sizing, turnover reduction, admitted keys, or memory settlement fail.
+async fn assert_adaptive_block_sizing_for_partitions(
+    num_partitions: usize,
+    expected_elems: usize,
+    runs_per_part: usize,
+) {
+    assert_eq!(
+        pass1_scatter_block_elems(num_partitions),
+        expected_elems,
+        "num_partitions={num_partitions} must select {expected_elems} u64s/block"
+    );
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+    let mut scatter = Pass1PrimScatter::<i64>::try_new(
+        num_partitions,
+        16,
+        SecondaryScalarOrder::Asc { nulls_first: false },
+        &pool,
+    )
+    .expect("scatter init");
+    assert_eq!(scatter.block_elems, expected_elems);
+
+    let total_runs = num_partitions * runs_per_part;
+    for idx in 0..total_runs {
+        let k = i64::try_from(idx).expect("fits") - 5_000;
+        scatter
+            .record_run(k, k.cast_unsigned(), idx < 12)
+            .expect("record run");
+    }
+    assert_adaptive_block_turnover(&scatter, num_partitions, expected_elems);
+
+    let admission_spec =
+        default_two_pass_admission_spec(1, 16, 0, SecondaryScalarOrder::Asc { nulls_first: false });
+    let admit_set = finalize_pass1_prim_scatter(
+        vec![scatter],
+        num_partitions,
+        admission_spec,
+        4,
+        &pool,
+        None,
+        i64::cast_unsigned,
+    )
+    .await
+    .expect("finalize");
+    for idx in 0..16_usize {
+        let k = i64::try_from(idx).expect("fits") - 5_000;
+        assert!(
+            admit_set.is_admitted(k.cast_unsigned()),
+            "duplicate/floor key {k} must be admitted for num_partitions={num_partitions}"
+        );
+    }
+    assert_eq!(
+        admit_set.admitted_key_count(),
+        16,
+        "exact 16 admitted keys (12 dup + 4 singleton floor ties) for num_partitions={num_partitions}"
+    );
+    drop(admit_set);
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "pool must settle to 0 for num_partitions={num_partitions}"
+    );
+}
+
+/// Verifies a duplicate run straddling the exact `block_elems - 1` slot fills the retired block completely.
+///
+/// # Panics
+///
+/// Panics if block rollover, top-4 Desc admission, or zero settlement fails.
+async fn assert_straddling_duplicate_fills_retired_block() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+    let mut scatter = Pass1PrimScatter::<u64>::try_new(
+        1,
+        4,
+        SecondaryScalarOrder::Desc { nulls_first: false },
+        &pool,
+    )
+    .expect("single-shard scatter");
+    let block_elems = scatter.block_elems;
+    for k in 0..(block_elems - 1) as u64 {
+        scatter.record_run(k, k, false).expect("fill to cap - 1");
+    }
+    let straddle_key = u64::MAX;
+    scatter
+        .record_run(straddle_key, straddle_key, true)
+        .expect("straddling duplicate run");
+    assert_eq!(scatter.shards[0].full.len(), 1);
+    assert_eq!(scatter.shards[0].full[0].len(), block_elems);
+    assert_eq!(
+        scatter.shards[0].full[0][block_elems - 1],
+        straddle_key,
+        "first copy of straddling duplicate must fill last slot of retired block"
+    );
+    assert_eq!(scatter.shards[0].cur.as_slice(), &[straddle_key]);
+    assert_eq!(scatter.shards[0].total_len(), block_elems + 1);
+
+    let admission_spec =
+        default_two_pass_admission_spec(1, 4, 0, SecondaryScalarOrder::Desc { nulls_first: false });
+    let admit_set =
+        finalize_pass1_prim_scatter(vec![scatter], 1, admission_spec, 2, &pool, None, |v| v)
+            .await
+            .expect("finalize u64");
+    assert!(admit_set.is_admitted(u64::MAX));
+    assert!(admit_set.is_admitted((block_elems - 2) as u64));
+    assert!(admit_set.is_admitted((block_elems - 3) as u64));
+    assert!(admit_set.is_admitted((block_elems - 4) as u64));
+    assert_eq!(admit_set.admitted_key_count(), 4);
+    drop(admit_set);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Verifies [`Pass1TopKFloor`] empty (`limit == 0`) and `Asc` boundary exactness on `i64::MIN`/`MAX`.
+///
+/// # Panics
+///
+/// Panics if threshold consideration or retained floor contents mismatch.
+fn assert_pass1_topk_floor_asc_boundaries() {
+    let mut empty_floor =
+        Pass1TopKFloor::<i64>::new(0, SecondaryScalarOrder::Asc { nulls_first: false });
+    assert!(!empty_floor.should_consider(i64::MIN));
+    assert!(!empty_floor.should_consider(i64::MAX));
+    empty_floor.insert_preallocated(i64::MIN);
+    assert_eq!(empty_floor.len(), 0);
+
+    let mut asc_i64 =
+        Pass1TopKFloor::<i64>::new(2, SecondaryScalarOrder::Asc { nulls_first: false });
+    assert!(asc_i64.should_consider(i64::MAX));
+    asc_i64.insert_preallocated(i64::MAX);
+    assert!(asc_i64.should_consider(i64::MIN));
+    asc_i64.insert_preallocated(i64::MIN);
+    assert!(!asc_i64.should_consider(i64::MAX));
+    assert!(asc_i64.should_consider(0));
+    asc_i64.insert_preallocated(0);
+    assert!(!asc_i64.should_consider(0));
+    assert!(!asc_i64.should_consider(1));
+    assert!(asc_i64.should_consider(-1));
+    assert_eq!(asc_i64.into_iter().collect::<Vec<_>>(), vec![i64::MIN, 0]);
+}
+
+/// Verifies [`Pass1TopKFloor`] `Desc` boundary exactness on `i64` and `u64` extremes.
+///
+/// # Panics
+///
+/// Panics if threshold consideration or retained floor contents mismatch.
+fn assert_pass1_topk_floor_desc_boundaries() {
+    let mut desc_i64 =
+        Pass1TopKFloor::<i64>::new(2, SecondaryScalarOrder::Desc { nulls_first: false });
+    assert!(desc_i64.should_consider(i64::MIN));
+    desc_i64.insert_preallocated(i64::MIN);
+    desc_i64.insert_preallocated(i64::MAX);
+    assert!(!desc_i64.should_consider(i64::MIN));
+    assert!(desc_i64.should_consider(0));
+    desc_i64.insert_preallocated(0);
+    assert!(!desc_i64.should_consider(-1));
+    assert!(desc_i64.should_consider(1));
+    assert_eq!(desc_i64.into_iter().collect::<Vec<_>>(), vec![i64::MAX, 0]);
+
+    let mut desc_u64 =
+        Pass1TopKFloor::<u64>::new(2, SecondaryScalarOrder::Desc { nulls_first: false });
+    assert!(desc_u64.should_consider(0));
+    desc_u64.insert_preallocated(0);
+    desc_u64.insert_preallocated(u64::MAX);
+    assert!(!desc_u64.should_consider(0));
+    assert!(desc_u64.should_consider(1));
+    desc_u64.insert_preallocated(1);
+    assert_eq!(desc_u64.into_iter().collect::<Vec<_>>(), vec![u64::MAX, 1]);
+}
+
+/// Writes 4 Vortex files (2,048 rows each) with duplicates, singleton floor ties, and NULLs.
+///
+/// # Panics
+///
+/// Panics if batch construction or Vortex file writing fails.
+async fn write_n4_adaptive_blocks_files(
+    fixture: &ParityFixture,
+    tenant: DataTenantId,
+    table_schema: &SchemaRef,
+) -> Vec<(String, usize)> {
+    let mut files = Vec::with_capacity(4);
+    for f_idx in 0..4_usize {
+        let rows = 2_048_usize;
+        let base_ts =
+            1_700_000_000_000_000_i64 + i64::try_from(f_idx).expect("fits") * 1_000_000_000;
+        let mut wids: Vec<Option<i64>> = Vec::with_capacity(rows);
+        let mut urls: Vec<String> = Vec::with_capacity(rows);
+        let mut phrases: Vec<String> = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let global = f_idx * rows + r;
+            if r == 0 {
+                wids.push(None);
+                urls.push("https://example.test/null".to_owned());
+                phrases.push("null_phrase".to_owned());
+            } else if r <= 3 {
+                wids.push(Some(700_000 + i64::try_from(r).expect("fits")));
+                urls.push(format!("https://example.test/dup/{r}"));
+                phrases.push(format!("dup_phrase_{r}"));
+            } else {
+                wids.push(Some(i64::try_from(global).expect("fits") - 1_000));
+                urls.push(format!("https://example.test/u/{}", global % 64));
+                phrases.push(format!("phrase_{}", global % 32));
+            }
+        }
+        let rb = RecordBatch::try_new(
+            Arc::clone(table_schema),
+            vec![
+                Arc::new(
+                    TimestampMicrosecondArray::from(
+                        (0..rows)
+                            .map(|i| base_ts + i64::try_from(i).expect("fits"))
+                            .collect::<Vec<_>>(),
+                    )
+                    .with_timezone("UTC"),
+                ),
+                Arc::new(Int64Array::from(wids)),
+                Arc::new(StringArray::from(urls)),
+                Arc::new(StringArray::from(phrases)),
+            ],
+        )
+        .expect("batch");
+        let file = fixture
+            .write_vortex_batch(
+                tenant,
+                &format!("tenant/n4_adaptive_blocks_f{f_idx}.vortex"),
+                &rb,
+            )
+            .await;
+        files.push(file);
+    }
+    files
+}
+
+/// Verifies end-to-end SQL parity for both Asc and Desc secondary orders with duplicates and NULLs.
+///
+/// # Panics
+///
+/// Panics if fixture creation, fusion, SQL parity, or zero-reservation settlement fails.
+async fn assert_adaptive_blocks_sql_parity() {
+    let fixture = ParityFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let table_schema = tail_split_events_schema();
+    let files = write_n4_adaptive_blocks_files(&fixture, tenant, &table_schema).await;
+
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+    MultiFileTable {
+        schema: table_schema,
+        warehouse: Arc::clone(&fixture.warehouse),
+        tenant,
+        files,
+        max_partitions: Some(4),
+    }
+    .register(&ctx, "events");
+
+    for sql in [
+        "SELECT watch_id, url, phrase, COUNT(*) AS c \
+         FROM events GROUP BY watch_id, url, phrase \
+         ORDER BY c DESC, watch_id ASC LIMIT 12",
+        "SELECT watch_id, url, phrase, COUNT(*) AS c \
+         FROM events GROUP BY watch_id, url, phrase \
+         ORDER BY c DESC, watch_id DESC LIMIT 12",
+    ] {
+        assert_fused_topk_sql_parity(&ctx, sql, "n4_parity").await;
+    }
+}
+
+/// Verifies tight-pool OOM rejects adaptive scatter growth and settles to 0 for `num_partitions`.
+///
+/// # Panics
+///
+/// Panics if OOM is not triggered, returns a non-OOM error, or leaks memory on drop.
+fn assert_adaptive_blocks_oom_for_partitions(num_partitions: usize) {
+    let block_bytes =
+        RegionDepot::pooled_vec_capacity_bytes::<u64>(pass1_scatter_block_elems(num_partitions));
+    let oom_limit = num_partitions * size_of::<Pass1PrimShard>() + 2 * block_bytes + 128;
+    let oom_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(oom_limit));
+    let mut oom_scatter = Pass1PrimScatter::<i64>::try_new(
+        num_partitions,
+        4,
+        SecondaryScalarOrder::Asc { nulls_first: false },
+        &oom_pool,
+    )
+    .expect("oom scatter init");
+    let mut hit_oom = false;
+    for k in 0..5_000_i64 {
+        if let Err(err) = oom_scatter.record_run(k, k.cast_unsigned(), false) {
+            assert!(
+                matches!(err, DataFusionError::ResourcesExhausted(_)),
+                "expected ResourcesExhausted on tight pool (num_partitions={num_partitions}), got {err:?}"
+            );
+            hit_oom = true;
+            break;
+        }
+    }
+    assert!(
+        hit_oom,
+        "tight pool must trigger ResourcesExhausted for num_partitions={num_partitions}"
+    );
+    drop(oom_scatter);
+    assert_eq!(
+        oom_pool.reserved(),
+        0,
+        "OOM scatter pool must settle to 0 on drop for num_partitions={num_partitions}"
+    );
 }
 
 /// Verifies partition-count-adaptive [`RegionDepot`] block sizing and
@@ -668,417 +1064,22 @@ async fn tail_split_saturates_workers_and_pass1_blocks_avoid_geometric_realloc()
 /// zero-reservation settlement assertions fail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pass1_prim_scatter_adaptive_block_sizing_reduces_turnover_and_preserves_parity() {
-    use crate::oracle::fused::admission::{
-        DomainCoverage, ExpressionFallibility, HavingClause, PrimaryOrderKind, ScalarKeyMembership,
-        TwoPassEligibilityInput,
-    };
-    use crate::oracle::fused::spec::AggregateOutputMode;
-
-    const FIXED_4K_ELEMS: usize = 512;
-
-    // 1. Adaptive block sizing and turnover reduction across {64, 256, 1024, 2048}.
     for (num_partitions, expected_elems, runs_per_part) in [
         (64_usize, 4_096_usize, 6_000_usize),
         (256_usize, 2_048_usize, 3_000_usize),
         (1_024_usize, 1_024_usize, 1_500_usize),
         (2_048_usize, 1_024_usize, 1_200_usize),
     ] {
-        assert_eq!(
-            pass1_scatter_block_elems(num_partitions),
-            expected_elems,
-            "num_partitions={num_partitions} must select {expected_elems} u64s/block"
-        );
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
-        let mut scatter = Pass1PrimScatter::<i64>::try_new(
-            num_partitions,
-            16,
-            SecondaryScalarOrder::Asc { nulls_first: false },
-            &pool,
-        )
-        .expect("scatter init");
-        assert_eq!(scatter.block_elems, expected_elems);
-
-        let total_runs = num_partitions * runs_per_part;
-        for idx in 0..total_runs {
-            let k = i64::try_from(idx).expect("fits") - 5_000;
-            let is_dup = idx < 12;
-            scatter
-                .record_run(k, k.cast_unsigned(), is_dup)
-                .expect("record run");
-        }
-
-        let mut actual_blocks = 0usize;
-        let mut fixed_4k_blocks = 0usize;
-        let mut retired_blocks = 0usize;
-        for shard in &scatter.shards {
-            for block in &shard.full {
-                assert_eq!(
-                    block.capacity(),
-                    expected_elems,
-                    "retired block capacity mismatch for num_partitions={num_partitions}"
-                );
-                assert_eq!(
-                    block.len(),
-                    expected_elems,
-                    "retired block must be completely filled for num_partitions={num_partitions}"
-                );
-                retired_blocks += 1;
-            }
-            if !shard.cur.is_empty() {
-                assert_eq!(
-                    shard.cur.capacity(),
-                    expected_elems,
-                    "active tail block capacity mismatch for num_partitions={num_partitions}"
-                );
-            }
-            actual_blocks += shard.full.len() + usize::from(shard.cur.capacity() > 0);
-            fixed_4k_blocks += shard.total_len().div_ceil(FIXED_4K_ELEMS);
-        }
-        assert!(
-            retired_blocks > 0,
-            "realistic scatter workload for num_partitions={num_partitions} must retire blocks"
-        );
-        assert!(
-            actual_blocks < fixed_4k_blocks,
-            "adaptive blocks ({actual_blocks}) must allocate strictly fewer blocks than fixed 4 KiB ({fixed_4k_blocks}) for num_partitions={num_partitions}"
-        );
-
-        let admission_spec = TwoPassAdmissionSpec::try_new(TwoPassEligibilityInput {
-            output_mode: AggregateOutputMode::Single,
-            domain_coverage: DomainCoverage::Complete,
-            total_selected_files: 1,
-            total_selected_partitions: 1,
-            scalar_key_membership: ScalarKeyMembership::InFinalGroupKey,
-            primary_order: PrimaryOrderKind::CountStarDesc,
-            secondary_scalar_order: Some(SecondaryScalarOrder::Asc { nulls_first: false }),
-            having_clause: HavingClause::Absent,
-            expression_fallibility: ExpressionFallibility::Infallible,
-            limit: 16,
-            offset: 0,
-        })
-        .expect("spec");
-        let admit_set = finalize_pass1_prim_scatter(
-            vec![scatter],
-            num_partitions,
-            admission_spec,
-            4,
-            &pool,
-            None,
-            i64::cast_unsigned,
-        )
-        .await
-        .expect("finalize");
-        // Keys -5000..-4988 are duplicated (12 keys) and -5000..-4984 are the top-16 Asc floor.
-        for idx in 0..16_usize {
-            let k = i64::try_from(idx).expect("fits") - 5_000;
-            assert!(
-                admit_set.is_admitted(k.cast_unsigned()),
-                "duplicate/floor key {k} must be admitted for num_partitions={num_partitions}"
-            );
-        }
-        assert_eq!(
-            admit_set.admitted_key_count(),
-            16,
-            "exact 16 admitted keys (12 dup + 4 singleton floor ties) for num_partitions={num_partitions}"
-        );
-        drop(admit_set);
-        assert_eq!(
-            pool.reserved(),
-            0,
-            "pool must settle to 0 for num_partitions={num_partitions}"
-        );
+        assert_adaptive_block_sizing_for_partitions(num_partitions, expected_elems, runs_per_part)
+            .await;
     }
 
-    // 2. Duplicate run straddling the exact `block_elems - 1` boundary fills retired block completely.
-    {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
-        let mut scatter = Pass1PrimScatter::<u64>::try_new(
-            1,
-            4,
-            SecondaryScalarOrder::Desc { nulls_first: false },
-            &pool,
-        )
-        .expect("single-shard scatter");
-        let block_elems = scatter.block_elems;
-        for k in 0..(block_elems - 1) as u64 {
-            scatter.record_run(k, k, false).expect("fill to cap - 1");
-        }
-        let straddle_key = u64::MAX;
-        scatter
-            .record_run(straddle_key, straddle_key, true)
-            .expect("straddling duplicate run");
-        assert_eq!(scatter.shards[0].full.len(), 1);
-        assert_eq!(scatter.shards[0].full[0].len(), block_elems);
-        assert_eq!(
-            scatter.shards[0].full[0][block_elems - 1],
-            straddle_key,
-            "first copy of straddling duplicate must fill last slot of retired block"
-        );
-        assert_eq!(scatter.shards[0].cur.as_slice(), &[straddle_key]);
-        assert_eq!(scatter.shards[0].total_len(), block_elems + 1);
+    assert_straddling_duplicate_fills_retired_block().await;
+    assert_pass1_topk_floor_asc_boundaries();
+    assert_pass1_topk_floor_desc_boundaries();
+    assert_adaptive_blocks_sql_parity().await;
 
-        let admission_spec = TwoPassAdmissionSpec::try_new(TwoPassEligibilityInput {
-            output_mode: AggregateOutputMode::Single,
-            domain_coverage: DomainCoverage::Complete,
-            total_selected_files: 1,
-            total_selected_partitions: 1,
-            scalar_key_membership: ScalarKeyMembership::InFinalGroupKey,
-            primary_order: PrimaryOrderKind::CountStarDesc,
-            secondary_scalar_order: Some(SecondaryScalarOrder::Desc { nulls_first: false }),
-            having_clause: HavingClause::Absent,
-            expression_fallibility: ExpressionFallibility::Infallible,
-            limit: 4,
-            offset: 0,
-        })
-        .expect("spec");
-        let admit_set =
-            finalize_pass1_prim_scatter(vec![scatter], 1, admission_spec, 2, &pool, None, |v| v)
-                .await
-                .expect("finalize u64");
-        assert!(admit_set.is_admitted(u64::MAX));
-        assert!(admit_set.is_admitted((block_elems - 2) as u64));
-        assert!(admit_set.is_admitted((block_elems - 3) as u64));
-        assert!(admit_set.is_admitted((block_elems - 4) as u64));
-        assert_eq!(admit_set.admitted_key_count(), 4);
-        drop(admit_set);
-        assert_eq!(pool.reserved(), 0);
-    }
-
-    // 3. Single-branch Pass1TopKFloor boundary exactness (`MIN`/`MAX`/`limit == 0`).
-    {
-        let mut empty_floor =
-            Pass1TopKFloor::<i64>::new(0, SecondaryScalarOrder::Asc { nulls_first: false });
-        assert!(!empty_floor.should_consider(i64::MIN));
-        assert!(!empty_floor.should_consider(i64::MAX));
-        empty_floor.insert_preallocated(i64::MIN);
-        assert_eq!(empty_floor.len(), 0);
-
-        let mut asc_i64 =
-            Pass1TopKFloor::<i64>::new(2, SecondaryScalarOrder::Asc { nulls_first: false });
-        assert!(asc_i64.should_consider(i64::MAX));
-        asc_i64.insert_preallocated(i64::MAX);
-        assert!(asc_i64.should_consider(i64::MIN));
-        asc_i64.insert_preallocated(i64::MIN);
-        assert!(!asc_i64.should_consider(i64::MAX));
-        assert!(asc_i64.should_consider(0));
-        asc_i64.insert_preallocated(0);
-        assert!(!asc_i64.should_consider(0));
-        assert!(!asc_i64.should_consider(1));
-        assert!(asc_i64.should_consider(-1));
-        assert_eq!(asc_i64.into_iter().collect::<Vec<_>>(), vec![i64::MIN, 0]);
-
-        let mut desc_i64 =
-            Pass1TopKFloor::<i64>::new(2, SecondaryScalarOrder::Desc { nulls_first: false });
-        assert!(desc_i64.should_consider(i64::MIN));
-        desc_i64.insert_preallocated(i64::MIN);
-        desc_i64.insert_preallocated(i64::MAX);
-        assert!(!desc_i64.should_consider(i64::MIN));
-        assert!(desc_i64.should_consider(0));
-        desc_i64.insert_preallocated(0);
-        assert!(!desc_i64.should_consider(-1));
-        assert!(desc_i64.should_consider(1));
-        assert_eq!(desc_i64.into_iter().collect::<Vec<_>>(), vec![i64::MAX, 0]);
-
-        let mut desc_u64 =
-            Pass1TopKFloor::<u64>::new(2, SecondaryScalarOrder::Desc { nulls_first: false });
-        assert!(desc_u64.should_consider(0));
-        desc_u64.insert_preallocated(0);
-        desc_u64.insert_preallocated(u64::MAX);
-        assert!(!desc_u64.should_consider(0));
-        assert!(desc_u64.should_consider(1));
-        desc_u64.insert_preallocated(1);
-        assert_eq!(desc_u64.into_iter().collect::<Vec<_>>(), vec![u64::MAX, 1]);
-    }
-
-    // 4. End-to-end SQL parity with duplicates, singleton floor ties, and NULLs (Asc & Desc).
-    {
-        let fixture = ParityFixture::new();
-        let tenant = DataTenantId::new_v7();
-        let table_schema = Arc::new(Schema::new(vec![
-            Field::new(
-                "ts",
-                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-                false,
-            ),
-            Field::new("watch_id", DataType::Int64, true),
-            Field::new("url", DataType::Utf8, false),
-            Field::new("phrase", DataType::Utf8, false),
-        ]));
-        let mut files = Vec::with_capacity(4);
-        for f_idx in 0..4_usize {
-            let rows = 2_048_usize;
-            let base_ts =
-                1_700_000_000_000_000_i64 + i64::try_from(f_idx).expect("fits") * 1_000_000_000;
-            let mut wids: Vec<Option<i64>> = Vec::with_capacity(rows);
-            let mut urls: Vec<String> = Vec::with_capacity(rows);
-            let mut phrases: Vec<String> = Vec::with_capacity(rows);
-            for r in 0..rows {
-                let global = f_idx * rows + r;
-                if r == 0 {
-                    wids.push(None);
-                    urls.push("https://example.test/null".to_owned());
-                    phrases.push("null_phrase".to_owned());
-                } else if r <= 3 {
-                    wids.push(Some(700_000 + i64::try_from(r).expect("fits")));
-                    urls.push(format!("https://example.test/dup/{r}"));
-                    phrases.push(format!("dup_phrase_{r}"));
-                } else {
-                    wids.push(Some(i64::try_from(global).expect("fits") - 1_000));
-                    urls.push(format!("https://example.test/u/{}", global % 64));
-                    phrases.push(format!("phrase_{}", global % 32));
-                }
-            }
-            let rb = RecordBatch::try_new(
-                Arc::clone(&table_schema),
-                vec![
-                    Arc::new(
-                        TimestampMicrosecondArray::from(
-                            (0..rows)
-                                .map(|i| base_ts + i64::try_from(i).expect("fits"))
-                                .collect::<Vec<_>>(),
-                        )
-                        .with_timezone("UTC"),
-                    ),
-                    Arc::new(Int64Array::from(wids)),
-                    Arc::new(StringArray::from(urls)),
-                    Arc::new(StringArray::from(phrases)),
-                ],
-            )
-            .expect("batch");
-            let rel_path = format!("tenant/n4_adaptive_blocks_f{f_idx}.vortex");
-            let mut writer = BifrostVortexWriter::try_new_with_options(
-                Vec::new(),
-                rb.schema_ref(),
-                &rel_path,
-                VortexWriterOptions {
-                    time_column: Some("ts"),
-                    two_layer_compact: false,
-                    ..VortexWriterOptions::default()
-                },
-            )
-            .expect("writer");
-            writer.write(&rb).expect("write");
-            let (_, _, raw_bytes) = writer.finish(tenant, None).expect("finish");
-            let bytes = Bytes::from(raw_bytes);
-            let len = bytes.len();
-            fixture
-                .warehouse
-                .storage()
-                .objects()
-                .put(&ObjectPath::from(rel_path.as_str()), bytes.into())
-                .await
-                .expect("put");
-            files.push((rel_path, len));
-        }
-
-        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
-        ctx.register_table(
-            "events",
-            Arc::new(MultiFileTable {
-                schema: Arc::clone(&table_schema),
-                warehouse: Arc::clone(&fixture.warehouse),
-                tenant,
-                files,
-                max_partitions: Some(4),
-            }),
-        )
-        .expect("register");
-
-        for sql in [
-            "SELECT watch_id, url, phrase, COUNT(*) AS c \
-             FROM events GROUP BY watch_id, url, phrase \
-             ORDER BY c DESC, watch_id ASC LIMIT 12",
-            "SELECT watch_id, url, phrase, COUNT(*) AS c \
-             FROM events GROUP BY watch_id, url, phrase \
-             ORDER BY c DESC, watch_id DESC LIMIT 12",
-        ] {
-            let baseline = ctx
-                .sql(sql)
-                .await
-                .expect("sql")
-                .create_physical_plan()
-                .await
-                .expect("plan");
-            let fused = fuse_vortex_plans(Arc::clone(&baseline));
-            let display = format!("{}", displayable(fused.as_ref()).indent(true));
-            assert!(
-                display.contains("FusedTwoPassTopKExec"),
-                "query must fuse into FusedTwoPassTopKExec, got:\n{display}"
-            );
-            let e2e_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-            let runtime = Arc::new(
-                datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-                    .with_memory_pool(Arc::clone(&e2e_pool))
-                    .build()
-                    .expect("runtime"),
-            );
-            let task_ctx = Arc::new(TaskContext::new(
-                None,
-                "n4_parity".to_owned(),
-                ctx.copied_config(),
-                HashMap::new(),
-                HashMap::new(),
-                HashMap::new(),
-                HashMap::new(),
-                runtime,
-            ));
-            let expected_batches =
-                datafusion::physical_plan::collect(baseline, Arc::clone(&task_ctx))
-                    .await
-                    .expect("baseline collect");
-            let actual_batches = datafusion::physical_plan::collect(fused, task_ctx)
-                .await
-                .expect("fused collect");
-            let expected_str = format!(
-                "{}",
-                arrow::util::pretty::pretty_format_batches(&expected_batches)
-                    .expect("fmt expected")
-            );
-            let actual_str = format!(
-                "{}",
-                arrow::util::pretty::pretty_format_batches(&actual_batches).expect("fmt actual")
-            );
-            assert_eq!(actual_str, expected_str, "SQL parity mismatch for: {sql}");
-            drop(expected_batches);
-            drop(actual_batches);
-            assert_eq!(e2e_pool.reserved(), 0);
-        }
-    }
-
-    // 5. Tight-pool OOM across adaptive partition regimes settles `pool.reserved() == 0`.
     for num_partitions in [64_usize, 256_usize, 1_024_usize] {
-        let block_bytes = RegionDepot::pooled_vec_capacity_bytes::<u64>(pass1_scatter_block_elems(
-            num_partitions,
-        ));
-        let oom_limit = num_partitions * size_of::<Pass1PrimShard>() + 2 * block_bytes + 128;
-        let oom_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(oom_limit));
-        let mut oom_scatter = Pass1PrimScatter::<i64>::try_new(
-            num_partitions,
-            4,
-            SecondaryScalarOrder::Asc { nulls_first: false },
-            &oom_pool,
-        )
-        .expect("oom scatter init");
-        let mut hit_oom = false;
-        for k in 0..5_000_i64 {
-            if let Err(err) = oom_scatter.record_run(k, k.cast_unsigned(), false) {
-                assert!(
-                    matches!(err, DataFusionError::ResourcesExhausted(_)),
-                    "expected ResourcesExhausted on tight pool (num_partitions={num_partitions}), got {err:?}"
-                );
-                hit_oom = true;
-                break;
-            }
-        }
-        assert!(
-            hit_oom,
-            "tight pool must trigger ResourcesExhausted for num_partitions={num_partitions}"
-        );
-        drop(oom_scatter);
-        assert_eq!(
-            oom_pool.reserved(),
-            0,
-            "OOM scatter pool must settle to 0 on drop for num_partitions={num_partitions}"
-        );
+        assert_adaptive_blocks_oom_for_partitions(num_partitions);
     }
 }

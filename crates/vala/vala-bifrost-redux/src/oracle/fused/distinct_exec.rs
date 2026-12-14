@@ -46,7 +46,8 @@ use vortex::array::arrays::{
 };
 use vortex::array::validity::Validity;
 use vortex::array::{
-    ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _, MaskFuture, VortexSessionExecute as _,
+    ArrayRef as VortexArrayRef, ArrayView, ExecutionCtx, IntoArray as _, MaskFuture,
+    VortexSessionExecute as _,
 };
 use vortex::arrow::ExecuteArrowExt as _;
 use vortex::dtype::{DType, PType};
@@ -83,9 +84,12 @@ use crate::storage::file_cache::{
     RetainedFlatDict, extract_retained_flat_dict, extract_retained_flat_dict_any,
 };
 
+#[cfg(test)]
+use super::distinct::DistinctMetricsSnapshot;
 use super::distinct::{
-    DistinctTopKSpec, DistinctValKind, FUSED_DISTINCT_RIDER_ROWS_METRIC, FusedDistinctAggregator,
-    FusedDistinctSpec, TileColumn, merge_workers_parallel,
+    DistinctExecutionMetrics, DistinctTopKSpec, DistinctValKind, FUSED_DISTINCT_RIDER_ROWS_METRIC,
+    FusedDistinctAggregator, FusedDistinctSpec, MergeParallelConfig, TileColumn,
+    merge_workers_parallel, merge_workers_parallel_with_metrics,
 };
 use super::memory::{
     CancelOnDropGuard, FusedReservation, RetainedBatchStream, abort_and_drain_join_set,
@@ -327,6 +331,8 @@ pub(crate) struct FusedDistinctRidersExec {
     properties: Arc<PlanProperties>,
     /// Per-execution metrics registry.
     metrics: ExecutionPlanMetricsSet,
+    /// Per-execution distinct telemetry counters (all 14 distinct dimensions).
+    exec_metrics: Arc<DistinctExecutionMetrics>,
     /// Optional unexecuted original child subtree retained ONLY when fused on a
     /// distributed Oracle worker so `datafusion-distributed` pre-order stage
     /// metric folding matches the serialized stage plan node count.
@@ -355,6 +361,7 @@ impl FusedDistinctRidersExec {
             top_k: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
+            exec_metrics: Arc::new(DistinctExecutionMetrics::default()),
             metric_topology_child: None,
             #[cfg(any(test, feature = "test-support"))]
             scan_probe: None,
@@ -386,6 +393,7 @@ impl FusedDistinctRidersExec {
             top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            exec_metrics: Arc::new(DistinctExecutionMetrics::default()),
             metric_topology_child: self.metric_topology_child.clone(),
             #[cfg(any(test, feature = "test-support"))]
             scan_probe: self.scan_probe.clone(),
@@ -401,6 +409,13 @@ impl FusedDistinctRidersExec {
     )]
     pub(crate) const fn top_k(&self) -> Option<DistinctTopKSpec> {
         self.top_k
+    }
+
+    /// Returns a point-in-time snapshot of all 14 distinct execution counters.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn distinct_metrics(&self) -> DistinctMetricsSnapshot {
+        self.exec_metrics.snapshot()
     }
 
     /// Returns a reference to the immutable specification of this operator.
@@ -420,6 +435,7 @@ impl FusedDistinctRidersExec {
             top_k: self.top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            exec_metrics: Arc::new(DistinctExecutionMetrics::default()),
             metric_topology_child: self.metric_topology_child.clone(),
             scan_probe: Some(probe),
         })
@@ -470,6 +486,7 @@ impl FusedDistinctRidersExec {
             top_k: self.top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            exec_metrics: Arc::new(DistinctExecutionMetrics::default()),
             metric_topology_child: self.metric_topology_child.clone(),
             #[cfg(any(test, feature = "test-support"))]
             scan_probe: self.scan_probe.clone(),
@@ -553,6 +570,7 @@ impl ExecutionPlan for FusedDistinctRidersExec {
             top_k: self.top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            exec_metrics: Arc::new(DistinctExecutionMetrics::default()),
             metric_topology_child,
             #[cfg(any(test, feature = "test-support"))]
             scan_probe: self.scan_probe.clone(),
@@ -565,6 +583,7 @@ impl ExecutionPlan for FusedDistinctRidersExec {
             top_k: self.top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            exec_metrics: Arc::new(DistinctExecutionMetrics::default()),
             metric_topology_child: self.metric_topology_child.clone(),
             #[cfg(any(test, feature = "test-support"))]
             scan_probe: self.scan_probe.clone(),
@@ -607,6 +626,7 @@ impl ExecutionPlan for FusedDistinctRidersExec {
                 .counter(FULL_STRING_FALLBACK_ROWS_METRIC, partition);
         }
         let substrate = DistinctSubstrateMetrics {
+            input_rows: MetricBuilder::new(&self.metrics).counter("input_rows", partition),
             files_opened: MetricBuilder::new(&self.metrics).counter(FILES_OPENED_METRIC, partition),
             scans_built: MetricBuilder::new(&self.metrics).counter(SCANS_BUILT_METRIC, partition),
             segments_scanned: MetricBuilder::new(&self.metrics)
@@ -628,6 +648,7 @@ impl ExecutionPlan for FusedDistinctRidersExec {
                 .then(|| MetricBuilder::new(&self.metrics).counter(INGEST_NS_METRIC, partition)),
             merge_ns: diag_enabled
                 .then(|| MetricBuilder::new(&self.metrics).counter(MERGE_NS_METRIC, partition)),
+            exec_metrics: Arc::clone(&self.exec_metrics),
         };
 
         #[cfg(any(test, feature = "test-support"))]
@@ -706,6 +727,75 @@ struct SpanPrepareCtx<'a> {
     cancel: Option<&'a CancellationToken>,
 }
 
+impl SpanPrepareCtx<'_> {
+    /// Pre-admits and prepares a primitive span using [`try_prepare_primitive_admitted`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
+    /// [`DataFusionError::External`] if Vortex preparation fails.
+    fn try_prepare_primitive<T: FastLanesChunkUnpack>(
+        &mut self,
+        span: &VortexArrayRef,
+    ) -> DataFusionResult<Option<PreparedPrimitive<T>>> {
+        try_prepare_primitive_admitted::<T>(
+            span,
+            self.ancestor,
+            self.live_base_bytes,
+            self.prepared_aux_total,
+            self.scratch_res,
+            self.ctx,
+        )
+    }
+
+    /// Pre-admits and prepares dictionary codes using [`prepare_dict_codes_admitted`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
+    /// [`DataFusionError::External`] if Vortex preparation fails.
+    fn prepare_dict_codes<T: FastLanesChunkUnpack>(
+        &mut self,
+        codes_span: &VortexArrayRef,
+    ) -> DataFusionResult<Option<PreparedPrimitive<T>>> {
+        prepare_dict_codes_admitted::<T>(
+            codes_span,
+            self.ancestor,
+            self.live_base_bytes,
+            self.prepared_aux_total,
+            self.scratch_res,
+            self.ctx,
+        )
+    }
+
+    /// Resolves a dictionary value table backing under this span's memory budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM,
+    /// [`DataFusionError::Execution`] on cancellation, or
+    /// [`DataFusionError::External`] if Vortex decoding fails.
+    fn resolve_dict_backing(
+        &mut self,
+        values: &VortexArrayRef,
+        target_field: &arrow::datatypes::Field,
+        allow_front_coded: bool,
+    ) -> DataFusionResult<Option<ResolvedDictBacking>> {
+        resolve_dict_values_backing(
+            values,
+            target_field,
+            &mut DictBackingBudget {
+                live_base_bytes: self.live_base_bytes,
+                prepared_aux_total: self.prepared_aux_total,
+                scratch_res: self.scratch_res,
+            },
+            self.ctx,
+            self.cancel,
+            allow_front_coded,
+        )
+    }
+}
+
 /// Pre-admits [`prepared_aux_bytes`] against `scratch_res` via
 /// [`reserve_high_water`] BEFORE [`PreparedPrimitive::try_new`] allocates any
 /// auxiliary buffers.
@@ -716,32 +806,190 @@ struct SpanPrepareCtx<'a> {
 /// preparation buffers exceeds the query memory pool, or
 /// [`DataFusionError::External`] if Vortex slicing or preparation fails.
 #[cfg(test)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal span preparation helper passing field array, slice bounds, ancestor validity, target field, live scratch accounting, reservation, and execution context"
-)]
 fn prepare_column_span(
     field_arr: &VortexArrayRef,
-    base_off: usize,
-    base_len: usize,
-    ancestor: &Validity,
     target_field: &arrow::datatypes::Field,
-    live_base_bytes: usize,
-    prepared_aux_total: &mut usize,
-    scratch_res: &mut FusedReservation,
-    ctx: &mut ExecutionCtx,
+    prep_ctx: &mut SpanPrepareCtx<'_>,
 ) -> DataFusionResult<PreparedDistinctCol> {
-    let mut prep_ctx = SpanPrepareCtx {
-        base_off,
-        base_len,
-        ancestor,
-        live_base_bytes,
-        prepared_aux_total,
-        scratch_res,
-        ctx,
-        cancel: None,
+    prepare_column_span_with_cancel(field_arr, target_field, prep_ctx, false)
+}
+
+/// Extracts `(values, codes_span)` from a direct `Dict` or `Filter(Dict)` leaf
+/// over `leaf_off..leaf_off + leaf_len`, preserving zero-copy dictionary
+/// identity without string expansion.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] if Vortex filtering or slicing fails.
+fn extract_dict_codes_span(
+    unwrapped: &VortexArrayRef,
+    leaf_off: usize,
+    leaf_len: usize,
+) -> DataFusionResult<Option<(VortexArrayRef, VortexArrayRef)>> {
+    let slice_span = |raw: VortexArrayRef| -> DataFusionResult<VortexArrayRef> {
+        if leaf_off == 0 && leaf_len == raw.len() {
+            Ok(raw)
+        } else {
+            raw.slice(leaf_off..leaf_off + leaf_len)
+                .map_err(|e| DataFusionError::External(Box::new(e)))
+        }
     };
-    prepare_column_span_with_cancel(field_arr, target_field, &mut prep_ctx, false)
+    if let Some(dict) = unwrapped.as_opt::<Dict>() {
+        let values = unwrap_shared(dict.values().clone());
+        let codes_raw = unwrap_shared(dict.codes().clone());
+        return Ok(Some((values, slice_span(codes_raw)?)));
+    }
+    if let Some(filtered) = unwrapped.as_opt::<Filter>() {
+        let child = unwrap_shared(filtered.child().clone());
+        if let Some(dict) = child.as_opt::<Dict>() {
+            let values = unwrap_shared(dict.values().clone());
+            let filtered_codes = dict
+                .codes()
+                .filter(filtered.filter_mask().clone())
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            return Ok(Some((values, slice_span(filtered_codes)?)));
+        }
+    }
+    Ok(None)
+}
+
+/// Attempts to prepare a dictionary-encoded leaf column (`Dict` or
+/// `Filter(Dict)`) into a zero-copy [`PreparedDistinctCol`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on OOM, cancellation, or Vortex decoding failure.
+fn prepare_dict_column_span(
+    unwrapped: &VortexArrayRef,
+    leaf_off: usize,
+    leaf_len: usize,
+    target_field: &arrow::datatypes::Field,
+    prep_ctx: &mut SpanPrepareCtx<'_>,
+    allow_front_coded: bool,
+) -> DataFusionResult<Option<PreparedDistinctCol>> {
+    let Some((values, codes_span)) = extract_dict_codes_span(unwrapped, leaf_off, leaf_len)? else {
+        return Ok(None);
+    };
+    let DType::Primitive(ptype @ (PType::U32 | PType::U16 | PType::U8), _) = codes_span.dtype()
+    else {
+        return Ok(None);
+    };
+    let Some(backing) = prep_ctx.resolve_dict_backing(&values, target_field, allow_front_coded)?
+    else {
+        return Ok(None);
+    };
+    match ptype {
+        PType::U32 => {
+            Ok(prep_ctx
+                .prepare_dict_codes::<u32>(&codes_span)?
+                .map(|codes| match backing {
+                    ResolvedDictBacking::Flat(dict) => {
+                        PreparedDistinctCol::DictFlatU32 { dict, codes }
+                    }
+                    ResolvedDictBacking::VarBinView { dict, validity } => {
+                        PreparedDistinctCol::DictVarBinViewU32 {
+                            dict,
+                            validity,
+                            codes,
+                        }
+                    }
+                    ResolvedDictBacking::FrontCoded(dict) => {
+                        PreparedDistinctCol::DictFrontCodedU32 { dict, codes }
+                    }
+                }))
+        }
+        PType::U16 => {
+            Ok(prep_ctx
+                .prepare_dict_codes::<u16>(&codes_span)?
+                .map(|codes| match backing {
+                    ResolvedDictBacking::Flat(dict) => {
+                        PreparedDistinctCol::DictFlatU16 { dict, codes }
+                    }
+                    ResolvedDictBacking::VarBinView { dict, validity } => {
+                        PreparedDistinctCol::DictVarBinViewU16 {
+                            dict,
+                            validity,
+                            codes,
+                        }
+                    }
+                    ResolvedDictBacking::FrontCoded(dict) => {
+                        PreparedDistinctCol::DictFrontCodedU16 { dict, codes }
+                    }
+                }))
+        }
+        PType::U8 => {
+            Ok(prep_ctx
+                .prepare_dict_codes::<u8>(&codes_span)?
+                .map(|codes| match backing {
+                    ResolvedDictBacking::Flat(dict) => {
+                        PreparedDistinctCol::DictFlatU8 { dict, codes }
+                    }
+                    ResolvedDictBacking::VarBinView { dict, validity } => {
+                        PreparedDistinctCol::DictVarBinViewU8 {
+                            dict,
+                            validity,
+                            codes,
+                        }
+                    }
+                    ResolvedDictBacking::FrontCoded(dict) => {
+                        PreparedDistinctCol::DictFrontCodedU8 { dict, codes }
+                    }
+                }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Attempts to prepare an integer/temporal primitive leaf column via
+/// [`PreparedPrimitive`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on OOM or Vortex slicing/preparation failure.
+fn prepare_primitive_column_span(
+    unwrapped: &VortexArrayRef,
+    leaf_off: usize,
+    leaf_len: usize,
+    prep_ctx: &mut SpanPrepareCtx<'_>,
+) -> DataFusionResult<Option<PreparedDistinctCol>> {
+    let prim_unwrapped = unwrap_prim_extension(unwrapped.clone());
+    let prim_span = if leaf_off == 0 && leaf_len == prim_unwrapped.len() {
+        prim_unwrapped
+    } else {
+        prim_unwrapped
+            .slice(leaf_off..leaf_off + leaf_len)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+    };
+    let DType::Primitive(ptype, _) = prim_span.dtype() else {
+        return Ok(None);
+    };
+    match ptype {
+        PType::I8 => Ok(prep_ctx
+            .try_prepare_primitive::<i8>(&prim_span)?
+            .map(PreparedDistinctCol::I8)),
+        PType::I16 => Ok(prep_ctx
+            .try_prepare_primitive::<i16>(&prim_span)?
+            .map(PreparedDistinctCol::I16)),
+        PType::I32 => Ok(prep_ctx
+            .try_prepare_primitive::<i32>(&prim_span)?
+            .map(PreparedDistinctCol::I32)),
+        PType::I64 => Ok(prep_ctx
+            .try_prepare_primitive::<i64>(&prim_span)?
+            .map(PreparedDistinctCol::I64)),
+        PType::U8 => Ok(prep_ctx
+            .try_prepare_primitive::<u8>(&prim_span)?
+            .map(PreparedDistinctCol::U8)),
+        PType::U16 => Ok(prep_ctx
+            .try_prepare_primitive::<u16>(&prim_span)?
+            .map(PreparedDistinctCol::U16)),
+        PType::U32 => Ok(prep_ctx
+            .try_prepare_primitive::<u32>(&prim_span)?
+            .map(PreparedDistinctCol::U32)),
+        PType::U64 => Ok(prep_ctx
+            .try_prepare_primitive::<u64>(&prim_span)?
+            .map(PreparedDistinctCol::U64)),
+        _ => Ok(None),
+    }
 }
 
 /// Cancellation-aware implementation of [`prepare_column_span`].
@@ -757,271 +1005,38 @@ fn prepare_column_span_with_cancel(
     prep_ctx: &mut SpanPrepareCtx<'_>,
     allow_front_coded: bool,
 ) -> DataFusionResult<PreparedDistinctCol> {
-    let base_off = prep_ctx.base_off;
-    let base_len = prep_ctx.base_len;
-    let ancestor = prep_ctx.ancestor;
-    let live_base_bytes = prep_ctx.live_base_bytes;
-    let prepared_aux_total = &mut *prep_ctx.prepared_aux_total;
-    let scratch_res = &mut *prep_ctx.scratch_res;
-    let ctx = &mut *prep_ctx.ctx;
-    let cancel = prep_ctx.cancel;
     let mut peeled = Vec::new();
-    peel_chunked_and_slice(field_arr, base_off, base_len, 0, &mut peeled);
+    peel_chunked_and_slice(
+        field_arr,
+        prep_ctx.base_off,
+        prep_ctx.base_len,
+        0,
+        &mut peeled,
+    );
 
     if peeled.len() == 1 {
         let (leaf, leaf_off, leaf_len, _) = peeled.pop().expect("len checked to be 1");
         let unwrapped = unwrap_shared(leaf);
 
-        // 1. Dictionary-encoded string/binary column (direct `Dict` or
-        //    `Filter(Dict)` where filtering only the compact codes preserves
-        //    zero-copy dictionary identity without string expansion).
-        let dict_with_codes: Option<(VortexArrayRef, VortexArrayRef)> =
-            if let Some(dict) = unwrapped.as_opt::<Dict>() {
-                let values = unwrap_shared(dict.values().clone());
-                let codes_raw = unwrap_shared(dict.codes().clone());
-                let codes_span = if leaf_off == 0 && leaf_len == codes_raw.len() {
-                    codes_raw
-                } else {
-                    codes_raw
-                        .slice(leaf_off..leaf_off + leaf_len)
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?
-                };
-                Some((values, codes_span))
-            } else if let Some(filtered) = unwrapped.as_opt::<Filter>() {
-                let child = unwrap_shared(filtered.child().clone());
-                if let Some(dict) = child.as_opt::<Dict>() {
-                    let values = unwrap_shared(dict.values().clone());
-                    let filtered_codes = dict
-                        .codes()
-                        .filter(filtered.filter_mask().clone())
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    let codes_span = if leaf_off == 0 && leaf_len == filtered_codes.len() {
-                        filtered_codes
-                    } else {
-                        filtered_codes
-                            .slice(leaf_off..leaf_off + leaf_len)
-                            .map_err(|e| DataFusionError::External(Box::new(e)))?
-                    };
-                    Some((values, codes_span))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+        if let Some(dict_col) = prepare_dict_column_span(
+            &unwrapped,
+            leaf_off,
+            leaf_len,
+            target_field,
+            prep_ctx,
+            allow_front_coded,
+        )? {
+            return Ok(dict_col);
+        }
 
-        if let Some((values, codes_span)) = dict_with_codes
-            && let DType::Primitive(ptype @ (PType::U32 | PType::U16 | PType::U8), _) =
-                codes_span.dtype()
-            && let Some(backing) = resolve_dict_values_backing(
-                &values,
-                target_field,
-                &mut DictBackingBudget {
-                    live_base_bytes,
-                    prepared_aux_total,
-                    scratch_res,
-                },
-                ctx,
-                cancel,
-                allow_front_coded,
-            )?
+        if let Some(prim_col) =
+            prepare_primitive_column_span(&unwrapped, leaf_off, leaf_len, prep_ctx)?
         {
-            match ptype {
-                PType::U32 => {
-                    if let Some(codes) = prepare_dict_codes_admitted::<u32>(
-                        &codes_span,
-                        ancestor,
-                        live_base_bytes,
-                        prepared_aux_total,
-                        scratch_res,
-                        ctx,
-                    )? {
-                        return Ok(match backing {
-                            ResolvedDictBacking::Flat(dict) => {
-                                PreparedDistinctCol::DictFlatU32 { dict, codes }
-                            }
-                            ResolvedDictBacking::VarBinView { dict, validity } => {
-                                PreparedDistinctCol::DictVarBinViewU32 {
-                                    dict,
-                                    validity,
-                                    codes,
-                                }
-                            }
-                            ResolvedDictBacking::FrontCoded(dict) => {
-                                PreparedDistinctCol::DictFrontCodedU32 { dict, codes }
-                            }
-                        });
-                    }
-                }
-                PType::U16 => {
-                    if let Some(codes) = prepare_dict_codes_admitted::<u16>(
-                        &codes_span,
-                        ancestor,
-                        live_base_bytes,
-                        prepared_aux_total,
-                        scratch_res,
-                        ctx,
-                    )? {
-                        return Ok(match backing {
-                            ResolvedDictBacking::Flat(dict) => {
-                                PreparedDistinctCol::DictFlatU16 { dict, codes }
-                            }
-                            ResolvedDictBacking::VarBinView { dict, validity } => {
-                                PreparedDistinctCol::DictVarBinViewU16 {
-                                    dict,
-                                    validity,
-                                    codes,
-                                }
-                            }
-                            ResolvedDictBacking::FrontCoded(dict) => {
-                                PreparedDistinctCol::DictFrontCodedU16 { dict, codes }
-                            }
-                        });
-                    }
-                }
-                PType::U8 => {
-                    if let Some(codes) = prepare_dict_codes_admitted::<u8>(
-                        &codes_span,
-                        ancestor,
-                        live_base_bytes,
-                        prepared_aux_total,
-                        scratch_res,
-                        ctx,
-                    )? {
-                        return Ok(match backing {
-                            ResolvedDictBacking::Flat(dict) => {
-                                PreparedDistinctCol::DictFlatU8 { dict, codes }
-                            }
-                            ResolvedDictBacking::VarBinView { dict, validity } => {
-                                PreparedDistinctCol::DictVarBinViewU8 {
-                                    dict,
-                                    validity,
-                                    codes,
-                                }
-                            }
-                            ResolvedDictBacking::FrontCoded(dict) => {
-                                PreparedDistinctCol::DictFrontCodedU8 { dict, codes }
-                            }
-                        });
-                    }
-                }
-                _ => {}
-            }
+            return Ok(prim_col);
         }
 
-        // 2. Integer / temporal primitive column via Journey 2 PreparedPrimitive<T>.
-        let prim_unwrapped = unwrap_prim_extension(unwrapped.clone());
-        let prim_span = if leaf_off == 0 && leaf_len == prim_unwrapped.len() {
-            prim_unwrapped
-        } else {
-            prim_unwrapped
-                .slice(leaf_off..leaf_off + leaf_len)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-        };
-        if let DType::Primitive(ptype, _) = prim_span.dtype() {
-            match ptype {
-                PType::I8 => {
-                    if let Some(p) = try_prepare_primitive_admitted::<i8>(
-                        &prim_span,
-                        ancestor,
-                        live_base_bytes,
-                        prepared_aux_total,
-                        scratch_res,
-                        ctx,
-                    )? {
-                        return Ok(PreparedDistinctCol::I8(p));
-                    }
-                }
-                PType::I16 => {
-                    if let Some(p) = try_prepare_primitive_admitted::<i16>(
-                        &prim_span,
-                        ancestor,
-                        live_base_bytes,
-                        prepared_aux_total,
-                        scratch_res,
-                        ctx,
-                    )? {
-                        return Ok(PreparedDistinctCol::I16(p));
-                    }
-                }
-                PType::I32 => {
-                    if let Some(p) = try_prepare_primitive_admitted::<i32>(
-                        &prim_span,
-                        ancestor,
-                        live_base_bytes,
-                        prepared_aux_total,
-                        scratch_res,
-                        ctx,
-                    )? {
-                        return Ok(PreparedDistinctCol::I32(p));
-                    }
-                }
-                PType::I64 => {
-                    if let Some(p) = try_prepare_primitive_admitted::<i64>(
-                        &prim_span,
-                        ancestor,
-                        live_base_bytes,
-                        prepared_aux_total,
-                        scratch_res,
-                        ctx,
-                    )? {
-                        return Ok(PreparedDistinctCol::I64(p));
-                    }
-                }
-                PType::U8 => {
-                    if let Some(p) = try_prepare_primitive_admitted::<u8>(
-                        &prim_span,
-                        ancestor,
-                        live_base_bytes,
-                        prepared_aux_total,
-                        scratch_res,
-                        ctx,
-                    )? {
-                        return Ok(PreparedDistinctCol::U8(p));
-                    }
-                }
-                PType::U16 => {
-                    if let Some(p) = try_prepare_primitive_admitted::<u16>(
-                        &prim_span,
-                        ancestor,
-                        live_base_bytes,
-                        prepared_aux_total,
-                        scratch_res,
-                        ctx,
-                    )? {
-                        return Ok(PreparedDistinctCol::U16(p));
-                    }
-                }
-                PType::U32 => {
-                    if let Some(p) = try_prepare_primitive_admitted::<u32>(
-                        &prim_span,
-                        ancestor,
-                        live_base_bytes,
-                        prepared_aux_total,
-                        scratch_res,
-                        ctx,
-                    )? {
-                        return Ok(PreparedDistinctCol::U32(p));
-                    }
-                }
-                PType::U64 => {
-                    if let Some(p) = try_prepare_primitive_admitted::<u64>(
-                        &prim_span,
-                        ancestor,
-                        live_base_bytes,
-                        prepared_aux_total,
-                        scratch_res,
-                        ctx,
-                    )? {
-                        return Ok(PreparedDistinctCol::U64(p));
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        // 3. Fallback for unsupported encodings on this single leaf: retain
-        //    the lazy Vortex slice and convert in `<= FL_CHUNK_SIZE` tiles.
+        // Fallback for unsupported encodings on this single leaf: retain the
+        // lazy Vortex slice and convert in `<= FL_CHUNK_SIZE` tiles.
         return Ok(PreparedDistinctCol::ArrowFallback {
             array: unwrapped,
             base_offset: leaf_off,
@@ -1032,7 +1047,7 @@ fn prepare_column_span_with_cancel(
     // Multi-chunk field fallback: retain lazy slice and convert per tile.
     Ok(PreparedDistinctCol::ArrowFallback {
         array: field_arr.clone(),
-        base_offset: base_off,
+        base_offset: prep_ctx.base_off,
         target_field: target_field.clone(),
     })
 }
@@ -1204,6 +1219,180 @@ fn collect_column_full_dict_slices(
     false
 }
 
+/// Reads the raw dictionary value array for one [`FullDictSlice`] from an
+/// already-opened Vortex file segment source, honoring `cancel`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation or
+/// [`DataFusionError::External`] if Vortex layout reading fails.
+async fn read_full_dict_slice_values(
+    slice: &FullDictSlice,
+    col_name: &str,
+    segment_source: Arc<dyn vortex::layout::segments::SegmentSource>,
+    session: &VortexSession,
+    reader_ctx: &LayoutReaderContext,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<VortexArrayRef> {
+    let values_len_u64 = slice.values_layout.row_count();
+    let values_len = usize::try_from(values_len_u64).map_err(|_| {
+        DataFusionError::Internal(format!(
+            "dictionary values length {values_len_u64} exceeds usize::MAX"
+        ))
+    })?;
+    let values_reader = slice
+        .values_layout
+        .new_reader(
+            Arc::from(format!("{col_name}.values")),
+            segment_source,
+            session,
+            reader_ctx,
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let root_expr = vortex_root()
+        .bind(values_reader.dtype())
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let eval_fut = values_reader
+        .projection_evaluation(
+            &(0..values_len_u64),
+            &root_expr,
+            MaskFuture::ready(Mask::new_true(values_len)),
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            () = token.cancelled() => {
+                Err(DataFusionError::Execution("query cancelled".to_owned()))
+            }
+            res = eval_fut => res.map_err(|e| DataFusionError::External(Box::new(e))),
+        },
+        None => eval_fut
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e))),
+    }
+}
+
+/// Decodes front-coded dictionary values when `slice.is_front_coded`, honoring
+/// both `FrontCodedDictSession` and query-memory-admitted local decoding.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, memory-pool exhaustion, or
+/// Vortex front-coded decoding failure.
+async fn decode_full_dict_slice_values(
+    raw_values: VortexArrayRef,
+    is_front_coded: bool,
+    col_field: &Field,
+    scratch_res: &mut FusedReservation,
+    ctx: &mut ExecutionCtx,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<VortexArrayRef> {
+    if !is_front_coded {
+        return Ok(raw_values);
+    }
+    let session = ctx.session().clone();
+    if let Some(dict_session) = session.get_opt::<FrontCodedDictSession>() {
+        let cache = Arc::clone(dict_session.cache());
+        drop(dict_session);
+        let decode_fut = cache.decode_front_coded_async(raw_values, &session);
+        return match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                () = token.cancelled() => {
+                    Err(DataFusionError::Execution("query cancelled".to_owned()))
+                }
+                res = decode_fut => res.map_err(|e| DataFusionError::External(Box::new(e))),
+            },
+            None => decode_fut
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e))),
+        };
+    }
+    let est =
+        estimate_vortex_decoded_array_bytes(&raw_values, col_field.data_type(), raw_values.len())
+            .max(MIN_SCRATCH_RESERVATION_BYTES);
+    reserve_high_water(scratch_res, est)?;
+    decode_front_coded_utf8_default(raw_values, ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))
+}
+
+/// Ingests one decoded full-dictionary value array into `aggregator`,
+/// preferring retained flat handles, then the session `DecodedOnPairCache`, and
+/// finally an admitted uncached `VarBinViewArray` decode.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on OOM, cancellation, or Vortex decoding failure.
+fn ingest_full_dict_slice_values(
+    values_arr: VortexArrayRef,
+    row_count: usize,
+    col_field: &Field,
+    scratch_res: &mut FusedReservation,
+    aggregator: &mut FusedDistinctAggregator,
+    ctx: &mut ExecutionCtx,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<()> {
+    let values_arr = unwrap_shared(values_arr);
+    let values_len = values_arr.len();
+    if let Some(retained) = extract_retained_flat_dict_any(&values_arr) {
+        return aggregator.ingest_global_full_dict(0, &retained, row_count);
+    }
+    let onpair_cache = crate::oracle::vortex_scan::session_decoded_onpair_cache(ctx.session());
+    let prior_scratch = scratch_res.reserved();
+    let est = estimate_vortex_decoded_array_bytes(&values_arr, col_field.data_type(), values_len)
+        .max(MIN_SCRATCH_RESERVATION_BYTES);
+    // Unconditionally pre-admit decoded payload bytes BEFORE decoding
+    // (avoiding any TOCTOU eviction race between a non-pinning peek and
+    // `get_or_decode_varbinview_with_context`), then release the temporary
+    // pre-admission immediately when the cache owns the charge, or retain the
+    // actual uncached charge through ingestion until `cached` is dropped.
+    reserve_high_water(scratch_res, est)?;
+    if let Some(ref cache) = onpair_cache {
+        let cached = cache.get_or_decode_varbinview_with_context(&values_arr, ctx, None, cancel)?;
+        if cached.is_cache_charged() {
+            scratch_res.sync_exact(prior_scratch)?;
+        } else {
+            let actual = cached
+                .retained_flat_dict()
+                .map_or_else(
+                    || usize::try_from(cached.array().nbytes()).unwrap_or(usize::MAX),
+                    |r| r.flat().retained_bytes(),
+                )
+                .max(est);
+            reserve_high_water(scratch_res, actual)?;
+        }
+        if let Some(retained) = cached.retained_flat_dict() {
+            aggregator.ingest_global_full_dict(0, retained, row_count)?;
+        } else {
+            let validity = cached.validity_mask(ctx)?;
+            let (entry_hashes, precomputed_hashes) = cache.entry_hashes_or_init(&cached, &validity);
+            aggregator.ingest_global_full_cached_varbinview(
+                0,
+                &cached,
+                &validity,
+                entry_hashes,
+                precomputed_hashes,
+                row_count,
+            )?;
+        }
+        drop(cached);
+    } else {
+        let vbv = values_arr
+            .execute::<VarBinViewArray>(ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let validity = vbv
+            .validity()
+            .and_then(|v| v.execute_mask(vbv.len(), ctx))
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let cached = Arc::new(crate::storage::CachedDecodedVarBinView::new_uncached(vbv));
+        aggregator
+            .ingest_global_full_cached_varbinview(0, &cached, &validity, None, 0, row_count)?;
+        drop(cached);
+    }
+    scratch_res.sync_exact(prior_scratch)
+}
+
 /// Attempts full-dictionary-domain admission for an unfiltered global single-
 /// column `COUNT(DISTINCT bytes)` file, independent of execution-batch
 /// boundaries (`8K–65K` rows vs `1M`-row dictionary slices).
@@ -1228,14 +1417,9 @@ fn collect_column_full_dict_slices(
 ///
 /// Returns a [`DataFusionError`] on cancellation, Vortex I/O or decoding
 /// failure, or query memory-pool exhaustion.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "file-level full-dict admission binds file, field, session, object store, scratch reservation, aggregator, execution ctx, and cancel token"
-)]
 async fn try_ingest_file_full_dict_domain(
     file: &PartitionedFile,
     col_field: &Field,
-    session: &VortexSession,
     object_store: &Arc<dyn ObjectStore>,
     scratch_res: &mut FusedReservation,
     aggregator: &mut FusedDistinctAggregator,
@@ -1249,8 +1433,9 @@ async fn try_ingest_file_full_dict_domain(
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
     }
 
+    let session = ctx.session().clone();
     let open_fut =
-        crate::oracle::vortex_scan::open_session_vortex_file(session, object_store, file);
+        crate::oracle::vortex_scan::open_session_vortex_file(&session, object_store, file);
     let opened = match cancel {
         Some(token) => tokio::select! {
             biased;
@@ -1282,159 +1467,43 @@ async fn try_ingest_file_full_dict_domain(
         return Ok(FullDictFileAdmission::ProvenWholeFileScan);
     }
     let slice_count = slices.len();
-
     let reader_ctx = LayoutReaderContext::default();
-    let onpair_cache = crate::oracle::vortex_scan::session_decoded_onpair_cache(session);
 
     for slice in slices {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
-        let values_len_u64 = slice.values_layout.row_count();
-        if values_len_u64 == 0 {
+        if slice.values_layout.row_count() == 0 {
             aggregator.record_empty_global_rows(slice.row_count);
             continue;
         }
-        let values_len = usize::try_from(values_len_u64).map_err(|_| {
-            DataFusionError::Internal(format!(
-                "dictionary values length {values_len_u64} exceeds usize::MAX"
-            ))
-        })?;
-        let values_reader = slice
-            .values_layout
-            .new_reader(
-                Arc::from(format!("{}.values", col_field.name())),
-                opened.segment_source(),
-                session,
-                &reader_ctx,
-            )
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let root_expr = vortex_root()
-            .bind(values_reader.dtype())
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let eval_fut = values_reader
-            .projection_evaluation(
-                &(0..values_len_u64),
-                &root_expr,
-                MaskFuture::ready(Mask::new_true(values_len)),
-            )
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let raw_values = match cancel {
-            Some(token) => tokio::select! {
-                biased;
-                () = token.cancelled() => {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                res = eval_fut => res.map_err(|e| DataFusionError::External(Box::new(e)))?,
-            },
-            None => eval_fut
-                .await
-                .map_err(|e| DataFusionError::External(Box::new(e)))?,
-        };
-
-        let values_arr = if slice.is_front_coded {
-            if let Some(dict_session) = session.get_opt::<FrontCodedDictSession>() {
-                let cache = Arc::clone(dict_session.cache());
-                drop(dict_session);
-                let decode_fut = cache.decode_front_coded_async(raw_values, session);
-                match cancel {
-                    Some(token) => tokio::select! {
-                        biased;
-                        () = token.cancelled() => {
-                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                        }
-                        res = decode_fut => res.map_err(|e| DataFusionError::External(Box::new(e)))?,
-                    },
-                    None => decode_fut
-                        .await
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?,
-                }
-            } else {
-                let est = estimate_vortex_decoded_array_bytes(
-                    &raw_values,
-                    col_field.data_type(),
-                    values_len,
-                )
-                .max(MIN_SCRATCH_RESERVATION_BYTES);
-                reserve_high_water(scratch_res, est)?;
-                decode_front_coded_utf8_default(raw_values, ctx)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?
-            }
-        } else {
-            raw_values
-        };
-
-        let values_arr = unwrap_shared(values_arr);
-        if let Some(retained) = extract_retained_flat_dict_any(&values_arr) {
-            aggregator.ingest_global_full_dict(0, &retained, slice.row_count)?;
-        } else if let Some(ref cache) = onpair_cache {
-            let prior_scratch = scratch_res.reserved();
-            let est =
-                estimate_vortex_decoded_array_bytes(&values_arr, col_field.data_type(), values_len)
-                    .max(MIN_SCRATCH_RESERVATION_BYTES);
-            // Unconditionally pre-admit decoded payload bytes BEFORE decoding
-            // (avoiding any TOCTOU eviction race between a non-pinning peek
-            // and `get_or_decode_varbinview_with_context`), then release the
-            // temporary pre-admission immediately when the cache owns the
-            // charge, or retain the actual uncached charge through ingestion
-            // until `cached` is dropped.
-            reserve_high_water(scratch_res, est)?;
-            let cached =
-                cache.get_or_decode_varbinview_with_context(&values_arr, ctx, None, cancel)?;
-            if cached.is_cache_charged() {
-                scratch_res.sync_exact(prior_scratch)?;
-            } else {
-                let actual = cached
-                    .retained_flat_dict()
-                    .map_or_else(
-                        || usize::try_from(cached.array().nbytes()).unwrap_or(usize::MAX),
-                        |r| r.flat().retained_bytes(),
-                    )
-                    .max(est);
-                reserve_high_water(scratch_res, actual)?;
-            }
-            if let Some(retained) = cached.retained_flat_dict() {
-                aggregator.ingest_global_full_dict(0, retained, slice.row_count)?;
-            } else {
-                let validity = cached.validity_mask(ctx)?;
-                let (entry_hashes, precomputed_hashes) =
-                    cache.entry_hashes_or_init(&cached, &validity);
-                aggregator.ingest_global_full_cached_varbinview(
-                    0,
-                    &cached,
-                    &validity,
-                    entry_hashes,
-                    precomputed_hashes,
-                    slice.row_count,
-                )?;
-            }
-            drop(cached);
-            scratch_res.sync_exact(prior_scratch)?;
-        } else {
-            let prior_scratch = scratch_res.reserved();
-            let est =
-                estimate_vortex_decoded_array_bytes(&values_arr, col_field.data_type(), values_len)
-                    .max(MIN_SCRATCH_RESERVATION_BYTES);
-            reserve_high_water(scratch_res, est)?;
-            let vbv = values_arr
-                .execute::<VarBinViewArray>(ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let validity = vbv
-                .validity()
-                .and_then(|v| v.execute_mask(vbv.len(), ctx))
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let cached = Arc::new(crate::storage::CachedDecodedVarBinView::new_uncached(vbv));
-            aggregator.ingest_global_full_cached_varbinview(
-                0,
-                &cached,
-                &validity,
-                None,
-                0,
-                slice.row_count,
-            )?;
-            drop(cached);
-            scratch_res.sync_exact(prior_scratch)?;
-        }
+        let raw_values = read_full_dict_slice_values(
+            &slice,
+            col_field.name(),
+            opened.segment_source(),
+            &session,
+            &reader_ctx,
+            cancel,
+        )
+        .await?;
+        let values_arr = decode_full_dict_slice_values(
+            raw_values,
+            slice.is_front_coded,
+            col_field,
+            scratch_res,
+            ctx,
+            cancel,
+        )
+        .await?;
+        ingest_full_dict_slice_values(
+            values_arr,
+            slice.row_count,
+            col_field,
+            scratch_res,
+            aggregator,
+            ctx,
+            cancel,
+        )?;
     }
 
     Ok(FullDictFileAdmission::Admitted {
@@ -1555,457 +1624,612 @@ fn try_extract_full_referenced_dict_leaves(
     }))
 }
 
-/// Consumes one [`VortexScanBatch`] into `aggregator` using Journey 2
-/// [`PreparedPrimitive`] tiles (`<= 1,024` rows) and Journey 3
-/// [`extract_retained_flat_dict`] dictionary owners, falling back per-column
-/// to Arrow only for unsupported encodings.
+/// Governs when a scan batch may take the unfiltered global single-column
+/// full-dictionary value-set fast path without decoding per-row codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullDictFastPathMode {
+    /// Fast path disabled (filtered query or predicate attached).
+    Disabled,
+    /// Unfiltered scan over a partial span: every leaf must carry
+    /// `has_all_values_referenced() == true` and cover its full code array.
+    StrictSpanOnly,
+    /// Unfiltered scan over a whole file: sliced batches may admit dictionary
+    /// leaves carrying `has_all_values_referenced() == true`.
+    WholeUnfilteredFile,
+    /// Whole unfiltered file whose footer already proved every column leaf is
+    /// a fully-referenced `DictLayout`.
+    ProvenWholeFileFooter,
+}
+
+impl FullDictFastPathMode {
+    /// Derives the admissible full-dictionary fast-path mode for one scan
+    /// stream from filter status, whole-file coverage, and footer proof.
+    #[must_use]
+    const fn for_scan(unfiltered: bool, whole_file: bool, proven_whole_file_footer: bool) -> Self {
+        if !unfiltered {
+            Self::Disabled
+        } else if proven_whole_file_footer {
+            Self::ProvenWholeFileFooter
+        } else if whole_file {
+            Self::WholeUnfilteredFile
+        } else {
+            Self::StrictSpanOnly
+        }
+    }
+}
+
+/// Borrowed per-worker scratch, reservation, aggregator, and execution context
+/// driving [`VortexScanBatch`] tile ingestion.
+struct DistinctBatchDriver<'a> {
+    /// Per-column reusable tile decode scratch buffers.
+    col_scratches: &'a mut [ColTileScratch],
+    /// Reusable per-tile lane vector.
+    tile_cols: &'a mut TileColsScratch,
+    /// Query-governed worker scratch reservation.
+    scratch_res: &'a mut FusedReservation,
+    /// Worker distinct aggregator receiving ingested tiles/domains.
+    aggregator: &'a mut FusedDistinctAggregator,
+    /// Vortex execution context for array decoding.
+    ctx: &'a mut ExecutionCtx,
+    /// Optional cooperative cancellation token.
+    cancel: Option<&'a CancellationToken>,
+}
+
+/// Computes sorted, deduplicated sub-spans `(span_off, span_len, local_start)`
+/// across `base_off..base_off + base_len` aligned to multi-chunk `Dict` /
+/// `Filter(Dict)` boundaries so every sub-span stays on the zero-copy
+/// dictionary path instead of materializing `ArrowFallback` string views.
+fn collect_dict_sub_spans(
+    struct_arr: &VortexStructArray,
+    needed_cols: &[usize],
+    base_off: usize,
+    base_len: usize,
+) -> Vec<(usize, usize, usize)> {
+    let mut boundaries: Vec<usize> = Vec::new();
+    for &col_idx in needed_cols {
+        let mut col_peeled = Vec::new();
+        peel_chunked_and_slice(
+            struct_arr.unmasked_field(col_idx),
+            base_off,
+            base_len,
+            0,
+            &mut col_peeled,
+        );
+        if col_peeled.len() > 1
+            && col_peeled.iter().any(|(leaf, _, _, _)| {
+                let u = unwrap_shared(leaf.clone());
+                u.as_opt::<Dict>().is_some()
+                    || u.as_opt::<Filter>().is_some_and(|f| {
+                        unwrap_shared(f.child().clone()).as_opt::<Dict>().is_some()
+                    })
+            })
+        {
+            if boundaries.is_empty() {
+                boundaries.push(0);
+                boundaries.push(base_len);
+            }
+            for (_, _, slen, local_start) in col_peeled {
+                if slen > 0 {
+                    boundaries.push(local_start);
+                    boundaries.push(local_start.saturating_add(slen).min(base_len));
+                }
+            }
+        }
+    }
+    if boundaries.is_empty() {
+        return vec![(base_off, base_len, 0)];
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    boundaries
+        .windows(2)
+        .filter_map(|w| {
+            let len = w[1].saturating_sub(w[0]);
+            (len > 0).then_some((base_off + w[0], len, w[0]))
+        })
+        .collect()
+}
+
+/// Decodes one prepared column into `lanes[*col_idx]` for
+/// `tile_start..tile_start + tile_len`, honoring the test-only hot-loop
+/// allocation guard scope.
 ///
-/// Always conjoins ancestor `StructArray` validity onto every column and
-/// checks `cancel` between spans and tiles.
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if tile decoding fails.
+fn decode_prepared_col_into_lane<'a>(
+    col_idx: usize,
+    prep: &'a PreparedDistinctCol,
+    scratch: &'a mut ColTileScratch,
+    tile_range: (usize, usize, usize),
+    ancestor_mask: Option<&'a Mask>,
+    lanes: &mut [Option<TileColumn<'a>>],
+) -> DataFusionResult<()> {
+    let (tile_start, tile_len, chunk_start) = tile_range;
+    #[cfg(any(test, feature = "test-support"))]
+    if matches!(prep, PreparedDistinctCol::ArrowFallback { .. }) {
+        let tc = prep.decode_tile(tile_start, tile_len, chunk_start, scratch, ancestor_mask)?;
+        lanes[col_idx] = Some(tc);
+        return Ok(());
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    return super::worker_span::run_in_worker_hot_loop_scope(|| -> DataFusionResult<()> {
+        let tc = prep.decode_tile(tile_start, tile_len, chunk_start, scratch, ancestor_mask)?;
+        lanes[col_idx] = Some(tc);
+        Ok(())
+    });
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        let tc = prep.decode_tile(tile_start, tile_len, chunk_start, scratch, ancestor_mask)?;
+        lanes[col_idx] = Some(tc);
+        Ok(())
+    }
+}
+
+impl DistinctBatchDriver<'_> {
+    /// Consumes one [`VortexScanBatch`] into `self.aggregator` using
+    /// [`PreparedPrimitive`] tiles (`<= 1,024` rows) and dictionary owners,
+    /// falling back per-column to Arrow only for unsupported encodings.
+    ///
+    /// Always conjoins ancestor `StructArray` validity onto every column and
+    /// checks `self.cancel` between spans and tiles.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] on cancellation, Vortex decoding failure,
+    /// Arrow fallback failure, or memory pool exhaustion.
+    fn consume_batch(
+        &mut self,
+        batch: VortexScanBatch,
+        raw_schema: &SchemaRef,
+        needed_cols: &[usize],
+        mode: FullDictFastPathMode,
+    ) -> DataFusionResult<()> {
+        if self.cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        match batch {
+            VortexScanBatch::Arrow(rb) => {
+                if rb.num_rows() > 0 {
+                    self.aggregator.ingest_batch_with_cancel(&rb, self.cancel)?;
+                }
+                Ok(())
+            }
+            VortexScanBatch::Vortex(chunk) => {
+                if chunk.is_empty() {
+                    return Ok(());
+                }
+                let initial_scratch_floor = estimate_tile_scratch_bytes(needed_cols, raw_schema);
+                let mut outer_spans = Vec::new();
+                peel_chunked_and_slice(&chunk, 0, chunk.len(), 0, &mut outer_spans);
+
+                for (leaf, base_off, base_len, _) in outer_spans {
+                    if base_len == 0 {
+                        continue;
+                    }
+                    if self.cancel.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                    }
+                    self.consume_outer_span(
+                        leaf,
+                        (base_off, base_len),
+                        raw_schema,
+                        needed_cols,
+                        initial_scratch_floor,
+                        mode,
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Consumes one peeled outer `StructArray` span, taking the unfiltered
+    /// global full-dictionary fast path when admissible and otherwise driving
+    /// aligned sub-span tile ingestion.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] on cancellation, decoding failure, or OOM.
+    fn consume_outer_span(
+        &mut self,
+        leaf: VortexArrayRef,
+        span: (usize, usize),
+        raw_schema: &SchemaRef,
+        needed_cols: &[usize],
+        initial_scratch_floor: usize,
+        mode: FullDictFastPathMode,
+    ) -> DataFusionResult<()> {
+        let (base_off, base_len) = span;
+        let struct_arr = leaf
+            .execute::<VortexStructArray>(self.ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let struct_validity = struct_arr
+            .as_ref()
+            .validity()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let base_ancestor = if base_off == 0 && base_len == struct_arr.len() {
+            struct_validity
+        } else {
+            slice_validity(&struct_validity, base_off, base_len)?
+        };
+
+        if mode != FullDictFastPathMode::Disabled
+            && matches!(base_ancestor, Validity::NonNullable | Validity::AllValid)
+            && self.try_ingest_span_full_dict(&struct_arr, span, raw_schema, mode)?
+        {
+            return Ok(());
+        }
+
+        let sub_spans = collect_dict_sub_spans(&struct_arr, needed_cols, base_off, base_len);
+        for (span_off, span_len, local_start) in sub_spans {
+            let span_ancestor = if local_start == 0 && span_len == base_len {
+                base_ancestor.clone()
+            } else {
+                slice_validity(&base_ancestor, local_start, span_len)?
+            };
+            self.consume_sub_span(
+                &struct_arr,
+                (span_off, span_len),
+                &span_ancestor,
+                raw_schema,
+                needed_cols,
+                initial_scratch_floor,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Ingests already-resolved full-dictionary backings into `self.aggregator`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] on unsupported front-coded backings or OOM.
+    fn ingest_resolved_full_dict_leaves(
+        &mut self,
+        resolved_leaves: Vec<(ResolvedDictBacking, usize)>,
+    ) -> DataFusionResult<()> {
+        let onpair_cache =
+            crate::oracle::vortex_scan::session_decoded_onpair_cache(self.ctx.session());
+        for (backing, leaf_len) in resolved_leaves {
+            match backing {
+                ResolvedDictBacking::Flat(retained) => {
+                    self.aggregator
+                        .ingest_global_full_dict(0, &retained, leaf_len)?;
+                }
+                ResolvedDictBacking::VarBinView { dict, validity } => {
+                    let (entry_hashes, precomputed_hashes) =
+                        onpair_cache.as_ref().map_or((None, 0), |cache| {
+                            cache.entry_hashes_or_init(&dict, &validity)
+                        });
+                    self.aggregator.ingest_global_full_cached_varbinview(
+                        0,
+                        &dict,
+                        &validity,
+                        entry_hashes,
+                        precomputed_hashes,
+                        leaf_len,
+                    )?;
+                }
+                ResolvedDictBacking::FrontCoded(_) => {
+                    return Err(DataFusionError::Internal(
+                        "front-coded dictionary not supported in whole-dict global path".to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Attempts the unfiltered global single-column `COUNT(DISTINCT bytes)`
+    /// full-dictionary fast path on `struct_arr`, returning `Ok(true)` when
+    /// ingested without visiting per-row codes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] on OOM, cancellation, or decoding failure.
+    fn try_ingest_span_full_dict(
+        &mut self,
+        struct_arr: &VortexStructArray,
+        span: (usize, usize),
+        raw_schema: &SchemaRef,
+        mode: FullDictFastPathMode,
+    ) -> DataFusionResult<bool> {
+        let Some(d_col_idx) = self.aggregator.is_global_single_bytes_distinct() else {
+            return Ok(false);
+        };
+        let (base_off, base_len) = span;
+        let prior_scratch = self.scratch_res.reserved();
+        let whole_unfiltered_file = matches!(
+            mode,
+            FullDictFastPathMode::WholeUnfilteredFile | FullDictFastPathMode::ProvenWholeFileFooter
+        );
+        let proven_whole_file = mode == FullDictFastPathMode::ProvenWholeFileFooter;
+        let Some(ExtractedFullDictLeaves {
+            leaves: dict_leaves,
+            staging_bytes,
+        }) = try_extract_full_referenced_dict_leaves(
+            struct_arr.unmasked_field(d_col_idx),
+            base_off,
+            base_len,
+            whole_unfiltered_file,
+            proven_whole_file,
+            prior_scratch,
+            self.scratch_res,
+        )?
+        else {
+            return Ok(false);
+        };
+
+        let mut prepared_aux_total = staging_bytes;
+        let col_field = raw_schema.field(d_col_idx);
+        let mut resolved_leaves = Vec::with_capacity(dict_leaves.len());
+        let mut all_resolved = true;
+        for (values_arr, leaf_len) in dict_leaves {
+            if let Some(retained) = extract_retained_flat_dict_any(&values_arr) {
+                resolved_leaves.push((ResolvedDictBacking::Flat(retained), leaf_len));
+            } else if let Some(backing) = resolve_dict_values_backing(
+                &values_arr,
+                col_field,
+                &mut DictBackingBudget {
+                    live_base_bytes: prior_scratch,
+                    prepared_aux_total: &mut prepared_aux_total,
+                    scratch_res: self.scratch_res,
+                },
+                self.ctx,
+                self.cancel,
+                false,
+            )? {
+                resolved_leaves.push((backing, leaf_len));
+            } else {
+                all_resolved = false;
+                break;
+            }
+        }
+        if !all_resolved {
+            drop(resolved_leaves);
+            self.scratch_res.sync_exact(prior_scratch)?;
+            return Ok(false);
+        }
+
+        self.ingest_resolved_full_dict_leaves(resolved_leaves)?;
+        self.scratch_res.sync_exact(prior_scratch)?;
+        Ok(true)
+    }
+
+    /// Pre-admits and materializes the ancestor validity mask when at least one
+    /// column in the sub-span uses `ArrowFallback`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] on OOM or Vortex validity mask execution failure.
+    fn materialize_fallback_ancestor_mask(
+        &mut self,
+        span_ancestor: &Validity,
+        span_len: usize,
+        any_arrow_fallback: bool,
+        base_plus_aux: usize,
+    ) -> DataFusionResult<(Option<Mask>, usize)> {
+        if !any_arrow_fallback {
+            return Ok((None, 0));
+        }
+        let mask_bytes = if matches!(span_ancestor, Validity::Array(_)) {
+            span_len.div_ceil(8)
+        } else {
+            0
+        };
+        if mask_bytes > 0 {
+            reserve_high_water(
+                self.scratch_res,
+                base_plus_aux
+                    .saturating_add(mask_bytes)
+                    .max(MIN_SCRATCH_RESERVATION_BYTES),
+            )?;
+        }
+        let mask = match span_ancestor {
+            Validity::NonNullable | Validity::AllValid => None,
+            Validity::AllInvalid => Some(Mask::new_false(span_len)),
+            Validity::Array(_) => Some(
+                span_ancestor
+                    .execute_mask(span_len, self.ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            ),
+        };
+        Ok((mask, mask_bytes))
+    }
+
+    /// Prepares all `needed_cols` over one aligned sub-span and streams tiles
+    /// into `self.aggregator` in `<= FALLBACK_CHUNK_ROWS` / `<= FL_CHUNK_SIZE`
+    /// increments.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] on cancellation, OOM, or decoding failure.
+    fn consume_sub_span(
+        &mut self,
+        struct_arr: &VortexStructArray,
+        span: (usize, usize),
+        span_ancestor: &Validity,
+        raw_schema: &SchemaRef,
+        needed_cols: &[usize],
+        initial_scratch_floor: usize,
+    ) -> DataFusionResult<()> {
+        let (span_off, span_len) = span;
+        let base_scratch = self
+            .col_scratches
+            .iter()
+            .map(ColTileScratch::allocated_bytes)
+            .sum::<usize>()
+            .max(initial_scratch_floor);
+        let mut prepared_aux_total = 0usize;
+        let mut prepared_cols = Vec::with_capacity(needed_cols.len());
+        let mut any_arrow_fallback = false;
+        for &col_idx in needed_cols {
+            let allow_front_coded =
+                allow_composite_front_coded_col(self.aggregator.spec(), col_idx);
+            let mut prep_ctx = SpanPrepareCtx {
+                base_off: span_off,
+                base_len: span_len,
+                ancestor: span_ancestor,
+                live_base_bytes: base_scratch,
+                prepared_aux_total: &mut prepared_aux_total,
+                scratch_res: self.scratch_res,
+                ctx: self.ctx,
+                cancel: self.cancel,
+            };
+            let prep = prepare_column_span_with_cancel(
+                struct_arr.unmasked_field(col_idx),
+                raw_schema.field(col_idx),
+                &mut prep_ctx,
+                allow_front_coded,
+            )?;
+            if matches!(prep, PreparedDistinctCol::ArrowFallback { .. }) {
+                any_arrow_fallback = true;
+            }
+            prepared_cols.push((col_idx, prep));
+        }
+
+        let (ancestor_mask, ancestor_mask_bytes) = self.materialize_fallback_ancestor_mask(
+            span_ancestor,
+            span_len,
+            any_arrow_fallback,
+            base_scratch.saturating_add(prepared_aux_total),
+        )?;
+
+        let chunk_budget = (
+            initial_scratch_floor,
+            prepared_aux_total,
+            ancestor_mask_bytes,
+            raw_schema.fields().len(),
+        );
+        let mut chunk_start = 0usize;
+        while chunk_start < span_len {
+            if self.cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            let chunk_len = if any_arrow_fallback {
+                (span_len - chunk_start).min(FALLBACK_CHUNK_ROWS)
+            } else {
+                span_len - chunk_start
+            };
+            self.consume_prepared_chunk(
+                &prepared_cols,
+                (chunk_start, chunk_len),
+                ancestor_mask.as_ref(),
+                any_arrow_fallback,
+                chunk_budget,
+            )?;
+            chunk_start += chunk_len;
+        }
+        Ok(())
+    }
+
+    /// Materializes any Arrow-fallback columns for `chunk_start..chunk_start +
+    /// chunk_len` and decodes/ingests `<= FL_CHUNK_SIZE` tiles.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] on cancellation, OOM, or tile decode error.
+    fn consume_prepared_chunk(
+        &mut self,
+        prepared_cols: &[(usize, PreparedDistinctCol)],
+        chunk: (usize, usize),
+        ancestor_mask: Option<&Mask>,
+        any_arrow_fallback: bool,
+        budget: (usize, usize, usize, usize),
+    ) -> DataFusionResult<()> {
+        let (chunk_start, chunk_len) = chunk;
+        let (initial_scratch_floor, prepared_aux_total, ancestor_mask_bytes, num_raw_cols) = budget;
+        let chunk_end = chunk_start + chunk_len;
+        if any_arrow_fallback {
+            let pre_chunk_scratch = self
+                .col_scratches
+                .iter()
+                .map(ColTileScratch::allocated_bytes)
+                .sum::<usize>()
+                .max(initial_scratch_floor);
+            let est_fallback_bytes: usize = prepared_cols
+                .iter()
+                .map(|(_, prep)| prep.estimate_fallback_tile_bytes(chunk_len))
+                .sum();
+            let pre_admit_bytes = pre_chunk_scratch
+                .saturating_add(prepared_aux_total)
+                .saturating_add(est_fallback_bytes)
+                .saturating_add(ancestor_mask_bytes)
+                .max(MIN_SCRATCH_RESERVATION_BYTES);
+            reserve_high_water(self.scratch_res, pre_admit_bytes)?;
+            for ((_, prep), scratch) in prepared_cols.iter().zip(self.col_scratches.iter_mut()) {
+                prep.materialize_fallback_chunk(chunk_start, chunk_len, scratch, self.ctx)?;
+            }
+            let post_chunk_scratch = self
+                .col_scratches
+                .iter()
+                .map(ColTileScratch::allocated_bytes)
+                .sum::<usize>()
+                .saturating_add(prepared_aux_total)
+                .saturating_add(ancestor_mask_bytes)
+                .max(MIN_SCRATCH_RESERVATION_BYTES);
+            reserve_high_water(self.scratch_res, post_chunk_scratch)?;
+        }
+
+        for ((_, prep), scratch) in prepared_cols.iter().zip(self.col_scratches.iter_mut()) {
+            prep.ensure_scratch(scratch);
+        }
+
+        let mut tile_start = chunk_start;
+        while tile_start < chunk_end {
+            if self.cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            let tile_len = (chunk_end - tile_start).min(FL_CHUNK_SIZE);
+            self.tile_cols
+                .with_lanes(num_raw_cols, |lanes| -> DataFusionResult<()> {
+                    for ((col_idx, prep), scratch) in
+                        prepared_cols.iter().zip(self.col_scratches.iter_mut())
+                    {
+                        decode_prepared_col_into_lane(
+                            *col_idx,
+                            prep,
+                            scratch,
+                            (tile_start, tile_len, chunk_start),
+                            ancestor_mask,
+                            lanes,
+                        )?;
+                    }
+                    self.aggregator.ingest_tile(tile_len, lanes)
+                })?;
+            tile_start += tile_len;
+        }
+
+        if any_arrow_fallback {
+            for s in self.col_scratches.iter_mut() {
+                s.fallback_arrow = None;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Consumes one [`VortexScanBatch`] into `driver.aggregator` under
+/// [`FullDictFastPathMode::StrictSpanOnly`] (test entry point).
 ///
 /// # Errors
 ///
 /// Returns a [`DataFusionError`] on cancellation, Vortex decoding failure,
 /// Arrow fallback failure, or memory pool exhaustion.
 #[cfg(test)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal scan driver passing borrowed scratch, reservation, aggregator, and Vortex execution context"
-)]
 fn consume_distinct_scan_batch(
+    driver: &mut DistinctBatchDriver<'_>,
     batch: VortexScanBatch,
     raw_schema: &SchemaRef,
     needed_cols: &[usize],
-    col_scratches: &mut [ColTileScratch],
-    tile_cols: &mut TileColsScratch,
-    scratch_res: &mut FusedReservation,
-    aggregator: &mut FusedDistinctAggregator,
-    ctx: &mut ExecutionCtx,
-    cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<()> {
-    consume_distinct_scan_batch_inner(
+    driver.consume_batch(
         batch,
         raw_schema,
         needed_cols,
-        col_scratches,
-        tile_cols,
-        scratch_res,
-        aggregator,
-        ctx,
-        cancel,
-        true,
-        false,
-        false,
+        FullDictFastPathMode::StrictSpanOnly,
     )
-}
-
-/// Internal scan-batch consumer supporting the unfiltered full-dictionary
-/// value-set fast path when `allow_full_dict_fast_path` is `true` and the
-/// underlying Vortex `Dict` guarantees all values are referenced without nulls.
-///
-/// When `whole_unfiltered_file` is `true`, sliced batches emitted from a whole
-/// unfiltered file with `dict.has_all_values_referenced() == true` can also
-/// ingest each dictionary slice once without decoding per-row codes.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] on cancellation, Vortex decoding failure,
-/// Arrow fallback failure, or memory pool exhaustion.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal scan driver passing borrowed scratch, reservation, aggregator, Vortex execution context, and filter/file flags"
-)]
-fn consume_distinct_scan_batch_inner(
-    batch: VortexScanBatch,
-    raw_schema: &SchemaRef,
-    needed_cols: &[usize],
-    col_scratches: &mut [ColTileScratch],
-    tile_cols: &mut TileColsScratch,
-    scratch_res: &mut FusedReservation,
-    aggregator: &mut FusedDistinctAggregator,
-    ctx: &mut ExecutionCtx,
-    cancel: Option<&CancellationToken>,
-    allow_full_dict_fast_path: bool,
-    whole_unfiltered_file: bool,
-    proven_whole_file_all_values_referenced: bool,
-) -> DataFusionResult<()> {
-    if cancel.is_some_and(CancellationToken::is_cancelled) {
-        return Err(DataFusionError::Execution("query cancelled".to_owned()));
-    }
-    match batch {
-        VortexScanBatch::Arrow(rb) => {
-            if rb.num_rows() > 0 {
-                aggregator.ingest_batch_with_cancel(&rb, cancel)?;
-            }
-            Ok(())
-        }
-        VortexScanBatch::Vortex(chunk) => {
-            if chunk.is_empty() {
-                return Ok(());
-            }
-            let num_raw_cols = raw_schema.fields().len();
-            let initial_scratch_floor = estimate_tile_scratch_bytes(needed_cols, raw_schema);
-            let mut outer_spans = Vec::new();
-            peel_chunked_and_slice(&chunk, 0, chunk.len(), 0, &mut outer_spans);
-
-            for (leaf, base_off, base_len, _) in outer_spans {
-                if base_len == 0 {
-                    continue;
-                }
-                if cancel.is_some_and(CancellationToken::is_cancelled) {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                let struct_arr = leaf
-                    .execute::<VortexStructArray>(ctx)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                let struct_validity = struct_arr
-                    .as_ref()
-                    .validity()
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                let base_ancestor = if base_off == 0 && base_len == struct_arr.len() {
-                    struct_validity
-                } else {
-                    slice_validity(&struct_validity, base_off, base_len)?
-                };
-
-                // Unfiltered global single-column `COUNT(DISTINCT str)` fast path:
-                // when the Vortex `Dict` layout guarantees every dictionary entry
-                // is referenced and ancestor validity is all-valid over the span,
-                // read each dictionary leaf's value set directly (both
-                // `RetainedFlatDict` and `CachedDecodedVarBinView`, respecting
-                // dictionary value nullability) without preparing or decoding
-                // per-row codes.
-                if allow_full_dict_fast_path
-                    && matches!(base_ancestor, Validity::NonNullable | Validity::AllValid)
-                    && let Some(d_col_idx) = aggregator.is_global_single_bytes_distinct()
-                {
-                    let prior_scratch = scratch_res.reserved();
-                    if let Some(ExtractedFullDictLeaves {
-                        leaves: dict_leaves,
-                        staging_bytes,
-                    }) = try_extract_full_referenced_dict_leaves(
-                        struct_arr.unmasked_field(d_col_idx),
-                        base_off,
-                        base_len,
-                        whole_unfiltered_file,
-                        proven_whole_file_all_values_referenced,
-                        prior_scratch,
-                        scratch_res,
-                    )? {
-                        let mut prepared_aux_total = staging_bytes;
-                        let col_field = raw_schema.field(d_col_idx);
-                        let mut resolved_leaves = Vec::with_capacity(dict_leaves.len());
-                        let mut all_resolved = true;
-                        for (values_arr, leaf_len) in dict_leaves {
-                            if let Some(retained) = extract_retained_flat_dict_any(&values_arr) {
-                                resolved_leaves
-                                    .push((ResolvedDictBacking::Flat(retained), leaf_len));
-                            } else if let Some(backing) = resolve_dict_values_backing(
-                                &values_arr,
-                                col_field,
-                                &mut DictBackingBudget {
-                                    live_base_bytes: prior_scratch,
-                                    prepared_aux_total: &mut prepared_aux_total,
-                                    scratch_res,
-                                },
-                                ctx,
-                                cancel,
-                                false,
-                            )? {
-                                resolved_leaves.push((backing, leaf_len));
-                            } else {
-                                all_resolved = false;
-                                break;
-                            }
-                        }
-                        if all_resolved {
-                            let onpair_cache =
-                                crate::oracle::vortex_scan::session_decoded_onpair_cache(
-                                    ctx.session(),
-                                );
-                            for (backing, leaf_len) in resolved_leaves {
-                                match backing {
-                                    ResolvedDictBacking::Flat(retained) => {
-                                        aggregator
-                                            .ingest_global_full_dict(0, &retained, leaf_len)?;
-                                    }
-                                    ResolvedDictBacking::VarBinView { dict, validity } => {
-                                        let (entry_hashes, precomputed_hashes) =
-                                            onpair_cache.as_ref().map_or((None, 0), |cache| {
-                                                cache.entry_hashes_or_init(&dict, &validity)
-                                            });
-                                        aggregator.ingest_global_full_cached_varbinview(
-                                            0,
-                                            &dict,
-                                            &validity,
-                                            entry_hashes,
-                                            precomputed_hashes,
-                                            leaf_len,
-                                        )?;
-                                    }
-                                    ResolvedDictBacking::FrontCoded(_) => {
-                                        return Err(DataFusionError::Internal(
-                                            "front-coded dictionary not supported in whole-dict global path"
-                                                .to_owned(),
-                                        ));
-                                    }
-                                }
-                            }
-                            scratch_res.sync_exact(prior_scratch)?;
-                            continue;
-                        }
-                        drop(resolved_leaves);
-                        scratch_res.sync_exact(prior_scratch)?;
-                    }
-                }
-
-                // If any needed columns are multi-chunk `Dict` / `Filter(Dict)`
-                // inside this `StructArray` leaf, collect the sorted,
-                // deduplicated union of chunk boundaries across ALL such
-                // columns so every sub-span peels to a single `Dict` leaf and
-                // stays on the zero-copy dictionary path instead of
-                // materializing `ArrowFallback` string views.
-                let mut boundaries: Vec<usize> = Vec::new();
-                for &col_idx in needed_cols {
-                    let mut col_peeled = Vec::new();
-                    peel_chunked_and_slice(
-                        struct_arr.unmasked_field(col_idx),
-                        base_off,
-                        base_len,
-                        0,
-                        &mut col_peeled,
-                    );
-                    if col_peeled.len() > 1
-                        && col_peeled.iter().any(|(leaf, _, _, _)| {
-                            let u = unwrap_shared(leaf.clone());
-                            u.as_opt::<Dict>().is_some()
-                                || u.as_opt::<Filter>().is_some_and(|f| {
-                                    unwrap_shared(f.child().clone()).as_opt::<Dict>().is_some()
-                                })
-                        })
-                    {
-                        if boundaries.is_empty() {
-                            boundaries.push(0);
-                            boundaries.push(base_len);
-                        }
-                        for (_, _, slen, local_start) in col_peeled {
-                            if slen > 0 {
-                                boundaries.push(local_start);
-                                boundaries.push(local_start.saturating_add(slen).min(base_len));
-                            }
-                        }
-                    }
-                }
-                let sub_spans: Vec<(usize, usize, usize)> = if boundaries.is_empty() {
-                    vec![(base_off, base_len, 0)]
-                } else {
-                    boundaries.sort_unstable();
-                    boundaries.dedup();
-                    boundaries
-                        .windows(2)
-                        .filter_map(|w| {
-                            let len = w[1].saturating_sub(w[0]);
-                            (len > 0).then_some((base_off + w[0], len, w[0]))
-                        })
-                        .collect()
-                };
-
-                for (span_off, span_len, local_start) in sub_spans {
-                    let span_ancestor = if local_start == 0 && span_len == base_len {
-                        base_ancestor.clone()
-                    } else {
-                        slice_validity(&base_ancestor, local_start, span_len)?
-                    };
-                    let base_scratch = col_scratches
-                        .iter()
-                        .map(ColTileScratch::allocated_bytes)
-                        .sum::<usize>()
-                        .max(initial_scratch_floor);
-                    let mut prepared_aux_total = 0usize;
-                    let mut prepared_cols = Vec::with_capacity(needed_cols.len());
-                    let mut any_arrow_fallback = false;
-                    for &col_idx in needed_cols {
-                        let allow_front_coded =
-                            allow_composite_front_coded_col(aggregator.spec(), col_idx);
-                        let mut prep_ctx = SpanPrepareCtx {
-                            base_off: span_off,
-                            base_len: span_len,
-                            ancestor: &span_ancestor,
-                            live_base_bytes: base_scratch,
-                            prepared_aux_total: &mut prepared_aux_total,
-                            scratch_res,
-                            ctx,
-                            cancel,
-                        };
-                        let prep = prepare_column_span_with_cancel(
-                            struct_arr.unmasked_field(col_idx),
-                            raw_schema.field(col_idx),
-                            &mut prep_ctx,
-                            allow_front_coded,
-                        )?;
-                        if matches!(prep, PreparedDistinctCol::ArrowFallback { .. }) {
-                            any_arrow_fallback = true;
-                        }
-                        prepared_cols.push((col_idx, prep));
-                    }
-
-                    let ancestor_mask_bytes =
-                        if any_arrow_fallback && matches!(span_ancestor, Validity::Array(_)) {
-                            span_len.div_ceil(8)
-                        } else {
-                            0
-                        };
-                    if ancestor_mask_bytes > 0 {
-                        reserve_high_water(
-                            scratch_res,
-                            base_scratch
-                                .saturating_add(prepared_aux_total)
-                                .saturating_add(ancestor_mask_bytes)
-                                .max(MIN_SCRATCH_RESERVATION_BYTES),
-                        )?;
-                    }
-
-                    let ancestor_mask: Option<Mask> = if any_arrow_fallback {
-                        match &span_ancestor {
-                            Validity::NonNullable | Validity::AllValid => None,
-                            Validity::AllInvalid => Some(Mask::new_false(span_len)),
-                            Validity::Array(_) => Some(
-                                span_ancestor
-                                    .execute_mask(span_len, ctx)
-                                    .map_err(|e| DataFusionError::External(Box::new(e)))?,
-                            ),
-                        }
-                    } else {
-                        None
-                    };
-
-                    let mut chunk_start = 0usize;
-                    while chunk_start < span_len {
-                        if cancel.is_some_and(CancellationToken::is_cancelled) {
-                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                        }
-                        let chunk_len = if any_arrow_fallback {
-                            (span_len - chunk_start).min(FALLBACK_CHUNK_ROWS)
-                        } else {
-                            span_len - chunk_start
-                        };
-                        let chunk_end = chunk_start + chunk_len;
-                        if any_arrow_fallback {
-                            let pre_chunk_scratch = col_scratches
-                                .iter()
-                                .map(ColTileScratch::allocated_bytes)
-                                .sum::<usize>()
-                                .max(initial_scratch_floor);
-                            let est_fallback_bytes: usize = prepared_cols
-                                .iter()
-                                .map(|(_, prep)| prep.estimate_fallback_tile_bytes(chunk_len))
-                                .sum();
-                            let pre_admit_bytes = pre_chunk_scratch
-                                .saturating_add(prepared_aux_total)
-                                .saturating_add(est_fallback_bytes)
-                                .saturating_add(ancestor_mask_bytes)
-                                .max(MIN_SCRATCH_RESERVATION_BYTES);
-                            reserve_high_water(scratch_res, pre_admit_bytes)?;
-                            for ((_, prep), scratch) in
-                                prepared_cols.iter().zip(col_scratches.iter_mut())
-                            {
-                                prep.materialize_fallback_chunk(
-                                    chunk_start,
-                                    chunk_len,
-                                    scratch,
-                                    ctx,
-                                )?;
-                            }
-                            let post_chunk_scratch = col_scratches
-                                .iter()
-                                .map(ColTileScratch::allocated_bytes)
-                                .sum::<usize>()
-                                .saturating_add(prepared_aux_total)
-                                .saturating_add(ancestor_mask_bytes)
-                                .max(MIN_SCRATCH_RESERVATION_BYTES);
-                            reserve_high_water(scratch_res, post_chunk_scratch)?;
-                        }
-
-                        for ((_, prep), scratch) in
-                            prepared_cols.iter().zip(col_scratches.iter_mut())
-                        {
-                            prep.ensure_scratch(scratch);
-                        }
-
-                        let mut tile_start = chunk_start;
-                        while tile_start < chunk_end {
-                            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                                return Err(DataFusionError::Execution(
-                                    "query cancelled".to_owned(),
-                                ));
-                            }
-                            let tile_len = (chunk_end - tile_start).min(FL_CHUNK_SIZE);
-                            tile_cols.with_lanes(
-                                num_raw_cols,
-                                |lanes| -> DataFusionResult<()> {
-                                    for ((col_idx, prep), scratch) in
-                                        prepared_cols.iter().zip(col_scratches.iter_mut())
-                                    {
-                                        #[cfg(test)]
-                                        if matches!(prep, PreparedDistinctCol::ArrowFallback { .. })
-                                        {
-                                            let tc = prep.decode_tile(
-                                                tile_start,
-                                                tile_len,
-                                                chunk_start,
-                                                scratch,
-                                                ancestor_mask.as_ref(),
-                                            )?;
-                                            super::test_support::run_in_worker_hot_loop_scope(
-                                                || {
-                                                    lanes[*col_idx] = Some(tc);
-                                                },
-                                            );
-                                        } else {
-                                            super::test_support::run_in_worker_hot_loop_scope(
-                                                || -> DataFusionResult<()> {
-                                                    let tc = prep.decode_tile(
-                                                        tile_start,
-                                                        tile_len,
-                                                        chunk_start,
-                                                        scratch,
-                                                        ancestor_mask.as_ref(),
-                                                    )?;
-                                                    lanes[*col_idx] = Some(tc);
-                                                    Ok(())
-                                                },
-                                            )?;
-                                        }
-                                        #[cfg(not(test))]
-                                        {
-                                            let tc = prep.decode_tile(
-                                                tile_start,
-                                                tile_len,
-                                                chunk_start,
-                                                scratch,
-                                                ancestor_mask.as_ref(),
-                                            )?;
-                                            lanes[*col_idx] = Some(tc);
-                                        }
-                                    }
-                                    aggregator.ingest_tile(tile_len, lanes)
-                                },
-                            )?;
-                            tile_start += tile_len;
-                        }
-
-                        if any_arrow_fallback {
-                            for s in col_scratches.iter_mut() {
-                                s.fallback_arrow = None;
-                            }
-                        }
-                        chunk_start = chunk_end;
-                    }
-                }
-            }
-            Ok(())
-        }
-    }
 }
 
 #[cfg(feature = "test-support")]

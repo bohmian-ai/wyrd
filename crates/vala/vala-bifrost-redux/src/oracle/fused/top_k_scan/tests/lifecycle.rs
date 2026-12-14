@@ -6,251 +6,250 @@ fn find_top_k_exec(plan: &Arc<dyn ExecutionPlan>) -> Option<&VortexTopKScanExec>
     plan.children().into_iter().find_map(find_top_k_exec)
 }
 
-/// Proves that `VortexTopKScanExec` fails cleanly under both Phase-1 and
-/// Phase-2 boundary OOM pools, and aborts/drains all workers under live
-/// in-flight cancellation with `ControlledObjectStore` (`Barrier` + park
-/// gate), settling `MemoryPool::reserved()` to `0` in every case.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn top_k_scan_live_boundary_oom_and_in_flight_cancellation_settle_to_zero() {
-    use super::super::test_support::{ControlledObjectStore, PeakTrackingPool};
+/// Writes `batch` to `store` at `path` as a Vortex file with default file statistics.
+///
+/// # Panics
+///
+/// Panics if Arrow-to-Vortex conversion or writing to the in-memory object store fails.
+async fn lifecycle_write_vortex_batch(
+    session: &vortex::session::VortexSession,
+    store: &Arc<dyn object_store::ObjectStore>,
+    path: &str,
+    batch: &RecordBatch,
+) {
     use vortex::arrow::ArrowSessionExt as _;
-    use vortex::file::WriteOptionsSessionExt as _;
 
+    let arr = session
+        .arrow()
+        .from_arrow_record_batch(batch.clone(), &batch.schema())
+        .expect("arrow to vortex");
+    let obj_path = object_store::path::Path::from(path);
+    let mut writer = ObjectStoreWrite::new(Arc::clone(store), &obj_path)
+        .await
+        .expect("open writer");
+    session
+        .write_options()
+        .write(&mut writer, arr.to_array_stream())
+        .await
+        .expect("write vortex");
+    vortex::io::VortexWrite::shutdown(&mut writer)
+        .await
+        .expect("shutdown");
+}
+
+/// Generates a deterministic, incompressible printable-ASCII payload of `len`
+/// bytes seeded by `seed` so Vortex column segments exceed the 64 KiB initial
+/// tail-read window instead of collapsing under constant/dictionary/FSST
+/// compression.
+///
+/// # Panics
+///
+/// Panics only if an internal modular reduction or ASCII UTF-8 invariant fails.
+fn lifecycle_incompressible_payload(seed: u64, len: usize) -> String {
+    // Mix `seed` with an independent multiplier before stepping so adjacent
+    // seeds (`r` and `r + 1`) start at unrelated stream offsets and cannot
+    // compress against each other across rows.
+    let mut state = seed
+        .wrapping_mul(0xD6E8_FEB8_6659_FD93)
+        .wrapping_add(0xBF58_476D_1CE4_E5B9);
+    state = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let mut bytes = Vec::with_capacity(len);
+    for _ in 0..len {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        bytes.push(b'!' + u8::try_from(z % 93).expect("mod 93 fits u8"));
+    }
+    String::from_utf8(bytes).expect("printable ASCII is valid UTF-8")
+}
+
+/// Writes 4 interleaved 32-row Vortex parts under `{prefix}/part-{0..4}.vortex`
+/// so Top-K winners span every part, payload column segments lie outside
+/// Vortex's 64 KiB initial tail-read window, and concurrent Phase-2 gather
+/// issues real segment reads through the reused file handle.
+///
+/// # Panics
+///
+/// Panics if batch construction or writing any Vortex part fails.
+async fn lifecycle_write_interleaved_parts(
+    session: &vortex::session::VortexSession,
+    store: &Arc<dyn object_store::ObjectStore>,
+    prefix: &str,
+    payload_len: usize,
+    payload_char: &str,
+) -> SchemaRef {
     let schema = Arc::new(Schema::new(vec![
         Field::new("event_time", DataType::Int64, false),
         Field::new("payload_a", DataType::Utf8, false),
         Field::new("payload_b", DataType::Utf8, false),
     ]));
-    let big_payload = "x".repeat(4096);
-    let mut part_batches = Vec::with_capacity(4);
+    // Ensure each 32-row payload column stays well above Vortex's 64 KiB
+    // initial tail window even after lightweight string compression.
+    let row_payload_len = payload_len.max(3072);
+    let salt = u64::from(payload_char.as_bytes().first().copied().unwrap_or(b'x'));
     for part_idx in 0..4_i64 {
-        // Interleave `event_time` across all 4 parts so top-K winners
-        // span every part and exercise concurrent Phase 2 gather.
+        let part_u64 = u64::try_from(part_idx).expect("non-negative part index");
         let times: Vec<i64> = (0..32_i64).map(|r| r * 4 + part_idx).collect();
-        let pa: Vec<&str> = vec![big_payload.as_str(); 32];
-        let pb: Vec<&str> = vec![big_payload.as_str(); 32];
-        part_batches.push(
-            RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int64Array::from(times)),
-                    Arc::new(StringArray::from(pa)),
-                    Arc::new(StringArray::from(pb)),
-                ],
-            )
-            .expect("batch"),
-        );
+        let pa: Vec<String> = (0..32_u64)
+            .map(|r| {
+                let seed = (salt << 32) ^ (part_u64 << 16) ^ (1_u64 << 8) ^ r;
+                lifecycle_incompressible_payload(seed, row_payload_len)
+            })
+            .collect();
+        let pb: Vec<String> = (0..32_u64)
+            .map(|r| {
+                let seed = (salt << 32) ^ (part_u64 << 16) ^ (2_u64 << 8) ^ r;
+                lifecycle_incompressible_payload(seed, row_payload_len)
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(times)),
+                Arc::new(StringArray::from(pa)),
+                Arc::new(StringArray::from(pb)),
+            ],
+        )
+        .expect("batch");
+        let path = format!("{prefix}/part-{part_idx}.vortex");
+        lifecycle_write_vortex_batch(session, store, &path, &batch).await;
     }
+    schema
+}
 
-    let inner_store: Arc<dyn object_store::ObjectStore> =
-        Arc::new(object_store::memory::InMemory::new());
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-    for (idx, batch) in part_batches.iter().enumerate() {
-        let arr = session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &batch.schema())
-            .expect("arrow to vortex");
-        let path = object_store::path::Path::from(format!("topk_ctrl/part-{idx}.vortex"));
-        let mut writer =
-            vortex::io::object_store::ObjectStoreWrite::new(Arc::clone(&inner_store), &path)
-                .await
-                .expect("open writer");
-        session
-            .write_options()
-            .write(&mut writer, arr.to_array_stream())
-            .await
-            .expect("write vortex");
-        vortex::io::VortexWrite::shutdown(&mut writer)
-            .await
-            .expect("shutdown");
-    }
-
-    // 1. Live boundary OOM:
-    // - Phase 1 worker OOM: sort on 4 KiB `payload_a` with a pool large
-    //   enough to admit global heap init (~1.4 KiB) and spawn workers, but
-    //   too tight to hold 16 x 4 KiB string candidates in Phase 1 worker heaps.
-    // - Phase 2 payload-gather OOM: sort on narrow `Int64` `event_time` with
-    //   a pool that completes Phase 1 completely (narrow scan + heap) and
-    //   fails specifically inside `VortexTopKScanExec[phase2_fetch]`.
-    for (label, sql, target_partitions, pool_bytes, min_expected_peak, expected_consumer) in [
-        (
-            "phase1_worker_heap_growth",
-            "SELECT event_time, payload_a, payload_b FROM t ORDER BY payload_a ASC LIMIT 16",
-            1_usize,
-            24 * 1024_usize,
-            2 * 17 * size_of::<HeapEntry>() + 4096,
-            "VortexTopKScanExec[phase1_worker]",
-        ),
-        (
-            "phase2_payload_gather",
-            "SELECT event_time, payload_a, payload_b FROM t ORDER BY event_time ASC LIMIT 16",
-            2_usize,
-            48 * 1024_usize,
-            17 * size_of::<HeapEntry>() + 1,
-            "VortexTopKScanExec[phase2_fetch]",
-        ),
-    ] {
-        let peak_pool = Arc::new(PeakTrackingPool::new(Arc::new(
-            datafusion::execution::memory_pool::GreedyMemoryPool::new(pool_bytes),
-        )));
-        let pool: Arc<dyn MemoryPool> = Arc::clone(&peak_pool) as Arc<dyn MemoryPool>;
-        let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&pool))
-            .build_arc()
-            .expect("runtime");
-        runtime.register_object_store(
-            &url::Url::parse("memory://topk-oom/").expect("url"),
-            Arc::clone(&inner_store),
-        );
-        let ctx = datafusion::prelude::SessionContext::new_with_config_rt(
-            datafusion::prelude::SessionConfig::new().with_target_partitions(target_partitions),
-            runtime,
-        );
-        let format = Arc::new(vortex_datafusion::VortexFormat::new(session.clone()));
-        let opts = datafusion::datasource::listing::ListingOptions::new(format)
-            .with_file_extension(".vortex");
-        let table_url =
-            datafusion::datasource::listing::ListingTableUrl::parse("memory://topk-oom/topk_ctrl/")
-                .expect("url");
-        let table = Arc::new(
-            datafusion::datasource::listing::ListingTable::try_new(
-                datafusion::datasource::listing::ListingTableConfig::new(table_url)
-                    .with_listing_options(opts)
-                    .with_schema(Arc::clone(&schema)),
-            )
-            .expect("table"),
-        );
-        ctx.register_table("t", table).expect("register");
-
-        let plan = ctx
-            .sql(sql)
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let fused = super::super::planner::fuse_vortex_plans(plan);
-        assert!(
-            find_top_k_exec(&fused).is_some(),
-            "{label}: expected VortexTopKScanExec"
-        );
-
-        // For the Phase-2 boundary OOM case, swap in a Phase-2-only barrier
-        // store across distinct winning files so concurrent Phase-2 gather
-        // overlap (`peak_active >= 2`) is proven before OOM fires and
-        // drains (`current_active == 0`).
-        let p2_oom_controlled = (label == "phase2_payload_gather").then(|| {
-            let controlled = Arc::new(ControlledObjectStore::with_overlap_barrier(
-                Arc::clone(&inner_store),
-                2,
-            ));
-            let signal = find_top_k_exec(&fused)
-                .expect("VortexTopKScanExec")
-                .phase2_started_signal();
-            let wrapped = Arc::new(Phase2OnlyControlledStore::new(
-                Arc::clone(&inner_store),
-                Arc::clone(&controlled),
-                signal,
-                2,
-            ));
-            ctx.runtime_env().register_object_store(
-                &url::Url::parse("memory://topk-oom/").expect("url"),
-                wrapped as Arc<dyn object_store::ObjectStore>,
-            );
-            controlled
-        });
-
-        let res = collect(fused, ctx.task_ctx()).await;
-        assert!(
-            matches!(
-                res,
-                Err(DataFusionError::ResourcesExhausted(ref msg))
-                    if msg.contains(expected_consumer)
-            ),
-            "{label}: expected ResourcesExhausted from {expected_consumer}, got {res:?}"
-        );
-        assert!(
-            peak_pool.peak_reserved() >= min_expected_peak,
-            "{label}: peak reservation ({}) must reach at least {min_expected_peak} (proving live worker heap growth / phase2 execution)",
-            peak_pool.peak_reserved()
-        );
-        if let Some(controlled) = p2_oom_controlled {
-            assert!(
-                controlled.peak_active() >= 2,
-                "{label}: concurrent Phase-2 gather must overlap >= 2 workers before OOM (peak={})",
-                controlled.peak_active()
-            );
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
-            while controlled.current_active() != 0 && tokio::time::Instant::now() < deadline {
-                tokio::task::yield_now().await;
-            }
-            assert_eq!(
-                controlled.current_active(),
-                0,
-                "{label}: all concurrent Phase-2 gather workers must drain after OOM"
-            );
-        }
-        assert_eq!(
-            pool.reserved(),
-            0,
-            "{label}: MemoryPool must settle to 0 after OOM failure"
-        );
-    }
-
-    // 2. Live in-flight cancellation: 2 workers overlap at Barrier + park
-    // inside ControlledObjectStore while holding live reservations, then
-    // attempt CancellationToken fires and drains cleanly to 0.
-    let park_ready = Arc::new(tokio::sync::Notify::new());
-    let (_park_tx, park_rx) = tokio::sync::watch::channel(false);
-    let controlled =
-        Arc::new(
-            ControlledObjectStore::with_overlap_barrier(Arc::clone(&inner_store), 2)
-                .with_park_gate(2, Arc::clone(&park_ready), park_rx),
-        );
-    let cancel = CancellationToken::new();
-    let mut grant = crate::oracle::bindings::OracleExecutionGrant::for_test(
-        wyrd_spec::vala::api::QueryClass::Interactive,
-    );
-    grant.cancellation = cancel.clone();
-    let pool: Arc<dyn MemoryPool> = Arc::new(
-        datafusion::execution::memory_pool::GreedyMemoryPool::new(16 * 1024 * 1024),
-    );
-    let bound_task_ctx = crate::oracle::bindings::bind_test_session(
-        datafusion::prelude::SessionConfig::new().with_target_partitions(2),
-        Arc::clone(&pool),
-        grant,
-    );
-    // Register the raw store during planning so listing/metadata does not park,
-    // then swap to `ControlledObjectStore` for execution.
-    let plan_runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+/// Builds a [`datafusion::prelude::SessionContext`] with Vortex table `t`
+/// registered against `store` at `store_url` / `table_url`.
+///
+/// # Panics
+///
+/// Panics if runtime construction, URL parsing, or table registration fails.
+fn lifecycle_register_listing_ctx(
+    session: vortex::session::VortexSession,
+    store: Arc<dyn object_store::ObjectStore>,
+    schema: SchemaRef,
+    store_url: &str,
+    table_url: &str,
+    target_partitions: usize,
+) -> datafusion::prelude::SessionContext {
+    let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
         .build_arc()
         .expect("plan runtime");
-    plan_runtime.register_object_store(
-        &url::Url::parse("memory://topk-cancel/").expect("url"),
-        Arc::clone(&inner_store),
+    runtime.register_object_store(&url::Url::parse(store_url).expect("url"), store);
+    let ctx = datafusion::prelude::SessionContext::new_with_config_rt(
+        datafusion::prelude::SessionConfig::new().with_target_partitions(target_partitions),
+        runtime,
     );
-    let plan_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
-        datafusion::prelude::SessionConfig::new().with_target_partitions(2),
-        plan_runtime,
+    let format = Arc::new(VortexFormat::new(session));
+    let opts =
+        datafusion::datasource::listing::ListingOptions::new(format).with_file_extension(".vortex");
+    let parsed_url =
+        datafusion::datasource::listing::ListingTableUrl::parse(table_url).expect("url");
+    let table = Arc::new(
+        datafusion::datasource::listing::ListingTable::try_new(
+            datafusion::datasource::listing::ListingTableConfig::new(parsed_url)
+                .with_listing_options(opts)
+                .with_schema(schema),
+        )
+        .expect("table"),
     );
-    let format = Arc::new(vortex_datafusion::VortexFormat::new(session.clone()));
+    ctx.register_table("t", table).expect("register");
+    ctx
+}
+
+/// Yields briefly up to `timeout_ms` until all in-flight `controlled` I/O
+/// guards (and optionally `pool` reservations) have drained to zero.
+async fn lifecycle_wait_for_drain(
+    controlled: &super::super::test_support::ControlledObjectStore,
+    pool: Option<&dyn MemoryPool>,
+    timeout_ms: u64,
+) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    while (controlled.current_active() != 0
+        || pool.is_some_and(|memory_pool| memory_pool.reserved() != 0))
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Builds an OOM test [`datafusion::prelude::SessionContext`] backed by a
+/// [`super::super::test_support::PeakTrackingPool`] of `pool_bytes` and Vortex
+/// table `t` pointing at `memory://topk-oom/topk_ctrl/`.
+///
+/// # Panics
+///
+/// Panics if runtime construction, URL parsing, or table registration fails.
+fn lifecycle_build_oom_ctx(
+    session: vortex::session::VortexSession,
+    inner_store: Arc<dyn object_store::ObjectStore>,
+    schema: SchemaRef,
+    target_partitions: usize,
+    pool_bytes: usize,
+) -> (
+    datafusion::prelude::SessionContext,
+    Arc<super::super::test_support::PeakTrackingPool>,
+    Arc<dyn MemoryPool>,
+) {
+    let peak_pool = Arc::new(super::super::test_support::PeakTrackingPool::new(Arc::new(
+        datafusion::execution::memory_pool::GreedyMemoryPool::new(pool_bytes),
+    )));
+    let pool: Arc<dyn MemoryPool> = Arc::clone(&peak_pool) as Arc<dyn MemoryPool>;
+    let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .build_arc()
+        .expect("runtime");
+    runtime.register_object_store(
+        &url::Url::parse("memory://topk-oom/").expect("url"),
+        inner_store,
+    );
+    let ctx = datafusion::prelude::SessionContext::new_with_config_rt(
+        datafusion::prelude::SessionConfig::new().with_target_partitions(target_partitions),
+        runtime,
+    );
+    let format = Arc::new(VortexFormat::new(session));
     let opts =
         datafusion::datasource::listing::ListingOptions::new(format).with_file_extension(".vortex");
     let table_url =
-        datafusion::datasource::listing::ListingTableUrl::parse("memory://topk-cancel/topk_ctrl/")
+        datafusion::datasource::listing::ListingTableUrl::parse("memory://topk-oom/topk_ctrl/")
             .expect("url");
     let table = Arc::new(
         datafusion::datasource::listing::ListingTable::try_new(
             datafusion::datasource::listing::ListingTableConfig::new(table_url)
                 .with_listing_options(opts)
-                .with_schema(Arc::clone(&schema)),
+                .with_schema(schema),
         )
         .expect("table"),
     );
-    plan_ctx.register_table("t", table).expect("register");
-    let plan = plan_ctx
-        .sql("SELECT event_time, payload_a, payload_b FROM t ORDER BY event_time ASC LIMIT 8")
+    ctx.register_table("t", table).expect("register");
+    (ctx, peak_pool, pool)
+}
+
+/// Verifies Phase-1 worker heap-growth OOM refusal and zero residual memory
+/// reservation under a tight pool that admits global heap init and workers.
+///
+/// # Panics
+///
+/// Panics if planning fails, if `ResourcesExhausted` from
+/// `VortexTopKScanExec[phase1_worker]` is not returned, if peak reservation is
+/// too low, or if `pool.reserved()` does not settle to zero.
+async fn assert_lifecycle_phase1_oom(
+    session: &vortex::session::VortexSession,
+    inner_store: &Arc<dyn object_store::ObjectStore>,
+    schema: &SchemaRef,
+) {
+    let label = "phase1_worker_heap_growth";
+    let min_expected_peak = 2 * 17 * size_of::<HeapEntry>() + 4096;
+    let (ctx, peak_pool, pool) = lifecycle_build_oom_ctx(
+        session.clone(),
+        Arc::clone(inner_store),
+        Arc::clone(schema),
+        1,
+        24 * 1024,
+    );
+    let plan = ctx
+        .sql("SELECT event_time, payload_a, payload_b FROM t ORDER BY payload_a ASC LIMIT 16")
         .await
         .expect("sql")
         .create_physical_plan()
@@ -259,129 +258,242 @@ async fn top_k_scan_live_boundary_oom_and_in_flight_cancellation_settle_to_zero(
     let fused = super::super::planner::fuse_vortex_plans(plan);
     assert!(
         find_top_k_exec(&fused).is_some(),
-        "expected VortexTopKScanExec for live cancellation test"
+        "{label}: expected VortexTopKScanExec"
     );
 
-    bound_task_ctx.runtime_env().register_object_store(
-        &url::Url::parse("memory://topk-cancel/").expect("url"),
-        Arc::clone(&controlled) as Arc<dyn object_store::ObjectStore>,
-    );
-
-    let notified = park_ready.notified();
-    let exec_handle = tokio::spawn(async move { collect(fused, bound_task_ctx).await });
-    notified.await;
-
+    let res = collect(fused, ctx.task_ctx()).await;
     assert!(
-        controlled.peak_active() >= 2,
-        "at least 2 Phase 1 workers must overlap concurrently at the barrier"
+        matches!(
+            res,
+            Err(DataFusionError::ResourcesExhausted(ref msg))
+                if msg.contains("VortexTopKScanExec[phase1_worker]")
+        ),
+        "{label}: expected ResourcesExhausted from VortexTopKScanExec[phase1_worker], got {res:?}"
     );
     assert!(
-        pool.reserved() > 0,
-        "Phase 1 workers must hold live reservations before cancellation fires"
-    );
-
-    cancel.cancel();
-    let res = exec_handle.await.expect("join exec handle");
-    assert!(
-        res.is_err(),
-        "in-flight cancellation must abort VortexTopKScanExec"
-    );
-    // Allow any detached Vortex background I/O task a brief tick to finish
-    // dropping its `ActiveWorkerGuard` after `JoinSet` cancellation drains.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
-    while controlled.current_active() != 0 && tokio::time::Instant::now() < deadline {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(
-        controlled.current_active(),
-        0,
-        "all Phase 1 worker I/O tasks must drain before returning"
+        peak_pool.peak_reserved() >= min_expected_peak,
+        "{label}: peak reservation ({}) must reach at least {min_expected_peak} (proving live worker heap growth / phase2 execution)",
+        peak_pool.peak_reserved()
     );
     assert_eq!(
         pool.reserved(),
         0,
-        "MemoryPool must settle to 0 after in-flight cancellation"
+        "{label}: MemoryPool must settle to 0 after OOM failure"
+    );
+}
+
+/// Verifies Phase-2 payload-gather OOM refusal with live concurrent worker
+/// overlap (`peak_active >= 2`), full worker drain, and zero residual memory.
+///
+/// # Panics
+///
+/// Panics if planning fails, if `ResourcesExhausted` from
+/// `VortexTopKScanExec[phase2_fetch]` is not returned, if overlap or drain
+/// assertions fail, or if `pool.reserved()` does not settle to zero.
+async fn assert_lifecycle_phase2_oom(
+    session: &vortex::session::VortexSession,
+    inner_store: &Arc<dyn object_store::ObjectStore>,
+    schema: &SchemaRef,
+) {
+    use super::super::test_support::ControlledObjectStore;
+
+    let label = "phase2_payload_gather";
+    let min_expected_peak = 17 * size_of::<HeapEntry>() + 1;
+    let (ctx, peak_pool, pool) = lifecycle_build_oom_ctx(
+        session.clone(),
+        Arc::clone(inner_store),
+        Arc::clone(schema),
+        2,
+        588 * 1024,
+    );
+    let plan = ctx
+        .sql("SELECT event_time, payload_a, payload_b FROM t ORDER BY event_time ASC LIMIT 16")
+        .await
+        .expect("sql")
+        .create_physical_plan()
+        .await
+        .expect("plan");
+    let fused = super::super::planner::fuse_vortex_plans(plan);
+    let signal = find_top_k_exec(&fused)
+        .expect("expected VortexTopKScanExec")
+        .phase2_started_signal();
+
+    let controlled = Arc::new(ControlledObjectStore::with_overlap_barrier(
+        Arc::clone(inner_store),
+        2,
+    ));
+    let wrapped = Arc::new(Phase2OnlyControlledStore::new(
+        Arc::clone(inner_store),
+        Arc::clone(&controlled),
+        signal,
+        2,
+    ));
+    ctx.runtime_env().register_object_store(
+        &url::Url::parse("memory://topk-oom/").expect("url"),
+        wrapped as Arc<dyn object_store::ObjectStore>,
     );
 
-    // 3. Live Phase-2 in-flight cancellation: Phase 1 completes normally,
-    // then >=2 concurrent Phase-2 gather workers overlap at a Phase-2-only
-    // Barrier + park gate while holding live `phase2_fetch` reservations,
-    // then `CancellationToken` aborts and drains cleanly to 0.
-    let p2_park_ready = Arc::new(tokio::sync::Notify::new());
-    let (_p2_park_tx, p2_park_rx) = tokio::sync::watch::channel(false);
-    let p2_controlled =
-        Arc::new(
-            ControlledObjectStore::with_overlap_barrier(Arc::clone(&inner_store), 2)
-                .with_park_gate(2, Arc::clone(&p2_park_ready), p2_park_rx),
-        );
-    let p2_cancel = CancellationToken::new();
-    let mut p2_grant = crate::oracle::bindings::OracleExecutionGrant::for_test(
+    let res = collect(fused, ctx.task_ctx()).await;
+    assert!(
+        matches!(
+            res,
+            Err(DataFusionError::ResourcesExhausted(ref msg))
+                if msg.contains("VortexTopKScanExec[phase2_fetch]")
+        ),
+        "{label}: expected ResourcesExhausted from VortexTopKScanExec[phase2_fetch], got {res:?}"
+    );
+    assert!(
+        peak_pool.peak_reserved() >= min_expected_peak,
+        "{label}: peak reservation ({}) must reach at least {min_expected_peak} (proving live worker heap growth / phase2 execution)",
+        peak_pool.peak_reserved()
+    );
+    assert!(
+        controlled.peak_active() >= 2,
+        "{label}: concurrent Phase-2 gather must overlap >= 2 workers before OOM (peak={})",
+        controlled.peak_active()
+    );
+    lifecycle_wait_for_drain(&controlled, None, 200).await;
+    assert_eq!(
+        controlled.current_active(),
+        0,
+        "{label}: all concurrent Phase-2 gather workers must drain after OOM"
+    );
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "{label}: MemoryPool must settle to 0 after OOM failure"
+    );
+}
+
+/// Verifies live in-flight cancellation during Phase 1 (`phase2_only == false`)
+/// or Phase 2 (`phase2_only == true`): at least 2 workers overlap at a barrier
+/// and park gate while holding live reservations, then `CancellationToken`
+/// aborts execution, drains all worker I/O tasks, and settles `pool.reserved()`
+/// to 0.
+///
+/// # Panics
+///
+/// Panics if overlap, live reservation, cancellation error, worker drain, or
+/// zero residual pool assertions fail.
+async fn assert_lifecycle_in_flight_cancel(
+    plan_ctx: &datafusion::prelude::SessionContext,
+    inner_store: &Arc<dyn object_store::ObjectStore>,
+    phase2_only: bool,
+) {
+    use super::super::test_support::ControlledObjectStore;
+
+    let park_ready = Arc::new(tokio::sync::Notify::new());
+    let (_park_tx, park_rx) = tokio::sync::watch::channel(false);
+    let controlled = Arc::new(
+        ControlledObjectStore::with_overlap_barrier(Arc::clone(inner_store), 2).with_park_gate(
+            2,
+            Arc::clone(&park_ready),
+            park_rx,
+        ),
+    );
+    let cancel = CancellationToken::new();
+    let mut grant = crate::oracle::bindings::OracleExecutionGrant::for_test(
         wyrd_spec::vala::api::QueryClass::Interactive,
     );
-    p2_grant.cancellation = p2_cancel.clone();
-    let p2_pool: Arc<dyn MemoryPool> = Arc::new(
+    grant.cancellation = cancel.clone();
+    let pool: Arc<dyn MemoryPool> = Arc::new(
         datafusion::execution::memory_pool::GreedyMemoryPool::new(16 * 1024 * 1024),
     );
-    let p2_bound_task_ctx = crate::oracle::bindings::bind_test_session(
-        datafusion::prelude::SessionConfig::new().with_target_partitions(4),
-        Arc::clone(&p2_pool),
-        p2_grant,
+    let target_partitions = if phase2_only { 4 } else { 2 };
+    let bound_task_ctx = crate::oracle::bindings::bind_test_session(
+        datafusion::prelude::SessionConfig::new().with_target_partitions(target_partitions),
+        Arc::clone(&pool),
+        grant,
     );
-    let p2_plan = plan_ctx
+    let plan = plan_ctx
         .sql("SELECT event_time, payload_a, payload_b FROM t ORDER BY event_time ASC LIMIT 8")
         .await
         .expect("sql")
         .create_physical_plan()
         .await
         .expect("plan");
-    let p2_fused = super::super::planner::fuse_vortex_plans(p2_plan);
-    let p2_signal = find_top_k_exec(&p2_fused)
-        .expect("expected VortexTopKScanExec for Phase 2 cancellation test")
-        .phase2_started_signal();
-    let p2_store = Arc::new(Phase2OnlyControlledStore::new(
-        Arc::clone(&inner_store),
-        Arc::clone(&p2_controlled),
-        p2_signal,
-        2,
-    ));
-    p2_bound_task_ctx.runtime_env().register_object_store(
+    let fused = super::super::planner::fuse_vortex_plans(plan);
+    let topk_exec = find_top_k_exec(&fused).expect("expected VortexTopKScanExec");
+    let exec_store: Arc<dyn object_store::ObjectStore> = if phase2_only {
+        Arc::new(Phase2OnlyControlledStore::new(
+            Arc::clone(inner_store),
+            Arc::clone(&controlled),
+            topk_exec.phase2_started_signal(),
+            2,
+        ))
+    } else {
+        Arc::clone(&controlled) as Arc<dyn object_store::ObjectStore>
+    };
+    bound_task_ctx.runtime_env().register_object_store(
         &url::Url::parse("memory://topk-cancel/").expect("url"),
-        p2_store as Arc<dyn object_store::ObjectStore>,
+        exec_store,
     );
 
-    let p2_notified = p2_park_ready.notified();
-    let p2_handle = tokio::spawn(async move { collect(p2_fused, p2_bound_task_ctx).await });
-    p2_notified.await;
+    let notified = park_ready.notified();
+    let exec_handle = tokio::spawn(async move { collect(fused, bound_task_ctx).await });
+    notified.await;
 
+    let phase = if phase2_only { "Phase 2" } else { "Phase 1" };
     assert!(
-        p2_controlled.peak_active() >= 2,
-        "at least 2 Phase 2 gather workers must overlap concurrently at the Phase-2 barrier"
+        controlled.peak_active() >= 2,
+        "at least 2 {phase} workers must overlap concurrently at the barrier"
     );
     assert!(
-        p2_pool.reserved() > 0,
-        "concurrent Phase 2 gather workers must hold live reservations before cancellation fires"
+        pool.reserved() > 0,
+        "{phase} workers must hold live reservations before cancellation fires"
     );
 
-    p2_cancel.cancel();
-    let p2_res = p2_handle.await.expect("join p2 exec handle");
+    cancel.cancel();
+    let res = exec_handle.await.expect("join exec handle");
     assert!(
-        p2_res.is_err(),
-        "in-flight Phase 2 cancellation must abort VortexTopKScanExec"
+        res.is_err(),
+        "in-flight {phase} cancellation must abort VortexTopKScanExec"
     );
-    let p2_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
-    while p2_controlled.current_active() != 0 && tokio::time::Instant::now() < p2_deadline {
-        tokio::task::yield_now().await;
-    }
+    // Allow any detached Vortex background I/O task a brief tick to finish
+    // dropping its `ActiveWorkerGuard` after `JoinSet` cancellation drains.
+    lifecycle_wait_for_drain(&controlled, None, 200).await;
     assert_eq!(
-        p2_controlled.current_active(),
+        controlled.current_active(),
         0,
-        "all Phase 2 gather worker I/O tasks must drain before returning"
+        "all {phase} worker I/O tasks must drain before returning"
     );
     assert_eq!(
-        p2_pool.reserved(),
+        pool.reserved(),
         0,
-        "MemoryPool must settle to 0 after Phase 2 in-flight cancellation"
+        "MemoryPool must settle to 0 after {phase} in-flight cancellation"
     );
+}
+
+/// Proves that `VortexTopKScanExec` fails cleanly under both Phase-1 and
+/// Phase-2 boundary OOM pools, and aborts/drains all workers under live
+/// in-flight cancellation with `ControlledObjectStore` (`Barrier` + park
+/// gate), settling `MemoryPool::reserved()` to `0` in every case.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn top_k_scan_live_boundary_oom_and_in_flight_cancellation_settle_to_zero() {
+    let inner_store: Arc<dyn object_store::ObjectStore> =
+        Arc::new(object_store::memory::InMemory::new());
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let schema =
+        lifecycle_write_interleaved_parts(&session, &inner_store, "topk_ctrl", 4096, "x").await;
+
+    // 1. Live boundary OOM (Phase 1 worker heap growth and Phase 2 payload gather).
+    assert_lifecycle_phase1_oom(&session, &inner_store, &schema).await;
+    assert_lifecycle_phase2_oom(&session, &inner_store, &schema).await;
+
+    // 2 & 3. Live in-flight cancellation during Phase 1 and Phase 2.
+    // Register the raw store during planning so listing/metadata does not park,
+    // then swap to `ControlledObjectStore` / `Phase2OnlyControlledStore` for execution.
+    let plan_ctx = lifecycle_register_listing_ctx(
+        session,
+        Arc::clone(&inner_store),
+        schema,
+        "memory://topk-cancel/",
+        "memory://topk-cancel/topk_ctrl/",
+        2,
+    );
+    assert_lifecycle_in_flight_cancel(&plan_ctx, &inner_store, false).await;
+    assert_lifecycle_in_flight_cancel(&plan_ctx, &inner_store, true).await;
 }
 
 /// Verifies tight-grant uncached replacement and primitive dictionary slot
@@ -401,16 +513,12 @@ fn assert_tight_grant_and_prim_dict_retirement(
     );
     let registry = Arc::new(SharedProbeDictCache::new(&limited, None, None));
     let mut uncached = SpanProbeDictResolver::new(registry, &limited, "tight_probe");
-    let entry = uncached
-        .get_str_dict(&tiny, ctx)
-        .expect("uncached probe");
+    let entry = uncached.get_str_dict(&tiny, ctx).expect("uncached probe");
     assert_eq!(entry.bytes_opt(0), Some(b"a".as_slice()));
     assert_eq!(uncached.str_entries.bytes(), 0);
     assert_eq!(limited.reserved(), decode_grant);
     let other = VarBinViewArray::from_iter_str(["b"]).into_array();
-    let next = uncached
-        .get_str_dict(&other, ctx)
-        .expect("replace decode");
+    let next = uncached.get_str_dict(&other, ctx).expect("replace decode");
     assert_eq!(next.bytes_opt(0), Some(b"b".as_slice()));
     uncached.retire_span();
     assert_eq!(limited.reserved(), 0);
@@ -425,8 +533,14 @@ fn assert_tight_grant_and_prim_dict_retirement(
     };
     let col1 = make_col([11_i64, 17]);
     let col2 = make_col([23_i64, 29]);
-    assert_eq!(resolver.read_i64(&col1, 0, ctx).expect("numeric 1"), Some(17));
-    assert_eq!(resolver.read_i64(&col2, 0, ctx).expect("numeric 2"), Some(29));
+    assert_eq!(
+        resolver.read_i64(&col1, 0, ctx).expect("numeric 1"),
+        Some(17)
+    );
+    assert_eq!(
+        resolver.read_i64(&col2, 0, ctx).expect("numeric 2"),
+        Some(29)
+    );
     assert!(
         pool.reserved() > 4 * size_of::<i64>() + 2,
         "promoted primitive cache slots must be admitted"
@@ -470,14 +584,21 @@ fn span_probe_dict_resolver_retires_decoded_dicts_after_span() {
     let (arr2, decoded2) = make_dict("dict_b");
 
     // First distinct dictionary uses inline CacheMap storage (zero slot overhead).
-    let entry1 = resolver.get_str_dict(&arr1, &mut ctx).expect("decode dict 1");
-    assert_eq!(entry1.bytes_opt(0).expect("row 0").len(), "dict_a_0000_".len() + 64);
+    let entry1 = resolver
+        .get_str_dict(&arr1, &mut ctx)
+        .expect("decode dict 1");
+    assert_eq!(
+        entry1.bytes_opt(0).expect("row 0").len(),
+        "dict_a_0000_".len() + 64
+    );
     assert_eq!(pool.reserved(), decoded1);
     assert_eq!(resolver.str_entries.bytes(), 0);
     assert_eq!(shared.slots.size(), 0);
 
     // Second distinct dictionary promotes both CacheMaps to admitted HashMaps.
-    let _ = resolver.get_str_dict(&arr2, &mut ctx).expect("decode dict 2");
+    let _ = resolver
+        .get_str_dict(&arr2, &mut ctx)
+        .expect("decode dict 2");
     let total_decoded = decoded1 + decoded2;
     assert!(
         pool.reserved() >= total_decoded + size_of::<(VortexArrayRef, Arc<RetiringProbeDict>)>(),
@@ -489,14 +610,25 @@ fn span_probe_dict_resolver_retires_decoded_dicts_after_span() {
         "both indexes must be charged in addition to the decoded payloads"
     );
     resolver.retire_span();
-    assert_eq!(pool.reserved(), 0, "retire_span() must settle MemoryPool to 0");
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "retire_span() must settle MemoryPool to 0"
+    );
     assert_eq!(resolver.str_entries.bytes(), 0);
 
-    let alias1 = resolver.get_str_dict_shared(&arr1, &mut ctx).expect("share 1");
-    let alias2 = resolver.get_str_dict_shared(&arr2, &mut ctx).expect("share 2");
+    let alias1 = resolver
+        .get_str_dict_shared(&arr1, &mut ctx)
+        .expect("share 1");
+    let alias2 = resolver
+        .get_str_dict_shared(&arr2, &mut ctx)
+        .expect("share 2");
     let active_bytes = pool.reserved();
     resolver.retire_span();
-    assert!(pool.reserved() < active_bytes, "span slots must retire independently");
+    assert!(
+        pool.reserved() < active_bytes,
+        "span slots must retire independently"
+    );
     assert_eq!(pool.reserved(), total_decoded + shared.slots.size());
     assert!(shared.slots.size() > 0);
     drop(alias1);
@@ -506,20 +638,52 @@ fn span_probe_dict_resolver_retires_decoded_dicts_after_span() {
     assert_tight_grant_and_prim_dict_retirement(&mut resolver, &pool, &mut ctx);
 }
 
-/// Proves that the early-stop ordered ZoneWalk terminates claiming
-/// immediately at the first granule whose exact bound strictly exceeds the
-/// active Top-K threshold (`TOPK_GRANULES_CLAIMED_METRIC` strictly bounded
-/// rather than atomically claiming and skipping every tail granule).
-#[tokio::test]
-async fn top_k_scan_early_stop_ordered_zone_walk_bounds_claimed_granules() {
+/// Returns the `(key [PARQUET:field_id=1], secondary, id)` Int64 schema shared
+/// by ordered ZoneWalk and startup-bound tests.
+fn lifecycle_key_secondary_id_schema() -> SchemaRef {
     let mut key_meta = std::collections::HashMap::new();
     key_meta.insert("PARQUET:field_id".to_owned(), "1".to_owned());
-    let schema = Arc::new(Schema::new(vec![
+    Arc::new(Schema::new(vec![
         Field::new("key", DataType::Int64, false).with_metadata(key_meta),
         Field::new("secondary", DataType::Int64, false),
         Field::new("id", DataType::Int64, false),
-    ]));
+    ]))
+}
 
+/// Returns the `key ASC NULLS LAST, secondary ASC NULLS LAST` [`LexOrdering`].
+///
+/// # Panics
+///
+/// Panics if constructing the two-column [`LexOrdering`] fails.
+fn lifecycle_key_secondary_ordering() -> LexOrdering {
+    LexOrdering::new(vec![
+        PhysicalSortExpr::new(
+            Arc::new(Column::new("key", 0)),
+            SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+        ),
+        PhysicalSortExpr::new(
+            Arc::new(Column::new("secondary", 1)),
+            SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+        ),
+    ])
+    .expect("lex ordering")
+}
+
+/// Builds the 16-granule (32-row) batch and matching [`PartSortEvidence`] for
+/// the early-stop ordered ZoneWalk test.
+///
+/// # Panics
+///
+/// Panics if constructing the Arrow [`RecordBatch`] fails.
+fn lifecycle_build_early_stop_batch_and_evidence(
+    schema: &SchemaRef,
+) -> (RecordBatch, PartSortEvidence) {
     // 16 ordered granules of 2 rows each (32 rows total):
     // - G0 [0..2): (1, 40, 1004), (1, 30, 1003)
     // - G1 [2..4): (1, 10, 1001), (1, 20, 1002)  <- secondary tie winners
@@ -567,7 +731,7 @@ async fn top_k_scan_early_stop_ordered_zone_walk_bounds_claimed_granules() {
     }
 
     let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
+        Arc::clone(schema),
         vec![
             Arc::new(Int64Array::from(keys)),
             Arc::new(Int64Array::from(secondaries)),
@@ -575,16 +739,6 @@ async fn top_k_scan_early_stop_ordered_zone_walk_bounds_claimed_granules() {
         ],
     )
     .expect("batch");
-
-    let (ctx, mut fsc, vs, scan_schema) = setup_vortex_scan_fixture(&[batch], None).await;
-    // Single worker exercises the worker early-stop loop directly without
-    // the multi-worker startup pre-prune path.
-    let single_cfg = datafusion::prelude::SessionConfig::new().with_target_partitions(1);
-    let single_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
-        single_cfg,
-        Arc::clone(&ctx.runtime_env()),
-    );
-
     let prepared_index = SharedPreparedFileIndex::from_uncharged(PreparedFileIndex {
         row_count: 32,
         granule_rows: 2,
@@ -609,6 +763,27 @@ async fn top_k_scan_early_stop_ordered_zone_walk_bounds_claimed_granules() {
         }],
         prepared_index: Some(prepared_index),
     };
+    (batch, evidence)
+}
+
+/// Proves that the early-stop ordered ZoneWalk terminates claiming
+/// immediately at the first granule whose exact bound strictly exceeds the
+/// active Top-K threshold (`TOPK_GRANULES_CLAIMED_METRIC` strictly bounded
+/// rather than atomically claiming and skipping every tail granule).
+#[tokio::test]
+async fn top_k_scan_early_stop_ordered_zone_walk_bounds_claimed_granules() {
+    let schema = lifecycle_key_secondary_id_schema();
+    let (batch, evidence) = lifecycle_build_early_stop_batch_and_evidence(&schema);
+
+    let (ctx, mut fsc, vs, scan_schema) = setup_vortex_scan_fixture(&[batch], None).await;
+    // Single worker exercises the worker early-stop loop directly without
+    // the multi-worker startup pre-prune path.
+    let single_cfg = datafusion::prelude::SessionConfig::new().with_target_partitions(1);
+    let single_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
+        single_cfg,
+        Arc::clone(&ctx.runtime_env()),
+    );
+
     for group in &mut fsc.file_groups {
         let files: Vec<PartitionedFile> = group
             .iter()
@@ -622,24 +797,7 @@ async fn top_k_scan_early_stop_ordered_zone_walk_bounds_claimed_granules() {
         *group = datafusion::datasource::physical_plan::FileGroup::new(files);
     }
 
-    let sort_exprs = LexOrdering::new(vec![
-        PhysicalSortExpr::new(
-            Arc::new(Column::new("key", 0)),
-            SortOptions {
-                descending: false,
-                nulls_first: false,
-            },
-        ),
-        PhysicalSortExpr::new(
-            Arc::new(Column::new("secondary", 1)),
-            SortOptions {
-                descending: false,
-                nulls_first: false,
-            },
-        ),
-    ])
-    .expect("lex ordering");
-
+    let sort_exprs = lifecycle_key_secondary_ordering();
     let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
     let exec = Arc::new(
         VortexTopKScanExec::try_new(sort_exprs, 1, 2, fsc, vs, scan_schema, None)
@@ -965,36 +1123,26 @@ impl object_store::ObjectStore for StartupThenBarrierStore {
     }
 }
 
-/// Proves the 1-granule startup bound-establishment width policy:
-/// - `part-0.vortex` runs alone first to establish `worst_primary = 1`,
-/// - strictly worse tail parts `part-3..part-7` are pruned BEFORE widening
-///   (zero reads, zero claims),
-/// - surviving tied parts `part-1` and `part-2` widen to parallel workers
-///   and prove genuine live concurrent overlap (`peak_active >= 2`) via
-///   `ControlledObjectStore`'s `Barrier`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn top_k_scan_startup_bound_prunes_tail_before_widening_with_live_overlap() {
-    use super::super::test_support::ControlledObjectStore;
-    use vortex::arrow::ArrowSessionExt as _;
-    use vortex::file::WriteOptionsSessionExt as _;
+/// Fixture row specification and primary-key bounds for one part in the
+/// startup-bound pruning test.
+struct StartupPartFixture {
+    /// Leading sort-key column values.
+    keys: Vec<i64>,
+    /// Secondary tie-break column values.
+    secondaries: Vec<i64>,
+    /// Payload row identifier values.
+    ids: Vec<i64>,
+    /// Exact minimum primary key in this part.
+    min_k: i64,
+    /// Exact maximum primary key in this part.
+    max_k: i64,
+}
 
-    struct StartupPartFixture {
-        keys: Vec<i64>,
-        secondaries: Vec<i64>,
-        ids: Vec<i64>,
-        min_k: i64,
-        max_k: i64,
-    }
-
-    let mut key_meta = std::collections::HashMap::new();
-    key_meta.insert("PARQUET:field_id".to_owned(), "1".to_owned());
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("key", DataType::Int64, false).with_metadata(key_meta),
-        Field::new("secondary", DataType::Int64, false),
-        Field::new("id", DataType::Int64, false),
-    ]));
-
-    let part_data = [
+/// Returns the 8-part fixture set: `part-0` establishes the startup bound,
+/// `part-1`/`part-2` tie on the primary key, and `part-3..part-7` are strictly
+/// worse tail parts pruned before widening.
+fn lifecycle_startup_part_fixtures() -> Vec<StartupPartFixture> {
+    vec![
         // part-0: establishes heap_limit=3 bound with primary key = 1
         StartupPartFixture {
             keys: vec![1, 1, 1, 1],
@@ -1054,15 +1202,23 @@ async fn top_k_scan_startup_bound_prunes_tail_before_widening_with_live_overlap(
             min_k: 50,
             max_k: 50,
         },
-    ];
+    ]
+}
 
-    let inner_store: Arc<dyn object_store::ObjectStore> =
-        Arc::new(object_store::memory::InMemory::new());
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-    for (idx, part) in part_data.iter().enumerate() {
+/// Writes `parts` to `topk_startup/part-{idx}.vortex` in `store`.
+///
+/// # Panics
+///
+/// Panics if constructing or writing any part batch fails.
+async fn lifecycle_write_startup_parts(
+    session: &vortex::session::VortexSession,
+    store: &Arc<dyn object_store::ObjectStore>,
+    schema: &SchemaRef,
+    parts: &[StartupPartFixture],
+) {
+    for (idx, part) in parts.iter().enumerate() {
         let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
+            Arc::clone(schema),
             vec![
                 Arc::new(Int64Array::from(part.keys.clone())),
                 Arc::new(Int64Array::from(part.secondaries.clone())),
@@ -1070,74 +1226,18 @@ async fn top_k_scan_startup_bound_prunes_tail_before_widening_with_live_overlap(
             ],
         )
         .expect("part batch");
-        let arr = session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &batch.schema())
-            .expect("arrow to vortex");
-        let path = object_store::path::Path::from(format!("topk_startup/part-{idx}.vortex"));
-        let mut writer =
-            vortex::io::object_store::ObjectStoreWrite::new(Arc::clone(&inner_store), &path)
-                .await
-                .expect("open writer");
-        session
-            .write_options()
-            .write(&mut writer, arr.to_array_stream())
-            .await
-            .expect("write vortex");
-        vortex::io::VortexWrite::shutdown(&mut writer)
-            .await
-            .expect("shutdown");
+        let path = format!("topk_startup/part-{idx}.vortex");
+        lifecycle_write_vortex_batch(session, store, &path, &batch).await;
     }
+}
 
-    let plan_runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-        .build_arc()
-        .expect("plan runtime");
-    plan_runtime.register_object_store(
-        &url::Url::parse("memory://topk-startup/").expect("url"),
-        Arc::clone(&inner_store),
-    );
-    let plan_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
-        datafusion::prelude::SessionConfig::new().with_target_partitions(4),
-        plan_runtime,
-    );
-    let format = Arc::new(vortex_datafusion::VortexFormat::new(session.clone()));
-    let opts =
-        datafusion::datasource::listing::ListingOptions::new(format).with_file_extension(".vortex");
-    let table_url = datafusion::datasource::listing::ListingTableUrl::parse(
-        "memory://topk-startup/topk_startup/",
-    )
-    .expect("url");
-    let table = Arc::new(
-        datafusion::datasource::listing::ListingTable::try_new(
-            datafusion::datasource::listing::ListingTableConfig::new(table_url)
-                .with_listing_options(opts)
-                .with_schema(Arc::clone(&schema)),
-        )
-        .expect("table"),
-    );
-    plan_ctx.register_table("t", table).expect("register");
-    let scan_plan = plan_ctx
-        .sql("SELECT key, secondary, id FROM t")
-        .await
-        .expect("sql")
-        .create_physical_plan()
-        .await
-        .expect("plan");
-    let dse = scan_plan
-        .downcast_ref::<datafusion::datasource::memory::DataSourceExec>()
-        .expect("DataSourceExec");
-    let mut fsc = dse
-        .data_source()
-        .downcast_ref::<FileScanConfig>()
-        .expect("FileScanConfig")
-        .clone();
-    let vs = fsc
-        .file_source()
-        .downcast_ref::<VortexSource>()
-        .expect("VortexSource")
-        .clone();
-
-    // Attach exact `PartSortEvidence` to each part by filename index.
+/// Sorts all files in `fsc` by location and attaches exact [`PartSortEvidence`]
+/// matching `parts` into a single [`datafusion::datasource::physical_plan::FileGroup`].
+///
+/// # Panics
+///
+/// Panics if part row counts do not fit `u64` / `u32`.
+fn lifecycle_attach_startup_evidence(fsc: &mut FileScanConfig, parts: &[StartupPartFixture]) {
     let mut all_files: Vec<PartitionedFile> = fsc
         .file_groups
         .iter()
@@ -1145,7 +1245,7 @@ async fn top_k_scan_startup_bound_prunes_tail_before_widening_with_live_overlap(
         .collect();
     all_files.sort_by(|a, b| a.object_meta.location.cmp(&b.object_meta.location));
     for (idx, file) in all_files.iter_mut().enumerate() {
-        let part = &part_data[idx];
+        let part = &parts[idx];
         let nrows_u64 = u64::try_from(part.keys.len()).expect("fits u64");
         let nrows_u32 = u32::try_from(part.keys.len()).expect("fits u32");
         let g = make_granule(
@@ -1178,60 +1278,23 @@ async fn top_k_scan_startup_bound_prunes_tail_before_widening_with_live_overlap(
     fsc.file_groups = vec![datafusion::datasource::physical_plan::FileGroup::new(
         all_files,
     )];
+}
 
-    let controlled = Arc::new(ControlledObjectStore::with_overlap_barrier(
-        Arc::clone(&inner_store),
-        2,
-    ));
-    let routing_store = Arc::new(StartupThenBarrierStore {
-        inner: Arc::clone(&inner_store),
-        controlled: Arc::clone(&controlled),
-        barrier_files_entered: Mutex::new(std::collections::HashSet::new()),
-        startup_reads: AtomicUsize::new(0),
-        tail_reads: AtomicUsize::new(0),
-    });
-    let exec_runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-        .build_arc()
-        .expect("exec runtime");
-    exec_runtime.register_object_store(
-        &url::Url::parse("memory://topk-startup/").expect("url"),
-        Arc::clone(&routing_store) as Arc<dyn object_store::ObjectStore>,
-    );
-    let exec_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
-        datafusion::prelude::SessionConfig::new().with_target_partitions(4),
-        exec_runtime,
-    );
-
-    let sort_exprs = LexOrdering::new(vec![
-        PhysicalSortExpr::new(
-            Arc::new(Column::new("key", 0)),
-            SortOptions {
-                descending: false,
-                nulls_first: false,
-            },
-        ),
-        PhysicalSortExpr::new(
-            Arc::new(Column::new("secondary", 1)),
-            SortOptions {
-                descending: false,
-                nulls_first: false,
-            },
-        ),
-    ])
-    .expect("lex ordering");
-
-    let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
-    let exec = Arc::new(
-        VortexTopKScanExec::try_new(sort_exprs, 0, 3, fsc, vs, Arc::clone(&schema), None)
-            .expect("top-k scan"),
-    );
-    let batches = collect(
-        Arc::clone(&exec) as Arc<dyn ExecutionPlan>,
-        exec_ctx.task_ctx(),
-    )
-    .await
-    .expect("collect top-k");
-    let combined = concat_batches(&exec.schema(), &batches).expect("concat");
+/// Asserts exact output IDs, startup/tail read counts, live barrier overlap,
+/// granule claim/prune metrics, and zero residual pool bytes for the
+/// startup-bound pruning test.
+///
+/// # Panics
+///
+/// Panics if any output, read-routing, concurrency, metric, or pool invariant fails.
+fn assert_startup_bound_result(
+    exec: &VortexTopKScanExec,
+    batches: &[RecordBatch],
+    routing_store: &StartupThenBarrierStore,
+    controlled: &super::super::test_support::ControlledObjectStore,
+    pool: &dyn MemoryPool,
+) {
+    let combined = concat_batches(&exec.schema(), batches).expect("concat");
     assert_eq!(combined.num_rows(), 3);
     let out_ids = combined
         .column(2)
@@ -1255,43 +1318,122 @@ async fn top_k_scan_startup_bound_prunes_tail_before_widening_with_live_overlap(
     );
     assert_eq!(controlled.current_active(), 0);
     assert_eq!(
-        metric_count(exec.as_ref(), TOPK_GRANULES_CLAIMED_METRIC),
+        metric_count(exec, TOPK_GRANULES_CLAIMED_METRIC),
         Some(3),
         "only startup part-0 plus surviving part-1 and part-2 should be claimed"
     );
     assert_eq!(
-        metric_count(exec.as_ref(), TOPK_GRANULES_PRUNED_METRIC),
+        metric_count(exec, TOPK_GRANULES_PRUNED_METRIC),
         Some(5),
         "all 5 tail parts part-3..part-7 must be pruned before widening"
     );
-    assert_eq!(exec_ctx.runtime_env().memory_pool.reserved(), 0);
+    assert_eq!(pool.reserved(), 0);
 }
 
-/// Proves that concurrent RowId-sorted Phase-2 winner gather across
-/// multiple touched files preserves exact rank order + `OFFSET` when
-/// winning rows are scrambled across files and non-monotonic row indices.
+/// Proves the 1-granule startup bound-establishment width policy:
+/// - `part-0.vortex` runs alone first to establish `worst_primary = 1`,
+/// - strictly worse tail parts `part-3..part-7` are pruned BEFORE widening
+///   (zero reads, zero claims),
+/// - surviving tied parts `part-1` and `part-2` widen to parallel workers
+///   and prove genuine live concurrent overlap (`peak_active >= 2`) via
+///   `ControlledObjectStore`'s `Barrier`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn top_k_scan_concurrent_rowid_sorted_phase2_gather_preserves_rank_and_offset() {
+async fn top_k_scan_startup_bound_prunes_tail_before_widening_with_live_overlap() {
     use super::super::test_support::ControlledObjectStore;
-    use vortex::arrow::ArrowSessionExt as _;
-    use vortex::file::WriteOptionsSessionExt as _;
 
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("key", DataType::Int64, false),
-        Field::new("secondary", DataType::Int64, false),
-        Field::new("payload", DataType::Utf8, false),
-        Field::new("id", DataType::Int64, false),
-    ]));
-
-    // 4 files x 20 rows = 80 rows. Within each file, row order is scrambled
-    // so winning `row_idx` values are non-monotonic in rank order and
-    // interleaved across all 4 files.
-    let mut all_rows: Vec<(i64, i64, String, i64)> = Vec::with_capacity(80);
+    let schema = lifecycle_key_secondary_id_schema();
+    let part_data = lifecycle_startup_part_fixtures();
     let inner_store: Arc<dyn object_store::ObjectStore> =
         Arc::new(object_store::memory::InMemory::new());
     let session =
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    lifecycle_write_startup_parts(&session, &inner_store, &schema, &part_data).await;
 
+    let plan_ctx = lifecycle_register_listing_ctx(
+        session,
+        Arc::clone(&inner_store),
+        Arc::clone(&schema),
+        "memory://topk-startup/",
+        "memory://topk-startup/topk_startup/",
+        4,
+    );
+    let scan_plan = plan_ctx
+        .sql("SELECT key, secondary, id FROM t")
+        .await
+        .expect("sql")
+        .create_physical_plan()
+        .await
+        .expect("plan");
+    let dse = scan_plan
+        .downcast_ref::<DataSourceExec>()
+        .expect("DataSourceExec");
+    let mut fsc = dse
+        .data_source()
+        .downcast_ref::<FileScanConfig>()
+        .expect("FileScanConfig")
+        .clone();
+    let vs = fsc
+        .file_source()
+        .downcast_ref::<VortexSource>()
+        .expect("VortexSource")
+        .clone();
+    lifecycle_attach_startup_evidence(&mut fsc, &part_data);
+
+    let controlled = Arc::new(ControlledObjectStore::with_overlap_barrier(
+        Arc::clone(&inner_store),
+        2,
+    ));
+    let routing_store = Arc::new(StartupThenBarrierStore {
+        inner: inner_store,
+        controlled: Arc::clone(&controlled),
+        barrier_files_entered: Mutex::new(std::collections::HashSet::new()),
+        startup_reads: AtomicUsize::new(0),
+        tail_reads: AtomicUsize::new(0),
+    });
+    let exec_runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+        .build_arc()
+        .expect("exec runtime");
+    exec_runtime.register_object_store(
+        &url::Url::parse("memory://topk-startup/").expect("url"),
+        Arc::clone(&routing_store) as Arc<dyn object_store::ObjectStore>,
+    );
+    let exec_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
+        datafusion::prelude::SessionConfig::new().with_target_partitions(4),
+        exec_runtime,
+    );
+
+    let sort_exprs = lifecycle_key_secondary_ordering();
+    let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+    let exec = Arc::new(
+        VortexTopKScanExec::try_new(sort_exprs, 0, 3, fsc, vs, schema, None).expect("top-k scan"),
+    );
+    let batches = collect(
+        Arc::clone(&exec) as Arc<dyn ExecutionPlan>,
+        exec_ctx.task_ctx(),
+    )
+    .await
+    .expect("collect top-k");
+    assert_startup_bound_result(
+        exec.as_ref(),
+        &batches,
+        routing_store.as_ref(),
+        controlled.as_ref(),
+        exec_ctx.runtime_env().memory_pool.as_ref(),
+    );
+}
+
+/// Writes 4 files of 20 scrambled rows each under `topk_p2/part-{0..4}.vortex`
+/// and returns all 80 rows sorted by `key ASC, secondary DESC, id ASC`.
+///
+/// # Panics
+///
+/// Panics if constructing or writing any part batch fails.
+async fn lifecycle_write_scrambled_phase2_parts(
+    session: &vortex::session::VortexSession,
+    store: &Arc<dyn object_store::ObjectStore>,
+    schema: &SchemaRef,
+) -> Vec<(i64, i64, String, i64)> {
+    let mut all_rows: Vec<(i64, i64, String, i64)> = Vec::with_capacity(80);
     for file_idx in 0..4_i64 {
         let mut ks = Vec::with_capacity(20);
         let mut secs = Vec::with_capacity(20);
@@ -1303,7 +1445,9 @@ async fn top_k_scan_concurrent_rowid_sorted_phase2_gather_preserves_rank_and_off
             let key = (rev * 7 + file_idx * 3) % 23;
             let sec = (r * 5 + file_idx) % 17;
             let id = file_idx * 1000 + r;
-            let payload = format!("f{file_idx}_r{r}_k{key}_s{sec}");
+            let seed = u64::try_from(file_idx * 100 + r + 1).expect("non-negative seed");
+            let pad = lifecycle_incompressible_payload(seed, 5120);
+            let payload = format!("f{file_idx}_r{r}_k{key}_s{sec}_{pad}");
             all_rows.push((key, sec, payload.clone(), id));
             ks.push(key);
             secs.push(sec);
@@ -1311,7 +1455,7 @@ async fn top_k_scan_concurrent_rowid_sorted_phase2_gather_preserves_rank_and_off
             ids.push(id);
         }
         let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
+            Arc::clone(schema),
             vec![
                 Arc::new(Int64Array::from(ks)),
                 Arc::new(Int64Array::from(secs)),
@@ -1320,97 +1464,32 @@ async fn top_k_scan_concurrent_rowid_sorted_phase2_gather_preserves_rank_and_off
             ],
         )
         .expect("batch");
-        let arr = session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &batch.schema())
-            .expect("arrow to vortex");
-        let path = object_store::path::Path::from(format!("topk_p2/part-{file_idx}.vortex"));
-        let mut writer =
-            vortex::io::object_store::ObjectStoreWrite::new(Arc::clone(&inner_store), &path)
-                .await
-                .expect("open writer");
-        session
-            .write_options()
-            .write(&mut writer, arr.to_array_stream())
-            .await
-            .expect("write vortex");
-        vortex::io::VortexWrite::shutdown(&mut writer)
-            .await
-            .expect("shutdown");
+        let path = format!("topk_p2/part-{file_idx}.vortex");
+        lifecycle_write_vortex_batch(session, store, &path, &batch).await;
     }
-
-    // Compute expected top rows for `ORDER BY key ASC, secondary DESC, id ASC OFFSET 3 LIMIT 12`.
     all_rows.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.3.cmp(&b.3))
     });
-    let expected = &all_rows[3..15];
+    all_rows
+}
 
-    let plan_runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-        .build_arc()
-        .expect("plan runtime");
-    plan_runtime.register_object_store(
-        &url::Url::parse("memory://topk-p2/").expect("url"),
-        Arc::clone(&inner_store),
-    );
-    let plan_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
-        datafusion::prelude::SessionConfig::new().with_target_partitions(4),
-        plan_runtime,
-    );
-    let format = Arc::new(vortex_datafusion::VortexFormat::new(session.clone()));
-    let opts =
-        datafusion::datasource::listing::ListingOptions::new(format).with_file_extension(".vortex");
-    let table_url =
-        datafusion::datasource::listing::ListingTableUrl::parse("memory://topk-p2/topk_p2/")
-            .expect("url");
-    let table = Arc::new(
-        datafusion::datasource::listing::ListingTable::try_new(
-            datafusion::datasource::listing::ListingTableConfig::new(table_url)
-                .with_listing_options(opts)
-                .with_schema(Arc::clone(&schema)),
-        )
-        .expect("table"),
-    );
-    plan_ctx.register_table("t", table).expect("register");
-    let plan = plan_ctx
-        .sql("SELECT key, secondary, payload, id FROM t ORDER BY key ASC, secondary DESC, id ASC LIMIT 12 OFFSET 3")
-        .await
-        .expect("sql")
-        .create_physical_plan()
-        .await
-        .expect("plan");
-    let fused = super::super::planner::fuse_vortex_plans(plan);
-    let topk_exec = find_top_k_exec(&fused).expect("expected VortexTopKScanExec");
-    let phase2_signal = topk_exec.phase2_started_signal();
-
-    let controlled = Arc::new(ControlledObjectStore::with_overlap_barrier(
-        Arc::clone(&inner_store),
-        2,
-    ));
-    let p2_only_store = Arc::new(Phase2OnlyControlledStore::new(
-        Arc::clone(&inner_store),
-        Arc::clone(&controlled),
-        phase2_signal,
-        2,
-    ));
-    let exec_runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-        .build_arc()
-        .expect("exec runtime");
-    exec_runtime.register_object_store(
-        &url::Url::parse("memory://topk-p2/").expect("url"),
-        p2_only_store as Arc<dyn object_store::ObjectStore>,
-    );
-    let exec_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
-        datafusion::prelude::SessionConfig::new().with_target_partitions(4),
-        exec_runtime,
-    );
-
-    let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
-    let batches = collect(Arc::clone(&fused), exec_ctx.task_ctx())
-        .await
-        .expect("collect");
-    let combined = concat_batches(&fused.schema(), &batches).expect("concat");
+/// Asserts exact ranked rows, Phase-2 gather metrics, live worker overlap, and
+/// zero residual pool reservation for the concurrent Phase-2 gather test.
+///
+/// # Panics
+///
+/// Panics if row order, payload values, metrics, concurrency, or pool state
+/// deviate from expectations.
+fn assert_phase2_gather_ranks_and_metrics(
+    fused: &Arc<dyn ExecutionPlan>,
+    batches: &[RecordBatch],
+    expected: &[(i64, i64, String, i64)],
+    controlled: &super::super::test_support::ControlledObjectStore,
+    pool: &dyn MemoryPool,
+) {
+    let combined = concat_batches(&fused.schema(), batches).expect("concat");
     assert_eq!(combined.num_rows(), expected.len());
     let out_keys = combined
         .column(0)
@@ -1443,7 +1522,7 @@ async fn top_k_scan_concurrent_rowid_sorted_phase2_gather_preserves_rank_and_off
         );
         assert_eq!(out_ids.value(i), *eid, "rank {i} id mismatch");
     }
-    let topk = find_top_k_exec(&fused).expect("top-k exec");
+    let topk = find_top_k_exec(fused).expect("top-k exec");
     assert_eq!(
         metric_count(topk, TOPK_PAYLOAD_ROWS_GATHERED_METRIC),
         Some(12),
@@ -1459,7 +1538,209 @@ async fn top_k_scan_concurrent_rowid_sorted_phase2_gather_preserves_rank_and_off
         "multi-file Top-K scan + gather must execute concurrently"
     );
     assert_eq!(controlled.current_active(), 0);
-    assert_eq!(exec_ctx.runtime_env().memory_pool.reserved(), 0);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Proves that concurrent RowId-sorted Phase-2 winner gather across
+/// multiple touched files preserves exact rank order + `OFFSET` when
+/// winning rows are scrambled across files and non-monotonic row indices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn top_k_scan_concurrent_rowid_sorted_phase2_gather_preserves_rank_and_offset() {
+    use super::super::test_support::ControlledObjectStore;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Int64, false),
+        Field::new("secondary", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+        Field::new("id", DataType::Int64, false),
+    ]));
+    let inner_store: Arc<dyn object_store::ObjectStore> =
+        Arc::new(object_store::memory::InMemory::new());
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    // 4 files x 20 rows = 80 rows. Within each file, row order is scrambled
+    // so winning `row_idx` values are non-monotonic in rank order and
+    // interleaved across all 4 files.
+    let all_rows = lifecycle_write_scrambled_phase2_parts(&session, &inner_store, &schema).await;
+    let expected = &all_rows[3..15];
+
+    let plan_ctx = lifecycle_register_listing_ctx(
+        session,
+        Arc::clone(&inner_store),
+        schema,
+        "memory://topk-p2/",
+        "memory://topk-p2/topk_p2/",
+        4,
+    );
+    let plan = plan_ctx
+        .sql("SELECT key, secondary, payload, id FROM t ORDER BY key ASC, secondary DESC, id ASC LIMIT 12 OFFSET 3")
+        .await
+        .expect("sql")
+        .create_physical_plan()
+        .await
+        .expect("plan");
+    let fused = super::super::planner::fuse_vortex_plans(plan);
+    let phase2_signal = find_top_k_exec(&fused)
+        .expect("expected VortexTopKScanExec")
+        .phase2_started_signal();
+
+    let controlled = Arc::new(ControlledObjectStore::with_overlap_barrier(
+        Arc::clone(&inner_store),
+        2,
+    ));
+    let p2_only_store = Arc::new(Phase2OnlyControlledStore::new(
+        inner_store,
+        Arc::clone(&controlled),
+        phase2_signal,
+        2,
+    ));
+    let exec_runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+        .build_arc()
+        .expect("exec runtime");
+    exec_runtime.register_object_store(
+        &url::Url::parse("memory://topk-p2/").expect("url"),
+        p2_only_store as Arc<dyn object_store::ObjectStore>,
+    );
+    let exec_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
+        datafusion::prelude::SessionConfig::new().with_target_partitions(4),
+        exec_runtime,
+    );
+
+    let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+    let batches = collect(Arc::clone(&fused), exec_ctx.task_ctx())
+        .await
+        .expect("collect");
+    assert_phase2_gather_ranks_and_metrics(
+        &fused,
+        &batches,
+        expected,
+        controlled.as_ref(),
+        exec_ctx.runtime_env().memory_pool.as_ref(),
+    );
+}
+
+/// Spawns a task that polls `fused.execute(0, task_ctx)` until the returned
+/// oneshot sender signals it to drop the active stream.
+///
+/// # Panics
+///
+/// The spawned task panics if `execute` fails or if the stream yields before
+/// the drop signal arrives.
+fn lifecycle_spawn_parked_stream_drop(
+    fused: Arc<dyn ExecutionPlan>,
+    task_ctx: Arc<TaskContext>,
+    phase: &'static str,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+    let stream_task = tokio::spawn(async move {
+        let mut stream = fused.execute(0, task_ctx).expect("execute");
+        tokio::select! {
+            biased;
+            _ = drop_rx => {
+                drop(stream);
+            }
+            _ = stream.next() => {
+                panic!("{phase} stream must stay parked at barrier until dropped");
+            }
+        }
+    });
+    (drop_tx, stream_task)
+}
+
+/// Verifies that dropping an active [`VortexTopKScanExec`] stream during
+/// Phase 1 (`phase2_only == false`) or Phase 2 (`phase2_only == true`) without
+/// any external parent cancellation cancels child workers via
+/// `CancelOnDropGuard`, drains all I/O guards, and settles `MemoryPool` to 0.
+///
+/// # Panics
+///
+/// Panics if overlap, live reservation, stream task join, worker drain, or
+/// zero residual pool assertions fail.
+async fn assert_lifecycle_active_stream_drop(
+    plan_ctx: &datafusion::prelude::SessionContext,
+    inner_store: &Arc<dyn object_store::ObjectStore>,
+    phase2_only: bool,
+) {
+    use super::super::test_support::ControlledObjectStore;
+
+    let phase = if phase2_only { "Phase 2" } else { "Phase 1" };
+    let plan = plan_ctx
+        .sql("SELECT event_time, payload_a, payload_b FROM t ORDER BY event_time ASC LIMIT 8")
+        .await
+        .expect("sql")
+        .create_physical_plan()
+        .await
+        .expect("plan");
+    let fused = super::super::planner::fuse_vortex_plans(plan);
+    let topk_exec = find_top_k_exec(&fused).expect("expected VortexTopKScanExec");
+
+    let park_ready = Arc::new(tokio::sync::Notify::new());
+    let (_park_tx, park_rx) = tokio::sync::watch::channel(false);
+    let controlled = Arc::new(
+        ControlledObjectStore::with_overlap_barrier(Arc::clone(inner_store), 2).with_park_gate(
+            2,
+            Arc::clone(&park_ready),
+            park_rx,
+        ),
+    );
+    let exec_store: Arc<dyn object_store::ObjectStore> = if phase2_only {
+        Arc::new(Phase2OnlyControlledStore::new(
+            Arc::clone(inner_store),
+            Arc::clone(&controlled),
+            topk_exec.phase2_started_signal(),
+            2,
+        ))
+    } else {
+        Arc::clone(&controlled) as Arc<dyn object_store::ObjectStore>
+    };
+    let pool: Arc<dyn MemoryPool> = Arc::new(
+        datafusion::execution::memory_pool::GreedyMemoryPool::new(16 * 1024 * 1024),
+    );
+    let exec_runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .build_arc()
+        .expect("exec runtime");
+    exec_runtime.register_object_store(
+        &url::Url::parse("memory://topk-drop/").expect("url"),
+        exec_store,
+    );
+    let target_partitions = if phase2_only { 4 } else { 2 };
+    let exec_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
+        datafusion::prelude::SessionConfig::new().with_target_partitions(target_partitions),
+        exec_runtime,
+    );
+
+    let notified = park_ready.notified();
+    let (drop_tx, stream_task) =
+        lifecycle_spawn_parked_stream_drop(fused, exec_ctx.task_ctx(), phase);
+
+    notified.await;
+    assert!(
+        controlled.peak_active() >= 2,
+        "at least 2 {phase} workers must overlap at the barrier"
+    );
+    assert!(
+        pool.reserved() > 0,
+        "{phase} workers must hold live reservations before active stream drop"
+    );
+
+    let _ = drop_tx.send(());
+    stream_task.await.expect("join stream drop task");
+
+    lifecycle_wait_for_drain(&controlled, Some(pool.as_ref()), 500).await;
+    assert_eq!(
+        controlled.current_active(),
+        0,
+        "all {phase} worker I/O tasks must drain after active stream drop"
+    );
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "MemoryPool must settle to 0 after {phase} active stream drop"
+    );
 }
 
 /// Proves that dropping an active [`VortexTopKScanExec`] stream while
@@ -1469,249 +1750,23 @@ async fn top_k_scan_concurrent_rowid_sorted_phase2_gather_preserves_rank_and_off
 /// token), drains all workers, and settles the `MemoryPool` to 0 bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn top_k_scan_active_stream_drop_cancels_workers_and_settles_memory_to_zero() {
-    use super::super::test_support::ControlledObjectStore;
-    use vortex::arrow::ArrowSessionExt as _;
-    use vortex::file::WriteOptionsSessionExt as _;
-
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("event_time", DataType::Int64, false),
-        Field::new("payload_a", DataType::Utf8, false),
-        Field::new("payload_b", DataType::Utf8, false),
-    ]));
-    let big_payload = "z".repeat(1024);
     let inner_store: Arc<dyn object_store::ObjectStore> =
         Arc::new(object_store::memory::InMemory::new());
     let session =
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-    for part_idx in 0..4_i64 {
-        let times: Vec<i64> = (0..32_i64).map(|r| r * 4 + part_idx).collect();
-        let pa: Vec<&str> = vec![big_payload.as_str(); 32];
-        let pb: Vec<&str> = vec![big_payload.as_str(); 32];
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int64Array::from(times)),
-                Arc::new(StringArray::from(pa)),
-                Arc::new(StringArray::from(pb)),
-            ],
-        )
-        .expect("batch");
-        let arr = session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &batch.schema())
-            .expect("arrow to vortex");
-        let path = object_store::path::Path::from(format!("topk_drop/part-{part_idx}.vortex"));
-        let mut writer =
-            vortex::io::object_store::ObjectStoreWrite::new(Arc::clone(&inner_store), &path)
-                .await
-                .expect("open writer");
-        session
-            .write_options()
-            .write(&mut writer, arr.to_array_stream())
-            .await
-            .expect("write vortex");
-        vortex::io::VortexWrite::shutdown(&mut writer)
-            .await
-            .expect("shutdown");
-    }
-
-    let plan_runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-        .build_arc()
-        .expect("plan runtime");
-    plan_runtime.register_object_store(
-        &url::Url::parse("memory://topk-drop/").expect("url"),
+    let schema =
+        lifecycle_write_interleaved_parts(&session, &inner_store, "topk_drop", 1024, "z").await;
+    let plan_ctx = lifecycle_register_listing_ctx(
+        session,
         Arc::clone(&inner_store),
+        schema,
+        "memory://topk-drop/",
+        "memory://topk-drop/topk_drop/",
+        4,
     );
-    let plan_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
-        datafusion::prelude::SessionConfig::new().with_target_partitions(4),
-        plan_runtime,
-    );
-    let format = Arc::new(vortex_datafusion::VortexFormat::new(session.clone()));
-    let opts =
-        datafusion::datasource::listing::ListingOptions::new(format).with_file_extension(".vortex");
-    let table_url =
-        datafusion::datasource::listing::ListingTableUrl::parse("memory://topk-drop/topk_drop/")
-            .expect("url");
-    let table = Arc::new(
-        datafusion::datasource::listing::ListingTable::try_new(
-            datafusion::datasource::listing::ListingTableConfig::new(table_url)
-                .with_listing_options(opts)
-                .with_schema(Arc::clone(&schema)),
-        )
-        .expect("table"),
-    );
-    plan_ctx.register_table("t", table).expect("register");
 
     // Case 1: Active stream drop during Phase 1 (NO external parent cancellation).
-    {
-        let plan = plan_ctx
-            .sql("SELECT event_time, payload_a, payload_b FROM t ORDER BY event_time ASC LIMIT 8")
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let fused = super::super::planner::fuse_vortex_plans(plan);
-        assert!(
-            find_top_k_exec(&fused).is_some(),
-            "expected VortexTopKScanExec for Phase 1 active-stream-drop test"
-        );
-
-        let park_ready = Arc::new(tokio::sync::Notify::new());
-        let (_park_tx, park_rx) = tokio::sync::watch::channel(false);
-        let controlled = Arc::new(
-            ControlledObjectStore::with_overlap_barrier(Arc::clone(&inner_store), 2)
-                .with_park_gate(2, Arc::clone(&park_ready), park_rx),
-        );
-        let pool: Arc<dyn MemoryPool> = Arc::new(
-            datafusion::execution::memory_pool::GreedyMemoryPool::new(16 * 1024 * 1024),
-        );
-        let exec_runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&pool))
-            .build_arc()
-            .expect("exec runtime");
-        exec_runtime.register_object_store(
-            &url::Url::parse("memory://topk-drop/").expect("url"),
-            Arc::clone(&controlled) as Arc<dyn object_store::ObjectStore>,
-        );
-        let exec_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
-            datafusion::prelude::SessionConfig::new().with_target_partitions(2),
-            exec_runtime,
-        );
-        let task_ctx = exec_ctx.task_ctx();
-
-        let notified = park_ready.notified();
-        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
-        let stream_task = tokio::spawn(async move {
-            let mut stream = fused.execute(0, task_ctx).expect("execute");
-            tokio::select! {
-                biased;
-                _ = drop_rx => {
-                    drop(stream);
-                }
-                _ = stream.next() => {
-                    panic!("Phase 1 stream must stay parked at barrier until dropped");
-                }
-            }
-        });
-
-        notified.await;
-        assert!(
-            controlled.peak_active() >= 2,
-            "at least 2 Phase 1 workers must overlap at the barrier"
-        );
-        assert!(
-            pool.reserved() > 0,
-            "Phase 1 workers must hold live reservations before active stream drop"
-        );
-
-        let _ = drop_tx.send(());
-        stream_task.await.expect("join Phase 1 stream drop task");
-
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
-        while (controlled.current_active() != 0 || pool.reserved() != 0)
-            && tokio::time::Instant::now() < deadline
-        {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            controlled.current_active(),
-            0,
-            "all Phase 1 worker I/O tasks must drain after active stream drop"
-        );
-        assert_eq!(
-            pool.reserved(),
-            0,
-            "MemoryPool must settle to 0 after Phase 1 active stream drop"
-        );
-    }
-
+    assert_lifecycle_active_stream_drop(&plan_ctx, &inner_store, false).await;
     // Case 2: Active stream drop during Phase 2 (NO external parent cancellation).
-    {
-        let plan = plan_ctx
-            .sql("SELECT event_time, payload_a, payload_b FROM t ORDER BY event_time ASC LIMIT 8")
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let fused = super::super::planner::fuse_vortex_plans(plan);
-        let p2_signal = find_top_k_exec(&fused)
-            .expect("expected VortexTopKScanExec for Phase 2 active-stream-drop test")
-            .phase2_started_signal();
-
-        let p2_park_ready = Arc::new(tokio::sync::Notify::new());
-        let (_p2_park_tx, p2_park_rx) = tokio::sync::watch::channel(false);
-        let p2_controlled = Arc::new(
-            ControlledObjectStore::with_overlap_barrier(Arc::clone(&inner_store), 2)
-                .with_park_gate(2, Arc::clone(&p2_park_ready), p2_park_rx),
-        );
-        let p2_store = Arc::new(Phase2OnlyControlledStore::new(
-            Arc::clone(&inner_store),
-            Arc::clone(&p2_controlled),
-            p2_signal,
-            2,
-        ));
-        let p2_pool: Arc<dyn MemoryPool> = Arc::new(
-            datafusion::execution::memory_pool::GreedyMemoryPool::new(16 * 1024 * 1024),
-        );
-        let exec_runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&p2_pool))
-            .build_arc()
-            .expect("exec runtime");
-        exec_runtime.register_object_store(
-            &url::Url::parse("memory://topk-drop/").expect("url"),
-            p2_store as Arc<dyn object_store::ObjectStore>,
-        );
-        let exec_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
-            datafusion::prelude::SessionConfig::new().with_target_partitions(4),
-            exec_runtime,
-        );
-        let task_ctx = exec_ctx.task_ctx();
-
-        let notified = p2_park_ready.notified();
-        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
-        let stream_task = tokio::spawn(async move {
-            let mut stream = fused.execute(0, task_ctx).expect("execute");
-            tokio::select! {
-                biased;
-                _ = drop_rx => {
-                    drop(stream);
-                }
-                _ = stream.next() => {
-                    panic!("Phase 2 stream must stay parked at barrier until dropped");
-                }
-            }
-        });
-
-        notified.await;
-        assert!(
-            p2_controlled.peak_active() >= 2,
-            "at least 2 Phase 2 workers must overlap at the barrier"
-        );
-        assert!(
-            p2_pool.reserved() > 0,
-            "Phase 2 workers must hold live reservations before active stream drop"
-        );
-
-        let _ = drop_tx.send(());
-        stream_task.await.expect("join Phase 2 stream drop task");
-
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
-        while (p2_controlled.current_active() != 0 || p2_pool.reserved() != 0)
-            && tokio::time::Instant::now() < deadline
-        {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            p2_controlled.current_active(),
-            0,
-            "all Phase 2 worker I/O tasks must drain after active stream drop"
-        );
-        assert_eq!(
-            p2_pool.reserved(),
-            0,
-            "MemoryPool must settle to 0 after Phase 2 active stream drop"
-        );
-    }
+    assert_lifecycle_active_stream_drop(&plan_ctx, &inner_store, true).await;
 }

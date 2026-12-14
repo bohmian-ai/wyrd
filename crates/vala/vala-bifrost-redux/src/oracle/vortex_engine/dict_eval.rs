@@ -73,10 +73,17 @@ use crate::storage::DecodedOnPairCache;
 
 pub mod cache;
 pub mod compact;
+mod emptiness;
+mod eval;
 pub use cache::{CacheMap, CachedEvalResult, ChargedDictResult};
 use cache::{
     estimate_arrow_output_bytes, estimate_scalar_array_bytes, eval_var_width_expr_chunked,
 };
+pub(crate) use emptiness::length_and_emptiness_only_col_ids;
+use emptiness::{try_eval_native_emptiness_dict, try_eval_native_emptiness_on_col};
+pub(crate) use eval::{DictEvalCtx, materialize_computed_cols};
+#[cfg(test)]
+use eval::{DictEvalEnv, try_eval_on_dict_values};
 pub mod length;
 
 #[cfg(test)]
@@ -86,14 +93,13 @@ use compact::{
     eval_native_prefix_delim_flat, eval_native_prefix_delim_inner,
     eval_native_prefix_delim_varbinview, try_compact_str_values,
 };
+pub(crate) use length::utf8_char_len;
 use length::{
     build_scaled_length_from_cached, compute_native_dict_byte_lengths,
     compute_native_dict_char_lengths, try_eval_native_byte_length, try_eval_native_char_length,
-    try_eval_native_emptiness_dict, try_eval_native_emptiness_on_col,
     try_eval_native_length_on_col, try_eval_native_timestamp_part,
     try_eval_native_timestamp_part_packed,
 };
-pub(crate) use length::{length_and_emptiness_only_col_ids, utf8_char_len};
 
 /// Sentinel compacted dictionary ID representing a SQL `NULL` value.
 pub const COMPACT_NULL_ID: u32 = u32::MAX;
@@ -1130,6 +1136,88 @@ impl SharedDictEvalRegistry {
         self.get_or_eval_with_cancel(source_values, expr_idx, self.cancellation.as_ref(), build)
     }
 
+    /// Waits on `self.flight_done` until an in-flight leader settles, polling
+    /// periodically when `cancel` is attached so cancellation interrupts promptly.
+    fn wait_for_flight<'a>(
+        &self,
+        guard: std::sync::MutexGuard<'a, DictEvalRegistryState>,
+        cancel: Option<&CancellationToken>,
+    ) -> std::sync::MutexGuard<'a, DictEvalRegistryState> {
+        if cancel.is_some() {
+            let (next_guard, _) = self
+                .flight_done
+                .wait_timeout(
+                    guard,
+                    crate::storage::single_flight::SYNC_CANCEL_POLL_INTERVAL,
+                )
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            next_guard
+        } else {
+            self.flight_done
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+    }
+
+    /// Resolves a single-flight dictionary evaluation slot under lock: returns
+    /// a cache hit, declines optional admission, or registers this thread as leader.
+    fn acquire_eval_flight(
+        &self,
+        key: DictEvalKey,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<FlightAcquire<Arc<ChargedDictResult>>> {
+        let current_tid = std::thread::current().id();
+        let mut guard = self.inner.lock().map_err(|_| {
+            DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
+        })?;
+        loop {
+            if let Some(existing) = guard.entries.get(&key) {
+                return Ok(FlightAcquire::Hit(Arc::clone(existing)));
+            }
+            if let Some(&owner) = guard.in_flight.get(&key) {
+                if owner == current_tid {
+                    return Err(DataFusionError::Execution(
+                        "re-entrant dictionary evaluation on same thread".to_owned(),
+                    ));
+                }
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(DataFusionError::Execution(
+                        "dictionary evaluation cancelled".to_owned(),
+                    ));
+                }
+                #[cfg(test)]
+                {
+                    guard.waiters += 1;
+                    self.waiter_arrived.notify_all();
+                }
+                guard = self.wait_for_flight(guard, cancel);
+                #[cfg(test)]
+                {
+                    guard.waiters = guard.waiters.saturating_sub(1);
+                }
+            } else {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(DataFusionError::Execution(
+                        "dictionary evaluation cancelled".to_owned(),
+                    ));
+                }
+                if !pool_can_fit(&self.pool, ChargedDictResult::HANDLE_BYTES) {
+                    return Ok(FlightAcquire::Declined);
+                }
+                let DictEvalRegistryState {
+                    in_flight,
+                    reservation,
+                    ..
+                } = &mut *guard;
+                if optional_cache(in_flight.try_reserve_slot(reservation))?.is_none() {
+                    return Ok(FlightAcquire::Declined);
+                }
+                in_flight.insert(key, current_tid);
+                return Ok(FlightAcquire::Leader);
+            }
+        }
+    }
+
     /// Checks cancellation before starting work and before publishing a built
     /// result. A leader declining evaluation still returns `None` to its caller.
     ///
@@ -1146,70 +1234,10 @@ impl SharedDictEvalRegistry {
         build: impl FnOnce(&mut MemoryReservation) -> DataFusionResult<Option<CachedEvalResult>>,
     ) -> DataFusionResult<Option<Arc<ChargedDictResult>>> {
         let key = (source_values.addr(), expr_idx);
-        let current_tid = std::thread::current().id();
-        {
-            let mut guard = self.inner.lock().map_err(|_| {
-                DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
-            })?;
-            loop {
-                if let Some(existing) = guard.entries.get(&key) {
-                    return Ok(Some(Arc::clone(existing)));
-                }
-                if let Some(&owner) = guard.in_flight.get(&key) {
-                    if owner == current_tid {
-                        return Err(DataFusionError::Execution(
-                            "re-entrant dictionary evaluation on same thread".to_owned(),
-                        ));
-                    }
-                    if cancel.is_some_and(CancellationToken::is_cancelled) {
-                        return Err(DataFusionError::Execution(
-                            "dictionary evaluation cancelled".to_owned(),
-                        ));
-                    }
-                    #[cfg(test)]
-                    {
-                        guard.waiters += 1;
-                        self.waiter_arrived.notify_all();
-                    }
-                    guard = if cancel.is_some() {
-                        let (next_guard, _) = self
-                            .flight_done
-                            .wait_timeout(
-                                guard,
-                                crate::storage::single_flight::SYNC_CANCEL_POLL_INTERVAL,
-                            )
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        next_guard
-                    } else {
-                        self.flight_done
-                            .wait(guard)
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    };
-                    #[cfg(test)]
-                    {
-                        guard.waiters = guard.waiters.saturating_sub(1);
-                    }
-                } else {
-                    if cancel.is_some_and(CancellationToken::is_cancelled) {
-                        return Err(DataFusionError::Execution(
-                            "dictionary evaluation cancelled".to_owned(),
-                        ));
-                    }
-                    if !pool_can_fit(&self.pool, ChargedDictResult::HANDLE_BYTES) {
-                        return Ok(None);
-                    }
-                    let DictEvalRegistryState {
-                        in_flight,
-                        reservation,
-                        ..
-                    } = &mut *guard;
-                    if optional_cache(in_flight.try_reserve_slot(reservation))?.is_none() {
-                        return Ok(None);
-                    }
-                    in_flight.insert(key, current_tid);
-                    break;
-                }
-            }
+        match self.acquire_eval_flight(key, cancel)? {
+            FlightAcquire::Hit(existing) => return Ok(Some(existing)),
+            FlightAcquire::Declined => return Ok(None),
+            FlightAcquire::Leader => {}
         }
 
         let mut flight_guard = InFlightGuard {
@@ -1295,20 +1323,7 @@ impl SharedDictEvalRegistry {
                             "dictionary evaluation cancelled".to_owned(),
                         ));
                     }
-                    guard = if cancel.is_some() {
-                        let (next_guard, _) = self
-                            .flight_done
-                            .wait_timeout(
-                                guard,
-                                crate::storage::single_flight::SYNC_CANCEL_POLL_INTERVAL,
-                            )
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        next_guard
-                    } else {
-                        self.flight_done
-                            .wait(guard)
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    };
+                    guard = self.wait_for_flight(guard, cancel);
                 } else {
                     if cancel.is_some_and(CancellationToken::is_cancelled) {
                         return Err(DataFusionError::Execution(
@@ -1361,6 +1376,64 @@ impl SharedDictEvalRegistry {
         }
     }
 
+    /// Resolves a single-flight native length-table slot under lock: returns
+    /// a cache hit, declines optional admission, or registers this thread as leader.
+    fn acquire_length_flight(
+        &self,
+        addr: usize,
+        kind: LengthKind,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<FlightAcquire<Arc<CachedDictByteLengths>>> {
+        let flight_key = (addr, kind);
+        let current_tid = std::thread::current().id();
+        let mut guard = self.inner.lock().map_err(|_| {
+            DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
+        })?;
+        loop {
+            if let Some(existing) = guard.sources.get(&addr).and_then(|s| match kind {
+                LengthKind::Bytes => s.bytes.as_ref(),
+                LengthKind::Chars => s.chars.as_ref(),
+            }) {
+                return Ok(FlightAcquire::Hit(Arc::clone(existing)));
+            }
+            if let Some(&owner) = guard.in_flight_lengths.get(&flight_key) {
+                if owner == current_tid {
+                    return Err(DataFusionError::Execution(
+                        "re-entrant dictionary length computation on same thread".to_owned(),
+                    ));
+                }
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(DataFusionError::Execution(
+                        "dictionary evaluation cancelled".to_owned(),
+                    ));
+                }
+                guard = self.wait_for_flight(guard, cancel);
+            } else {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(DataFusionError::Execution(
+                        "dictionary evaluation cancelled".to_owned(),
+                    ));
+                }
+                if !pool_can_fit(
+                    &self.pool,
+                    size_of::<CachedDictByteLengths>() + 2 * size_of::<usize>(),
+                ) {
+                    return Ok(FlightAcquire::Declined);
+                }
+                let DictEvalRegistryState {
+                    in_flight_lengths,
+                    reservation,
+                    ..
+                } = &mut *guard;
+                if optional_cache(in_flight_lengths.try_reserve_slot(reservation))?.is_none() {
+                    return Ok(FlightAcquire::Declined);
+                }
+                in_flight_lengths.insert(flight_key, current_tid);
+                return Ok(FlightAcquire::Leader);
+            }
+        }
+    }
+
     /// Single-flight optional lookup-or-compute for native per-entry byte or
     /// character lengths. Refusal from memory admission degrades cleanly to
     /// `Ok(None)` so callers fall back to the direct uncached path.
@@ -1373,67 +1446,10 @@ impl SharedDictEvalRegistry {
         let cancel = self.cancellation.as_ref();
         let addr = source_values.addr();
         let flight_key = (addr, kind);
-        let current_tid = std::thread::current().id();
-        {
-            let mut guard = self.inner.lock().map_err(|_| {
-                DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
-            })?;
-            loop {
-                if let Some(existing) = guard.sources.get(&addr).and_then(|s| match kind {
-                    LengthKind::Bytes => s.bytes.as_ref(),
-                    LengthKind::Chars => s.chars.as_ref(),
-                }) {
-                    return Ok(Some(Arc::clone(existing)));
-                }
-                if let Some(&owner) = guard.in_flight_lengths.get(&flight_key) {
-                    if owner == current_tid {
-                        return Err(DataFusionError::Execution(
-                            "re-entrant dictionary length computation on same thread".to_owned(),
-                        ));
-                    }
-                    if cancel.is_some_and(CancellationToken::is_cancelled) {
-                        return Err(DataFusionError::Execution(
-                            "dictionary evaluation cancelled".to_owned(),
-                        ));
-                    }
-                    guard = if cancel.is_some() {
-                        let (next_guard, _) = self
-                            .flight_done
-                            .wait_timeout(
-                                guard,
-                                crate::storage::single_flight::SYNC_CANCEL_POLL_INTERVAL,
-                            )
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        next_guard
-                    } else {
-                        self.flight_done
-                            .wait(guard)
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    };
-                } else {
-                    if cancel.is_some_and(CancellationToken::is_cancelled) {
-                        return Err(DataFusionError::Execution(
-                            "dictionary evaluation cancelled".to_owned(),
-                        ));
-                    }
-                    if !pool_can_fit(
-                        &self.pool,
-                        size_of::<CachedDictByteLengths>() + 2 * size_of::<usize>(),
-                    ) {
-                        return Ok(None);
-                    }
-                    let DictEvalRegistryState {
-                        in_flight_lengths,
-                        reservation,
-                        ..
-                    } = &mut *guard;
-                    if optional_cache(in_flight_lengths.try_reserve_slot(reservation))?.is_none() {
-                        return Ok(None);
-                    }
-                    in_flight_lengths.insert(flight_key, current_tid);
-                    break;
-                }
-            }
+        match self.acquire_length_flight(addr, kind, cancel)? {
+            FlightAcquire::Hit(existing) => return Ok(Some(existing)),
+            FlightAcquire::Declined => return Ok(None),
+            FlightAcquire::Leader => {}
         }
 
         let mut flight_guard = LengthFlightGuard {
@@ -1827,634 +1843,14 @@ impl DictEvalCache {
     }
 }
 
-/// Borrowed query and worker context for dictionary-lifted expression evaluation.
-pub(crate) struct DictEvalCtx<'a> {
-    /// Worker-local L1 pointer cache and sparsity tracker.
-    pub(crate) cache: &'a mut DictEvalCache,
-    /// Query-scoped single-flight dictionary evaluation registry.
-    pub(crate) shared_eval: &'a SharedDictEvalRegistry,
-    /// Optional shared borrowed string dictionary registry.
-    pub(crate) shared_dicts: Option<&'a SharedBorrowedDictRegistry>,
-    /// Vortex session for Arrow-to-Vortex array conversion.
-    pub(crate) session: &'a VortexSession,
-    /// Worker Vortex execution context.
-    pub(crate) ctx: &'a mut ExecutionCtx,
-}
-
-/// Materializes all `computed_cols` onto `seg.columns` in order so downstream
-/// operators index computed columns identically to raw scan columns.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] if expression evaluation or Arrow/Vortex
-/// conversion fails on actually referenced rows.
-pub(crate) fn materialize_computed_cols(
-    seg: &mut DecodedSegment,
-    computed_cols: &[ComputedColSpec],
-    eval_ctx: &mut DictEvalCtx<'_>,
-) -> DataFusionResult<()> {
-    if computed_cols.is_empty() || seg.len == 0 {
-        return Ok(());
-    }
-    let mut new_cols = Vec::with_capacity(computed_cols.len());
-    for (expr_idx, spec) in computed_cols.iter().enumerate() {
-        let col = eval_computed_col(seg, expr_idx, spec, eval_ctx)?;
-        new_cols.push(col);
-    }
-    seg.columns.extend(new_cols);
-    Ok(())
-}
-
-/// Evaluates one [`ComputedColSpec`] against `seg`, lifting over
-/// [`VortexColumn::Dict`] through [`SharedDictEvalRegistry`] or executing native
-/// primitive kernels when eligible and falling back cleanly otherwise.
-fn eval_computed_col(
-    seg: &DecodedSegment,
-    expr_idx: usize,
-    spec: &ComputedColSpec,
-    eval_ctx: &mut DictEvalCtx<'_>,
-) -> DataFusionResult<VortexColumn> {
-    if let Some(NativeKernel::TimestampSecondsPart(part)) = spec.native_kernel
-        && spec.input_proj_cols.len() == 1
-    {
-        match &seg.columns[spec.input_proj_cols[0]] {
-            VortexColumn::Primitive {
-                array,
-                validity,
-                offset,
-                len,
-            } => {
-                if let Some(col) = try_eval_native_timestamp_part(
-                    array,
-                    validity,
-                    *offset,
-                    *len,
-                    part,
-                    spec.output_field.data_type(),
-                ) {
-                    return Ok(col);
-                }
-            }
-            VortexColumn::PackedPrimitive {
-                array,
-                validity,
-                offset,
-                len,
-            } => {
-                if let Some(col) = try_eval_native_timestamp_part_packed(
-                    array,
-                    validity,
-                    *offset,
-                    *len,
-                    part,
-                    spec.output_field.data_type(),
-                    eval_ctx.ctx,
-                )? {
-                    return Ok(col);
-                }
-            }
-            _ => {}
-        }
-    }
-    if spec.input_proj_cols.len() == 1
-        && let Some(kernel @ (NativeKernel::IsNonEmpty | NativeKernel::IsEmpty)) =
-            spec.native_kernel
-    {
-        match &seg.columns[spec.input_proj_cols[0]] {
-            VortexColumn::Dict {
-                codes,
-                codes_validity,
-                values,
-                compacted: None,
-                offset,
-                len,
-                ..
-            } => {
-                if let Some((col, reservation)) = try_eval_native_emptiness_dict(
-                    (codes, codes_validity, values, *offset, *len),
-                    kernel,
-                    eval_ctx.shared_eval,
-                    eval_ctx.ctx,
-                )? {
-                    eval_ctx
-                        .cache
-                        .retain_segment(reservation, eval_ctx.shared_eval)?;
-                    return Ok(col);
-                }
-            }
-            other => {
-                if let Some((col, reservation)) = try_eval_native_emptiness_on_col(
-                    other,
-                    kernel,
-                    &eval_ctx.shared_eval.pool,
-                    eval_ctx.ctx,
-                )? {
-                    eval_ctx
-                        .cache
-                        .retain_segment(reservation, eval_ctx.shared_eval)?;
-                    return Ok(col);
-                }
-            }
-        }
-    }
-    if spec.input_proj_cols.len() == 1
-        && !matches!(spec.output_field.data_type(), DataType::Boolean)
-        && let VortexColumn::Dict {
-            codes,
-            codes_validity,
-            values,
-            offset,
-            len,
-            ..
-        } = &seg.columns[spec.input_proj_cols[0]]
-    {
-        // When the expression maps NULL -> non-null (e.g. COALESCE) and this
-        // segment actually contains null codes, evaluate on the segment directly
-        // to preserve exact SQL null semantics.
-        let needs_null_remap = spec.maps_null_to_non_null && !codes_validity.all_true();
-        if !needs_null_remap {
-            if let Some(cached) = eval_ctx.cache.get(values, expr_idx) {
-                let (col, maybe_res) = cached_result_to_col(
-                    cached,
-                    codes,
-                    codes_validity,
-                    *offset,
-                    *len,
-                    eval_ctx.shared_eval,
-                )?;
-                if let Some(res) = maybe_res {
-                    eval_ctx.cache.retain_segment(res, eval_ctx.shared_eval)?;
-                }
-                return Ok(col);
-            }
-            if let Some(shared_hit) = eval_ctx.shared_eval.get_if_cached(values, expr_idx)? {
-                eval_ctx.cache.insert(
-                    values,
-                    expr_idx,
-                    Arc::clone(&shared_hit),
-                    eval_ctx.shared_eval,
-                );
-                let (col, maybe_res) = cached_result_to_col(
-                    &shared_hit,
-                    codes,
-                    codes_validity,
-                    *offset,
-                    *len,
-                    eval_ctx.shared_eval,
-                )?;
-                if let Some(res) = maybe_res {
-                    eval_ctx.cache.retain_segment(res, eval_ctx.shared_eval)?;
-                }
-                return Ok(col);
-            }
-            // Native kernels operate on the encoded input. Generic expressions
-            // pay for gathering the input and materializing the output per row.
-            let allow_full_dict = spec.native_kernel.is_some() || {
-                let rows =
-                    eval_ctx
-                        .cache
-                        .record_seen_rows(values, expr_idx, *len, eval_ctx.shared_eval);
-                let input = spec
-                    .input_schema
-                    .field(0)
-                    .data_type()
-                    .primitive_width()
-                    .unwrap_or(size_of::<ByteView>());
-                let output = spec
-                    .output_field
-                    .data_type()
-                    .primitive_width()
-                    .unwrap_or(size_of::<ByteView>());
-                rows.saturating_mul(input.saturating_add(output))
-                    >= values.len().saturating_mul(output)
-            };
-            let cancel = eval_ctx.shared_eval.cancellation.as_ref().or_else(|| {
-                eval_ctx
-                    .shared_dicts
-                    .and_then(SharedBorrowedDictRegistry::cancellation)
-            });
-            if allow_full_dict
-                && let Some(eval_res) = eval_ctx.shared_eval.get_or_eval_with_cancel(
-                    values,
-                    expr_idx,
-                    cancel,
-                    |eval_reservation| {
-                        let env = DictEvalEnv {
-                            shared_eval: eval_ctx.shared_eval,
-                            shared_dicts: eval_ctx.shared_dicts,
-                            session: eval_ctx.session,
-                        };
-                        try_eval_on_dict_values(
-                            values,
-                            spec,
-                            eval_ctx.cache,
-                            &env,
-                            eval_reservation,
-                            eval_ctx.ctx,
-                        )
-                    },
-                )?
-            {
-                eval_ctx.cache.insert(
-                    values,
-                    expr_idx,
-                    Arc::clone(&eval_res),
-                    eval_ctx.shared_eval,
-                );
-                let (col, maybe_res) = cached_result_to_col(
-                    &eval_res,
-                    codes,
-                    codes_validity,
-                    *offset,
-                    *len,
-                    eval_ctx.shared_eval,
-                )?;
-                if let Some(res) = maybe_res {
-                    eval_ctx.cache.retain_segment(res, eval_ctx.shared_eval)?;
-                }
-                return Ok(col);
-            }
-        }
-    }
-    if spec.input_proj_cols.len() == 1
-        && let Some(
-            kernel
-            @ (NativeKernel::ByteLength | NativeKernel::BitLength | NativeKernel::CharLength),
-        ) = spec.native_kernel
-        && !matches!(
-            &seg.columns[spec.input_proj_cols[0]],
-            VortexColumn::Dict { .. }
-        )
-        && let Some((col, reservation)) = try_eval_native_length_on_col(
-            &seg.columns[spec.input_proj_cols[0]],
-            kernel,
-            spec.output_field.data_type(),
-            &eval_ctx.shared_eval.pool,
-            eval_ctx.ctx,
-        )?
-    {
-        eval_ctx
-            .cache
-            .retain_segment(reservation, eval_ctx.shared_eval)?;
-        return Ok(col);
-    }
-    if spec
-        .input_schema
-        .fields()
-        .iter()
-        .any(|f| is_str_or_bin_type(f.data_type()))
-    {
-        eval_ctx
-            .shared_eval
-            .record_full_string_fallback_rows(seg.len);
-    }
-    let (col, rowwise_res) =
-        eval_segment_rowwise(seg, spec, &eval_ctx.shared_eval.pool, eval_ctx.ctx)?;
-    eval_ctx
-        .cache
-        .retain_segment(rowwise_res, eval_ctx.shared_eval)?;
-    Ok(col)
-}
-
-/// Converts a [`ChargedDictResult`] into a [`VortexColumn`] sharing the
-/// dictionary's original `codes` and `codes_validity`.
-///
-/// For dictionary value results, binds a cloned `Arc<ChargedDictResult>` onto
-/// `DictCodes::Charged` so memory remains charged until the returned column is
-/// dropped. For constant scalars, pre-admits the expanded array footprint
-/// against `shared_eval`'s query memory pool BEFORE calling
-/// `ScalarValue::to_array_of_size(len)` and returns the reservation for
-/// segment retention.
-fn cached_result_to_col(
-    cached: &Arc<ChargedDictResult>,
-    codes: &DictCodes,
-    codes_validity: &Mask,
-    offset: usize,
-    len: usize,
-    shared_eval: &SharedDictEvalRegistry,
-) -> DataFusionResult<(VortexColumn, Option<MemoryReservation>)> {
-    match cached.as_ref().as_ref() {
-        CachedEvalResult::Values { values, compacted } => Ok((
-            VortexColumn::Dict {
-                codes: codes.with_charged(Arc::clone(cached)),
-                codes_validity: codes_validity.clone(),
-                values: values.clone(),
-                compacted: compacted.clone(),
-                offset,
-                len,
-            },
-            None,
-        )),
-        CachedEvalResult::Constant(scalar) => {
-            let res = shared_eval.new_eval_scratch_reservation();
-            let est_bytes = estimate_scalar_array_bytes(scalar, len);
-            res.try_grow(est_bytes)?;
-            let arr = scalar.to_array_of_size(len)?;
-            res.try_resize(arr.get_array_memory_size())?;
-            Ok((
-                VortexColumn::ArrowFallback {
-                    array: arr,
-                    offset: 0,
-                    len,
-                },
-                Some(res),
-            ))
-        }
-    }
-}
-
-/// Immutable shared registries and session borrowed during dictionary evaluation.
-struct DictEvalEnv<'a> {
-    /// Query-scoped single-flight dictionary evaluation registry.
-    shared_eval: &'a SharedDictEvalRegistry,
-    /// Optional shared borrowed string dictionary registry.
-    shared_dicts: Option<&'a SharedBorrowedDictRegistry>,
-    /// Vortex session for Arrow-to-Vortex array conversion.
-    session: &'a VortexSession,
-}
-
-/// Attempts to evaluate `spec` once over the dictionary's `values` array,
-/// automatically compacting low-cardinality GROUP BY key outputs
-/// when the remap and unique values cost less than plain views.
-///
-/// Pre-reserves scratch and output capacity on `eval_reservation` before
-/// allocating so tight query memory pools fail cleanly with
-/// [`DataFusionError::ResourcesExhausted`].
-///
-/// Returns `Ok(None)` if full-dict evaluation returns an error (e.g. a fallible
-/// `CAST` on an unreferenced filtered-out dictionary entry), signaling the caller
-/// to fall back cleanly to segment row-wise evaluation.
-///
-/// # Errors
-///
-/// Returns decoding, conversion, or required allocation failures.
-fn try_eval_on_dict_values(
-    values: &VortexArrayRef,
-    spec: &ComputedColSpec,
-    cache: &mut DictEvalCache,
-    env: &DictEvalEnv<'_>,
-    eval_reservation: &mut MemoryReservation,
-    ctx: &mut ExecutionCtx,
-) -> DataFusionResult<Option<CachedEvalResult>> {
-    // 1. Native Vortex ByteLength / BitLength / CharLength kernel fast path.
-    if let Some(kernel @ (NativeKernel::ByteLength | NativeKernel::BitLength)) = spec.native_kernel
-    {
-        if let Some(cached_lens) = env.shared_eval.get_or_compute_byte_lengths(values, ctx)? {
-            match build_scaled_length_from_cached(
-                &cached_lens,
-                kernel,
-                spec.output_field.data_type(),
-                eval_reservation,
-            ) {
-                Ok(Some(res)) => {
-                    return Ok(Some(CachedEvalResult::Values {
-                        values: res,
-                        compacted: None,
-                    }));
-                }
-                Ok(None) => {}
-                Err(DataFusionError::ResourcesExhausted(_)) => {
-                    drop(cached_lens);
-                    env.shared_eval
-                        .evict_optional_length_cache(values, LengthKind::Bytes);
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        if let Some(res) = try_eval_native_byte_length(
-            values,
-            kernel,
-            spec.output_field.data_type(),
-            eval_reservation,
-            ctx,
-        )? {
-            return Ok(Some(CachedEvalResult::Values {
-                values: res,
-                compacted: None,
-            }));
-        }
-    }
-    if let Some(NativeKernel::CharLength) = spec.native_kernel {
-        if let Some(cached_lens) = env.shared_eval.get_or_compute_char_lengths(values, ctx)? {
-            match build_scaled_length_from_cached(
-                &cached_lens,
-                NativeKernel::CharLength,
-                spec.output_field.data_type(),
-                eval_reservation,
-            ) {
-                Ok(Some(res)) => {
-                    return Ok(Some(CachedEvalResult::Values {
-                        values: res,
-                        compacted: None,
-                    }));
-                }
-                Ok(None) => {}
-                Err(DataFusionError::ResourcesExhausted(_)) => {
-                    drop(cached_lens);
-                    env.shared_eval
-                        .evict_optional_length_cache(values, LengthKind::Chars);
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        if let Some(res) = try_eval_native_char_length(
-            values,
-            spec.output_field.data_type(),
-            env.shared_eval,
-            eval_reservation,
-            ctx,
-        )? {
-            return Ok(Some(CachedEvalResult::Values {
-                values: res,
-                compacted: None,
-            }));
-        }
-    }
-
-    // 2. Native URL host extraction with fused compaction:
-    //    - `OnPair`: prefix-only token decoding (stops at closing `'/'`).
-    //    - `FlatDict`: zero-copy contiguous byte scan with whole-dict newline
-    //      check and sorted-run prefix memoization.
-    //    - Other UTF-8 dictionary arrays (`VarBinView`, `VarBin`): prefix-memoized
-    //      byte scan bypassing the generic regex engine.
-    if let Some(NativeKernel::PrefixDelimExtract(pattern)) = spec.native_kernel {
-        if let Some(view) =
-            optional_cache(env.shared_eval.get_or_build_onpair_view(values, ctx))?.flatten()
-        {
-            let (result, _, _) = eval_native_prefix_delim_inner(
-                &view,
-                pattern,
-                spec.output_field.as_ref(),
-                spec.is_group_key,
-                eval_reservation,
-            )?;
-            return Ok(Some(result));
-        }
-        if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict(values) {
-            let result = eval_native_prefix_delim_flat(
-                retained.flat(),
-                pattern,
-                spec.output_field.as_ref(),
-                spec.is_group_key,
-                eval_reservation,
-            )?;
-            return Ok(Some(result));
-        }
-        if matches!(values.dtype(), DType::Utf8(_)) {
-            let vbv = values
-                .clone()
-                .execute::<VarBinViewArray>(ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let result = eval_native_prefix_delim_varbinview(
-                &vbv,
-                pattern,
-                spec.output_field.as_ref(),
-                spec.is_group_key,
-                eval_reservation,
-                ctx,
-            )?;
-            return Ok(Some(result));
-        }
-    }
-
-    // 3. Generic DataFusion PhysicalExpr evaluation over 1-column Arrow batch of `values`,
-    // reusing the cached decoded Arrow input array across multiple expressions on the same dict.
-    let expected_field = spec.input_schema.field(0);
-    if is_str_or_bin_type(expected_field.data_type()) {
-        env.shared_eval
-            .record_full_string_fallback_rows(values.len());
-    }
-    let arrow_vals = cache.get_or_decode_arrow_input(
-        values,
-        expected_field,
-        env.shared_eval,
-        env.shared_dicts,
-        ctx,
-    )?;
-    let dict_batch = RecordBatch::try_new(Arc::clone(&spec.input_schema), vec![arrow_vals])
-        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-
-    let target_dt = spec.output_field.data_type();
-    let col_val = if is_str_or_bin_type(target_dt) {
-        let Some(val) = eval_var_width_expr_chunked(
-            spec.expr.as_ref(),
-            &dict_batch,
-            target_dt,
-            eval_reservation,
-        )?
-        else {
-            return Ok(None);
-        };
-        val
-    } else {
-        let est_eval = estimate_arrow_output_bytes(
-            values.len(),
-            target_dt,
-            dict_batch.get_array_memory_size(),
-        );
-        eval_reservation.try_grow(est_eval)?;
-        let Ok(val) = spec.expr.evaluate(&dict_batch) else {
-            eval_reservation.shrink(est_eval.min(eval_reservation.size()));
-            // Fallible expression on an unreferenced dict entry: fall back to segment row-wise eval!
-            return Ok(None);
-        };
-        if matches!(val, ColumnarValue::Scalar(_)) {
-            eval_reservation.shrink(est_eval.min(eval_reservation.size()));
-        }
-        val
-    };
-    match col_val {
-        ColumnarValue::Scalar(s) => Ok(Some(CachedEvalResult::Constant(s))),
-        ColumnarValue::Array(arr) => {
-            eval_reservation.try_resize(arr.get_array_memory_size())?;
-            let arr = if arr.data_type() == target_dt {
-                arr
-            } else {
-                let est_cast =
-                    estimate_arrow_output_bytes(arr.len(), target_dt, arr.get_array_memory_size());
-                eval_reservation.try_grow(est_cast)?;
-                let cast_arr = arrow::compute::cast(&arr, target_dt)
-                    .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-                drop(arr);
-                eval_reservation.try_resize(cast_arr.get_array_memory_size())?;
-                cast_arr
-            };
-            let arr_bytes = arr.get_array_memory_size();
-            eval_reservation.try_grow(arr_bytes)?;
-            let vx_arr = env
-                .session
-                .arrow()
-                .from_arrow_array(arr, spec.output_field.as_ref())
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let vx_bytes = usize::try_from(vx_arr.nbytes()).unwrap_or(0);
-            eval_reservation.try_resize(vx_bytes)?;
-            let compacted = if spec.is_group_key {
-                try_compact_str_values(&vx_arr, ctx, eval_reservation)?
-            } else {
-                None
-            };
-            let values = match &compacted {
-                Some(dict) => {
-                    drop(vx_arr);
-                    eval_reservation.shrink(vx_bytes.min(eval_reservation.size()));
-                    dict.unique_values.clone()
-                }
-                None => vx_arr,
-            };
-            Ok(Some(CachedEvalResult::Values { values, compacted }))
-        }
-    }
-}
-
-/// Evaluates `spec.expr` directly on the materialized Arrow slice of `seg`,
-/// pre-admitting evaluation and cast peaks against `pool` and returning the
-/// retained reservation alongside the output column.
-fn eval_segment_rowwise(
-    seg: &DecodedSegment,
-    spec: &ComputedColSpec,
-    pool: &Arc<dyn MemoryPool>,
-    ctx: &mut ExecutionCtx,
-) -> DataFusionResult<(VortexColumn, MemoryReservation)> {
-    let reservation = MemoryConsumer::new("VortexAggregateExec[rowwise_eval]").register(pool);
-    let mut cols: Vec<ArrayRef> = Vec::with_capacity(spec.input_proj_cols.len());
-    for (&proj_col, field) in spec.input_proj_cols.iter().zip(spec.input_schema.fields()) {
-        let col_arr = vortex_col_to_arrow_slice(&seg.columns[proj_col], field.data_type(), ctx)?;
-        reservation.try_grow(col_arr.get_array_memory_size())?;
-        cols.push(col_arr);
-    }
-    let batch = if cols.is_empty() {
-        RecordBatch::new_empty(Arc::new(Schema::empty()))
-    } else {
-        RecordBatch::try_new(Arc::clone(&spec.input_schema), cols)
-            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?
-    };
-    let target_dt = spec.output_field.data_type();
-    let est_eval = estimate_arrow_output_bytes(seg.len, target_dt, batch.get_array_memory_size());
-    reservation.try_grow(est_eval)?;
-    let col_val = spec.expr.evaluate(&batch)?;
-    let arr = col_val.into_array(seg.len)?;
-    drop(batch);
-    reservation.try_resize(arr.get_array_memory_size())?;
-    let arr = if arr.data_type() == target_dt {
-        arr
-    } else {
-        let est_cast =
-            estimate_arrow_output_bytes(arr.len(), target_dt, arr.get_array_memory_size());
-        reservation.try_grow(est_cast)?;
-        let cast_arr = arrow::compute::cast(&arr, target_dt)
-            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-        drop(arr);
-        reservation.try_resize(cast_arr.get_array_memory_size())?;
-        cast_arr
-    };
-    Ok((
-        VortexColumn::ArrowFallback {
-            array: arr,
-            offset: 0,
-            len: seg.len,
-        },
-        reservation,
-    ))
+/// Outcome of attempting to join or lead a single-flight dictionary build.
+enum FlightAcquire<T> {
+    /// Another worker already published the cached value.
+    Hit(T),
+    /// Optional caching was declined due to memory admission pressure.
+    Declined,
+    /// This thread registered as the single-flight leader and must build.
+    Leader,
 }
 
 /// Builds a 1-column Arrow [`SchemaRef`] for `field`.

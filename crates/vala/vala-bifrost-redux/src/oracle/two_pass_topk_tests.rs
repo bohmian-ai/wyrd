@@ -455,29 +455,18 @@ async fn two_pass_topk_complete_domain_multi_file_admits_winner_and_eliminates_s
     );
 }
 
-/// Real-file seam proof for Acceptance 3.5 singleton tie + `OFFSET` + reverse
-/// file visitation order:
-///
-/// 1. Pure 3-file reverse order `("C", "p")`, `("B", "p")`, `("A", "p")` with
-///    `ORDER BY c DESC, scalar ASC LIMIT 1 OFFSET 1` must return `("B", "p", 1)`.
-/// 2. Profitable reverse-order singleton tie adding `("Z001", "p")..("Z200", "p")`
-///    must return `("B", "p", 1)` while activating two-pass admission and
-///    eliminating losing singleton rows (`two_pass_admitted_keys > 0` and
-///    `two_pass_eliminated_rows > 0`).
+/// Verifies the small 3-row reverse-order singleton-tie fixture (`C`, `B`, `A`).
 ///
 /// # Panics
 ///
-/// Panics if reverse-order tie resolution returns the wrong row or two-pass
-/// does not activate on the profitable singleton-tie fixture.
-#[tokio::test]
-async fn two_pass_topk_singleton_tie_offset_reverse_file_order() {
-    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
-    let fixture = TwoPassFixture::new();
-    let tenant = DataTenantId::new_v7();
-
-    // 1. Exact 3-row reverse-order files: C, B, A.
+/// Panics if `LIMIT 1 OFFSET 1` does not return `(B, p, 1)`.
+async fn assert_reverse_order_singleton_tie_small(
+    fixture: &TwoPassFixture,
+    tenant: DataTenantId,
+    sql: &str,
+) {
     let file_c = write_vortex_file(
-        &fixture,
+        fixture,
         tenant,
         "tenant/two_pass_tie_c.vortex",
         1_700_000_010_000_000,
@@ -485,7 +474,7 @@ async fn two_pass_topk_singleton_tie_offset_reverse_file_order() {
     )
     .await;
     let file_b = write_vortex_file(
-        &fixture,
+        fixture,
         tenant,
         "tenant/two_pass_tie_b.vortex",
         1_700_000_011_000_000,
@@ -493,7 +482,7 @@ async fn two_pass_topk_singleton_tie_offset_reverse_file_order() {
     )
     .await;
     let file_a = write_vortex_file(
-        &fixture,
+        fixture,
         tenant,
         "tenant/two_pass_tie_a.vortex",
         1_700_000_012_000_000,
@@ -501,11 +490,6 @@ async fn two_pass_topk_singleton_tie_offset_reverse_file_order() {
     )
     .await;
 
-    let sql = "SELECT scalar, composite, COUNT(*) AS c \
-               FROM t \
-               GROUP BY scalar, composite \
-               ORDER BY c DESC, scalar ASC \
-               LIMIT 1 OFFSET 1";
     let (_fused_small, batches_small) = execute_fused_two_pass_sql(
         Arc::clone(&fixture.warehouse),
         tenant,
@@ -519,8 +503,19 @@ async fn two_pass_topk_singleton_tie_offset_reverse_file_order() {
         vec![(Some("B".to_owned()), "p".to_owned(), 1)],
         "singleton tie with LIMIT 1 OFFSET 1 must return (B, p, 1) even when files are visited C, B, A"
     );
+}
 
-    // 2. Profitable reverse-order singleton tie with Z001..Z200 losers.
+/// Verifies the profitable reverse-order singleton-tie fixture with `Z001..Z200` losers.
+///
+/// # Panics
+///
+/// Panics if `LIMIT 1 OFFSET 1` returns the wrong row or two-pass elimination
+/// metrics do not show activation and loser elimination.
+async fn assert_reverse_order_singleton_tie_profitable(
+    fixture: &TwoPassFixture,
+    tenant: DataTenantId,
+    sql: &str,
+) {
     let losers_hi = singleton_losers(101, 200);
     let mut rows_c: Vec<(Option<&str>, &str)> = vec![(Some("C"), "p")];
     rows_c.extend(losers_hi.iter().map(|s| (Some(s.as_str()), "p")));
@@ -530,7 +525,7 @@ async fn two_pass_topk_singleton_tie_offset_reverse_file_order() {
     rows_b.extend(losers_lo.iter().map(|s| (Some(s.as_str()), "p")));
 
     let file_c_big = write_vortex_file(
-        &fixture,
+        fixture,
         tenant,
         "tenant/two_pass_tie_big_c.vortex",
         1_700_000_020_000_000,
@@ -538,7 +533,7 @@ async fn two_pass_topk_singleton_tie_offset_reverse_file_order() {
     )
     .await;
     let file_b_big = write_vortex_file(
-        &fixture,
+        fixture,
         tenant,
         "tenant/two_pass_tie_big_b.vortex",
         1_700_000_021_000_000,
@@ -546,7 +541,7 @@ async fn two_pass_topk_singleton_tie_offset_reverse_file_order() {
     )
     .await;
     let file_a_big = write_vortex_file(
-        &fixture,
+        fixture,
         tenant,
         "tenant/two_pass_tie_big_a.vortex",
         1_700_000_022_000_000,
@@ -583,6 +578,35 @@ async fn two_pass_topk_singleton_tie_offset_reverse_file_order() {
         declined, 0,
         "profitable singleton-tie two-pass must not decline ({TWO_PASS_DECLINED_METRIC} == 0), got {declined}"
     );
+}
+
+/// Real-file seam proof for Acceptance 3.5 singleton tie + `OFFSET` + reverse
+/// file visitation order:
+///
+/// 1. Pure 3-file reverse order `("C", "p")`, `("B", "p")`, `("A", "p")` with
+///    `ORDER BY c DESC, scalar ASC LIMIT 1 OFFSET 1` must return `("B", "p", 1)`.
+/// 2. Profitable reverse-order singleton tie adding `("Z001", "p")..("Z200", "p")`
+///    must return `("B", "p", 1)` while activating two-pass admission and
+///    eliminating losing singleton rows (`two_pass_admitted_keys > 0` and
+///    `two_pass_eliminated_rows > 0`).
+///
+/// # Panics
+///
+/// Panics if reverse-order tie resolution returns the wrong row or two-pass
+/// does not activate on the profitable singleton-tie fixture.
+#[tokio::test]
+async fn two_pass_topk_singleton_tie_offset_reverse_file_order() {
+    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+    let fixture = TwoPassFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let sql = "SELECT scalar, composite, COUNT(*) AS c \
+               FROM t \
+               GROUP BY scalar, composite \
+               ORDER BY c DESC, scalar ASC \
+               LIMIT 1 OFFSET 1";
+
+    assert_reverse_order_singleton_tie_small(&fixture, tenant, sql).await;
+    assert_reverse_order_singleton_tie_profitable(&fixture, tenant, sql).await;
 }
 
 /// Real-file seam proof for conservative `NULL` admission in Journey 3.5:
@@ -664,6 +688,39 @@ async fn two_pass_topk_null_scalar_is_conservatively_admitted() {
     );
 }
 
+/// Executes a non-eligible two-pass query and asserts exact output along with
+/// `two_pass_declined > 0` and `two_pass_eliminated_rows == 0`.
+///
+/// # Panics
+///
+/// Panics if the returned rows do not match `expected`, if the decline counter
+/// is zero, or if any rows were eliminated.
+async fn assert_declined_two_pass_query(
+    warehouse: Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+    files: Vec<PersistedVortexFile>,
+    sql: &str,
+    expected: Vec<(Option<String>, String, i64)>,
+    label: &str,
+) {
+    let (fused, batches) = execute_fused_two_pass_sql(warehouse, tenant, files, None, sql).await;
+    assert_eq!(
+        collect_topk_rows(&batches),
+        expected,
+        "{label} must still return exact winner {expected:?}"
+    );
+    let declined = sum_plan_count_metric(fused.as_ref(), TWO_PASS_DECLINED_METRIC);
+    let eliminated = sum_plan_count_metric(fused.as_ref(), TWO_PASS_ELIMINATED_ROWS_METRIC);
+    assert!(
+        declined > 0,
+        "{label} must record {TWO_PASS_DECLINED_METRIC} > 0, got {declined}"
+    );
+    assert_eq!(
+        eliminated, 0,
+        "{label} must not eliminate rows ({TWO_PASS_ELIMINATED_ROWS_METRIC} == 0), got {eliminated}"
+    );
+}
+
 /// Real-file seam proof for Journey 3.5 decline conditions (`HAVING` and
 /// non-eligible `ORDER BY` shapes):
 ///
@@ -709,68 +766,36 @@ async fn two_pass_topk_declines_non_eligible_having_and_order() {
     )
     .await;
 
-    // 1. Non-eligible HAVING over composite column.
     let having_sql = "SELECT scalar, composite, COUNT(*) AS c \
                       FROM t \
                       GROUP BY scalar, composite \
                       HAVING MIN(composite) = 'p' \
                       ORDER BY c DESC, scalar ASC \
                       LIMIT 1";
-    let (fused_having, having_batches) = execute_fused_two_pass_sql(
+    assert_declined_two_pass_query(
         Arc::clone(&fixture.warehouse),
         tenant,
         vec![file_1.clone(), file_2.clone()],
-        None,
         having_sql,
+        vec![(Some("X".to_owned()), "p".to_owned(), 2)],
+        "non-eligible HAVING query",
     )
     .await;
-    assert_eq!(
-        collect_topk_rows(&having_batches),
-        vec![(Some("X".to_owned()), "p".to_owned(), 2)],
-        "declined HAVING query must still return exact winner (X, p, 2)"
-    );
-    let having_declined = sum_plan_count_metric(fused_having.as_ref(), TWO_PASS_DECLINED_METRIC);
-    let having_eliminated =
-        sum_plan_count_metric(fused_having.as_ref(), TWO_PASS_ELIMINATED_ROWS_METRIC);
-    assert!(
-        having_declined > 0,
-        "non-eligible HAVING query must record {TWO_PASS_DECLINED_METRIC} > 0, got {having_declined}"
-    );
-    assert_eq!(
-        having_eliminated, 0,
-        "non-eligible HAVING query must not eliminate rows ({TWO_PASS_ELIMINATED_ROWS_METRIC} == 0), got {having_eliminated}"
-    );
 
-    // 2. Non-eligible ORDER BY (COUNT(*) ASC instead of DESC).
     let order_sql = "SELECT scalar, composite, COUNT(*) AS c \
                      FROM t \
                      GROUP BY scalar, composite \
                      ORDER BY c ASC, scalar ASC \
                      LIMIT 1";
-    let (fused_order, order_batches) = execute_fused_two_pass_sql(
+    assert_declined_two_pass_query(
         Arc::clone(&fixture.warehouse),
         tenant,
         vec![file_1, file_2],
-        None,
         order_sql,
+        vec![(Some("A".to_owned()), "p".to_owned(), 1)],
+        "non-eligible ORDER BY query",
     )
     .await;
-    assert_eq!(
-        collect_topk_rows(&order_batches),
-        vec![(Some("A".to_owned()), "p".to_owned(), 1)],
-        "declined ascending-order query must return exact winner (A, p, 1)"
-    );
-    let order_declined = sum_plan_count_metric(fused_order.as_ref(), TWO_PASS_DECLINED_METRIC);
-    let order_eliminated =
-        sum_plan_count_metric(fused_order.as_ref(), TWO_PASS_ELIMINATED_ROWS_METRIC);
-    assert!(
-        order_declined > 0,
-        "non-eligible ORDER BY query must record {TWO_PASS_DECLINED_METRIC} > 0, got {order_declined}"
-    );
-    assert_eq!(
-        order_eliminated, 0,
-        "non-eligible ORDER BY query must not eliminate rows ({TWO_PASS_ELIMINATED_ROWS_METRIC} == 0), got {order_eliminated}"
-    );
 }
 
 /// Executes `sql` against `files` through `fuse_vortex_plans` with an explicit
@@ -811,31 +836,19 @@ async fn try_execute_fused_two_pass_sql_with_pool(
     (fused, result)
 }
 
-/// Real-file bounded `GreedyMemoryPool` proof for Journey 3.5 memory governance:
-///
-/// 1. Pass-1 tight pool (256 B) on 200 distinct scalar keys refuses with
-///    `ResourcesExhausted` and settles `pool.reserved() == 0`.
-/// 2. Pass-2 tight pool (2 KiB) on 1 repeated scalar key (`"HOT"`) fanning out
-///    into 200 distinct composite groups refuses with `ResourcesExhausted` and
-///    settles `pool.reserved() == 0`.
-/// 3. Generous pool (64 MiB) completes with exact Top-K output and settles
-///    `pool.reserved() == 0` once the stream finishes and drops.
+/// Verifies Pass-1 tight-pool refusal (256 B) on 200 distinct scalar keys and
+/// zero byte settlement after stream drop.
 ///
 /// # Panics
 ///
-/// Panics if a tight pool fails to return `ResourcesExhausted`, retains bytes
-/// after drop, or the generous-pool run returns incorrect results.
-#[tokio::test]
-async fn two_pass_topk_tight_memory_pool_refuses_and_releases_all_bytes_on_drop() {
-    let fixture = TwoPassFixture::new();
-    let tenant = DataTenantId::new_v7();
-
-    // Fixture 1: 200 distinct singleton scalar keys + large LIMIT + OFFSET.
+/// Panics if the plan is not `FusedTwoPassTopKExec`, if Pass-1 does not fail
+/// with `ResourcesExhausted`, or if any bytes remain reserved after drop.
+async fn assert_tight_pass1_pool_refusal(fixture: &TwoPassFixture, tenant: DataTenantId) {
     let singletons: Vec<String> = (0..200_usize).map(|i| format!("S{i:04}")).collect();
     let rows_pass1: Vec<(Option<&str>, &str)> =
         singletons.iter().map(|s| (Some(s.as_str()), "p")).collect();
     let file_pass1 = write_vortex_file(
-        &fixture,
+        fixture,
         tenant,
         "tenant/two_pass_oom_pass1.vortex",
         1_700_000_050_000_000,
@@ -879,10 +892,16 @@ async fn two_pass_topk_tight_memory_pool_refuses_and_releases_all_bytes_on_drop(
         0,
         "tight Pass-1 pool must retain zero bytes after error/drop"
     );
+}
 
-    // Fixture 2: 1 repeated scalar key ("HOT") fanning out into 200 distinct
-    // composite groups so Pass 1 is tiny (~100 B) while Pass 2 composite state
-    // exceeds a 2 KiB pool.
+/// Verifies Pass-2 tight-pool refusal (2 KiB) and generous-pool completion
+/// (64 MiB) on a 1-to-200 scalar-to-composite fan-out fixture.
+///
+/// # Panics
+///
+/// Panics if the tight pool fails to refuse, if the generous pool returns
+/// incorrect Top-K rows, or if either pool retains bytes after drop.
+async fn assert_tight_and_generous_pass2_pool(fixture: &TwoPassFixture, tenant: DataTenantId) {
     let composites: Vec<String> = (0..200_usize)
         .map(|i| format!("composite_group_payload_{i:04}"))
         .collect();
@@ -892,7 +911,7 @@ async fn two_pass_topk_tight_memory_pool_refuses_and_releases_all_bytes_on_drop(
         rows_pass2.push((Some("HOT"), c.as_str()));
     }
     let file_pass2 = write_vortex_file(
-        &fixture,
+        fixture,
         tenant,
         "tenant/two_pass_oom_pass2.vortex",
         1_700_000_051_000_000,
@@ -928,7 +947,6 @@ async fn two_pass_topk_tight_memory_pool_refuses_and_releases_all_bytes_on_drop(
         "tight Pass-2 pool must retain zero bytes after error/drop"
     );
 
-    // Generous pool succeeds and releases all governed bytes on stream drop.
     let ok_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
     let (_plan_ok, res_ok) = try_execute_fused_two_pass_sql_with_pool(
         Arc::clone(&fixture.warehouse),
@@ -949,4 +967,27 @@ async fn two_pass_topk_tight_memory_pool_refuses_and_releases_all_bytes_on_drop(
         0,
         "completed two-pass Top-K stream must release all reserved bytes on drop"
     );
+}
+
+/// Real-file bounded `GreedyMemoryPool` proof for Journey 3.5 memory governance:
+///
+/// 1. Pass-1 tight pool (256 B) on 200 distinct scalar keys refuses with
+///    `ResourcesExhausted` and settles `pool.reserved() == 0`.
+/// 2. Pass-2 tight pool (2 KiB) on 1 repeated scalar key (`"HOT"`) fanning out
+///    into 200 distinct composite groups refuses with `ResourcesExhausted` and
+///    settles `pool.reserved() == 0`.
+/// 3. Generous pool (64 MiB) completes with exact Top-K output and settles
+///    `pool.reserved() == 0` once the stream finishes and drops.
+///
+/// # Panics
+///
+/// Panics if a tight pool fails to return `ResourcesExhausted`, retains bytes
+/// after drop, or the generous-pool run returns incorrect results.
+#[tokio::test]
+async fn two_pass_topk_tight_memory_pool_refuses_and_releases_all_bytes_on_drop() {
+    let fixture = TwoPassFixture::new();
+    let tenant = DataTenantId::new_v7();
+
+    assert_tight_pass1_pool_refusal(&fixture, tenant).await;
+    assert_tight_and_generous_pass2_pool(&fixture, tenant).await;
 }

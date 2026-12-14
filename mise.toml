@@ -704,12 +704,161 @@ dir = "sdks/wyrd-sdk-ts/wyrd"
 depends = ["ts:build", "ts:build:testing"]
 run = "pnpm exec vitest run tests/integration/query-bifrost.test.ts tests/integration/query-results.test.ts tests/integration/variant-tables.test.ts tests/integration/every-iceberg-column-type.test.ts tests/integration/register-a-table-from-a-model.test.ts tests/integration/three-timestamp-types.test.ts tests/integration/table-time-column.test.ts tests/integration/bifrost-write.test.ts tests/integration/otel-export.test.ts tests/integration/otel-signals.test.ts tests/integration/agents-trace-processor.test.ts tests/integration/observe-a-run.test.ts tests/integration/observation-surface.test.ts tests/integration/verify-in-real-time.test.ts tests/integration/verifier-building-blocks.test.ts tests/integration/action-timeline.test.ts tests/integration/local-development.test.ts tests/integration/support-desk.test.ts tests/integration/scheduled-drift-alerts-operator.test.ts"
 
+[tasks."lint:bifrost:file-lines"]
+description = "Enforce the 2,500-line ceiling on every Rust file under Bifrost oracle/, storage/, and added/modified Rust files in the pinned Vortex fork."
+shell = "bash -c"
+run = '''
+set -euo pipefail
+
+max_lines=2500
+vortex_base="f2a768d3d0e4123b25bbf7708e16956a8dbca5c1"
+oracle_root="crates/vala/vala-bifrost-redux/src/oracle"
+storage_root="crates/vala/vala-bifrost-redux/src/storage"
+cargo_toml="Cargo.toml"
+
+fail() {
+  printf 'lint:bifrost:file-lines: %s\n' "$1" >&2
+  exit 1
+}
+
+[[ -f "$cargo_toml" && -r "$cargo_toml" ]] || fail "missing or unreadable $cargo_toml"
+[[ -d "$oracle_root" ]] || fail "missing oracle root: $oracle_root"
+[[ -d "$storage_root" ]] || fail "missing storage root: $storage_root"
+
+vortex_pins=$(
+  awk '
+    /^(vortex|vortex-datafusion|vortex-onpair)[[:space:]]*=/ {
+      line = $0
+      git_url = ""
+      rev = ""
+      if (match(line, /git[[:space:]]*=[[:space:]]*"[^"]+"/)) {
+        git_url = substr(line, RSTART, RLENGTH)
+        sub(/^git[[:space:]]*=[[:space:]]*"/, "", git_url)
+        sub(/"$/, "", git_url)
+      }
+      if (match(line, /rev[[:space:]]*=[[:space:]]*"[0-9a-fA-F]+"/)) {
+        rev = substr(line, RSTART, RLENGTH)
+        sub(/^rev[[:space:]]*=[[:space:]]*"/, "", rev)
+        sub(/"$/, "", rev)
+      }
+      print $1 "\t" git_url "\t" rev
+    }
+  ' "$cargo_toml"
+)
+
+[[ -n "$vortex_pins" ]] || fail "could not find vortex dependency pins in $cargo_toml"
+
+vortex_url=""
+vortex_rev=""
+pin_count=0
+while IFS=$'\t' read -r crate_name url rev; do
+  [[ -n "$url" ]] || fail "missing git url for $crate_name in $cargo_toml"
+  if [[ ! "$rev" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    fail "missing or invalid 40-hex rev for $crate_name in $cargo_toml"
+  fi
+  if [[ -z "$vortex_url" ]]; then
+    vortex_url="$url"
+    vortex_rev="$rev"
+  else
+    [[ "$url" == "$vortex_url" ]] || fail "mismatched vortex git urls in $cargo_toml: $vortex_url vs $url"
+    [[ "$rev" == "$vortex_rev" ]] || fail "mismatched vortex revs in $cargo_toml: $vortex_rev vs $rev"
+  fi
+  pin_count=$((pin_count + 1))
+done <<< "$vortex_pins"
+
+(( pin_count == 3 )) || fail "expected 3 vortex dependency pins (vortex, vortex-datafusion, vortex-onpair), found $pin_count"
+
+if [[ -n "${WYRD_VORTEX_FORK_DIR:-}" ]]; then
+  vortex_root="$WYRD_VORTEX_FORK_DIR"
+elif [[ "$vortex_url" == file://* ]]; then
+  vortex_root="${vortex_url#file://}"
+else
+  fail "vortex git pin is not a local file:// checkout ($vortex_url) and WYRD_VORTEX_FORK_DIR is unset"
+fi
+
+[[ -d "$vortex_root" ]] || fail "missing Vortex fork root: $vortex_root"
+git -C "$vortex_root" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+  || fail "Vortex root is not a git work tree: $vortex_root"
+
+base_resolved=$(git -C "$vortex_root" rev-parse --verify "${vortex_base}^{commit}" 2>/dev/null) \
+  || fail "cannot resolve Vortex base revision $vortex_base in $vortex_root"
+pin_resolved=$(git -C "$vortex_root" rev-parse --verify "${vortex_rev}^{commit}" 2>/dev/null) \
+  || fail "cannot resolve pinned Vortex revision $vortex_rev in $vortex_root"
+head_resolved=$(git -C "$vortex_root" rev-parse --verify "HEAD^{commit}" 2>/dev/null) \
+  || fail "cannot resolve Vortex HEAD in $vortex_root"
+
+[[ "$head_resolved" == "$pin_resolved" ]] \
+  || fail "Vortex checkout HEAD ($head_resolved) does not match pinned revision in $cargo_toml ($pin_resolved)"
+git -C "$vortex_root" diff --quiet "$pin_resolved" -- '*.rs' \
+  || fail "Vortex checkout has uncommitted Rust changes diverging from pinned revision $pin_resolved"
+
+inventory_tmp=$(mktemp)
+trap 'rm -f "$inventory_tmp"' EXIT
+
+violations=0
+overall_max=0
+
+check_file() {
+  local path="$1"
+  [[ -f "$path" && -r "$path" ]] || fail "missing or unreadable file: $path"
+  local raw count
+  raw=$(wc -l < "$path")
+  count="${raw//[[:space:]]/}"
+  [[ "$count" =~ ^[0-9]+$ ]] || fail "unexpected wc -l output for $path: $raw"
+  if (( count > overall_max )); then
+    overall_max=$count
+  fi
+  if (( count > max_lines )); then
+    printf 'lint:bifrost:file-lines: FAIL %6d > %d  %s\n' "$count" "$max_lines" "$path" >&2
+    violations=$((violations + 1))
+  fi
+}
+
+last_tree_count=0
+
+check_tree() {
+  local root="$1"
+  local label="$2"
+  local count=0
+  find "$root" -name '*.rs' -print0 > "$inventory_tmp" \
+    || fail "find enumeration failed for $label root: $root"
+  while IFS= read -r -d '' file; do
+    check_file "$file"
+    count=$((count + 1))
+  done < "$inventory_tmp"
+  (( count > 0 )) || fail "empty Rust inventory for $label root: $root"
+  last_tree_count=$count
+}
+
+check_tree "$oracle_root" "oracle"
+oracle_count=$last_tree_count
+check_tree "$storage_root" "storage"
+storage_count=$last_tree_count
+
+vortex_count=0
+git -C "$vortex_root" diff --no-renames --name-only --diff-filter=AM -z "${base_resolved}..${pin_resolved}" -- '*.rs' > "$inventory_tmp" \
+  || fail "git diff enumeration failed for Vortex fork: $vortex_root"
+while IFS= read -r -d '' rel; do
+  check_file "$vortex_root/$rel"
+  vortex_count=$((vortex_count + 1))
+done < "$inventory_tmp"
+(( vortex_count > 0 )) || fail "empty added/modified Rust inventory in Vortex fork ($base_resolved..$pin_resolved)"
+
+if (( violations > 0 )); then
+  fail "$violations file(s) exceed the $max_lines-line limit"
+fi
+
+printf 'lint:bifrost:file-lines: OK (oracle=%d storage=%d vortex=%d files; max=%d/%d lines)\n' \
+  "$oracle_count" "$storage_count" "$vortex_count" "$overall_max" "$max_lines"
+'''
+
 [tasks."verify:bifrost"]
-description = "Complete Bifrost change gate: fmt, Clippy, dependency and tenant-isolation checks, plus every Bifrost test tier and language surface."
-depends = ["check", "check:deps", "check:tenant-isolation", "test:bifrost"]
+description = "Complete Bifrost change gate: fmt, Clippy, file-line ceiling, dependency and tenant-isolation checks, plus every Bifrost test tier and language surface."
+depends = ["check", "check:deps", "check:tenant-isolation", "lint:bifrost:file-lines", "test:bifrost"]
 
 [tasks."verify:bifrost:cost-contracts"]
 description = "Deterministic Oracle executable cost contracts in release profile: layout ceilings, allocator/byte/reservation budgets, decode/scan reuse, composite carried-hash, bounded dict tables, and grouped distinct. Separate fail-on-empty gates per mandatory family."
+depends = ["lint:bifrost:file-lines"]
 run = [
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(byte_governed_morsel_limit_and_dict_eval_contract)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(byte_governed_memory_depot_and_engine_ingest_contract)'",

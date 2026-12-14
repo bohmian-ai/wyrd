@@ -1,3 +1,92 @@
+/// Unwraps the required Arrow input array for a non-`COUNT(*)` rider.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] if `array` is `None`.
+#[inline]
+fn require_rider_array<'a>(
+    array: Option<&'a dyn Array>,
+    label: &str,
+) -> DataFusionResult<&'a dyn Array> {
+    array.ok_or_else(|| DataFusionError::Internal(format!("{label} rider missing input array")))
+}
+
+/// Updates a `MIN`/`MAX` [`RiderState`] accumulator from an Arrow array at `row`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if the input array is missing, mismatched, or
+/// has an unsupported column type.
+fn update_minmax_rider_from_arrow(
+    state: &mut RiderState,
+    kind: &RiderKind,
+    array: Option<&dyn Array>,
+    row: usize,
+) -> DataFusionResult<()> {
+    match (kind, state) {
+        (RiderKind::Min { .. }, RiderState::MinI64 { value, has_value }) => {
+            let arr = require_rider_array(array, "MIN(i64)")?;
+            if let Some(v) = extract_rider_i64(arr, row)? {
+                if !*has_value || v < *value {
+                    *value = v;
+                }
+                *has_value = true;
+            }
+        }
+        (RiderKind::Min { .. }, RiderState::MinU64 { value, has_value }) => {
+            let arr = require_rider_array(array, "MIN(u64)")?;
+            if let Some(v) = extract_rider_u64(arr, row)? {
+                if !*has_value || v < *value {
+                    *value = v;
+                }
+                *has_value = true;
+            }
+        }
+        (RiderKind::Min { .. }, RiderState::MinF64 { value, has_value }) => {
+            let arr = require_rider_array(array, "MIN(f64)")?;
+            if let Some(v) = extract_rider_f64(arr, row)? {
+                if !*has_value || v.total_cmp(value) == Ordering::Less {
+                    *value = v;
+                }
+                *has_value = true;
+            }
+        }
+        (RiderKind::Max { .. }, RiderState::MaxI64 { value, has_value }) => {
+            let arr = require_rider_array(array, "MAX(i64)")?;
+            if let Some(v) = extract_rider_i64(arr, row)? {
+                if !*has_value || v > *value {
+                    *value = v;
+                }
+                *has_value = true;
+            }
+        }
+        (RiderKind::Max { .. }, RiderState::MaxU64 { value, has_value }) => {
+            let arr = require_rider_array(array, "MAX(u64)")?;
+            if let Some(v) = extract_rider_u64(arr, row)? {
+                if !*has_value || v > *value {
+                    *value = v;
+                }
+                *has_value = true;
+            }
+        }
+        (RiderKind::Max { .. }, RiderState::MaxF64 { value, has_value }) => {
+            let arr = require_rider_array(array, "MAX(f64)")?;
+            if let Some(v) = extract_rider_f64(arr, row)? {
+                if !*has_value || v.total_cmp(value) == Ordering::Greater {
+                    *value = v;
+                }
+                *has_value = true;
+            }
+        }
+        (kind, other) => {
+            return Err(DataFusionError::Internal(format!(
+                "mismatched two-pass rider kind {kind:?} and state {other:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Updates one [`RiderState`] accumulator from an Arrow rider column at `row`,
 /// preserving exact SQL `NULL`, overflow, and `total_cmp` semantics.
 ///
@@ -16,126 +105,55 @@ fn update_rider_state_from_arrow(
     match (kind, state) {
         (RiderKind::CountStar, RiderState::Count(dst)) => {
             *dst = dst.wrapping_add(1);
-            return Ok(());
+            Ok(())
         }
-        (_, _) if !row_valid => return Ok(()),
+        (_, _) if !row_valid => Ok(()),
         (RiderKind::Count { .. }, RiderState::Count(dst)) => {
-            let arr = array.ok_or_else(|| {
-                DataFusionError::Internal("COUNT(col) rider missing input array".to_owned())
-            })?;
+            let arr = require_rider_array(array, "COUNT(col)")?;
             if rider_array_is_valid(arr, row)? {
                 *dst = dst.wrapping_add(1);
             }
+            Ok(())
         }
         (RiderKind::Sum { .. }, RiderState::SumI64 { sum, has_value }) => {
-            let arr = array.ok_or_else(|| {
-                DataFusionError::Internal("SUM(i64) rider missing input array".to_owned())
-            })?;
+            let arr = require_rider_array(array, "SUM(i64)")?;
             if let Some(v) = extract_rider_i64(arr, row)? {
                 *sum = sum.wrapping_add(v);
                 *has_value = true;
             }
+            Ok(())
         }
         (RiderKind::Sum { .. }, RiderState::SumU64 { sum, has_value }) => {
-            let arr = array.ok_or_else(|| {
-                DataFusionError::Internal("SUM(u64) rider missing input array".to_owned())
-            })?;
+            let arr = require_rider_array(array, "SUM(u64)")?;
             if let Some(v) = extract_rider_u64(arr, row)? {
                 *sum = sum.wrapping_add(v);
                 *has_value = true;
             }
+            Ok(())
         }
         (RiderKind::Sum { .. }, RiderState::SumF64 { sum, has_value }) => {
-            let arr = array.ok_or_else(|| {
-                DataFusionError::Internal("SUM(f64) rider missing input array".to_owned())
-            })?;
+            let arr = require_rider_array(array, "SUM(f64)")?;
             if let Some(v) = extract_rider_f64(arr, row)? {
                 *sum += v;
                 *has_value = true;
             }
+            Ok(())
         }
         (RiderKind::Avg { .. }, RiderState::Avg { sum, count }) => {
-            let arr = array.ok_or_else(|| {
-                DataFusionError::Internal("AVG(col) rider missing input array".to_owned())
-            })?;
+            let arr = require_rider_array(array, "AVG(col)")?;
             if let Some(v) = extract_rider_f64(arr, row)? {
                 *sum += v;
                 *count = count.saturating_add(1);
             }
+            Ok(())
         }
-        (RiderKind::Min { .. }, RiderState::MinI64 { value, has_value }) => {
-            let arr = array.ok_or_else(|| {
-                DataFusionError::Internal("MIN(i64) rider missing input array".to_owned())
-            })?;
-            if let Some(v) = extract_rider_i64(arr, row)? {
-                if !*has_value || v < *value {
-                    *value = v;
-                }
-                *has_value = true;
-            }
+        (RiderKind::Min { .. } | RiderKind::Max { .. }, state) => {
+            update_minmax_rider_from_arrow(state, kind, array, row)
         }
-        (RiderKind::Min { .. }, RiderState::MinU64 { value, has_value }) => {
-            let arr = array.ok_or_else(|| {
-                DataFusionError::Internal("MIN(u64) rider missing input array".to_owned())
-            })?;
-            if let Some(v) = extract_rider_u64(arr, row)? {
-                if !*has_value || v < *value {
-                    *value = v;
-                }
-                *has_value = true;
-            }
-        }
-        (RiderKind::Min { .. }, RiderState::MinF64 { value, has_value }) => {
-            let arr = array.ok_or_else(|| {
-                DataFusionError::Internal("MIN(f64) rider missing input array".to_owned())
-            })?;
-            if let Some(v) = extract_rider_f64(arr, row)? {
-                if !*has_value || v.total_cmp(value) == Ordering::Less {
-                    *value = v;
-                }
-                *has_value = true;
-            }
-        }
-        (RiderKind::Max { .. }, RiderState::MaxI64 { value, has_value }) => {
-            let arr = array.ok_or_else(|| {
-                DataFusionError::Internal("MAX(i64) rider missing input array".to_owned())
-            })?;
-            if let Some(v) = extract_rider_i64(arr, row)? {
-                if !*has_value || v > *value {
-                    *value = v;
-                }
-                *has_value = true;
-            }
-        }
-        (RiderKind::Max { .. }, RiderState::MaxU64 { value, has_value }) => {
-            let arr = array.ok_or_else(|| {
-                DataFusionError::Internal("MAX(u64) rider missing input array".to_owned())
-            })?;
-            if let Some(v) = extract_rider_u64(arr, row)? {
-                if !*has_value || v > *value {
-                    *value = v;
-                }
-                *has_value = true;
-            }
-        }
-        (RiderKind::Max { .. }, RiderState::MaxF64 { value, has_value }) => {
-            let arr = array.ok_or_else(|| {
-                DataFusionError::Internal("MAX(f64) rider missing input array".to_owned())
-            })?;
-            if let Some(v) = extract_rider_f64(arr, row)? {
-                if !*has_value || v.total_cmp(value) == Ordering::Greater {
-                    *value = v;
-                }
-                *has_value = true;
-            }
-        }
-        (kind, other) => {
-            return Err(DataFusionError::Internal(format!(
-                "mismatched two-pass rider kind {kind:?} and state {other:?}"
-            )));
-        }
+        (kind, other) => Err(DataFusionError::Internal(format!(
+            "mismatched two-pass rider kind {kind:?} and state {other:?}"
+        ))),
     }
-    Ok(())
 }
 
 /// Emits the final sorted and sliced Top-K [`RecordBatch`] from a single
@@ -319,6 +337,99 @@ fn emit_rider_column(
     }
 }
 
+/// Builds a typed Arrow timestamp array for `vals` with `unit` and optional
+/// timezone `tz`.
+fn emit_timestamp_array(vals: Vec<Option<i64>>, unit: TimeUnit, tz: Option<&Arc<str>>) -> ArrayRef {
+    match unit {
+        TimeUnit::Second => {
+            Arc::new(TimestampSecondArray::from(vals).with_timezone_opt(tz.cloned()))
+        }
+        TimeUnit::Millisecond => {
+            Arc::new(TimestampMillisecondArray::from(vals).with_timezone_opt(tz.cloned()))
+        }
+        TimeUnit::Microsecond => {
+            Arc::new(TimestampMicrosecondArray::from(vals).with_timezone_opt(tz.cloned()))
+        }
+        TimeUnit::Nanosecond => {
+            Arc::new(TimestampNanosecondArray::from(vals).with_timezone_opt(tz.cloned()))
+        }
+    }
+}
+
+/// Collects signed `MIN`/`MAX` rider values for `refs`, narrowing to `T`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] on rider state mismatch or overflow.
+fn collect_rider_minmax_i64<T: TryFrom<i64>>(
+    dt: &DataType,
+    parts: &[WinningRows],
+    rider_idx: usize,
+    refs: &[(usize, usize)],
+    overflow_label: &str,
+) -> DataFusionResult<Vec<Option<T>>> {
+    let mut vals = Vec::with_capacity(refs.len());
+    for &(p_idx, row_idx) in refs {
+        let part = &parts[p_idx];
+        let opt = match &part.riders[row_idx * part.num_riders + rider_idx] {
+            RiderState::MinI64 { value, has_value } | RiderState::MaxI64 { value, has_value } => {
+                has_value.then_some(*value)
+            }
+            other => {
+                return Err(DataFusionError::Internal(format!(
+                    "mismatched two-pass i64 minmax rider state for {dt:?}: {other:?}"
+                )));
+            }
+        };
+        vals.push(
+            opt.map(|v| {
+                T::try_from(v).map_err(|_| {
+                    DataFusionError::Internal(format!("{overflow_label} minmax overflow"))
+                })
+            })
+            .transpose()?,
+        );
+    }
+    Ok(vals)
+}
+
+/// Collects unsigned `MIN`/`MAX` rider values for `refs`, narrowing to `T`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] on rider state mismatch or overflow.
+fn collect_rider_minmax_u64<T: TryFrom<u64>>(
+    dt: &DataType,
+    parts: &[WinningRows],
+    rider_idx: usize,
+    refs: &[(usize, usize)],
+    overflow_label: &str,
+) -> DataFusionResult<Vec<Option<T>>> {
+    let mut vals = Vec::with_capacity(refs.len());
+    for &(p_idx, row_idx) in refs {
+        let part = &parts[p_idx];
+        let opt = match &part.riders[row_idx * part.num_riders + rider_idx] {
+            RiderState::MinU64 { value, has_value } | RiderState::MaxU64 { value, has_value } => {
+                has_value.then_some(*value)
+            }
+            other => {
+                return Err(DataFusionError::Internal(format!(
+                    "mismatched two-pass u64 minmax rider state for {dt:?}: {other:?}"
+                )));
+            }
+        };
+        vals.push(
+            opt.map(|v| {
+                T::try_from(v).map_err(|_| {
+                    DataFusionError::Internal(format!("{overflow_label} minmax overflow"))
+                })
+            })
+            .transpose()?,
+        );
+    }
+    Ok(vals)
+}
+
 /// Emits one finalized numeric/temporal `MIN`/`MAX` rider column across
 /// `parts` at `rider_idx` for `refs` matching `dt`.
 ///
@@ -332,194 +443,57 @@ fn emit_rider_minmax_column(
     rider_idx: usize,
     refs: &[(usize, usize)],
 ) -> DataFusionResult<ArrayRef> {
-    let n = refs.len();
-    let rider_at = |p_idx: usize, row_idx: usize| -> &RiderState {
-        let part = &parts[p_idx];
-        &part.riders[row_idx * part.num_riders + rider_idx]
-    };
-    let i64_opt = |p_idx: usize, row_idx: usize| -> DataFusionResult<Option<i64>> {
-        match rider_at(p_idx, row_idx) {
-            RiderState::MinI64 { value, has_value } | RiderState::MaxI64 { value, has_value } => {
-                Ok(has_value.then_some(*value))
-            }
-            other => Err(DataFusionError::Internal(format!(
-                "mismatched two-pass i64 minmax rider state for {dt:?}: {other:?}"
-            ))),
-        }
-    };
-    let u64_opt = |p_idx: usize, row_idx: usize| -> DataFusionResult<Option<u64>> {
-        match rider_at(p_idx, row_idx) {
-            RiderState::MinU64 { value, has_value } | RiderState::MaxU64 { value, has_value } => {
-                Ok(has_value.then_some(*value))
-            }
-            other => Err(DataFusionError::Internal(format!(
-                "mismatched two-pass u64 minmax rider state for {dt:?}: {other:?}"
-            ))),
-        }
-    };
-    let f64_opt = |p_idx: usize, row_idx: usize| -> DataFusionResult<Option<f64>> {
-        match rider_at(p_idx, row_idx) {
-            RiderState::MinF64 { value, has_value } | RiderState::MaxF64 { value, has_value } => {
-                Ok(has_value.then_some(*value))
-            }
-            other => Err(DataFusionError::Internal(format!(
-                "mismatched two-pass f64 minmax rider state for {dt:?}: {other:?}"
-            ))),
-        }
-    };
-
     match dt {
-        DataType::Int8 => {
-            let mut vals = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                vals.push(
-                    i64_opt(p_idx, row_idx)?
-                        .map(|v| {
-                            i8::try_from(v).map_err(|_| {
-                                DataFusionError::Internal("i8 minmax overflow".to_owned())
-                            })
-                        })
-                        .transpose()?,
-                );
-            }
-            Ok(Arc::new(Int8Array::from(vals)))
-        }
-        DataType::Int16 => {
-            let mut vals = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                vals.push(
-                    i64_opt(p_idx, row_idx)?
-                        .map(|v| {
-                            i16::try_from(v).map_err(|_| {
-                                DataFusionError::Internal("i16 minmax overflow".to_owned())
-                            })
-                        })
-                        .transpose()?,
-                );
-            }
-            Ok(Arc::new(Int16Array::from(vals)))
-        }
-        DataType::Int32 => {
-            let mut vals = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                vals.push(
-                    i64_opt(p_idx, row_idx)?
-                        .map(|v| {
-                            i32::try_from(v).map_err(|_| {
-                                DataFusionError::Internal("i32 minmax overflow".to_owned())
-                            })
-                        })
-                        .transpose()?,
-                );
-            }
-            Ok(Arc::new(Int32Array::from(vals)))
-        }
-        DataType::Int64 => {
-            let mut vals = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                vals.push(i64_opt(p_idx, row_idx)?);
-            }
-            Ok(Arc::new(Int64Array::from(vals)))
-        }
-        DataType::Date32 => {
-            let mut vals = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                vals.push(
-                    i64_opt(p_idx, row_idx)?
-                        .map(|v| {
-                            i32::try_from(v).map_err(|_| {
-                                DataFusionError::Internal("Date32 minmax overflow".to_owned())
-                            })
-                        })
-                        .transpose()?,
-                );
-            }
-            Ok(Arc::new(Date32Array::from(vals)))
-        }
-        DataType::Date64 => {
-            let mut vals = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                vals.push(i64_opt(p_idx, row_idx)?);
-            }
-            Ok(Arc::new(Date64Array::from(vals)))
-        }
-        DataType::Timestamp(unit, tz) => {
-            let mut vals = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                vals.push(i64_opt(p_idx, row_idx)?);
-            }
-            let arr: ArrayRef = match unit {
-                TimeUnit::Second => {
-                    Arc::new(TimestampSecondArray::from(vals).with_timezone_opt(tz.clone()))
-                }
-                TimeUnit::Millisecond => {
-                    Arc::new(TimestampMillisecondArray::from(vals).with_timezone_opt(tz.clone()))
-                }
-                TimeUnit::Microsecond => {
-                    Arc::new(TimestampMicrosecondArray::from(vals).with_timezone_opt(tz.clone()))
-                }
-                TimeUnit::Nanosecond => {
-                    Arc::new(TimestampNanosecondArray::from(vals).with_timezone_opt(tz.clone()))
-                }
-            };
-            Ok(arr)
-        }
-        DataType::UInt8 => {
-            let mut vals = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                vals.push(
-                    u64_opt(p_idx, row_idx)?
-                        .map(|v| {
-                            u8::try_from(v).map_err(|_| {
-                                DataFusionError::Internal("u8 minmax overflow".to_owned())
-                            })
-                        })
-                        .transpose()?,
-                );
-            }
-            Ok(Arc::new(UInt8Array::from(vals)))
-        }
-        DataType::UInt16 => {
-            let mut vals = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                vals.push(
-                    u64_opt(p_idx, row_idx)?
-                        .map(|v| {
-                            u16::try_from(v).map_err(|_| {
-                                DataFusionError::Internal("u16 minmax overflow".to_owned())
-                            })
-                        })
-                        .transpose()?,
-                );
-            }
-            Ok(Arc::new(UInt16Array::from(vals)))
-        }
-        DataType::UInt32 => {
-            let mut vals = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                vals.push(
-                    u64_opt(p_idx, row_idx)?
-                        .map(|v| {
-                            u32::try_from(v).map_err(|_| {
-                                DataFusionError::Internal("u32 minmax overflow".to_owned())
-                            })
-                        })
-                        .transpose()?,
-                );
-            }
-            Ok(Arc::new(UInt32Array::from(vals)))
-        }
-        DataType::UInt64 => {
-            let mut vals = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                vals.push(u64_opt(p_idx, row_idx)?);
-            }
-            Ok(Arc::new(UInt64Array::from(vals)))
-        }
+        DataType::Int8 => Ok(Arc::new(Int8Array::from(collect_rider_minmax_i64::<i8>(
+            dt, parts, rider_idx, refs, "i8",
+        )?))),
+        DataType::Int16 => Ok(Arc::new(Int16Array::from(collect_rider_minmax_i64::<i16>(
+            dt, parts, rider_idx, refs, "i16",
+        )?))),
+        DataType::Int32 => Ok(Arc::new(Int32Array::from(collect_rider_minmax_i64::<i32>(
+            dt, parts, rider_idx, refs, "i32",
+        )?))),
+        DataType::Int64 => Ok(Arc::new(Int64Array::from(collect_rider_minmax_i64::<i64>(
+            dt, parts, rider_idx, refs, "i64",
+        )?))),
+        DataType::Date32 => Ok(Arc::new(Date32Array::from(
+            collect_rider_minmax_i64::<i32>(dt, parts, rider_idx, refs, "Date32")?,
+        ))),
+        DataType::Date64 => Ok(Arc::new(Date64Array::from(
+            collect_rider_minmax_i64::<i64>(dt, parts, rider_idx, refs, "Date64")?,
+        ))),
+        DataType::Timestamp(unit, tz) => Ok(emit_timestamp_array(
+            collect_rider_minmax_i64::<i64>(dt, parts, rider_idx, refs, "Timestamp")?,
+            *unit,
+            tz.as_ref(),
+        )),
+        DataType::UInt8 => Ok(Arc::new(UInt8Array::from(collect_rider_minmax_u64::<u8>(
+            dt, parts, rider_idx, refs, "u8",
+        )?))),
+        DataType::UInt16 => Ok(Arc::new(UInt16Array::from(
+            collect_rider_minmax_u64::<u16>(dt, parts, rider_idx, refs, "u16")?,
+        ))),
+        DataType::UInt32 => Ok(Arc::new(UInt32Array::from(
+            collect_rider_minmax_u64::<u32>(dt, parts, rider_idx, refs, "u32")?,
+        ))),
+        DataType::UInt64 => Ok(Arc::new(UInt64Array::from(
+            collect_rider_minmax_u64::<u64>(dt, parts, rider_idx, refs, "u64")?,
+        ))),
         DataType::Float64 => {
-            let mut vals = Vec::with_capacity(n);
+            let mut vals = Vec::with_capacity(refs.len());
             for &(p_idx, row_idx) in refs {
-                vals.push(f64_opt(p_idx, row_idx)?);
+                let part = &parts[p_idx];
+                match &part.riders[row_idx * part.num_riders + rider_idx] {
+                    RiderState::MinF64 { value, has_value }
+                    | RiderState::MaxF64 { value, has_value } => {
+                        vals.push(has_value.then_some(*value));
+                    }
+                    other => {
+                        return Err(DataFusionError::Internal(format!(
+                            "mismatched two-pass f64 minmax rider state for {dt:?}: {other:?}"
+                        )));
+                    }
+                }
             }
             Ok(Arc::new(Float64Array::from(vals)))
         }
@@ -556,6 +530,202 @@ fn winning_bytes_lengths(
     (total, out_of_line)
 }
 
+/// Iterates over UTF-8 strings for `CompactKeyCol::Bytes` at `col_pos` across
+/// `refs`, invoking `on_val` with `Option<&str>`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] on column family mismatch or invalid
+/// UTF-8.
+fn for_each_compact_utf8(
+    parts: &[WinningRows],
+    col_pos: usize,
+    refs: &[(usize, usize)],
+    type_label: &str,
+    mut on_val: impl FnMut(Option<&str>),
+) -> DataFusionResult<()> {
+    let mut inline_buf = [0u8; INLINE_STR_MAX];
+    for &(p_idx, row_idx) in refs {
+        let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
+            return Err(DataFusionError::Internal(format!(
+                "unexpected column family for {type_label}"
+            )));
+        };
+        match v[row_idx] {
+            None => on_val(None),
+            Some(k) => {
+                let bytes = k.as_bytes(&parts[p_idx].arena, &parts[p_idx].dicts, &mut inline_buf);
+                let text = std::str::from_utf8(bytes).map_err(|e| {
+                    DataFusionError::Internal(format!("invalid UTF-8 group key: {e}"))
+                })?;
+                on_val(Some(text));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Iterates over raw byte slices for `CompactKeyCol::Bytes` at `col_pos` across
+/// `refs`, invoking `on_val` with `Option<&[u8]>`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] on column family mismatch.
+fn for_each_compact_bytes(
+    parts: &[WinningRows],
+    col_pos: usize,
+    refs: &[(usize, usize)],
+    type_label: &str,
+    mut on_val: impl FnMut(Option<&[u8]>),
+) -> DataFusionResult<()> {
+    let mut inline_buf = [0u8; INLINE_STR_MAX];
+    for &(p_idx, row_idx) in refs {
+        let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
+            return Err(DataFusionError::Internal(format!(
+                "unexpected column family for {type_label}"
+            )));
+        };
+        match v[row_idx] {
+            None => on_val(None),
+            Some(k) => on_val(Some(k.as_bytes(
+                &parts[p_idx].arena,
+                &parts[p_idx].dicts,
+                &mut inline_buf,
+            ))),
+        }
+    }
+    Ok(())
+}
+
+/// Emits a string or binary [`CompactKeyCol`] column into an explicitly sized
+/// Arrow array matching `dt`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on family mismatch, invalid UTF-8, or
+/// unsupported byte type.
+fn emit_compact_bytes_key_column(
+    dt: &DataType,
+    parts: &[WinningRows],
+    col_pos: usize,
+    refs: &[(usize, usize)],
+) -> DataFusionResult<ArrayRef> {
+    let n = refs.len();
+    match dt {
+        DataType::Utf8 => {
+            let (total_bytes, _) = winning_bytes_lengths(parts, col_pos, refs);
+            let mut b = StringBuilder::with_capacity(n, total_bytes);
+            for_each_compact_utf8(parts, col_pos, refs, "Utf8", |v| b.append_option(v))?;
+            Ok(Arc::new(b.finish()))
+        }
+        DataType::LargeUtf8 => {
+            let (total_bytes, _) = winning_bytes_lengths(parts, col_pos, refs);
+            let mut b = LargeStringBuilder::with_capacity(n, total_bytes);
+            for_each_compact_utf8(parts, col_pos, refs, "LargeUtf8", |v| b.append_option(v))?;
+            Ok(Arc::new(b.finish()))
+        }
+        DataType::Utf8View => {
+            let (_, out_of_line) = winning_bytes_lengths(parts, col_pos, refs);
+            let mut b = match view_builder_fixed_block_size(out_of_line) {
+                Some(bs) => StringViewBuilder::with_capacity(n).with_fixed_block_size(bs),
+                None => StringViewBuilder::with_capacity(n),
+            };
+            for_each_compact_utf8(parts, col_pos, refs, "Utf8View", |v| b.append_option(v))?;
+            Ok(Arc::new(b.finish()))
+        }
+        DataType::Binary => {
+            let (total_bytes, _) = winning_bytes_lengths(parts, col_pos, refs);
+            let mut b = BinaryBuilder::with_capacity(n, total_bytes);
+            for_each_compact_bytes(parts, col_pos, refs, "Binary", |v| b.append_option(v))?;
+            Ok(Arc::new(b.finish()))
+        }
+        DataType::LargeBinary => {
+            let (total_bytes, _) = winning_bytes_lengths(parts, col_pos, refs);
+            let mut b = LargeBinaryBuilder::with_capacity(n, total_bytes);
+            for_each_compact_bytes(parts, col_pos, refs, "LargeBinary", |v| b.append_option(v))?;
+            Ok(Arc::new(b.finish()))
+        }
+        DataType::BinaryView => {
+            let (_, out_of_line) = winning_bytes_lengths(parts, col_pos, refs);
+            let mut b = match view_builder_fixed_block_size(out_of_line) {
+                Some(bs) => BinaryViewBuilder::with_capacity(n).with_fixed_block_size(bs),
+                None => BinaryViewBuilder::with_capacity(n),
+            };
+            for_each_compact_bytes(parts, col_pos, refs, "BinaryView", |v| b.append_option(v))?;
+            Ok(Arc::new(b.finish()))
+        }
+        other => Err(DataFusionError::Execution(format!(
+            "unsupported emitted two-pass key type: {other:?}"
+        ))),
+    }
+}
+
+/// Collects signed integer values from `CompactKeyCol::Int64` across `refs`,
+/// narrowing each value to `T`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] on column family mismatch or overflow.
+fn collect_compact_signed<T: TryFrom<i64>>(
+    parts: &[WinningRows],
+    col_pos: usize,
+    refs: &[(usize, usize)],
+    type_label: &str,
+    overflow_label: &str,
+) -> DataFusionResult<Vec<Option<T>>> {
+    let mut vals = Vec::with_capacity(refs.len());
+    for &(p_idx, row_idx) in refs {
+        let CompactKeyCol::Int64(v) = &parts[p_idx].cols[col_pos] else {
+            return Err(DataFusionError::Internal(format!(
+                "unexpected column family for {type_label}"
+            )));
+        };
+        vals.push(
+            v[row_idx]
+                .map(|x| {
+                    T::try_from(x).map_err(|_| {
+                        DataFusionError::Internal(format!("{overflow_label} overflow"))
+                    })
+                })
+                .transpose()?,
+        );
+    }
+    Ok(vals)
+}
+
+/// Collects unsigned integer values from `CompactKeyCol::UInt64` across `refs`,
+/// narrowing each value to `T`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] on column family mismatch or overflow.
+fn collect_compact_unsigned<T: TryFrom<u64>>(
+    parts: &[WinningRows],
+    col_pos: usize,
+    refs: &[(usize, usize)],
+    type_label: &str,
+    overflow_label: &str,
+) -> DataFusionResult<Vec<Option<T>>> {
+    let mut vals = Vec::with_capacity(refs.len());
+    for &(p_idx, row_idx) in refs {
+        let CompactKeyCol::UInt64(v) = &parts[p_idx].cols[col_pos] else {
+            return Err(DataFusionError::Internal(format!(
+                "unexpected column family for {type_label}"
+            )));
+        };
+        vals.push(
+            v[row_idx]
+                .map(|x| {
+                    T::try_from(x).map_err(|_| {
+                        DataFusionError::Internal(format!("{overflow_label} overflow"))
+                    })
+                })
+                .transpose()?,
+        );
+    }
+    Ok(vals)
+}
+
 /// Encodes one [`CompactKeyCol`] across `parts` at `col_pos` for `refs` into an
 /// explicitly sized Arrow array of `dt`, materializing zero-copy dictionary
 /// representatives only for the final Top-K winners.
@@ -570,355 +740,60 @@ fn emit_compact_key_column(
     col_pos: usize,
     refs: &[(usize, usize)],
 ) -> DataFusionResult<ArrayRef> {
-    let n = refs.len();
-    let mut inline_buf = [0u8; INLINE_STR_MAX];
     match dt {
-        DataType::Utf8 => {
-            let (total_bytes, _) = winning_bytes_lengths(parts, col_pos, refs);
-            let mut b = StringBuilder::with_capacity(n, total_bytes);
-            for &(p_idx, row_idx) in refs {
-                let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
-                    return Err(DataFusionError::Internal(
-                        "unexpected column family for Utf8".to_owned(),
-                    ));
-                };
-                match v[row_idx] {
-                    None => b.append_null(),
-                    Some(k) => {
-                        let bytes =
-                            k.as_bytes(&parts[p_idx].arena, &parts[p_idx].dicts, &mut inline_buf);
-                        let text = std::str::from_utf8(bytes).map_err(|e| {
-                            DataFusionError::Internal(format!("invalid UTF-8 group key: {e}"))
-                        })?;
-                        b.append_value(text);
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::LargeUtf8 => {
-            let (total_bytes, _) = winning_bytes_lengths(parts, col_pos, refs);
-            let mut b = LargeStringBuilder::with_capacity(n, total_bytes);
-            for &(p_idx, row_idx) in refs {
-                let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
-                    return Err(DataFusionError::Internal(
-                        "unexpected column family for LargeUtf8".to_owned(),
-                    ));
-                };
-                match v[row_idx] {
-                    None => b.append_null(),
-                    Some(k) => {
-                        let bytes =
-                            k.as_bytes(&parts[p_idx].arena, &parts[p_idx].dicts, &mut inline_buf);
-                        let text = std::str::from_utf8(bytes).map_err(|e| {
-                            DataFusionError::Internal(format!("invalid UTF-8 group key: {e}"))
-                        })?;
-                        b.append_value(text);
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::Utf8View => {
-            let (_, out_of_line) = winning_bytes_lengths(parts, col_pos, refs);
-            let mut b = match view_builder_fixed_block_size(out_of_line) {
-                Some(bs) => StringViewBuilder::with_capacity(n).with_fixed_block_size(bs),
-                None => StringViewBuilder::with_capacity(n),
-            };
-            for &(p_idx, row_idx) in refs {
-                let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
-                    return Err(DataFusionError::Internal(
-                        "unexpected column family for Utf8View".to_owned(),
-                    ));
-                };
-                match v[row_idx] {
-                    None => b.append_null(),
-                    Some(k) => {
-                        let bytes =
-                            k.as_bytes(&parts[p_idx].arena, &parts[p_idx].dicts, &mut inline_buf);
-                        let text = std::str::from_utf8(bytes).map_err(|e| {
-                            DataFusionError::Internal(format!("invalid UTF-8 group key: {e}"))
-                        })?;
-                        b.append_value(text);
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::Binary => {
-            let (total_bytes, _) = winning_bytes_lengths(parts, col_pos, refs);
-            let mut b = BinaryBuilder::with_capacity(n, total_bytes);
-            for &(p_idx, row_idx) in refs {
-                let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
-                    return Err(DataFusionError::Internal(
-                        "unexpected column family for Binary".to_owned(),
-                    ));
-                };
-                match v[row_idx] {
-                    None => b.append_null(),
-                    Some(k) => b.append_value(k.as_bytes(
-                        &parts[p_idx].arena,
-                        &parts[p_idx].dicts,
-                        &mut inline_buf,
-                    )),
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::LargeBinary => {
-            let (total_bytes, _) = winning_bytes_lengths(parts, col_pos, refs);
-            let mut b = LargeBinaryBuilder::with_capacity(n, total_bytes);
-            for &(p_idx, row_idx) in refs {
-                let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
-                    return Err(DataFusionError::Internal(
-                        "unexpected column family for LargeBinary".to_owned(),
-                    ));
-                };
-                match v[row_idx] {
-                    None => b.append_null(),
-                    Some(k) => b.append_value(k.as_bytes(
-                        &parts[p_idx].arena,
-                        &parts[p_idx].dicts,
-                        &mut inline_buf,
-                    )),
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::BinaryView => {
-            let (_, out_of_line) = winning_bytes_lengths(parts, col_pos, refs);
-            let mut b = match view_builder_fixed_block_size(out_of_line) {
-                Some(bs) => BinaryViewBuilder::with_capacity(n).with_fixed_block_size(bs),
-                None => BinaryViewBuilder::with_capacity(n),
-            };
-            for &(p_idx, row_idx) in refs {
-                let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
-                    return Err(DataFusionError::Internal(
-                        "unexpected column family for BinaryView".to_owned(),
-                    ));
-                };
-                match v[row_idx] {
-                    None => b.append_null(),
-                    Some(k) => b.append_value(k.as_bytes(
-                        &parts[p_idx].arena,
-                        &parts[p_idx].dicts,
-                        &mut inline_buf,
-                    )),
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
+        DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView => emit_compact_bytes_key_column(dt, parts, col_pos, refs),
         DataType::Boolean => {
-            let mut b = BooleanBuilder::with_capacity(n);
+            let mut b = BooleanBuilder::with_capacity(refs.len());
             for &(p_idx, row_idx) in refs {
                 let CompactKeyCol::Bool(v) = &parts[p_idx].cols[col_pos] else {
                     return Err(DataFusionError::Internal(
                         "unexpected column family for Boolean".to_owned(),
                     ));
                 };
-                match v[row_idx] {
-                    None => b.append_null(),
-                    Some(x) => b.append_value(x),
-                }
+                b.append_option(v[row_idx]);
             }
             Ok(Arc::new(b.finish()))
         }
-        DataType::Int8 => {
-            let mut vals: Vec<Option<i8>> = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                let CompactKeyCol::Int64(v) = &parts[p_idx].cols[col_pos] else {
-                    return Err(DataFusionError::Internal(
-                        "unexpected column family for Int8".to_owned(),
-                    ));
-                };
-                vals.push(
-                    v[row_idx]
-                        .map(|x| {
-                            i8::try_from(x)
-                                .map_err(|_| DataFusionError::Internal("i8 overflow".to_owned()))
-                        })
-                        .transpose()?,
-                );
-            }
-            Ok(Arc::new(Int8Array::from(vals)))
-        }
-        DataType::Int16 => {
-            let mut vals: Vec<Option<i16>> = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                let CompactKeyCol::Int64(v) = &parts[p_idx].cols[col_pos] else {
-                    return Err(DataFusionError::Internal(
-                        "unexpected column family for Int16".to_owned(),
-                    ));
-                };
-                vals.push(
-                    v[row_idx]
-                        .map(|x| {
-                            i16::try_from(x)
-                                .map_err(|_| DataFusionError::Internal("i16 overflow".to_owned()))
-                        })
-                        .transpose()?,
-                );
-            }
-            Ok(Arc::new(Int16Array::from(vals)))
-        }
-        DataType::Int32 => {
-            let mut vals: Vec<Option<i32>> = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                let CompactKeyCol::Int64(v) = &parts[p_idx].cols[col_pos] else {
-                    return Err(DataFusionError::Internal(
-                        "unexpected column family for Int32".to_owned(),
-                    ));
-                };
-                vals.push(
-                    v[row_idx]
-                        .map(|x| {
-                            i32::try_from(x)
-                                .map_err(|_| DataFusionError::Internal("i32 overflow".to_owned()))
-                        })
-                        .transpose()?,
-                );
-            }
-            Ok(Arc::new(Int32Array::from(vals)))
-        }
-        DataType::Int64 => {
-            let mut vals: Vec<Option<i64>> = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                let CompactKeyCol::Int64(v) = &parts[p_idx].cols[col_pos] else {
-                    return Err(DataFusionError::Internal(
-                        "unexpected column family for Int64".to_owned(),
-                    ));
-                };
-                vals.push(v[row_idx]);
-            }
-            Ok(Arc::new(Int64Array::from(vals)))
-        }
-        DataType::Date32 => {
-            let mut vals: Vec<Option<i32>> = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                let CompactKeyCol::Int64(v) = &parts[p_idx].cols[col_pos] else {
-                    return Err(DataFusionError::Internal(
-                        "unexpected column family for Date32".to_owned(),
-                    ));
-                };
-                vals.push(
-                    v[row_idx]
-                        .map(|x| {
-                            i32::try_from(x).map_err(|_| {
-                                DataFusionError::Internal("Date32 overflow".to_owned())
-                            })
-                        })
-                        .transpose()?,
-                );
-            }
-            Ok(Arc::new(Date32Array::from(vals)))
-        }
-        DataType::Date64 => {
-            let mut vals: Vec<Option<i64>> = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                let CompactKeyCol::Int64(v) = &parts[p_idx].cols[col_pos] else {
-                    return Err(DataFusionError::Internal(
-                        "unexpected column family for Date64".to_owned(),
-                    ));
-                };
-                vals.push(v[row_idx]);
-            }
-            Ok(Arc::new(Date64Array::from(vals)))
-        }
-        DataType::Timestamp(unit, tz) => {
-            let mut vals: Vec<Option<i64>> = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                let CompactKeyCol::Int64(v) = &parts[p_idx].cols[col_pos] else {
-                    return Err(DataFusionError::Internal(
-                        "unexpected column family for Timestamp".to_owned(),
-                    ));
-                };
-                vals.push(v[row_idx]);
-            }
-            let arr: ArrayRef = match unit {
-                TimeUnit::Second => {
-                    Arc::new(TimestampSecondArray::from(vals).with_timezone_opt(tz.clone()))
-                }
-                TimeUnit::Millisecond => {
-                    Arc::new(TimestampMillisecondArray::from(vals).with_timezone_opt(tz.clone()))
-                }
-                TimeUnit::Microsecond => {
-                    Arc::new(TimestampMicrosecondArray::from(vals).with_timezone_opt(tz.clone()))
-                }
-                TimeUnit::Nanosecond => {
-                    Arc::new(TimestampNanosecondArray::from(vals).with_timezone_opt(tz.clone()))
-                }
-            };
-            Ok(arr)
-        }
-        DataType::UInt8 => {
-            let mut vals: Vec<Option<u8>> = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                let CompactKeyCol::UInt64(v) = &parts[p_idx].cols[col_pos] else {
-                    return Err(DataFusionError::Internal(
-                        "unexpected column family for UInt8".to_owned(),
-                    ));
-                };
-                vals.push(
-                    v[row_idx]
-                        .map(|x| {
-                            u8::try_from(x)
-                                .map_err(|_| DataFusionError::Internal("u8 overflow".to_owned()))
-                        })
-                        .transpose()?,
-                );
-            }
-            Ok(Arc::new(UInt8Array::from(vals)))
-        }
-        DataType::UInt16 => {
-            let mut vals: Vec<Option<u16>> = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                let CompactKeyCol::UInt64(v) = &parts[p_idx].cols[col_pos] else {
-                    return Err(DataFusionError::Internal(
-                        "unexpected column family for UInt16".to_owned(),
-                    ));
-                };
-                vals.push(
-                    v[row_idx]
-                        .map(|x| {
-                            u16::try_from(x)
-                                .map_err(|_| DataFusionError::Internal("u16 overflow".to_owned()))
-                        })
-                        .transpose()?,
-                );
-            }
-            Ok(Arc::new(UInt16Array::from(vals)))
-        }
-        DataType::UInt32 => {
-            let mut vals: Vec<Option<u32>> = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                let CompactKeyCol::UInt64(v) = &parts[p_idx].cols[col_pos] else {
-                    return Err(DataFusionError::Internal(
-                        "unexpected column family for UInt32".to_owned(),
-                    ));
-                };
-                vals.push(
-                    v[row_idx]
-                        .map(|x| {
-                            u32::try_from(x)
-                                .map_err(|_| DataFusionError::Internal("u32 overflow".to_owned()))
-                        })
-                        .transpose()?,
-                );
-            }
-            Ok(Arc::new(UInt32Array::from(vals)))
-        }
-        DataType::UInt64 => {
-            let mut vals: Vec<Option<u64>> = Vec::with_capacity(n);
-            for &(p_idx, row_idx) in refs {
-                let CompactKeyCol::UInt64(v) = &parts[p_idx].cols[col_pos] else {
-                    return Err(DataFusionError::Internal(
-                        "unexpected column family for UInt64".to_owned(),
-                    ));
-                };
-                vals.push(v[row_idx]);
-            }
-            Ok(Arc::new(UInt64Array::from(vals)))
-        }
+        DataType::Int8 => Ok(Arc::new(Int8Array::from(collect_compact_signed::<i8>(
+            parts, col_pos, refs, "Int8", "i8",
+        )?))),
+        DataType::Int16 => Ok(Arc::new(Int16Array::from(collect_compact_signed::<i16>(
+            parts, col_pos, refs, "Int16", "i16",
+        )?))),
+        DataType::Int32 => Ok(Arc::new(Int32Array::from(collect_compact_signed::<i32>(
+            parts, col_pos, refs, "Int32", "i32",
+        )?))),
+        DataType::Int64 => Ok(Arc::new(Int64Array::from(collect_compact_signed::<i64>(
+            parts, col_pos, refs, "Int64", "i64",
+        )?))),
+        DataType::Date32 => Ok(Arc::new(Date32Array::from(collect_compact_signed::<i32>(
+            parts, col_pos, refs, "Date32", "Date32",
+        )?))),
+        DataType::Date64 => Ok(Arc::new(Date64Array::from(collect_compact_signed::<i64>(
+            parts, col_pos, refs, "Date64", "Date64",
+        )?))),
+        DataType::Timestamp(unit, tz) => Ok(emit_timestamp_array(
+            collect_compact_signed::<i64>(parts, col_pos, refs, "Timestamp", "Timestamp")?,
+            *unit,
+            tz.as_ref(),
+        )),
+        DataType::UInt8 => Ok(Arc::new(UInt8Array::from(collect_compact_unsigned::<u8>(
+            parts, col_pos, refs, "UInt8", "u8",
+        )?))),
+        DataType::UInt16 => Ok(Arc::new(UInt16Array::from(
+            collect_compact_unsigned::<u16>(parts, col_pos, refs, "UInt16", "u16")?,
+        ))),
+        DataType::UInt32 => Ok(Arc::new(UInt32Array::from(
+            collect_compact_unsigned::<u32>(parts, col_pos, refs, "UInt32", "u32")?,
+        ))),
+        DataType::UInt64 => Ok(Arc::new(UInt64Array::from(
+            collect_compact_unsigned::<u64>(parts, col_pos, refs, "UInt64", "u64")?,
+        ))),
         other => Err(DataFusionError::Execution(format!(
             "unsupported emitted two-pass key type: {other:?}"
         ))),
@@ -1033,6 +908,157 @@ fn downcast_arr<T: 'static>(array: &dyn Array) -> DataFusionResult<&T> {
     })
 }
 
+/// Iterates over UTF-8 string values at `pos` in `winners`, invoking `on_val`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] on mismatched [`CompositeKeyVal`] variant.
+fn for_each_composite_str<'a>(
+    winners: &'a [(Vec<CompositeKeyVal>, i64)],
+    pos: usize,
+    type_label: &str,
+    mut on_val: impl FnMut(Option<&'a str>),
+) -> DataFusionResult<()> {
+    for (k, _) in winners {
+        match &k[pos] {
+            CompositeKeyVal::Str(s) => on_val(Some(s.as_str())),
+            CompositeKeyVal::Null => on_val(None),
+            other => {
+                return Err(DataFusionError::Internal(format!(
+                    "mismatched {type_label} value: {other:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Iterates over binary values at `pos` in `winners`, invoking `on_val`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] on mismatched [`CompositeKeyVal`] variant.
+fn for_each_composite_bytes<'a>(
+    winners: &'a [(Vec<CompositeKeyVal>, i64)],
+    pos: usize,
+    type_label: &str,
+    mut on_val: impl FnMut(Option<&'a [u8]>),
+) -> DataFusionResult<()> {
+    for (k, _) in winners {
+        match &k[pos] {
+            CompositeKeyVal::Bytes(v) => on_val(Some(v.as_slice())),
+            CompositeKeyVal::Null => on_val(None),
+            other => {
+                return Err(DataFusionError::Internal(format!(
+                    "mismatched {type_label} value: {other:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Emits a string or binary [`CompositeKeyVal`] column from `winners` at `pos`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on mismatched value variant or unsupported type.
+fn emit_composite_varlen_key_column(
+    dt: &DataType,
+    winners: &[(Vec<CompositeKeyVal>, i64)],
+    pos: usize,
+) -> DataFusionResult<ArrayRef> {
+    match dt {
+        DataType::Utf8 => {
+            let mut b = StringBuilder::new();
+            for_each_composite_str(winners, pos, "Utf8", |v| b.append_option(v))?;
+            Ok(Arc::new(b.finish()))
+        }
+        DataType::LargeUtf8 => {
+            let mut b = LargeStringBuilder::new();
+            for_each_composite_str(winners, pos, "LargeUtf8", |v| b.append_option(v))?;
+            Ok(Arc::new(b.finish()))
+        }
+        DataType::Utf8View => {
+            let mut b = StringViewBuilder::new();
+            for_each_composite_str(winners, pos, "Utf8View", |v| b.append_option(v))?;
+            Ok(Arc::new(b.finish()))
+        }
+        DataType::Binary => {
+            let mut b = BinaryBuilder::new();
+            for_each_composite_bytes(winners, pos, "Binary", |v| b.append_option(v))?;
+            Ok(Arc::new(b.finish()))
+        }
+        DataType::LargeBinary => {
+            let mut b = LargeBinaryBuilder::new();
+            for_each_composite_bytes(winners, pos, "LargeBinary", |v| b.append_option(v))?;
+            Ok(Arc::new(b.finish()))
+        }
+        DataType::BinaryView => {
+            let mut b = BinaryViewBuilder::new();
+            for_each_composite_bytes(winners, pos, "BinaryView", |v| b.append_option(v))?;
+            Ok(Arc::new(b.finish()))
+        }
+        other => Err(DataFusionError::Execution(format!(
+            "unsupported emitted two-pass key type: {other:?}"
+        ))),
+    }
+}
+
+/// Collects signed integer values from `winners` at `pos`, narrowing to `T`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] on mismatched value variant or overflow.
+fn collect_composite_signed<T: TryFrom<i64>>(
+    winners: &[(Vec<CompositeKeyVal>, i64)],
+    pos: usize,
+    type_label: &str,
+    overflow_label: &str,
+) -> DataFusionResult<Vec<Option<T>>> {
+    winners
+        .iter()
+        .map(|(k, _)| match k[pos] {
+            CompositeKeyVal::Int64(v) => {
+                Ok(Some(T::try_from(v).map_err(|_| {
+                    DataFusionError::Internal(format!("{overflow_label} overflow"))
+                })?))
+            }
+            CompositeKeyVal::Null => Ok(None),
+            ref other => Err(DataFusionError::Internal(format!(
+                "mismatched {type_label} value: {other:?}"
+            ))),
+        })
+        .collect()
+}
+
+/// Collects unsigned integer values from `winners` at `pos`, narrowing to `T`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] on mismatched value variant or overflow.
+fn collect_composite_unsigned<T: TryFrom<u64>>(
+    winners: &[(Vec<CompositeKeyVal>, i64)],
+    pos: usize,
+    type_label: &str,
+    overflow_label: &str,
+) -> DataFusionResult<Vec<Option<T>>> {
+    winners
+        .iter()
+        .map(|(k, _)| match k[pos] {
+            CompositeKeyVal::UInt64(v) => {
+                Ok(Some(T::try_from(v).map_err(|_| {
+                    DataFusionError::Internal(format!("{overflow_label} overflow"))
+                })?))
+            }
+            CompositeKeyVal::Null => Ok(None),
+            ref other => Err(DataFusionError::Internal(format!(
+                "mismatched {type_label} value: {other:?}"
+            ))),
+        })
+        .collect()
+}
+
 /// Encodes group key column `pos` from `winners` into an Arrow array of `dt`
 /// (shared with sibling fused operators).
 ///
@@ -1045,96 +1071,12 @@ pub(super) fn emit_key_column(
     pos: usize,
 ) -> DataFusionResult<ArrayRef> {
     match dt {
-        DataType::Utf8 => {
-            let mut b = StringBuilder::new();
-            for (k, _) in winners {
-                match &k[pos] {
-                    CompositeKeyVal::Str(s) => b.append_value(s),
-                    CompositeKeyVal::Null => b.append_null(),
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "mismatched Utf8 value: {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::LargeUtf8 => {
-            let mut b = LargeStringBuilder::new();
-            for (k, _) in winners {
-                match &k[pos] {
-                    CompositeKeyVal::Str(s) => b.append_value(s),
-                    CompositeKeyVal::Null => b.append_null(),
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "mismatched LargeUtf8 value: {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::Utf8View => {
-            let mut b = StringViewBuilder::new();
-            for (k, _) in winners {
-                match &k[pos] {
-                    CompositeKeyVal::Str(s) => b.append_value(s),
-                    CompositeKeyVal::Null => b.append_null(),
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "mismatched Utf8View value: {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::Binary => {
-            let mut b = BinaryBuilder::new();
-            for (k, _) in winners {
-                match &k[pos] {
-                    CompositeKeyVal::Bytes(v) => b.append_value(v),
-                    CompositeKeyVal::Null => b.append_null(),
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "mismatched Binary value: {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::LargeBinary => {
-            let mut b = LargeBinaryBuilder::new();
-            for (k, _) in winners {
-                match &k[pos] {
-                    CompositeKeyVal::Bytes(v) => b.append_value(v),
-                    CompositeKeyVal::Null => b.append_null(),
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "mismatched LargeBinary value: {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::BinaryView => {
-            let mut b = BinaryViewBuilder::new();
-            for (k, _) in winners {
-                match &k[pos] {
-                    CompositeKeyVal::Bytes(v) => b.append_value(v),
-                    CompositeKeyVal::Null => b.append_null(),
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "mismatched BinaryView value: {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
+        DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView => emit_composite_varlen_key_column(dt, winners, pos),
         DataType::Boolean => {
             let mut b = BooleanBuilder::new();
             for (k, _) in winners {
@@ -1150,190 +1092,47 @@ pub(super) fn emit_key_column(
             }
             Ok(Arc::new(b.finish()))
         }
-        DataType::Int8 => {
-            let vals: Vec<Option<i8>> = winners
-                .iter()
-                .map(|(k, _)| match k[pos] {
-                    CompositeKeyVal::Int64(v) => {
-                        Ok(Some(i8::try_from(v).map_err(|_| {
-                            DataFusionError::Internal("i8 overflow".to_owned())
-                        })?))
-                    }
-                    CompositeKeyVal::Null => Ok(None),
-                    ref other => Err(DataFusionError::Internal(format!(
-                        "mismatched Int8 value: {other:?}"
-                    ))),
-                })
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(Int8Array::from(vals)))
-        }
-        DataType::Int16 => {
-            let vals: Vec<Option<i16>> = winners
-                .iter()
-                .map(|(k, _)| match k[pos] {
-                    CompositeKeyVal::Int64(v) => {
-                        Ok(Some(i16::try_from(v).map_err(|_| {
-                            DataFusionError::Internal("i16 overflow".to_owned())
-                        })?))
-                    }
-                    CompositeKeyVal::Null => Ok(None),
-                    ref other => Err(DataFusionError::Internal(format!(
-                        "mismatched Int16 value: {other:?}"
-                    ))),
-                })
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(Int16Array::from(vals)))
-        }
-        DataType::Int32 => {
-            let vals: Vec<Option<i32>> = winners
-                .iter()
-                .map(|(k, _)| match k[pos] {
-                    CompositeKeyVal::Int64(v) => {
-                        Ok(Some(i32::try_from(v).map_err(|_| {
-                            DataFusionError::Internal("i32 overflow".to_owned())
-                        })?))
-                    }
-                    CompositeKeyVal::Null => Ok(None),
-                    ref other => Err(DataFusionError::Internal(format!(
-                        "mismatched Int32 value: {other:?}"
-                    ))),
-                })
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(Int32Array::from(vals)))
-        }
-        DataType::Int64 => {
-            let vals: Vec<Option<i64>> = winners
-                .iter()
-                .map(|(k, _)| match k[pos] {
-                    CompositeKeyVal::Int64(v) => Ok(Some(v)),
-                    CompositeKeyVal::Null => Ok(None),
-                    ref other => Err(DataFusionError::Internal(format!(
-                        "mismatched Int64 value: {other:?}"
-                    ))),
-                })
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(Int64Array::from(vals)))
-        }
-        DataType::Date32 => {
-            let vals: Vec<Option<i32>> =
-                winners
-                    .iter()
-                    .map(|(k, _)| match k[pos] {
-                        CompositeKeyVal::Int64(v) => Ok(Some(i32::try_from(v).map_err(|_| {
-                            DataFusionError::Internal("Date32 overflow".to_owned())
-                        })?)),
-                        CompositeKeyVal::Null => Ok(None),
-                        ref other => Err(DataFusionError::Internal(format!(
-                            "mismatched Date32 value: {other:?}"
-                        ))),
-                    })
-                    .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(Date32Array::from(vals)))
-        }
-        DataType::Date64 => {
-            let vals: Vec<Option<i64>> = winners
-                .iter()
-                .map(|(k, _)| match k[pos] {
-                    CompositeKeyVal::Int64(v) => Ok(Some(v)),
-                    CompositeKeyVal::Null => Ok(None),
-                    ref other => Err(DataFusionError::Internal(format!(
-                        "mismatched Date64 value: {other:?}"
-                    ))),
-                })
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(Date64Array::from(vals)))
-        }
-        DataType::Timestamp(unit, tz) => {
-            let vals: Vec<Option<i64>> = winners
-                .iter()
-                .map(|(k, _)| match k[pos] {
-                    CompositeKeyVal::Int64(v) => Ok(Some(v)),
-                    CompositeKeyVal::Null => Ok(None),
-                    ref other => Err(DataFusionError::Internal(format!(
-                        "mismatched Timestamp value: {other:?}"
-                    ))),
-                })
-                .collect::<DataFusionResult<_>>()?;
-            let arr: ArrayRef = match unit {
-                TimeUnit::Second => {
-                    Arc::new(TimestampSecondArray::from(vals).with_timezone_opt(tz.clone()))
-                }
-                TimeUnit::Millisecond => {
-                    Arc::new(TimestampMillisecondArray::from(vals).with_timezone_opt(tz.clone()))
-                }
-                TimeUnit::Microsecond => {
-                    Arc::new(TimestampMicrosecondArray::from(vals).with_timezone_opt(tz.clone()))
-                }
-                TimeUnit::Nanosecond => {
-                    Arc::new(TimestampNanosecondArray::from(vals).with_timezone_opt(tz.clone()))
-                }
-            };
-            Ok(arr)
-        }
-        DataType::UInt8 => {
-            let vals: Vec<Option<u8>> = winners
-                .iter()
-                .map(|(k, _)| match k[pos] {
-                    CompositeKeyVal::UInt64(v) => {
-                        Ok(Some(u8::try_from(v).map_err(|_| {
-                            DataFusionError::Internal("u8 overflow".to_owned())
-                        })?))
-                    }
-                    CompositeKeyVal::Null => Ok(None),
-                    ref other => Err(DataFusionError::Internal(format!(
-                        "mismatched UInt8 value: {other:?}"
-                    ))),
-                })
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(UInt8Array::from(vals)))
-        }
-        DataType::UInt16 => {
-            let vals: Vec<Option<u16>> = winners
-                .iter()
-                .map(|(k, _)| match k[pos] {
-                    CompositeKeyVal::UInt64(v) => {
-                        Ok(Some(u16::try_from(v).map_err(|_| {
-                            DataFusionError::Internal("u16 overflow".to_owned())
-                        })?))
-                    }
-                    CompositeKeyVal::Null => Ok(None),
-                    ref other => Err(DataFusionError::Internal(format!(
-                        "mismatched UInt16 value: {other:?}"
-                    ))),
-                })
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(UInt16Array::from(vals)))
-        }
-        DataType::UInt32 => {
-            let vals: Vec<Option<u32>> = winners
-                .iter()
-                .map(|(k, _)| match k[pos] {
-                    CompositeKeyVal::UInt64(v) => {
-                        Ok(Some(u32::try_from(v).map_err(|_| {
-                            DataFusionError::Internal("u32 overflow".to_owned())
-                        })?))
-                    }
-                    CompositeKeyVal::Null => Ok(None),
-                    ref other => Err(DataFusionError::Internal(format!(
-                        "mismatched UInt32 value: {other:?}"
-                    ))),
-                })
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(UInt32Array::from(vals)))
-        }
-        DataType::UInt64 => {
-            let vals: Vec<Option<u64>> = winners
-                .iter()
-                .map(|(k, _)| match k[pos] {
-                    CompositeKeyVal::UInt64(v) => Ok(Some(v)),
-                    CompositeKeyVal::Null => Ok(None),
-                    ref other => Err(DataFusionError::Internal(format!(
-                        "mismatched UInt64 value: {other:?}"
-                    ))),
-                })
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(UInt64Array::from(vals)))
-        }
+        DataType::Int8 => Ok(Arc::new(Int8Array::from(collect_composite_signed::<i8>(
+            winners, pos, "Int8", "i8",
+        )?))),
+        DataType::Int16 => Ok(Arc::new(Int16Array::from(collect_composite_signed::<i16>(
+            winners, pos, "Int16", "i16",
+        )?))),
+        DataType::Int32 => Ok(Arc::new(Int32Array::from(collect_composite_signed::<i32>(
+            winners, pos, "Int32", "i32",
+        )?))),
+        DataType::Int64 => Ok(Arc::new(Int64Array::from(collect_composite_signed::<i64>(
+            winners, pos, "Int64", "i64",
+        )?))),
+        DataType::Date32 => Ok(Arc::new(Date32Array::from(
+            collect_composite_signed::<i32>(winners, pos, "Date32", "Date32")?,
+        ))),
+        DataType::Date64 => Ok(Arc::new(Date64Array::from(
+            collect_composite_signed::<i64>(winners, pos, "Date64", "Date64")?,
+        ))),
+        DataType::Timestamp(unit, tz) => Ok(emit_timestamp_array(
+            collect_composite_signed::<i64>(winners, pos, "Timestamp", "Timestamp")?,
+            *unit,
+            tz.as_ref(),
+        )),
+        DataType::UInt8 => Ok(Arc::new(UInt8Array::from(
+            collect_composite_unsigned::<u8>(winners, pos, "UInt8", "u8")?,
+        ))),
+        DataType::UInt16 => Ok(Arc::new(UInt16Array::from(collect_composite_unsigned::<
+            u16,
+        >(
+            winners, pos, "UInt16", "u16",
+        )?))),
+        DataType::UInt32 => Ok(Arc::new(UInt32Array::from(collect_composite_unsigned::<
+            u32,
+        >(
+            winners, pos, "UInt32", "u32",
+        )?))),
+        DataType::UInt64 => Ok(Arc::new(UInt64Array::from(collect_composite_unsigned::<
+            u64,
+        >(
+            winners, pos, "UInt64", "u64",
+        )?))),
         other => Err(DataFusionError::Execution(format!(
             "unsupported emitted two-pass key type: {other:?}"
         ))),

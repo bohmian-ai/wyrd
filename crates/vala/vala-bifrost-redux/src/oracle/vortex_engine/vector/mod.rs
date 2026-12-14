@@ -622,6 +622,11 @@ pub(crate) fn peel_chunked_and_slice(
 }
 
 /// Converts one peeled Vortex leaf array window `(offset, len)` into a [`VortexColumn`].
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if validity mask execution, code execution,
+/// or Arrow fallback conversion fails.
 fn build_vortex_column(
     arr: &VortexArrayRef,
     offset: usize,
@@ -634,56 +639,8 @@ fn build_vortex_column(
             len,
         });
     }
-    if let Some(dict) = arr.as_opt::<Dict>() {
-        let unwrapped_vals = unwrap_prim_extension(unwrap_shared(dict.values().clone()));
-        // Only keep native Dict for primitive or utf8/binary values; Dict over
-        // Bool/Decimal/Struct falls back cleanly to Arrow.
-        if unwrapped_vals.dtype().is_primitive()
-            || matches!(unwrapped_vals.dtype(), DType::Utf8(_) | DType::Binary(_))
-        {
-            let raw_codes = dict.codes();
-            let codes_validity = raw_codes
-                .validity()
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-                .execute_mask(raw_codes.len(), ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let codes = if DictCodes::is_streamable_packed(raw_codes) {
-                DictCodes::Packed(raw_codes.clone())
-            } else if let Some(ree) = raw_codes.as_opt::<RunEnd>()
-                && ree.values().dtype().is_primitive()
-            {
-                let ends = ree
-                    .ends()
-                    .clone()
-                    .execute::<PrimitiveArray>(ctx)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                let values = ree
-                    .values()
-                    .clone()
-                    .execute::<PrimitiveArray>(ctx)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                DictCodes::RunEnd {
-                    ends,
-                    values,
-                    ree_offset: ree.offset(),
-                    source: raw_codes.clone(),
-                }
-            } else {
-                let prim = raw_codes
-                    .clone()
-                    .execute::<PrimitiveArray>(ctx)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                DictCodes::Primitive(prim)
-            };
-            return Ok(VortexColumn::Dict {
-                codes,
-                codes_validity,
-                values: unwrapped_vals,
-                compacted: None,
-                offset,
-                len,
-            });
-        }
+    if let Some(col) = try_build_dict_column(arr, offset, len, ctx)? {
+        return Ok(col);
     }
     let mut unwrapped_arr = unwrap_shared(arr.clone());
     let mut unwrapped_off = offset;
@@ -699,7 +656,55 @@ fn build_vortex_column(
         });
     }
     let storage = unwrap_prim_extension(unwrapped_arr);
-    if let Some(ree) = storage.as_opt::<RunEnd>()
+    if let Some(col) = try_build_run_end_column(&storage, unwrapped_off, len, ctx)? {
+        return Ok(col);
+    }
+    if storage.dtype().is_primitive() {
+        return build_primitive_column(storage, unwrapped_off, len, ctx);
+    }
+    let arrow_arr = arr
+        .clone()
+        .execute_arrow(None, ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    Ok(VortexColumn::ArrowFallback {
+        array: arrow_arr,
+        offset,
+        len,
+    })
+}
+
+/// Converts a native Vortex `Dict` leaf into [`VortexColumn::Dict`] when its
+/// values are primitive or utf8/binary.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if code or validity mask execution fails.
+fn try_build_dict_column(
+    arr: &VortexArrayRef,
+    offset: usize,
+    len: usize,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Option<VortexColumn>> {
+    let Some(dict) = arr.as_opt::<Dict>() else {
+        return Ok(None);
+    };
+    let unwrapped_vals = unwrap_prim_extension(unwrap_shared(dict.values().clone()));
+    // Only keep native Dict for primitive or utf8/binary values; Dict over
+    // Bool/Decimal/Struct falls back cleanly to Arrow.
+    if !(unwrapped_vals.dtype().is_primitive()
+        || matches!(unwrapped_vals.dtype(), DType::Utf8(_) | DType::Binary(_)))
+    {
+        return Ok(None);
+    }
+    let raw_codes = dict.codes();
+    let codes_validity = raw_codes
+        .validity()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .execute_mask(raw_codes.len(), ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let codes = if DictCodes::is_streamable_packed(raw_codes) {
+        DictCodes::Packed(raw_codes.clone())
+    } else if let Some(ree) = raw_codes.as_opt::<RunEnd>()
         && ree.values().dtype().is_primitive()
     {
         let ends = ree
@@ -712,59 +717,111 @@ fn build_vortex_column(
             .clone()
             .execute::<PrimitiveArray>(ctx)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let values_validity = values
-            .as_ref()
-            .validity()
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .execute_mask(values.len(), ctx)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        return Ok(VortexColumn::RunEnd {
+        DictCodes::RunEnd {
             ends,
             values,
-            values_validity,
-            offset: ree.offset() + unwrapped_off,
-            len,
-            source: storage,
-            source_offset: unwrapped_off,
-        });
-    }
-    if storage.dtype().is_primitive() {
-        if is_streamable_packed_int(&storage) {
-            let validity = storage
-                .validity()
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-                .execute_mask(storage.len(), ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            return Ok(VortexColumn::PackedPrimitive {
-                array: storage,
-                validity,
-                offset: unwrapped_off,
-                len,
-            });
+            ree_offset: ree.offset(),
+            source: raw_codes.clone(),
         }
-        let prim = storage
+    } else {
+        let prim = raw_codes
+            .clone()
             .execute::<PrimitiveArray>(ctx)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let validity = prim
-            .as_ref()
+        DictCodes::Primitive(prim)
+    };
+    Ok(Some(VortexColumn::Dict {
+        codes,
+        codes_validity,
+        values: unwrapped_vals,
+        compacted: None,
+        offset,
+        len,
+    }))
+}
+
+/// Converts a primitive-valued Vortex `RunEnd` leaf into [`VortexColumn::RunEnd`].
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if ends, values, or validity execution fails.
+fn try_build_run_end_column(
+    storage: &VortexArrayRef,
+    unwrapped_off: usize,
+    len: usize,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Option<VortexColumn>> {
+    let Some(ree) = storage.as_opt::<RunEnd>() else {
+        return Ok(None);
+    };
+    if !ree.values().dtype().is_primitive() {
+        return Ok(None);
+    }
+    let ends = ree
+        .ends()
+        .clone()
+        .execute::<PrimitiveArray>(ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let values = ree
+        .values()
+        .clone()
+        .execute::<PrimitiveArray>(ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let values_validity = values
+        .as_ref()
+        .validity()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .execute_mask(values.len(), ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    Ok(Some(VortexColumn::RunEnd {
+        ends,
+        values,
+        values_validity,
+        offset: ree.offset() + unwrapped_off,
+        len,
+        source: storage.clone(),
+        source_offset: unwrapped_off,
+    }))
+}
+
+/// Converts a primitive Vortex leaf into either [`VortexColumn::PackedPrimitive`]
+/// or [`VortexColumn::Primitive`].
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if array or validity mask execution fails.
+fn build_primitive_column(
+    storage: VortexArrayRef,
+    unwrapped_off: usize,
+    len: usize,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<VortexColumn> {
+    if is_streamable_packed_int(&storage) {
+        let validity = storage
             .validity()
             .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .execute_mask(prim.len(), ctx)
+            .execute_mask(storage.len(), ctx)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        return Ok(VortexColumn::Primitive {
-            array: prim,
+        return Ok(VortexColumn::PackedPrimitive {
+            array: storage,
             validity,
             offset: unwrapped_off,
             len,
         });
     }
-    let arrow_arr = arr
-        .clone()
-        .execute_arrow(None, ctx)
+    let prim = storage
+        .execute::<PrimitiveArray>(ctx)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    Ok(VortexColumn::ArrowFallback {
-        array: arrow_arr,
-        offset,
+    let validity = prim
+        .as_ref()
+        .validity()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .execute_mask(prim.len(), ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    Ok(VortexColumn::Primitive {
+        array: prim,
+        validity,
+        offset: unwrapped_off,
         len,
     })
 }

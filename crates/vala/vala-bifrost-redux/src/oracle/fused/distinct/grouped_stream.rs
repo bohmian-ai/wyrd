@@ -12,7 +12,7 @@ use super::{FIRST_SCATTER_INPUT_RECORDS, Ordering, pair_hash};
 /// Running pre-admission budget tracking exact capacity increases BEFORE
 /// heap allocations (block rolls, dict tables, arena growth, group tables)
 /// while retaining already-charged headroom across tiles.
-pub(super) struct IngestBudget<'a> {
+pub(in crate::oracle::fused) struct IngestBudget<'a> {
     /// Underlying query-owned ingest reservation.
     pub(super) reservation: &'a mut TrackedReservation,
     /// Running accounted heap bytes already committed or pre-admitted.
@@ -320,7 +320,7 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctPair<K, V> {
     /// precomputed `pair_hash`.
     #[inline]
     #[must_use]
-    pub(super) const fn new(key: K, val: V, pair_hash: u64) -> Self {
+    pub(in crate::oracle::fused) const fn new(key: K, val: V, pair_hash: u64) -> Self {
         Self {
             key,
             val,
@@ -378,7 +378,6 @@ pub(super) struct LocalDedupFront<K: MergeGroupKey, V: DistinctValue> {
     /// Remaining pairs to skip probing while in adaptive bypass mode (`0` when active).
     bypass_remaining: u32,
     /// Number of non-adjacent duplicate pairs absorbed before SWWC scatter.
-    #[cfg(test)]
     pub(super) hits: usize,
     /// Number of distinct slots populated at least once.
     #[cfg(test)]
@@ -401,7 +400,6 @@ impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
             slots: Vec::new(),
             miss_streak: 0,
             bypass_remaining: 0,
-            #[cfg(test)]
             hits: 0,
             #[cfg(test)]
             occupied: 0,
@@ -502,10 +500,7 @@ impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
         if slot.hash == nz_hash && slot.key.eq_key(group_key, arena) && slot.val.eq_val(val, arena)
         {
             self.miss_streak = 0;
-            #[cfg(test)]
-            {
-                self.hits = self.hits.saturating_add(1);
-            }
+            self.hits = self.hits.saturating_add(1);
             return Ok(true);
         }
 
@@ -674,6 +669,7 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctSwwcStage<K, V> {
             && lk.eq_key(group_key, arena)
             && lv.eq_val(val, arena)
         {
+            stream.consecutive_hits = stream.consecutive_hits.saturating_add(1);
             return Ok(());
         }
         self.try_push_skip_last(group, value, arena, stream, budget)?;
@@ -828,8 +824,9 @@ pub(crate) struct DistinctWorkerStream<K: MergeGroupKey, V: DistinctValue> {
     /// Running total of heap bytes in `completed_parts` for `O(1)` accounting.
     completed_bytes: usize,
     /// Total pairs actually scattered into partition blocks after dedup front.
-    #[cfg(test)]
     pub(super) scattered_pairs: usize,
+    /// Total consecutive-run duplicate pairs absorbed before SWWC scatter.
+    pub(super) consecutive_hits: usize,
 }
 
 impl<K: MergeGroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
@@ -847,9 +844,17 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
             completed_parts: Vec::new(),
             active_parts: Vec::new(),
             completed_bytes: 0,
-            #[cfg(test)]
             scattered_pairs: 0,
+            consecutive_hits: 0,
         }
+    }
+
+    /// Returns total local duplicate hits (consecutive-run cache + direct-mapped
+    /// [`LocalDedupFront`]) absorbed by this stream.
+    #[inline]
+    #[must_use]
+    pub(super) fn local_duplicate_hits(&self) -> usize {
+        self.consecutive_hits.saturating_add(self.dedup_front.hits)
     }
 
     /// Admits reusable staging for the next tile.
@@ -899,10 +904,7 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
             pairs,
             budget,
         )?;
-        #[cfg(test)]
-        {
-            self.scattered_pairs = self.scattered_pairs.saturating_add(pairs.len());
-        }
+        self.scattered_pairs = self.scattered_pairs.saturating_add(pairs.len());
         Ok(())
     }
 

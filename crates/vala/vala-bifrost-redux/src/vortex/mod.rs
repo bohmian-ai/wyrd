@@ -1093,6 +1093,15 @@ pub fn bifrost_session(handle: Handle) -> VortexSession {
     PROCESS.fork().with_handle(handle)
 }
 
+/// Returns a cheap `Arc`-cloned handle to the process-wide Bifrost
+/// [`VortexSession`] for pure in-memory execution contexts (such as array
+/// validation or canonicalization) without rebuilding session registries or
+/// kernel tables.
+#[must_use]
+pub(crate) fn bifrost_process_session() -> VortexSession {
+    PROCESS.clone()
+}
+
 /// The schema Bifrost stores in a Vortex file for `schema`.
 ///
 /// `FixedSizeBinary` becomes `Binary` at any depth outside a Variant; every

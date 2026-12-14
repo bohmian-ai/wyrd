@@ -12,6 +12,7 @@ use std::fmt::{self, Debug, Formatter};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use arrow::array::Array as _;
 use arrow::datatypes::DataType;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::listing::PartitionedFile;
@@ -283,6 +284,7 @@ impl ExecutionPlan for FusedScalarAggregateExec {
             generic_decode_spans: MetricBuilder::new(&self.metrics)
                 .counter(GENERIC_DECODE_SPANS_METRIC, partition),
         });
+        let input_rows = MetricBuilder::new(&self.metrics).counter("input_rows", partition);
         let substrate = ScalarSubstrateMetrics {
             files_opened: MetricBuilder::new(&self.metrics).counter(FILES_OPENED_METRIC, partition),
             scans_built: MetricBuilder::new(&self.metrics).counter(SCANS_BUILT_METRIC, partition),
@@ -290,9 +292,11 @@ impl ExecutionPlan for FusedScalarAggregateExec {
                 .counter(SEGMENTS_SCANNED_METRIC, partition),
             bytes_read: MetricBuilder::new(&self.metrics).counter(BYTES_READ_METRIC, partition),
         };
+        let segments_scanned = substrate.segments_scanned.clone();
 
         let fut = async move {
             let _timer = baseline.elapsed_compute().timer();
+            let spec_for_rows = Arc::clone(&spec);
             let (batch, output_reservation) = execute_scalar_scan(
                 spec,
                 context,
@@ -302,6 +306,20 @@ impl ExecutionPlan for FusedScalarAggregateExec {
                 substrate,
             )
             .await?;
+            let counted_rows = spec_for_rows
+                .aggs
+                .iter()
+                .position(|k| matches!(k, ScalarAggKind::CountStar))
+                .and_then(|col_idx| {
+                    batch
+                        .column(col_idx)
+                        .as_any()
+                        .downcast_ref::<arrow::array::Int64Array>()
+                })
+                .filter(|arr| !arr.is_empty() && !arr.is_null(0))
+                .and_then(|arr| usize::try_from(arr.value(0)).ok())
+                .unwrap_or_else(|| segments_scanned.value());
+            input_rows.add(counted_rows.max(segments_scanned.value()));
             baseline.record_output(batch.num_rows());
             Ok((batch, output_reservation))
         };
@@ -613,6 +631,90 @@ fn estimate_field_decode_peak_bytes(field: &VortexArrayRef, out_ptype: PType) ->
     out_bytes.saturating_mul(2)
 }
 
+/// Normalizes non-FastLanes integer/temporal fields inside a canonical Vortex
+/// `StructArray` into `PrimitiveArray`s, pre-admitting retained and decode-peak
+/// bytes on `norm_res` before executing.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `norm_res` cannot admit
+/// the normalized buffers or decode peak, or [`DataFusionError::External`] if
+/// Vortex array execution fails.
+fn normalize_scalar_vortex_struct(
+    struct_arr: &vortex::array::ArrayView<'_, vortex::array::arrays::Struct>,
+    spec: &FusedScalarSpec,
+    ctx: &mut ExecutionCtx,
+    norm_res: &mut FusedReservation,
+    cumulative_retained: &mut usize,
+) -> DataFusionResult<Option<VortexArrayRef>> {
+    let mut needs_norm = false;
+    let mut chunk_retained = 0_usize;
+    let mut peak_decode_extra = 0_usize;
+    for &col_idx in &spec.needed_scan_cols {
+        let field = struct_arr.unmasked_field(col_idx);
+        if let Some(ptype) = scalar_integer_storage_ptype(field.dtype())
+            && !is_native_scalar_prim_encoding(field)
+        {
+            needs_norm = true;
+            let col_retained = field
+                .len()
+                .saturating_mul(ptype.byte_width())
+                .saturating_add(field.len().div_ceil(8));
+            let col_peak = estimate_field_decode_peak_bytes(field, ptype);
+            chunk_retained = chunk_retained.saturating_add(col_retained);
+            peak_decode_extra = peak_decode_extra.max(col_peak.saturating_sub(col_retained));
+        }
+    }
+    if !needs_norm {
+        return Ok(None);
+    }
+    let num_fields = struct_arr.struct_fields().nfields();
+    let struct_vec_bytes = num_fields.saturating_mul(size_of::<VortexArrayRef>());
+    chunk_retained = chunk_retained.saturating_add(struct_vec_bytes);
+    let next_retained = cumulative_retained.saturating_add(chunk_retained);
+    let peak_bytes = next_retained.saturating_add(peak_decode_extra);
+    norm_res.sync(peak_bytes)?;
+
+    let mut new_fields: Vec<VortexArrayRef> = Vec::with_capacity(num_fields);
+    for col_idx in 0..num_fields {
+        let field = struct_arr.unmasked_field(col_idx);
+        if spec.needed_scan_cols.contains(&col_idx)
+            && scalar_integer_storage_ptype(field.dtype()).is_some()
+            && !is_native_scalar_prim_encoding(field)
+        {
+            let prim_source = if matches!(field.dtype(), DType::Extension(_)) {
+                let ext = field
+                    .clone()
+                    .execute::<ExtensionArray>(ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                ext.storage_array().clone()
+            } else {
+                field.clone()
+            };
+            let prim = prim_source
+                .execute::<PrimitiveArray>(ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            new_fields.push(prim.into_array());
+        } else {
+            new_fields.push(field.clone());
+        }
+    }
+    let validity = struct_arr
+        .as_ref()
+        .validity()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let rebuilt = StructArray::try_new(
+        struct_arr.names().clone(),
+        new_fields,
+        struct_arr.len(),
+        validity,
+    )
+    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    *cumulative_retained = next_retained;
+    let _ = norm_res.sync_exact(*cumulative_retained);
+    Ok(Some(rebuilt.into_array()))
+}
+
 /// Normalizes any non-FastLanes integer/temporal column (such as `Dict`,
 /// `RunEnd`, `DateTimeParts`, `Filter`, `Masked`, `ALP`, `Pco`, `Delta`,
 /// `ZigZag`, `Sequence`, or `Sparse`) inside a `StructArray` (including outer
@@ -694,72 +796,10 @@ fn normalize_scalar_vortex_chunk(
     let Some(struct_arr) = unwrapped.as_opt::<vortex::array::arrays::Struct>() else {
         return Ok((chunk, false));
     };
-    let mut needs_norm = false;
-    let mut chunk_retained = 0_usize;
-    let mut peak_decode_extra = 0_usize;
-    for &col_idx in &spec.needed_scan_cols {
-        let field = struct_arr.unmasked_field(col_idx);
-        if let Some(ptype) = scalar_integer_storage_ptype(field.dtype())
-            && !is_native_scalar_prim_encoding(field)
-        {
-            needs_norm = true;
-            let col_retained = field
-                .len()
-                .saturating_mul(ptype.byte_width())
-                .saturating_add(field.len().div_ceil(8));
-            let col_peak = estimate_field_decode_peak_bytes(field, ptype);
-            chunk_retained = chunk_retained.saturating_add(col_retained);
-            peak_decode_extra = peak_decode_extra.max(col_peak.saturating_sub(col_retained));
-        }
+    match normalize_scalar_vortex_struct(&struct_arr, spec, ctx, norm_res, cumulative_retained)? {
+        Some(rebuilt) => Ok((rebuilt, true)),
+        None => Ok((chunk, false)),
     }
-    if !needs_norm {
-        return Ok((chunk, false));
-    }
-    let num_fields = struct_arr.struct_fields().nfields();
-    let struct_vec_bytes = num_fields.saturating_mul(size_of::<VortexArrayRef>());
-    chunk_retained = chunk_retained.saturating_add(struct_vec_bytes);
-    let next_retained = cumulative_retained.saturating_add(chunk_retained);
-    let peak_bytes = next_retained.saturating_add(peak_decode_extra);
-    norm_res.sync(peak_bytes)?;
-
-    let mut new_fields: Vec<VortexArrayRef> = Vec::with_capacity(num_fields);
-    for col_idx in 0..num_fields {
-        let field = struct_arr.unmasked_field(col_idx);
-        if spec.needed_scan_cols.contains(&col_idx)
-            && scalar_integer_storage_ptype(field.dtype()).is_some()
-            && !is_native_scalar_prim_encoding(field)
-        {
-            let prim_source = if matches!(field.dtype(), DType::Extension(_)) {
-                let ext = field
-                    .clone()
-                    .execute::<ExtensionArray>(ctx)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                ext.storage_array().clone()
-            } else {
-                field.clone()
-            };
-            let prim = prim_source
-                .execute::<PrimitiveArray>(ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            new_fields.push(prim.into_array());
-        } else {
-            new_fields.push(field.clone());
-        }
-    }
-    let validity = struct_arr
-        .as_ref()
-        .validity()
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let rebuilt = StructArray::try_new(
-        struct_arr.names().clone(),
-        new_fields,
-        struct_arr.len(),
-        validity,
-    )
-    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    *cumulative_retained = next_retained;
-    let _ = norm_res.sync_exact(*cumulative_retained);
-    Ok((rebuilt.into_array(), true))
 }
 
 /// Normalizes a [`VortexScanBatch`] via [`normalize_scalar_vortex_chunk`]
@@ -877,6 +917,11 @@ async fn run_scalar_worker(
     first_claim: Option<RunningClaim>,
     shared: Arc<ScalarWorkerShared>,
 ) -> DataFusionResult<(ScalarAggAccumulator, FusedReservation)> {
+    #[cfg(test)]
+    let _worker_guard = shared
+        .scheduler
+        .as_deref()
+        .and_then(MorselScheduler::enter_worker);
     if shared.cancel.is_cancelled() {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
     }
@@ -928,11 +973,7 @@ async fn run_scalar_worker(
         w_scans_built = w_scans_built.saturating_add(1);
         w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&file));
         let segs = scan_morsel(
-            Morsel {
-                group_idx,
-                file,
-                units: 0,
-            },
+            Morsel::new(group_idx, file, 0),
             &shared.spec,
             &shared.object_store,
             &shared.pool,
@@ -1004,6 +1045,155 @@ async fn abort_and_drain<T: 'static>(
 
 include!("aggregate_exec/statistics.rs");
 
+/// Reads an exact `i128` column sum from footer `col_stats`, preferring
+/// `SumI128` and falling back to exact `Stat::Sum`.
+fn exact_file_sum_i128(
+    col_stats: &vortex::layout::layouts::file_stats::AggregateStats,
+    sum_i128_fn: &vortex::array::aggregate_fn::AggregateFnRef,
+) -> Option<i128> {
+    match col_stats.get(sum_i128_fn) {
+        VortexPrecision::Exact(s) => scalar_to_i128(&s),
+        VortexPrecision::Inexact(_) | VortexPrecision::Absent => None,
+    }
+    .or_else(|| exact_file_stat(col_stats, Stat::Sum).and_then(|s| scalar_to_i128(&s)))
+}
+
+/// Evaluates one numeric `MIN` (`is_min == true`) or `MAX` (`is_min == false`)
+/// state from exact footer `col_stats`, declining floats when `NaNCount != 0`.
+fn eval_numeric_extremum_file_stat(
+    col_stats: &vortex::layout::layouts::file_stats::AggregateStats,
+    data_type: &DataType,
+    is_min: bool,
+) -> Option<ScalarAggState> {
+    if matches!(data_type, DataType::Float32 | DataType::Float64) {
+        let nan_cnt = scalar_to_u64(&exact_file_stat(col_stats, Stat::NaNCount)?)?;
+        if nan_cnt != 0 {
+            return None;
+        }
+    }
+    let stat = exact_file_stat(col_stats, if is_min { Stat::Min } else { Stat::Max })?;
+    match (data_type, is_min) {
+        (DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64, true) => {
+            Some(ScalarAggState::MinU64 {
+                value: scalar_to_u64(&stat)?,
+                has_value: true,
+            })
+        }
+        (DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64, false) => {
+            Some(ScalarAggState::MaxU64 {
+                value: scalar_to_u64(&stat)?,
+                has_value: true,
+            })
+        }
+        (DataType::Float32 | DataType::Float64, true) => Some(ScalarAggState::MinF64 {
+            value: scalar_to_f64(&stat)?,
+            has_value: true,
+        }),
+        (DataType::Float32 | DataType::Float64, false) => Some(ScalarAggState::MaxF64 {
+            value: scalar_to_f64(&stat)?,
+            has_value: true,
+        }),
+        (_, true) => Some(ScalarAggState::MinI64 {
+            value: i64::try_from(scalar_to_i128(&stat)?).ok()?,
+            has_value: true,
+        }),
+        (_, false) => Some(ScalarAggState::MaxI64 {
+            value: i64::try_from(scalar_to_i128(&stat)?).ok()?,
+            has_value: true,
+        }),
+    }
+}
+
+/// Applies one variable-width byte `MIN` or `MAX` footer statistic into `acc`,
+/// pre-admitting the cloned byte length on `file_res` before allocating.
+fn apply_bytes_extremum_file_stat(
+    col_stats: &vortex::layout::layouts::file_stats::AggregateStats,
+    is_min: bool,
+    acc: &mut ScalarAggAccumulator,
+    agg_idx: usize,
+    file_res: &mut FusedReservation,
+) -> Option<()> {
+    let stat = exact_file_stat(col_stats, if is_min { Stat::Min } else { Stat::Max })?;
+    let len = scalar_bytes_len(&stat)?;
+    file_res
+        .sync_exact(acc.allocated_bytes().saturating_add(len))
+        .ok()?;
+    let bytes = scalar_to_bytes(&stat)?;
+    acc.states_mut()[agg_idx] = if is_min {
+        ScalarAggState::MinBytes(Some(bytes))
+    } else {
+        ScalarAggState::MaxBytes(Some(bytes))
+    };
+    file_res.sync_exact(acc.allocated_bytes()).ok()?;
+    Some(())
+}
+
+/// Applies one non-`COUNT(*)` aggregate from exact footer `col_stats` into
+/// `acc[agg_idx]`.
+fn apply_file_stat_agg(
+    kind: &ScalarAggKind,
+    col_stats: &vortex::layout::layouts::file_stats::AggregateStats,
+    non_null: u64,
+    sum_i128_fn: &vortex::array::aggregate_fn::AggregateFnRef,
+    acc: &mut ScalarAggAccumulator,
+    agg_idx: usize,
+    file_res: &mut FusedReservation,
+) -> Option<()> {
+    match kind {
+        ScalarAggKind::CountStar => unreachable!(),
+        ScalarAggKind::Count { .. } => {
+            acc.states_mut()[agg_idx] = ScalarAggState::Count(i64::try_from(non_null).ok()?);
+        }
+        ScalarAggKind::Sum { output_type, .. } if non_null > 0 => {
+            let exact_sum_i128 = exact_file_sum_i128(col_stats, sum_i128_fn)?;
+            acc.states_mut()[agg_idx] = match output_type {
+                DataType::Int64 => ScalarAggState::SumI64 {
+                    sum: i64::try_from(exact_sum_i128).ok()?,
+                    has_value: true,
+                },
+                DataType::UInt64 => ScalarAggState::SumU64 {
+                    sum: u64::try_from(exact_sum_i128).ok()?,
+                    has_value: true,
+                },
+                _ => return None,
+            };
+        }
+        ScalarAggKind::Avg { .. } if non_null > 0 => {
+            let exact_sum_i128 = exact_file_sum_i128(col_stats, sum_i128_fn)?;
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "AVG accumulator stores SQL sum as f64 matching DataFusion"
+            )]
+            let sum_f64 = exact_sum_i128 as f64;
+            acc.states_mut()[agg_idx] = ScalarAggState::Avg {
+                sum: sum_f64,
+                count: non_null,
+            };
+        }
+        ScalarAggKind::Min { data_type, .. } if non_null > 0 => {
+            acc.states_mut()[agg_idx] =
+                eval_numeric_extremum_file_stat(col_stats, data_type, true)?;
+        }
+        ScalarAggKind::Max { data_type, .. } if non_null > 0 => {
+            acc.states_mut()[agg_idx] =
+                eval_numeric_extremum_file_stat(col_stats, data_type, false)?;
+        }
+        ScalarAggKind::MinBytes { .. } if non_null > 0 => {
+            apply_bytes_extremum_file_stat(col_stats, true, acc, agg_idx, file_res)?;
+        }
+        ScalarAggKind::MaxBytes { .. } if non_null > 0 => {
+            apply_bytes_extremum_file_stat(col_stats, false, acc, agg_idx, file_res)?;
+        }
+        ScalarAggKind::Sum { .. }
+        | ScalarAggKind::Avg { .. }
+        | ScalarAggKind::Min { .. }
+        | ScalarAggKind::Max { .. }
+        | ScalarAggKind::MinBytes { .. }
+        | ScalarAggKind::MaxBytes { .. } => {}
+    }
+    Some(())
+}
+
 /// Attempts to answer all unfiltered aggregates in `spec.aggs` for one opened
 /// Vortex file purely from its footer `file_stats()` (zero segment I/O).
 ///
@@ -1043,164 +1233,153 @@ fn try_answer_unfiltered_from_file_stats(
             0
         };
         let non_null = row_count.checked_sub(null_count)?;
-
-        match kind {
-            ScalarAggKind::CountStar => unreachable!(),
-            ScalarAggKind::Count { .. } => {
-                acc.states_mut()[agg_idx] = ScalarAggState::Count(i64::try_from(non_null).ok()?);
-            }
-            ScalarAggKind::Sum { output_type, .. } => {
-                if non_null == 0 {
-                    continue;
-                }
-                let exact_sum_i128 = match col_stats.get(&sum_i128_fn) {
-                    VortexPrecision::Exact(s) => scalar_to_i128(&s),
-                    VortexPrecision::Inexact(_) | VortexPrecision::Absent => None,
-                }
-                .or_else(|| {
-                    exact_file_stat(col_stats, Stat::Sum).and_then(|s| scalar_to_i128(&s))
-                })?;
-                match output_type {
-                    DataType::Int64 => {
-                        let sum = i64::try_from(exact_sum_i128).ok()?;
-                        acc.states_mut()[agg_idx] = ScalarAggState::SumI64 {
-                            sum,
-                            has_value: true,
-                        };
-                    }
-                    DataType::UInt64 => {
-                        let sum = u64::try_from(exact_sum_i128).ok()?;
-                        acc.states_mut()[agg_idx] = ScalarAggState::SumU64 {
-                            sum,
-                            has_value: true,
-                        };
-                    }
-                    _ => return None,
-                }
-            }
-            ScalarAggKind::Avg { .. } => {
-                if non_null == 0 {
-                    continue;
-                }
-                let exact_sum_i128 = match col_stats.get(&sum_i128_fn) {
-                    VortexPrecision::Exact(s) => scalar_to_i128(&s),
-                    VortexPrecision::Inexact(_) | VortexPrecision::Absent => None,
-                }
-                .or_else(|| {
-                    exact_file_stat(col_stats, Stat::Sum).and_then(|s| scalar_to_i128(&s))
-                })?;
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "AVG accumulator stores SQL sum as f64 matching DataFusion"
-                )]
-                let sum_f64 = exact_sum_i128 as f64;
-                acc.states_mut()[agg_idx] = ScalarAggState::Avg {
-                    sum: sum_f64,
-                    count: non_null,
-                };
-            }
-            ScalarAggKind::Min { data_type, .. } => {
-                if non_null == 0 {
-                    continue;
-                }
-                if matches!(data_type, DataType::Float32 | DataType::Float64) {
-                    let nan_cnt = scalar_to_u64(&exact_file_stat(col_stats, Stat::NaNCount)?)?;
-                    if nan_cnt != 0 {
-                        return None;
-                    }
-                }
-                let min_s = exact_file_stat(col_stats, Stat::Min)?;
-                match data_type {
-                    DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
-                        let v = scalar_to_u64(&min_s)?;
-                        acc.states_mut()[agg_idx] = ScalarAggState::MinU64 {
-                            value: v,
-                            has_value: true,
-                        };
-                    }
-                    DataType::Float32 | DataType::Float64 => {
-                        let v = scalar_to_f64(&min_s)?;
-                        acc.states_mut()[agg_idx] = ScalarAggState::MinF64 {
-                            value: v,
-                            has_value: true,
-                        };
-                    }
-                    _ => {
-                        let v = i64::try_from(scalar_to_i128(&min_s)?).ok()?;
-                        acc.states_mut()[agg_idx] = ScalarAggState::MinI64 {
-                            value: v,
-                            has_value: true,
-                        };
-                    }
-                }
-            }
-            ScalarAggKind::Max { data_type, .. } => {
-                if non_null == 0 {
-                    continue;
-                }
-                if matches!(data_type, DataType::Float32 | DataType::Float64) {
-                    let nan_cnt = scalar_to_u64(&exact_file_stat(col_stats, Stat::NaNCount)?)?;
-                    if nan_cnt != 0 {
-                        return None;
-                    }
-                }
-                let max_s = exact_file_stat(col_stats, Stat::Max)?;
-                match data_type {
-                    DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
-                        let v = scalar_to_u64(&max_s)?;
-                        acc.states_mut()[agg_idx] = ScalarAggState::MaxU64 {
-                            value: v,
-                            has_value: true,
-                        };
-                    }
-                    DataType::Float32 | DataType::Float64 => {
-                        let v = scalar_to_f64(&max_s)?;
-                        acc.states_mut()[agg_idx] = ScalarAggState::MaxF64 {
-                            value: v,
-                            has_value: true,
-                        };
-                    }
-                    _ => {
-                        let v = i64::try_from(scalar_to_i128(&max_s)?).ok()?;
-                        acc.states_mut()[agg_idx] = ScalarAggState::MaxI64 {
-                            value: v,
-                            has_value: true,
-                        };
-                    }
-                }
-            }
-            ScalarAggKind::MinBytes { .. } => {
-                if non_null == 0 {
-                    continue;
-                }
-                let min_s = exact_file_stat(col_stats, Stat::Min)?;
-                let len = scalar_bytes_len(&min_s)?;
-                file_res
-                    .sync_exact(acc.allocated_bytes().saturating_add(len))
-                    .ok()?;
-                acc.states_mut()[agg_idx] =
-                    ScalarAggState::MinBytes(Some(scalar_to_bytes(&min_s)?));
-                file_res.sync_exact(acc.allocated_bytes()).ok()?;
-            }
-            ScalarAggKind::MaxBytes { .. } => {
-                if non_null == 0 {
-                    continue;
-                }
-                let max_s = exact_file_stat(col_stats, Stat::Max)?;
-                let len = scalar_bytes_len(&max_s)?;
-                file_res
-                    .sync_exact(acc.allocated_bytes().saturating_add(len))
-                    .ok()?;
-                acc.states_mut()[agg_idx] =
-                    ScalarAggState::MaxBytes(Some(scalar_to_bytes(&max_s)?));
-                file_res.sync_exact(acc.allocated_bytes()).ok()?;
-            }
-        }
+        apply_file_stat_agg(
+            kind,
+            col_stats,
+            non_null,
+            &sum_i128_fn,
+            &mut acc,
+            agg_idx,
+            file_res,
+        )?;
     }
     Some(acc)
 }
 
 include!("aggregate_exec/zone_walk.rs");
+
+/// Computes the [`ZonedColReqs`] needed to answer `agg_indices` for one column.
+fn zoned_col_reqs(spec: &FusedScalarSpec, agg_indices: &[usize]) -> Option<ZonedColReqs> {
+    let mut need_sum = false;
+    let mut need_min = false;
+    let mut need_max = false;
+    let data_type = spec.aggs[agg_indices[0]].input_type().cloned()?;
+    for &agg_idx in agg_indices {
+        match &spec.aggs[agg_idx] {
+            ScalarAggKind::Sum { .. } | ScalarAggKind::Avg { .. } => need_sum = true,
+            ScalarAggKind::Min { .. } | ScalarAggKind::MinBytes { .. } => need_min = true,
+            ScalarAggKind::Max { .. } | ScalarAggKind::MaxBytes { .. } => need_max = true,
+            ScalarAggKind::Count { .. } | ScalarAggKind::CountStar => {}
+        }
+    }
+    Some(ZonedColReqs {
+        need_sum,
+        need_min,
+        need_max,
+        data_type,
+    })
+}
+
+/// Converts a zoned numeric extremum (`MIN` when `is_min`, `MAX` otherwise)
+/// from `summary` into a [`ScalarAggState`].
+fn zoned_numeric_extremum_state(
+    summary: &ZonedColSummary,
+    data_type: &DataType,
+    is_min: bool,
+) -> Option<ScalarAggState> {
+    match (data_type, is_min) {
+        (DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64, true) => {
+            Some(ScalarAggState::MinU64 {
+                value: summary.min_u64?,
+                has_value: true,
+            })
+        }
+        (DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64, false) => {
+            Some(ScalarAggState::MaxU64 {
+                value: summary.max_u64?,
+                has_value: true,
+            })
+        }
+        (DataType::Float32 | DataType::Float64, true) => Some(ScalarAggState::MinF64 {
+            value: summary.min_f64?,
+            has_value: true,
+        }),
+        (DataType::Float32 | DataType::Float64, false) => Some(ScalarAggState::MaxF64 {
+            value: summary.max_f64?,
+            has_value: true,
+        }),
+        (_, true) => Some(ScalarAggState::MinI64 {
+            value: summary.min_i64?,
+            has_value: true,
+        }),
+        (_, false) => Some(ScalarAggState::MaxI64 {
+            value: summary.max_i64?,
+            has_value: true,
+        }),
+    }
+}
+
+/// Applies all column aggregates in `agg_indices` from `summary` into `acc`,
+/// pre-admitting cloned byte extremum lengths against `file_res`.
+fn apply_zoned_summary_to_aggs(
+    spec: &FusedScalarSpec,
+    agg_indices: &[usize],
+    summary: &ZonedColSummary,
+    acc: &mut ScalarAggAccumulator,
+    file_res: &mut FusedReservation,
+) -> Option<()> {
+    for &agg_idx in agg_indices {
+        match &spec.aggs[agg_idx] {
+            ScalarAggKind::Count { .. } => {
+                acc.states_mut()[agg_idx] =
+                    ScalarAggState::Count(i64::try_from(summary.non_null_count).ok()?);
+            }
+            ScalarAggKind::Sum { output_type, .. } if summary.has_non_null => {
+                acc.states_mut()[agg_idx] = match output_type {
+                    DataType::Int64 => ScalarAggState::SumI64 {
+                        sum: i64::try_from(summary.sum_i128).ok()?,
+                        has_value: true,
+                    },
+                    DataType::UInt64 => ScalarAggState::SumU64 {
+                        sum: u64::try_from(summary.sum_i128).ok()?,
+                        has_value: true,
+                    },
+                    _ => return None,
+                };
+            }
+            ScalarAggKind::Avg { .. } if summary.has_non_null => {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "AVG accumulator stores SQL sum as f64 matching DataFusion"
+                )]
+                let sum_f64 = summary.sum_i128 as f64;
+                acc.states_mut()[agg_idx] = ScalarAggState::Avg {
+                    sum: sum_f64,
+                    count: summary.non_null_count,
+                };
+            }
+            ScalarAggKind::Min { data_type, .. } if summary.has_non_null => {
+                acc.states_mut()[agg_idx] = zoned_numeric_extremum_state(summary, data_type, true)?;
+            }
+            ScalarAggKind::Max { data_type, .. } if summary.has_non_null => {
+                acc.states_mut()[agg_idx] =
+                    zoned_numeric_extremum_state(summary, data_type, false)?;
+            }
+            ScalarAggKind::MinBytes { .. } if summary.has_non_null => {
+                let bytes = summary.min_bytes.as_ref()?;
+                file_res
+                    .sync_exact(file_res.reserved().saturating_add(bytes.len()))
+                    .ok()?;
+                acc.states_mut()[agg_idx] = ScalarAggState::MinBytes(Some(bytes.clone()));
+            }
+            ScalarAggKind::MaxBytes { .. } if summary.has_non_null => {
+                let bytes = summary.max_bytes.as_ref()?;
+                file_res
+                    .sync_exact(file_res.reserved().saturating_add(bytes.len()))
+                    .ok()?;
+                acc.states_mut()[agg_idx] = ScalarAggState::MaxBytes(Some(bytes.clone()));
+            }
+            ScalarAggKind::CountStar
+            | ScalarAggKind::Sum { .. }
+            | ScalarAggKind::Avg { .. }
+            | ScalarAggKind::Min { .. }
+            | ScalarAggKind::Max { .. }
+            | ScalarAggKind::MinBytes { .. }
+            | ScalarAggKind::MaxBytes { .. } => {}
+        }
+    }
+    Some(())
+}
 
 /// Attempts to answer all unfiltered aggregates in `spec.aggs` for one opened
 /// Vortex file by walking each needed column's `Zoned` layout spans.
@@ -1255,26 +1434,8 @@ async fn try_answer_unfiltered_from_zoned(
         if col_layout.row_count() != row_count {
             return Ok(None);
         }
-
-        let mut need_sum = false;
-        let mut need_min = false;
-        let mut need_max = false;
-        let Some(data_type) = spec.aggs[agg_indices[0]].input_type().cloned() else {
+        let Some(reqs) = zoned_col_reqs(spec, agg_indices) else {
             return Ok(None);
-        };
-        for &agg_idx in agg_indices {
-            match &spec.aggs[agg_idx] {
-                ScalarAggKind::Sum { .. } | ScalarAggKind::Avg { .. } => need_sum = true,
-                ScalarAggKind::Min { .. } | ScalarAggKind::MinBytes { .. } => need_min = true,
-                ScalarAggKind::Max { .. } | ScalarAggKind::MaxBytes { .. } => need_max = true,
-                ScalarAggKind::Count { .. } | ScalarAggKind::CountStar => {}
-            }
-        }
-        let reqs = ZonedColReqs {
-            need_sum,
-            need_min,
-            need_max,
-            data_type,
         };
         let mut summary = ZonedColSummary::default();
         if !walk_unfiltered_col_zoned(
@@ -1290,161 +1451,8 @@ async fn try_answer_unfiltered_from_zoned(
         {
             return Ok(None);
         }
-
-        for &agg_idx in agg_indices {
-            match &spec.aggs[agg_idx] {
-                ScalarAggKind::CountStar => {}
-                ScalarAggKind::Count { .. } => {
-                    let Ok(n) = i64::try_from(summary.non_null_count) else {
-                        return Ok(None);
-                    };
-                    acc.states_mut()[agg_idx] = ScalarAggState::Count(n);
-                }
-                ScalarAggKind::Sum { output_type, .. } => {
-                    if !summary.has_non_null {
-                        continue;
-                    }
-                    match output_type {
-                        DataType::Int64 => {
-                            let Ok(sum) = i64::try_from(summary.sum_i128) else {
-                                return Ok(None);
-                            };
-                            acc.states_mut()[agg_idx] = ScalarAggState::SumI64 {
-                                sum,
-                                has_value: true,
-                            };
-                        }
-                        DataType::UInt64 => {
-                            let Ok(sum) = u64::try_from(summary.sum_i128) else {
-                                return Ok(None);
-                            };
-                            acc.states_mut()[agg_idx] = ScalarAggState::SumU64 {
-                                sum,
-                                has_value: true,
-                            };
-                        }
-                        _ => return Ok(None),
-                    }
-                }
-                ScalarAggKind::Avg { .. } => {
-                    if !summary.has_non_null {
-                        continue;
-                    }
-                    #[expect(
-                        clippy::cast_precision_loss,
-                        reason = "AVG accumulator stores SQL sum as f64 matching DataFusion"
-                    )]
-                    let sum_f64 = summary.sum_i128 as f64;
-                    acc.states_mut()[agg_idx] = ScalarAggState::Avg {
-                        sum: sum_f64,
-                        count: summary.non_null_count,
-                    };
-                }
-                ScalarAggKind::Min { data_type, .. } => {
-                    if !summary.has_non_null {
-                        continue;
-                    }
-                    match data_type {
-                        DataType::UInt8
-                        | DataType::UInt16
-                        | DataType::UInt32
-                        | DataType::UInt64 => {
-                            let Some(value) = summary.min_u64 else {
-                                return Ok(None);
-                            };
-                            acc.states_mut()[agg_idx] = ScalarAggState::MinU64 {
-                                value,
-                                has_value: true,
-                            };
-                        }
-                        DataType::Float32 | DataType::Float64 => {
-                            let Some(value) = summary.min_f64 else {
-                                return Ok(None);
-                            };
-                            acc.states_mut()[agg_idx] = ScalarAggState::MinF64 {
-                                value,
-                                has_value: true,
-                            };
-                        }
-                        _ => {
-                            let Some(value) = summary.min_i64 else {
-                                return Ok(None);
-                            };
-                            acc.states_mut()[agg_idx] = ScalarAggState::MinI64 {
-                                value,
-                                has_value: true,
-                            };
-                        }
-                    }
-                }
-                ScalarAggKind::Max { data_type, .. } => {
-                    if !summary.has_non_null {
-                        continue;
-                    }
-                    match data_type {
-                        DataType::UInt8
-                        | DataType::UInt16
-                        | DataType::UInt32
-                        | DataType::UInt64 => {
-                            let Some(value) = summary.max_u64 else {
-                                return Ok(None);
-                            };
-                            acc.states_mut()[agg_idx] = ScalarAggState::MaxU64 {
-                                value,
-                                has_value: true,
-                            };
-                        }
-                        DataType::Float32 | DataType::Float64 => {
-                            let Some(value) = summary.max_f64 else {
-                                return Ok(None);
-                            };
-                            acc.states_mut()[agg_idx] = ScalarAggState::MaxF64 {
-                                value,
-                                has_value: true,
-                            };
-                        }
-                        _ => {
-                            let Some(value) = summary.max_i64 else {
-                                return Ok(None);
-                            };
-                            acc.states_mut()[agg_idx] = ScalarAggState::MaxI64 {
-                                value,
-                                has_value: true,
-                            };
-                        }
-                    }
-                }
-                ScalarAggKind::MinBytes { .. } => {
-                    if !summary.has_non_null {
-                        continue;
-                    }
-                    let Some(ref bytes) = summary.min_bytes else {
-                        return Ok(None);
-                    };
-                    if file_res
-                        .sync_exact(file_res.reserved().saturating_add(bytes.len()))
-                        .is_err()
-                    {
-                        return Ok(None);
-                    }
-                    acc.states_mut()[agg_idx] = ScalarAggState::MinBytes(Some(bytes.clone()));
-                }
-                ScalarAggKind::MaxBytes { .. } => {
-                    if !summary.has_non_null {
-                        continue;
-                    }
-                    let Some(ref bytes) = summary.max_bytes else {
-                        return Ok(None);
-                    };
-                    if file_res
-                        .sync_exact(file_res.reserved().saturating_add(bytes.len()))
-                        .is_err()
-                    {
-                        return Ok(None);
-                    }
-                    acc.states_mut()[agg_idx] = ScalarAggState::MaxBytes(Some(bytes.clone()));
-                }
-            }
+        if apply_zoned_summary_to_aggs(spec, agg_indices, &summary, &mut acc, file_res).is_none() {
+            return Ok(None);
         }
     }
 
@@ -1453,213 +1461,346 @@ async fn try_answer_unfiltered_from_zoned(
 
 include!("aggregate_exec/zone_filter.rs");
 
-/// Evaluates one coalesced [`PartitionedFile`] under `plan`, pre-admitting all
-/// stats decoding, mixed-range growth, and per-file accumulator state on `pool`
-/// BEFORE allocating, and returning exact stats contribution, narrowed
-/// mixed-zone fallback, or full-file fallback.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::Execution`] if `cancel` fires.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "file summarizer binds file metadata, plan, spec, session, object store, memory pool, and cancel"
-)]
-async fn try_summarize_file(
-    group_idx: usize,
-    file: PartitionedFile,
-    plan: &ZonedScalarPlan,
-    spec: &FusedScalarSpec,
-    session: &VortexSession,
-    object_store: &Arc<dyn ObjectStore>,
-    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-    cancel: &CancellationToken,
-) -> DataFusionResult<FileZonedOutcome> {
-    if cancel.is_cancelled() {
-        return Err(DataFusionError::Execution("query cancelled".to_owned()));
-    }
-    if file.range.is_some() || file.extensions.get::<VortexAccessPlan>().is_some() {
-        return Ok(FileZonedOutcome::Fallback(group_idx, file));
-    }
+/// Stateful runner for the exact `Zoned` / file-stats summary fast path over
+/// coalesced Vortex files in one scalar aggregate execution.
+struct ZonedScalarSummarizer<'a> {
+    /// Classified zoned summary plan (unfiltered or `col != 0` count).
+    plan: &'a ZonedScalarPlan,
+    /// Immutable scalar aggregate specification.
+    spec: &'a FusedScalarSpec,
+    /// Shared Vortex session for opening files and reading zone stats.
+    session: VortexSession,
+    /// Object store backing the Vortex files.
+    object_store: &'a Arc<dyn ObjectStore>,
+    /// Query memory pool for pre-admitting per-file and summary reservations.
+    pool: &'a Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    /// Execution-local cooperative cancellation token.
+    cancel: &'a CancellationToken,
+}
 
-    let open_fut =
-        crate::oracle::vortex_scan::open_session_vortex_file(session, object_store, &file);
-    let opened = tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
+impl ZonedScalarSummarizer<'_> {
+    /// Evaluates one coalesced [`PartitionedFile`] under `self.plan`,
+    /// pre-admitting all stats decoding, mixed-range growth, and per-file
+    /// accumulator state on `self.pool` BEFORE allocating, and returning exact
+    /// stats contribution, narrowed mixed-zone fallback, or full-file fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `self.cancel` fires or opening
+    /// the Vortex file fails.
+    async fn summarize_file(
+        &self,
+        group_idx: usize,
+        file: PartitionedFile,
+    ) -> DataFusionResult<FileZonedOutcome> {
+        if self.cancel.is_cancelled() {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
-        res = open_fut => match res {
-            Ok(f) => f,
-            Err(err) => {
-                cancel.cancel();
-                return Err(err);
-            }
-        },
-    };
-
-    let mut file_res = FusedReservation::new("FusedScalarAggregateExec[zoned_file]", pool);
-    let initial_acc_bytes = spec.aggs.len().saturating_mul(size_of::<ScalarAggState>());
-    let row_count = opened.row_count();
-    if row_count == 0 {
-        if file_res.sync_exact(initial_acc_bytes).is_err() {
+        if file.range.is_some() || file.extensions.get::<VortexAccessPlan>().is_some() {
             return Ok(FileZonedOutcome::Fallback(group_idx, file));
         }
-        return Ok(FileZonedOutcome::Exact(
-            ScalarAggAccumulator::new(&spec.aggs),
-            file_res,
-        ));
+
+        if let ZonedScalarPlan::CountEqBytes { col_name, literal } = self.plan {
+            return Ok(self.try_prune_count_eq_bytes_cached(col_name, literal, group_idx, file));
+        }
+
+        let open_fut = crate::oracle::vortex_scan::open_session_vortex_file(
+            &self.session,
+            self.object_store,
+            &file,
+        );
+        let opened = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            res = open_fut => match res {
+                Ok(f) => f,
+                Err(err) => {
+                    self.cancel.cancel();
+                    return Err(err);
+                }
+            },
+        };
+
+        let mut file_res = FusedReservation::new("FusedScalarAggregateExec[zoned_file]", self.pool);
+        let initial_acc_bytes = self
+            .spec
+            .aggs
+            .len()
+            .saturating_mul(size_of::<ScalarAggState>());
+        if opened.row_count() == 0 {
+            if file_res.sync_exact(initial_acc_bytes).is_err() {
+                return Ok(FileZonedOutcome::Fallback(group_idx, file));
+            }
+            return Ok(FileZonedOutcome::Exact(
+                ScalarAggAccumulator::new(&self.spec.aggs),
+                file_res,
+            ));
+        }
+
+        match self.plan {
+            ZonedScalarPlan::Unfiltered { col_names } => {
+                self.summarize_unfiltered(&opened, col_names, group_idx, file, file_res)
+                    .await
+            }
+            ZonedScalarPlan::CountNotEqZero { col_name } => {
+                self.summarize_count_not_eq_zero(
+                    &opened,
+                    col_name,
+                    group_idx,
+                    file,
+                    file_res,
+                    initial_acc_bytes,
+                )
+                .await
+            }
+            ZonedScalarPlan::CountEqBytes { .. } => Ok(FileZonedOutcome::Fallback(group_idx, file)),
+        }
     }
 
-    match plan {
-        ZonedScalarPlan::Unfiltered { col_names } => {
-            if let Some(acc) =
-                try_answer_unfiltered_from_file_stats(&opened, spec, col_names, &mut file_res)
-            {
-                if file_res.sync_exact(acc.allocated_bytes()).is_ok() {
-                    return Ok(FileZonedOutcome::Exact(acc, file_res));
-                }
-                drop(acc);
-                drop(file_res);
-                return Ok(FileZonedOutcome::Fallback(group_idx, file));
-            }
-            let _ = file_res.sync_exact(0);
-            if let Some(acc) = try_answer_unfiltered_from_zoned(
-                &opened,
-                session,
-                spec,
-                col_names,
-                &mut file_res,
-                cancel,
-            )
-            .await?
-            {
-                if file_res.sync_exact(acc.allocated_bytes()).is_ok() {
-                    return Ok(FileZonedOutcome::Exact(acc, file_res));
-                }
-                drop(acc);
-                drop(file_res);
-                return Ok(FileZonedOutcome::Fallback(group_idx, file));
-            }
-            drop(file_res);
-            Ok(FileZonedOutcome::Fallback(group_idx, file))
-        }
-        ZonedScalarPlan::CountNotEqZero { col_name } => {
-            // 1. Check file-level stats first (zero segment I/O).
-            if let Some(file_stats) = opened.file_stats()
-                && let Some(struct_fields) = opened.footer().dtype().as_struct_fields_opt()
-                && let Some(col_dtype) = struct_fields.field(col_name)
-                && let Some((col_stats, _)) =
-                    file_stats.get_by_path(&FieldPath::from_name(col_name.as_str()))
-            {
-                let nc = if col_dtype.is_nullable() {
-                    exact_file_stat(col_stats, Stat::NullCount).and_then(|s| scalar_to_u64(&s))
-                } else {
-                    Some(0_u64)
-                };
-                if nc == Some(row_count) {
-                    if file_res.sync_exact(initial_acc_bytes).is_err() {
-                        return Ok(FileZonedOutcome::Fallback(group_idx, file));
-                    }
-                    return Ok(FileZonedOutcome::Exact(
-                        ScalarAggAccumulator::new(&spec.aggs),
-                        file_res,
-                    ));
-                }
-                let min_v = exact_file_stat(col_stats, Stat::Min).and_then(|s| scalar_to_i128(&s));
-                let max_v = exact_file_stat(col_stats, Stat::Max).and_then(|s| scalar_to_i128(&s));
-                if min_v == Some(0) && max_v == Some(0) {
-                    if file_res.sync_exact(initial_acc_bytes).is_err() {
-                        return Ok(FileZonedOutcome::Fallback(group_idx, file));
-                    }
-                    return Ok(FileZonedOutcome::Exact(
-                        ScalarAggAccumulator::new(&spec.aggs),
-                        file_res,
-                    ));
-                }
-                if (min_v.is_some_and(|m| m > 0) || max_v.is_some_and(|m| m < 0))
-                    && let Some(nulls) = nc
-                    && let Some(non_null) = row_count.checked_sub(nulls)
-                    && let Ok(cnt) = i64::try_from(non_null)
-                {
-                    if file_res.sync_exact(initial_acc_bytes).is_err() {
-                        return Ok(FileZonedOutcome::Fallback(group_idx, file));
-                    }
-                    let mut acc = ScalarAggAccumulator::new(&spec.aggs);
-                    for s in acc.states_mut() {
-                        *s = ScalarAggState::Count(cnt);
-                    }
-                    return Ok(FileZonedOutcome::Exact(acc, file_res));
-                }
-            }
+    /// Prunes a cached file for `SELECT COUNT(*) ... WHERE col = literal`
+    /// purely from its resident [`crate::storage::file_cache::PreparedFileIndex`]
+    /// resolved by top-level physical field name without issuing any
+    /// object-store read or opening a Vortex scan stream.
+    fn try_prune_count_eq_bytes_cached(
+        &self,
+        col_name: &str,
+        literal: &[u8],
+        group_idx: usize,
+        file: PartitionedFile,
+    ) -> FileZonedOutcome {
+        use crate::storage::file_cache::StatScalar;
 
-            // 2. Walk per-zone `Zoned` layout stats, decoding ONLY mixed zones.
-            let Some(struct_fields) = opened.footer().dtype().as_struct_fields_opt() else {
-                return Ok(FileZonedOutcome::Fallback(group_idx, file));
-            };
-            let Some(field_idx) = struct_fields.find(col_name) else {
-                return Ok(FileZonedOutcome::Fallback(group_idx, file));
-            };
-            let Ok(Some(col_layout)) = opened.footer().layout().slot(field_idx + 1) else {
-                return Ok(FileZonedOutcome::Fallback(group_idx, file));
-            };
-            if col_layout.row_count() != row_count {
-                return Ok(FileZonedOutcome::Fallback(group_idx, file));
+        let Some(cached) = crate::oracle::vortex_scan::lookup_cached_opened_vortex_file(
+            &self.session,
+            self.object_store,
+            &file,
+        ) else {
+            return FileZonedOutcome::Fallback(group_idx, file);
+        };
+        let Some(phys_col_idx) = cached
+            .file()
+            .footer()
+            .dtype()
+            .as_struct_fields_opt()
+            .and_then(|st| st.find(col_name))
+        else {
+            return FileZonedOutcome::Fallback(group_idx, file);
+        };
+        let Some(prepared) = cached.prepared_index() else {
+            return FileZonedOutcome::Fallback(group_idx, file);
+        };
+        let idx = prepared.value();
+        let Some(col) = idx.columns.get(phys_col_idx) else {
+            return FileZonedOutcome::Fallback(group_idx, file);
+        };
+        let stats = &col.file_stats;
+        let all_null = idx.row_count == 0
+            || stats
+                .null_count
+                .is_some_and(|nc| u64::from(nc) >= idx.row_count);
+        let below_min = stats.exact
+            && matches!(&stats.min, Some(StatScalar::Bytes(b)) if literal < b.as_slice());
+        let above_max = stats.exact
+            && matches!(&stats.max, Some(StatScalar::Bytes(b)) if literal > b.as_slice());
+        if !(all_null || below_min || above_max) {
+            return FileZonedOutcome::Fallback(group_idx, file);
+        }
+        let mut file_res = FusedReservation::new("FusedScalarAggregateExec[zoned_file]", self.pool);
+        let initial_acc_bytes = self
+            .spec
+            .aggs
+            .len()
+            .saturating_mul(size_of::<ScalarAggState>());
+        if file_res.sync_exact(initial_acc_bytes).is_err() {
+            return FileZonedOutcome::Fallback(group_idx, file);
+        }
+        FileZonedOutcome::Exact(ScalarAggAccumulator::new(&self.spec.aggs), file_res)
+    }
+
+    /// Evaluates one non-empty file under [`ZonedScalarPlan::Unfiltered`],
+    /// preferring footer file stats before walking `Zoned` layout spans.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `self.cancel` fires.
+    async fn summarize_unfiltered(
+        &self,
+        opened: &vortex::file::VortexFile,
+        col_names: &[String],
+        group_idx: usize,
+        file: PartitionedFile,
+        mut file_res: FusedReservation,
+    ) -> DataFusionResult<FileZonedOutcome> {
+        if let Some(acc) =
+            try_answer_unfiltered_from_file_stats(opened, self.spec, col_names, &mut file_res)
+        {
+            if file_res.sync_exact(acc.allocated_bytes()).is_ok() {
+                return Ok(FileZonedOutcome::Exact(acc, file_res));
             }
-            let mut exact_count = 0_u64;
-            let mut mixed_ranges: Vec<Range<u64>> = Vec::new();
-            if !walk_not_eq_zero_zoned(
-                &col_layout,
-                &opened,
-                session,
-                &mut exact_count,
-                &mut mixed_ranges,
-                &mut file_res,
-                cancel,
-            )
-            .await?
-            {
-                drop(mixed_ranges);
-                drop(file_res);
-                return Ok(FileZonedOutcome::Fallback(group_idx, file));
+            drop(acc);
+            drop(file_res);
+            return Ok(FileZonedOutcome::Fallback(group_idx, file));
+        }
+        let _ = file_res.sync_exact(0);
+        if let Some(acc) = try_answer_unfiltered_from_zoned(
+            opened,
+            &self.session,
+            self.spec,
+            col_names,
+            &mut file_res,
+            self.cancel,
+        )
+        .await?
+        {
+            if file_res.sync_exact(acc.allocated_bytes()).is_ok() {
+                return Ok(FileZonedOutcome::Exact(acc, file_res));
             }
-            let Ok(cnt) = i64::try_from(exact_count) else {
-                drop(mixed_ranges);
-                drop(file_res);
-                return Ok(FileZonedOutcome::Fallback(group_idx, file));
-            };
-            let mixed_ranges_bytes = mixed_ranges
-                .capacity()
-                .saturating_mul(size_of::<Range<u64>>());
-            if file_res
-                .sync_exact(mixed_ranges_bytes.saturating_add(initial_acc_bytes))
-                .is_err()
-            {
-                drop(mixed_ranges);
-                drop(file_res);
-                return Ok(FileZonedOutcome::Fallback(group_idx, file));
-            }
-            let mut acc = ScalarAggAccumulator::new(&spec.aggs);
+            drop(acc);
+            drop(file_res);
+            return Ok(FileZonedOutcome::Fallback(group_idx, file));
+        }
+        drop(file_res);
+        Ok(FileZonedOutcome::Fallback(group_idx, file))
+    }
+
+    /// Attempts to answer `COUNT` under `col != 0` purely from footer file
+    /// statistics (all-null, all-zero, or strictly non-zero).
+    fn try_count_not_eq_zero_file_stats(
+        &self,
+        opened: &vortex::file::VortexFile,
+        col_name: &str,
+        row_count: u64,
+        initial_acc_bytes: usize,
+        file_res: &mut FusedReservation,
+    ) -> Option<ScalarAggAccumulator> {
+        let file_stats = opened.file_stats()?;
+        let struct_fields = opened.footer().dtype().as_struct_fields_opt()?;
+        let col_dtype = struct_fields.field(col_name)?;
+        let (col_stats, _) = file_stats.get_by_path(&FieldPath::from_name(col_name))?;
+        let nc = if col_dtype.is_nullable() {
+            exact_file_stat(col_stats, Stat::NullCount).and_then(|s| scalar_to_u64(&s))
+        } else {
+            Some(0_u64)
+        };
+        if nc == Some(row_count) {
+            file_res.sync_exact(initial_acc_bytes).ok()?;
+            return Some(ScalarAggAccumulator::new(&self.spec.aggs));
+        }
+        let min_v = exact_file_stat(col_stats, Stat::Min).and_then(|s| scalar_to_i128(&s));
+        let max_v = exact_file_stat(col_stats, Stat::Max).and_then(|s| scalar_to_i128(&s));
+        if min_v == Some(0) && max_v == Some(0) {
+            file_res.sync_exact(initial_acc_bytes).ok()?;
+            return Some(ScalarAggAccumulator::new(&self.spec.aggs));
+        }
+        if (min_v.is_some_and(|m| m > 0) || max_v.is_some_and(|m| m < 0))
+            && let Some(nulls) = nc
+            && let Some(non_null) = row_count.checked_sub(nulls)
+            && let Ok(cnt) = i64::try_from(non_null)
+        {
+            file_res.sync_exact(initial_acc_bytes).ok()?;
+            let mut acc = ScalarAggAccumulator::new(&self.spec.aggs);
             for s in acc.states_mut() {
                 *s = ScalarAggState::Count(cnt);
             }
-            if mixed_ranges.is_empty() {
-                drop(mixed_ranges);
-                let _ = file_res.sync_exact(acc.allocated_bytes());
-                return Ok(FileZonedOutcome::Exact(acc, file_res));
-            }
-            let mut narrowed_file = file;
-            narrowed_file
-                .extensions
-                .insert(VortexAccessPlan::default().with_row_ranges(mixed_ranges));
-            Ok(FileZonedOutcome::Partial {
-                acc,
-                file_res,
-                mixed_ranges_bytes,
-                group_idx,
-                narrowed_file,
-            })
+            return Some(acc);
         }
+        None
+    }
+
+    /// Evaluates one non-empty file under [`ZonedScalarPlan::CountNotEqZero`],
+    /// checking footer stats before walking `Zoned` layout spans to isolate
+    /// mixed zones.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `self.cancel` fires.
+    async fn summarize_count_not_eq_zero(
+        &self,
+        opened: &vortex::file::VortexFile,
+        col_name: &str,
+        group_idx: usize,
+        file: PartitionedFile,
+        mut file_res: FusedReservation,
+        initial_acc_bytes: usize,
+    ) -> DataFusionResult<FileZonedOutcome> {
+        let row_count = opened.row_count();
+        if let Some(acc) = self.try_count_not_eq_zero_file_stats(
+            opened,
+            col_name,
+            row_count,
+            initial_acc_bytes,
+            &mut file_res,
+        ) {
+            return Ok(FileZonedOutcome::Exact(acc, file_res));
+        }
+
+        let Some(struct_fields) = opened.footer().dtype().as_struct_fields_opt() else {
+            return Ok(FileZonedOutcome::Fallback(group_idx, file));
+        };
+        let Some(field_idx) = struct_fields.find(col_name) else {
+            return Ok(FileZonedOutcome::Fallback(group_idx, file));
+        };
+        let Ok(Some(col_layout)) = opened.footer().layout().slot(field_idx + 1) else {
+            return Ok(FileZonedOutcome::Fallback(group_idx, file));
+        };
+        if col_layout.row_count() != row_count {
+            return Ok(FileZonedOutcome::Fallback(group_idx, file));
+        }
+        let mut exact_count = 0_u64;
+        let mut mixed_ranges: Vec<Range<u64>> = Vec::new();
+        if !walk_not_eq_zero_zoned(
+            &col_layout,
+            opened,
+            &self.session,
+            &mut exact_count,
+            &mut mixed_ranges,
+            &mut file_res,
+            self.cancel,
+        )
+        .await?
+        {
+            drop(mixed_ranges);
+            drop(file_res);
+            return Ok(FileZonedOutcome::Fallback(group_idx, file));
+        }
+        let Ok(cnt) = i64::try_from(exact_count) else {
+            drop(mixed_ranges);
+            drop(file_res);
+            return Ok(FileZonedOutcome::Fallback(group_idx, file));
+        };
+        let mixed_ranges_bytes = mixed_ranges
+            .capacity()
+            .saturating_mul(size_of::<Range<u64>>());
+        if file_res
+            .sync_exact(mixed_ranges_bytes.saturating_add(initial_acc_bytes))
+            .is_err()
+        {
+            drop(mixed_ranges);
+            drop(file_res);
+            return Ok(FileZonedOutcome::Fallback(group_idx, file));
+        }
+        let mut acc = ScalarAggAccumulator::new(&self.spec.aggs);
+        for s in acc.states_mut() {
+            *s = ScalarAggState::Count(cnt);
+        }
+        if mixed_ranges.is_empty() {
+            drop(mixed_ranges);
+            let _ = file_res.sync_exact(acc.allocated_bytes());
+            return Ok(FileZonedOutcome::Exact(acc, file_res));
+        }
+        let mut narrowed_file = file;
+        narrowed_file
+            .extensions
+            .insert(VortexAccessPlan::default().with_row_ranges(mixed_ranges));
+        Ok(FileZonedOutcome::Partial {
+            acc,
+            file_res,
+            mixed_ranges_bytes,
+            group_idx,
+            narrowed_file,
+        })
     }
 }
 

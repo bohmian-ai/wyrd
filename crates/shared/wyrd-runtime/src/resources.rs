@@ -64,6 +64,8 @@ struct LedgerInner {
     limit: u64,
     /// Bytes promised by live charges, including infallible overshoot.
     used: AtomicU64,
+    /// High-water mark of [`Self::used`] observed over this ledger's lifetime.
+    peak: AtomicU64,
     /// Woken on every release so refused callers can retry.
     changed: Notify,
 }
@@ -76,6 +78,7 @@ impl ByteLedger {
             inner: Arc::new(LedgerInner {
                 limit,
                 used: AtomicU64::new(0),
+                peak: AtomicU64::new(0),
                 changed: Notify::new(),
             }),
         }
@@ -91,6 +94,12 @@ impl ByteLedger {
     #[must_use]
     pub fn used(&self) -> u64 {
         self.inner.used.load(Ordering::Acquire)
+    }
+
+    /// High-water mark of bytes promised over this ledger's lifetime.
+    #[must_use]
+    pub fn peak(&self) -> u64 {
+        self.inner.peak.load(Ordering::Acquire)
     }
 
     /// Bytes a fallible charge could still take right now.
@@ -134,12 +143,18 @@ impl ByteLedger {
     /// refuse sooner until it is returned.
     #[must_use]
     pub fn charge_infallible(&self, bytes: u64) -> ByteCharge {
-        self.inner.used.fetch_add(bytes, Ordering::AcqRel);
+        let prev = self.inner.used.fetch_add(bytes, Ordering::AcqRel);
+        self.record_peak(prev.saturating_add(bytes));
         ByteCharge {
             ledger: self.clone(),
             bytes,
             owner: None,
         }
+    }
+
+    /// Updates the monotonic lifetime peak for this ledger.
+    fn record_peak(&self, used: u64) {
+        self.inner.peak.fetch_max(used, Ordering::AcqRel);
     }
 
     /// Resolves after the next release. Create it before retrying a refused
@@ -160,7 +175,9 @@ impl ByteLedger {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|next| *next <= limit)
             })
-            .map(drop)
+            .map(|prev| {
+                self.record_peak(prev.saturating_add(bytes));
+            })
             .map_err(|used| LedgerRefusal {
                 requested: bytes,
                 available: limit.saturating_sub(used),
@@ -218,7 +235,8 @@ impl ByteCharge {
 
     /// Grow by bytes the process already holds and cannot refuse.
     pub fn grow_infallible(&mut self, bytes: u64) {
-        self.ledger.inner.used.fetch_add(bytes, Ordering::AcqRel);
+        let prev = self.ledger.inner.used.fetch_add(bytes, Ordering::AcqRel);
+        self.ledger.record_peak(prev.saturating_add(bytes));
         self.bytes += bytes;
         if let Some(owner) = &self.owner {
             owner.add(bytes);

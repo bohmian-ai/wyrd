@@ -1,5 +1,11 @@
 //! The node's one Bifrost storage owner.
 
+#![deny(
+    clippy::cognitive_complexity,
+    clippy::too_many_lines,
+    clippy::too_many_arguments
+)]
+
 mod error;
 pub mod file_cache;
 mod footer_cache;
@@ -20,6 +26,8 @@ use wyrd_storage::CloudStore;
 use crate::resources::{BifrostResourceError, OracleMetadataResources};
 pub use crate::storage::file_cache::ImmutableFileCache;
 use crate::storage::footer_cache::FooterCache;
+#[cfg(feature = "test-support")]
+pub use crate::storage::range_cache::RangeCache as TestRangeCache;
 pub(crate) use crate::storage::range_cache::{
     CachedDecodedVarBinView, DecodedOnPairCache, MAX_DECODED_ONPAIR_CACHE_BYTES, RangeCache,
     SegmentExternalOwner, SegmentIdentity, StorageOrigin, buffer_segment_identity,
@@ -255,6 +263,9 @@ impl BifrostStorage {
         if let Some(cache) = &self.immutable_file_cache {
             cache.clear();
         }
+        if let Some(cache) = &self.metadata_cache {
+            crate::oracle::vortex_scan::invalidate_opened_files_for_owner(cache);
+        }
         if let Some(resources) = &self.metadata_resources {
             resources.decode_depot().clear();
         }
@@ -276,7 +287,7 @@ impl BifrostStorage {
         mut self,
         wrap: impl FnOnce(Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore>,
     ) -> Self {
-        self.objects = wrap(self.objects);
+        self.objects = wrap(Arc::clone(&self.objects));
         self
     }
 
@@ -321,6 +332,16 @@ impl BifrostStorage {
                 .with_oracle_caches(&oracle.metadata())
                 .expect("the test Oracle composition covers the Oracle caches"),
         )
+    }
+}
+
+impl Drop for BifrostStorage {
+    fn drop(&mut self) {
+        if let Some(cache) = &self.metadata_cache
+            && Arc::strong_count(cache) == 1
+        {
+            crate::oracle::vortex_scan::invalidate_opened_files_for_owner(cache);
+        }
     }
 }
 

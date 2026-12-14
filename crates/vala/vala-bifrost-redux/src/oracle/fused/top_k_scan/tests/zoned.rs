@@ -1,3 +1,169 @@
+/// Builds a `Struct(Repartition(Zoned(block_size)))` Vortex layout strategy,
+/// optionally wrapped in an outer `Chunked` layer when streaming multiple
+/// chunks into one file.
+///
+/// # Panics
+///
+/// Panics if `block_size == 0`.
+fn build_zoned_repartition_strategy(
+    block_size: usize,
+    wrap_chunked: bool,
+) -> Arc<dyn vortex::layout::LayoutStrategy> {
+    use std::num::NonZeroUsize;
+
+    use vortex::layout::LayoutStrategy;
+    use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+    use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+    use vortex::layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
+    use vortex::layout::layouts::struct_::writer::StructStrategy;
+    use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
+
+    let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+    let chunked_flat: Arc<dyn LayoutStrategy> =
+        Arc::new(ChunkedLayoutStrategy::new(Arc::clone(&flat)));
+    let zoned: Arc<dyn LayoutStrategy> = Arc::new(ZonedStrategy::new(
+        chunked_flat,
+        Arc::clone(&flat),
+        ZonedLayoutOptions {
+            block_size: NonZeroUsize::new(block_size).expect("nonzero"),
+            ..ZonedLayoutOptions::default()
+        },
+    ));
+    let repartition: Arc<dyn LayoutStrategy> = Arc::new(RepartitionStrategy::new(
+        zoned,
+        RepartitionWriterOptions {
+            block_size_minimum: 0,
+            block_len_multiple: block_size,
+            block_size_target: None,
+            canonicalize: false,
+        },
+    ));
+    let child: Arc<dyn LayoutStrategy> = if wrap_chunked {
+        Arc::new(ChunkedLayoutStrategy::new(repartition))
+    } else {
+        repartition
+    };
+    Arc::new(StructStrategy::new(Arc::clone(&flat), child))
+}
+
+/// Writes one Arrow [`RecordBatch`] as a Vortex file at `path` in `store`,
+/// applying `strategy` when provided.
+///
+/// # Panics
+///
+/// Panics if Arrow conversion, object-store writing, or writer shutdown fails.
+async fn write_zoned_vortex_batch(
+    session: &vortex::session::VortexSession,
+    store: &Arc<dyn object_store::ObjectStore>,
+    path: &str,
+    batch: &RecordBatch,
+    strategy: Option<Arc<dyn vortex::layout::LayoutStrategy>>,
+) {
+    use object_store::path::Path as ObjPath;
+    use vortex::arrow::ArrowSessionExt as _;
+    use vortex::file::WriteOptionsSessionExt as _;
+    use vortex::io::object_store::ObjectStoreWrite;
+
+    let arr = session
+        .arrow()
+        .from_arrow_record_batch(batch.clone(), &batch.schema())
+        .expect("arrow to vortex");
+    let obj_path = ObjPath::from(path);
+    let mut writer = ObjectStoreWrite::new(Arc::clone(store), &obj_path)
+        .await
+        .expect("open writer");
+    let opts = match strategy {
+        Some(s) => session.write_options().with_strategy(s),
+        None => session.write_options(),
+    };
+    opts.write(&mut writer, arr.to_array_stream())
+        .await
+        .expect("write vortex");
+    vortex::io::VortexWrite::shutdown(&mut writer)
+        .await
+        .expect("shutdown writer");
+}
+
+/// Registers an in-memory Vortex [`ListingTable`] named `"t"` over `table_url`
+/// with `target_partitions = 2` and an optional [`MemoryPool`].
+///
+/// # Panics
+///
+/// Panics if URL parsing, runtime construction, or table registration fails.
+fn register_zoned_vortex_table_ctx(
+    session: vortex::session::VortexSession,
+    store: Arc<dyn object_store::ObjectStore>,
+    schema: SchemaRef,
+    store_url: &str,
+    table_url: &str,
+    pool: Option<Arc<dyn MemoryPool>>,
+) -> datafusion::prelude::SessionContext {
+    use datafusion::datasource::listing::{
+        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+    };
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use url::Url;
+    use vortex_datafusion::VortexFormat;
+
+    let mut builder = RuntimeEnvBuilder::new();
+    if let Some(p) = pool {
+        builder = builder.with_memory_pool(p);
+    }
+    let runtime = builder.build_arc().expect("runtime");
+    runtime.register_object_store(&Url::parse(store_url).expect("url"), store);
+    let ctx =
+        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), runtime);
+    let format = Arc::new(VortexFormat::new(session));
+    let opts = ListingOptions::new(format).with_file_extension(".vortex");
+    let parsed_table_url = ListingTableUrl::parse(table_url).expect("table url");
+    let table = Arc::new(
+        ListingTable::try_new(
+            ListingTableConfig::new(parsed_table_url)
+                .with_listing_options(opts)
+                .with_schema(schema),
+        )
+        .expect("table"),
+    );
+    ctx.register_table("t", table).expect("register");
+    ctx
+}
+
+/// Plans and executes `sql` both unfused (baseline) and fused via
+/// `fuse_vortex_plans`, returning `(baseline_batch, fused_batch, fused_plan)`.
+///
+/// # Panics
+///
+/// Panics if SQL planning, execution, or batch concatenation fails.
+async fn collect_zoned_baseline_and_fused_topk(
+    ctx: &datafusion::prelude::SessionContext,
+    sql: &str,
+) -> (RecordBatch, RecordBatch, Arc<dyn ExecutionPlan>) {
+    let baseline = ctx
+        .sql(sql)
+        .await
+        .expect("sql")
+        .create_physical_plan()
+        .await
+        .expect("plan");
+    let plan_for_fuse = ctx
+        .sql(sql)
+        .await
+        .expect("sql")
+        .create_physical_plan()
+        .await
+        .expect("plan");
+    let fused = super::super::planner::fuse_vortex_plans(plan_for_fuse);
+    let out_schema = fused.schema();
+    let base_batches = collect(baseline, ctx.task_ctx()).await.expect("baseline");
+    let fused_batches = collect(Arc::clone(&fused), ctx.task_ctx())
+        .await
+        .expect("fused");
+    let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
+    let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
+    (base_cat, fused_cat, fused)
+}
+
 /// Proves that `VortexTopKScanExec` reads exact per-granule `Zoned` bounds
 /// directly from Vortex files WITHOUT `PartSortEvidence`, orders granules
 /// by `min` (ASC) / `max` (DESC), prunes strictly worse granules beyond
@@ -5,23 +171,9 @@
 /// `NULLS FIRST` / `NULLS LAST`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn top_k_scan_zoned_bounds_order_prune_ties_and_nulls_exact() {
-    use datafusion::datasource::listing::{
-        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
-    };
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::physical_plan::collect;
-    use datafusion::prelude::{SessionConfig, SessionContext};
     use object_store::ObjectStore;
     use object_store::memory::InMemory;
-    use object_store::path::Path as ObjPath;
-    use url::Url;
-    use vortex::arrow::ArrowSessionExt as _;
-    use vortex::file::WriteOptionsSessionExt as _;
-    use vortex::io::object_store::ObjectStoreWrite;
-    use vortex_datafusion::VortexFormat;
 
-    // 5 columns so `raw_out_indices.len() > sort_col_count + 1` (wide Q23 shape)
-    // admits VortexTopKScanExec without requiring `PartSortEvidence`.
     let schema = Arc::new(Schema::new(vec![
         Field::new("event_time", DataType::Int64, true),
         Field::new("tie_key", DataType::Utf8, false),
@@ -29,10 +181,6 @@ async fn top_k_scan_zoned_bounds_order_prune_ties_and_nulls_exact() {
         Field::new("p2", DataType::Utf8, false),
         Field::new("p3", DataType::Int64, false),
     ]));
-
-    // 4 files with intentionally out-of-order ranges + a tie across files 1 & 2
-    // (event_time = 20 with tie_key = "z_high" in file 1 and "a_low" in file 2)
-    // plus NULLs in file 3 so NULLS FIRST / NULLS LAST are both exercised.
     let part_rows: Vec<(Vec<Option<i64>>, Vec<&str>)> = vec![
         (vec![Some(100), Some(110), Some(120)], vec!["d", "e", "f"]),
         (vec![Some(10), Some(20), Some(25)], vec!["m", "z_high", "n"]),
@@ -56,44 +204,18 @@ async fn top_k_scan_zoned_bounds_order_prune_ties_and_nulls_exact() {
             ],
         )
         .expect("batch");
-        let arr = session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &batch.schema())
-            .expect("arrow to vortex");
-        let path = ObjPath::from(format!("zoned_topk/part-{idx}.vortex"));
-        let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
-            .await
-            .expect("open writer");
-        session
-            .write_options()
-            .write(&mut writer, arr.to_array_stream())
-            .await
-            .expect("write vortex");
-        vortex::io::VortexWrite::shutdown(&mut writer)
-            .await
-            .expect("shutdown writer");
+        let path = format!("zoned_topk/part-{idx}.vortex");
+        write_zoned_vortex_batch(&session, &store, &path, &batch, None).await;
     }
 
-    let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
-    runtime.register_object_store(
-        &Url::parse("memory://topk-zoned/").expect("url"),
-        Arc::clone(&store),
+    let ctx = register_zoned_vortex_table_ctx(
+        session,
+        store,
+        schema,
+        "memory://topk-zoned/",
+        "memory://topk-zoned/zoned_topk/",
+        None,
     );
-    let ctx =
-        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), runtime);
-    let format = Arc::new(VortexFormat::new(session));
-    let opts = ListingOptions::new(format).with_file_extension(".vortex");
-    let table_url = ListingTableUrl::parse("memory://topk-zoned/zoned_topk/").expect("table url");
-    let table = Arc::new(
-        ListingTable::try_new(
-            ListingTableConfig::new(table_url)
-                .with_listing_options(opts)
-                .with_schema(Arc::clone(&schema)),
-        )
-        .expect("table"),
-    );
-    ctx.register_table("t", table).expect("register");
-
     let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
 
     for (label, sql) in [
@@ -114,32 +236,9 @@ async fn top_k_scan_zoned_bounds_order_prune_ties_and_nulls_exact() {
             "SELECT event_time, tie_key, p1, p2, p3 FROM t ORDER BY event_time DESC NULLS FIRST, tie_key ASC LIMIT 2",
         ),
     ] {
-        let baseline = ctx
-            .sql(sql)
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let plan_for_fuse = ctx
-            .sql(sql)
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let fused = super::super::planner::fuse_vortex_plans(plan_for_fuse);
+        let (base_cat, fused_cat, fused) = collect_zoned_baseline_and_fused_topk(&ctx, sql).await;
         let topk_exec = find_top_k_exec(&fused).expect("expected VortexTopKScanExec");
-
-        let out_schema = fused.schema();
-        let base_batches = collect(baseline, ctx.task_ctx()).await.expect("baseline");
-        let fused_batches = collect(Arc::clone(&fused), ctx.task_ctx())
-            .await
-            .expect("fused");
-        let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
-        let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
         assert_eq!(fused_cat, base_cat, "{label}: exact Top-K parity mismatch");
-
         let pruned = topk_exec
             .metrics()
             .and_then(|m| m.sum_by_name(TOPK_GRANULES_PRUNED_METRIC))
@@ -151,29 +250,114 @@ async fn top_k_scan_zoned_bounds_order_prune_ties_and_nulls_exact() {
     }
 }
 
+/// Attaches exact per-file Int64 min/max statistics (`bounds`) onto every
+/// [`FileScanConfig`] leaf in `plan` for direct-emit Top-K admission testing.
+///
+/// # Panics
+///
+/// Panics if the tree-node rewrite fails.
+fn attach_exact_i64_file_bounds(
+    plan: Arc<dyn ExecutionPlan>,
+    bounds: &[(i64, i64)],
+) -> Arc<dyn ExecutionPlan> {
+    use datafusion::common::ScalarValue;
+    use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+
+    plan.transform_up(|node| {
+        let Some(dse) = node.downcast_ref::<DataSourceExec>() else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(fsc) = dse.data_source().downcast_ref::<FileScanConfig>() else {
+            return Ok(Transformed::no(node));
+        };
+        let mut next_cfg = fsc.clone();
+        let mut i = 0_usize;
+        next_cfg.file_groups = next_cfg
+            .file_groups
+            .into_iter()
+            .map(|group| {
+                let files = group
+                    .into_inner()
+                    .into_iter()
+                    .map(|mut file| {
+                        let (lo, hi) = bounds[i % bounds.len()];
+                        i += 1;
+                        file.statistics = Some(Arc::new(Statistics {
+                            num_rows: Precision::Exact(3),
+                            total_byte_size: Precision::Absent,
+                            column_statistics: vec![
+                                ColumnStatistics {
+                                    null_count: Precision::Exact(0),
+                                    min_value: Precision::Exact(ScalarValue::Int64(Some(lo))),
+                                    max_value: Precision::Exact(ScalarValue::Int64(Some(hi))),
+                                    ..ColumnStatistics::new_unknown()
+                                },
+                                ColumnStatistics::new_unknown(),
+                            ],
+                        }));
+                        file
+                    })
+                    .collect();
+                datafusion::datasource::physical_plan::FileGroup::new(files)
+            })
+            .collect();
+        Ok(Transformed::yes(Arc::new(DataSourceExec::new(Arc::new(
+            next_cfg,
+        )))))
+    })
+    .expect("transform")
+    .data
+}
+
+/// Opens the first Phase-1 scan batch of `topk_exec` and returns its physical
+/// projected column names.
+///
+/// # Panics
+///
+/// Panics if opening or reading the first Phase-1 batch fails.
+async fn read_phase1_projected_field_names(
+    topk_exec: &VortexTopKScanExec,
+    store: Arc<dyn object_store::ObjectStore>,
+) -> Vec<String> {
+    let first_file = topk_exec.spec.file_scan_config.file_groups[0].files()[0].clone();
+    let mut p1_stream = topk_exec
+        .spec
+        .phase1_source
+        .open_scan_batches(store, &topk_exec.spec.phase1_config, 0, first_file)
+        .expect("open phase1")
+        .await
+        .expect("phase1 stream");
+    let first_batch = p1_stream
+        .next()
+        .await
+        .expect("phase1 batch")
+        .expect("phase1 batch ok");
+    match first_batch {
+        vortex_datafusion::VortexScanBatch::Vortex(arr) => arr
+            .dtype()
+            .as_struct_fields_opt()
+            .expect("struct dtype")
+            .names()
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect(),
+        vortex_datafusion::VortexScanBatch::Arrow(rb) => rb
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect(),
+    }
+}
+
 /// Proves that direct-emit `Q26`-shaped queries (`SELECT search_phrase ...
 /// ORDER BY event_time, search_phrase LIMIT K`) skip `row_index()` projection
 /// and extraction in Phase 1 while returning exact Top-K results.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn top_k_scan_direct_emit_q26_skips_row_index_projection_and_extraction() {
-    use datafusion::common::ScalarValue;
-    use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
-    use datafusion::common::tree_node::{Transformed, TreeNode};
-    use datafusion::datasource::listing::{
-        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
-    };
-    use datafusion::datasource::memory::DataSourceExec;
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::physical_plan::collect;
-    use datafusion::prelude::{SessionConfig, SessionContext};
     use object_store::ObjectStore;
     use object_store::memory::InMemory;
-    use object_store::path::Path as ObjPath;
-    use url::Url;
-    use vortex::arrow::ArrowSessionExt as _;
-    use vortex::file::WriteOptionsSessionExt as _;
-    use vortex::io::object_store::ObjectStoreWrite;
-    use vortex_datafusion::VortexFormat;
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("event_time", DataType::Int64, false),
@@ -200,45 +384,18 @@ async fn top_k_scan_direct_emit_q26_skips_row_index_projection_and_extraction() 
     let session =
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
     for (idx, batch) in [&batch0, &batch1].into_iter().enumerate() {
-        let arr = session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &batch.schema())
-            .expect("arrow to vortex");
-        let path = ObjPath::from(format!("direct_emit_q26/part-{idx}.vortex"));
-        let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
-            .await
-            .expect("open writer");
-        session
-            .write_options()
-            .write(&mut writer, arr.to_array_stream())
-            .await
-            .expect("write vortex");
-        vortex::io::VortexWrite::shutdown(&mut writer)
-            .await
-            .expect("shutdown writer");
+        let path = format!("direct_emit_q26/part-{idx}.vortex");
+        write_zoned_vortex_batch(&session, &store, &path, batch, None).await;
     }
 
-    let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
-    runtime.register_object_store(
-        &Url::parse("memory://topk-direct-q26/").expect("url"),
+    let ctx = register_zoned_vortex_table_ctx(
+        session,
         Arc::clone(&store),
+        schema,
+        "memory://topk-direct-q26/",
+        "memory://topk-direct-q26/direct_emit_q26/",
+        None,
     );
-    let ctx =
-        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), runtime);
-    let format = Arc::new(VortexFormat::new(session));
-    let opts = ListingOptions::new(format).with_file_extension(".vortex");
-    let table_url =
-        ListingTableUrl::parse("memory://topk-direct-q26/direct_emit_q26/").expect("table url");
-    let table = Arc::new(
-        ListingTable::try_new(
-            ListingTableConfig::new(table_url)
-                .with_listing_options(opts)
-                .with_schema(Arc::clone(&schema)),
-        )
-        .expect("table"),
-    );
-    ctx.register_table("t", table).expect("register");
-
     let sql = "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY event_time ASC, search_phrase ASC LIMIT 2";
     let baseline = ctx
         .sql(sql)
@@ -247,59 +404,14 @@ async fn top_k_scan_direct_emit_q26_skips_row_index_projection_and_extraction() 
         .create_physical_plan()
         .await
         .expect("plan");
-    let bounds = [(10_i64, 30_i64), (5_i64, 40_i64)];
-    let bounded_plan = ctx
+    let raw_plan = ctx
         .sql(sql)
         .await
         .expect("sql")
         .create_physical_plan()
         .await
-        .expect("plan")
-        .transform_up(|node| {
-            let Some(dse) = node.downcast_ref::<DataSourceExec>() else {
-                return Ok(Transformed::no(node));
-            };
-            let Some(fsc) = dse.data_source().downcast_ref::<FileScanConfig>() else {
-                return Ok(Transformed::no(node));
-            };
-            let mut next_cfg = fsc.clone();
-            let mut i = 0_usize;
-            next_cfg.file_groups = next_cfg
-                .file_groups
-                .into_iter()
-                .map(|group| {
-                    let files = group
-                        .into_inner()
-                        .into_iter()
-                        .map(|mut file| {
-                            let (lo, hi) = bounds[i % bounds.len()];
-                            i += 1;
-                            file.statistics = Some(Arc::new(Statistics {
-                                num_rows: Precision::Exact(3),
-                                total_byte_size: Precision::Absent,
-                                column_statistics: vec![
-                                    ColumnStatistics {
-                                        null_count: Precision::Exact(0),
-                                        min_value: Precision::Exact(ScalarValue::Int64(Some(lo))),
-                                        max_value: Precision::Exact(ScalarValue::Int64(Some(hi))),
-                                        ..ColumnStatistics::new_unknown()
-                                    },
-                                    ColumnStatistics::new_unknown(),
-                                ],
-                            }));
-                            file
-                        })
-                        .collect();
-                    datafusion::datasource::physical_plan::FileGroup::new(files)
-                })
-                .collect();
-            Ok(Transformed::yes(Arc::new(DataSourceExec::new(Arc::new(
-                next_cfg,
-            )))))
-        })
-        .expect("transform")
-        .data;
-
+        .expect("plan");
+    let bounded_plan = attach_exact_i64_file_bounds(raw_plan, &[(10_i64, 30_i64), (5_i64, 40_i64)]);
     let fused = super::super::planner::fuse_vortex_plans(bounded_plan);
     let topk_exec = find_top_k_exec(&fused).expect("expected VortexTopKScanExec");
     assert!(
@@ -307,41 +419,7 @@ async fn top_k_scan_direct_emit_q26_skips_row_index_projection_and_extraction() 
         "Q26 output is covered by sort keys and must direct-emit (skip Phase 2)"
     );
 
-    // Verify Phase 1 physical projection omits `ROW_INDEX_COL_NAME`.
-    let first_file = topk_exec.spec.file_scan_config.file_groups[0].files()[0].clone();
-    let mut p1_stream = topk_exec
-        .spec
-        .phase1_source
-        .open_scan_batches(
-            Arc::clone(&store),
-            &topk_exec.spec.phase1_config,
-            0,
-            first_file,
-        )
-        .expect("open phase1")
-        .await
-        .expect("phase1 stream");
-    let first_batch = p1_stream
-        .next()
-        .await
-        .expect("phase1 batch")
-        .expect("phase1 batch ok");
-    let phase1_fields: Vec<String> = match first_batch {
-        vortex_datafusion::VortexScanBatch::Vortex(arr) => arr
-            .dtype()
-            .as_struct_fields_opt()
-            .expect("struct dtype")
-            .names()
-            .iter()
-            .map(std::string::ToString::to_string)
-            .collect(),
-        vortex_datafusion::VortexScanBatch::Arrow(rb) => rb
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.name().clone())
-            .collect(),
-    };
+    let phase1_fields = read_phase1_projected_field_names(topk_exec, store).await;
     assert_eq!(
         phase1_fields,
         vec!["event_time".to_owned(), "search_phrase".to_owned()],
@@ -356,46 +434,26 @@ async fn top_k_scan_direct_emit_q26_skips_row_index_projection_and_extraction() 
     assert_eq!(fused_cat, base_cat, "Q26 direct-emit exact Top-K mismatch");
 }
 
-/// Proves multi-chunk `Chunked(Zoned, Zoned)` layouts traverse ALL chunks
-/// with cumulative row offsets and chunk-local row clamping (never dropping
-/// later chunks or extending a short chunk-final granule across chunk
-/// boundaries).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn top_k_scan_multi_chunk_zoned_covers_all_chunks_with_chunk_local_clamping() {
-    use std::num::NonZeroUsize;
-
-    use datafusion::datasource::listing::{
-        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
-    };
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::physical_plan::collect;
-    use datafusion::prelude::{SessionConfig, SessionContext};
-    use object_store::memory::InMemory;
+/// Writes one two-chunk `Struct(Chunked(Repartition(Zoned(block_size=4))))`
+/// Vortex file (`multi_chunk_zoned/part-0.vortex`) where chunk 0 has a short
+/// final granule `(4, 5)` and chunk 1 holds the winning rows `1` and `2`.
+///
+/// # Panics
+///
+/// Panics if batch construction, Vortex encoding, or writing fails.
+async fn write_multi_chunk_zoned_fixture(
+    session: &vortex::session::VortexSession,
+    store: &Arc<dyn object_store::ObjectStore>,
+    schema: &SchemaRef,
+) -> object_store::path::Path {
     use object_store::path::Path as ObjPath;
-    use object_store::{ObjectStore, ObjectStoreExt as _};
-    use url::Url;
     use vortex::array::stream::ArrayStreamAdapter;
     use vortex::arrow::ArrowSessionExt as _;
     use vortex::file::WriteOptionsSessionExt as _;
     use vortex::io::object_store::ObjectStoreWrite;
-    use vortex::layout::LayoutStrategy;
-    use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
-    use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
-    use vortex::layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
-    use vortex::layout::layouts::struct_::writer::StructStrategy;
-    use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
-    use vortex_datafusion::VortexFormat;
 
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("event_time", DataType::Int64, false),
-        Field::new("p1", DataType::Utf8, false),
-        Field::new("p2", DataType::Utf8, false),
-        Field::new("p3", DataType::Int64, false),
-    ]));
-
-    // Chunk 0 (5 rows, zone_len=4 -> zones [0..4), [4..5) short final granule).
     let chunk0 = RecordBatch::try_new(
-        Arc::clone(&schema),
+        Arc::clone(schema),
         vec![
             Arc::new(Int64Array::from(vec![100, 110, 120, 130, 140])),
             Arc::new(StringArray::from(vec![
@@ -406,9 +464,8 @@ async fn top_k_scan_multi_chunk_zoned_covers_all_chunks_with_chunk_local_clampin
         ],
     )
     .expect("chunk0");
-    // Chunk 1 (5 rows, zone_len=4 -> zones [5..9), [9..10); winning rows 1 & 2 live here!).
     let chunk1 = RecordBatch::try_new(
-        Arc::clone(&schema),
+        Arc::clone(schema),
         vec![
             Arc::new(Int64Array::from(vec![50, 1, 60, 2, 200])),
             Arc::new(StringArray::from(vec![
@@ -419,10 +476,6 @@ async fn top_k_scan_multi_chunk_zoned_covers_all_chunks_with_chunk_local_clampin
         ],
     )
     .expect("chunk1");
-
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
     let v_chunk0 = session
         .arrow()
         .from_arrow_record_batch(chunk0.clone(), &chunk0.schema())
@@ -432,40 +485,13 @@ async fn top_k_scan_multi_chunk_zoned_covers_all_chunks_with_chunk_local_clampin
         .from_arrow_record_batch(chunk1.clone(), &chunk1.schema())
         .expect("chunk1 to vortex");
     let dtype = v_chunk0.dtype().clone();
-
-    // Build explicit `Struct(Chunked(Repartition(Zoned(block_size=4))))`
-    // strategy so each streamed chunk becomes its own `Zoned` child inside
-    // a `Chunked` parent with a short final granule `(4, 5)` in chunk 0.
-    let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
-    let chunked_flat: Arc<dyn LayoutStrategy> =
-        Arc::new(ChunkedLayoutStrategy::new(Arc::clone(&flat)));
-    let zoned: Arc<dyn LayoutStrategy> = Arc::new(ZonedStrategy::new(
-        chunked_flat,
-        Arc::clone(&flat),
-        ZonedLayoutOptions {
-            block_size: NonZeroUsize::new(4).expect("nonzero"),
-            ..ZonedLayoutOptions::default()
-        },
-    ));
-    let repartition: Arc<dyn LayoutStrategy> = Arc::new(RepartitionStrategy::new(
-        zoned,
-        RepartitionWriterOptions {
-            block_size_minimum: 0,
-            block_len_multiple: 4,
-            block_size_target: None,
-            canonicalize: false,
-        },
-    ));
-    let chunked_zoned: Arc<dyn LayoutStrategy> = Arc::new(ChunkedLayoutStrategy::new(repartition));
-    let root_strategy: Arc<dyn LayoutStrategy> =
-        Arc::new(StructStrategy::new(Arc::clone(&flat), chunked_zoned));
-
+    let root_strategy = build_zoned_repartition_strategy(4, true);
     let stream = ArrayStreamAdapter::new(
         dtype,
         futures_util::stream::iter([Ok(v_chunk0), Ok(v_chunk1)]),
     );
     let path = ObjPath::from("multi_chunk_zoned/part-0.vortex");
-    let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
+    let mut writer = ObjectStoreWrite::new(Arc::clone(store), &path)
         .await
         .expect("open writer");
     session
@@ -477,6 +503,28 @@ async fn top_k_scan_multi_chunk_zoned_covers_all_chunks_with_chunk_local_clampin
     vortex::io::VortexWrite::shutdown(&mut writer)
         .await
         .expect("shutdown writer");
+    path
+}
+
+/// Proves multi-chunk `Chunked(Zoned, Zoned)` layouts traverse ALL chunks
+/// with cumulative row offsets and chunk-local row clamping (never dropping
+/// later chunks or extending a short chunk-final granule across chunk
+/// boundaries).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn top_k_scan_multi_chunk_zoned_covers_all_chunks_with_chunk_local_clamping() {
+    use object_store::memory::InMemory;
+    use object_store::{ObjectStore, ObjectStoreExt as _};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("event_time", DataType::Int64, false),
+        Field::new("p1", DataType::Utf8, false),
+        Field::new("p2", DataType::Utf8, false),
+        Field::new("p3", DataType::Int64, false),
+    ]));
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let path = write_multi_chunk_zoned_fixture(&session, &store, &schema).await;
 
     let meta = store.head(&path).await.expect("head");
     let pf = PartitionedFile::from(meta);
@@ -501,53 +549,18 @@ async fn top_k_scan_multi_chunk_zoned_covers_all_chunks_with_chunk_local_clampin
         "chunk-final granule (4, 5) must clamp to chunk 0 and chunk 1 must start at offset 5"
     );
 
-    let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
-    runtime.register_object_store(
-        &Url::parse("memory://topk-multichunk/").expect("url"),
-        Arc::clone(&store),
+    let ctx = register_zoned_vortex_table_ctx(
+        session,
+        store,
+        schema,
+        "memory://topk-multichunk/",
+        "memory://topk-multichunk/multi_chunk_zoned/",
+        None,
     );
-    let ctx =
-        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), runtime);
-    let format = Arc::new(VortexFormat::new(session));
-    let opts = ListingOptions::new(format).with_file_extension(".vortex");
-    let table_url =
-        ListingTableUrl::parse("memory://topk-multichunk/multi_chunk_zoned/").expect("table url");
-    let table = Arc::new(
-        ListingTable::try_new(
-            ListingTableConfig::new(table_url)
-                .with_listing_options(opts)
-                .with_schema(Arc::clone(&schema)),
-        )
-        .expect("table"),
-    );
-    ctx.register_table("t", table).expect("register");
-
     let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
     let sql = "SELECT event_time, p1, p2, p3 FROM t ORDER BY event_time ASC LIMIT 2";
-    let baseline = ctx
-        .sql(sql)
-        .await
-        .expect("sql")
-        .create_physical_plan()
-        .await
-        .expect("plan");
-    let plan_for_fuse = ctx
-        .sql(sql)
-        .await
-        .expect("sql")
-        .create_physical_plan()
-        .await
-        .expect("plan");
-    let fused = super::super::planner::fuse_vortex_plans(plan_for_fuse);
+    let (base_cat, fused_cat, fused) = collect_zoned_baseline_and_fused_topk(&ctx, sql).await;
     let topk_exec = find_top_k_exec(&fused).expect("expected VortexTopKScanExec");
-
-    let out_schema = fused.schema();
-    let base_batches = collect(baseline, ctx.task_ctx()).await.expect("baseline");
-    let fused_batches = collect(Arc::clone(&fused), ctx.task_ctx())
-        .await
-        .expect("fused");
-    let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
-    let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
     assert_eq!(
         fused_cat, base_cat,
         "multi-chunk Zoned Top-K must include winning rows from chunk 1"
@@ -562,28 +575,13 @@ async fn top_k_scan_multi_chunk_zoned_covers_all_chunks_with_chunk_local_clampin
     );
 }
 
-/// Proves that float `ASC` Top-K declines pruning for any granule with
-/// `nan_count != Some(0)` so negative `NaN` (`-NaN < -inf` under
-/// `total_cmp`) is NEVER skipped when `Zoned` min statistics omit NaNs.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn top_k_scan_float_asc_never_prunes_negative_nan_granule() {
-    use arrow::array::Float64Array;
-    use datafusion::datasource::listing::{
-        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
-    };
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::physical_plan::collect;
-    use datafusion::prelude::{SessionConfig, SessionContext};
-    use object_store::ObjectStore;
-    use object_store::memory::InMemory;
-    use object_store::path::Path as ObjPath;
-    use url::Url;
-    use vortex::arrow::ArrowSessionExt as _;
-    use vortex::file::WriteOptionsSessionExt as _;
-    use vortex::io::object_store::ObjectStoreWrite;
-    use vortex_datafusion::VortexFormat;
-
-    // Unit-level bound check: ASC must also refuse pruning when `nan_count != Some(0)`.
+/// Verifies unit-level `can_prune_granule` refuses float `ASC` pruning whenever
+/// `nan_count` is positive or unknown (`None`).
+///
+/// # Panics
+///
+/// Panics if `can_prune_granule` erroneously returns `true`.
+fn assert_float_asc_nan_granule_never_prunes() {
     let mut g_nan = make_granule(
         (0, 3),
         Some(StatScalar::F64(100.0)),
@@ -616,8 +614,19 @@ async fn top_k_scan_float_asc_never_prunes_negative_nan_granule() {
         ),
         "float ASC granule with unknown nan_count must NEVER be pruned"
     );
+}
 
-    // End-to-end check with negative NaN alongside large finite values in part-2.
+/// Proves that float `ASC` Top-K declines pruning for any granule with
+/// `nan_count != Some(0)` so negative `NaN` (`-NaN < -inf` under
+/// `total_cmp`) is NEVER skipped when `Zoned` min statistics omit NaNs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn top_k_scan_float_asc_never_prunes_negative_nan_granule() {
+    use arrow::array::Float64Array;
+    use object_store::ObjectStore;
+    use object_store::memory::InMemory;
+
+    assert_float_asc_nan_granule_never_prunes();
+
     let neg_nan = f64::from_bits(0xFFF8_0000_0000_0000);
     assert!(neg_nan.is_nan() && neg_nan.is_sign_negative());
     let schema = Arc::new(Schema::new(vec![
@@ -646,71 +655,24 @@ async fn top_k_scan_float_asc_never_prunes_negative_nan_granule() {
             ],
         )
         .expect("batch");
-        let arr = session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &batch.schema())
-            .expect("arrow to vortex");
-        let path = ObjPath::from(format!("neg_nan_asc/part-{idx}.vortex"));
-        let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
-            .await
-            .expect("open writer");
-        session
-            .write_options()
-            .write(&mut writer, arr.to_array_stream())
-            .await
-            .expect("write vortex");
-        vortex::io::VortexWrite::shutdown(&mut writer)
-            .await
-            .expect("shutdown writer");
+        let path = format!("neg_nan_asc/part-{idx}.vortex");
+        write_zoned_vortex_batch(&session, &store, &path, &batch, None).await;
     }
 
-    let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
-    runtime.register_object_store(
-        &Url::parse("memory://topk-neg-nan/").expect("url"),
-        Arc::clone(&store),
+    let ctx = register_zoned_vortex_table_ctx(
+        session,
+        store,
+        schema,
+        "memory://topk-neg-nan/",
+        "memory://topk-neg-nan/neg_nan_asc/",
+        None,
     );
-    let ctx =
-        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), runtime);
-    let format = Arc::new(VortexFormat::new(session));
-    let opts = ListingOptions::new(format).with_file_extension(".vortex");
-    let table_url =
-        ListingTableUrl::parse("memory://topk-neg-nan/neg_nan_asc/").expect("table url");
-    let table = Arc::new(
-        ListingTable::try_new(
-            ListingTableConfig::new(table_url)
-                .with_listing_options(opts)
-                .with_schema(Arc::clone(&schema)),
-        )
-        .expect("table"),
-    );
-    ctx.register_table("t", table).expect("register");
-
     let sql = "SELECT score, p1, p2, p3 FROM t ORDER BY score ASC LIMIT 2";
-    let baseline = ctx
-        .sql(sql)
-        .await
-        .expect("sql")
-        .create_physical_plan()
-        .await
-        .expect("plan");
-    let plan_for_fuse = ctx
-        .sql(sql)
-        .await
-        .expect("sql")
-        .create_physical_plan()
-        .await
-        .expect("plan");
-    let fused = super::super::planner::fuse_vortex_plans(plan_for_fuse);
+    let (base_cat, fused_cat, fused) = collect_zoned_baseline_and_fused_topk(&ctx, sql).await;
     assert!(
         find_top_k_exec(&fused).is_some(),
         "expected VortexTopKScanExec for wide Float64 Top-K"
     );
-
-    let out_schema = fused.schema();
-    let base_batches = collect(baseline, ctx.task_ctx()).await.expect("baseline");
-    let fused_batches = collect(fused, ctx.task_ctx()).await.expect("fused");
-    let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
-    let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
 
     let base_scores = base_cat
         .column(0)
@@ -823,37 +785,21 @@ fn coalesce_full_file_ranges_collapses_contiguous_and_preserves_partial_subsets(
     assert!(unsliced_out[0].range.is_none());
 }
 
-/// Verifies that a repartitioned `VortexTopKScanExec` whose `FileScanConfig`
-/// has contiguous `0..size` `FileRange` slices unlocks `Zoned` granule
-/// pruning (`topk_granules_pruned > 0`) and returns exact Top-K results.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repartitioned_vortex_top_k_scan_unlocks_zoned_granule_pruning() {
-    use std::num::NonZeroUsize;
-
-    use datafusion::datasource::listing::FileRange;
-    use datafusion::datasource::object_store::ObjectStoreUrl;
-    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
-    use datafusion::physical_plan::collect;
-    use datafusion::prelude::SessionConfig;
-    use object_store::ObjectStoreExt as _;
-    use object_store::memory::InMemory;
-    use object_store::path::Path as ObjectPath;
+/// Encodes an 8-zone x 512-row ascending `(ts, payload)` Vortex buffer using
+/// `Struct(Repartition(Zoned(block_size=512)))`.
+///
+/// # Panics
+///
+/// Panics if struct construction or Vortex serialization fails.
+async fn write_repartitioned_zoned_vortex_bytes(
+    session: &vortex::session::VortexSession,
+) -> Vec<u8> {
     use vortex::array::IntoArray as _;
     use vortex::array::arrays::{PrimitiveArray, StructArray};
     use vortex::array::validity::Validity;
     use vortex::dtype::FieldNames;
     use vortex::file::WriteOptionsSessionExt as _;
-    use vortex::layout::LayoutStrategy;
-    use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
-    use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
-    use vortex::layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
-    use vortex::layout::layouts::struct_::writer::StructStrategy;
-    use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
 
-    let session = crate::oracle::vortex_scan::oracle_vortex_session();
-    // 8 zones x 512 rows = 4096 rows, ascending `ts` per zone.
     let mut ts_vals = Vec::with_capacity(4096);
     let mut payload_vals = Vec::with_capacity(4096);
     for zone in 0..8_i64 {
@@ -872,29 +818,7 @@ async fn repartitioned_vortex_top_k_scan_unlocks_zoned_granule_pruning() {
         Validity::NonNullable,
     )
     .expect("struct");
-
-    let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
-    let chunked_flat: Arc<dyn LayoutStrategy> =
-        Arc::new(ChunkedLayoutStrategy::new(Arc::clone(&flat)));
-    let zoned: Arc<dyn LayoutStrategy> = Arc::new(ZonedStrategy::new(
-        chunked_flat,
-        Arc::clone(&flat),
-        ZonedLayoutOptions {
-            block_size: NonZeroUsize::new(512).expect("non-zero"),
-            ..ZonedLayoutOptions::default()
-        },
-    ));
-    let repartition: Arc<dyn LayoutStrategy> = Arc::new(RepartitionStrategy::new(
-        zoned,
-        RepartitionWriterOptions {
-            block_size_minimum: 0,
-            block_len_multiple: 512,
-            block_size_target: None,
-            canonicalize: false,
-        },
-    ));
-    let root_strategy: Arc<dyn LayoutStrategy> =
-        Arc::new(StructStrategy::new(Arc::clone(&flat), repartition));
+    let root_strategy = build_zoned_repartition_strategy(512, false);
     let mut raw = Vec::new();
     session
         .write_options()
@@ -902,25 +826,28 @@ async fn repartitioned_vortex_top_k_scan_unlocks_zoned_granule_pruning() {
         .write(&mut raw, struct_arr.into_array().to_array_stream())
         .await
         .expect("write zoned vortex");
+    raw
+}
 
-    let file_size = raw.len() as u64;
+/// Builds a two-`FileGroup` repartitioned [`VortexTopKScanExec`] splitting
+/// `path` (`0..mid`, `mid..file_size`) across two contiguous `FileRange` slices.
+///
+/// # Panics
+///
+/// Panics if URL parsing or [`VortexTopKScanExec::try_new`] fails.
+fn build_repartitioned_two_slice_exec(
+    session: vortex::session::VortexSession,
+    schema: &SchemaRef,
+    path: &str,
+    file_size: u64,
+) -> Arc<VortexTopKScanExec> {
+    use datafusion::datasource::listing::FileRange;
+    use datafusion::datasource::object_store::ObjectStoreUrl;
+    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+
     let mid = i64::try_from(file_size / 2).expect("mid");
     let end = i64::try_from(file_size).expect("end");
-
-    let store = Arc::new(InMemory::new());
-    let path = "repart_topk/part-0.vortex";
-    store
-        .put(&ObjectPath::from(path), raw.into())
-        .await
-        .expect("put");
-
-    let schema = Arc::new(arrow::datatypes::Schema::new(vec![
-        arrow::datatypes::Field::new("ts", DataType::Int64, false),
-        arrow::datatypes::Field::new("payload", DataType::Int64, false),
-    ]));
-    let vortex_source = VortexSource::new(Arc::clone(&schema).into(), session);
-
-    // Simulate DataFusion `repartitioned(...)`: split 0..size across 2 FileGroups.
+    let vortex_source = VortexSource::new(Arc::clone(schema).into(), session);
     let mut slice0 = PartitionedFile::new(path, file_size);
     slice0.range = Some(FileRange { start: 0, end: mid });
     let mut slice1 = PartitionedFile::new(path, file_size);
@@ -935,7 +862,6 @@ async fn repartitioned_vortex_top_k_scan_unlocks_zoned_granule_pruning() {
         FileGroup::new(vec![slice1]),
     ])
     .build();
-
     let ordering = LexOrdering::new(vec![PhysicalSortExpr {
         expr: Arc::new(Column::new("ts", 0)),
         options: SortOptions {
@@ -944,19 +870,39 @@ async fn repartitioned_vortex_top_k_scan_unlocks_zoned_granule_pruning() {
         },
     }])
     .expect("ordering");
+    Arc::new(
+        VortexTopKScanExec::try_new(ordering, 0, 5, fsc, vortex_source, Arc::clone(schema), None)
+            .expect("try_new"),
+    )
+}
 
-    let exec = Arc::new(
-        VortexTopKScanExec::try_new(
-            ordering,
-            0,
-            5,
-            fsc,
-            vortex_source,
-            Arc::clone(&schema),
-            None,
-        )
-        .expect("try_new"),
-    );
+/// Verifies that a repartitioned `VortexTopKScanExec` whose `FileScanConfig`
+/// has contiguous `0..size` `FileRange` slices unlocks `Zoned` granule
+/// pruning (`topk_granules_pruned > 0`) and returns exact Top-K results.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repartitioned_vortex_top_k_scan_unlocks_zoned_granule_pruning() {
+    use datafusion::datasource::object_store::ObjectStoreUrl;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::prelude::SessionConfig;
+    use object_store::ObjectStoreExt as _;
+    use object_store::memory::InMemory;
+    use object_store::path::Path as ObjectPath;
+
+    let session = crate::oracle::vortex_scan::oracle_vortex_session();
+    let raw = write_repartitioned_zoned_vortex_bytes(&session).await;
+    let file_size = raw.len() as u64;
+    let store = Arc::new(InMemory::new());
+    let path = "repart_topk/part-0.vortex";
+    store
+        .put(&ObjectPath::from(path), raw.into())
+        .await
+        .expect("put");
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("payload", DataType::Int64, false),
+    ]));
+    let exec = build_repartitioned_two_slice_exec(session, &schema, path, file_size);
 
     let runtime_env = Arc::new(RuntimeEnvBuilder::new().build().expect("runtime"));
     runtime_env.register_object_store(
@@ -970,7 +916,6 @@ async fn repartitioned_vortex_top_k_scan_unlocks_zoned_granule_pruning() {
             .with_session_config(SessionConfig::new().with_target_partitions(2))
             .with_runtime(runtime_env),
     );
-
     let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
     let batches = collect(Arc::clone(&exec) as Arc<dyn ExecutionPlan>, task_ctx)
         .await
@@ -979,12 +924,13 @@ async fn repartitioned_vortex_top_k_scan_unlocks_zoned_granule_pruning() {
     let ts_col = cat
         .column(0)
         .as_any()
-        .downcast_ref::<arrow::array::Int64Array>()
+        .downcast_ref::<Int64Array>()
         .expect("ts");
     assert_eq!(ts_col.values().as_ref(), &[0, 1, 2, 3, 4]);
 
-    let metrics = exec.metrics().expect("metrics");
-    let pruned = metrics
+    let pruned = exec
+        .metrics()
+        .expect("metrics")
         .sum_by_name(TOPK_GRANULES_PRUNED_METRIC)
         .map_or(0, |v| v.as_usize());
     assert!(
@@ -993,59 +939,11 @@ async fn repartitioned_vortex_top_k_scan_unlocks_zoned_granule_pruning() {
     );
 }
 
-/// Proves that unfiltered `ORDER BY col ASC/DESC LIMIT K` computes the exact
-/// pre-scan `max_bound` / `min_bound` cutoff, immediately drops all provably
-/// prunable granules before scheduling, coalesces surviving granules into
-/// ONE `VortexAccessPlan` per surviving file, and preserves exact ties and
-/// `NULLS FIRST` / `NULLS LAST` semantics.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn zoned_unfiltered_prescan_cutoff_prunes_and_coalesces_per_file() {
-    use std::num::NonZeroUsize;
-
-    use datafusion::datasource::listing::{
-        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
-    };
-    use datafusion::execution::memory_pool::UnboundedMemoryPool;
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::physical_plan::collect;
-    use datafusion::prelude::{SessionConfig, SessionContext};
-    use object_store::memory::InMemory;
-    use object_store::path::Path as ObjPath;
-    use object_store::{ObjectStore, ObjectStoreExt as _};
-    use url::Url;
-    use vortex::arrow::ArrowSessionExt as _;
-    use vortex::file::WriteOptionsSessionExt as _;
-    use vortex::io::object_store::ObjectStoreWrite;
-    use vortex::layout::LayoutStrategy;
-    use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
-    use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
-    use vortex::layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
-    use vortex::layout::layouts::struct_::writer::StructStrategy;
-    use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
-    use vortex_datafusion::VortexFormat;
-
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("event_time", DataType::Int64, true),
-        Field::new("tie_key", DataType::Utf8, false),
-        Field::new("p1", DataType::Utf8, false),
-        Field::new("p2", DataType::Utf8, false),
-        Field::new("p3", DataType::Int64, false),
-    ]));
-
-    // Build 2 files x 8 granules x 64 rows = 1,024 rows (16 granules total).
-    // File 0:
-    //   g0 [0..64):    [100..163]           (pruned ASC & DESC)
-    //   g1 [64..128):  [10..73]             (survives ASC; has tie at 20 -> "z_tie")
-    //   g2 [128..192): [500..563]           (pruned ASC)
-    //   g3 [192..256): [20..83]             (survives ASC, non-adjacent to g1; has tie at 20 -> "a_tie")
-    //   g4..g8:        [200..455]           (pruned ASC & DESC)
-    // File 1:
-    //   g0 [0..64):    [300..363]           (pruned ASC & DESC)
-    //   g1 [64..128):  2 NULLs + [15..76]   (survives ASC + NULLS FIRST)
-    //   g2..g7:        [400..499]           (pruned ASC & DESC)
-    //   g7 [448..512): [600..663]           (survives DESC!)
-    let mut f0_times: Vec<Option<i64>> = Vec::with_capacity(512);
-    let mut f0_ties: Vec<String> = Vec::with_capacity(512);
+/// Builds file 0's `(event_time, tie_key)` columns (8 granules x 64 rows) with
+/// non-adjacent surviving ASC granules (`g1`, `g3`) and ties at `20`.
+fn build_prescan_file0_columns() -> (Vec<Option<i64>>, Vec<String>) {
+    let mut times = Vec::with_capacity(512);
+    let mut ties = Vec::with_capacity(512);
     for g in 0..8_i64 {
         for r in 0..64_i64 {
             let val = match g {
@@ -1062,13 +960,18 @@ async fn zoned_unfiltered_prescan_cutoff_prunes_and_coalesces_per_file() {
             } else {
                 format!("f0-g{g}-r{r:02}")
             };
-            f0_times.push(Some(val));
-            f0_ties.push(tie);
+            times.push(Some(val));
+            ties.push(tie);
         }
     }
+    (times, ties)
+}
 
-    let mut f1_times: Vec<Option<i64>> = Vec::with_capacity(512);
-    let mut f1_ties: Vec<String> = Vec::with_capacity(512);
+/// Builds file 1's `(event_time, tie_key)` columns (8 granules x 64 rows) with
+/// two `NULL`s in `g1` and high `DESC` values in `g7`.
+fn build_prescan_file1_columns() -> (Vec<Option<i64>>, Vec<String>) {
+    let mut times = Vec::with_capacity(512);
+    let mut ties = Vec::with_capacity(512);
     for g in 0..8_i64 {
         for r in 0..64_i64 {
             let val = match g {
@@ -1078,120 +981,105 @@ async fn zoned_unfiltered_prescan_cutoff_prunes_and_coalesces_per_file() {
                 7 => Some(600 + r),
                 _ => Some(400 + (g - 2) * 20 + r / 4),
             };
-            f1_times.push(val);
-            f1_ties.push(format!("f1-g{g}-r{r:02}"));
+            times.push(val);
+            ties.push(format!("f1-g{g}-r{r:02}"));
         }
     }
+    (times, ties)
+}
 
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-    let mut raw_morsels = Vec::new();
-    for (idx, (times, ties)) in [(f0_times, f0_ties), (f1_times, f1_ties)]
+/// Builds the two 512-row batches (8 granules x 64 rows each) with non-adjacent
+/// surviving ASC granules, ties at `event_time = 20`, `NULL`s in file 1 granule
+/// 1, and high DESC values in file 1 granule 7.
+///
+/// # Panics
+///
+/// Panics if batch construction fails.
+fn build_prescan_cutoff_batches(schema: &SchemaRef) -> Vec<RecordBatch> {
+    [build_prescan_file0_columns(), build_prescan_file1_columns()]
         .into_iter()
         .enumerate()
-    {
-        let n = times.len();
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int64Array::from(times)),
-                Arc::new(StringArray::from(ties)),
-                Arc::new(StringArray::from(vec![format!("p1-{idx}"); n])),
-                Arc::new(StringArray::from(vec![format!("p2-{idx}"); n])),
-                Arc::new(Int64Array::from(vec![i64::try_from(idx).expect("idx"); n])),
-            ],
-        )
-        .expect("batch");
-        let arr = session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &batch.schema())
-            .expect("arrow to vortex");
+        .map(|(idx, (times, ties))| {
+            let n = times.len();
+            RecordBatch::try_new(
+                Arc::clone(schema),
+                vec![
+                    Arc::new(Int64Array::from(times)),
+                    Arc::new(StringArray::from(ties)),
+                    Arc::new(StringArray::from(vec![format!("p1-{idx}"); n])),
+                    Arc::new(StringArray::from(vec![format!("p2-{idx}"); n])),
+                    Arc::new(Int64Array::from(vec![i64::try_from(idx).expect("idx"); n])),
+                ],
+            )
+            .expect("batch")
+        })
+        .collect()
+}
 
-        let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
-        let chunked_flat: Arc<dyn LayoutStrategy> =
-            Arc::new(ChunkedLayoutStrategy::new(Arc::clone(&flat)));
-        let zoned: Arc<dyn LayoutStrategy> = Arc::new(ZonedStrategy::new(
-            chunked_flat,
-            Arc::clone(&flat),
-            ZonedLayoutOptions {
-                block_size: NonZeroUsize::new(64).expect("nonzero"),
-                ..ZonedLayoutOptions::default()
-            },
-        ));
-        let repartition: Arc<dyn LayoutStrategy> = Arc::new(RepartitionStrategy::new(
-            zoned,
-            RepartitionWriterOptions {
-                block_size_minimum: 0,
-                block_len_multiple: 64,
-                block_size_target: None,
-                canonicalize: false,
-            },
-        ));
-        let root_strategy: Arc<dyn LayoutStrategy> =
-            Arc::new(StructStrategy::new(Arc::clone(&flat), repartition));
-
-        let path = ObjPath::from(format!("prescan_topk/part-{idx}.vortex"));
-        let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
-            .await
-            .expect("open writer");
-        session
-            .write_options()
-            .with_strategy(root_strategy)
-            .write(&mut writer, arr.to_array_stream())
-            .await
-            .expect("write vortex");
-        vortex::io::VortexWrite::shutdown(&mut writer)
-            .await
-            .expect("shutdown writer");
-
-        let meta = store.head(&path).await.expect("head");
-        raw_morsels.push(TopKMorsel {
-            group_idx: 0,
-            file: PartitionedFile::from(meta),
-            file_idx: u32::try_from(idx).expect("file_idx"),
-            granule_stats: None,
-            ordered_prunable: false,
-            granule_count: 1,
-        });
-    }
+/// Runs one unfiltered [`ZonedMorselExpander::expand`] call on `"event_time"`
+/// and returns `(surviving_morsels, pre_pruned_granules)`.
+///
+/// # Panics
+///
+/// Panics if expansion fails or returns `None`.
+async fn expand_unfiltered_prescan_morsels(
+    session: &vortex::session::VortexSession,
+    store: &Arc<dyn object_store::ObjectStore>,
+    raw_morsels: &[TopKMorsel],
+    primary_opts: SortOptions,
+    heap_limit: usize,
+    label: &str,
+) -> (Vec<TopKMorsel>, usize) {
+    use datafusion::execution::memory_pool::UnboundedMemoryPool;
 
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     let cancel = CancellationToken::new();
+    let mut sched_res = FusedReservation::new(label, &pool);
+    let (morsels, _owned, pre_pruned) = ZonedMorselExpander {
+        session,
+        object_store: store,
+        leading_col_name: "event_time",
+        primary_dt: &DataType::Int64,
+        primary_opts,
+        heap_limit,
+        has_predicate: false,
+        caller_live_bytes: 0,
+        sched_res: &mut sched_res,
+        opened_files: None,
+        cancel: &cancel,
+    }
+    .expand(raw_morsels)
+    .await
+    .expect("expand prescan")
+    .expect("zoned prescan morsels");
+    (morsels, pre_pruned)
+}
 
-    // 1. Direct verification of ASC NULLS LAST pre-scan cutoff + per-file coalescing.
-    let mut sched_res = FusedReservation::new("test_prescan_asc", &pool);
-    let (asc_morsels, _owned, asc_pre_pruned) = try_expand_zoned_granule_morsels(
-        &raw_morsels,
-        &session,
-        &store,
-        "event_time",
-        &DataType::Int64,
+/// Verifies direct pre-scan cutoff pruning and per-file `VortexAccessPlan`
+/// coalescing across `ASC NULLS LAST`, `DESC NULLS LAST`, and `ASC NULLS FIRST`.
+///
+/// # Panics
+///
+/// Panics if pruned counts, surviving file counts, or coalesced row ranges fail.
+async fn assert_prescan_direct_expander_cutoffs(
+    session: &vortex::session::VortexSession,
+    store: &Arc<dyn object_store::ObjectStore>,
+    raw_morsels: &[TopKMorsel],
+) {
+    let (asc_morsels, asc_pre_pruned) = expand_unfiltered_prescan_morsels(
+        session,
+        store,
+        raw_morsels,
         SortOptions {
             descending: false,
             nulls_first: false,
         },
         5,
-        false,
-        0,
-        &mut sched_res,
-        None,
-        &cancel,
+        "test_prescan_asc",
     )
-    .await
-    .expect("expand asc")
-    .expect("zoned asc morsels");
-    // Only f0 g1 [64..128), f0 g3 [192..256), and f1 g1 [64..128) survive -> 13 pruned!
-    assert_eq!(
-        asc_pre_pruned, 13,
-        "expected 13 of 16 granules pre-pruned by ASC max_bound cutoff"
-    );
-    // Surviving granules coalesce into ONE `VortexAccessPlan` per surviving file (2 total).
-    assert_eq!(
-        asc_morsels.len(),
-        2,
-        "expected surviving granules coalesced into 1 morsel per surviving file"
-    );
+    .await;
+    assert_eq!(asc_pre_pruned, 13);
+    assert_eq!(asc_morsels.len(), 2);
     let f0_morsel = asc_morsels
         .iter()
         .find(|m| m.file_idx == 0)
@@ -1202,36 +1090,22 @@ async fn zoned_unfiltered_prescan_cutoff_prunes_and_coalesces_per_file() {
         .get::<VortexAccessPlan>()
         .and_then(VortexAccessPlan::row_ranges)
         .expect("file 0 row ranges");
-    assert_eq!(
-        f0_ranges,
-        &[64..128, 192..256],
-        "file 0 single VortexAccessPlan must contain only surviving granules"
-    );
+    assert_eq!(f0_ranges, &[64..128, 192..256]);
 
-    // 2. Direct verification of DESC NULLS LAST: only f1 g7 [448..512) survives!
-    let mut sched_res_desc = FusedReservation::new("test_prescan_desc", &pool);
-    let (desc_morsels, _owned, desc_pre_pruned) = try_expand_zoned_granule_morsels(
-        &raw_morsels,
-        &session,
-        &store,
-        "event_time",
-        &DataType::Int64,
+    let (desc_morsels, desc_pre_pruned) = expand_unfiltered_prescan_morsels(
+        session,
+        store,
+        raw_morsels,
         SortOptions {
             descending: true,
             nulls_first: false,
         },
         5,
-        false,
-        0,
-        &mut sched_res_desc,
-        None,
-        &cancel,
+        "test_prescan_desc",
     )
-    .await
-    .expect("expand desc")
-    .expect("zoned desc morsels");
-    assert_eq!(desc_pre_pruned, 15, "only f1 g7 survives DESC cutoff=600");
-    assert_eq!(desc_morsels.len(), 1, "only 1 file survives DESC");
+    .await;
+    assert_eq!(desc_pre_pruned, 15);
+    assert_eq!(desc_morsels.len(), 1);
     assert_eq!(desc_morsels[0].file_idx, 1);
     assert_eq!(
         desc_morsels[0]
@@ -1242,57 +1116,73 @@ async fn zoned_unfiltered_prescan_cutoff_prunes_and_coalesces_per_file() {
         Some(std::slice::from_ref(&(448..512)))
     );
 
-    // 3. Direct verification of ASC NULLS FIRST LIMIT 2: f1 g1 has 2 NULLs -> cutoff = Null!
-    let mut sched_res_nf = FusedReservation::new("test_prescan_nf", &pool);
-    let (nf_morsels, _owned, nf_pre_pruned) = try_expand_zoned_granule_morsels(
-        &raw_morsels,
-        &session,
-        &store,
-        "event_time",
-        &DataType::Int64,
+    let (nf_morsels, nf_pre_pruned) = expand_unfiltered_prescan_morsels(
+        session,
+        store,
+        raw_morsels,
         SortOptions {
             descending: false,
             nulls_first: true,
         },
         2,
-        false,
-        0,
-        &mut sched_res_nf,
-        None,
-        &cancel,
+        "test_prescan_nf",
     )
-    .await
-    .expect("expand nf")
-    .expect("zoned nf morsels");
-    assert_eq!(
-        nf_pre_pruned, 15,
-        "all 15 non-null granules must be pre-pruned when 2 NULLs satisfy NULLS FIRST LIMIT 2"
-    );
+    .await;
+    assert_eq!(nf_pre_pruned, 15);
     assert_eq!(nf_morsels.len(), 1);
     assert_eq!(nf_morsels[0].file_idx, 1);
+}
 
-    // 4. End-to-end SQL parity across ASC/DESC and NULLS FIRST/LAST (including ties).
-    let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
-    runtime.register_object_store(
-        &Url::parse("memory://topk-prescan/").expect("url"),
-        Arc::clone(&store),
-    );
-    let ctx =
-        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), runtime);
-    let format = Arc::new(VortexFormat::new(session));
-    let opts = ListingOptions::new(format).with_file_extension(".vortex");
-    let table_url =
-        ListingTableUrl::parse("memory://topk-prescan/prescan_topk/").expect("table url");
-    let table = Arc::new(
-        ListingTable::try_new(
-            ListingTableConfig::new(table_url)
-                .with_listing_options(opts)
-                .with_schema(Arc::clone(&schema)),
-        )
-        .expect("table"),
-    );
-    ctx.register_table("t", table).expect("register");
+/// Proves that unfiltered `ORDER BY col ASC/DESC LIMIT K` computes the exact
+/// pre-scan `max_bound` / `min_bound` cutoff, immediately drops all provably
+/// prunable granules before scheduling, coalesces surviving granules into
+/// ONE `VortexAccessPlan` per surviving file, and preserves exact ties and
+/// `NULLS FIRST` / `NULLS LAST` semantics.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zoned_unfiltered_prescan_cutoff_prunes_and_coalesces_per_file() {
+    use object_store::memory::InMemory;
+    use object_store::path::Path as ObjPath;
+    use object_store::{ObjectStore, ObjectStoreExt as _};
 
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("event_time", DataType::Int64, true),
+        Field::new("tie_key", DataType::Utf8, false),
+        Field::new("p1", DataType::Utf8, false),
+        Field::new("p2", DataType::Utf8, false),
+        Field::new("p3", DataType::Int64, false),
+    ]));
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut raw_morsels = Vec::new();
+    for (idx, batch) in build_prescan_cutoff_batches(&schema)
+        .into_iter()
+        .enumerate()
+    {
+        let path = format!("prescan_topk/part-{idx}.vortex");
+        let strategy = build_zoned_repartition_strategy(64, false);
+        write_zoned_vortex_batch(&session, &store, &path, &batch, Some(strategy)).await;
+        let meta = store.head(&ObjPath::from(path)).await.expect("head");
+        raw_morsels.push(TopKMorsel {
+            group_idx: 0,
+            file: PartitionedFile::from(meta),
+            file_idx: u32::try_from(idx).expect("file_idx"),
+            granule_stats: None,
+            ordered_prunable: false,
+            granule_count: 1,
+        });
+    }
+
+    assert_prescan_direct_expander_cutoffs(&session, &store, &raw_morsels).await;
+
+    let ctx = register_zoned_vortex_table_ctx(
+        session,
+        store,
+        schema,
+        "memory://topk-prescan/",
+        "memory://topk-prescan/prescan_topk/",
+        None,
+    );
     let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
     for (label, sql) in [
         (
@@ -1312,32 +1202,9 @@ async fn zoned_unfiltered_prescan_cutoff_prunes_and_coalesces_per_file() {
             "SELECT event_time, tie_key, p1, p2, p3 FROM t ORDER BY event_time DESC NULLS FIRST, tie_key ASC LIMIT 5",
         ),
     ] {
-        let baseline = ctx
-            .sql(sql)
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let plan_for_fuse = ctx
-            .sql(sql)
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let fused = super::super::planner::fuse_vortex_plans(plan_for_fuse);
+        let (base_cat, fused_cat, fused) = collect_zoned_baseline_and_fused_topk(&ctx, sql).await;
         let topk_exec = find_top_k_exec(&fused).expect("expected VortexTopKScanExec");
-
-        let out_schema = fused.schema();
-        let base_batches = collect(baseline, ctx.task_ctx()).await.expect("baseline");
-        let fused_batches = collect(Arc::clone(&fused), ctx.task_ctx())
-            .await
-            .expect("fused");
-        let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
-        let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
         assert_eq!(fused_cat, base_cat, "{label}: exact Top-K parity mismatch");
-
         let metrics = topk_exec.metrics().expect("metrics");
         let pruned = metrics
             .sum_by_name(TOPK_GRANULES_PRUNED_METRIC)
@@ -1345,61 +1212,25 @@ async fn zoned_unfiltered_prescan_cutoff_prunes_and_coalesces_per_file() {
         let claimed = metrics
             .sum_by_name(TOPK_GRANULES_CLAIMED_METRIC)
             .map_or(0, |v| v.as_usize());
-        assert!(
-            pruned >= 13,
-            "{label}: expected >= 13 pruned granules, got {pruned}"
-        );
-        assert!(
-            claimed <= 2,
-            "{label}: expected at most 1 scan open per surviving file (<= 2), got claimed={claimed}"
-        );
+        assert!(pruned >= 13, "{label}: pruned={pruned}");
+        assert!(claimed <= 2, "{label}: claimed={claimed}");
     }
 }
 
-/// Proves that filtered `ORDER BY col LIMIT K` (`predicate.is_some()`) does
-/// NOT apply the unfiltered `max_bound` pre-scan cutoff (preserving winning
-/// rows in late high-key granules) and batches granules into multi-granule
-/// per-file waves instead of emitting one `open_scan_batches` per granule.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn zoned_filtered_top_k_skips_unfiltered_cutoff_and_batches_into_waves() {
-    use std::num::NonZeroUsize;
-
-    use datafusion::datasource::listing::{
-        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
-    };
-    use datafusion::execution::memory_pool::UnboundedMemoryPool;
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::physical_plan::collect;
-    use datafusion::prelude::{SessionConfig, SessionContext};
-    use object_store::memory::InMemory;
+/// Writes 2 Vortex files x 40 granules x 16 rows where only granule 39
+/// (highest `event_time`) matches `tag = 'hit'`, returning the raw file morsels.
+///
+/// # Panics
+///
+/// Panics if batch construction, writing, or object-store `head` fails.
+async fn write_filtered_wave_fixture(
+    session: &vortex::session::VortexSession,
+    store: &Arc<dyn object_store::ObjectStore>,
+    schema: &SchemaRef,
+) -> Vec<TopKMorsel> {
+    use object_store::ObjectStoreExt as _;
     use object_store::path::Path as ObjPath;
-    use object_store::{ObjectStore, ObjectStoreExt as _};
-    use url::Url;
-    use vortex::arrow::ArrowSessionExt as _;
-    use vortex::file::WriteOptionsSessionExt as _;
-    use vortex::io::object_store::ObjectStoreWrite;
-    use vortex::layout::LayoutStrategy;
-    use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
-    use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
-    use vortex::layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
-    use vortex::layout::layouts::struct_::writer::StructStrategy;
-    use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
-    use vortex_datafusion::VortexFormat;
 
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("event_time", DataType::Int64, false),
-        Field::new("tag", DataType::Utf8, false),
-        Field::new("p1", DataType::Utf8, false),
-        Field::new("p2", DataType::Utf8, false),
-    ]));
-
-    // 2 files x 40 granules x 16 rows = 1,280 rows (80 granules total).
-    // Granules 0..39 have low event_time and tag="miss".
-    // Only granule 39 (highest event_time!) has tag="hit" — an unfiltered
-    // max_bound cutoff would wrongly drop granule 39!
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
     let mut raw_morsels = Vec::new();
     for file_idx in 0..2_i64 {
         let mut times = Vec::with_capacity(640);
@@ -1420,7 +1251,7 @@ async fn zoned_filtered_top_k_skips_unfiltered_cutoff_and_batches_into_waves() {
             }
         }
         let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
+            Arc::clone(schema),
             vec![
                 Arc::new(Int64Array::from(times)),
                 Arc::new(StringArray::from(tags)),
@@ -1429,49 +1260,10 @@ async fn zoned_filtered_top_k_skips_unfiltered_cutoff_and_batches_into_waves() {
             ],
         )
         .expect("batch");
-        let arr = session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &batch.schema())
-            .expect("arrow to vortex");
-
-        let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
-        let chunked_flat: Arc<dyn LayoutStrategy> =
-            Arc::new(ChunkedLayoutStrategy::new(Arc::clone(&flat)));
-        let zoned: Arc<dyn LayoutStrategy> = Arc::new(ZonedStrategy::new(
-            chunked_flat,
-            Arc::clone(&flat),
-            ZonedLayoutOptions {
-                block_size: NonZeroUsize::new(16).expect("nonzero"),
-                ..ZonedLayoutOptions::default()
-            },
-        ));
-        let repartition: Arc<dyn LayoutStrategy> = Arc::new(RepartitionStrategy::new(
-            zoned,
-            RepartitionWriterOptions {
-                block_size_minimum: 0,
-                block_len_multiple: 16,
-                block_size_target: None,
-                canonicalize: false,
-            },
-        ));
-        let root_strategy: Arc<dyn LayoutStrategy> =
-            Arc::new(StructStrategy::new(Arc::clone(&flat), repartition));
-
-        let path = ObjPath::from(format!("filtered_waves/part-{file_idx}.vortex"));
-        let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
-            .await
-            .expect("open writer");
-        session
-            .write_options()
-            .with_strategy(root_strategy)
-            .write(&mut writer, arr.to_array_stream())
-            .await
-            .expect("write vortex");
-        vortex::io::VortexWrite::shutdown(&mut writer)
-            .await
-            .expect("shutdown writer");
-
-        let meta = store.head(&path).await.expect("head");
+        let path = format!("filtered_waves/part-{file_idx}.vortex");
+        let strategy = build_zoned_repartition_strategy(16, false);
+        write_zoned_vortex_batch(session, store, &path, &batch, Some(strategy)).await;
+        let meta = store.head(&ObjPath::from(path)).await.expect("head");
         raw_morsels.push(TopKMorsel {
             group_idx: 0,
             file: PartitionedFile::from(meta),
@@ -1481,10 +1273,23 @@ async fn zoned_filtered_top_k_skips_unfiltered_cutoff_and_batches_into_waves() {
             granule_count: 1,
         });
     }
+    raw_morsels
+}
 
-    // 1. Direct verification: `has_predicate = true` skips unfiltered cutoff
-    //    (`pre_pruned == 0`), preserves all 80 granules, and batches them
-    //    into far fewer than 80 per-file wave morsels with monotone bounds.
+/// Verifies that `has_predicate = true` skips unfiltered cutoff (`pre_pruned == 0`),
+/// preserves all 80 granules, and batches them into <= 6 per-file wave morsels
+/// with monotonically non-decreasing `best_possible` bounds.
+///
+/// # Panics
+///
+/// Panics if expansion, granule counts, wave bounds, or monotonicity checks fail.
+async fn assert_filtered_waves_direct_expansion(
+    session: &vortex::session::VortexSession,
+    store: &Arc<dyn object_store::ObjectStore>,
+    raw_morsels: &[TopKMorsel],
+) {
+    use datafusion::execution::memory_pool::UnboundedMemoryPool;
+
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     let cancel = CancellationToken::new();
     let asc_opts = SortOptions {
@@ -1492,45 +1297,35 @@ async fn zoned_filtered_top_k_skips_unfiltered_cutoff_and_batches_into_waves() {
         nulls_first: false,
     };
     let mut sched_res = FusedReservation::new("test_filtered_waves", &pool);
-    let (batch_morsels, _owned, pre_pruned) = try_expand_zoned_granule_morsels(
-        &raw_morsels,
-        &session,
-        &store,
-        "event_time",
-        &DataType::Int64,
-        asc_opts,
-        5,
-        true,
-        0,
-        &mut sched_res,
-        None,
-        &cancel,
-    )
+    let (batch_morsels, _owned, pre_pruned) = ZonedMorselExpander {
+        session,
+        object_store: store,
+        leading_col_name: "event_time",
+        primary_dt: &DataType::Int64,
+        primary_opts: asc_opts,
+        heap_limit: 5,
+        has_predicate: true,
+        caller_live_bytes: 0,
+        sched_res: &mut sched_res,
+        opened_files: None,
+        cancel: &cancel,
+    }
+    .expand(raw_morsels)
     .await
     .expect("expand filtered")
     .expect("filtered wave morsels");
 
-    assert_eq!(
-        pre_pruned, 0,
-        "filtered query must NOT apply unfiltered max_bound pre-scan cutoff"
-    );
+    assert_eq!(pre_pruned, 0);
     let total_covered_granules: usize = batch_morsels.iter().map(|m| m.granule_count).sum();
-    assert_eq!(
-        total_covered_granules, 80,
-        "all 80 granules must be preserved in filtered waves"
-    );
+    assert_eq!(total_covered_granules, 80);
     assert!(
         batch_morsels.len() <= 6,
         "80 granules across 2 files must batch into <= 6 per-file wave morsels, got {}",
         batch_morsels.len()
     );
-    // Verify strict monotonicity of wave `best_possible` bounds.
     let mut prev_best: Option<SortVal> = None;
     for m in &batch_morsels {
-        assert!(
-            m.ordered_prunable,
-            "every wave morsel must be ordered_prunable"
-        );
+        assert!(m.ordered_prunable);
         let best = granule_best_possible_value(
             m.granule_stats.as_ref().expect("wave granule_stats"),
             &DataType::Int64,
@@ -1538,70 +1333,52 @@ async fn zoned_filtered_top_k_skips_unfiltered_cutoff_and_batches_into_waves() {
         )
         .expect("wave best_possible");
         if let Some(ref pb) = prev_best {
-            assert_ne!(
-                best.cmp_with(pb, asc_opts),
-                Ordering::Less,
-                "wave morsel best_possible must be monotonically non-decreasing"
-            );
+            assert_ne!(best.cmp_with(pb, asc_opts), Ordering::Less);
         }
         prev_best = Some(best);
     }
+}
 
-    // 2. End-to-end SQL execution with pushed filter `WHERE tag = 'hit'`.
-    let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
-    runtime.register_object_store(
-        &Url::parse("memory://topk-filtered-waves/").expect("url"),
-        Arc::clone(&store),
-    );
-    let ctx =
-        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), runtime);
-    let format = Arc::new(VortexFormat::new(session));
-    let opts = ListingOptions::new(format).with_file_extension(".vortex");
-    let table_url =
-        ListingTableUrl::parse("memory://topk-filtered-waves/filtered_waves/").expect("table url");
-    let table = Arc::new(
-        ListingTable::try_new(
-            ListingTableConfig::new(table_url)
-                .with_listing_options(opts)
-                .with_schema(Arc::clone(&schema)),
-        )
-        .expect("table"),
-    );
-    ctx.register_table("t", table).expect("register");
+/// Proves that filtered `ORDER BY col LIMIT K` (`predicate.is_some()`) does
+/// NOT apply the unfiltered `max_bound` pre-scan cutoff (preserving winning
+/// rows in late high-key granules) and batches granules into multi-granule
+/// per-file waves instead of emitting one `open_scan_batches` per granule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zoned_filtered_top_k_skips_unfiltered_cutoff_and_batches_into_waves() {
+    use object_store::ObjectStore;
+    use object_store::memory::InMemory;
 
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("event_time", DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, false),
+        Field::new("p1", DataType::Utf8, false),
+        Field::new("p2", DataType::Utf8, false),
+    ]));
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let raw_morsels = write_filtered_wave_fixture(&session, &store, &schema).await;
+
+    assert_filtered_waves_direct_expansion(&session, &store, &raw_morsels).await;
+
+    let ctx = register_zoned_vortex_table_ctx(
+        session,
+        store,
+        schema,
+        "memory://topk-filtered-waves/",
+        "memory://topk-filtered-waves/filtered_waves/",
+        None,
+    );
     let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
     let sql =
         "SELECT event_time, tag, p1, p2 FROM t WHERE tag = 'hit' ORDER BY event_time ASC LIMIT 5";
-    let baseline = ctx
-        .sql(sql)
-        .await
-        .expect("sql")
-        .create_physical_plan()
-        .await
-        .expect("plan");
-    let plan_for_fuse = ctx
-        .sql(sql)
-        .await
-        .expect("sql")
-        .create_physical_plan()
-        .await
-        .expect("plan");
-    let fused = super::super::planner::fuse_vortex_plans(plan_for_fuse);
+    let (base_cat, fused_cat, fused) = collect_zoned_baseline_and_fused_topk(&ctx, sql).await;
     let topk_exec = find_top_k_exec(&fused).expect("expected VortexTopKScanExec");
-
-    let out_schema = fused.schema();
-    let base_batches = collect(baseline, ctx.task_ctx()).await.expect("baseline");
-    let fused_batches = collect(Arc::clone(&fused), ctx.task_ctx())
-        .await
-        .expect("fused");
-    let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
-    let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
     assert_eq!(
         fused_cat, base_cat,
         "filtered Top-K must return exact rows from late high-key granule 39"
     );
     assert_eq!(fused_cat.num_rows(), 5);
-
     let claimed = topk_exec
         .metrics()
         .and_then(|m| m.sum_by_name(TOPK_GRANULES_CLAIMED_METRIC))
@@ -1612,41 +1389,13 @@ async fn zoned_filtered_top_k_skips_unfiltered_cutoff_and_batches_into_waves() {
     );
 }
 
-/// Verifies filtered Top-K closure (`Q23`–`Q26` contract) across:
-/// - early waves with zero predicate matches followed by better winners in later files,
-/// - equal boundary leading keys (`Ordering::Equal` ties NEVER pruned),
-/// - `NULL` leading keys under both `NULLS FIRST` and `NULLS LAST`,
-/// - `OFFSET` + `LIMIT`,
-/// - multi-column `Q26`-shaped ordering (`ORDER BY event_time, search_phrase`),
-/// - and monotonic dynamic bound expression construction + cross-worker partial arming.
-#[tokio::test]
-async fn filtered_top_k_dynamic_bound_closure_waves_ties_nulls_and_multi_col() {
-    use std::num::NonZeroUsize;
-
-    use arrow::array::{Int64Array, StringViewArray};
-    use arrow::datatypes::{Field, Schema};
-    use datafusion::datasource::listing::{
-        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
-    };
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::physical_plan::collect;
-    use datafusion::prelude::{SessionConfig, SessionContext};
-    use object_store::memory::InMemory;
-    use object_store::path::Path as ObjPath;
-    use url::Url;
-    use vortex::arrow::ArrowSessionExt as _;
-    use vortex::file::WriteOptionsSessionExt as _;
-    use vortex::io::object_store::ObjectStoreWrite;
-    use vortex::layout::LayoutStrategy;
-    use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
-    use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
-    use vortex::layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
-    use vortex::layout::layouts::struct_::writer::StructStrategy;
-    use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
-    use vortex_datafusion::VortexFormat;
-
-    // 1. Direct verification of `build_dynamic_bound_expr`: ties (<=/>=),
-    //    NULLS FIRST (OR IS NULL / IS NULL), NULLS LAST, and Float NaN skip.
+/// Verifies `build_dynamic_bound_expr` across inclusive tie comparisons,
+/// `NULLS FIRST` / `NULLS LAST` nullable columns, and `Float64` NaN skipping.
+///
+/// # Panics
+///
+/// Panics if any dynamic bound expression shape or `None` expectation fails.
+fn assert_dynamic_bound_expr_cases() {
     let col_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new("event_time", 0));
     let asc_nl = build_dynamic_bound_expr(
         &col_expr,
@@ -1717,9 +1466,16 @@ async fn filtered_top_k_dynamic_bound_closure_waves_ties_nulls_and_multi_col() {
         .is_none(),
         "Float64 skips dynamic SQL bound to preserve total_cmp NaN semantics"
     );
+}
 
-    // 2. Direct verification of memory-governed cross-worker partial arming
-    //    on `SharedTopKBound` (verifying both arming and pool release).
+/// Verifies memory-governed cross-worker partial arming on [`SharedTopKBound`]
+/// arms immediately upon reaching `heap_limit` combined matches and releases
+/// its partial-tracking reservation back to `0`.
+///
+/// # Panics
+///
+/// Panics if arming threshold or pool settlement assertions fail.
+fn assert_shared_topk_bound_partial_arming() {
     let partials_pool: Arc<dyn MemoryPool> =
         Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
     let mut partials_res = FusedReservation::new("test_shared_bound_partials", &partials_pool);
@@ -1758,74 +1514,69 @@ async fn filtered_top_k_dynamic_bound_closure_waves_ties_nulls_and_multi_col() {
     h0.push(make_entry(100, 1));
     h0.push(make_entry(300, 2));
     shared.report_worker_partial(0, &h0);
-    assert!(
-        shared.current_worst().is_none(),
-        "2 < 4 matches must not arm bound yet"
-    );
+    assert!(shared.current_worst().is_none());
     h1.push(make_entry(200, 3));
     h1.push(make_entry(400, 4));
     shared.report_worker_partial(1, &h1);
-    assert_eq!(
-        shared.current_worst(),
-        Some(SortVal::I64(400)),
-        "combined 4 matches across 2 workers must immediately arm 4th bound"
-    );
+    assert_eq!(shared.current_worst(), Some(SortVal::I64(400)));
     assert_eq!(
         partials_pool.reserved(),
         0,
         "partial-tracking reservation must be released immediately after arming"
     );
+}
 
-    // 3. End-to-end multi-file Zoned Vortex test:
-    //    - File 0: early granules have NO matches (`search_phrase = ""`), late
-    //      granules have matches with ties at `event_time = 200` and NULLs.
-    //    - File 1: overlaps File 0 and holds BETTER winners (`event_time = 50`,
-    //      ties at `event_time = 200` with lexicographically smaller `search_phrase`).
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("event_time", DataType::Int64, true),
-        Field::new("search_phrase", DataType::Utf8View, false),
-        Field::new("p1", DataType::Int64, false),
-        Field::new("p2", DataType::Int64, false),
-    ]));
+/// Computes `(event_time, search_phrase)` for one row in the filtered Top-K
+/// closure fixture across early non-matching waves, equal boundary ties at
+/// `event_time = 200`, `NULL`s, and better late-file winners.
+fn filtered_closure_row_values(file_idx: usize, gid: i64, rid: i64) -> (Option<i64>, String) {
+    if file_idx == 0 {
+        if gid < 4 {
+            (Some(10 + gid * 5 + (rid % 3)), String::new())
+        } else if gid == 4 && rid < 2 {
+            (None, format!("null_f0_{rid}"))
+        } else if gid == 6 && rid < 4 {
+            (Some(200), format!("z_tie_{rid}"))
+        } else {
+            (Some(500 + gid * 100 + rid), format!("late_f0_{gid}_{rid}"))
+        }
+    } else if gid == 0 && rid < 3 {
+        (Some(50 + rid * 10), format!("early_f1_{rid}"))
+    } else if gid == 5 && rid < 4 {
+        (Some(200), format!("a_tie_{rid}"))
+    } else if gid == 7 && rid == 0 {
+        (None, "null_f1_0".to_owned())
+    } else {
+        (Some(600 + gid * 100 + rid), String::new())
+    }
+}
 
-    let num_granules = 12usize;
-    let granule_rows = 64usize;
+/// Writes the two 12-granule x 64-row Zoned Vortex files used for filtered
+/// Top-K dynamic-bound closure testing.
+///
+/// # Panics
+///
+/// Panics if batch construction or Vortex writing fails.
+async fn write_filtered_closure_fixture(
+    session: &vortex::session::VortexSession,
+    store: &Arc<dyn object_store::ObjectStore>,
+    schema: &SchemaRef,
+) {
+    use arrow::array::StringViewArray;
+
+    let num_granules = 12_usize;
+    let granule_rows = 64_usize;
     let total_rows = num_granules * granule_rows;
-    for file_idx in 0usize..2 {
+    for file_idx in 0_usize..2 {
         let mut event_times: Vec<Option<i64>> = Vec::with_capacity(total_rows);
         let mut phrases: Vec<String> = Vec::with_capacity(total_rows);
         let mut p1s: Vec<i64> = Vec::with_capacity(total_rows);
         let mut p2s: Vec<i64> = Vec::with_capacity(total_rows);
         for g in 0..num_granules {
+            let gid = i64::try_from(g).expect("g");
             for r in 0..granule_rows {
-                let gid = i64::try_from(g).expect("g");
                 let rid = i64::try_from(r).expect("r");
-                let (et, phrase) = if file_idx == 0 {
-                    if g < 4 {
-                        // Early wave: very small event_time, but predicate misses!
-                        (Some(10 + gid * 5 + (rid % 3)), String::new())
-                    } else if g == 4 && r < 2 {
-                        (None, format!("null_f0_{r}"))
-                    } else if g == 6 && r < 4 {
-                        // Equal boundary ties at event_time = 200 with larger search_phrase.
-                        (Some(200), format!("z_tie_{r}"))
-                    } else {
-                        (Some(500 + gid * 100 + rid), format!("late_f0_{g}_{r}"))
-                    }
-                } else if g == 0 && r < 3 {
-                    // Better winners in file 1!
-                    (Some(50 + rid * 10), format!("early_f1_{r}"))
-                } else if g == 5 && r < 4 {
-                    // Equal boundary ties at event_time = 200 with smaller search_phrase.
-                    (Some(200), format!("a_tie_{r}"))
-                } else if g == 7 && r == 0 {
-                    (None, "null_f1_0".to_owned())
-                } else {
-                    (Some(600 + gid * 100 + rid), String::new())
-                };
+                let (et, phrase) = filtered_closure_row_values(file_idx, gid, rid);
                 event_times.push(et);
                 phrases.push(phrase);
                 p1s.push(gid * 1000 + rid);
@@ -1833,7 +1584,7 @@ async fn filtered_top_k_dynamic_bound_closure_waves_ties_nulls_and_multi_col() {
             }
         }
         let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
+            Arc::clone(schema),
             vec![
                 Arc::new(Int64Array::from(event_times)),
                 Arc::new(StringViewArray::from(
@@ -1844,68 +1595,45 @@ async fn filtered_top_k_dynamic_bound_closure_waves_ties_nulls_and_multi_col() {
             ],
         )
         .expect("batch");
-        let arr = session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &batch.schema())
-            .expect("arrow to vortex");
-        let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
-        let chunked_flat: Arc<dyn LayoutStrategy> =
-            Arc::new(ChunkedLayoutStrategy::new(Arc::clone(&flat)));
-        let zoned: Arc<dyn LayoutStrategy> = Arc::new(ZonedStrategy::new(
-            chunked_flat,
-            Arc::clone(&flat),
-            ZonedLayoutOptions {
-                block_size: NonZeroUsize::new(granule_rows).expect("nonzero"),
-                ..ZonedLayoutOptions::default()
-            },
-        ));
-        let repartition: Arc<dyn LayoutStrategy> = Arc::new(RepartitionStrategy::new(
-            zoned,
-            RepartitionWriterOptions {
-                block_size_minimum: 0,
-                block_len_multiple: granule_rows,
-                block_size_target: None,
-                canonicalize: false,
-            },
-        ));
-        let root_strategy: Arc<dyn LayoutStrategy> =
-            Arc::new(StructStrategy::new(Arc::clone(&flat), repartition));
-        let path = ObjPath::from(format!("e2_closure/part-{file_idx}.vortex"));
-        let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
-            .await
-            .expect("open writer");
-        session
-            .write_options()
-            .with_strategy(root_strategy)
-            .write(&mut writer, arr.to_array_stream())
-            .await
-            .expect("write vortex");
-        vortex::io::VortexWrite::shutdown(&mut writer)
-            .await
-            .expect("shutdown writer");
+        let path = format!("e2_closure/part-{file_idx}.vortex");
+        let strategy = build_zoned_repartition_strategy(granule_rows, false);
+        write_zoned_vortex_batch(session, store, &path, &batch, Some(strategy)).await;
     }
+}
 
-    let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
-    runtime.register_object_store(
-        &Url::parse("memory://topk-e2-closure/").expect("url"),
-        Arc::clone(&store),
-    );
-    let ctx =
-        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), runtime);
-    let format = Arc::new(VortexFormat::new(session));
-    let opts = ListingOptions::new(format).with_file_extension(".vortex");
-    let table_url =
-        ListingTableUrl::parse("memory://topk-e2-closure/e2_closure/").expect("table url");
-    let table = Arc::new(
-        ListingTable::try_new(
-            ListingTableConfig::new(table_url)
-                .with_listing_options(opts)
-                .with_schema(Arc::clone(&schema)),
-        )
-        .expect("table"),
-    );
-    ctx.register_table("t", table).expect("register");
+/// Verifies filtered Top-K closure (`Q23`–`Q26` contract) across:
+/// - early waves with zero predicate matches followed by better winners in later files,
+/// - equal boundary leading keys (`Ordering::Equal` ties NEVER pruned),
+/// - `NULL` leading keys under both `NULLS FIRST` and `NULLS LAST`,
+/// - `OFFSET` + `LIMIT`,
+/// - multi-column `Q26`-shaped ordering (`ORDER BY event_time, search_phrase`),
+/// - and monotonic dynamic bound expression construction + cross-worker partial arming.
+#[tokio::test]
+async fn filtered_top_k_dynamic_bound_closure_waves_ties_nulls_and_multi_col() {
+    use object_store::memory::InMemory;
 
+    assert_dynamic_bound_expr_cases();
+    assert_shared_topk_bound_partial_arming();
+
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("event_time", DataType::Int64, true),
+        Field::new("search_phrase", DataType::Utf8View, false),
+        Field::new("p1", DataType::Int64, false),
+        Field::new("p2", DataType::Int64, false),
+    ]));
+    write_filtered_closure_fixture(&session, &store, &schema).await;
+
+    let ctx = register_zoned_vortex_table_ctx(
+        session,
+        store,
+        schema,
+        "memory://topk-e2-closure/",
+        "memory://topk-e2-closure/e2_closure/",
+        None,
+    );
     for (label, sql) in [
         (
             "q26_multi_col_ties_and_late_winners",
@@ -1924,30 +1652,11 @@ async fn filtered_top_k_dynamic_bound_closure_waves_ties_nulls_and_multi_col() {
             "SELECT event_time, search_phrase, p1, p2 FROM t WHERE search_phrase <> '' ORDER BY event_time DESC NULLS LAST, search_phrase DESC LIMIT 5",
         ),
     ] {
-        let baseline = ctx
-            .sql(sql)
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let plan_for_fuse = ctx
-            .sql(sql)
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let fused = super::super::planner::fuse_vortex_plans(plan_for_fuse);
+        let (base_cat, fused_cat, fused) = collect_zoned_baseline_and_fused_topk(&ctx, sql).await;
         assert!(
             find_top_k_exec(&fused).is_some(),
             "{label}: expected VortexTopKScanExec"
         );
-        let out_schema = fused.schema();
-        let base_batches = collect(baseline, ctx.task_ctx()).await.expect("baseline");
-        let fused_batches = collect(fused, ctx.task_ctx()).await.expect("fused");
-        let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
-        let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
         assert_eq!(
             fused_cat, base_cat,
             "{label}: filtered Top-K parity mismatch"
@@ -1955,37 +1664,18 @@ async fn filtered_top_k_dynamic_bound_closure_waves_ties_nulls_and_multi_col() {
     }
 }
 
-/// Verifies that Phase 2 coalesces winner reads per winning file, reuses
-/// Phase-1 opened `VortexFile` handles and `ScanCache` with zero redundant
-/// file opens (`files_opened` never double-opens winning files and
-/// `scans_built` is minimal), projects zero payload columns in Phase 1,
-/// preserves exact tie/NULL/OFFSET SQL parity vs DataFusion (including the
-/// single-batch identity-order fast path), refuses tight-pool OOM cleanly,
-/// and settles `pool.reserved() == 0`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn topk_phase2_coalesces_winner_reads_and_reuses_open_files() {
-    use arrow::array::{Int64Array, StringArray};
-    use arrow::datatypes::{DataType, Field, Schema};
-    use vortex::arrow::ArrowSessionExt as _;
-    use vortex::file::WriteOptionsSessionExt as _;
-
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("event_time", DataType::Int64, true),
-        Field::new("tie_key", DataType::Int64, true),
-        Field::new("payload_text", DataType::Utf8, false),
-        Field::new("payload_id", DataType::Int64, false),
-    ]));
-    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-
-    // Write 4 multi-granule Vortex files (256 rows each = 1024 rows total)
-    // with deterministic ties, NULLs, and wide non-sort payload strings:
-    // - file 0 has the earliest 4 distinct rows (0..4) in ascending row order
-    //   plus ties at event_time=100 and NULLs.
-    // - file 1 has ties at event_time=100 (interleaving with file 0) and mid keys.
-    // - files 2 & 3 have higher keys plus NULLs and highest DESC keys.
-    let num_files = 4usize;
+/// Writes 4 multi-granule Vortex files (256 rows each) with deterministic ties,
+/// `NULL`s, single-file identity-order winners, high `DESC` winners, and wide
+/// payload strings for Phase-2 coalesced gather and open-file reuse tests.
+///
+/// # Panics
+///
+/// Panics if batch construction or Vortex writing fails.
+async fn write_phase2_coalesce_fixture(
+    session: &vortex::session::VortexSession,
+    store: &Arc<dyn object_store::ObjectStore>,
+    schema: &SchemaRef,
+) {
     for file_idx in 0..4_i64 {
         let mut event_times: Vec<Option<i64>> = Vec::with_capacity(256);
         let mut tie_keys: Vec<Option<i64>> = Vec::with_capacity(256);
@@ -1995,14 +1685,10 @@ async fn topk_phase2_coalesces_winner_reads_and_reuses_open_files() {
         for row in 0..256_i64 {
             let global_id = file_idx * 1000 + row;
             let (et, tk) = match (file_idx, row) {
-                // File 0 rows 0..4: strict ascending unique winners for single-batch identity path.
                 (0, 0..=3) => (Some(row * 10), Some(row)),
-                // Ties across file 0 and file 1 at event_time = 100.
                 (0, 10..=15) => (Some(100), Some(row * 2)),
                 (1, 10..=15) => (Some(100), Some(row * 2 + 1)),
-                // NULL event_time rows across files 0 and 2.
                 (0 | 2, 20..=21) => (None, Some(global_id)),
-                // High DESC winners across files 2 and 3.
                 (2, 240..=244) => (Some(900_000 + row * 2), Some(global_id)),
                 (3, 240..=244) => (Some(900_000 + row * 2 + 1), Some(global_id)),
                 _ => (Some(10_000 + file_idx * 1000 + row), Some(row % 17)),
@@ -2017,7 +1703,7 @@ async fn topk_phase2_coalesces_winner_reads_and_reuses_open_files() {
         }
 
         let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
+            Arc::clone(schema),
             vec![
                 Arc::new(Int64Array::from(event_times)),
                 Arc::new(Int64Array::from(tie_keys)),
@@ -2026,163 +1712,140 @@ async fn topk_phase2_coalesces_winner_reads_and_reuses_open_files() {
             ],
         )
         .expect("batch");
-        let arr = session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &batch.schema())
-            .expect("arrow to vortex");
-        let path = object_store::path::Path::from(format!("topk_j4/part-{file_idx}.vortex"));
-        let mut writer = vortex::io::object_store::ObjectStoreWrite::new(Arc::clone(&store), &path)
-            .await
-            .expect("open writer");
-        session
-            .write_options()
-            .write(&mut writer, arr.to_array_stream())
-            .await
-            .expect("write vortex");
-        vortex::io::VortexWrite::shutdown(&mut writer)
-            .await
-            .expect("shutdown");
+        let path = format!("topk_j4/part-{file_idx}.vortex");
+        write_zoned_vortex_batch(session, store, &path, &batch, None).await;
     }
+}
 
-    let make_ctx = |pool: Arc<dyn MemoryPool>, target_partitions: usize| {
-        let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-            .with_memory_pool(pool)
-            .build_arc()
-            .expect("runtime");
-        runtime.register_object_store(
-            &url::Url::parse("memory://topk-j4/").expect("url"),
-            Arc::clone(&store),
-        );
-        let ctx = datafusion::prelude::SessionContext::new_with_config_rt(
-            datafusion::prelude::SessionConfig::new().with_target_partitions(target_partitions),
-            runtime,
-        );
-        let format = Arc::new(vortex_datafusion::VortexFormat::new(session.clone()));
-        let opts = datafusion::datasource::listing::ListingOptions::new(format)
-            .with_file_extension(".vortex");
-        let table_url =
-            datafusion::datasource::listing::ListingTableUrl::parse("memory://topk-j4/topk_j4/")
-                .expect("url");
-        let table = Arc::new(
-            datafusion::datasource::listing::ListingTable::try_new(
-                datafusion::datasource::listing::ListingTableConfig::new(table_url)
-                    .with_listing_options(opts)
-                    .with_schema(Arc::clone(&schema)),
-            )
-            .expect("table"),
-        );
-        ctx.register_table("t", table).expect("register");
-        ctx
-    };
+/// Verifies one Phase-2 coalescing SQL case: zero Phase-1 payload columns,
+/// exact SQL parity vs DataFusion, bounded Phase-2 gather and selection counts,
+/// zero redundant `files_opened`, minimal `scans_built`, and `pool.reserved() == 0`.
+///
+/// # Panics
+///
+/// Panics if parity, projection, metric bounds, or pool settlement fail.
+async fn assert_phase2_coalesce_sql_case(
+    session: &vortex::session::VortexSession,
+    store: &Arc<dyn object_store::ObjectStore>,
+    schema: &SchemaRef,
+    label: &str,
+    sql: &str,
+    expected_limit: usize,
+) {
+    let num_files = 4_usize;
+    let pool: Arc<dyn MemoryPool> = Arc::new(
+        datafusion::execution::memory_pool::GreedyMemoryPool::new(16 * 1024 * 1024),
+    );
+    let ctx = register_zoned_vortex_table_ctx(
+        session.clone(),
+        Arc::clone(store),
+        Arc::clone(schema),
+        "memory://topk-j4/",
+        "memory://topk-j4/topk_j4/",
+        Some(Arc::clone(&pool)),
+    );
+    let (base_cat, fused_cat, fused) = collect_zoned_baseline_and_fused_topk(&ctx, sql).await;
+    let topk = find_top_k_exec(&fused).expect("expected VortexTopKScanExec");
+
+    assert_eq!(
+        topk.spec.narrow_types.len(),
+        2,
+        "{label}: Phase 1 must project zero payload columns"
+    );
+    assert!(
+        !topk.skips_phase2(),
+        "{label}: wide payload query must use Phase 2 late gather"
+    );
+    assert_eq!(fused_cat, base_cat, "{label}: Top-K SQL parity mismatch");
+
+    let gathered = metric_count(topk, TOPK_PAYLOAD_ROWS_GATHERED_METRIC)
+        .expect("payload rows gathered metric");
+    assert!(
+        gathered > 0 && gathered <= expected_limit,
+        "{label}: Phase 2 must gather <= limit ({expected_limit}) rows, got {gathered}"
+    );
+    assert_eq!(
+        metric_count(topk, TOPK_PHASE2_SELECTED_ROWS_METRIC),
+        Some(gathered),
+        "{label}: Phase 2 selection count must match gathered rows"
+    );
+    let files_opened = metric_count(topk, FILES_OPENED_METRIC).expect("files_opened");
+    assert!(
+        files_opened > 0 && files_opened <= num_files,
+        "{label}: files_opened ({files_opened}) must not double-open winning files (num_files={num_files})"
+    );
+    let scans_built = metric_count(topk, SCANS_BUILT_METRIC).expect("scans_built");
+    assert!(
+        scans_built <= num_files * 2,
+        "{label}: scans_built ({scans_built}) must be minimal"
+    );
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "{label}: MemoryPool must settle to 0 after execution"
+    );
+}
+
+/// Verifies that Phase 2 coalesces winner reads per winning file, reuses
+/// Phase-1 opened `VortexFile` handles and `ScanCache` with zero redundant
+/// file opens (`files_opened` never double-opens winning files and
+/// `scans_built` is minimal), projects zero payload columns in Phase 1,
+/// preserves exact tie/NULL/OFFSET SQL parity vs DataFusion (including the
+/// single-batch identity-order fast path), refuses tight-pool OOM cleanly,
+/// and settles `pool.reserved() == 0`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn topk_phase2_coalesces_winner_reads_and_reuses_open_files() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("event_time", DataType::Int64, true),
+        Field::new("tie_key", DataType::Int64, true),
+        Field::new("payload_text", DataType::Utf8, false),
+        Field::new("payload_id", DataType::Int64, false),
+    ]));
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    write_phase2_coalesce_fixture(&session, &store, &schema).await;
 
     let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
-
-    // 1. SQL parity across multi-file ties, NULLS FIRST/LAST, OFFSET, and
-    //    single-file identity-order winners + metric assertions.
-    for (label, sql, expected_limit, expected_sort_cols) in [
+    for (label, sql, expected_limit) in [
         (
             "multi_file_ties_and_offset",
             "SELECT event_time, tie_key, payload_text, payload_id FROM t ORDER BY event_time ASC NULLS LAST, tie_key ASC LIMIT 8 OFFSET 3",
             8_usize,
-            2_usize,
         ),
         (
             "single_file_identity_fast_path",
             "SELECT event_time, tie_key, payload_text, payload_id FROM t ORDER BY event_time ASC NULLS LAST, tie_key ASC LIMIT 4",
             4_usize,
-            2_usize,
         ),
         (
             "nulls_first_ties",
             "SELECT event_time, tie_key, payload_text, payload_id FROM t ORDER BY event_time ASC NULLS FIRST, tie_key ASC LIMIT 6",
             6_usize,
-            2_usize,
         ),
         (
             "desc_nulls_last_offset",
             "SELECT event_time, tie_key, payload_text, payload_id FROM t ORDER BY event_time DESC NULLS LAST, tie_key DESC LIMIT 5 OFFSET 2",
             5_usize,
-            2_usize,
         ),
     ] {
-        let pool: Arc<dyn MemoryPool> = Arc::new(
-            datafusion::execution::memory_pool::GreedyMemoryPool::new(16 * 1024 * 1024),
-        );
-        let ctx = make_ctx(Arc::clone(&pool), 2);
-        let baseline = ctx
-            .sql(sql)
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let plan_for_fuse = ctx
-            .sql(sql)
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let fused = super::super::planner::fuse_vortex_plans(plan_for_fuse);
-        let topk = find_top_k_exec(&fused).expect("expected VortexTopKScanExec");
-
-        // Phase 1 must project ONLY sort columns (zero payload columns).
-        assert_eq!(
-            topk.spec.narrow_types.len(),
-            expected_sort_cols,
-            "{label}: Phase 1 must project zero payload columns"
-        );
-        assert!(
-            !topk.skips_phase2(),
-            "{label}: wide payload query must use Phase 2 late gather"
-        );
-
-        let out_schema = fused.schema();
-        let base_batches = collect(baseline, ctx.task_ctx()).await.expect("baseline");
-        let fused_batches = collect(Arc::clone(&fused), ctx.task_ctx())
-            .await
-            .expect("fused");
-        let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
-        let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
-        assert_eq!(fused_cat, base_cat, "{label}: Top-K SQL parity mismatch");
-
-        let gathered = metric_count(topk, TOPK_PAYLOAD_ROWS_GATHERED_METRIC)
-            .expect("payload rows gathered metric");
-        assert!(
-            gathered > 0 && gathered <= expected_limit,
-            "{label}: Phase 2 must gather <= limit ({expected_limit}) rows, got {gathered}"
-        );
-        assert_eq!(
-            metric_count(topk, TOPK_PHASE2_SELECTED_ROWS_METRIC),
-            Some(gathered),
-            "{label}: Phase 2 selection count must match gathered rows"
-        );
-
-        let files_opened = metric_count(topk, FILES_OPENED_METRIC).expect("files_opened");
-        assert!(
-            files_opened > 0 && files_opened <= num_files,
-            "{label}: files_opened ({files_opened}) must not double-open winning files (num_files={num_files})"
-        );
-        let scans_built = metric_count(topk, SCANS_BUILT_METRIC).expect("scans_built");
-        assert!(
-            scans_built <= num_files * 2,
-            "{label}: scans_built ({scans_built}) must be minimal (<= 1 Phase-1 scan + 1 coalesced Phase-2 gather per file)"
-        );
-        assert_eq!(
-            pool.reserved(),
-            0,
-            "{label}: MemoryPool must settle to 0 after execution"
-        );
+        assert_phase2_coalesce_sql_case(&session, &store, &schema, label, sql, expected_limit)
+            .await;
     }
 
-    // 2. Tight-pool OOM refusal in Phase 2 settles cleanly to 0 with zero
-    //    materialized payload rows.
     let tight_pool = Arc::new(crate::oracle::fused::test_support::PeakTrackingPool::new(
         Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(
             16 * 1024,
         )),
     ));
-    let tight_ctx = make_ctx(Arc::clone(&tight_pool) as Arc<dyn MemoryPool>, 2);
+    let tight_ctx = register_zoned_vortex_table_ctx(
+        session,
+        store,
+        schema,
+        "memory://topk-j4/",
+        "memory://topk-j4/topk_j4/",
+        Some(Arc::clone(&tight_pool) as Arc<dyn MemoryPool>),
+    );
     let tight_plan = tight_ctx
         .sql("SELECT event_time, tie_key, payload_text, payload_id FROM t ORDER BY event_time ASC NULLS LAST, tie_key ASC LIMIT 8 OFFSET 3")
         .await
@@ -2206,3 +1869,5 @@ async fn topk_phase2_coalesces_winner_reads_and_reuses_open_files() {
         "MemoryPool must settle to 0 after tight-pool OOM refusal"
     );
 }
+
+include!("zoned/ordered_walk.rs");

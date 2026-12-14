@@ -453,6 +453,7 @@ impl ExecutionPlan for FusedDictGroupExec {
             segments_scanned: MetricBuilder::new(&self.metrics)
                 .counter(SEGMENTS_SCANNED_METRIC, partition),
             bytes_read: MetricBuilder::new(&self.metrics).counter(BYTES_READ_METRIC, partition),
+            input_rows: MetricBuilder::new(&self.metrics).counter("input_rows", partition),
         };
 
         let fut = async move {
@@ -501,6 +502,8 @@ struct DictGroupSubstrateMetrics {
     segments_scanned: datafusion::physical_plan::metrics::Count,
     /// Scheduled storage bytes scanned across workers.
     bytes_read: datafusion::physical_plan::metrics::Count,
+    /// Input rows scanned across workers.
+    input_rows: datafusion::physical_plan::metrics::Count,
 }
 
 /// Worker-local scan counters updated once per physical file open by
@@ -825,19 +828,67 @@ struct SharedFileScanPool {
 }
 
 impl SharedFileScanPool {
-    /// Builds a per-pass [`SharedFileScanPool`] from `file_scan_config` and
-    /// pre-admits its slot storage against `reservation`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` rejects
-    /// the pool's slot metadata footprint.
-    fn try_new_reserved(
-        file_scan_config: &FileScanConfig,
-        reservation: &mut FusedReservation,
-    ) -> DataFusionResult<Self> {
-        // Zero-allocation pre-counting pass to pre-admit entries, coalescing
-        // workspace, and cloned path/partition payload bytes BEFORE allocating.
+    /// Creates an empty [`SharedFileScanPool`] with zero allocations for
+    /// single-worker whole-file scans that have no ranges to coalesce.
+    #[must_use]
+    fn empty() -> Self {
+        Self {
+            slots_by_location: HashMap::new(),
+        }
+    }
+
+    /// Returns `true` when `file_scan_config` contains any byte-range splits
+    /// or duplicate file paths that benefit from shared-slot coalescing.
+    #[must_use]
+    fn needs_pooling(file_scan_config: &FileScanConfig) -> bool {
+        let mut total_files = 0_usize;
+        for fg in &file_scan_config.file_groups {
+            for file in fg.files() {
+                if file.extensions.get::<VortexAccessPlan>().is_some() {
+                    continue;
+                }
+                if file.range.is_some() {
+                    return true;
+                }
+                total_files = total_files.saturating_add(1);
+            }
+        }
+        if total_files <= 1 {
+            return false;
+        }
+        // Check for duplicate locations across whole-file entries without
+        // allocating when the file count is small.
+        if total_files <= 16 {
+            let mut idx_a = 0_usize;
+            for fg_a in &file_scan_config.file_groups {
+                for file_a in fg_a.files() {
+                    if file_a.extensions.get::<VortexAccessPlan>().is_some() {
+                        continue;
+                    }
+                    let loc_a = file_a.object_meta.location.as_ref();
+                    let mut idx_b = 0_usize;
+                    for fg_b in &file_scan_config.file_groups {
+                        for file_b in fg_b.files() {
+                            if file_b.extensions.get::<VortexAccessPlan>().is_some() {
+                                continue;
+                            }
+                            if idx_b > idx_a && file_b.object_meta.location.as_ref() == loc_a {
+                                return true;
+                            }
+                            idx_b = idx_b.saturating_add(1);
+                        }
+                    }
+                    idx_a = idx_a.saturating_add(1);
+                }
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Counts eligible (non-`VortexAccessPlan`) files and estimates their
+    /// cloned location + partition payload bytes with zero heap allocations.
+    fn count_eligible_payload(file_scan_config: &FileScanConfig) -> (usize, usize) {
         let mut eligible_count = 0_usize;
         let mut owned_payload_bytes = 0_usize;
         for fg in &file_scan_config.file_groups {
@@ -856,6 +907,90 @@ impl SharedFileScanPool {
                 }
             }
         }
+        (eligible_count, owned_payload_bytes)
+    }
+
+    /// Collects and coalesces contiguous or overlapping byte ranges across all
+    /// unconsumed `entries` matching `file`'s location, size, and partition
+    /// values.
+    fn collect_coalesced_ranges(
+        entries: &[(usize, &PartitionedFile)],
+        indices: Option<&[usize]>,
+        idx: usize,
+        file: &PartitionedFile,
+        consumed: &mut [bool],
+    ) -> Vec<(i64, i64)> {
+        let file_size = file.object_meta.size;
+        let size_i64 = i64::try_from(file_size).unwrap_or(i64::MAX);
+        let mut ranges: Vec<(i64, i64)> = Vec::new();
+        let mut has_whole = false;
+        if let Some(indices) = indices {
+            for &entry_idx in indices {
+                if consumed[entry_idx] {
+                    continue;
+                }
+                let candidate = entries[entry_idx].1;
+                if candidate.object_meta.size == file_size
+                    && candidate.partition_values == file.partition_values
+                {
+                    consumed[entry_idx] = true;
+                    match &candidate.range {
+                        Some(r) => {
+                            let s = r.start.max(0);
+                            let e = r.end.min(size_i64);
+                            if e > s {
+                                ranges.push((s, e));
+                            }
+                        }
+                        None => has_whole = true,
+                    }
+                }
+            }
+        } else {
+            consumed[idx] = true;
+            match &file.range {
+                Some(r) => {
+                    let s = r.start.max(0);
+                    let e = r.end.min(size_i64);
+                    if e > s {
+                        ranges.push((s, e));
+                    }
+                }
+                None => has_whole = true,
+            }
+        }
+
+        if has_whole {
+            return vec![(0, size_i64)];
+        }
+        ranges.sort_unstable();
+        let mut acc: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
+        for (s, e) in ranges {
+            if let Some(last) = acc.last_mut()
+                && s <= last.1
+            {
+                last.1 = last.1.max(e);
+            } else {
+                acc.push((s, e));
+            }
+        }
+        acc
+    }
+
+    /// Builds a per-pass [`SharedFileScanPool`] from `file_scan_config` and
+    /// pre-admits its slot storage against `reservation`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` rejects
+    /// the pool's slot metadata footprint.
+    fn try_new_reserved(
+        file_scan_config: &FileScanConfig,
+        reservation: &mut FusedReservation,
+    ) -> DataFusionResult<Self> {
+        // Zero-allocation pre-counting pass to pre-admit entries, coalescing
+        // workspace, and cloned path/partition payload bytes BEFORE allocating.
+        let (eligible_count, owned_payload_bytes) = Self::count_eligible_payload(file_scan_config);
         let base_reserved = reservation.reserved();
         let workspace_bytes = eligible_count
             .saturating_mul(size_of::<(usize, &PartitionedFile)>())
@@ -906,61 +1041,13 @@ impl SharedFileScanPool {
             let loc = file.object_meta.location.as_ref();
             let file_size = file.object_meta.size;
             let size_i64 = i64::try_from(file_size).unwrap_or(i64::MAX);
-
-            let mut ranges: Vec<(i64, i64)> = Vec::new();
-            let mut has_whole = false;
-            if let Some(indices) = by_location.get(loc) {
-                for &entry_idx in indices {
-                    if consumed[entry_idx] {
-                        continue;
-                    }
-                    let candidate = entries[entry_idx].1;
-                    if candidate.object_meta.size == file_size
-                        && candidate.partition_values == file.partition_values
-                    {
-                        consumed[entry_idx] = true;
-                        match &candidate.range {
-                            Some(r) => {
-                                let s = r.start.max(0);
-                                let e = r.end.min(size_i64);
-                                if e > s {
-                                    ranges.push((s, e));
-                                }
-                            }
-                            None => has_whole = true,
-                        }
-                    }
-                }
-            } else {
-                consumed[idx] = true;
-                match &file.range {
-                    Some(r) => {
-                        let s = r.start.max(0);
-                        let e = r.end.min(size_i64);
-                        if e > s {
-                            ranges.push((s, e));
-                        }
-                    }
-                    None => has_whole = true,
-                }
-            }
-
-            let merged: Vec<(i64, i64)> = if has_whole {
-                vec![(0, size_i64)]
-            } else {
-                ranges.sort_unstable();
-                let mut acc: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
-                for (s, e) in ranges {
-                    if let Some(last) = acc.last_mut()
-                        && s <= last.1
-                    {
-                        last.1 = last.1.max(e);
-                    } else {
-                        acc.push((s, e));
-                    }
-                }
-                acc
-            };
+            let merged = Self::collect_coalesced_ranges(
+                &entries,
+                by_location.get(loc).map(Vec::as_slice),
+                idx,
+                file,
+                &mut consumed,
+            );
 
             let loc_slots = slots_by_location.entry(loc.to_owned()).or_default();
             loc_slots.try_reserve_exact(merged.len()).map_err(|err| {
@@ -1115,6 +1202,200 @@ struct MorselWorkerShared {
     active_workers: Option<Arc<AtomicUsize>>,
 }
 
+/// Waits on a test-only synchronization `barrier` while honoring optional
+/// cooperative `cancel`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` fires before the barrier
+/// releases.
+#[cfg(test)]
+async fn wait_worker_barrier(
+    barrier: &tokio::sync::Barrier,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<()> {
+    if let Some(token) = cancel {
+        tokio::select! {
+            biased;
+            () = token.cancelled() => {
+                Err(DataFusionError::Execution("query cancelled".to_owned()))
+            }
+            _ = barrier.wait() => Ok(()),
+        }
+    } else {
+        let _ = barrier.wait().await;
+        Ok(())
+    }
+}
+
+/// Opens a direct (unshared) Vortex scan stream for `morsel`, recording open
+/// counters and honoring optional cooperative `cancel`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation or propagates any
+/// Vortex open error.
+async fn open_unshared_morsel_stream(
+    morsel: Morsel,
+    vortex_source: &VortexSource,
+    object_store: &Arc<dyn ObjectStore>,
+    file_scan_config: &FileScanConfig,
+    cancel: Option<&CancellationToken>,
+    scan_counts: &mut WorkerScanCounts,
+) -> DataFusionResult<BoxedScanBatchStream> {
+    scan_counts.files_opened = scan_counts.files_opened.saturating_add(1);
+    scan_counts.scans_built = scan_counts.scans_built.saturating_add(1);
+    scan_counts.bytes_read = scan_counts
+        .bytes_read
+        .saturating_add(file_scanned_bytes(&morsel.file));
+    let open_fut = vortex_source.open_scan_batches(
+        Arc::clone(object_store),
+        file_scan_config,
+        morsel.group_idx,
+        morsel.file,
+    )?;
+    match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            () = token.cancelled() => {
+                Err(DataFusionError::Execution("query cancelled".to_owned()))
+            }
+            res = open_fut => res,
+        },
+        None => open_fut.await,
+    }
+}
+
+/// Polls the next [`VortexScanBatch`] from an unshared `batch_stream` while
+/// honoring optional cooperative `cancel`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation or propagates any
+/// stream error.
+async fn next_unshared_scan_batch(
+    batch_stream: &mut BoxedScanBatchStream,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<Option<VortexScanBatch>> {
+    let next_item = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            () = token.cancelled() => {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            item = batch_stream.next() => item,
+        },
+        None => batch_stream.next().await,
+    };
+    next_item.transpose()
+}
+
+/// Per-worker mutable state owned by [`run_morsel_worker`].
+struct DictMorselWorkerState<'a> {
+    /// Shared immutable worker configuration and metrics handles.
+    shared: &'a MorselWorkerShared,
+    /// Worker-local dictionary group accumulator.
+    acc: DictGroupAccumulator,
+    /// Worker-local governed memory reservation.
+    reservation: FusedReservation,
+    /// Reusable dictionary-code decode tile scratch.
+    scratch: CodeTileScratch,
+    /// Retained dictionary count buffer across consecutive spans and morsels.
+    dict_state: RetainedDictState,
+    /// Reusable Vortex execution context for this worker.
+    ctx: vortex::array::ExecutionCtx,
+    /// Per-worker file/scan/byte open counters.
+    scan_counts: WorkerScanCounts,
+    /// Number of scan batches consumed by this worker.
+    segments_scanned: usize,
+    /// Number of input rows consumed by this worker.
+    input_rows: usize,
+}
+
+impl DictMorselWorkerState<'_> {
+    /// Consumes one scan `batch` into `self.acc` and records per-batch segment
+    /// and row metrics.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any decode, expression, cancellation, or memory-pool error.
+    fn consume_batch(&mut self, batch: VortexScanBatch) -> DataFusionResult<()> {
+        let batch_rows = match &batch {
+            VortexScanBatch::Vortex(arr) => arr.len(),
+            VortexScanBatch::Arrow(rb) => rb.num_rows(),
+        };
+        self.segments_scanned = self.segments_scanned.saturating_add(1);
+        self.input_rows = self.input_rows.saturating_add(batch_rows);
+        let mut scan_ctx = DictScanBatchCtx {
+            source_scan_col: self.shared.spec.source_scan_col,
+            source_field: &self.shared.spec.source_field,
+            key_expr: self.shared.spec.key_expr.as_ref(),
+            acc: &mut self.acc,
+            scratch: &mut self.scratch,
+            dict_state: &mut self.dict_state,
+            ctx: &mut self.ctx,
+            cancel: self.shared.cancel.as_ref(),
+            work_diag: self.shared.work_diag.as_ref(),
+            reservation: &mut self.reservation,
+        };
+        consume_dict_scan_batch(batch, &mut scan_ctx)
+    }
+
+    /// Scans one `morsel` through either the shared file-scan pool or a direct
+    /// per-morsel Vortex stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cancellation or propagates any
+    /// Vortex open/decode/memory-pool error.
+    async fn process_morsel(&mut self, worker_idx: usize, morsel: Morsel) -> DataFusionResult<()> {
+        if let Some(stream_mutex) = self
+            .shared
+            .scan_pool
+            .get_or_open(
+                &morsel,
+                &self.shared.spec.vortex_source,
+                &self.shared.object_store,
+                &self.shared.spec.file_scan_config,
+                self.shared.cancel.as_ref(),
+                &mut self.scan_counts,
+            )
+            .await?
+        {
+            while let Some(batch) =
+                next_shared_scan_batch(stream_mutex, self.shared.cancel.as_ref()).await?
+            {
+                self.consume_batch(batch)?;
+            }
+            return Ok(());
+        }
+
+        let morsel_units = morsel.units;
+        let mut batch_stream = open_unshared_morsel_stream(
+            morsel,
+            &self.shared.spec.vortex_source,
+            &self.shared.object_store,
+            &self.shared.spec.file_scan_config,
+            self.shared.cancel.as_ref(),
+            &mut self.scan_counts,
+        )
+        .await?;
+        let mut morsel_batches = 0usize;
+        while let Some(batch) =
+            next_unshared_scan_batch(&mut batch_stream, self.shared.cancel.as_ref()).await?
+        {
+            morsel_batches = morsel_batches.saturating_add(1);
+            self.consume_batch(batch)?;
+        }
+        if morsel_batches == 0 {
+            self.shared
+                .scheduler
+                .record_skipped_for_worker(worker_idx, morsel_units);
+        }
+        Ok(())
+    }
+}
+
 /// Runs one pinned work-stealing morsel worker starting with its pre-claimed
 /// `seed_morsel`, draining contiguous morsels from `shared.scheduler` into a
 /// worker-local [`DictGroupAccumulator`] with [`RetainedDictState`] retained
@@ -1131,6 +1412,8 @@ async fn run_morsel_worker(
     seed_morsel: Morsel,
     shared: Arc<MorselWorkerShared>,
 ) -> DataFusionResult<(DictGroupAccumulator, FusedReservation)> {
+    #[cfg(test)]
+    let _worker_guard = shared.scheduler.enter_worker();
     let mut acc = DictGroupAccumulator::new(&shared.spec.aggs);
     acc.set_derived_key_cache(shared.derived_key_cache.clone());
     let mut reservation =
@@ -1138,30 +1421,25 @@ async fn run_morsel_worker(
     let required_scratch =
         size_of::<PrimitiveTileScratch<u32>>().max(MIN_SCRATCH_RESERVATION_BYTES);
     reservation.sync_exact(required_scratch.saturating_add(acc.allocated_bytes()))?;
-    let mut scratch = CodeTileScratch::new_u32();
-    let mut dict_state = RetainedDictState::new();
 
     #[cfg(test)]
     if let Some(barrier) = &shared.worker_barrier {
-        match &shared.cancel {
-            Some(token) => tokio::select! {
-                biased;
-                () = token.cancelled() => {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                _ = barrier.wait() => {}
-            },
-            None => {
-                let _ = barrier.wait().await;
-            }
-        }
+        wait_worker_barrier(barrier, shared.cancel.as_ref()).await?;
     }
 
     let vx_session = shared.spec.vortex_source.vortex_session().clone();
-    let mut ctx = vx_session.create_execution_ctx();
+    let mut worker = DictMorselWorkerState {
+        shared: &shared,
+        acc,
+        reservation,
+        scratch: CodeTileScratch::default(),
+        dict_state: RetainedDictState::new(),
+        ctx: vx_session.create_execution_ctx(),
+        scan_counts: WorkerScanCounts::default(),
+        segments_scanned: 0,
+        input_rows: 0,
+    };
 
-    let mut scan_counts = WorkerScanCounts::default();
-    let mut w_segments_scanned = 0usize;
     let mut next_morsel: Option<Morsel> = Some(seed_morsel);
     while let Some(morsel) = next_morsel {
         if shared
@@ -1171,105 +1449,11 @@ async fn run_morsel_worker(
         {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
-
-        if let Some(stream_mutex) = shared
-            .scan_pool
-            .get_or_open(
-                &morsel,
-                &shared.spec.vortex_source,
-                &shared.object_store,
-                &shared.spec.file_scan_config,
-                shared.cancel.as_ref(),
-                &mut scan_counts,
-            )
-            .await?
-        {
-            while let Some(batch) =
-                next_shared_scan_batch(stream_mutex, shared.cancel.as_ref()).await?
-            {
-                w_segments_scanned = w_segments_scanned.saturating_add(1);
-                let mut scan_ctx = DictScanBatchCtx {
-                    source_scan_col: shared.spec.source_scan_col,
-                    source_field: &shared.spec.source_field,
-                    key_expr: shared.spec.key_expr.as_ref(),
-                    acc: &mut acc,
-                    scratch: &mut scratch,
-                    dict_state: &mut dict_state,
-                    ctx: &mut ctx,
-                    cancel: shared.cancel.as_ref(),
-                    work_diag: shared.work_diag.as_ref(),
-                    reservation: &mut reservation,
-                };
-                consume_dict_scan_batch(batch, &mut scan_ctx)?;
-            }
-        } else {
-            let morsel_units = morsel.units;
-            scan_counts.files_opened = scan_counts.files_opened.saturating_add(1);
-            scan_counts.scans_built = scan_counts.scans_built.saturating_add(1);
-            scan_counts.bytes_read = scan_counts
-                .bytes_read
-                .saturating_add(file_scanned_bytes(&morsel.file));
-            let open_fut = shared.spec.vortex_source.open_scan_batches(
-                Arc::clone(&shared.object_store),
-                &shared.spec.file_scan_config,
-                morsel.group_idx,
-                morsel.file,
-            )?;
-
-            let mut batch_stream = match &shared.cancel {
-                Some(token) => tokio::select! {
-                    biased;
-                    () = token.cancelled() => {
-                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                    }
-                    res = open_fut => res?,
-                },
-                None => open_fut.await?,
-            };
-
-            let mut morsel_batches = 0usize;
-            loop {
-                let next_item = match &shared.cancel {
-                    Some(token) => tokio::select! {
-                        biased;
-                        () = token.cancelled() => {
-                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                        }
-                        item = batch_stream.next() => item,
-                    },
-                    None => batch_stream.next().await,
-                };
-                let Some(item) = next_item else {
-                    break;
-                };
-                let batch = item?;
-                morsel_batches = morsel_batches.saturating_add(1);
-                w_segments_scanned = w_segments_scanned.saturating_add(1);
-                let mut scan_ctx = DictScanBatchCtx {
-                    source_scan_col: shared.spec.source_scan_col,
-                    source_field: &shared.spec.source_field,
-                    key_expr: shared.spec.key_expr.as_ref(),
-                    acc: &mut acc,
-                    scratch: &mut scratch,
-                    dict_state: &mut dict_state,
-                    ctx: &mut ctx,
-                    cancel: shared.cancel.as_ref(),
-                    work_diag: shared.work_diag.as_ref(),
-                    reservation: &mut reservation,
-                };
-                consume_dict_scan_batch(batch, &mut scan_ctx)?;
-            }
-            if morsel_batches == 0 {
-                shared
-                    .scheduler
-                    .record_skipped_for_worker(worker_idx, morsel_units);
-            }
-        }
-
+        worker.process_morsel(worker_idx, morsel).await?;
         next_morsel = shared.scheduler.next_for_worker(worker_idx);
     }
 
-    if w_segments_scanned > 0 {
+    if worker.segments_scanned > 0 {
         #[cfg(test)]
         if let Some(active) = &shared.active_workers {
             active.fetch_add(1, Ordering::Relaxed);
@@ -1278,31 +1462,46 @@ async fn run_morsel_worker(
 
     // Flush the final retained dictionary counts into this worker's accumulator
     // before releasing scratch and returning.
-    shared.substrate.files_opened.add(scan_counts.files_opened);
-    shared.substrate.scans_built.add(scan_counts.scans_built);
+    shared
+        .substrate
+        .files_opened
+        .add(worker.scan_counts.files_opened);
+    shared
+        .substrate
+        .scans_built
+        .add(worker.scan_counts.scans_built);
     GROUPED_EXEC_SCANS_BUILT.fetch_add(
-        u64::try_from(scan_counts.scans_built).unwrap_or(u64::MAX),
+        u64::try_from(worker.scan_counts.scans_built).unwrap_or(u64::MAX),
         Ordering::Relaxed,
     );
-    shared.substrate.segments_scanned.add(w_segments_scanned);
-    shared.substrate.bytes_read.add(scan_counts.bytes_read);
-    dict_state.flush(
-        &mut acc,
-        &scratch,
+    shared
+        .substrate
+        .segments_scanned
+        .add(worker.segments_scanned);
+    shared
+        .substrate
+        .bytes_read
+        .add(worker.scan_counts.bytes_read);
+    shared.substrate.input_rows.add(worker.input_rows);
+    worker.dict_state.flush(
+        &mut worker.acc,
+        &worker.scratch,
         &DictFlushCtx {
             source_field: &shared.spec.source_field,
             key_expr: shared.spec.key_expr.as_ref(),
             work_diag: shared.work_diag.as_ref(),
             cancel: shared.cancel.as_ref(),
         },
-        &mut reservation,
+        &mut worker.reservation,
     )?;
-    dict_state.unbind();
-    drop(dict_state);
-    drop(scratch);
-    acc.clear_derived_key_cache();
-    reservation.sync_exact(acc.allocated_bytes())?;
-    Ok((acc, reservation))
+    worker.dict_state.unbind();
+    drop(worker.dict_state);
+    drop(worker.scratch);
+    worker.acc.clear_derived_key_cache();
+    worker
+        .reservation
+        .sync_exact(worker.acc.allocated_bytes())?;
+    Ok((worker.acc, worker.reservation))
 }
 
 /// Builds a [`FileScanConfig`] restricted to `partition_filter`'s file group

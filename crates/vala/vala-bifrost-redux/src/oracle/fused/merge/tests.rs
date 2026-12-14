@@ -780,3 +780,229 @@ fn byte_arena_overlap_and_rider_chunk_bounded_capacity() {
         super::RiderChunk::<Int64GroupKey>::estimate_pooled_capacity_bytes(cap, 1)
     );
 }
+
+/// Verifies one admitted owner [`super::MergeTable`] is reused across multiple
+/// partitions without sizing to raw pair counts on skewed partitions, preserves
+/// exact `Single` and `Partial` outputs, and settles all grant/pool charges on
+/// drop.
+#[test]
+fn reusable_owner_merge_table_spans_partitions_and_settles_reservations() {
+    let arena = ByteArena::new();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let plan = super::PartitionPlan::with_bits(4);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    for mode in [AggregateOutputMode::Single, AggregateOutputMode::Partial] {
+        let grant = Arc::new(
+            super::MergePhaseGrant::acquire(&pool, "reuse_owner_table", 1, 0, Some(8 << 20))
+                .expect("grant"),
+        );
+        let ctx = PartitionMergeContext {
+            rider_kinds: &[super::RiderKind::CountStar],
+            num_distincts: 1,
+            mode,
+            arena: &arena,
+            hasher: &hasher,
+            memory_pool: &pool,
+            ingest_res: None,
+            max_dedup_threads: 1,
+            cancel: None,
+            top_k: None,
+            partition_plan: plan,
+            owner_share: grant.owner_share(),
+            phase_grant: Some(&grant),
+        };
+        let mut scratch =
+            super::GroupFoldScratch::from_sizes([0, 8_192, 0, 0], ctx.owner_share.bytes() / 2);
+        let mut retained = Vec::new();
+        for p in 0_i64..4 {
+            // Skewed partition: 2 groups, 6,000 distinct pairs (exceeds 4,096 init floor).
+            let mut riders = super::RiderChunk::new(1);
+            let mut pairs = Vec::with_capacity(6_000);
+            for g in 0_i64..2 {
+                let gk = Int64GroupKey(Some(p * 10 + g));
+                riders.keys.push(gk);
+                riders.riders.push(super::RiderState::Count(3_000));
+                let gh = gk.hash_key(&arena, &hasher);
+                for v in 0_i64..3_000 {
+                    let ph = crate::oracle::fused::distinct::combine_pair_hash(
+                        gh,
+                        super::mix_u64(v.cast_unsigned()),
+                    );
+                    pairs.push(crate::oracle::fused::distinct::DistinctPair::new(gk, v, ph));
+                }
+            }
+            let merged = super::merge_partition(
+                &mut scratch,
+                vec![riders],
+                vec![(0, DistinctPartitionChunks::I64(vec![pairs]))],
+                &ctx,
+            )
+            .expect("merge partition");
+            assert_eq!(merged.groups.len(), 2);
+            // Opening table must stay at the 4,096-group floor rather than sizing
+            // to the 6,000 raw pair count.
+            assert!(
+                merged.split_diagnostics().max_leaf_table_cap <= 4_096,
+                "expected reusable direct table <= 4096 slots, got {}",
+                merged.split_diagnostics().max_leaf_table_cap
+            );
+            for g in &merged.groups {
+                if mode.is_partial() {
+                    assert_eq!(g.distinct_values[0].len(), 3_000);
+                } else {
+                    assert_eq!(g.distinct_counts, [3_000]);
+                }
+                assert!(matches!(g.riders[0], super::RiderState::Count(3_000)));
+            }
+            assert!(
+                grant.charged_bytes() > 0,
+                "cached owner table must stay charged"
+            );
+            retained.push(merged);
+        }
+        assert_eq!(
+            scratch.owner_table_control_clears(),
+            Some(4),
+            "reusable direct table must clear retained control storage once per partition"
+        );
+        drop(scratch);
+        assert_eq!(
+            grant.charged_bytes(),
+            0,
+            "dropping scratch must settle grant"
+        );
+        drop(retained);
+        drop(grant);
+        assert_eq!(pool.reserved(), 0, "dropping all outputs must settle pool");
+    }
+}
+
+/// Builds a single-distinct [`PartitionMergeContext`] for lazy merge-table
+/// growth tests.
+fn lazy_merge_test_ctx<'a>(
+    arena: &'a ByteArena,
+    hasher: &'a LocalByteHasher,
+    plan: super::PartitionPlan,
+    pool: &'a Arc<dyn MemoryPool>,
+) -> PartitionMergeContext<'a> {
+    PartitionMergeContext {
+        rider_kinds: &[],
+        num_distincts: 1,
+        mode: AggregateOutputMode::Single,
+        arena,
+        hasher,
+        memory_pool: pool,
+        ingest_res: None,
+        max_dedup_threads: 1,
+        cancel: None,
+        top_k: None,
+        partition_plan: plan,
+        owner_share: crate::oracle::memory::OwnerRegionShare::with_budget(64 << 20, 1),
+        phase_grant: None,
+    }
+}
+
+/// Seeds a single-distinct [`super::MergeTable`] at full initial capacity
+/// against `pool` and returns `(table, tracked)`.
+fn seed_full_lazy_merge_table(
+    init_cap: usize,
+    arena: &ByteArena,
+    hasher: &LocalByteHasher,
+    plan: super::PartitionPlan,
+    pool: &Arc<dyn MemoryPool>,
+) -> (super::MergeTable<Int64GroupKey>, TrackedReservation) {
+    let mut table = super::MergeTable::<Int64GroupKey>::with_capacity(init_cap, &[], 1, false);
+    let mut tracked = TrackedReservation::new("merge_table_peak", pool);
+    tracked
+        .sync_exact(table.allocated_bytes())
+        .expect("seed reserve");
+    let ctx = lazy_merge_test_ctx(arena, hasher, plan, pool);
+    for i in 0..init_cap {
+        let gk = Int64GroupKey(Some(i64::try_from(i).expect("i64")));
+        let gh = gk.hash_key(arena, hasher);
+        let _ = table
+            .try_probe_or_insert(gk, gh, &ctx, &mut tracked, 0)
+            .expect("seed insert fits initial capacity");
+    }
+    (table, tracked)
+}
+
+/// Verifies [`super::MergeTable::try_probe_or_insert`] pre-admits the full
+/// replacement overlap peak (`old + next` buffer bytes) when growing past the
+/// 4,096-group lazy floor, refusing immediately below the required peak with
+/// zero leak or state mutation, and succeeding at the exact peak before
+/// settling back to retained capacity.
+#[test]
+fn merge_table_growth_enforces_replacement_peak_and_settles() {
+    const INIT_CAP: usize = 4_096;
+    let arena = ByteArena::new();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let plan = super::PartitionPlan::with_bits(4);
+
+    let probe_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let (probe_table, probe_tracked) =
+        seed_full_lazy_merge_table(INIT_CAP, &arena, &hasher, plan, &probe_pool);
+    let alloc_before = probe_table.allocated_bytes();
+    let peak_delta = probe_table.next_insert_peak_growth_bytes();
+    let net_vec_growth = INIT_CAP * size_of::<Int64GroupKey>() + INIT_CAP * size_of::<u64>();
+    let count_overlap = INIT_CAP * size_of::<u64>();
+    assert_eq!(
+        peak_delta,
+        net_vec_growth + count_overlap,
+        "group 4097 peak must include the 32 KiB live count-vector overlap"
+    );
+    let required_peak = alloc_before + peak_delta;
+    drop((probe_table, probe_tracked));
+    assert_eq!(probe_pool.reserved(), 0);
+
+    let overflow_key = Int64GroupKey(Some(i64::try_from(INIT_CAP).expect("i64")));
+    let overflow_hash = overflow_key.hash_key(&arena, &hasher);
+
+    let short_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(required_peak - 1));
+    let (mut short_table, mut short_tracked) =
+        seed_full_lazy_merge_table(INIT_CAP, &arena, &hasher, plan, &short_pool);
+    let short_ctx = lazy_merge_test_ctx(&arena, &hasher, plan, &short_pool);
+    let err = short_table
+        .try_probe_or_insert(
+            overflow_key,
+            overflow_hash,
+            &short_ctx,
+            &mut short_tracked,
+            0,
+        )
+        .expect_err("pool 1 byte below replacement peak must refuse");
+    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+    assert_eq!(short_table.len(), INIT_CAP);
+    assert_eq!(short_table.allocated_bytes(), alloc_before);
+    assert_eq!(short_tracked.reserved_bytes(), alloc_before);
+    drop((short_table, short_tracked));
+    assert_eq!(short_pool.reserved(), 0);
+
+    let exact_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(required_peak));
+    let (mut exact_table, mut exact_tracked) =
+        seed_full_lazy_merge_table(INIT_CAP, &arena, &hasher, plan, &exact_pool);
+    let exact_ctx = lazy_merge_test_ctx(&arena, &hasher, plan, &exact_pool);
+    let (slot, inserted) = exact_table
+        .try_probe_or_insert(
+            overflow_key,
+            overflow_hash,
+            &exact_ctx,
+            &mut exact_tracked,
+            0,
+        )
+        .expect("pool at exact replacement peak must succeed");
+    assert!(inserted);
+    assert_eq!(slot, INIT_CAP);
+    assert_eq!(exact_table.len(), INIT_CAP + 1);
+    assert_eq!(
+        exact_tracked.reserved_bytes(),
+        exact_table.allocated_bytes()
+    );
+    assert_eq!(
+        exact_tracked.reserved_bytes(),
+        alloc_before + net_vec_growth,
+        "post-growth reservation must settle back by the freed 32 KiB overlap"
+    );
+    drop((exact_table, exact_tracked));
+    assert_eq!(exact_pool.reserved(), 0);
+}

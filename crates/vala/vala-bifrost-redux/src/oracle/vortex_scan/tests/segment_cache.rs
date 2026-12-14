@@ -1264,7 +1264,7 @@ fn assert_live_source_lifecycle_counts(s1: ScanLifecycleSnapshot, s2: ScanLifecy
     assert_eq!(s1.validated_file_creations, 1);
     assert_eq!(s1.source_creations, 1);
     assert_eq!(s1.seal_validations, 1);
-    assert_eq!(s1.stream_creations, 4);
+    assert_eq!(s1.stream_creations, 3);
     assert_eq!(s1.range_schedulings, 3);
     assert_eq!(s1.resident_rebinds, 2);
     assert!(s1.bytes_read > 0);
@@ -1272,7 +1272,7 @@ fn assert_live_source_lifecycle_counts(s1: ScanLifecycleSnapshot, s2: ScanLifecy
     assert_eq!(s2.validated_file_creations, 2);
     assert_eq!(s2.seal_validations, 2);
     assert_eq!(s2.source_creations, 2);
-    assert_eq!(s2.stream_creations, 6);
+    assert_eq!(s2.stream_creations, 4);
     assert_eq!(s2.range_schedulings, 4);
 }
 

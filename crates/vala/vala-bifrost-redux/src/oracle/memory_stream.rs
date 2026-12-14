@@ -1165,8 +1165,8 @@ pub(super) fn reuse_empty_vec_in_place<A, B>(mut src: Vec<A>) -> Vec<B> {
         .collect()
 }
 
-/// Number of canonical alignment buckets (`1, 2, 4, 8, 16`).
-pub(super) const ALIGN_BUCKETS: usize = 5;
+/// Number of canonical [`ParkedAlignedBuf`] carrier kinds (`U8` through `U128x4`).
+pub(super) const ALIGNED_CARRIER_KINDS: usize = 11;
 
 /// Alignment-bucketed empty backing allocation enabling safe-Rust cross-type
 /// storage reuse across distinct `TypeId`s that share alignment and compatible
@@ -1197,26 +1197,47 @@ pub(super) enum ParkedAlignedBuf {
 }
 
 impl ParkedAlignedBuf {
-    /// Returns `true` when `(align_of::<T>(), size_of::<T>())` is backed by a
-    /// canonical alignment-bucketed [`ParkedAlignedBuf`] carrier.
+    /// Returns the carrier kind index (`0..ALIGNED_CARRIER_KINDS`) for this
+    /// backing allocation.
     #[inline]
-    pub(super) const fn supports_type<T>() -> bool {
-        matches!(
-            (align_of::<T>(), size_of::<T>()),
-            (1, 1) | (2, 2) | (4, 4) | (8, 8 | 16 | 24 | 32) | (16, 16 | 32 | 48 | 64)
-        )
+    pub(super) const fn kind_index(&self) -> usize {
+        match self {
+            Self::U8(_) => 0,
+            Self::U16(_) => 1,
+            Self::U32(_) => 2,
+            Self::U64(_) => 3,
+            Self::U64x2(_) => 4,
+            Self::U64x3(_) => 5,
+            Self::U64x4(_) => 6,
+            Self::U128(_) => 7,
+            Self::U128x2(_) => 8,
+            Self::U128x3(_) => 9,
+            Self::U128x4(_) => 10,
+        }
     }
 
-    /// Returns the alignment bucket index (`0..5`) for `align` (`1, 2, 4, 8, 16`),
-    /// or `None` for exotic alignments.
+    /// Returns the carrier kind indices compatible with `T` in strictly
+    /// ascending element-size order (starting with the exact `(align, size)`
+    /// carrier), or `None` when `T` uses the fallback typed depot buckets.
+    ///
+    /// A carrier `C` is compatible with `T` iff `align_of::<C>() == align_of::<T>()`
+    /// and `size_of::<C>()` is a non-zero multiple of `size_of::<T>()`, which
+    /// guarantees zero-allocation in-place conversion via
+    /// [`reuse_empty_vec_in_place`].
     #[inline]
-    pub(super) const fn align_bucket(align: usize) -> Option<usize> {
-        match align {
-            1 => Some(0),
-            2 => Some(1),
-            4 => Some(2),
-            8 => Some(3),
-            16 => Some(4),
+    pub(super) const fn compatible_kinds<T>() -> Option<&'static [usize]> {
+        match (align_of::<T>(), size_of::<T>()) {
+            (1, 1) => Some(&[0]),
+            (2, 2) => Some(&[1]),
+            (4, 4) => Some(&[2]),
+            (8, 8) => Some(&[3, 4, 5, 6]),
+            (8, 16) => Some(&[4, 6]),
+            (8, 24) => Some(&[5]),
+            (8, 32) => Some(&[6]),
+            (16, 16) => Some(&[7, 8, 9, 10]),
+            (16, 32) => Some(&[8, 10]),
+            (16, 48) => Some(&[9]),
+            (16, 64) => Some(&[10]),
             _ => None,
         }
     }
@@ -1241,22 +1262,6 @@ impl ParkedAlignedBuf {
         }
     }
 
-    /// Returns the carrier's element size in bytes.
-    #[inline]
-    pub(super) const fn elem_size(&self) -> usize {
-        match self {
-            Self::U8(_) => 1,
-            Self::U16(_) => 2,
-            Self::U32(_) => 4,
-            Self::U64(_) => 8,
-            Self::U64x2(_) | Self::U128(_) => 16,
-            Self::U64x3(_) => 24,
-            Self::U64x4(_) | Self::U128x2(_) => 32,
-            Self::U128x3(_) => 48,
-            Self::U128x4(_) => 64,
-        }
-    }
-
     /// Returns the exact backing capacity in bytes.
     #[inline]
     pub(super) fn capacity_bytes(&self) -> usize {
@@ -1273,18 +1278,6 @@ impl ParkedAlignedBuf {
             Self::U128x3(v) => v.capacity().saturating_mul(48),
             Self::U128x4(v) => v.capacity().saturating_mul(64),
         }
-    }
-
-    /// Returns `true` when this carrier can be converted into `Vec<T>` in-place
-    /// with zero allocation.
-    #[inline]
-    pub(super) const fn compatible_with<T>(&self) -> bool {
-        let target_size = size_of::<T>();
-        if target_size == 0 {
-            return false;
-        }
-        let src_size = self.elem_size();
-        src_size >= target_size && src_size.is_multiple_of(target_size)
     }
 
     /// Converts this carrier into an empty `Vec<T>` reusing its backing

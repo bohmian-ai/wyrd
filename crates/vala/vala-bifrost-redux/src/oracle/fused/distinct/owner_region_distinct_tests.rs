@@ -1737,4 +1737,32 @@ fn distinct_scatter_amortizes_backing_across_streams() {
     admission_and_scatter::run_distinct_scatter_amortizes_backing_across_streams();
 }
 
+/// Verifies wide-fanout progressive scatter slabs ramp geometrically and settle
+/// cleanly on drop and OOM.
+#[test]
+fn progressive_scatter_ramps_geometrically() {
+    admission_and_scatter::run_progressive_scatter_ramps_geometrically();
+}
+
+/// Verifies reusable dictionary owner merge tables and local batchers span
+/// partitions cleanly with exact outputs and zero leaked reservations.
+#[test]
+fn reusable_dict_owner_table_and_local_counts() {
+    admission_and_scatter::run_reusable_dict_owner_table_and_local_counts();
+}
+
+/// Verifies `DictMergeTable` replacement-peak admission immediately below and
+/// at the group-4,097 reallocation peak with post-growth settlement.
+#[test]
+fn dict_merge_table_growth_enforces_replacement_peak_and_settles() {
+    admission_and_scatter::run_dict_merge_table_growth_enforces_replacement_peak_and_settles();
+}
+
+/// Verifies `Partial` dictionary byte-payload transfer avoids transient
+/// double-charging under a tight pool strictly below `2 * payload_bytes`.
+#[test]
+fn partial_dict_payload_transfer_avoids_transient_double_charge() {
+    admission_and_scatter::run_partial_dict_payload_transfer_avoids_transient_double_charge();
+}
+
 include!("grouped_integer_tests.rs");

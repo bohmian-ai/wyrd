@@ -84,20 +84,17 @@ impl GlobalDictDedupFront {
         }
     }
 
-    /// Probes or updates the direct-mapped slot for `entry`, resolving bytes
-    /// from `dicts` only on hash match.
+    /// Fast warm-path probe/update once `self.slots` is already initialized.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if lazy table allocation
-    /// exceeds `budget`.
+    /// Propagates front-coded dictionary comparison errors from
+    /// [`DictRegistry::try_eq_ref`].
     #[inline]
-    fn try_absorb(
+    fn try_absorb_warm(
         &mut self,
         entry: GlobalDictEntry,
         dicts: &DictRegistry,
-        budget: &mut IngestBudget<'_>,
-        pending_block_bytes: usize,
     ) -> DataFusionResult<bool> {
         if self.bypass_remaining > 0 {
             self.bypass_remaining -= 1;
@@ -110,7 +107,6 @@ impl GlobalDictDedupFront {
             }
             return Ok(false);
         }
-
         let nz_hash = if entry.val_hash == 0 {
             1
         } else {
@@ -118,31 +114,6 @@ impl GlobalDictDedupFront {
         };
         let slot_idx = usize::try_from(nz_hash & ((LOCAL_DEDUP_DIRECT_SLOTS - 1) as u64))
             .expect("direct dedup slot index fits in usize");
-
-        if self.slots.is_empty() {
-            let front_bytes = LOCAL_DEDUP_DIRECT_SLOTS.saturating_mul(size_of::<GlobalDictEntry>());
-            if pending_block_bytes > 0 {
-                budget.reservation.try_grow_to(
-                    budget
-                        .accounted
-                        .saturating_add(front_bytes)
-                        .saturating_add(pending_block_bytes),
-                )?;
-            }
-            budget.pre_admit(front_bytes)?;
-            self.slots = vec![GlobalDictEntry::ZERO; LOCAL_DEDUP_DIRECT_SLOTS];
-            self.slots[slot_idx] = GlobalDictEntry {
-                val_hash: nz_hash,
-                code_ref: entry.code_ref,
-            };
-            self.miss_streak = 1;
-            #[cfg(test)]
-            {
-                self.occupied = 1;
-            }
-            return Ok(false);
-        }
-
         let slot = &mut self.slots[slot_idx];
         if slot.val_hash == nz_hash
             && dicts.try_eq_ref(slot.code_ref, entry.code_ref, &mut self.cmp_scratch)?
@@ -154,7 +125,6 @@ impl GlobalDictDedupFront {
             }
             return Ok(true);
         }
-
         #[cfg(test)]
         {
             if slot.val_hash == 0 {
@@ -170,6 +140,54 @@ impl GlobalDictDedupFront {
         self.miss_streak = self.miss_streak.saturating_add(1);
         if self.miss_streak >= LOCAL_DEDUP_BYPASS_MISS_STREAK {
             self.bypass_remaining = LOCAL_DEDUP_REPROBE_INTERVAL;
+        }
+        Ok(false)
+    }
+
+    /// Probes or updates the direct-mapped slot for `entry`, resolving bytes
+    /// from `dicts` only on hash match.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if lazy table allocation
+    /// exceeds `budget`.
+    #[inline]
+    fn try_absorb(
+        &mut self,
+        entry: GlobalDictEntry,
+        dicts: &DictRegistry,
+        budget: &mut IngestBudget<'_>,
+        pending_block_bytes: usize,
+    ) -> DataFusionResult<bool> {
+        if !self.slots.is_empty() {
+            return self.try_absorb_warm(entry, dicts);
+        }
+        let nz_hash = if entry.val_hash == 0 {
+            1
+        } else {
+            entry.val_hash
+        };
+        let slot_idx = usize::try_from(nz_hash & ((LOCAL_DEDUP_DIRECT_SLOTS - 1) as u64))
+            .expect("direct dedup slot index fits in usize");
+        let front_bytes = LOCAL_DEDUP_DIRECT_SLOTS.saturating_mul(size_of::<GlobalDictEntry>());
+        if pending_block_bytes > 0 {
+            budget.reservation.try_grow_to(
+                budget
+                    .accounted
+                    .saturating_add(front_bytes)
+                    .saturating_add(pending_block_bytes),
+            )?;
+        }
+        budget.pre_admit(front_bytes)?;
+        self.slots = vec![GlobalDictEntry::ZERO; LOCAL_DEDUP_DIRECT_SLOTS];
+        self.slots[slot_idx] = GlobalDictEntry {
+            val_hash: nz_hash,
+            code_ref: entry.code_ref,
+        };
+        self.miss_streak = 1;
+        #[cfg(test)]
+        {
+            self.occupied = 1;
         }
         Ok(false)
     }
@@ -432,16 +450,224 @@ pub(super) fn write_block<T: Copy>(block: &mut Vec<T>, entries: &[T]) {
     block.extend_from_slice(entries);
 }
 
-/// Appends a staged burst across aligned blocks, admitting every required
-/// allocation before modifying the chain. Returns the bytes archived.
+/// Target opening block bytes (`4 KiB`) for wide-fanout (`> 64` partitions)
+/// progressive scatter slabs so sparse `(worker, partition)` tails do not pin
+/// full `32 KiB` blocks.
+const PROGRESSIVE_SCATTER_INIT_BYTES: usize = 4 << 10;
+
+/// Scatter block sizing policy derived from a runtime [`PartitionPlan`].
+#[derive(Clone, Copy)]
+pub(super) struct ScatterBlockPolicy {
+    /// Record count for the first block opened in an empty partition.
+    initial_records: usize,
+    /// Full single-block record count once a partition warms past small blocks.
+    full_records: usize,
+    /// When `true`, continuing slabs double geometrically (`4 -> 8 -> 16 -> 32
+    /// -> 64 -> 128 -> 256 KiB`) rather than jumping immediately to 8 full
+    /// blocks on the second allocation.
+    progressive: bool,
+}
+
+impl ScatterBlockPolicy {
+    /// Builds a fixed-size policy matching exact `records` blocks with 8-block
+    /// headroom amortization.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(super) const fn fixed(records: usize) -> Self {
+        Self {
+            initial_records: records,
+            full_records: records,
+            progressive: false,
+        }
+    }
+
+    /// Builds a scatter block policy for record type `T` under `plan`.
+    ///
+    /// Small partition fans (`<= 64`) open at `plan.block_records(width)` and
+    /// amortize continuing slabs up to 8 blocks; wide fans (`> 64`, up to
+    /// 2,048 partitions per worker) ramp geometrically (`4 -> 8 -> 16 -> 32 ->
+    /// 64 -> 128 -> 256 KiB`) so sparse and medium partitions avoid large
+    /// unused slab tails while hot skewed partitions still reach 256 KiB slabs.
+    #[inline]
+    #[must_use]
+    pub(super) fn for_plan<T>(plan: PartitionPlan) -> Self {
+        let width = size_of::<T>().max(1);
+        let full_records = plan.block_records(width);
+        let progressive = plan.num_partitions() > 64;
+        let initial_records = if progressive {
+            (PROGRESSIVE_SCATTER_INIT_BYTES / width)
+                .min(full_records)
+                .max(1)
+        } else {
+            full_records
+        };
+        Self {
+            initial_records,
+            full_records,
+            progressive,
+        }
+    }
+
+    /// Returns the next base block's record count given the partition's current
+    /// `active_cap`, before optional headroom amortization.
+    #[inline]
+    #[must_use]
+    pub(super) fn next_base_records(self, active_cap: usize) -> usize {
+        if active_cap == 0 {
+            return self.initial_records;
+        }
+        if self.progressive && active_cap < self.full_records {
+            return active_cap
+                .saturating_mul(2)
+                .min(self.full_records)
+                .max(self.initial_records);
+        }
+        self.full_records
+    }
+
+    /// Returns pending first-block bytes needed if appending `pending` records
+    /// into a partition with `(active_len, active_cap)` would roll a new block.
+    #[inline]
+    #[must_use]
+    pub(super) fn pending_block_bytes<T>(
+        self,
+        active_len: usize,
+        active_cap: usize,
+        pending: usize,
+    ) -> usize {
+        if active_len.saturating_add(pending) > active_cap {
+            self.next_base_records(active_cap)
+                .max(pending)
+                .saturating_mul(size_of::<T>())
+        } else {
+            0
+        }
+    }
+}
+
+/// Computes `(required_blocks, required_payload_bytes)` for appending
+/// `remaining` overflow records under `policy`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] on arithmetic overflow.
+fn plan_required_scatter_admission<T>(
+    active_cap: usize,
+    remaining: usize,
+    policy: ScatterBlockPolicy,
+) -> DataFusionResult<(usize, usize)> {
+    let width = size_of::<T>();
+    if !policy.progressive {
+        let block_bytes = policy.full_records.checked_mul(width).ok_or_else(|| {
+            DataFusionError::ResourcesExhausted("scatter block byte size overflow".to_owned())
+        })?;
+        let required_blocks = remaining.div_ceil(policy.full_records);
+        let required_payload = required_blocks.checked_mul(block_bytes).ok_or_else(|| {
+            DataFusionError::ResourcesExhausted("scatter burst byte size overflow".to_owned())
+        })?;
+        return Ok((required_blocks, required_payload));
+    }
+    let mut sim_cap = active_cap;
+    let mut rem = remaining;
+    let mut blocks = 0usize;
+    let mut payload = 0usize;
+    while rem > 0 {
+        let step_records = policy.next_base_records(sim_cap);
+        let step_bytes = step_records.checked_mul(width).ok_or_else(|| {
+            DataFusionError::ResourcesExhausted("scatter block byte size overflow".to_owned())
+        })?;
+        blocks = blocks.checked_add(1).ok_or_else(|| {
+            DataFusionError::ResourcesExhausted("scatter descriptor count overflow".to_owned())
+        })?;
+        payload = payload.checked_add(step_bytes).ok_or_else(|| {
+            DataFusionError::ResourcesExhausted("scatter burst byte size overflow".to_owned())
+        })?;
+        rem = rem.saturating_sub(step_records.max(1));
+        sim_cap = step_records;
+    }
+    Ok((blocks, payload))
+}
+
+/// Allocates one exact-capacity scatter slab while recording test allocation
+/// metrics when built under `cfg(test)`.
+fn allocate_scatter_slab<T>(slab_records: usize) -> Vec<T> {
+    #[cfg(test)]
+    {
+        let (v, stats) = crate::oracle::fused::test_support::count_thread_allocation_stats(|| {
+            Vec::with_capacity(slab_records)
+        });
+        THREAD_SCATTER_PAYLOAD_ALLOCS.with(|c| c.set(c.get().saturating_add(stats)));
+        v
+    }
+    #[cfg(not(test))]
+    Vec::with_capacity(slab_records)
+}
+
+/// Selects the next slab record count for a continuing scatter block,
+/// ramping geometrically up to `8 * full_records` using already-reserved
+/// [`IngestBudget`] headroom when available.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if admitting headroom slab
+/// growth overflows or fails.
+fn select_scatter_slab_records<T>(
+    active_cap: usize,
+    burst_len: usize,
+    policy: ScatterBlockPolicy,
+    budget: Option<&mut IngestBudget<'_>>,
+) -> DataFusionResult<usize> {
+    if active_cap == 0 || (policy.progressive && active_cap < policy.full_records) {
+        return Ok(policy.next_base_records(active_cap));
+    }
+    let width = size_of::<T>();
+    let records = policy.full_records;
+    let block_bytes = records.checked_mul(width).ok_or_else(|| {
+        DataFusionError::ResourcesExhausted("scatter block byte size overflow".to_owned())
+    })?;
+    let max_blocks = if policy.progressive {
+        let cur_blocks = (active_cap / records).max(1);
+        cur_blocks.saturating_mul(2).clamp(1, 8)
+    } else {
+        8
+    };
+    let base = burst_len.div_ceil(records).min(max_blocks);
+    let max_extra = max_blocks - base;
+    let extra = if max_extra > 0 && block_bytes > 0 {
+        if let Some(b) = budget {
+            let headroom_blocks =
+                (b.reservation.reserved().saturating_sub(b.accounted) / block_bytes).min(max_extra);
+            if headroom_blocks > 0 {
+                let extra_bytes = headroom_blocks.checked_mul(block_bytes).ok_or_else(|| {
+                    DataFusionError::ResourcesExhausted(
+                        "scatter headroom byte size overflow".to_owned(),
+                    )
+                })?;
+                b.pre_admit(extra_bytes)?;
+            }
+            headroom_blocks
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    (base + extra).checked_mul(records).ok_or_else(|| {
+        DataFusionError::ResourcesExhausted("scatter slab capacity overflow".to_owned())
+    })
+}
+
+/// Appends a staged burst across aligned blocks under `policy`, admitting every
+/// required allocation before modifying the chain. Returns the bytes archived.
 ///
 /// # Errors
 ///
 /// Returns a resource error if the new blocks cannot be admitted.
-pub(in crate::oracle::fused) fn append_scatter_burst<T: Copy>(
+pub(super) fn append_scatter_burst_with_policy<T: Copy>(
     active: &mut Vec<T>,
     completed: &mut Vec<Vec<T>>,
-    records: usize,
+    policy: ScatterBlockPolicy,
     mut burst: &[T],
     mut budget: Option<&mut IngestBudget<'_>>,
 ) -> DataFusionResult<usize> {
@@ -454,14 +680,9 @@ pub(in crate::oracle::fused) fn append_scatter_burst<T: Copy>(
         return Ok(0);
     }
     let width = size_of::<T>();
-    let block_bytes = records.checked_mul(width).ok_or_else(|| {
-        DataFusionError::ResourcesExhausted("scatter block byte size overflow".to_owned())
-    })?;
     let remaining = burst.len() - available;
-    let required_blocks = remaining.div_ceil(records);
-    let required_payload = required_blocks.checked_mul(block_bytes).ok_or_else(|| {
-        DataFusionError::ResourcesExhausted("scatter burst byte size overflow".to_owned())
-    })?;
+    let (required_blocks, required_payload) =
+        plan_required_scatter_admission::<T>(active.capacity(), remaining, policy)?;
     let descriptor_slots = required_blocks
         .checked_add(usize::from(active.capacity() != 0))
         .ok_or_else(|| {
@@ -478,49 +699,13 @@ pub(in crate::oracle::fused) fn append_scatter_burst<T: Copy>(
         burst = &burst[available..];
     }
     while !burst.is_empty() {
-        let needed_blocks = burst.len().div_ceil(records);
-        let slab_blocks = if active.is_empty() {
-            1
-        } else {
-            let base = needed_blocks.min(8);
-            let max_extra = 8 - base;
-            let extra = if max_extra > 0 && block_bytes > 0 {
-                if let Some(b) = budget.as_deref_mut() {
-                    let headroom_blocks = (b.reservation.reserved().saturating_sub(b.accounted)
-                        / block_bytes)
-                        .min(max_extra);
-                    if headroom_blocks > 0 {
-                        let extra_bytes =
-                            headroom_blocks.checked_mul(block_bytes).ok_or_else(|| {
-                                DataFusionError::ResourcesExhausted(
-                                    "scatter headroom byte size overflow".to_owned(),
-                                )
-                            })?;
-                        b.pre_admit(extra_bytes)?;
-                    }
-                    headroom_blocks
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
-            base + extra
-        };
-        let slab_records = slab_blocks.checked_mul(records).ok_or_else(|| {
-            DataFusionError::ResourcesExhausted("scatter slab capacity overflow".to_owned())
-        })?;
-        #[cfg(test)]
-        let fresh = {
-            let (v, stats) =
-                crate::oracle::fused::test_support::count_thread_allocation_stats(|| {
-                    Vec::with_capacity(slab_records)
-                });
-            THREAD_SCATTER_PAYLOAD_ALLOCS.with(|c| c.set(c.get().saturating_add(stats)));
-            v
-        };
-        #[cfg(not(test))]
-        let fresh = Vec::with_capacity(slab_records);
+        let slab_records = select_scatter_slab_records::<T>(
+            active.capacity(),
+            burst.len(),
+            policy,
+            budget.as_deref_mut(),
+        )?;
+        let fresh = allocate_scatter_slab::<T>(slab_records);
         let prev = std::mem::replace(active, fresh);
         if !prev.is_empty() {
             archived = archived.saturating_add(prev.capacity().saturating_mul(width));
@@ -531,6 +716,29 @@ pub(in crate::oracle::fused) fn append_scatter_burst<T: Copy>(
         burst = &burst[take..];
     }
     Ok(archived)
+}
+
+/// Appends a staged burst across aligned blocks, admitting every required
+/// allocation before modifying the chain. Returns the bytes archived.
+///
+/// # Errors
+///
+/// Returns a resource error if the new blocks cannot be admitted.
+#[cfg(test)]
+pub(in crate::oracle::fused) fn append_scatter_burst<T: Copy>(
+    active: &mut Vec<T>,
+    completed: &mut Vec<Vec<T>>,
+    records: usize,
+    burst: &[T],
+    budget: Option<&mut IngestBudget<'_>>,
+) -> DataFusionResult<usize> {
+    append_scatter_burst_with_policy(
+        active,
+        completed,
+        ScatterBlockPolicy::fixed(records),
+        burst,
+        budget,
+    )
 }
 
 impl GlobalDictStream {
@@ -629,10 +837,10 @@ impl GlobalDictStream {
         entries: &[GlobalDictEntry],
         budget: &mut IngestBudget<'_>,
     ) -> DataFusionResult<()> {
-        self.completed_bytes += append_scatter_burst(
+        self.completed_bytes += append_scatter_burst_with_policy(
             &mut self.active_parts[part_idx],
             &mut self.completed_parts[part_idx],
-            self.plan.block_records(size_of::<GlobalDictEntry>()),
+            ScatterBlockPolicy::for_plan::<GlobalDictEntry>(self.plan),
             entries,
             Some(budget),
         )?;
@@ -735,24 +943,27 @@ impl GlobalDictSwwcStage {
         stream: &mut GlobalDictStream,
         budget: &mut IngestBudget<'_>,
     ) -> DataFusionResult<()> {
-        let part_idx = self.plan.partition_for_hash(entry.val_hash);
-        let cur = usize::from(self.lens[part_idx]);
-        let pending_block_bytes = if stream.active_parts[part_idx].len().saturating_add(cur + 1)
-            > stream.active_parts[part_idx].capacity()
-        {
-            self.plan
-                .block_records(size_of::<GlobalDictEntry>())
-                .max(cur + 1)
-                .saturating_mul(size_of::<GlobalDictEntry>())
-        } else {
-            0
-        };
-        if stream
-            .dedup_front
-            .try_absorb(entry, dicts, budget, pending_block_bytes)?
-        {
+        if stream.dedup_front.slots.is_empty() {
+            let part_idx = self.plan.partition_for_hash(entry.val_hash);
+            let cur = usize::from(self.lens[part_idx]);
+            let active = &stream.active_parts[part_idx];
+            let pending_block_bytes = ScatterBlockPolicy::for_plan::<GlobalDictEntry>(self.plan)
+                .pending_block_bytes::<GlobalDictEntry>(
+                active.len(),
+                active.capacity(),
+                cur + 1,
+            );
+            if stream
+                .dedup_front
+                .try_absorb(entry, dicts, budget, pending_block_bytes)?
+            {
+                return Ok(());
+            }
+        } else if stream.dedup_front.try_absorb_warm(entry, dicts)? {
             return Ok(());
         }
+        let part_idx = self.plan.partition_for_hash(entry.val_hash);
+        let cur = usize::from(self.lens[part_idx]);
         self.buf[part_idx][cur] = entry;
         if cur + 1 == DISTINCT_SWWC_BURST {
             stream.try_push_burst(part_idx, &self.buf[part_idx], budget)?;

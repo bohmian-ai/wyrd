@@ -2,12 +2,13 @@
 use super::AtomicUsize;
 use super::{
     Arc, ArenaStr, ByteArena, CancellationToken, DataFusionError, DataFusionResult, DictCodeRef,
-    DictDedupScratch, DictDistinctPair, DictDistinctPartitionChunks, DistinctDedupScratch,
-    DistinctPair, DistinctScalar, DistinctValue, IngestReservationPool, LocalByteHasher,
-    MemoryPool, MergeGroupKey, MergePhaseGrant, MergeTable, OWNER_CHILDREN, OwnerRegionShare,
-    PartitionMergeContext, PartitionPlan, SubSplitFilter, TrackedReservation, append_blocks,
-    block_list_bytes, dedup_partition_counts, dedup_partition_values,
-    fold_filtered_pairs_into_merge_table, fold_partition_into_merge_table,
+    DictDedupScratch, DictDistinctPair, DictDistinctPartitionChunks, DictLocalGroupCounts,
+    DictLocalGroupValues, DictMergeTable, DistinctDedupScratch, DistinctPair, DistinctScalar,
+    DistinctValue, IngestReservationPool, LocalByteHasher, MemoryPool, MergeGroupKey,
+    MergePhaseGrant, MergeTable, OWNER_CHILDREN, OwnerRegionShare, PartitionMergeContext,
+    PartitionPlan, SubSplitFilter, TrackedReservation, append_blocks, block_list_bytes,
+    dedup_partition_counts, dedup_partition_values, fold_filtered_pairs_into_merge_table,
+    fold_partition_into_merge_table,
 };
 
 /// Shared immutable context for deduplicating one partition's distinct chunks.
@@ -105,6 +106,12 @@ pub(super) struct DictFoldScratch {
     pub(super) u64s: PairScratch<DictDedupScratch<u64>>,
     /// Arena references, never owned scalar strings.
     pub(super) bytes: PairScratch<DictDedupScratch<ArenaStr>>,
+    /// Reusable admitted dictionary merge table retained across assigned partitions.
+    pub(super) owner_table: Option<(DictMergeTable, TrackedReservation)>,
+    /// Reusable local group-count batcher retained across leaves and partitions.
+    pub(super) local_counts: Option<(DictLocalGroupCounts, TrackedReservation)>,
+    /// Reusable local group-value batcher retained across `Partial` leaves and partitions.
+    pub(super) local_values: Option<(DictLocalGroupValues, TrackedReservation)>,
     /// Telemetry preserved across backing release or absorbed from child owners.
     pending_telemetry: super::metrics::OwnerFoldTelemetry,
 }
@@ -119,6 +126,8 @@ pub(in crate::oracle::fused) struct GroupFoldScratch<K: MergeGroupKey> {
     u64s: PairScratch<DistinctDedupScratch<K, u64>>,
     /// Arena references, never owned scalar strings.
     bytes: PairScratch<DistinctDedupScratch<K, ArenaStr>>,
+    /// Reusable admitted group merge table retained across assigned partitions.
+    owner_table: Option<(MergeTable<K>, TrackedReservation)>,
     /// Telemetry preserved across backing release or absorbed from child owners.
     pending_telemetry: super::metrics::OwnerFoldTelemetry,
 }
@@ -276,8 +285,9 @@ impl<K: MergeGroupKey> GroupFoldScratch<K> {
         }
     }
 
-    /// Preserves root telemetry before returning the root pair buffers so
-    /// child workers can share this region without losing root counters.
+    /// Preserves root telemetry before returning the root pair buffers and
+    /// cached owner merge table so child workers can share this region without
+    /// losing root counters.
     pub(in crate::oracle::fused) fn release_tables(&mut self) {
         let root_delta = self.drain_telemetry();
         self.pending_telemetry.merge_from(root_delta);
@@ -285,6 +295,75 @@ impl<K: MergeGroupKey> GroupFoldScratch<K> {
         self.i64s.storage = None;
         self.u64s.storage = None;
         self.bytes.storage = None;
+        self.owner_table = None;
+    }
+
+    /// Takes this worker's reusable admitted [`MergeTable`] when its layout,
+    /// minimum capacity (if specified), and byte budget match, or pre-admits
+    /// and allocates a fresh table of `init_cap` groups otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if admitting the table
+    /// exceeds `ctx.memory_pool` or `ctx.phase_grant`.
+    pub(in crate::oracle::fused) fn take_or_admit_owner_table(
+        &mut self,
+        init_cap: usize,
+        max_budget: usize,
+        min_cap: Option<usize>,
+        ctx: &PartitionMergeContext<'_>,
+    ) -> DataFusionResult<(MergeTable<K>, TrackedReservation)> {
+        let collect_values = ctx.mode.is_partial();
+        if let Some((table, mut tracked)) = self.owner_table.take() {
+            let compatible =
+                table.matches_layout(ctx.rider_kinds.len(), ctx.num_distincts, collect_values)
+                    && min_cap.is_none_or(|req| table.keys_capacity() >= req)
+                    && table.allocated_bytes() <= max_budget;
+            if compatible {
+                debug_assert!(table.is_empty());
+                tracked.sync_exact(table.allocated_bytes())?;
+                return Ok((table, tracked));
+            }
+            drop((table, tracked));
+        }
+        let mut tracked = TrackedReservation::for_merge_work(
+            "FusedDistinct::merge_partition_table",
+            ctx.memory_pool,
+            ctx.phase_grant,
+        );
+        tracked.sync_exact(MergeTable::<K>::estimate_capacity_bytes(
+            init_cap,
+            ctx.rider_kinds.len(),
+            ctx.num_distincts,
+            collect_values,
+        ))?;
+        let table =
+            MergeTable::with_capacity(init_cap, ctx.rider_kinds, ctx.num_distincts, collect_values);
+        tracked.sync_exact(table.allocated_bytes())?;
+        Ok((table, tracked))
+    }
+
+    /// Clears any remaining entries and returns an admitted [`MergeTable`] to
+    /// this worker's scratch for zero-allocation reuse on subsequent
+    /// partitions.
+    pub(in crate::oracle::fused) fn return_owner_table(
+        &mut self,
+        mut table: MergeTable<K>,
+        mut tracked: TrackedReservation,
+    ) {
+        table.clear();
+        let _ = tracked.sync_exact(table.allocated_bytes());
+        self.owner_table = Some((table, tracked));
+    }
+
+    /// Returns the retained control-clear counter on the cached reusable
+    /// [`MergeTable`], if present (tests only).
+    #[cfg(test)]
+    #[must_use]
+    pub(in crate::oracle::fused) fn owner_table_control_clears(&self) -> Option<usize> {
+        self.owner_table
+            .as_ref()
+            .map(|(table, _)| table.control_clears())
     }
 
     /// Divides the pair half of this owner's region among compatible layouts
@@ -321,6 +400,7 @@ impl<K: MergeGroupKey> GroupFoldScratch<K> {
             i64s: PairScratch::new(sizes[1], budgets[1]),
             u64s: PairScratch::new(sizes[2], budgets[2]),
             bytes: PairScratch::new(sizes[3], budgets[3]),
+            owner_table: None,
             pending_telemetry: super::metrics::OwnerFoldTelemetry::default(),
         }
     }
@@ -373,8 +453,21 @@ impl DictFoldScratch {
             i64s: PairScratch::new(sizes[1], budgets[1]),
             u64s: PairScratch::new(sizes[2], budgets[2]),
             bytes: PairScratch::new(sizes[3], budgets[3]),
+            owner_table: None,
+            local_counts: None,
+            local_values: None,
             pending_telemetry: super::metrics::OwnerFoldTelemetry::default(),
         }
+    }
+
+    /// Returns the retained control-clear counter on the cached reusable
+    /// [`DictMergeTable`], if present (tests only).
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn owner_table_control_clears(&self) -> Option<usize> {
+        self.owner_table
+            .as_ref()
+            .map(|(table, _)| table.control_clears())
     }
 }
 

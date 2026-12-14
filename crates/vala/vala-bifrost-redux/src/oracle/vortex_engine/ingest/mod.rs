@@ -64,10 +64,10 @@ pub use self::dense_u32::{dense_pays, dense_storage_bytes};
 pub(crate) use self::dictionary::PendingDictPreAgg;
 pub(crate) use self::dictionary::RedecodeCtx;
 use self::fixed::{
-    DictSlice, FixedPlusStrWord, ingest_fixed_l2_only, ingest_fixed_plus_str_dict_count_only,
-    ingest_fixed_plus_str_resolved_count_only, ingest_fixed_plus_str_split,
-    ingest_fixed_slice_into_worker, ingest_fixed_u32_segment, ingest_fixed_u64_segment,
-    try_pack_u64_keys_direct,
+    DictSlice, FixedPlusStrWord, LazyEmptyLane, ingest_fixed_l2_only,
+    ingest_fixed_plus_str_dict_count_only, ingest_fixed_plus_str_resolved_count_only,
+    ingest_fixed_plus_str_split, ingest_fixed_slice_into_worker, ingest_fixed_u32_segment,
+    ingest_fixed_u64_segment, try_pack_u64_keys_direct,
 };
 pub(crate) use self::locked::LockedAggState;
 #[cfg(test)]
@@ -728,7 +728,11 @@ impl FixedPlusStrWorkerState {
                         }
                         ingest_fixed_plus_str_split(
                             main,
-                            (empty_str, self.pool.as_ref()),
+                            LazyEmptyLane {
+                                state: empty_str,
+                                pool: self.pool.as_ref(),
+                                scatter_spec,
+                            },
                             (&main_khs, &main_rows),
                             (&empty_khs, &empty_rows),
                             (seg, aggs, scatter_spec),
@@ -763,7 +767,11 @@ impl FixedPlusStrWorkerState {
                         }
                         ingest_fixed_plus_str_split(
                             main,
-                            (empty_str, self.pool.as_ref()),
+                            LazyEmptyLane {
+                                state: empty_str,
+                                pool: self.pool.as_ref(),
+                                scatter_spec,
+                            },
                             (&main_khs, &main_rows),
                             (&empty_khs, &empty_rows),
                             (seg, aggs, scatter_spec),
@@ -842,7 +850,8 @@ impl FixedPlusStrWorkerState {
         }
         bufs.hashes_computed = bufs.hashes_computed.saturating_add(seg.len);
         if count_only {
-            self.ingest_resolved_count_only(aggs, scatter_spec, scratch, bufs)
+            self.ingest_resolved_count_only(aggs, scatter_spec, scratch, bufs);
+            Ok(())
         } else {
             self.ingest_batched(seg, aggs, scatter_spec, scratch, bufs)
         }
@@ -909,72 +918,51 @@ impl FixedPlusStrWorkerState {
         bufs: &SegmentScratchBufs,
     ) -> DataFusionResult<()> {
         match &mut self.lane {
-            FixedPlusStrLane::U64 { main, empty_str } => {
-                let part_plan = main.partition_plan();
-                let es = WorkerKeyState::empty_lane(
-                    empty_str,
-                    aggs,
+            FixedPlusStrLane::U64 { main, empty_str } => ingest_fixed_plus_str_dict_count_only(
+                main,
+                LazyEmptyLane {
+                    state: empty_str,
+                    pool: self.pool.as_ref(),
                     scatter_spec,
-                    self.pool.as_ref(),
-                    part_plan,
-                )?;
-                ingest_fixed_plus_str_dict_count_only(
-                    main,
-                    es,
-                    dict_slice,
-                    aggs,
-                    scratch,
-                    &bufs.u64_keys,
-                )
-            }
-            FixedPlusStrLane::U128 { main, empty_str } => {
-                let part_plan = main.partition_plan();
-                let es = WorkerKeyState::empty_lane(
-                    empty_str,
-                    aggs,
+                },
+                dict_slice,
+                aggs,
+                scratch,
+                &bufs.u64_keys,
+            ),
+            FixedPlusStrLane::U128 { main, empty_str } => ingest_fixed_plus_str_dict_count_only(
+                main,
+                LazyEmptyLane {
+                    state: empty_str,
+                    pool: self.pool.as_ref(),
                     scatter_spec,
-                    self.pool.as_ref(),
-                    part_plan,
-                )?;
-                ingest_fixed_plus_str_dict_count_only(
-                    main,
-                    es,
-                    dict_slice,
-                    aggs,
-                    scratch,
-                    &bufs.fixed_keys,
-                )
-            }
+                },
+                dict_slice,
+                aggs,
+                scratch,
+                &bufs.fixed_keys,
+            ),
         }
     }
 
     /// Ingests a count-only non-dictionary `FixedPlusStr` segment whose string
     /// keys have already been resolved into `bufs.str_keys`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`datafusion::error::DataFusionError`] if initializing the
-    /// empty-string worker fails.
     fn ingest_resolved_count_only(
         &mut self,
         aggs: &[AggKind],
         scatter_spec: &ScatterSpec,
         scratch: &WorkerScratch<'_>,
         bufs: &SegmentScratchBufs,
-    ) -> DataFusionResult<()> {
+    ) {
         match &mut self.lane {
             FixedPlusStrLane::U64 { main, empty_str } => {
-                let part_plan = main.partition_plan();
-                let es = WorkerKeyState::empty_lane(
-                    empty_str,
-                    aggs,
-                    scatter_spec,
-                    self.pool.as_ref(),
-                    part_plan,
-                )?;
                 ingest_fixed_plus_str_resolved_count_only(
                     main,
-                    es,
+                    LazyEmptyLane {
+                        state: empty_str,
+                        pool: self.pool.as_ref(),
+                        scatter_spec,
+                    },
                     aggs,
                     scratch,
                     &bufs.u64_keys,
@@ -982,17 +970,13 @@ impl FixedPlusStrWorkerState {
                 );
             }
             FixedPlusStrLane::U128 { main, empty_str } => {
-                let part_plan = main.partition_plan();
-                let es = WorkerKeyState::empty_lane(
-                    empty_str,
-                    aggs,
-                    scatter_spec,
-                    self.pool.as_ref(),
-                    part_plan,
-                )?;
                 ingest_fixed_plus_str_resolved_count_only(
                     main,
-                    es,
+                    LazyEmptyLane {
+                        state: empty_str,
+                        pool: self.pool.as_ref(),
+                        scatter_spec,
+                    },
                     aggs,
                     scratch,
                     &bufs.fixed_keys,
@@ -1000,7 +984,6 @@ impl FixedPlusStrWorkerState {
                 );
             }
         }
-        Ok(())
     }
 }
 
@@ -1213,14 +1196,23 @@ fn visit_fps_dict_entries(
     null_entry: (GermanStr, u64),
     mut resolve_code: impl FnMut(usize) -> (GermanStr, u64),
 ) -> DataFusionResult<()> {
+    let mut cached_code = usize::MAX;
+    let mut cached_entry = null_entry;
+    let mut resolve_cached = |code: usize| -> (GermanStr, u64) {
+        if code != cached_code {
+            cached_entry = resolve_code(code);
+            cached_code = code;
+        }
+        cached_entry
+    };
     if dict.codes_validity.all_true() {
         visit_dict_codes(dict.codes, dict.offset, dict.len, ctx, |_, code| {
-            out_str_keys.push(resolve_code(code));
+            out_str_keys.push(resolve_cached(code));
         })
     } else {
         visit_dict_codes(dict.codes, dict.offset, dict.len, ctx, |r, code| {
             if dict.codes_validity.value(dict.offset + r) {
-                out_str_keys.push(resolve_code(code));
+                out_str_keys.push(resolve_cached(code));
             } else {
                 out_str_keys.push(null_entry);
             }

@@ -2059,3 +2059,194 @@ fn byte_governed_memory_depot_and_engine_ingest_contract() {
     env.assert_cancel_mid_spill_cleanup();
     assert_continuous_checkout_and_merge_layout_fit();
 }
+
+/// Runs `count` bounded `Vec<T>` checkouts of exact `(elems, max_bytes)` and
+/// asserts zero fresh allocations and `1` lookup probe per checkout.
+///
+/// # Panics
+///
+/// Panics if any checkout allocates, returns a smaller capacity, or examines
+/// more than one parked entry.
+fn assert_exact_vec_checkouts_are_o1<T: Send + 'static>(
+    depot: &RegionDepot,
+    elems: usize,
+    max_bytes: usize,
+    count: usize,
+) -> Vec<Vec<T>> {
+    let allocs_before = depot.allocs();
+    let probes_before = depot.lookup_probes();
+    let mut taken = Vec::with_capacity(count);
+    for _ in 0..count {
+        let v = depot.take_vec_bounded::<T>(elems, max_bytes);
+        assert_eq!(v.capacity(), elems);
+        taken.push(v);
+    }
+    assert_eq!(depot.allocs(), allocs_before);
+    assert_eq!(depot.lookup_probes() - probes_before, count as u64);
+    taken
+}
+
+/// Verifies repeated exact-capacity checkouts stay `O(1)` (1 entry examined
+/// per checkout) across large inventories of equal-size blocks mixed with
+/// incompatible alignment/size classes for aligned, byte, and typed fallback
+/// pools.
+#[test]
+fn region_depot_large_inventory_exact_checkout_is_bounded() {
+    let depot = RegionDepot::with_max_bytes(512 << 20);
+    depot.put_vecs((0..2_400).map(|_| Vec::<u64>::with_capacity(1_024)));
+    depot.put_vecs((0..400).map(|_| Vec::<u64>::with_capacity(2_048)));
+    depot.put_vecs((0..400).map(|_| Vec::<u64>::with_capacity(4_096)));
+    depot.put_vecs((0..400).map(|_| Vec::<[u64; 2]>::with_capacity(1_024)));
+    depot.put_vecs((0..300).map(|_| Vec::<[u64; 3]>::with_capacity(1_024)));
+    depot.put_vecs((0..300).map(|_| Vec::<u128>::with_capacity(1_024)));
+    depot.put_vecs((0..2_400).map(|_| Vec::<u8>::with_capacity(8_192)));
+    depot.put_vecs((0..400).map(|_| Vec::<u8>::with_capacity(16_384)));
+    depot.put_vecs((0..500).map(|_| Vec::<[u64; 5]>::with_capacity(512)));
+    assert_eq!(depot.entries(), 7_500);
+
+    // 1. Exact-size u64 (8/16/32 KiB), [u64; 2] (skipping 2,400+ incompatible u64),
+    //    and typed fallback [u64; 5] each examine 1 entry per checkout.
+    let u64_8k = assert_exact_vec_checkouts_are_o1::<u64>(&depot, 1_024, 8_192, 500);
+    let u64_16k = assert_exact_vec_checkouts_are_o1::<u64>(&depot, 2_048, 16_384, 200);
+    let u64_32k = assert_exact_vec_checkouts_are_o1::<u64>(&depot, 4_096, 32_768, 200);
+    let u64x2 = assert_exact_vec_checkouts_are_o1::<[u64; 2]>(&depot, 1_024, 16_384, 200);
+    let typed = assert_exact_vec_checkouts_are_o1::<[u64; 5]>(&depot, 512, 20_480, 200);
+
+    // 2. Exact-size byte bounded checkouts examine 1 entry each.
+    let allocs_before = depot.allocs();
+    let probes_before = depot.lookup_probes();
+    let mut bytes_taken = Vec::with_capacity(500);
+    for _ in 0..500 {
+        let b = depot.take_bounded(8_192, 8_192);
+        assert_eq!(b.capacity(), 8_192);
+        bytes_taken.push(b);
+    }
+    assert_eq!(depot.bypasses(), 0);
+    assert_eq!(depot.allocs(), allocs_before);
+    assert_eq!(depot.lookup_probes() - probes_before, 500);
+
+    drop((u64_8k, u64_16k, u64_32k, u64x2, typed, bytes_taken));
+    let expected_parked = depot.parked_bytes();
+    assert_eq!(depot.trim_to(0), expected_parked);
+    assert_eq!(depot.parked_bytes(), 0);
+    assert_eq!(depot.entries(), 0);
+}
+
+/// Verifies smallest `(capacity, elem_size)` rank selection across compatible
+/// aligned carriers and oversize preservation under `RawCovering` vs `MaxBytes`.
+///
+/// # Panics
+///
+/// Panics if carrier selection order or oversize filtering deviates.
+fn assert_depot_smallest_fit_and_oversize_policy() {
+    let depot = RegionDepot::with_max_bytes(4 << 20);
+    let b16_u64 = Vec::<u64>::with_capacity(2_048); // 16 KiB, elem 8
+    let b12_u64x3 = Vec::<[u64; 3]>::with_capacity(512); // 12 KiB, elem 24
+    let b12_u64x2 = Vec::<[u64; 2]>::with_capacity(768); // 12 KiB, elem 16
+    let (ptr_16, ptr_12x3, ptr_12x2) = (
+        b16_u64.as_ptr() as usize,
+        b12_u64x3.as_ptr() as usize,
+        b12_u64x2.as_ptr() as usize,
+    );
+    depot.put_vec(b16_u64);
+    depot.put_vec(b12_u64x3);
+    depot.put_vec(b12_u64x2);
+
+    // Rank ordering for u64 in [8 KiB, 32 KiB]: (12 KiB, 16) < (12 KiB, 24) < (16 KiB, 8).
+    let first = depot.take_vec_bounded::<u64>(1_024, 32_768);
+    assert_eq!(first.as_ptr() as usize, ptr_12x2);
+    let second = depot.take_vec_bounded::<u64>(1_024, 32_768);
+    assert_eq!(second.as_ptr() as usize, ptr_12x3);
+    let third = depot.take_vec_bounded::<u64>(1_024, 32_768);
+    assert_eq!(third.as_ptr() as usize, ptr_16);
+    assert_eq!(depot.entries(), 0);
+    drop((first, second, third));
+
+    // Byte oversize filtering: RawCovering refuses class c+2 (16 KiB for 4 KiB ask),
+    // while MaxBytes preserves oversized 20 KiB for larger future asks.
+    let b16 = Vec::<u8>::with_capacity(16_384);
+    let b20 = Vec::<u8>::with_capacity(20_480);
+    let (ptr_b16, ptr_b20) = (b16.as_ptr() as usize, b20.as_ptr() as usize);
+    depot.put(b16);
+    depot.put(b20);
+    assert!(depot.take_parked(4_096).is_none());
+    assert_eq!(depot.entries(), 2);
+
+    let hit16 = depot.take_bounded(4_096, 16_384);
+    assert_eq!(hit16.as_ptr() as usize, ptr_b16);
+    assert_eq!(depot.parked_bytes(), 20_480);
+
+    let miss16 = depot.take_bounded(8_192, 16_384);
+    assert_ne!(miss16.as_ptr() as usize, ptr_b20);
+    assert_eq!(depot.parked_bytes(), 20_480);
+
+    let hit20 = depot.take_bounded(8_192, 20_480);
+    assert_eq!(hit20.as_ptr() as usize, ptr_b20);
+    assert_eq!(depot.parked_bytes(), 0);
+    drop((hit16, miss16, hit20));
+}
+
+/// Verifies governed reservation handoff, global oldest-first LRU eviction
+/// across byte/aligned/typed bins, and zero-leak settlement on `trim_to(0)`
+/// and `clear()`.
+///
+/// # Panics
+///
+/// Panics if reservation handoff, eviction order, or byte accounting fails.
+fn assert_depot_governed_lru_handoff_and_clear() {
+    let raw: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let (depot, pool) = RegionDepot::for_pool(raw);
+
+    // Park oldest-to-newest across byte, aligned, typed, and larger aligned bins.
+    depot.put(Vec::<u8>::with_capacity(8_192)); // #1 oldest
+    depot.put_vec(Vec::<u64>::with_capacity(1_024)); // #2 (8 KiB)
+    depot.put_vec(Vec::<[u64; 5]>::with_capacity(205)); // #3 (8,200 B)
+    depot.put_vec(Vec::<u64>::with_capacity(2_048)); // #4 newest (16 KiB)
+    let total = 8_192 + 8_192 + 8_200 + 16_384;
+    assert_eq!(depot.parked_bytes(), total);
+    assert_eq!(pool.reserved(), total);
+
+    // Evict one entry -> must evict #1 (byte 8 KiB) first.
+    let freed1 = depot.trim_to(total - 1);
+    assert_eq!(freed1, 8_192);
+    assert!(depot.take_parked(8_192).is_none());
+    assert_eq!(depot.entries(), 3);
+
+    // Continuous handoff: admitting checked-out 8 KiB u64 transfers charge with zero leak.
+    let mut res = TrackedReservation::new("handoff_u64", &pool);
+    let leased = depot
+        .try_take_vec_admitting::<u64>(1_024, &mut res)
+        .expect("admit parked u64");
+    assert_eq!(leased.capacity(), 1_024);
+    assert_eq!(res.reserved(), 8_192);
+    assert_eq!(pool.reserved(), 8_192 + 8_200 + 16_384);
+    drop((leased, res));
+
+    // Trim remaining to 0 and verify full settlement.
+    assert_eq!(depot.trim_to(0), 8_200 + 16_384);
+    assert_eq!(depot.parked_bytes(), 0);
+    assert_eq!(depot.entries(), 0);
+    assert_eq!(pool.reserved(), 0);
+
+    // Re-populate all three families and verify clear() releases without trim/evict counts.
+    depot.put(Vec::<u8>::with_capacity(8_192));
+    depot.put_vec(Vec::<u64>::with_capacity(1_024));
+    depot.put_vec(Vec::<[u64; 5]>::with_capacity(205));
+    let trims_before = depot.trims();
+    let evictions_before = depot.evictions();
+    depot.clear();
+    assert_eq!(depot.trims(), trims_before);
+    assert_eq!(depot.evictions(), evictions_before);
+    assert_eq!(depot.parked_bytes(), 0);
+    assert_eq!(depot.entries(), 0);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Verifies smallest-fit carrier selection, oversize filtering, governed
+/// reservation handoff, global LRU eviction across all bin families, and
+/// `trim_to(0)` / `clear()` settlement.
+#[test]
+fn region_depot_smallest_fit_oversize_alignment_and_handoff_invariants() {
+    assert_depot_smallest_fit_and_oversize_policy();
+    assert_depot_governed_lru_handoff_and_clear();
+}

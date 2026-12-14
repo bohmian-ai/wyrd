@@ -188,7 +188,8 @@ fn successive_worker_scatter_blocks_preserve_aligned_payload() {
 fn wide_directories_are_admitted_before_allocation() {
     use datafusion::execution::memory_pool::GreedyMemoryPool;
     let plan = PartitionPlan::with_bits(11);
-    let bytes = 2048 * (2 * size_of::<Vec<u8>>() + size_of::<PartitionScatter<u64>>());
+    let bytes =
+        2048 * (2 * size_of::<Vec<u8>>() + size_of::<PartitionScatter<u64>>() + size_of::<usize>());
     for limit in [bytes - 1, bytes] {
         let pool: std::sync::Arc<dyn MemoryPool> =
             std::sync::Arc::new(GreedyMemoryPool::new(limit));
@@ -921,5 +922,695 @@ fn wide_empty_string_scatter_transfers_only_live_backing() {
     let mut tracked = TrackedReservation::new("worker", &pool);
     run_wide_empty_string_scatter_ingest(&mut worker, &mut tracked, &aggs, &spec, &pool, plan);
     assert_wide_empty_string_merge_transfer(worker, tracked, &layout, &aggs, &pool, (plan, limit));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Wide-fanout scatter keeps initial per-worker allocation bounded to ~2 MiB
+/// across 2,048 partitions and doubles progressively up to the full block cap.
+#[test]
+fn wide_progressive_scatter_blocks_bound_initial_footprint_and_ramp_to_full() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use std::sync::Arc;
+
+    let plan = PartitionPlan::with_bits(11);
+    let raw_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let (depot, pool) = RegionDepot::for_pool(raw_pool);
+    let aggs = [AggKind::CountStar];
+    let spec = ScatterSpec::build(&aggs);
+    let mut worker = WorkerKeyState::<u64>::new_with_plan_and_depot(
+        &aggs,
+        &spec,
+        Some(&pool),
+        Some(Arc::clone(&depot)),
+        plan,
+    )
+    .expect("wide worker")
+    .with_l2_max_entries(0);
+
+    let dir_bytes = worker.allocated_bytes();
+    let mut stage = IngestSwwcRunStage::from_state(&mut worker).expect("swwc stage");
+    for p in 0..plan.num_partitions() {
+        stage.push_run(p as u64, p as u64, 1, &mut worker);
+    }
+    stage.flush(&mut worker);
+    worker.take_oom_err().expect("flush admitted");
+    assert_eq!(worker.scatter_credit, 0);
+    assert_eq!(pool.reserved(), worker.allocated_bytes());
+
+    // Initial active scatter payload across all 2,048 partitions stays near ~2 MiB
+    // (vs ~72 MiB if every partition eagerly allocated a 36 KiB block).
+    let active_payload = worker.allocated_bytes() - dir_bytes;
+    assert!(
+        active_payload <= (4 << 20),
+        "wide 2,048-partition first-touch footprint must stay compact, got {active_payload} B"
+    );
+
+    // Pushing runs into partition 0 ramps block capacities monotonically up to full cap.
+    let full_cap = worker.block_records[1];
+    let total_runs = full_cap * 3;
+    let keys: Vec<u64> = (0..total_runs as u64).collect();
+    let lens = vec![1u16; total_runs];
+    worker.push_scatter_rle_burst(0, &keys, &lens);
+    worker.take_oom_err().expect("ramp admitted");
+    assert_eq!(worker.scatter_credit, 0);
+    assert_eq!(pool.reserved(), worker.allocated_bytes());
+
+    let caps: Vec<usize> = worker.completed_scatter_parts[0]
+        .iter()
+        .map(|b| b.keys.len())
+        .collect();
+    assert!(
+        caps.len() >= 6,
+        "expected geometric ramp blocks, got {caps:?}"
+    );
+    assert!(caps[0] < full_cap);
+    assert_eq!(*caps.last().expect("non-empty"), full_cap);
+    for pair in caps.windows(2) {
+        assert!(
+            pair[0] <= pair[1],
+            "block sizes must be monotonic: {caps:?}"
+        );
+    }
+
+    drop(worker);
+    depot.trim();
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Batched payload scatter and SWWC flush leave zero leaked credit on normal
+/// completion and immediately release remaining credit on cancellation.
+#[test]
+fn batched_scatter_rollover_settles_credit_on_completion_and_cancel() {
+    use super::super::super::agg_state::ResolvedScatterCol;
+    use arrow::datatypes::DataType;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use std::sync::Arc;
+
+    let plan = PartitionPlan::with_bits(11);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let aggs = [AggKind::Sum {
+        proj_col: 0,
+        input_type: DataType::Int64,
+        output_type: DataType::Int64,
+        input_nullable: true,
+    }];
+    let spec = ScatterSpec::build(&aggs);
+    let cancel = CancellationToken::new();
+    let mut worker = WorkerKeyState::<u128>::new_with_plan(&aggs, &spec, Some(&pool), plan)
+        .expect("worker")
+        .with_cancel(cancel.clone())
+        .with_l2_max_entries(0);
+
+    let rows = 4_096usize;
+    let keys: Vec<u128> = (0..rows as u128).collect();
+    let cols = [ResolvedScatterCol::I64 {
+        vals: (0..i64::try_from(rows).expect("rows fits i64")).collect(),
+        valid: (0..rows).map(|i| u8::from(i % 7 != 0)).collect(),
+        has_nulls: true,
+    }];
+    let mut work = SegmentWorkBufs::default();
+    let hashes = worker.scatter_fixed_slice_with_cols(
+        &keys,
+        RowSelection::Dense,
+        0,
+        ResolvedSegment {
+            cols: &cols,
+            agg_to_col: &spec.agg_to_col,
+        },
+        &mut work,
+    );
+    assert_eq!(hashes, rows);
+    worker.take_oom_err().expect("single-pass wide scatter");
+    assert_eq!(worker.scatter_credit, 0);
+    assert_eq!(
+        pool.reserved(),
+        worker.allocated_bytes() + work.allocated_bytes()
+    );
+
+    // Cancelling before a rollover batch releases all pre-admitted credit immediately.
+    let reserved_before = pool.reserved();
+    cancel.cancel();
+    let extra_keys: Vec<u128> = (rows as u128..(rows * 2) as u128).collect();
+    let _ = worker.scatter_fixed_slice_with_cols(
+        &extra_keys,
+        RowSelection::Dense,
+        0,
+        ResolvedSegment {
+            cols: &cols,
+            agg_to_col: &spec.agg_to_col,
+        },
+        &mut work,
+    );
+    assert_eq!(worker.scatter_credit, 0);
+    assert_eq!(pool.reserved(), reserved_before);
+    assert!(matches!(
+        worker.take_oom_err(),
+        Err(DataFusionError::Execution(msg)) if msg == "query cancelled"
+    ));
+
+    drop((work, worker));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Sums all streamed counts across every partition of `finished`.
+fn total_streamed_counts<K: GroupKey>(
+    finished: &FinishedWorkerParts<K>,
+    num_parts: usize,
+    aggs: &[AggKind],
+) -> u64 {
+    let mut total = 0u64;
+    for p in 0..num_parts {
+        finished
+            .stream_partition_counts(p, aggs, None, |_, c| total += c)
+            .expect("stream counts");
+    }
+    total
+}
+
+/// Ingests one primitive-code `FixedPlusStr` test segment into `(main, empty_str)`.
+fn ingest_test_fps_dict_segment(
+    main: &mut WorkerKeyState<super::super::super::key_layout::CompactFixed64StrKey>,
+    empty_str: &mut Option<Box<WorkerKeyState<u64>>>,
+    pool: &Arc<dyn MemoryPool>,
+    (aggs, spec): (&[AggKind], &ScatterSpec),
+    scratch: &mut WorkerScratch<'_>,
+    (values, codes, fixed): (&vortex::array::ArrayRef, Vec<u32>, &[u64]),
+) {
+    use super::super::super::vector::DictCodes;
+    use super::super::fixed::{DictSlice, LazyEmptyLane, ingest_fixed_plus_str_dict_count_only};
+    use vortex::array::{arrays::PrimitiveArray, validity::Validity};
+    use vortex::buffer::Buffer;
+
+    let len = codes.len();
+    let dict_codes = DictCodes::Primitive(PrimitiveArray::new(
+        Buffer::from(codes),
+        Validity::NonNullable,
+    ));
+    ingest_fixed_plus_str_dict_count_only(
+        main,
+        LazyEmptyLane {
+            state: empty_str,
+            pool: Some(pool),
+            scatter_spec: spec,
+        },
+        DictSlice {
+            codes: &dict_codes,
+            codes_validity: &vortex::mask::Mask::new_true(len),
+            values,
+            offset: 0,
+            len,
+        },
+        aggs,
+        scratch,
+        fixed,
+    )
+    .expect("dict ingest");
+}
+
+/// `FixedPlusStr` count-only dictionary ingestion keeps `empty_str` unallocated
+/// when no `""` rows occur, uses SWWC for scattered `main`, collapses repeated
+/// `(fixed, code)` runs, and shares `main`'s depot once `""` rows arrive.
+#[test]
+fn fixed_plus_str_count_only_keeps_empty_lane_lazy_and_collapses_code_runs() {
+    use super::super::super::{
+        german_str::{BYTE_HASHER_SEED, SharedBorrowedDictRegistry},
+        key_layout::CompactFixed64StrKey,
+        vector::DictValuesCache,
+    };
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use std::sync::Arc;
+    use vortex::array::{IntoArray as _, arrays::VarBinViewArray};
+
+    let raw_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let (depot, pool) = RegionDepot::for_pool(raw_pool);
+    let aggs = [AggKind::CountStar];
+    let spec = ScatterSpec::build(&aggs);
+    let plan = PartitionPlan::with_bits(4);
+    let mut main = WorkerKeyState::<CompactFixed64StrKey>::new_with_plan_and_depot(
+        &aggs,
+        &spec,
+        Some(&pool),
+        Some(Arc::clone(&depot)),
+        plan,
+    )
+    .expect("main lane")
+    .with_l2_max_entries(0);
+    let mut empty_str: Option<Box<WorkerKeyState<u64>>> = None;
+
+    let values = VarBinViewArray::from_iter_str(["", "alpha", "beta"]).into_array();
+    let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
+    let mut local_dicts = Vec::new();
+    let mut arena = StrArena::new();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let mut dict_cache = DictValuesCache::new(&pool);
+    let mut ctx = vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
+    {
+        let mut scratch = WorkerScratch {
+            shared_dicts: &shared_dicts,
+            local_dicts: &mut local_dicts,
+            arena: &mut arena,
+            hasher: &hasher,
+            dict_cache: &mut dict_cache,
+            shared_eval: None,
+            ctx: &mut ctx,
+        };
+        ingest_test_fps_dict_segment(
+            &mut main,
+            &mut empty_str,
+            &pool,
+            (&aggs, &spec),
+            &mut scratch,
+            (&values, vec![1, 1, 1, 2, 2, 1], &[10, 10, 10, 10, 10, 20]),
+        );
+        assert!(empty_str.is_none());
+        assert_eq!(main.total_scattered_entries(), 3);
+
+        ingest_test_fps_dict_segment(
+            &mut main,
+            &mut empty_str,
+            &pool,
+            (&aggs, &spec),
+            &mut scratch,
+            (&values, vec![0, 0, 0, 1], &[42, 42, 42, 20]),
+        );
+    }
+    let es = empty_str.as_ref().expect("empty_str initialized lazily");
+    assert!(Arc::ptr_eq(
+        es.depot.as_ref().expect("es depot"),
+        main.depot.as_ref().expect("main depot")
+    ));
+    let finished_main = main.finish(0, &aggs).expect("finish main");
+    let finished_es = empty_str.expect("es").finish(0, &aggs).expect("finish es");
+    assert_eq!(
+        total_streamed_counts(&finished_main, plan.num_partitions(), &aggs),
+        7
+    );
+    assert_eq!(
+        total_streamed_counts(&finished_es, plan.num_partitions(), &aggs),
+        3
+    );
+    drop((finished_main, finished_es, shared_dicts, dict_cache));
+    depot.trim();
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Collects `count` distinct `u64` keys whose `hash_fixed()` routes to `target_part`.
+fn keys_for_partition(plan: PartitionPlan, target_part: usize, count: usize) -> Vec<u64> {
+    let mut keys = Vec::with_capacity(count);
+    let mut candidate = 0u64;
+    while keys.len() < count {
+        if plan.partition_for_hash(candidate.hash_fixed()) == target_part {
+            keys.push(candidate);
+        }
+        candidate += 1;
+    }
+    keys
+}
+
+/// Cross-partition spill drains `completed_scatter_parts` across all partitions
+/// while retaining active second-stage blocks; subsequent distinct scalar appends
+/// must honor the preserved admitted logical limit, never grow backing vectors
+/// without reservation, and settle all charges to `0` on cancellation/drop.
+#[test]
+fn cross_partition_spill_preserves_active_block_limit_and_scalar_admission() {
+    use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use std::sync::Arc;
+
+    let plan = PartitionPlan::with_bits(11);
+    let aggs = [AggKind::CountStar];
+    let spec = ScatterSpec::build(&aggs);
+    let dir_bytes = WorkerKeyState::<u64>::directory_bytes(plan.num_partitions(), spec.cols.len());
+    let pool_limit = dir_bytes
+        + crate::oracle::vortex_engine::ingest::spill::spill_store_base_bytes(
+            plan.num_partitions(),
+        )
+        + (5 << 20);
+    let raw_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_limit));
+    let (depot, pool) = RegionDepot::for_pool(raw_pool);
+    let disk_manager = DiskManagerBuilder::default()
+        .with_mode(DiskManagerMode::OsTmpDirectory)
+        .build()
+        .expect("disk manager");
+    let cancel = CancellationToken::new();
+    let mut worker = WorkerKeyState::<u64>::new_with_plan_and_depot(
+        &aggs,
+        &spec,
+        Some(&pool),
+        Some(Arc::clone(&depot)),
+        plan,
+    )
+    .expect("wide worker")
+    .with_disk_manager(Arc::new(disk_manager))
+    .with_cancel(cancel.clone())
+    .with_l2_max_entries(0);
+
+    let (p0, p1) = (0usize, 1usize);
+    let stage0_limit = worker.block_records_for_index(0, true);
+    let stage1_limit = worker.block_records_for_index(1, true);
+    assert!(stage1_limit > stage0_limit);
+
+    let p0_keys = keys_for_partition(plan, p0, stage0_limit + stage1_limit + 8);
+    let arena = StrArena::new();
+    let store = StrStore::single(&[], arena.as_slice());
+    let partial_stage1 = stage0_limit + 10;
+    for &k in &p0_keys[..stage0_limit + partial_stage1] {
+        worker.scatter_count_only_row(k, k.hash_fixed(), &store);
+    }
+    worker.take_oom_err().expect("p0 stage1 setup");
+    assert_eq!(worker.completed_scatter_parts[p0].len(), 1);
+    assert_eq!(worker.active_block_limit(p0, true), stage1_limit);
+
+    let mut next_p1 = 1u64;
+    while worker.spilled_records() == 0 {
+        let burst: Vec<u64> = (next_p1..next_p1 + 32).collect();
+        next_p1 += 32;
+        worker.push_scatter_rle_burst(p1, &burst, &[1u16; 32]);
+        worker.take_oom_err().expect("p1 spill burst");
+    }
+    assert!(worker.completed_scatter_parts[p0].is_empty());
+    assert_eq!(worker.scatter_parts[p0].keys.len(), partial_stage1);
+    assert_eq!(worker.active_block_limit(p0, true), stage1_limit);
+
+    assert_post_spill_scalar_appends_and_cancel(
+        &mut worker,
+        (&p0_keys, stage0_limit, partial_stage1, stage1_limit),
+        (&aggs, &arena, &store),
+        (&pool, pool_limit, &cancel),
+    );
+    drop(worker);
+    depot.trim();
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Verifies distinct scalar appends after cross-partition spill stay within the
+/// admitted backing capacity, roll cleanly at `stage1_limit`, and honor cancel.
+fn assert_post_spill_scalar_appends_and_cancel(
+    worker: &mut WorkerKeyState<u64>,
+    (p0_keys, stage0_limit, partial_stage1, stage1_limit): (&[u64], usize, usize, usize),
+    (aggs, arena, store): (&[AggKind], &StrArena, &StrStore<'_>),
+    (pool, pool_limit, cancel): (&Arc<dyn MemoryPool>, usize, &CancellationToken),
+) {
+    let p0 = 0usize;
+    let keys_cap_before = worker.scatter_parts[p0].keys.capacity();
+    let rle_cap_before = worker.scatter_parts[p0].run_lens.capacity();
+    let cursor = stage0_limit + partial_stage1;
+    for (i, &k) in p0_keys[cursor..stage0_limit + stage1_limit]
+        .iter()
+        .enumerate()
+    {
+        match i % 3 {
+            0 => worker.scatter_count_only_row(k, k.hash_fixed(), store),
+            1 => worker.ingest_count_only_run(k, k.hash_fixed(), 2, aggs, &[], arena),
+            _ => worker.ingest_count_run(k, k.hash_fixed(), 3, aggs, &[], arena),
+        }
+    }
+    worker.take_oom_err().expect("fill remaining stage1 slots");
+    assert_eq!(worker.scatter_parts[p0].keys.len(), stage1_limit);
+    assert_eq!(worker.scatter_parts[p0].keys.capacity(), keys_cap_before);
+    assert_eq!(worker.scatter_parts[p0].run_lens.capacity(), rle_cap_before);
+
+    let rollover_key = p0_keys[stage0_limit + stage1_limit];
+    worker.scatter_count_only_row(rollover_key, rollover_key.hash_fixed(), store);
+    worker.take_oom_err().expect("post-spill rollover admitted");
+    assert_eq!(worker.scatter_parts[p0].keys.len(), 1);
+    assert!(worker.scatter_parts[p0].keys.len() <= worker.scatter_parts[p0].keys.capacity());
+    assert!(
+        worker.scatter_parts[p0].run_lens.len() <= worker.scatter_parts[p0].run_lens.capacity()
+    );
+    assert!(pool.reserved() <= pool_limit);
+
+    let next_limit = worker.active_block_limit(p0, true);
+    let cancel_keys = keys_for_partition(worker.partition_plan(), p0, next_limit + 2);
+    for &k in &cancel_keys[1..next_limit] {
+        worker.scatter_count_only_row(k, k.hash_fixed(), store);
+    }
+    worker.take_oom_err().expect("fill before cancel");
+    assert_eq!(worker.scatter_parts[p0].keys.len(), next_limit);
+    let cap_at_cancel = worker.scatter_parts[p0].keys.capacity();
+    let reserved_before_cancel = pool.reserved();
+
+    cancel.cancel();
+    let blocked_key = cancel_keys[next_limit];
+    worker.ingest_count_run(blocked_key, blocked_key.hash_fixed(), 1, aggs, &[], arena);
+    assert_eq!(worker.scatter_parts[p0].keys.len(), next_limit);
+    assert_eq!(worker.scatter_parts[p0].keys.capacity(), cap_at_cancel);
+    assert_eq!(pool.reserved(), reserved_before_cancel);
+    assert!(matches!(
+        worker.take_oom_err(),
+        Err(DataFusionError::Execution(msg)) if msg == "query cancelled"
+    ));
+}
+
+/// Failed wide-route speculation must not retain partial scratch or reservation
+/// bytes that starve the smaller `block_records`-sized fallback.
+#[test]
+fn speculative_wide_route_refusal_does_not_starve_fallback() {
+    use arrow::datatypes::DataType;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use std::sync::Arc;
+
+    let plan = PartitionPlan::with_bits(11);
+    let aggs = [AggKind::Sum {
+        proj_col: 0,
+        input_type: DataType::Int64,
+        output_type: DataType::Int64,
+        input_nullable: false,
+    }];
+    let spec = ScatterSpec::build(&aggs);
+    let base = WorkerKeyState::<u128>::directory_bytes(plan.num_partitions(), spec.cols.len());
+    let grant_over_base = 26_000usize;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(base + grant_over_base));
+    let mut worker = WorkerKeyState::<u128>::new_with_plan(&aggs, &spec, Some(&pool), plan)
+        .expect("worker")
+        .with_l2_max_entries(0);
+    let records = worker.block_records[0];
+    assert_eq!(records, 1_362);
+
+    let mut work = SegmentWorkBufs::default();
+    assert!(!worker.try_prepare_wide_routes(&mut work, 8_192));
+    assert_eq!(work.allocated_bytes(), 0);
+    assert_eq!(pool.reserved(), base);
+    assert!(worker.take_oom_err().is_ok());
+
+    let expected_fallback_bytes = plan.num_partitions() * size_of::<usize>() + records * 7;
+    assert_eq!(expected_fallback_bytes, 25_918);
+    assert!(worker.prepare_scatter_routes(&mut work, records));
+    assert_eq!(work.allocated_bytes(), expected_fallback_bytes);
+    assert_eq!(pool.reserved(), base + expected_fallback_bytes);
+    worker.take_oom_err().expect("fallback routes fit cleanly");
+    drop((work, worker));
+    assert_eq!(pool.reserved(), 0);
+
+    assert_e2e_wide_fallback_under_tight_grant(plan, &aggs, &spec, grant_over_base, 25_918);
+}
+
+/// Verifies `scatter_fixed_slice_with_cols` succeeds on 8,192 rows across
+/// 2,048 warmed partitions when only 26,000 B of pool headroom remains.
+fn assert_e2e_wide_fallback_under_tight_grant(
+    plan: PartitionPlan,
+    aggs: &[AggKind],
+    spec: &ScatterSpec,
+    grant_bytes: usize,
+    expected_fallback_bytes: usize,
+) {
+    use super::super::super::agg_state::ResolvedScatterCol;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use std::sync::Arc;
+
+    let e2e_limit = 16 << 20;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(e2e_limit));
+    let mut worker = WorkerKeyState::<u128>::new_with_plan(aggs, spec, Some(&pool), plan)
+        .expect("e2e worker")
+        .with_l2_max_entries(0);
+
+    let mut per_part = vec![None::<u128>; plan.num_partitions()];
+    let (mut found, mut cand) = (0usize, 0u128);
+    while found < plan.num_partitions() {
+        let p = plan.partition_for_hash(cand.hash_fixed());
+        if per_part[p].is_none() {
+            per_part[p] = Some(cand);
+            found += 1;
+        }
+        cand += 1;
+    }
+    let warm_keys: Vec<u128> = per_part.into_iter().map(Option::unwrap).collect();
+    let warm_cols = [ResolvedScatterCol::I64 {
+        vals: vec![1i64; warm_keys.len()],
+        valid: Vec::new(),
+        has_nulls: false,
+    }];
+    let mut warm_work = SegmentWorkBufs::default();
+    let _ = worker.scatter_fixed_slice_with_cols(
+        &warm_keys,
+        RowSelection::Dense,
+        0,
+        ResolvedSegment {
+            cols: &warm_cols,
+            agg_to_col: &spec.agg_to_col,
+        },
+        &mut warm_work,
+    );
+    worker.take_oom_err().expect("warm scatter");
+    drop(warm_work);
+
+    let sibling = MemoryConsumer::new("sibling_pin").register(&pool);
+    let pin_bytes = e2e_limit - pool.reserved() - grant_bytes;
+    sibling.try_grow(pin_bytes).expect("pin headroom");
+    assert_eq!(e2e_limit - pool.reserved(), grant_bytes);
+
+    let mut keys_8192 = Vec::with_capacity(8_192);
+    for _ in 0..4 {
+        keys_8192.extend_from_slice(&warm_keys);
+    }
+    let cols_8192 = [ResolvedScatterCol::I64 {
+        vals: vec![5i64; 8_192],
+        valid: Vec::new(),
+        has_nulls: false,
+    }];
+    let mut fresh_work = SegmentWorkBufs::default();
+    let hashes = worker.scatter_fixed_slice_with_cols(
+        &keys_8192,
+        RowSelection::Dense,
+        0,
+        ResolvedSegment {
+            cols: &cols_8192,
+            agg_to_col: &spec.agg_to_col,
+        },
+        &mut fresh_work,
+    );
+    assert_eq!(hashes, 8_192);
+    worker.take_oom_err().expect("fallback scatter must fit");
+    assert_eq!(worker.total_scattered_entries(), warm_keys.len() + 8_192);
+    assert_eq!(fresh_work.allocated_bytes(), expected_fallback_bytes);
+    assert_eq!(
+        pool.reserved(),
+        pin_bytes + worker.allocated_bytes() + fresh_work.allocated_bytes()
+    );
+    drop((fresh_work, worker, sibling));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Skewed wide-fanout segments (`max_cnt > block_records`) reuse their
+/// single-pass precomputed partition indices across chunks without re-hashing.
+#[test]
+fn wide_skew_scatter_reuses_single_pass_routes_without_rehashing() {
+    use arrow::datatypes::DataType;
+
+    let plan = PartitionPlan::with_bits(11);
+    let aggs = [AggKind::Sum {
+        proj_col: 0,
+        input_type: DataType::Int64,
+        output_type: DataType::Int64,
+        input_nullable: false,
+    }];
+    let spec = ScatterSpec::build(&aggs);
+
+    let hot_k0 = 0u128;
+    let hot_part = plan.partition_for_hash(hot_k0.hash_fixed());
+    let hot_k1 = (1u128..1_000_000)
+        .find(|&k| plan.partition_for_hash(k.hash_fixed()) == hot_part)
+        .expect("second hot key");
+    let cold_k = (1u128..1_000_000)
+        .find(|&k| plan.partition_for_hash(k.hash_fixed()) != hot_part)
+        .expect("cold key");
+
+    for use_selected in [false, true] {
+        assert_wide_skew_scatter_mode(plan, &aggs, &spec, (hot_k0, hot_k1, cold_k), use_selected);
+    }
+}
+
+/// Exercises skewed wide-fanout scatter under either dense or selected rows and
+/// verifies single-pass route reuse, exact payload sums, and zero settlement.
+fn assert_wide_skew_scatter_mode(
+    plan: PartitionPlan,
+    aggs: &[AggKind],
+    spec: &ScatterSpec,
+    (hot_k0, hot_k1, cold_k): (u128, u128, u128),
+    use_selected: bool,
+) {
+    use super::super::super::agg_state::{ResolvedScatterCol, TypedScatterCol};
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use std::sync::Arc;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let mut worker = WorkerKeyState::<u128>::new_with_plan(aggs, spec, Some(&pool), plan)
+        .expect("worker")
+        .with_l2_max_entries(0);
+    let rows = worker.block_records[0] * 2 + 123;
+    let keys: Vec<u128> = (0..rows)
+        .map(|i| match (i % 5 == 0, i % 2 == 0) {
+            (true, _) => cold_k,
+            (false, true) => hot_k0,
+            (false, false) => hot_k1,
+        })
+        .collect();
+    let selected: Vec<u32> = (0..rows)
+        .map(|i| u32::try_from(i * 2 + 1).expect("row fits u32"))
+        .collect();
+    let col_len = if use_selected { rows * 2 + 2 } else { rows };
+    let vals: Vec<i64> = (0..col_len)
+        .map(|i| i64::try_from(i + 1).expect("val fits i64"))
+        .collect();
+    let cols = [ResolvedScatterCol::I64 {
+        vals: vals.clone(),
+        valid: Vec::new(),
+        has_nulls: false,
+    }];
+    let selection = if use_selected {
+        RowSelection::Selected(&selected)
+    } else {
+        RowSelection::Dense
+    };
+
+    let mut work = SegmentWorkBufs::default();
+    let hashes = worker.scatter_fixed_slice_with_cols(
+        &keys,
+        selection,
+        0,
+        ResolvedSegment {
+            cols: &cols,
+            agg_to_col: &spec.agg_to_col,
+        },
+        &mut work,
+    );
+    worker.take_oom_err().expect("skew wide scatter");
+    assert_eq!(hashes, rows);
+    assert_eq!(work.part_indices_u16.len(), rows);
+    assert_eq!(worker.total_scattered_entries(), rows);
+    assert_eq!(
+        pool.reserved(),
+        worker.allocated_bytes() + work.allocated_bytes()
+    );
+
+    let expected_sum: i64 = (0..rows)
+        .map(|i| {
+            vals[if use_selected {
+                selected[i] as usize
+            } else {
+                i
+            }]
+        })
+        .sum();
+    let finished = worker.finish(0, aggs).expect("finish");
+    let (mut actual_rows, mut actual_sum) = (0usize, 0i64);
+    for block in finished.scattered.iter().flatten() {
+        actual_rows += block.keys.len();
+        assert!(
+            matches!(block.cols[0], TypedScatterCol::I64(_)),
+            "expected i64 scatter col"
+        );
+        actual_sum += (0..block.cols[0].len())
+            .map(|row| {
+                block.cols[0]
+                    .get_i64(row)
+                    .expect("non-null i64 scatter value")
+            })
+            .sum::<i64>();
+    }
+    assert_eq!(actual_rows, rows);
+    assert_eq!(actual_sum, expected_sum);
+    drop((finished, work));
     assert_eq!(pool.reserved(), 0);
 }

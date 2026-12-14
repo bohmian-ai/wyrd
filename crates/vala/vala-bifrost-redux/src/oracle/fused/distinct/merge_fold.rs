@@ -712,7 +712,7 @@ pub(super) fn fold_filtered_pairs_into_merge_table<K: MergeGroupKey, V: Distinct
         arena: ctx.arena,
         hasher: ctx.hasher,
         cancel: ctx.cancel,
-        max_pair_slots: dedup.seen.capacity(),
+        max_pair_slots: dedup.bounded_capacity(),
         filter_by_group_hash: false,
         partial_region_bytes: collect_values.then_some(dedup_budget),
     };

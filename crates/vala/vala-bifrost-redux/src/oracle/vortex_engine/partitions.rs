@@ -177,14 +177,11 @@ impl<K: GroupKey> PartitionScatter<K> {
         } else {
             cap.saturating_mul(size_of::<K>())
         };
-        let effective_cap = key_bytes
-            .checked_div(size_of::<K>())
-            .map_or(cap, |n| n.max(cap));
         let run_len_bytes = if with_rle && template.cols.is_empty() {
             if has_depot {
-                RegionDepot::pooled_vec_capacity_bytes::<u16>(effective_cap)
+                RegionDepot::pooled_vec_capacity_bytes::<u16>(cap)
             } else {
-                effective_cap.saturating_mul(size_of::<u16>())
+                cap.saturating_mul(size_of::<u16>())
             }
         } else {
             0
@@ -192,17 +189,17 @@ impl<K: GroupKey> PartitionScatter<K> {
         let col_bytes: usize = template
             .cols
             .iter()
-            .map(|c| c.estimated_reserve_bytes(effective_cap))
+            .map(|c| c.estimated_reserve_bytes(cap))
             .sum();
         key_bytes
             .saturating_add(run_len_bytes)
             .saturating_add(col_bytes)
     }
 
-    /// Creates a pre-allocated [`PartitionScatter`] with capacity at least `cap`
+    /// Creates a pre-allocated [`PartitionScatter`] with logical capacity `cap`
     /// matching `template`'s column schema, leasing large `keys` and `run_lens`
-    /// buffers (`>= 4 KiB`) from `depot` when present and sizing `cols` to match
-    /// `keys.capacity()`.
+    /// buffers (`>= 4 KiB`) from `depot` when present and sizing `cols` to
+    /// `cap` so rounded key pages never oversize payload or RLE vectors.
     pub(crate) fn with_capacity_like_in(
         template: &Self,
         cap: usize,
@@ -269,19 +266,18 @@ impl<K: GroupKey> PartitionScatter<K> {
             };
         }
 
-        let effective_cap = self.keys.capacity().max(cap);
         for col in &mut self.cols {
-            col.reserve(effective_cap);
+            col.reserve(cap);
         }
 
         if with_rle && self.cols.is_empty() {
             let max_rle_bytes = if depot.is_some() {
-                RegionDepot::pooled_vec_capacity_bytes::<u16>(effective_cap)
+                RegionDepot::pooled_vec_capacity_bytes::<u16>(cap)
             } else {
-                effective_cap.saturating_mul(size_of::<u16>())
+                cap.saturating_mul(size_of::<u16>())
             };
             let rle_reusable = self.run_lens.is_empty()
-                && self.run_lens.capacity() >= effective_cap
+                && self.run_lens.capacity() >= cap
                 && self
                     .run_lens
                     .capacity()
@@ -295,9 +291,9 @@ impl<K: GroupKey> PartitionScatter<K> {
                     old_depot.put_vec(old_rle);
                 }
                 self.run_lens = if let Some(ref d) = depot {
-                    d.take_vec_bounded(effective_cap, max_rle_bytes)
+                    d.take_vec_bounded(cap, max_rle_bytes)
                 } else {
-                    Vec::with_capacity(effective_cap)
+                    Vec::with_capacity(cap)
                 };
             }
         } else if self.run_lens.capacity() > 0 {

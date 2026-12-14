@@ -3,7 +3,8 @@ use super::{
     DictCodeRef, DictComparisonScratch, DictRegistry, DistinctValKind, DistinctValue, IngestBudget,
     IngestReservationPool, InlineOrHeap, LOCAL_DEDUP_BYPASS_MISS_STREAK, LOCAL_DEDUP_DIRECT_SLOTS,
     LOCAL_DEDUP_REPROBE_INTERVAL, LOCAL_DEDUP_REPROBE_WINDOW, PartitionPlan, SWWC_STACK_PARTITIONS,
-    TrackedReservation, append_blocks, block_list_bytes, combine_pair_hash,
+    ScatterBlockPolicy, TrackedReservation, append_blocks, append_scatter_burst_with_policy,
+    block_list_bytes, combine_pair_hash,
 };
 
 /// Returns `true` when a group column of Arrow type `dt` is string or binary
@@ -118,21 +119,18 @@ impl<V: DistinctValue> DictLocalDedupFront<V> {
         }
     }
 
-    /// Probes or updates the direct-mapped slot for `pair`, resolving bytes
-    /// from `dicts` only on hash match.
+    /// Fast warm-path probe/update once `self.slots` is already initialized.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if lazy allocation
-    /// exceeds `budget`.
+    /// Propagates front-coded dictionary comparison errors from
+    /// [`DictRegistry::try_eq_ref`].
     #[inline]
-    fn try_absorb(
+    fn try_absorb_warm(
         &mut self,
         pair: DictDistinctPair<V>,
         arena: &ByteArena,
         dicts: &DictRegistry,
-        budget: &mut IngestBudget<'_>,
-        pending_block_bytes: usize,
     ) -> DataFusionResult<bool> {
         if self.bypass_remaining > 0 {
             self.bypass_remaining -= 1;
@@ -145,7 +143,6 @@ impl<V: DistinctValue> DictLocalDedupFront<V> {
             }
             return Ok(false);
         }
-
         let nz_hash = if pair.pair_hash == 0 {
             1
         } else {
@@ -153,40 +150,6 @@ impl<V: DistinctValue> DictLocalDedupFront<V> {
         };
         let slot_idx = usize::try_from(nz_hash & ((LOCAL_DEDUP_DIRECT_SLOTS - 1) as u64))
             .expect("direct dedup slot index fits in usize");
-
-        if self.slots.is_empty() {
-            let front_bytes =
-                LOCAL_DEDUP_DIRECT_SLOTS.saturating_mul(size_of::<DictDirectDedupSlot<V>>());
-            if pending_block_bytes > 0 {
-                budget.reservation.try_grow_to(
-                    budget
-                        .accounted
-                        .saturating_add(front_bytes)
-                        .saturating_add(pending_block_bytes),
-                )?;
-            }
-            budget.pre_admit(front_bytes)?;
-            self.slots = vec![
-                DictDirectDedupSlot {
-                    hash: 0,
-                    key: DictCodeRef::NULL,
-                    val: V::ZERO,
-                };
-                LOCAL_DEDUP_DIRECT_SLOTS
-            ];
-            self.slots[slot_idx] = DictDirectDedupSlot {
-                hash: nz_hash,
-                key: pair.key,
-                val: pair.val,
-            };
-            self.miss_streak = 1;
-            #[cfg(test)]
-            {
-                self.occupied = 1;
-            }
-            return Ok(false);
-        }
-
         let slot = &mut self.slots[slot_idx];
         if slot.hash == nz_hash
             && slot.val.eq_val(pair.val, arena)
@@ -196,7 +159,6 @@ impl<V: DistinctValue> DictLocalDedupFront<V> {
             self.hits = self.hits.saturating_add(1);
             return Ok(true);
         }
-
         #[cfg(test)]
         {
             if slot.hash == 0 {
@@ -213,6 +175,64 @@ impl<V: DistinctValue> DictLocalDedupFront<V> {
         self.miss_streak = self.miss_streak.saturating_add(1);
         if self.miss_streak >= LOCAL_DEDUP_BYPASS_MISS_STREAK {
             self.bypass_remaining = LOCAL_DEDUP_REPROBE_INTERVAL;
+        }
+        Ok(false)
+    }
+
+    /// Probes or updates the direct-mapped slot for `pair`, resolving bytes
+    /// from `dicts` only on hash match.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if lazy allocation
+    /// exceeds `budget`.
+    #[inline]
+    fn try_absorb(
+        &mut self,
+        pair: DictDistinctPair<V>,
+        arena: &ByteArena,
+        dicts: &DictRegistry,
+        budget: &mut IngestBudget<'_>,
+        pending_block_bytes: usize,
+    ) -> DataFusionResult<bool> {
+        if !self.slots.is_empty() {
+            return self.try_absorb_warm(pair, arena, dicts);
+        }
+        let nz_hash = if pair.pair_hash == 0 {
+            1
+        } else {
+            pair.pair_hash
+        };
+        let slot_idx = usize::try_from(nz_hash & ((LOCAL_DEDUP_DIRECT_SLOTS - 1) as u64))
+            .expect("direct dedup slot index fits in usize");
+        let front_bytes =
+            LOCAL_DEDUP_DIRECT_SLOTS.saturating_mul(size_of::<DictDirectDedupSlot<V>>());
+        if pending_block_bytes > 0 {
+            budget.reservation.try_grow_to(
+                budget
+                    .accounted
+                    .saturating_add(front_bytes)
+                    .saturating_add(pending_block_bytes),
+            )?;
+        }
+        budget.pre_admit(front_bytes)?;
+        self.slots = vec![
+            DictDirectDedupSlot {
+                hash: 0,
+                key: DictCodeRef::NULL,
+                val: V::ZERO,
+            };
+            LOCAL_DEDUP_DIRECT_SLOTS
+        ];
+        self.slots[slot_idx] = DictDirectDedupSlot {
+            hash: nz_hash,
+            key: pair.key,
+            val: pair.val,
+        };
+        self.miss_streak = 1;
+        #[cfg(test)]
+        {
+            self.occupied = 1;
         }
         Ok(false)
     }
@@ -350,11 +370,10 @@ impl<V: DistinctValue> DictDistinctWorkerStream<V> {
         pairs: &[DictDistinctPair<V>],
         budget: &mut IngestBudget<'_>,
     ) -> DataFusionResult<()> {
-        let records = self.plan.block_records(size_of::<DictDistinctPair<V>>());
-        self.completed_bytes += super::append_scatter_burst(
+        self.completed_bytes += append_scatter_burst_with_policy(
             &mut self.active_parts[part_idx],
             &mut self.completed_parts[part_idx],
-            records,
+            ScatterBlockPolicy::for_plan::<DictDistinctPair<V>>(self.plan),
             pairs,
             Some(budget),
         )?;
@@ -482,29 +501,35 @@ impl<V: DistinctValue> DictDistinctSwwcStage<V> {
         let (val, vh) = value;
         let ph = combine_pair_hash(gh, vh);
         let pair = DictDistinctPair::new(gk, val, ph);
-        let part_idx = self.plan.partition_for_hash(gh);
-        let cur = usize::from(self.lens[part_idx]);
-        let pending_block_bytes = if stream.active_parts[part_idx].len().saturating_add(cur + 1)
-            > stream.active_parts[part_idx].capacity()
-        {
-            self.plan
-                .block_records(size_of::<DictDistinctPair<V>>())
-                .max(cur + 1)
-                .saturating_mul(size_of::<DictDistinctPair<V>>())
-        } else {
-            0
-        };
-        if stream
-            .dedup_front
-            .try_absorb(pair, arena, dicts, budget, pending_block_bytes)?
-        {
+        if stream.dedup_front.slots.is_empty() {
+            let part_idx = self.plan.partition_for_hash(gh);
+            let cur = usize::from(self.lens[part_idx]);
+            let active = &stream.active_parts[part_idx];
+            let pending_block_bytes =
+                ScatterBlockPolicy::for_plan::<DictDistinctPair<V>>(self.plan)
+                    .pending_block_bytes::<DictDistinctPair<V>>(
+                        active.len(),
+                        active.capacity(),
+                        cur + 1,
+                    );
+            if stream
+                .dedup_front
+                .try_absorb(pair, arena, dicts, budget, pending_block_bytes)?
+            {
+                return Ok(());
+            }
+        } else if stream.dedup_front.try_absorb_warm(pair, arena, dicts)? {
             return Ok(());
         }
+        let part_idx = self.plan.partition_for_hash(gh);
+        let cur = usize::from(self.lens[part_idx]);
         let bytes = val.scalar_extra_heap_bytes(arena);
-        stream.payload.include(PayloadStats {
-            largest: bytes,
-            total: bytes,
-        });
+        if bytes > 0 {
+            stream.payload.include(PayloadStats {
+                largest: bytes,
+                total: bytes,
+            });
+        }
         self.buf[part_idx][cur] = pair;
         if cur + 1 == DISTINCT_SWWC_BURST {
             stream.try_push_burst(part_idx, &self.buf[part_idx], budget)?;

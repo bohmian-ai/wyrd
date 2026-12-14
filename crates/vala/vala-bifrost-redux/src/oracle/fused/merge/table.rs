@@ -10,13 +10,14 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::physical_expr_common::binary_view_map::{FlatTagTable, prefetch_slice_element};
 use tokio_util::sync::CancellationToken;
 
-use crate::oracle::fused::distinct::{DistinctScalar, DistinctValue, push_admitted_vec_with};
+use crate::oracle::fused::distinct::{
+    DistinctScalar, DistinctValue, accumulate_vec_realloc_peak, push_admitted_vec_with,
+};
 use crate::oracle::fused::memory::estimate_flat_tag_table_bytes;
 
 use super::{
     ByteArena, MergeGroupKey, MergedGroup, PartitionMergeContext, RiderChunk, RiderKind,
     RiderState, SubSplitFilter, TrackedReservation, flat_tag_table_next_growth_peak, table_hash,
-    vec_growth_bytes_for,
 };
 
 /// Software prefetch lookahead distance for merge hash probes.
@@ -95,6 +96,10 @@ pub struct MergeTable<K: MergeGroupKey> {
     /// [`Self::try_fold_distinct_value`], and [`Self::record_post_dedup_probe`].
     #[cfg(test)]
     group_table_lookups: AtomicUsize,
+    /// Number of times retained [`FlatTagTable`] control storage was actually
+    /// cleared on a non-empty table (tests only).
+    #[cfg(test)]
+    control_clears: usize,
 }
 
 #[cfg(test)]
@@ -266,12 +271,25 @@ impl<K: MergeGroupKey> MergeTable<K> {
             post_dedup_group_reprobes: 0,
             #[cfg(test)]
             group_table_lookups: AtomicUsize::new(0),
+            #[cfg(test)]
+            control_clears: 0,
         }
     }
 
     /// Clears all entries while retaining heap allocations for reuse across
-    /// radix sub-buckets.
+    /// radix sub-buckets and partitions, skipping control-byte and dense-slot
+    /// clears when the table is already empty.
     pub fn clear(&mut self) {
+        if self.keys.is_empty() {
+            debug_assert!(self.table.is_empty());
+            self.distinct_val_bytes = 0;
+            self.last_slot = None;
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.control_clears = self.control_clears.saturating_add(1);
+        }
         self.table.clear();
         self.keys.clear();
         self.hashes.clear();
@@ -281,6 +299,14 @@ impl<K: MergeGroupKey> MergeTable<K> {
         self.distinct_val_bytes = 0;
         self.last_slot = None;
         self.dense_int_slots.fill(MERGE_DENSE_UNRESOLVED);
+    }
+
+    /// Returns the number of times retained control storage was actually
+    /// cleared on a non-empty table (tests only).
+    #[cfg(test)]
+    #[must_use]
+    pub(in crate::oracle::fused) const fn control_clears(&self) -> usize {
+        self.control_clears
     }
 
     /// Returns the number of post-dedup group re-probes recorded on this table.
@@ -368,10 +394,25 @@ impl<K: MergeGroupKey> MergeTable<K> {
         found.map(|&s| s as usize)
     }
 
-    /// Returns the allocated key-slot capacity of this table (tests only).
-    #[cfg(test)]
+    /// Returns `true` when this table's column layout matches the requested
+    /// rider count, distinct count, and `Partial` value-collection mode.
+    #[inline]
     #[must_use]
-    pub(crate) fn keys_capacity(&self) -> usize {
+    pub(in crate::oracle::fused) const fn matches_layout(
+        &self,
+        num_riders: usize,
+        num_distincts: usize,
+        collect_distinct_values: bool,
+    ) -> bool {
+        self.num_riders == num_riders
+            && self.num_distincts == num_distincts
+            && self.collect_distinct_values == collect_distinct_values
+    }
+
+    /// Returns the allocated key-slot capacity of this table.
+    #[inline]
+    #[must_use]
+    pub(in crate::oracle::fused) fn keys_capacity(&self) -> usize {
         self.keys.capacity()
     }
 
@@ -407,28 +448,46 @@ impl<K: MergeGroupKey> MergeTable<K> {
             )
     }
 
-    /// Estimates peak additional heap bytes required if inserting one new group
-    /// triggers either `FlatTagTable::grow` (covering full replacement peak
-    /// while the old table stays live) or independent vector growth.
+    /// Estimates the exact transient peak bytes above [`Self::allocated_bytes`]
+    /// if inserting one new group triggers `FlatTagTable::grow` or sequential
+    /// geometric resizing of any flat storage vector, capturing simultaneous
+    /// `old + next` buffer overlap while each container reallocates. Returns
+    /// `0` on the steady-state fast path when spare capacity exists.
     #[inline]
-    fn next_insert_peak_growth_bytes(&self) -> (usize, usize) {
+    pub(in crate::oracle::fused) fn next_insert_peak_growth_bytes(&self) -> usize {
+        let mut running_net = 0usize;
+        let mut peak_delta = 0usize;
         let table_peak = flat_tag_table_next_growth_peak(&self.table);
-        let mut vec_growth = vec_growth_bytes_for(&self.keys, 1);
-        if K::STORES_HASH {
-            vec_growth = vec_growth.saturating_add(vec_growth_bytes_for(&self.hashes, 1));
+        if table_peak > 0 {
+            let old_table = self.table.allocation_size();
+            peak_delta = table_peak;
+            running_net = table_peak.saturating_sub(old_table);
         }
-        vec_growth = vec_growth.saturating_add(vec_growth_bytes_for(&self.riders, self.num_riders));
-        vec_growth = vec_growth.saturating_add(vec_growth_bytes_for(
+        accumulate_vec_realloc_peak(&self.keys, 1, &mut running_net, &mut peak_delta);
+        if K::STORES_HASH {
+            accumulate_vec_realloc_peak(&self.hashes, 1, &mut running_net, &mut peak_delta);
+        }
+        accumulate_vec_realloc_peak(
+            &self.riders,
+            self.num_riders,
+            &mut running_net,
+            &mut peak_delta,
+        );
+        accumulate_vec_realloc_peak(
             &self.distinct_counts,
             self.num_distincts,
-        ));
+            &mut running_net,
+            &mut peak_delta,
+        );
         if self.collect_distinct_values {
-            vec_growth = vec_growth.saturating_add(vec_growth_bytes_for(
+            accumulate_vec_realloc_peak(
                 &self.distinct_values,
                 self.num_distincts,
-            ));
+                &mut running_net,
+                &mut peak_delta,
+            );
         }
-        (table_peak, vec_growth)
+        peak_delta
     }
 
     /// Probes or inserts `(key, hash)`, strictly pre-admitting any
@@ -458,9 +517,7 @@ impl<K: MergeGroupKey> MergeTable<K> {
         let arena = ctx.arena;
         let hasher = ctx.hasher;
         let th = table_hash(hash);
-        let (table_peak, vec_growth) = self.next_insert_peak_growth_bytes();
-        let total_peak = table_peak.saturating_add(vec_growth);
-        let mut old_table_bytes = 0usize;
+        let total_peak = self.next_insert_peak_growth_bytes();
         if total_peak > 0 {
             let keys_ref: &[K] = &self.keys;
             let hashes_ref: &[u64] = &self.hashes;
@@ -478,7 +535,6 @@ impl<K: MergeGroupKey> MergeTable<K> {
             }
             #[cfg(test)]
             GROUP_GROWTH.set(GROUP_GROWTH.get() + 1);
-            old_table_bytes = self.table.allocation_size();
             tracked.try_grow_to(
                 base_bytes
                     .saturating_add(self.allocated_bytes())
@@ -512,12 +568,24 @@ impl<K: MergeGroupKey> MergeTable<K> {
             if K::STORES_HASH {
                 self.hashes.push(hash);
             }
+            if total_peak > 0 {
+                if !rider_kinds.is_empty() {
+                    self.riders.reserve(rider_kinds.len());
+                }
+                if self.num_distincts > 0 {
+                    self.distinct_counts.reserve(self.num_distincts);
+                }
+            }
             for kind in rider_kinds {
                 self.riders.push(RiderState::for_kind(kind));
             }
-            for _ in 0..self.num_distincts {
-                self.distinct_counts.push(0);
-                if self.collect_distinct_values {
+            self.distinct_counts
+                .resize(self.distinct_counts.len() + self.num_distincts, 0);
+            if self.collect_distinct_values && self.num_distincts > 0 {
+                if total_peak > 0 {
+                    self.distinct_values.reserve(self.num_distincts);
+                }
+                for _ in 0..self.num_distincts {
                     self.distinct_values.push(Vec::new());
                 }
             }
@@ -526,8 +594,8 @@ impl<K: MergeGroupKey> MergeTable<K> {
             {
                 self.dense_int_slots[dense_idx] = idx;
             }
-            if table_peak > 0 && old_table_bytes > 0 {
-                tracked.sync(base_bytes.saturating_add(self.allocated_bytes()))?;
+            if total_peak > 0 {
+                tracked.sync_exact(base_bytes.saturating_add(self.allocated_bytes()))?;
             }
         }
         Ok((idx as usize, inserted))
@@ -848,36 +916,20 @@ impl<K: MergeGroupKey> MergeTable<K> {
         Ok(())
     }
 
-    /// Pre-admits output vector and per-group rider/count allocations against
-    /// `tracked` BEFORE allocating while `self` remains live, drains all
-    /// merged groups from `self` (polling `cancel` every 4,096 groups), and
-    /// clears `self` while retaining table capacity for subsequent radix
-    /// sub-buckets.
+    /// Drains all entries from `self` into a newly allocated `Vec<MergedGroup<K>>`,
+    /// polling `cancel` every 4,096 groups, and clears `self` while retaining
+    /// table capacity. Callers must pre-admit output bytes before calling.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving the
-    /// output groups exceeds the query memory pool or
-    /// [`DataFusionError::Execution`] on cancellation.
-    pub fn try_drain_groups(
+    /// Returns [`DataFusionError::Execution`] on cancellation.
+    fn drain_entries_admitted(
         &mut self,
-        tracked: &mut TrackedReservation,
-        base_bytes: usize,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<Vec<MergedGroup<K>>> {
         let n = self.keys.len();
         let num_riders = self.num_riders;
         let num_distincts = self.num_distincts;
-        let per_group_copy =
-            Self::output_width(num_riders, num_distincts, self.collect_distinct_values);
-        let drain_peak = n.saturating_mul(per_group_copy);
-        if drain_peak > 0 {
-            tracked.try_grow_to(
-                base_bytes
-                    .saturating_add(self.allocated_bytes())
-                    .saturating_add(drain_peak),
-            )?;
-        }
         let mut out = Vec::with_capacity(n);
         for slot in 0..n {
             if slot.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
@@ -904,5 +956,70 @@ impl<K: MergeGroupKey> MergeTable<K> {
         }
         self.clear();
         Ok(out)
+    }
+
+    /// Pre-admits output vector and per-group rider/count allocations against
+    /// `tracked` BEFORE allocating while `self` remains live, drains all
+    /// merged groups from `self` (polling `cancel` every 4,096 groups), and
+    /// clears `self` while retaining table capacity for subsequent radix
+    /// sub-buckets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving the
+    /// output groups exceeds the query memory pool or
+    /// [`DataFusionError::Execution`] on cancellation.
+    pub fn try_drain_groups(
+        &mut self,
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<Vec<MergedGroup<K>>> {
+        let drain_peak = self.keys.len().saturating_mul(Self::output_width(
+            self.num_riders,
+            self.num_distincts,
+            self.collect_distinct_values,
+        ));
+        if drain_peak > 0 {
+            tracked.try_grow_to(
+                base_bytes
+                    .saturating_add(self.allocated_bytes())
+                    .saturating_add(drain_peak),
+            )?;
+        }
+        self.drain_entries_admitted(cancel)
+    }
+
+    /// Pre-admits output vector and per-group rider/count allocations against
+    /// `out_tracked` while `self` stays charged on `table_tracked`, drains all
+    /// merged groups from `self` (polling `cancel` every 4,096 groups), moves
+    /// any `Partial`-mode scalar value charge off `table_tracked` via a
+    /// gap-free [`TrackedReservation::split`], and clears `self` while
+    /// retaining its table capacity for reuse across partitions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving the
+    /// output groups exceeds `out_tracked` or
+    /// [`DataFusionError::Execution`] on cancellation.
+    pub(in crate::oracle::fused) fn try_drain_groups_transfer(
+        &mut self,
+        table_tracked: &mut TrackedReservation,
+        out_tracked: &mut TrackedReservation,
+        out_base_bytes: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<(Vec<MergedGroup<K>>, Option<TrackedReservation>)> {
+        let drain_peak = self.keys.len().saturating_mul(Self::output_width(
+            self.num_riders,
+            self.num_distincts,
+            self.collect_distinct_values,
+        ));
+        if drain_peak > 0 {
+            out_tracked.try_grow_to(out_base_bytes.saturating_add(drain_peak))?;
+        }
+        let moved_val_bytes = self.distinct_val_bytes;
+        let out = self.drain_entries_admitted(cancel)?;
+        let val_res = (moved_val_bytes > 0).then(|| table_tracked.split(moved_val_bytes));
+        Ok((out, val_res))
     }
 }

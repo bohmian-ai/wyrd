@@ -3,8 +3,9 @@ use super::{
     CompactGlobalCountFloor, CompactHashBucket, CompactHashBucketTable, CompactHashSubSplit,
     CompactPartitionBlocks, CompactResolveScratch, CompactTopKCandidate, CompactWorkerRegistry,
     DataFusionError, DataFusionResult, DictTopKSpec, DictValuesSlice, FusedReservation, HashMap,
-    INLINE_STR_MAX, MemoryPool, Ordering, RADIX_CANCEL_POLL_MASK, ReverseCountCandidate,
-    compact_candidates_allocated_bytes, estimate_compact_hash_table_bytes, prefetch_slice_element,
+    INLINE_STR_MAX, MemoryPool, Ordering, RADIX_CANCEL_POLL_MASK, REGION_MIN,
+    ReverseCountCandidate, compact_candidates_allocated_bytes, estimate_compact_hash_table_bytes,
+    oracle_region_depot, prefetch_slice_element,
 };
 #[cfg(test)]
 use super::{
@@ -18,12 +19,23 @@ impl Default for CompactHashBucketTable {
     }
 }
 
+impl Drop for CompactHashBucketTable {
+    /// Returns resident bucket and touched-slot buffers meeting [`REGION_MIN`]
+    /// to [`oracle_region_depot`] for cross-query page reuse.
+    fn drop(&mut self) {
+        let slots = std::mem::take(&mut self.slots);
+        let touched = std::mem::take(&mut self.touched_slots);
+        Self::park_detached_buffers(slots, touched);
+    }
+}
+
 impl CompactHashBucketTable {
     /// Creates an empty hash-bucket table with zero initial allocation.
     #[must_use]
     pub fn new() -> Self {
         Self {
             slots: Vec::new(),
+            touched_slots: Vec::new(),
             occupied: 0,
             growth_limit: 0,
             current_gen: 1,
@@ -47,10 +59,80 @@ impl CompactHashBucketTable {
             #[cfg(test)]
             resolve_slot_scans: 0,
             #[cfg(test)]
+            extract_slots_visited: 0,
+            #[cfg(test)]
+            sparse_extract_passes: 0,
+            #[cfg(test)]
             resolve_rounds: 0,
             #[cfg(test)]
             mid_merge_byte_eq_comparisons: 0,
         }
+    }
+
+    /// Computes the sparse touched-slot side-index capacity for `bucket_cap`
+    /// (`bucket_cap / 8`, or `0` for tiny/overflowing tables), keeping
+    /// side-index storage at `1/64` (`1.56%`) of the 32-byte bucket array.
+    #[inline]
+    #[must_use]
+    fn sparse_touched_capacity(bucket_cap: usize) -> usize {
+        if bucket_cap < 16 || u32::try_from(bucket_cap).is_err() {
+            return 0;
+        }
+        bucket_cap / 8
+    }
+
+    /// Parks detached `slots` and `touched_slots` buffers meeting
+    /// [`REGION_MIN`] into [`oracle_region_depot`] for resident page reuse.
+    ///
+    /// Callers must shrink or release the owning [`FusedReservation`] before
+    /// invoking this helper so parked buffers are never double-counted against
+    /// an active query reservation.
+    fn park_detached_buffers(slots: Vec<CompactHashBucket>, touched_slots: Vec<u32>) {
+        let depot = oracle_region_depot();
+        if slots
+            .capacity()
+            .saturating_mul(size_of::<CompactHashBucket>())
+            >= REGION_MIN
+        {
+            depot.put_vec(slots);
+        }
+        if touched_slots.capacity().saturating_mul(size_of::<u32>()) >= REGION_MIN {
+            depot.put_vec(touched_slots);
+        }
+    }
+
+    /// Checks out an exact-capacity resident buffer from
+    /// [`oracle_region_depot`] when `exact_bytes >= REGION_MIN`, or performs a
+    /// fallible exact reservation for sub-page test capacities.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if sub-page allocation
+    /// fails.
+    fn checkout_or_alloc_vec<T: Send + 'static>(
+        cap: usize,
+        exact_bytes: usize,
+        err_label: &str,
+    ) -> DataFusionResult<Vec<T>> {
+        if cap == 0 {
+            return Ok(Vec::new());
+        }
+        if exact_bytes >= REGION_MIN {
+            return Ok(oracle_region_depot().take_vec_bounded::<T>(cap, exact_bytes));
+        }
+        let mut vec = Vec::new();
+        vec.try_reserve_exact(cap).map_err(|e| {
+            DataFusionError::ResourcesExhausted(format!("{err_label} for {cap} elements: {e}"))
+        })?;
+        Ok(vec)
+    }
+
+    /// Returns `true` when [`Self::touched_slots`] holds the exact complete set
+    /// of live slot indices for the current generation.
+    #[inline]
+    #[must_use]
+    pub(super) fn has_complete_touched_slots(&self) -> bool {
+        self.touched_slots.len() == self.occupied
     }
 
     /// Computes the power-of-two bucket capacity with 70% load-factor headroom
@@ -99,9 +181,11 @@ impl CompactHashBucketTable {
         self.reserve_exact_bounded_cap(target_cap, reservation, external_bytes)
     }
 
-    /// Allocates an exact power-of-two bounded bucket array of `target_cap`
-    /// slots, releasing any smaller prior buffer first so old and new tables
-    /// never overlap and zero live buckets are relocated.
+    /// Allocates or leases from [`oracle_region_depot`] an exact power-of-two
+    /// bounded bucket array of `target_cap` slots plus its sparse touched-slot
+    /// side index, releasing and parking any smaller prior buffers first so old
+    /// and new tables never coexist (replacement-peak accounting) and zero live
+    /// buckets are relocated.
     ///
     /// # Errors
     ///
@@ -115,40 +199,74 @@ impl CompactHashBucketTable {
         external_bytes: usize,
     ) -> DataFusionResult<()> {
         debug_assert!(target_cap.is_power_of_two());
-        let new_bytes = target_cap
+        let new_slots_bytes = target_cap
             .checked_mul(size_of::<CompactHashBucket>())
             .ok_or_else(|| {
                 DataFusionError::ResourcesExhausted(format!(
                     "CompactHashBucketTable storage byte overflow for {target_cap} buckets"
                 ))
             })?;
+        let touched_cap = Self::sparse_touched_capacity(target_cap);
+        let new_touched_bytes = touched_cap.checked_mul(size_of::<u32>()).ok_or_else(|| {
+            DataFusionError::ResourcesExhausted(format!(
+                "CompactHashBucketTable touched-slot byte overflow for {touched_cap} entries"
+            ))
+        })?;
+        let new_bytes = new_slots_bytes
+            .checked_add(new_touched_bytes)
+            .ok_or_else(|| {
+                DataFusionError::ResourcesExhausted(format!(
+                    "CompactHashBucketTable total byte overflow for {target_cap} buckets"
+                ))
+            })?;
 
-        if !self.slots.is_empty() {
-            self.slots = Vec::new();
+        if !self.slots.is_empty() || !self.touched_slots.is_empty() {
+            let old_slots = std::mem::take(&mut self.slots);
+            let old_touched = std::mem::take(&mut self.touched_slots);
             self.occupied = 0;
             self.growth_limit = 0;
             self.current_gen = 1;
             self.overflowed = false;
             reservation.sync_exact(external_bytes)?;
+            Self::park_detached_buffers(old_slots, old_touched);
         }
 
         reservation.sync_exact(external_bytes.saturating_add(new_bytes))?;
-        let mut new_slots: Vec<CompactHashBucket> = Vec::new();
-        if let Err(e) = new_slots.try_reserve_exact(target_cap) {
-            let _ = reservation.sync_exact(external_bytes);
-            return Err(DataFusionError::ResourcesExhausted(format!(
-                "CompactHashBucketTable bounded allocation failed for {target_cap} slots: {e}"
-            )));
-        }
+        let mut new_slots = match Self::checkout_or_alloc_vec::<CompactHashBucket>(
+            target_cap,
+            new_slots_bytes,
+            "CompactHashBucketTable bounded allocation failed",
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = reservation.sync_exact(external_bytes);
+                return Err(err);
+            }
+        };
+        let new_touched = match Self::checkout_or_alloc_vec::<u32>(
+            touched_cap,
+            new_touched_bytes,
+            "CompactHashBucketTable touched-slot allocation failed",
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = reservation.sync_exact(external_bytes);
+                Self::park_detached_buffers(new_slots, Vec::new());
+                return Err(err);
+            }
+        };
         new_slots.resize(target_cap, CompactHashBucket::default());
         self.slots = new_slots;
+        self.touched_slots = new_touched;
         self.occupied = 0;
         self.growth_limit = target_cap.saturating_mul(7) / 10;
         self.current_gen = 1;
         self.overflowed = false;
         #[cfg(test)]
         {
-            self.table_allocation_bytes = self.table_allocation_bytes.saturating_add(new_bytes);
+            self.table_allocation_bytes = self
+                .table_allocation_bytes
+                .saturating_add(self.allocated_bytes());
         }
         reservation.sync_exact(external_bytes.saturating_add(self.allocated_bytes()))?;
         Ok(())
@@ -183,17 +301,23 @@ impl CompactHashBucketTable {
             }
             _ => (COMPACT_MIN_BOUNDED_KEYS, COMPACT_MIN_BOUNDED_SLOTS),
         };
-        if self.slots.len() >= target_cap {
+        if self.slots.len() >= target_cap
+            && reservation
+                .sync_exact(external_bytes.saturating_add(self.allocated_bytes()))
+                .is_ok()
+        {
             return Ok(());
         }
 
-        if !self.slots.is_empty() {
-            self.slots = Vec::new();
+        if !self.slots.is_empty() || !self.touched_slots.is_empty() {
+            let old_slots = std::mem::take(&mut self.slots);
+            let old_touched = std::mem::take(&mut self.touched_slots);
             self.occupied = 0;
             self.growth_limit = 0;
             self.current_gen = 1;
             self.overflowed = false;
             reservation.sync_exact(external_bytes)?;
+            Self::park_detached_buffers(old_slots, old_touched);
         }
 
         let mut cap = target_cap;
@@ -392,6 +516,34 @@ impl CompactHashBucketTable {
             .saturating_mul(size_of::<CompactHashBucket>())
     }
 
+    /// Returns the current touched-slot side-index storage in bytes.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn touched_storage_bytes(&self) -> usize {
+        self.touched_slots
+            .capacity()
+            .saturating_mul(size_of::<u32>())
+    }
+
+    /// Returns the number of bucket slots visited during the most recent
+    /// [`Self::extract_top_k_candidates_with_ctx`] call.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn extract_slots_visited(&self) -> usize {
+        self.extract_slots_visited
+    }
+
+    /// Returns the number of sparse touched-bucket extraction passes executed
+    /// during the most recent [`Self::extract_top_k_candidates_with_ctx`] call.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn sparse_extract_passes(&self) -> usize {
+        self.sparse_extract_passes
+    }
+
     /// Returns cumulative newly allocated bucket-storage bytes since
     /// construction or [`Self::reset_counters`].
     #[cfg(test)]
@@ -424,6 +576,14 @@ impl CompactHashBucketTable {
     #[cfg(test)]
     pub(crate) fn for_each_live_bucket(&self, mut visit: impl FnMut(u64, u64)) {
         let current_gen = self.current_gen;
+        if self.has_complete_touched_slots() {
+            for &slot_u32 in &self.touched_slots {
+                let bucket = &self.slots[slot_u32 as usize];
+                debug_assert_eq!(bucket.generation, current_gen);
+                visit(bucket.hash, bucket.total_count);
+            }
+            return;
+        }
         for bucket in &self.slots {
             if bucket.generation == current_gen {
                 visit(bucket.hash, bucket.total_count);
@@ -431,22 +591,29 @@ impl CompactHashBucketTable {
         }
     }
 
-    /// Returns exact heap bytes currently allocated by [`Self::slots`].
+    /// Returns exact heap bytes currently allocated by [`Self::slots`] plus
+    /// [`Self::touched_slots`].
     #[inline]
     #[must_use]
     pub fn allocated_bytes(&self) -> usize {
         self.slots
             .capacity()
             .saturating_mul(size_of::<CompactHashBucket>())
+            .saturating_add(
+                self.touched_slots
+                    .capacity()
+                    .saturating_mul(size_of::<u32>()),
+            )
     }
 
     /// Logically clears all slots in `O(1)` by advancing [`Self::current_gen`]
-    /// while retaining the backing allocation for reuse across subsequent radix
-    /// partitions.
+    /// and clearing [`Self::touched_slots`] while retaining backing allocations
+    /// for reuse across subsequent radix partitions.
     ///
     /// Only falls back to zero-filling [`Self::slots`] on `u32::MAX -> 0`
     /// generation wraparound (once per `2^32 - 1` non-empty clears).
     pub(crate) fn clear_retain_capacity(&mut self) {
+        self.touched_slots.clear();
         if self.occupied == 0 {
             return;
         }
@@ -499,7 +666,34 @@ impl CompactHashBucketTable {
                 self.clear_retain_capacity();
                 return Ok(());
             }
-            self.reserve_bounded_fitting_pool(est_keys, reservation, external_bytes)?;
+            // When an admitted table is already retained and `est_keys` is
+            // within 2x of its live capacity, try ingesting into the retained
+            // table first so Good-Turing overestimation on multi-file
+            // duplicates does not discard and reallocate the table needlessly.
+            let can_try_retained = !self.slots.is_empty()
+                && est_keys <= self.growth_limit.saturating_mul(2)
+                && reservation
+                    .sync_exact(external_bytes.saturating_add(self.allocated_bytes()))
+                    .is_ok();
+            if can_try_retained {
+                match self.try_ingest_partition_bounded(
+                    part_chunks,
+                    CompactHashSubSplit::default(),
+                    cancel,
+                )? {
+                    CompactBoundedIngestStatus::Complete { .. } => {
+                        self.overflowed = false;
+                        return Ok(());
+                    }
+                    CompactBoundedIngestStatus::Overflowed { .. } => {}
+                }
+            }
+            let target_keys = if can_try_retained {
+                est_keys.max(self.growth_limit.saturating_add(1))
+            } else {
+                est_keys
+            };
+            self.reserve_bounded_fitting_pool(target_keys, reservation, external_bytes)?;
         }
         match self.try_ingest_partition_bounded(
             part_chunks,
@@ -541,6 +735,40 @@ impl CompactHashBucketTable {
         }
     }
 
+    /// Checks whether any non-zero record in `part_chunks` matches `split`
+    /// when the table has zero bounded capacity, returning `Overflowed` on the
+    /// first matching record or `Complete` if none exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+    fn check_empty_table_ingest<const FILTERED: bool>(
+        part_chunks: &[(u32, CompactPartitionBlocks)],
+        split: CompactHashSubSplit,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<CompactBoundedIngestStatus> {
+        let poll_chunk = RADIX_CANCEL_POLL_MASK.saturating_add(1);
+        for (_, part_blocks) in part_chunks {
+            for block in part_blocks.blocks() {
+                for chunk in block.chunks(poll_chunk) {
+                    if cancel.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                    }
+                    for &rec in chunk {
+                        if rec.count == 0 || (FILTERED && !split.matches(rec.hash)) {
+                            continue;
+                        }
+                        return Ok(CompactBoundedIngestStatus::Overflowed {
+                            folded_records: 0,
+                            occupied: 0,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(CompactBoundedIngestStatus::Complete { folded_records: 0 })
+    }
+
     /// Const-specialized inner loop for [`Self::try_ingest_partition_bounded`]
     /// so the common `split.depth == 0` path incurs zero route-hash mixing
     /// overhead.
@@ -556,38 +784,22 @@ impl CompactHashBucketTable {
     ) -> DataFusionResult<CompactBoundedIngestStatus> {
         /// Lookahead distance (in compact hash records) for software-pipelined
         /// L3/DRAM bucket prefetching during bounded partition ingest.
-        const INGEST_PREFETCH_DIST: usize = 8;
+        const INGEST_PREFETCH_DIST: usize = 16;
 
         self.clear_retain_capacity();
-        let current_gen = self.current_gen;
-        let poll_chunk = RADIX_CANCEL_POLL_MASK.saturating_add(1);
-
         if self.slots.is_empty() || self.growth_limit == 0 {
-            for (_, part_blocks) in part_chunks {
-                for block in part_blocks.blocks() {
-                    for chunk in block.chunks(poll_chunk) {
-                        if cancel.is_some_and(CancellationToken::is_cancelled) {
-                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                        }
-                        for &rec in chunk {
-                            if rec.count == 0 {
-                                continue;
-                            }
-                            if FILTERED && !split.matches(rec.hash) {
-                                continue;
-                            }
-                            return Ok(CompactBoundedIngestStatus::Overflowed {
-                                folded_records: 0,
-                                occupied: 0,
-                            });
-                        }
-                    }
-                }
-            }
-            return Ok(CompactBoundedIngestStatus::Complete { folded_records: 0 });
+            return Self::check_empty_table_ingest::<FILTERED>(part_chunks, split, cancel);
         }
 
+        let current_gen = self.current_gen;
+        let poll_chunk = RADIX_CANCEL_POLL_MASK.saturating_add(1);
         let slots = self.slots.as_mut_slice();
+        let touched_slots = &mut self.touched_slots;
+        let touched_limit = if u32::try_from(slots.len()).is_ok() {
+            touched_slots.capacity()
+        } else {
+            0
+        };
         let mask = slots.len() - 1;
         let growth_limit = self.growth_limit;
         let mut occupied = 0_usize;
@@ -636,6 +848,11 @@ impl CompactHashBucketTable {
                                 slot.first_code = rec.code;
                                 slot.first_worker_idx = first_worker_u16;
                                 slot.contrib_count = init_contrib_count;
+                                if occupied < touched_limit
+                                    && let Ok(slot_u32) = u32::try_from(idx)
+                                {
+                                    touched_slots.push(slot_u32);
+                                }
                                 occupied = occupied.saturating_add(1);
                                 break;
                             }
@@ -775,6 +992,8 @@ impl CompactHashBucketTable {
         #[cfg(test)]
         {
             self.resolve_slot_scans = 0;
+            self.extract_slots_visited = 0;
+            self.sparse_extract_passes = 0;
             self.resolve_rounds = 0;
             self.mid_merge_byte_eq_comparisons = 0;
         }
@@ -845,144 +1064,6 @@ impl CompactHashBucketTable {
         Ok((candidates, cands_res))
     }
 
-    /// Scans live buckets of the current generation into
-    /// `self.resolve_scratch.cand_heap`, keeping the highest `batch_size`
-    /// buckets at or above `min_floor` and returning `max_remaining_unresolved`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Execution`] on cooperative cancellation.
-    fn scan_round1_top_buckets(
-        &mut self,
-        batch_size: usize,
-        min_floor: u64,
-        cancel: Option<&CancellationToken>,
-        #[cfg(test)] render_metrics: Option<&CompactTopKRenderMetrics>,
-    ) -> DataFusionResult<u64> {
-        #[cfg(test)]
-        {
-            self.resolve_slot_scans = self.resolve_slot_scans.saturating_add(1);
-        }
-        let current_gen = self.current_gen;
-        let mut max_remaining_unresolved = 0_u64;
-        let mut heap_floor = 0_u64;
-        let mut heap_full = false;
-        for (slot_idx, bucket) in self.slots.iter().enumerate() {
-            if (slot_idx & RADIX_CANCEL_POLL_MASK) == 0
-                && cancel.is_some_and(CancellationToken::is_cancelled)
-            {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            if bucket.generation != current_gen {
-                continue;
-            }
-            let cnt = bucket.total_count;
-            if cnt < min_floor {
-                #[cfg(test)]
-                if let Some(m) = render_metrics {
-                    m.globally_eliminated_candidates
-                        .fetch_add(1, AtomicOrdering::Relaxed);
-                }
-                continue;
-            }
-            if !heap_full {
-                self.resolve_scratch.cand_heap.push(std::cmp::Reverse((
-                    cnt,
-                    bucket.hash,
-                    slot_idx,
-                )));
-                if self.resolve_scratch.cand_heap.len() == batch_size {
-                    heap_full = true;
-                    heap_floor = self.resolve_scratch.cand_heap.peek().map_or(0, |r| r.0.0);
-                }
-            } else if cnt <= heap_floor {
-                if cnt > max_remaining_unresolved {
-                    max_remaining_unresolved = cnt;
-                }
-            } else {
-                if let Some(std::cmp::Reverse((evicted_cnt, _, _))) =
-                    self.resolve_scratch.cand_heap.pop()
-                    && evicted_cnt > max_remaining_unresolved
-                {
-                    max_remaining_unresolved = evicted_cnt;
-                }
-                self.resolve_scratch.cand_heap.push(std::cmp::Reverse((
-                    cnt,
-                    bucket.hash,
-                    slot_idx,
-                )));
-                heap_floor = self.resolve_scratch.cand_heap.peek().map_or(0, |r| r.0.0);
-            }
-        }
-        Ok(max_remaining_unresolved)
-    }
-
-    /// Scans live buckets in `[floor_after_round1, max_remaining_unresolved]`
-    /// that were not already processed in Round 1 into
-    /// `self.resolve_scratch.remaining`, sorted descending by count.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Execution`] on cooperative cancellation or
-    /// [`DataFusionError::ResourcesExhausted`] if scratch growth fails.
-    fn scan_remaining_buckets(
-        &mut self,
-        floor_after_round1: u64,
-        max_remaining_unresolved: u64,
-        cancel: Option<&CancellationToken>,
-    ) -> DataFusionResult<()> {
-        let boundary_count = self
-            .resolve_scratch
-            .batch
-            .iter()
-            .filter(|&&(cnt, _, _)| cnt == max_remaining_unresolved)
-            .count();
-        if boundary_count > 0 {
-            self.resolve_scratch
-                .ensure_boundary_hashes_capacity(boundary_count)?;
-            let scratch = &mut self.resolve_scratch;
-            for &(cnt, hash, _) in &scratch.batch {
-                if cnt == max_remaining_unresolved {
-                    scratch.round1_boundary_hashes.insert(hash);
-                }
-            }
-        }
-
-        #[cfg(test)]
-        {
-            self.resolve_slot_scans = self.resolve_slot_scans.saturating_add(1);
-        }
-        let current_gen = self.current_gen;
-        for (slot_idx, bucket) in self.slots.iter().enumerate() {
-            if (slot_idx & RADIX_CANCEL_POLL_MASK) == 0
-                && cancel.is_some_and(CancellationToken::is_cancelled)
-            {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            if bucket.generation != current_gen {
-                continue;
-            }
-            let cnt = bucket.total_count;
-            if cnt < floor_after_round1 || cnt > max_remaining_unresolved {
-                continue;
-            }
-            if cnt == max_remaining_unresolved
-                && self
-                    .resolve_scratch
-                    .round1_boundary_hashes
-                    .contains(&bucket.hash)
-            {
-                continue;
-            }
-            self.resolve_scratch
-                .push_remaining((cnt, bucket.hash, slot_idx))?;
-        }
-        self.resolve_scratch
-            .remaining
-            .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        Ok(())
-    }
-
     /// Runs [`Self::extract_candidate_slice`] over either
     /// `self.resolve_scratch.batch` (`remaining_range == None`) or a slice of
     /// `self.resolve_scratch.remaining`, bumping `resolve_rounds` in test builds.
@@ -991,7 +1072,7 @@ impl CompactHashBucketTable {
     ///
     /// Propagates errors from [`Self::extract_candidate_slice`] or missing
     /// scratch reservation.
-    fn extract_scratch_round(
+    pub(super) fn extract_scratch_round(
         &mut self,
         ctx: &mut CompactCandidateExtractCtx<'_>,
         remaining_range: Option<std::ops::Range<usize>>,
@@ -1034,85 +1115,6 @@ impl CompactHashBucketTable {
             self.resolve_rounds = self.resolve_rounds.saturating_add(1);
         }
         Ok(proved)
-    }
-
-    /// Extracts count-Top-K [`CompactTopKCandidate`]s from the live buckets of
-    /// the current generation into `cand_state`, pruning buckets strictly below
-    /// `cand_state.effective_floor()` with zero string decoding.
-    ///
-    /// # Errors
-    ///
-    /// Propagates cancellation, memory-pool refusal, or dictionary lookup
-    /// errors.
-    fn extract_current_generation_into_candidates(
-        &mut self,
-        ctx: &mut CompactCandidateExtractCtx<'_>,
-        cand_state: &mut CandidateCountState<'_>,
-    ) -> DataFusionResult<()> {
-        let cancel = ctx.cancel;
-        let limit = cand_state.limit;
-        self.resolve_scratch.prepare_for_pool(ctx.pool)?;
-
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        let mut batch_size = limit.max(16).saturating_mul(2).min(self.occupied);
-        let cand_heap_cap = batch_size.saturating_add(1);
-        self.resolve_scratch
-            .ensure_round1_capacity(cand_heap_cap, batch_size)?;
-
-        let round1_min_floor = cand_state.effective_floor();
-        let max_remaining_unresolved = self.scan_round1_top_buckets(
-            batch_size,
-            round1_min_floor,
-            cancel,
-            #[cfg(test)]
-            ctx.render_metrics,
-        )?;
-        if self.resolve_scratch.cand_heap.is_empty() {
-            return Ok(());
-        }
-
-        self.resolve_scratch.batch.clear();
-        self.resolve_scratch.batch.extend(
-            self.resolve_scratch
-                .cand_heap
-                .drain()
-                .map(|std::cmp::Reverse(entry)| entry),
-        );
-        self.resolve_scratch
-            .batch
-            .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-        let base_bytes = self.resolve_scratch.base_allocated_bytes();
-        let proved_done = self.extract_scratch_round(ctx, None, base_bytes, cand_state)?;
-        let floor_after_round1 = cand_state.effective_floor();
-        let done_after_round1 = proved_done
-            || max_remaining_unresolved == 0
-            || max_remaining_unresolved < floor_after_round1;
-        if done_after_round1 {
-            return Ok(());
-        }
-
-        self.scan_remaining_buckets(floor_after_round1, max_remaining_unresolved, cancel)?;
-        let base_bytes = self.resolve_scratch.base_allocated_bytes();
-        let total_remaining = self.resolve_scratch.remaining.len();
-        let mut cursor = 0_usize;
-        while cursor < total_remaining {
-            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            if self.resolve_scratch.remaining[cursor].0 < cand_state.effective_floor() {
-                break;
-            }
-            batch_size = batch_size.saturating_mul(2).min(total_remaining - cursor);
-            let end = cursor.saturating_add(batch_size).min(total_remaining);
-            if self.extract_scratch_round(ctx, Some(cursor..end), base_bytes, cand_state)? {
-                break;
-            }
-            cursor = end;
-        }
-        Ok(())
     }
 
     /// Computes live scratch bytes held in `multi` excluding `block_buf`.
@@ -1733,7 +1735,7 @@ impl Ord for CompactTieHeapEntry {
 /// local lexical tie compaction via a worst-first binary heap with every heap,
 /// payload, overlap, and scratch allocation pre-admitted on the memory
 /// reservation before allocating.
-struct CandidateCountState<'a> {
+pub(super) struct CandidateCountState<'a> {
     /// Min-heap of candidates strictly above `floor_count` (or all candidates
     /// before `have_full_k` is reached).
     above: BinaryHeap<ReverseCountCandidate>,
@@ -1746,7 +1748,7 @@ struct CandidateCountState<'a> {
     /// Whether at least `limit` candidates have been observed in this partition.
     have_full_k: bool,
     /// Maximum winners to retain (`spec.limit`).
-    limit: usize,
+    pub(super) limit: usize,
     /// Secondary key sort direction (`true` = `DESC`, `false` = `ASC`), used
     /// when local `O(log K)` tie compaction triggers at `max(2 * limit, 64)`
     /// or under memory-pool pressure.
@@ -1762,7 +1764,7 @@ impl CandidateCountState<'_> {
     /// of the partition-local `K`-th count (once full) and the shared global
     /// `K`-th count lower bound.
     #[inline]
-    fn effective_floor(&self) -> u64 {
+    pub(super) fn effective_floor(&self) -> u64 {
         let local = if self.have_full_k {
             self.floor_count
         } else {

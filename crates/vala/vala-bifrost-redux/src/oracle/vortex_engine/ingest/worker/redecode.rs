@@ -62,13 +62,20 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 let before = self.flushed_parts[p][i].allocated_bytes();
                 let any_moved = self.redecode_flushed_chunk((p, i), ctx, &mut stage, tracked)?;
                 if any_moved {
-                    *retained = *retained - before + self.flushed_parts[p][i].allocated_bytes();
+                    let after = self.flushed_parts[p][i].allocated_bytes();
+                    self.flushed_bytes = self.flushed_bytes - before + after;
+                    *retained = *retained - before + after;
                     for (dst_p, fp) in stage.drain() {
-                        *retained += fp.allocated_bytes();
+                        let fp_bytes = fp.allocated_bytes();
+                        *retained += fp_bytes;
                         let dst = &mut self.flushed_parts[dst_p];
+                        let old_list = dst.capacity() * size_of::<FlushedPart<K>>();
                         *retained += vec_growth_bytes_for(dst, 1);
                         tracked.reserve_list(dst, 1)?;
                         dst.push(fp);
+                        self.flushed_bytes = self.flushed_bytes - old_list
+                            + dst.capacity() * size_of::<FlushedPart<K>>()
+                            + fp_bytes;
                     }
                 }
                 self.sync_redecode_bytes(
@@ -176,7 +183,8 @@ impl<K: GroupKey> WorkerKeyState<K> {
         let original: Vec<_> = self.completed_scatter_parts.iter().map(Vec::len).collect();
         for (p, completed) in original.into_iter().enumerate() {
             for index in 0..=completed {
-                let block = if index == completed {
+                let is_active = index == completed;
+                let block = if is_active {
                     &mut self.scatter_parts[p]
                 } else {
                     &mut self.completed_scatter_parts[p][index]
@@ -186,14 +194,25 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 }
                 let before = block.allocated_bytes();
                 ctx.redecode_scatter_block(p, plan, block, &mut stage, tracked)?;
-                *retained = *retained - before + block.allocated_bytes();
+                let after = block.allocated_bytes();
+                if is_active {
+                    self.active_scatter_bytes = self.active_scatter_bytes - before + after;
+                } else {
+                    self.completed_scatter_bytes = self.completed_scatter_bytes - before + after;
+                }
+                *retained = *retained - before + after;
                 for (dst, moved) in stage.drain() {
-                    *retained += moved.allocated_bytes() + size_of_val(moved.cols.as_slice());
+                    let moved_bytes = moved.allocated_bytes() + size_of_val(moved.cols.as_slice());
+                    *retained += moved_bytes;
                     let list = &mut self.completed_scatter_parts[dst];
+                    let old_list = list.capacity() * size_of::<PartitionScatter<K>>();
                     let additional = 1 + usize::from(!self.scatter_parts[dst].keys.is_empty());
                     *retained += vec_growth_bytes_for(list, additional);
                     tracked.reserve_list(list, additional)?;
                     list.push(moved);
+                    self.completed_scatter_bytes = self.completed_scatter_bytes - old_list
+                        + list.capacity() * size_of::<PartitionScatter<K>>()
+                        + moved_bytes;
                 }
                 self.sync_redecode_bytes(
                     tracked,

@@ -84,6 +84,7 @@ use self::german_str::{
     BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena, StrOutputDecoder, StrStore,
 };
 use self::having::HavingPredicate;
+pub(in crate::oracle) use self::ingest::create_worker_execution_session;
 use self::ingest::{FixedPlusStrLane, SegmentScratchBufs, WorkerKeyState, WorkerState};
 use self::key_layout::{CompactFixed64StrKey, GroupKey, KeyLayout};
 use self::memory::{IngestReservationPool, TrackedReservation};
@@ -1330,8 +1331,11 @@ struct IngestWorkerRunner {
     bufs: SegmentScratchBufs,
     /// Fixed-seed byte hasher.
     hasher: LocalByteHasher,
-    /// Vortex execution context.
+    /// Vortex execution context (declared before `_pco_scratch_res` so pooled
+    /// workspaces drop before releasing the optional pool reservation).
     ctx: vortex::array::ExecutionCtx,
+    /// Optional reservation covering the worker-local `PcoScratchPool`.
+    pco_scratch_res: Option<datafusion::execution::memory_pool::MemoryReservation>,
     /// Persistent per-column prepared decode lanes retained across compatible
     /// windows within this worker's execution.
     prepared_lanes: Vec<crate::oracle::vortex_scan::PreparedDecodeLane>,
@@ -1375,6 +1379,12 @@ impl IngestWorkerRunner {
         let prepared_lanes = (0..shared.spec.needed_scan_cols.len())
             .map(|_| crate::oracle::vortex_scan::PreparedDecodeLane::new())
             .collect();
+        let (pco_scratch_res, worker_session) = create_worker_execution_session(
+            &shared.vx_session,
+            &shared.query_pool,
+            &format!("VortexAggregateExec[pco:{worker_idx}]"),
+        );
+        let ctx = worker_session.create_execution_ctx();
         Ok(Self {
             state,
             tracked,
@@ -1384,7 +1394,8 @@ impl IngestWorkerRunner {
             arena: StrArena::new(),
             bufs: SegmentScratchBufs::default(),
             hasher: LocalByteHasher::with_seed(BYTE_HASHER_SEED),
-            ctx: shared.vx_session.create_execution_ctx(),
+            ctx,
+            pco_scratch_res,
             prepared_lanes,
             current_file_identity: None,
             worker_rows: 0,
@@ -1500,6 +1511,8 @@ impl IngestWorkerRunner {
             .hashes_computed
             .add(self.bufs.hashes_computed);
         drop(self.bufs);
+        drop(self.ctx);
+        drop(self.pco_scratch_res);
         shared.metrics.dict_slices.add(w_dict_slices);
         let final_bytes = self
             .state

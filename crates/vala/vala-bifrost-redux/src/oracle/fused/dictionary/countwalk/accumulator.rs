@@ -1,10 +1,11 @@
 use super::{
     AggLaneLayout, AggLaneSlot, Arc, Array, ArrayRef, BinaryArray, BinaryViewArray,
-    CancellationToken, DataFusionError, DataFusionResult, DeferredStringExtremum,
-    DerivedDictKeyCache, DerivedFpGroupKeys, DerivedFpRep, DictGroupAccumulator, DictGroupAggKind,
-    DictHavingCountFloor, DictRegistry, DictTopKSpec, GroupKey, GroupKeyTable, LEN_MINMAX_EMPTY,
-    LargeBinaryArray, LargeStringArray, LengthMetric, LengthSumCount, MergeSlotRemapScratch,
-    RADIX_CANCEL_POLL_MASK, STRING_ARENA_SLAB_BYTES, StringArena, StringArray, StringViewArray,
+    COMPACT_DERIVED_INLINE_MAX, CancellationToken, CompactDerivedRep, DataFusionError,
+    DataFusionResult, DeferredStringExtremum, DerivedDictKeyCache, DerivedFpGroupKeys,
+    DerivedFpRep, DictGroupAccumulator, DictGroupAggKind, DictHavingCountFloor, DictRegistry,
+    DictTopKSpec, GroupKey, GroupKeyTable, LEN_MINMAX_EMPTY, LargeBinaryArray, LargeStringArray,
+    LengthMetric, LengthSumCount, MergeSlotRemapScratch, RADIX_CANCEL_POLL_MASK,
+    STRING_ARENA_SLAB_BYTES, StringArena, StringArray, StringViewArray,
 };
 
 impl DictGroupAccumulator {
@@ -286,7 +287,9 @@ impl DictGroupAccumulator {
     ) -> bool {
         debug_assert!(self.is_empty());
         let before = self.allocated_bytes();
-        if !is_derived_fp && self.derived_fp_keys.is_none() {
+        if let Some(ref mut dfp) = self.derived_fp_keys {
+            dfp.reserve_for_empty_merge(expected_groups, arena_bytes);
+        } else if !is_derived_fp {
             self.keys
                 .reserve_for_empty_merge(expected_groups, arena_bytes);
         }
@@ -372,7 +375,8 @@ impl DictGroupAccumulator {
         if let Some(ref dfp) = self.derived_fp_keys {
             match dfp.reps[gid] {
                 DerivedFpRep::Owned { len, .. } => len as usize,
-                DerivedFpRep::DictCode { .. } | DerivedFpRep::Null => 0,
+                DerivedFpRep::DictCode { .. } => dfp.compact_reps[gid].exact_arena_len(),
+                DerivedFpRep::Null => 0,
             }
         } else {
             self.keys.keys()[gid].out_of_line_bytes()
@@ -507,6 +511,38 @@ impl DictGroupAccumulator {
             )
     }
 
+    /// Returns `(derived_owned_bytes, derived_rep_bytes)` upper bounds for one
+    /// derived-fingerprint group `g` in `src` when merging `selected_len` groups.
+    #[cfg(test)]
+    fn derived_fp_selection_bytes(
+        src: &Self,
+        src_dfp: &DerivedFpGroupKeys,
+        g: usize,
+        selected_len: usize,
+    ) -> (usize, usize) {
+        match src_dfp.reps[g] {
+            DerivedFpRep::Owned { len, .. } => (len as usize, 0),
+            DerivedFpRep::DictCode { slot, code } => {
+                let rep_b = match src_dfp.compact_reps[g] {
+                    CompactDerivedRep::Arena { len, .. } => len as usize,
+                    CompactDerivedRep::PrefixOnly { len, .. } if selected_len >= 2 => len as usize,
+                    CompactDerivedRep::Unresolved if selected_len >= 2 => src
+                        .registry
+                        .get(slot)
+                        .byte_len(code)
+                        .ok()
+                        .flatten()
+                        .and_then(|l| usize::try_from(l).ok())
+                        .filter(|&l| l > COMPACT_DERIVED_INLINE_MAX)
+                        .unwrap_or(0),
+                    _ => 0,
+                };
+                (0, rep_b)
+            }
+            DerivedFpRep::Null => (0, 0),
+        }
+    }
+
     /// Estimates memory required for a fresh radix destination over `selected`,
     /// polling `cancel` periodically.
     ///
@@ -535,12 +571,8 @@ impl DictGroupAccumulator {
                 .saturating_add(n.saturating_mul(size_of::<u64>()))
         };
 
-        let mut regular_payload_bytes = 0_usize;
-        let mut regular_count = 0_usize;
-        let mut max_regular_len = 0_usize;
-        let mut oversized_bytes = 0_usize;
-        let mut oversized_count = 0_usize;
-        let mut owned_ext_bytes = 0_usize;
+        let mut stats = ReusedDestScanStats::default();
+        let mut derived_owned_bytes = 0_usize;
         for (idx, &(src_u32, grp_u32)) in selected.iter().enumerate() {
             if (idx & RADIX_CANCEL_POLL_MASK) == 0
                 && cancel.is_some_and(CancellationToken::is_cancelled)
@@ -549,35 +581,40 @@ impl DictGroupAccumulator {
             }
             let src = &sources[src_u32 as usize];
             let g = grp_u32 as usize;
-            let key_bytes = if src.derived_fp_keys.is_some() {
-                0
+            if let Some(ref src_dfp) = src.derived_fp_keys {
+                let (owned_b, rep_b) = Self::derived_fp_selection_bytes(src, src_dfp, g, n);
+                derived_owned_bytes = derived_owned_bytes.saturating_add(owned_b);
+                stats.derived_rep_arena_bytes = stats.derived_rep_arena_bytes.saturating_add(rep_b);
             } else {
-                src.keys.keys()[g].out_of_line_bytes()
-            };
-            if key_bytes > 0 {
-                if key_bytes > STRING_ARENA_SLAB_BYTES {
-                    oversized_bytes = oversized_bytes.saturating_add(key_bytes);
-                    oversized_count = oversized_count.saturating_add(1);
-                } else {
-                    regular_payload_bytes = regular_payload_bytes.saturating_add(key_bytes);
-                    regular_count = regular_count.saturating_add(1);
-                    max_regular_len = max_regular_len.max(key_bytes);
-                }
+                stats.record_key_bytes(src.keys.keys()[g].out_of_line_bytes());
             }
             if has_extremum {
                 for lane in &src.extremum_lanes {
-                    owned_ext_bytes = owned_ext_bytes.saturating_add(lane[g].allocated_bytes());
+                    stats.owned_ext_bytes = stats
+                        .owned_ext_bytes
+                        .saturating_add(lane[g].allocated_bytes());
                 }
             }
         }
-        let exact_payload_bytes = regular_payload_bytes.saturating_add(oversized_bytes);
-        let arena_bytes = StringArena::estimate_fresh_slab_bytes(
-            regular_payload_bytes,
-            regular_count,
-            max_regular_len,
-            oversized_bytes,
-            oversized_count,
-        );
+        let exact_payload_bytes = if is_derived_fp {
+            stats.derived_rep_arena_bytes
+        } else {
+            stats.exact_payload_bytes()
+        };
+        let arena_bytes = if is_derived_fp {
+            DerivedFpGroupKeys::estimate_fresh_owned_arena_peak_bytes(derived_owned_bytes)
+                .saturating_add(DerivedFpGroupKeys::estimate_fresh_owned_arena_peak_bytes(
+                    stats.derived_rep_arena_bytes,
+                ))
+        } else {
+            StringArena::estimate_fresh_slab_bytes(
+                stats.regular_payload_bytes,
+                stats.regular_count,
+                stats.max_regular_len,
+                stats.oversized_bytes,
+                stats.oversized_count,
+            )
+        };
         let lane_bytes = n
             .saturating_mul(num_count)
             .saturating_mul(size_of::<u64>())
@@ -593,7 +630,7 @@ impl DictGroupAccumulator {
                 n.saturating_mul(num_len_minmax)
                     .saturating_mul(size_of::<u64>()),
             )
-            .saturating_add(owned_ext_bytes);
+            .saturating_add(stats.owned_ext_bytes);
         let registry_bytes = Self::estimate_merged_registry_bytes(sources);
         let total = table_meta
             .saturating_add(arena_bytes)
@@ -623,6 +660,9 @@ struct ReusedDestScanStats {
     participating_dicts: usize,
     /// Heap bytes owned by participating source dictionaries.
     participating_varbinview_bytes: usize,
+    /// Upper-bound out-of-line derived representative arena bytes needed for
+    /// `CompactDerivedRep::Arena` and cross-provenance long derived keys.
+    derived_rep_arena_bytes: usize,
 }
 
 impl ReusedDestScanStats {
@@ -703,11 +743,30 @@ impl DictGroupAccumulator {
             let key_bytes = if let Some(ref src_dfp) = src.derived_fp_keys {
                 match src_dfp.reps[g] {
                     DerivedFpRep::DictCode {
-                        slot: dict_slot, ..
+                        slot: dict_slot,
+                        code,
                     } => {
                         if track_dicts {
                             stats.record_dict_if_new(src, src_idx, dict_slot, remap_scratch);
                         }
+                        let rep_b = match src_dfp.compact_reps[g] {
+                            CompactDerivedRep::Arena { len, .. } => len as usize,
+                            CompactDerivedRep::PrefixOnly { len, .. } if selected.len() >= 2 => {
+                                len as usize
+                            }
+                            CompactDerivedRep::Unresolved if selected.len() >= 2 => src
+                                .registry
+                                .get(dict_slot)
+                                .byte_len(code)
+                                .ok()
+                                .flatten()
+                                .and_then(|l| usize::try_from(l).ok())
+                                .filter(|&l| l > COMPACT_DERIVED_INLINE_MAX)
+                                .unwrap_or(0),
+                            _ => 0,
+                        };
+                        stats.derived_rep_arena_bytes =
+                            stats.derived_rep_arena_bytes.saturating_add(rep_b);
                         0
                     }
                     DerivedFpRep::Owned { len, .. } => len as usize,
@@ -745,6 +804,7 @@ impl DictGroupAccumulator {
     ) -> usize {
         if is_derived_fp {
             let exact_payload_bytes = stats.exact_payload_bytes();
+            let rep_arena_bytes = stats.derived_rep_arena_bytes;
             self.keys
                 .arena()
                 .chunks_header_bytes()
@@ -754,8 +814,16 @@ impl DictGroupAccumulator {
                         DerivedFpGroupKeys::estimate_fresh_owned_arena_peak_bytes(
                             exact_payload_bytes,
                         )
+                        .saturating_add(
+                            DerivedFpGroupKeys::estimate_fresh_owned_arena_peak_bytes(
+                                rep_arena_bytes,
+                            ),
+                        )
                     },
-                    |dfp| dfp.estimate_owned_arena_growth(std::iter::once(exact_payload_bytes)),
+                    |dfp| {
+                        dfp.estimate_owned_arena_growth(std::iter::once(exact_payload_bytes))
+                            .saturating_add(dfp.estimate_rep_arena_growth(rep_arena_bytes))
+                    },
                 ))
         } else {
             let fresh_arena_bytes = StringArena::estimate_fresh_slab_bytes(
@@ -883,9 +951,13 @@ impl DictGroupAccumulator {
         }
 
         let stats = self.scan_reused_dest_selection(sources, selected, remap_scratch, cancel)?;
-        let exact_payload_bytes = stats.exact_payload_bytes();
         let is_derived_fp =
             self.derived_fp_keys.is_some() || sources.iter().any(|s| s.derived_fp_keys.is_some());
+        let exact_payload_bytes = if is_derived_fp {
+            stats.derived_rep_arena_bytes
+        } else {
+            stats.exact_payload_bytes()
+        };
         let arena_bytes = self.estimate_reused_arena_bytes(is_derived_fp, &stats);
         let table_and_lanes =
             self.estimate_reused_table_and_lane_bytes(n, is_derived_fp, stats.owned_ext_bytes);

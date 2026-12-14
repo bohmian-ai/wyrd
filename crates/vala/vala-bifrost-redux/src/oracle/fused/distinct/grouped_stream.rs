@@ -841,6 +841,8 @@ pub(crate) struct DistinctWorkerStream<K: MergeGroupKey, V: DistinctValue> {
     pub(super) active_parts: Vec<Vec<DistinctPair<K, V>>>,
     /// Running total of heap bytes in `completed_parts` for `O(1)` accounting.
     completed_bytes: usize,
+    /// Running total of heap bytes in `active_parts` for `O(1)` accounting.
+    active_bytes: usize,
     /// Total pairs actually scattered into partition blocks after dedup front.
     pub(super) scattered_pairs: usize,
     /// Total consecutive-run duplicate pairs absorbed before SWWC scatter.
@@ -862,6 +864,7 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
             completed_parts: Vec::new(),
             active_parts: Vec::new(),
             completed_bytes: 0,
+            active_bytes: 0,
             scattered_pairs: 0,
             consecutive_hits: 0,
         }
@@ -915,13 +918,24 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
         pairs: &[DistinctPair<K, V>],
         budget: Option<&mut IngestBudget<'_>>,
     ) -> DataFusionResult<()> {
-        self.completed_bytes += append_scatter_burst_with_policy(
+        let before_active = self.active_parts[part_idx]
+            .capacity()
+            .saturating_mul(size_of::<DistinctPair<K, V>>());
+        let res = append_scatter_burst_with_policy(
             &mut self.active_parts[part_idx],
             &mut self.completed_parts[part_idx],
             ScatterBlockPolicy::for_plan::<DistinctPair<K, V>>(self.plan),
             pairs,
             budget,
-        )?;
+        );
+        let after_active = self.active_parts[part_idx]
+            .capacity()
+            .saturating_mul(size_of::<DistinctPair<K, V>>());
+        self.active_bytes = self
+            .active_bytes
+            .saturating_sub(before_active)
+            .saturating_add(after_active);
+        self.completed_bytes += res?;
         self.scattered_pairs = self.scattered_pairs.saturating_add(pairs.len());
         Ok(())
     }
@@ -939,19 +953,23 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
         let _ = self.try_push_burst(part_idx, pairs, None);
     }
 
-    /// Returns total heap bytes reserved across all runtime partitions
-    /// partition block lists plus the bounded [`LocalDedupFront`].
+    /// Returns total heap bytes reserved across all runtime partition block
+    /// lists plus the bounded [`LocalDedupFront`] in `O(1)`.
+    #[inline]
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
-        let active: usize = self
-            .active_parts
-            .iter()
-            .map(|b| b.capacity().saturating_mul(size_of::<DistinctPair<K, V>>()))
-            .sum();
+        #[cfg(test)]
+        debug_assert_eq!(
+            self.active_bytes,
+            self.active_parts
+                .iter()
+                .map(|b| b.capacity().saturating_mul(size_of::<DistinctPair<K, V>>()))
+                .sum::<usize>()
+        );
         self.completed_bytes
             .saturating_add(size_of_val(self.completed_parts.as_slice()))
             .saturating_add(size_of_val(self.active_parts.as_slice()))
-            .saturating_add(active)
+            .saturating_add(self.active_bytes)
             .saturating_add(
                 self.bursts.capacity() * size_of::<[DistinctPair<K, V>; DISTINCT_SWWC_BURST]>()
                     + self.lengths.capacity(),

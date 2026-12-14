@@ -24,6 +24,11 @@ pub(super) fn run_derived_live_code_fold_suite() {
     verify_derived_forced_fp128_collision_chaining();
     verify_derived_collision_preadmission_and_recovery();
     verify_compact_table_bounded_reuse_and_fold();
+    verify_bounded_rep_resolutions_across_front_coded_merge();
+    verify_exact_collision_equality_across_distinct_provenance_inline_and_long();
+    verify_derived_long_rep_arena_oom_and_settlement();
+    verify_sparse_uncached_long_derived_buf_stepped_refusal_and_recovery();
+    verify_nullable_dict_local_fold_charges_full_valid_touched_capacity();
 }
 
 /// Builds two distinct immutable dictionaries (`dict_a` sparse with 128 entries
@@ -656,4 +661,742 @@ fn verify_compact_table_bounded_reuse_and_fold() {
     drop(table);
     drop(res);
     assert_eq!(pool.reserved(), 0);
+}
+
+/// Builds a front-coded [`crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry`]
+/// over `raw_entries` backed by `pool`.
+fn build_front_coded_entry_for_derived_test(
+    raw_entries: &[Option<&str>],
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry> {
+    use vortex::array::IntoArray as _;
+
+    let dict_len = raw_entries.len();
+    let mut fc_encoded: Vec<Option<Vec<u8>>> = Vec::with_capacity(dict_len);
+    let mut prev_plain: &[u8] = &[];
+    let mut val_bits = vortex::buffer::BitBufferMut::new_set(dict_len);
+    for (idx, opt) in raw_entries.iter().enumerate() {
+        match opt {
+            None => {
+                val_bits.unset(idx);
+                fc_encoded.push(None);
+                prev_plain = &[];
+            }
+            Some(s) => {
+                let bytes = s.as_bytes();
+                if idx % 32 == 0 {
+                    fc_encoded.push(Some(bytes.to_vec()));
+                } else {
+                    let shared = prev_plain
+                        .iter()
+                        .zip(bytes.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count()
+                        .min(127);
+                    let mut enc = Vec::with_capacity(1 + bytes.len() - shared);
+                    enc.push(u8::try_from(shared).expect("shared fits u7"));
+                    enc.extend_from_slice(&bytes[shared..]);
+                    fc_encoded.push(Some(enc));
+                }
+                prev_plain = bytes;
+            }
+        }
+    }
+    let fc_arr = vortex::array::arrays::VarBinArray::from_iter(
+        fc_encoded.iter().map(|opt| opt.as_deref()),
+        vortex::array::dtype::DType::Utf8(vortex::array::dtype::Nullability::Nullable),
+    )
+    .into_array();
+    Arc::new(
+        crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry::new_for_test(
+            crate::storage::file_cache::DictFingerprintTable {
+                fingerprints: vec![[0_u64, 0_u64]; dict_len].into_boxed_slice(),
+                validity: Some(val_bits.freeze()),
+            },
+            fc_arr,
+        )
+        .with_pool_for_test(Arc::clone(pool)),
+    )
+}
+
+/// Built front-coded worker accumulators, cached fingerprint handles, and
+/// expected `(count, byte_length_sum)` per derived host.
+struct FrontCodedDerivedWorkers {
+    /// Worker accumulators to merge.
+    workers: Vec<DictGroupAccumulator>,
+    /// Front-coded dictionary fingerprint handles for decode-count inspection.
+    fp_entries: Vec<Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>>,
+    /// Ground-truth `(row_count, orig_byte_len_sum)` per derived host.
+    expected_bytes: HashMap<String, (u64, u64)>,
+}
+
+/// Builds `workers` front-coded worker accumulators with shared inline and
+/// long (`> 24B`) hosts.
+fn build_front_coded_derived_workers(
+    worker_count: usize,
+    short_hosts: &[&str],
+    long_host: &str,
+    aggs: &[DictGroupAggKind],
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> FrontCodedDerivedWorkers {
+    use super::DerivedDictKeyCache;
+    use crate::oracle::fused::dictionary::DictFlushCtx;
+    use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
+    use crate::oracle::fused::memory::FusedReservation;
+    use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
+
+    const CODES_PER_HOST: usize = 6;
+    let cache = Arc::new(DerivedDictKeyCache::new(Arc::clone(pool)));
+    let (_, _, source_field, key_expr) = build_derived_test_dicts_and_expr();
+    let flush_ctx = DictFlushCtx {
+        source_field: &source_field,
+        key_expr: Some(&key_expr),
+        work_diag: None,
+        cancel: None,
+    };
+    let mut fp_entries = Vec::with_capacity(worker_count);
+    let mut workers = Vec::with_capacity(worker_count);
+    let mut expected_bytes: HashMap<String, (u64, u64)> = HashMap::new();
+
+    for w in 0..worker_count {
+        let mut owned_urls: Vec<String> = Vec::new();
+        for &h in short_hosts.iter().chain(std::iter::once(&long_host)) {
+            for k in 0..CODES_PER_HOST {
+                let scheme = if k % 2 == 0 {
+                    "https://www."
+                } else {
+                    "http://"
+                };
+                let url = format!("{scheme}{h}/w{w}/p{k}");
+                let e = expected_bytes.entry(h.to_owned()).or_insert((0, 0));
+                e.0 += 2;
+                e.1 += 2 * u64::try_from(url.len()).expect("len fits");
+                owned_urls.push(url);
+            }
+        }
+        let refs: Vec<Option<&str>> = owned_urls.iter().map(|s| Some(s.as_str())).collect();
+        let fp_entry = build_front_coded_entry_for_derived_test(&refs, pool);
+        let dict_slice = DictValuesSlice::FrontCodedFingerprints(Arc::clone(&fp_entry));
+        let mut counter = SliceCodeCounter::default();
+        counter.prepare_for_dict(refs.len());
+        let tile_codes: Vec<u32> = (0..refs.len())
+            .flat_map(|i| {
+                let c = u32::try_from(i).expect("fits");
+                [c, c]
+            })
+            .collect();
+        counter
+            .consume_tile(PrimitiveTile {
+                values: &tile_codes,
+                validity: TileValidity::AllValid,
+            })
+            .expect("consume front-coded tile");
+
+        let mut acc = DictGroupAccumulator::new(aggs);
+        acc.set_derived_key_cache(Some(Arc::clone(&cache)));
+        let mut worker_res = FusedReservation::new("fc_worker", pool);
+        acc.consume_live_codes_with_reservation(
+            dict_slice,
+            &counter,
+            &flush_ctx,
+            Some((&mut worker_res, 0)),
+        )
+        .expect("flush worker");
+        assert_eq!(
+            acc.derived_key_interns(),
+            short_hosts.len() + 1,
+            "weighted per-dict fold must intern exactly one entry per distinct derived host"
+        );
+        acc.clear_derived_key_cache();
+        drop(worker_res);
+        fp_entries.push(fp_entry);
+        workers.push(acc);
+    }
+    FrontCodedDerivedWorkers {
+        workers,
+        fp_entries,
+        expected_bytes,
+    }
+}
+
+/// Verifies emitted `(host, cnt, avg_len)` rows against expected byte-length
+/// totals.
+fn assert_front_coded_host_cnt_avg(
+    dest: &mut DictGroupAccumulator,
+    expected_bytes: &HashMap<String, (u64, u64)>,
+) {
+    use num_traits::ToPrimitive as _;
+
+    let out_schema = Arc::new(Schema::new(vec![
+        Field::new("host", DataType::Utf8, true),
+        Field::new("cnt", DataType::Int64, false),
+        Field::new("avg_len", DataType::Float64, true),
+    ]));
+    let batch = dest
+        .emit_batch(
+            &out_schema,
+            &DataType::Utf8,
+            AggregateOutputMode::Single,
+            None,
+            None,
+        )
+        .expect("emit merged");
+    assert_eq!(batch.num_rows(), expected_bytes.len());
+    let keys = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("keys");
+    let cnts = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("cnts");
+    let avgs = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<arrow::array::Float64Array>()
+        .expect("avgs");
+    for r in 0..batch.num_rows() {
+        let host = keys.value(r);
+        let (want_cnt, want_sum) = expected_bytes[host];
+        assert_eq!(cnts.value(r), i64::try_from(want_cnt).expect("fits"));
+        let want_avg = want_sum.to_f64().expect("f64") / want_cnt.to_f64().expect("f64");
+        assert!((avgs.value(r) - want_avg).abs() < 1e-9);
+    }
+}
+
+/// Verifies that per-dictionary weighted code folding collapses many codes per
+/// dictionary into one intern per distinct derived host and that merging 8
+/// distinct front-coded worker accumulators performs bounded representative
+/// resolutions (zero for inline `<= 24B` hosts, and zero re-resolution of
+/// cached destination representatives for long `> 24B` hosts), while settling
+/// `pool.reserved()` to 0 on drop.
+#[test]
+fn verify_bounded_rep_resolutions_across_front_coded_merge() {
+    use super::{LengthMetric, MergeSlotRemapScratch};
+    use crate::oracle::fused::memory::FusedReservation;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    const WORKERS: usize = 8;
+    let short_hosts = ["alpha.ru", "beta.com", "gamma.org"];
+    let long_host = "very-long-subdomain-hostname-1234567890.example.org";
+    assert!(long_host.len() > super::COMPACT_DERIVED_INLINE_MAX);
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    let aggs = [
+        DictGroupAggKind::CountStar,
+        DictGroupAggKind::AvgLengthSameCol {
+            metric: LengthMetric::ByteLength,
+        },
+    ];
+    let built = build_front_coded_derived_workers(WORKERS, &short_hosts, long_host, &aggs, &pool);
+
+    for entry in &built.fp_entries {
+        entry.reset_resolve_block_calls();
+    }
+    let mut selected: Vec<(u32, u32)> = Vec::new();
+    for (w_idx, worker) in built.workers.iter().enumerate() {
+        for g in 0..worker.len() {
+            selected.push((
+                u32::try_from(w_idx).expect("fits"),
+                u32::try_from(g).expect("fits"),
+            ));
+        }
+    }
+    let mut remap_scratch = MergeSlotRemapScratch::default();
+    remap_scratch.prepare(&built.workers);
+    let mut dest = DictGroupAccumulator::new(&aggs);
+    let (est_bytes, arena_hint) = dest
+        .estimate_reused_dest_bytes_cancellable(&built.workers, &selected, &mut remap_scratch, None)
+        .expect("estimate merge");
+    let mut dest_res = FusedReservation::new("fc_dest", &pool);
+    dest_res.sync_exact(est_bytes).expect("admit merge");
+    dest.reserve_for_empty_merge(selected.len(), arena_hint, true);
+    dest.merge_selected_from_cancellable_with_scratch(
+        &built.workers,
+        &selected,
+        &mut remap_scratch,
+        None,
+    )
+    .expect("merge front-coded workers");
+    assert!(
+        dest.allocated_bytes()
+            .saturating_add(remap_scratch.allocated_bytes())
+            <= est_bytes,
+    );
+
+    let dest_dfp = dest.derived_fp_keys.as_ref().expect("dest dfp");
+    assert!(
+        dest_dfp.rep_resolutions() <= WORKERS,
+        "rep_resolutions={} must stay <= {WORKERS}",
+        dest_dfp.rep_resolutions()
+    );
+    let total_fc_resolves: usize = built
+        .fp_entries
+        .iter()
+        .map(|e| e.resolve_block_calls())
+        .sum();
+    assert!(
+        total_fc_resolves <= WORKERS,
+        "front-coded resolve_block_calls={total_fc_resolves} during merge must stay <= {WORKERS}"
+    );
+    assert_front_coded_host_cnt_avg(&mut dest, &built.expected_bytes);
+
+    drop((dest, dest_res, built));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Forces identical 128-bit fingerprints across distinct provenances for both
+/// short inline (`<= 24B`) keys and long (`> 24B`) keys sharing an identical
+/// 20-byte prefix and byte length, proving exact collision separation, exact
+/// cross-provenance merging, and bounded representative resolution counts.
+#[test]
+fn verify_exact_collision_equality_across_distinct_provenance_inline_and_long() {
+    use crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let pattern = PrefixDelimPattern { strip_www: true };
+    let forced_fp = [0xCAFE_BABE_1234_5678, 0x9ABC_DEF0_1122_3344];
+
+    let long_a = "shared-prefix-1234567890-alpha.example.org";
+    let long_b = "shared-prefix-1234567890-betaa.example.org";
+    assert_eq!(long_a.len(), long_b.len());
+    assert!(long_a.len() > super::COMPACT_DERIVED_INLINE_MAX);
+    assert_eq!(&long_a[..24], &long_b[..24]);
+
+    let mut registry = DictRegistry::default();
+    let mut entries = Vec::new();
+    let mut slots = Vec::new();
+    for d in 0..6_usize {
+        let urls = [
+            format!("https://www.short-a.ru/d{d}"),
+            format!("http://short-b.ru/d{d}"),
+            format!("https://www.{long_a}/d{d}"),
+            format!("http://{long_b}/d{d}"),
+        ];
+        let refs: Vec<Option<&str>> = urls.iter().map(|s| Some(s.as_str())).collect();
+        let fc = build_front_coded_entry_for_derived_test(&refs, &pool);
+        let slot = registry.register(DictValuesSlice::FrontCodedFingerprints(Arc::clone(&fc)));
+        entries.push(fc);
+        slots.push(slot);
+    }
+
+    let mut keys = DerivedFpGroupKeys::new(pattern);
+    let mut gids = Vec::new();
+    for (d, &slot) in slots.iter().enumerate() {
+        let mut round = Vec::with_capacity(4);
+        for code in 0..4_u32 {
+            let (gid, is_new) = keys
+                .intern_rep(forced_fp, DerivedFpRep::DictCode { slot, code }, &registry)
+                .expect("intern colliding");
+            assert_eq!(is_new, d == 0);
+            round.push(gid);
+        }
+        if d == 0 {
+            gids = round;
+        } else {
+            assert_eq!(round, gids);
+        }
+    }
+    assert_eq!(keys.len(), 4);
+    assert_eq!(keys.collisions[&forced_fp].len(), 3);
+    let res_before_same_prov = keys.rep_resolutions();
+    assert!(
+        res_before_same_prov <= 24,
+        "initial 24 provenances took {res_before_same_prov} resolutions (expected <= 24)"
+    );
+    for &slot in &slots {
+        for code in 0..4_u32 {
+            let (gid, is_new) = keys
+                .intern_rep(forced_fp, DerivedFpRep::DictCode { slot, code }, &registry)
+                .expect("same provenance");
+            assert!(!is_new && gid == gids[code as usize]);
+        }
+    }
+    assert!(
+        keys.rep_resolutions() <= res_before_same_prov + 5 * 4,
+        "cached candidates must never be re-resolved on chain traversal"
+    );
+
+    drop((keys, registry, entries));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Builds a 16-entry `VarBinView` dictionary containing 4 long (`> 24B`) hosts.
+fn make_long_oom_dict(tag: usize) -> DictValuesSlice {
+    let urls: Vec<String> = (0..16_usize)
+        .map(|i| {
+            format!(
+                "https://www.very-long-oom-domain-segment-{:02}.example.org/t{tag}/p{i}",
+                i % 4
+            )
+        })
+        .collect();
+    DictValuesSlice::VarBinView {
+        values: vortex::array::arrays::VarBinViewArray::from_iter_str(
+            urls.iter().map(String::as_str),
+        ),
+        validity: vortex::mask::Mask::new_true(urls.len()),
+    }
+}
+
+/// Verifies stepped OOM refusal, graceful degradation, and zero residual pool
+/// reservations when folding and merging long (`> 24B`) derived representatives.
+#[test]
+fn verify_derived_long_rep_arena_oom_and_settlement() {
+    use super::{DerivedDictKeyCache, MergeSlotRemapScratch};
+    use crate::oracle::fused::dictionary::DictFlushCtx;
+    use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
+    use crate::oracle::fused::memory::FusedReservation;
+    use datafusion::error::DataFusionError;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
+
+    let (_, _, source_field, key_expr) = build_derived_test_dicts_and_expr();
+    let flush_ctx = DictFlushCtx {
+        source_field: &source_field,
+        key_expr: Some(&key_expr),
+        work_diag: None,
+        cancel: None,
+    };
+    let aggs = [DictGroupAggKind::CountStar];
+    let mut counter = SliceCodeCounter::default();
+    counter.prepare_for_dict(16);
+    let codes: Vec<u32> = (0..16_u32).collect();
+    counter
+        .consume_tile(PrimitiveTile {
+            values: &codes,
+            validity: TileValidity::AllValid,
+        })
+        .expect("count");
+
+    let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128));
+    {
+        let cache = Arc::new(DerivedDictKeyCache::new(Arc::clone(&tiny_pool)));
+        let mut acc = DictGroupAccumulator::new(&aggs);
+        acc.set_derived_key_cache(Some(Arc::clone(&cache)));
+        let mut res = FusedReservation::new("tiny_long_derived", &tiny_pool);
+        let err = acc
+            .consume_live_codes_with_reservation(
+                make_long_oom_dict(0),
+                &counter,
+                &flush_ctx,
+                Some((&mut res, 0)),
+            )
+            .expect_err("tiny pool must reject");
+        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        acc.clear_derived_key_cache();
+        drop((acc, res, cache));
+    }
+    assert_eq!(tiny_pool.reserved(), 0);
+
+    let ok_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    {
+        let cache = Arc::new(DerivedDictKeyCache::new(Arc::clone(&ok_pool)));
+        let mut workers = Vec::new();
+        for tag in 0..2 {
+            let mut acc = DictGroupAccumulator::new(&aggs);
+            acc.set_derived_key_cache(Some(Arc::clone(&cache)));
+            let mut res = FusedReservation::new("ok_worker", &ok_pool);
+            acc.consume_live_codes_with_reservation(
+                make_long_oom_dict(tag),
+                &counter,
+                &flush_ctx,
+                Some((&mut res, 0)),
+            )
+            .expect("flush ok");
+            acc.clear_derived_key_cache();
+            drop(res);
+            workers.push(acc);
+        }
+        let mut selected = Vec::new();
+        for (w, acc) in workers.iter().enumerate() {
+            for g in 0..acc.len() {
+                selected.push((
+                    u32::try_from(w).expect("fits"),
+                    u32::try_from(g).expect("fits"),
+                ));
+            }
+        }
+        let mut remap = MergeSlotRemapScratch::default();
+        remap.prepare(&workers);
+        let mut dest = DictGroupAccumulator::new(&aggs);
+        let (est_bytes, arena_hint) = dest
+            .estimate_reused_dest_bytes_cancellable(&workers, &selected, &mut remap, None)
+            .expect("estimate");
+        let mut dest_res = FusedReservation::new("ok_dest", &ok_pool);
+        dest_res.sync_exact(est_bytes).expect("admit");
+        dest.reserve_for_empty_merge(selected.len(), arena_hint, true);
+        dest.merge_selected_from_cancellable_with_scratch(&workers, &selected, &mut remap, None)
+            .expect("merge");
+        assert!(
+            dest.allocated_bytes()
+                .saturating_add(remap.allocated_bytes())
+                <= est_bytes
+        );
+        let counts = emit_derived_counts(&dest);
+        assert_eq!(counts.len(), 4);
+        assert!(counts.values().all(|&c| c == 8));
+        drop((dest, dest_res, workers, cache));
+    }
+    assert_eq!(ok_pool.reserved(), 0);
+}
+
+/// Builds a sparse 128-entry dictionary with 3 live uncached long derived
+/// hosts (`32 KiB`, `32 KiB`, and `64 KiB`) so the second code grows `cand_buf`
+/// alongside `head_buf` and the third code triggers `cand_buf` replacement-peak
+/// overlap (`32 + 32 + 64 = 128 KiB`, settling to `96 KiB`).
+fn build_sparse_uncached_long_derived_fixture() -> (
+    DictValuesSlice,
+    crate::oracle::fused::dictionary::front_light::SliceCodeCounter,
+    [String; 3],
+) {
+    use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
+    use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
+
+    let host_a = format!("a-{}.example", "x".repeat(32_768 - 10));
+    let host_b = format!("b-{}.example", "y".repeat(32_768 - 10));
+    let host_c = format!("c-{}.example", "z".repeat(65_536 - 10));
+    assert_eq!(host_a.len(), 32_768);
+    assert_eq!(host_b.len(), 32_768);
+    assert_eq!(host_c.len(), 65_536);
+
+    let mut urls: Vec<String> = (0..128)
+        .map(|i| format!("http://untouched-{i}.invalid/never"))
+        .collect();
+    urls[0] = format!("https://www.{host_a}/p0");
+    urls[1] = format!("http://{host_b}/p1");
+    urls[2] = format!("https://{host_c}/p2");
+    let dict_slice = DictValuesSlice::VarBinView {
+        values: vortex::array::arrays::VarBinViewArray::from_iter_str(
+            urls.iter().map(String::as_str),
+        ),
+        validity: vortex::mask::Mask::new_true(urls.len()),
+    };
+
+    let mut counter = SliceCodeCounter::default();
+    counter.prepare_for_dict(urls.len());
+    let codes: [u32; 4] = [0, 1, 2, 0];
+    counter
+        .consume_tile(PrimitiveTile {
+            values: &codes,
+            validity: TileValidity::AllValid,
+        })
+        .expect("count sparse long codes");
+    assert!(!counter.is_dense());
+    assert_eq!(counter.live_code_count(), 3);
+    (dict_slice, counter, [host_a, host_b, host_c])
+}
+
+/// Runs one sparse uncached long-derived flush under a `budget`-byte
+/// [`PeakTrackingPool`], returning `Ok((peak_reserved, post_flush_reserved, counts))`
+/// or `Err(DataFusionError)` after asserting zero residual pool bytes on drop.
+fn run_sparse_long_flush_with_budget(
+    dict_slice: &DictValuesSlice,
+    counter: &crate::oracle::fused::dictionary::front_light::SliceCodeCounter,
+    flush_ctx: &crate::oracle::fused::dictionary::DictFlushCtx<'_>,
+    budget: usize,
+) -> datafusion::error::Result<(usize, usize, HashMap<Option<String>, i64>)> {
+    use crate::oracle::fused::memory::FusedReservation;
+    use crate::oracle::fused::test_support::PeakTrackingPool;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    let peak_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        budget,
+    ))));
+    let pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&peak_pool) as Arc<dyn MemoryPool>;
+    let outcome = {
+        let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+        let mut res = FusedReservation::new("sparse_long_buf", &pool_dyn);
+        let r = acc.consume_live_codes_with_reservation(
+            dict_slice.clone(),
+            counter,
+            flush_ctx,
+            Some((&mut res, 0)),
+        );
+        match r {
+            Ok(()) => Ok((
+                peak_pool.peak_reserved(),
+                pool_dyn.reserved(),
+                emit_derived_counts(&acc),
+            )),
+            Err(err) => {
+                assert_eq!(acc.len(), 0);
+                Err(err)
+            }
+        }
+    };
+    assert_eq!(pool_dyn.reserved(), 0);
+    outcome
+}
+
+/// Verifies stepped OOM refusal at both initial buffer growth (`head_buf`) and
+/// replacement-peak reallocation overlap (`cand_buf` 32 KiB -> 64 KiB alongside
+/// retained 32 KiB `head_buf`), exact settlement to retained capacity and zero
+/// on drop/error, and clean recovery on sufficient budget.
+#[test]
+fn verify_sparse_uncached_long_derived_buf_stepped_refusal_and_recovery() {
+    use crate::oracle::fused::dictionary::DictFlushCtx;
+    use datafusion::error::DataFusionError;
+
+    let (_, _, source_field, key_expr) = build_derived_test_dicts_and_expr();
+    let flush_ctx = DictFlushCtx {
+        source_field: &source_field,
+        key_expr: Some(&key_expr),
+        work_diag: None,
+        cancel: None,
+    };
+    let (dict_slice, counter, [host_a, host_b, host_c]) =
+        build_sparse_uncached_long_derived_fixture();
+    let expected = HashMap::from([(Some(host_a), 2), (Some(host_b), 1), (Some(host_c), 1)]);
+
+    let (exact_peak, post_reserved, counts) =
+        run_sparse_long_flush_with_budget(&dict_slice, &counter, &flush_ctx, 4 << 20)
+            .expect("baseline sparse long flush succeeds");
+    assert!(
+        exact_peak >= 128 * 1024,
+        "peak reservation ({exact_peak}) must cover 128 KiB replacement-peak overlap"
+    );
+    assert!(
+        post_reserved < exact_peak.saturating_sub(96 * 1024),
+        "cursor buffers must release immediately on drop: reserved={post_reserved} peak={exact_peak}"
+    );
+    assert_eq!(counts, expected);
+
+    // Stepped refusals: below `head_buf` (32 KiB), below replacement peak
+    // (above 96 KiB retained), and exact 1-byte boundary (`exact_peak - 1`).
+    for budget in [
+        exact_peak.saturating_sub(112 * 1024),
+        exact_peak.saturating_sub(16 * 1024),
+        exact_peak.saturating_sub(1),
+    ] {
+        let err = run_sparse_long_flush_with_budget(&dict_slice, &counter, &flush_ctx, budget)
+            .expect_err("budget below buffer admission boundary must refuse");
+        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+    }
+
+    // Recovery at exact peak budget succeeds with exact parity.
+    let (recovered_peak, _, recovered_counts) =
+        run_sparse_long_flush_with_budget(&dict_slice, &counter, &flush_ctx, exact_peak)
+            .expect("exact replacement-peak budget succeeds");
+    assert_eq!(recovered_peak, exact_peak);
+    assert_eq!(recovered_counts, expected);
+}
+
+/// Builds a dense nullable dictionary with `dict_len` entries (`valid_len`
+/// valid URLs across 4 hosts, the rest SQL `NULL`) and its counted
+/// [`SliceCodeCounter`].
+fn build_nullable_local_fold_fixture(
+    dict_len: usize,
+    valid_len: usize,
+) -> (
+    DictValuesSlice,
+    crate::oracle::fused::dictionary::front_light::SliceCodeCounter,
+) {
+    use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
+    use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
+
+    let entries: Vec<Option<String>> = (0..dict_len)
+        .map(|i| {
+            (i < valid_len).then(|| format!("https://www.nullable-host-{}.example/p{i}", i % 4))
+        })
+        .collect();
+    let dict_slice = DictValuesSlice::VarBinView {
+        values: vortex::array::arrays::VarBinViewArray::from_iter(
+            entries,
+            vortex::array::dtype::DType::Utf8(vortex::array::dtype::Nullability::Nullable),
+        ),
+        validity: vortex::mask::Mask::from_iter((0..dict_len).map(|i| i < valid_len)),
+    };
+    let mut counter = SliceCodeCounter::default();
+    counter.prepare_for_dict(dict_len);
+    let codes: Vec<u32> = (0..dict_len)
+        .map(|i| u32::try_from(i).expect("fits u32"))
+        .collect();
+    counter
+        .consume_tile(PrimitiveTile {
+            values: &codes,
+            validity: TileValidity::AllValid,
+        })
+        .expect("count all nullable dict codes");
+    assert!(counter.is_dense());
+    assert_eq!(counter.live_code_count(), dict_len);
+    (dict_slice, counter)
+}
+
+/// Verifies that local derived-key folding over a nullable dictionary charges
+/// `valid_touched.capacity() * size_of::<u32>()` rather than only
+/// `valid_touched.len() * size_of::<u32>()` while `valid_touched` is retained.
+#[test]
+fn verify_nullable_dict_local_fold_charges_full_valid_touched_capacity() {
+    use super::DerivedDictKeyCache;
+    use crate::oracle::fused::dictionary::DictFlushCtx;
+    use crate::oracle::fused::memory::FusedReservation;
+    use crate::oracle::fused::test_support::PeakTrackingPool;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    const DICT_LEN: usize = 4_096;
+    const VALID_LEN: usize = 512;
+
+    let (_, _, source_field, key_expr) = build_derived_test_dicts_and_expr();
+    let flush_ctx = DictFlushCtx {
+        source_field: &source_field,
+        key_expr: Some(&key_expr),
+        work_diag: None,
+        cancel: None,
+    };
+    let (dict_slice, counter) = build_nullable_local_fold_fixture(DICT_LEN, VALID_LEN);
+
+    let cache_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let cache = Arc::new(DerivedDictKeyCache::new(Arc::clone(&cache_pool)));
+    {
+        let mut warm_acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+        warm_acc.set_derived_key_cache(Some(Arc::clone(&cache)));
+        warm_acc
+            .consume_live_codes_with_reservation(dict_slice.clone(), &counter, &flush_ctx, None)
+            .expect("warm derived cache");
+        warm_acc.clear_derived_key_cache();
+    }
+
+    let fold_peak = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        4 << 20,
+    ))));
+    let fold_dyn: Arc<dyn MemoryPool> = Arc::clone(&fold_peak) as Arc<dyn MemoryPool>;
+    {
+        let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+        acc.set_derived_key_cache(Some(Arc::clone(&cache)));
+        let mut res = FusedReservation::new("nullable_local_fold", &fold_dyn);
+        acc.consume_live_codes_with_reservation(
+            dict_slice,
+            &counter,
+            &flush_ctx,
+            Some((&mut res, 0)),
+        )
+        .expect("nullable local fold succeeds");
+        assert_eq!(acc.derived_key_interns(), 4);
+        let expected_cap_bytes = DICT_LEN * size_of::<u32>();
+        assert!(
+            fold_peak.peak_reserved() >= expected_cap_bytes.saturating_add(acc.allocated_bytes()),
+            "peak ({}) must cover full valid_touched capacity ({expected_cap_bytes}) + acc ({})",
+            fold_peak.peak_reserved(),
+            acc.allocated_bytes()
+        );
+        let counts = emit_derived_counts(&acc);
+        assert_eq!(
+            counts.get(&None),
+            Some(&i64::try_from(DICT_LEN - VALID_LEN).expect("fits i64"))
+        );
+        for h in 0..4 {
+            assert_eq!(
+                counts.get(&Some(format!("nullable-host-{h}.example"))),
+                Some(&i64::try_from(VALID_LEN / 4).expect("fits i64"))
+            );
+        }
+        acc.clear_derived_key_cache();
+    }
+    drop(cache);
+    assert_eq!(fold_dyn.reserved(), 0);
+    assert_eq!(cache_pool.reserved(), 0);
 }

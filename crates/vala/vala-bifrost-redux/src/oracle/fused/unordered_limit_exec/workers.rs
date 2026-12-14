@@ -10,10 +10,9 @@ use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 use datafusion::object_store::ObjectStore;
-use futures_util::StreamExt as _;
-use futures_util::stream::BoxStream;
+use futures_util::{Stream, StreamExt as _};
 use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::StructArray;
 use vortex::array::arrays::struct_::StructArrayExt as _;
@@ -95,8 +94,11 @@ struct PhaseBScanState<'a> {
     local_counts: Vec<i64>,
     /// Span-scoped dictionary probe resolver retired after every span.
     resolver: SpanProbeDictResolver,
-    /// Vortex execution context owned by this worker.
+    /// Vortex execution context owned by this worker (declared before
+    /// `_pco_scratch_res` so pooled workspaces drop before releasing pool bytes).
     ctx: ExecutionCtx,
+    /// Optional reservation covering the worker-local `PcoScratchPool`.
+    _pco_scratch_res: Option<MemoryReservation>,
     /// Governed worker memory reservation.
     worker_res: FusedReservation,
     /// Baseline bytes for `local_counts` plus tile scratch.
@@ -609,11 +611,14 @@ impl PhaseBScanState<'_> {
     ///
     /// Returns [`DataFusionError`] on cancellation, scan/decode failure, or
     /// memory-pool exhaustion.
-    async fn drain_stream(
+    async fn drain_stream<S>(
         &mut self,
-        stream: &mut BoxStream<'static, DataFusionResult<VortexScanBatch>>,
+        stream: &mut S,
         tile_scratch: &mut PrimaryTileScratch,
-    ) -> DataFusionResult<usize> {
+    ) -> DataFusionResult<usize>
+    where
+        S: Stream<Item = DataFusionResult<VortexScanBatch>> + Unpin,
+    {
         let mut segments_scanned = 0usize;
         loop {
             let next_item = next_stream_item_cancellable(stream, self.cancel).await?;
@@ -646,10 +651,13 @@ impl PhaseBScanState<'_> {
 ///
 /// Returns [`DataFusionError::Execution`] if `cancel` fires before the stream
 /// yields.
-async fn next_stream_item_cancellable(
-    stream: &mut VortexBatchStream,
+async fn next_stream_item_cancellable<S>(
+    stream: &mut S,
     cancel: Option<&CancellationToken>,
-) -> DataFusionResult<Option<DataFusionResult<VortexScanBatch>>> {
+) -> DataFusionResult<Option<DataFusionResult<VortexScanBatch>>>
+where
+    S: Stream<Item = DataFusionResult<VortexScanBatch>> + Unpin,
+{
     match cancel {
         Some(token) => tokio::select! {
             biased;
@@ -743,6 +751,46 @@ fn consume_arrow_batch_fixed_first(
     run_rows()
 }
 
+/// Opens one morsel range through `range_opener` with biased cancellation,
+/// releasing any retained file handle immediately if `cancel` fires.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation or scan-opening failure.
+async fn open_morsel_range_cancellable(
+    range_opener: &mut crate::oracle::vortex_scan::LiveScanRangeOpener,
+    source: &VortexSource,
+    store: &Arc<dyn ObjectStore>,
+    config: &FileScanConfig,
+    morsel: &Morsel,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<(crate::oracle::vortex_scan::LiveScanBatchStream, bool)> {
+    let result = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            () = token.cancelled() => {
+                Err(DataFusionError::Execution("query cancelled".to_owned()))
+            }
+            res = range_opener.open_range(
+                source,
+                store,
+                config,
+                morsel.group_idx,
+                morsel.file.clone(),
+            ) => res,
+        },
+        None => {
+            range_opener
+                .open_range(source, store, config, morsel.group_idx, morsel.file.clone())
+                .await
+        }
+    };
+    if result.is_err() {
+        range_opener.release();
+    }
+    result
+}
+
 /// Runs one Phase B parallel worker draining its seeded `initial_stream` /
 /// `initial_morsel` followed by stealable morsels from `shared.scheduler`.
 ///
@@ -774,7 +822,14 @@ pub(super) async fn run_phase_b_worker(
     let mut tile_scratch = PrimaryTileScratch::for_filter(shared.matcher.primary_fixed.as_ref());
 
     let vx_session = shared.phase_b_source.vortex_session().clone();
-    let ctx = vx_session.create_execution_ctx();
+    let (pco_scratch_res, worker_session) =
+        crate::oracle::vortex_engine::create_worker_execution_session(
+            &vx_session,
+            &shared.pool,
+            &format!("FusedUnorderedLimitExec[pco:{worker_idx}]"),
+        );
+    let ctx = worker_session.create_execution_ctx();
+    drop(worker_session);
     let resolver = SpanProbeDictResolver::new(
         Arc::clone(&shared.shared_dicts),
         &shared.pool,
@@ -786,11 +841,13 @@ pub(super) async fn run_phase_b_worker(
         local_counts,
         resolver,
         ctx,
+        _pco_scratch_res: pco_scratch_res,
         worker_res,
         base_bytes,
         cancel: shared.attempt_cancel.as_ref(),
     };
 
+    let mut range_opener = crate::oracle::vortex_scan::LiveScanRangeOpener::new();
     let mut w_files_opened = 0usize;
     let mut w_scans_built = 0usize;
     let mut w_segments_scanned = 0usize;
@@ -807,25 +864,20 @@ pub(super) async fn run_phase_b_worker(
     {
         check_cancelled(shared.attempt_cancel.as_ref())?;
         let morsel_units = morsel.units;
-        w_files_opened = w_files_opened.saturating_add(1);
         w_scans_built = w_scans_built.saturating_add(1);
         w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
-        let open_fut = shared.phase_b_source.open_scan_batches(
-            Arc::clone(&shared.object_store),
+        let (mut batch_stream, rebound) = open_morsel_range_cancellable(
+            &mut range_opener,
+            &shared.phase_b_source,
+            &shared.object_store,
             shared.phase_b_config.as_ref(),
-            morsel.group_idx,
-            morsel.file.clone(),
-        )?;
-        let mut batch_stream = match &shared.attempt_cancel {
-            Some(token) => tokio::select! {
-                biased;
-                () = token.cancelled() => {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                res = open_fut => res?,
-            },
-            None => open_fut.await?,
-        };
+            &morsel,
+            shared.attempt_cancel.as_ref(),
+        )
+        .await?;
+        if !rebound {
+            w_files_opened = w_files_opened.saturating_add(1);
+        }
         let segs = state
             .drain_stream(&mut batch_stream, &mut tile_scratch)
             .await?;
@@ -836,6 +888,7 @@ pub(super) async fn run_phase_b_worker(
         }
         w_segments_scanned = w_segments_scanned.saturating_add(segs);
     }
+    range_opener.release();
 
     shared.substrate.files_opened.add(w_files_opened);
     shared.substrate.scans_built.add(w_scans_built);
@@ -924,8 +977,11 @@ struct EscapeWorkerState<'a> {
     map_key_heap_bytes: usize,
     /// Governed worker memory reservation.
     worker_res: FusedReservation,
-    /// Vortex execution context owned by this worker.
+    /// Vortex execution context owned by this worker (declared before
+    /// `_pco_scratch_res` so pooled workspaces drop before releasing pool bytes).
     ctx: ExecutionCtx,
+    /// Optional reservation covering the worker-local `PcoScratchPool`.
+    _pco_scratch_res: Option<MemoryReservation>,
 }
 
 impl EscapeWorkerState<'_> {
@@ -970,7 +1026,10 @@ impl EscapeWorkerState<'_> {
     /// # Errors
     ///
     /// Propagates cancellation, scan/decode, and reservation errors.
-    async fn drain_stream(&mut self, stream: &mut VortexBatchStream) -> DataFusionResult<usize> {
+    async fn drain_stream<S>(&mut self, stream: &mut S) -> DataFusionResult<usize>
+    where
+        S: Stream<Item = DataFusionResult<VortexScanBatch>> + Unpin,
+    {
         let mut scanned = 0usize;
         loop {
             let next_item = next_stream_item_cancellable(stream, self.cancel).await?;
@@ -1013,6 +1072,14 @@ pub(super) async fn run_parallel_escape_worker(
         init_cap,
     ))?;
     let vx_session = shared.spec.vortex_source.vortex_session().clone();
+    let (pco_scratch_res, worker_session) =
+        crate::oracle::vortex_engine::create_worker_execution_session(
+            &vx_session,
+            &shared.pool,
+            &format!("FusedUnorderedLimitExec[escape_pco:{worker_idx}]"),
+        );
+    let ctx = worker_session.create_execution_ctx();
+    drop(worker_session);
     let mut state = EscapeWorkerState {
         spec: &shared.spec,
         cancel: shared.attempt_cancel.as_ref(),
@@ -1021,8 +1088,10 @@ pub(super) async fn run_parallel_escape_worker(
         local_map: HashMap::with_capacity(init_cap),
         map_key_heap_bytes: 0,
         worker_res,
-        ctx: vx_session.create_execution_ctx(),
+        ctx,
+        _pco_scratch_res: pco_scratch_res,
     };
+    let mut range_opener = crate::oracle::vortex_scan::LiveScanRangeOpener::new();
     let mut w_files_opened = 0usize;
     let mut w_scans_built = 0usize;
     let mut w_segments_scanned = 0usize;
@@ -1039,25 +1108,20 @@ pub(super) async fn run_parallel_escape_worker(
     {
         check_cancelled(shared.attempt_cancel.as_ref())?;
         let morsel_units = morsel.units;
-        w_files_opened = w_files_opened.saturating_add(1);
         w_scans_built = w_scans_built.saturating_add(1);
         w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
-        let open_fut = shared.spec.vortex_source.open_scan_batches(
-            Arc::clone(&shared.object_store),
+        let (mut batch_stream, rebound) = open_morsel_range_cancellable(
+            &mut range_opener,
+            &shared.spec.vortex_source,
+            &shared.object_store,
             &shared.spec.file_scan_config,
-            morsel.group_idx,
-            morsel.file.clone(),
-        )?;
-        let mut batch_stream = match &shared.attempt_cancel {
-            Some(token) => tokio::select! {
-                biased;
-                () = token.cancelled() => {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                res = open_fut => res?,
-            },
-            None => open_fut.await?,
-        };
+            &morsel,
+            shared.attempt_cancel.as_ref(),
+        )
+        .await?;
+        if !rebound {
+            w_files_opened = w_files_opened.saturating_add(1);
+        }
         let morsel_batches = state.drain_stream(&mut batch_stream).await?;
         w_segments_scanned = w_segments_scanned.saturating_add(morsel_batches);
         if morsel_batches == 0 {
@@ -1066,6 +1130,7 @@ pub(super) async fn run_parallel_escape_worker(
                 .record_skipped_for_worker(worker_idx, morsel_units);
         }
     }
+    range_opener.release();
 
     shared.substrate.files_opened.add(w_files_opened);
     shared.substrate.scans_built.add(w_scans_built);

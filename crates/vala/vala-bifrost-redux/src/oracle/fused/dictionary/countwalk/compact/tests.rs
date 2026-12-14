@@ -2035,7 +2035,7 @@ fn verify_presized_warm_partition(
     assert_eq!(c.overflow_subdivisions, 0);
     assert_eq!(c.table_allocation_bytes, 0);
     assert_eq!(table.slots.as_ptr(), initial_slots_ptr);
-    assert_eq!(res.reserved(), expected_storage_bytes);
+    assert_eq!(res.reserved(), table.allocated_bytes());
 
     let mut observed_keys = 0_usize;
     let mut observed_sum = 0_u64;
@@ -2070,8 +2070,11 @@ fn assert_presized_bounded_zero_relocation_warm_reuse(
 
     assert_eq!(table.bucket_capacity(), expected_bucket_cap);
     assert_eq!(table.bucket_storage_bytes(), expected_storage_bytes);
-    assert_eq!(table.allocated_bytes(), expected_storage_bytes);
-    assert_eq!(res.reserved(), expected_storage_bytes);
+    assert_eq!(
+        table.allocated_bytes(),
+        expected_storage_bytes + table.touched_storage_bytes()
+    );
+    assert_eq!(res.reserved(), table.allocated_bytes());
     assert_eq!(table.ingest_table_growths(), 0);
     assert_eq!(table.relocated_live_buckets(), 0);
     assert_eq!(table.partition_clear_slot_writes(), 0);

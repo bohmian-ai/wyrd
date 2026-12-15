@@ -695,12 +695,15 @@ impl Tokenizer {
                 }
                 continue;
             };
+            // The segmenter has read a whole word before yielding its start,
+            // so charge through that word's end before nested work runs.
             let mut charged = feed;
-            for (offset, _) in text[feed..end].split_word_bound_indices() {
+            for (offset, word) in text[feed..end].split_word_bound_indices() {
                 let boundary = feed + offset;
                 if boundary > floor && boundary <= settled && boundary > segment {
-                    Self::consume(boundary - charged, work)?;
-                    charged = boundary;
+                    let scanned = boundary + word.len();
+                    Self::consume(scanned - charged, work)?;
+                    charged = scanned;
                     self.segment(text, segment..boundary, position, out, work)?;
                     segment = boundary;
                 }
@@ -1169,5 +1172,44 @@ mod tests {
     #[test]
     fn nested_word_processing_stays_within_one_interval() {
         interrupted_within_one_interval(&"中".repeat(4_600));
+    }
+
+    /// Segmentation scans a whole word before yielding its start, so the
+    /// scanned word is charged before the previous word is normalized: a
+    /// 4,000-katakana word followed by a 53,000-letter word still checks
+    /// within one bound.
+    #[test]
+    fn scanned_word_is_charged_before_nested_processing() {
+        struct Polls(Vec<usize>);
+
+        impl Tokens for Polls {
+            /// Records the checks run before each word arrives.
+            fn token(
+                &mut self,
+                _key: &[u8],
+                _source: Range<usize>,
+                _position: u32,
+                work: &mut TextWork,
+            ) -> Result<(), SearchError> {
+                self.0.push(work.observations().expect("probe").polls);
+                Ok(())
+            }
+        }
+
+        let text = format!("{}{}", "カ".repeat(4_000), "a".repeat(53_000));
+        let mut work = TextWork::observed(64 << 20);
+        let mut tokenizer = Tokenizer::new(&work);
+        let mut polls = Polls(Vec::new());
+        tokenizer
+            .analyze(&text, &mut polls, &mut work)
+            .expect("analysis");
+        assert_eq!(polls.0.len(), 2);
+        assert!(
+            polls.0[0] >= 1,
+            "the 65,000 scanned bytes and the first word's normalization ran without a check"
+        );
+        drop(tokenizer);
+        assert_eq!(work.held_bytes(), 0);
+        interrupted_within_one_interval(&text);
     }
 }

@@ -584,7 +584,7 @@ mod tests {
         let key = format!("é{}", "a".repeat(1564));
         let mut compile = TextWork::observed(64 << 20);
         let patterns = [Pattern::regex(&source, &mut compile).expect("admitted program")];
-        for grant in [5 << 19, 256 << 20] {
+        for (grant, admits) in [(5 << 19, false), (256 << 20, true)] {
             let mut work = TextWork::observed(grant);
             let (outcome, matched) = requested(|| {
                 let mut matching = Matching::new(&patterns, &mut work)?;
@@ -594,19 +594,19 @@ mod tests {
             });
             let probe = work.observations().expect("probe");
             assert_eq!(probe.unadmitted_growths, 0);
-            match outcome {
-                Err(SearchError::Resource { .. }) => {
+            match (admits, outcome) {
+                (false, Err(SearchError::Resource { .. })) => {
                     assert_eq!((probe.admissions, work.held_bytes()), (0, 0));
                     assert!(matched < 4096, "{matched} bytes before refusal");
                 }
-                Ok((matching, found)) => {
+                (true, Ok((matching, found))) => {
                     assert!(found);
                     let admitted = work.held_bytes();
                     assert!(matched <= admitted, "{matched} > {admitted}");
                     drop(matching);
                     assert_eq!(work.held_bytes(), 0);
                 }
-                Err(other) => panic!("unexpected {other:?}"),
+                (_, other) => panic!("grant {grant}: unexpected {other:?}"),
             }
         }
     }

@@ -3,8 +3,10 @@
 //! trace projection.
 
 use std::mem::size_of;
+use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray};
+use arrow::array::{ArrayRef, AsArray, Int32Array};
+use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use tokio_util::sync::CancellationToken;
 use wyrd_tonic::otlp::common::v1::{
@@ -14,7 +16,8 @@ use wyrd_tonic::otlp::trace::v1::{ResourceSpans, ScopeSpans, Span};
 
 use super::plan::history_fields;
 use super::work::OBSERVED_OUTPUT_BYTES;
-use super::{HistoryError, HistoryRegion, HistoryWork};
+use super::{Columns, HistoryError, HistoryRegion, HistoryWork};
+use crate::oracle::fused::test_support::count_thread_allocations;
 
 /// Input history field name.
 const INPUT: &str = "gen_ai.input.messages";
@@ -285,6 +288,75 @@ fn zero_output_budget_keeps_rows_canonical() {
         read_all(&region, &mut read).expect("read"),
         letters(&["AB"])
     );
+}
+
+/// A zero-grant canonical fallback retains its column handles without a heap allocation or a
+/// charge, and rebuilds the exact batch after the input batch is gone.
+#[test]
+fn zero_grant_fallback_retains_columns_without_allocating() {
+    let batch = histories(&["AB"]);
+    let index = batch.schema().index_of("attributes").expect("attributes");
+    let work = HistoryWork::observed_with(0, 0, CancellationToken::new());
+    let (columns, allocations) =
+        count_thread_allocations(|| Columns::retain(&batch, index, &work).expect("inline"));
+    assert_eq!(allocations, 0);
+    assert_eq!(columns.iter().count(), batch.num_columns() - 1);
+    drop(columns);
+
+    let mut work = HistoryWork::observed_with(0, 0, CancellationToken::new());
+    let region = HistoryRegion::encode(&histories(&["AB"]), &mut work).expect("canonical");
+    let probe = work.observations().expect("observed");
+    assert_eq!(probe.unadmitted_growths, 0);
+    assert_eq!((work.held_bytes(), work.retained_bytes()), (0, 0));
+    let mut read = HistoryWork::observed(16 << 20);
+    exact(&batch, &region, &mut read);
+    drop(region);
+    assert_eq!(work.held_bytes(), 0);
+}
+
+/// A schema wider than the inline column slots charges its remaining handles to the output budget
+/// while the region lives, refuses them under a zero output budget, and still rebuilds exactly.
+#[test]
+fn wide_schema_charges_overflow_columns() {
+    let canonical = histories(&["AB"]);
+    let extra: Vec<(String, ArrayRef)> = (0..40)
+        .map(|i| {
+            (
+                format!("extra_{i}"),
+                Arc::new(Int32Array::from(vec![i])) as ArrayRef,
+            )
+        })
+        .collect();
+    let mut fields: Vec<Field> = canonical
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone())
+        .collect();
+    fields.extend(
+        extra
+            .iter()
+            .map(|(name, _)| Field::new(name, DataType::Int32, false)),
+    );
+    let mut columns = canonical.columns().to_vec();
+    columns.extend(extra.into_iter().map(|(_, column)| column));
+    let wide = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).expect("wide batch");
+
+    let mut refused = HistoryWork::observed_with(0, 0, CancellationToken::new());
+    assert!(matches!(
+        HistoryRegion::encode(&wide, &mut refused),
+        Err(HistoryError::Resource { .. })
+    ));
+    assert_eq!(refused.held_bytes(), 0);
+
+    let mut work = HistoryWork::observed(0);
+    let region = HistoryRegion::encode(&wide, &mut work).expect("overflow retained");
+    assert!(work.retained_bytes() > 0);
+    assert_eq!(work.observations().expect("observed").unadmitted_growths, 0);
+    let mut read = HistoryWork::observed(16 << 20);
+    exact(&wide, &region, &mut read);
+    drop(region);
+    assert_eq!(work.held_bytes(), 0);
 }
 
 /// A large history rejected after AB leaves exactly AB's content retained and no working bytes.

@@ -19,7 +19,7 @@ use arrow::array::{Array, AsArray, BinaryArray, RecordBatch, StructArray};
 use super::plan::{Form, Messages, Plan, Stop, history_fields};
 use super::region::{Arena, Hole, NONE, Repr};
 use super::work::{Charge, Event, HistoryWork, Refused, TrackedVec};
-use super::{HistoryError, HistoryRegion, Sealed};
+use super::{Columns, HistoryError, HistoryRegion, Sealed};
 
 /// Name of the Variant column whose histories are coded.
 const ATTRIBUTES: &str = "attributes";
@@ -341,8 +341,9 @@ impl HistoryRegion {
     ///
     /// # Errors
     ///
-    /// Returns [`HistoryError::Input`] when `batch` has no Variant `attributes` column, and
-    /// [`HistoryError::Cancelled`] when the caller cancels, checked before the first row, before
+    /// Returns [`HistoryError::Input`] when `batch` has no Variant `attributes` column,
+    /// [`HistoryError::Resource`] when a schema wider than the inline column slots cannot retain
+    /// its remaining column handles against the output budget, and [`HistoryError::Cancelled`] when the caller cancels, checked before the first row, before
     /// every row and after every part whether or not it was admitted; every charge is released
     /// on error.
     pub fn encode(batch: &RecordBatch, work: &mut HistoryWork) -> Result<Self, HistoryError> {
@@ -402,12 +403,10 @@ impl HistoryRegion {
         } else {
             drop(builder);
         }
-        let mut rest = batch.clone();
-        rest.remove_column(attributes.index);
         Ok(Self {
             schema: batch.schema(),
             attributes: attributes.index,
-            rest,
+            rest: Columns::retain(batch, attributes.index, work)?,
             fields: attributes.column.fields().clone(),
             nulls: attributes.column.nulls().cloned(),
             input: canonical.then(|| (attributes.metadata.clone(), attributes.value.clone())),

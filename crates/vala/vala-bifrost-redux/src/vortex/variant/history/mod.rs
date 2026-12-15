@@ -34,7 +34,9 @@ mod tests;
 mod variant;
 mod work;
 
-use arrow::array::{Array, BinaryArray, RecordBatch};
+use std::sync::Arc;
+
+use arrow::array::{Array, ArrayRef, BinaryArray, RecordBatch};
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::{Fields, SchemaRef};
 
@@ -103,6 +105,57 @@ struct Sealed {
     _charge: Charge,
 }
 
+/// Column handles held inline: the 60-column canonical span schema with its correlation fields fits
+/// without a heap allocation.
+const INLINE_COLUMNS: usize = 64;
+
+/// Every input column except `attributes`, in input order, shared with the input.
+///
+/// The first [`INLINE_COLUMNS`] handles live inline, so a region over a canonical or projected
+/// span batch holds its columns with no heap allocation and no charge, even under a zero output
+/// budget. Only a wider custom schema spills the remaining handles into a buffer charged to the
+/// output budget.
+#[derive(Debug)]
+struct Columns {
+    /// The leading handles; every `Some` precedes every `None`.
+    inline: [Option<ArrayRef>; INLINE_COLUMNS],
+    /// Handles past the inline slots and the output charge covering them.
+    overflow: Option<(TrackedVec<ArrayRef>, Charge)>,
+}
+
+impl Columns {
+    /// Hold every column of `batch` except the one at `skip`, sharing each without copying it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Resource`] when the handles past the inline slots cannot be
+    /// admitted against `work`'s output budget; nothing stays charged.
+    fn retain(batch: &RecordBatch, skip: usize, work: &HistoryWork) -> Result<Self, HistoryError> {
+        let all = batch.columns();
+        let (before, after) = all.split_at(skip.min(all.len()));
+        let mut others = before.iter().chain(after.iter().skip(1)).map(Arc::clone);
+        let inline = std::array::from_fn(|_| others.next());
+        let extra = all.len().saturating_sub(INLINE_COLUMNS + 1);
+        let overflow = if extra == 0 {
+            None
+        } else {
+            let mut charge = work.output_charge("history columns");
+            let mut handles = TrackedVec::new();
+            handles.extend_bounded(&mut charge, extra, others)?;
+            Some((handles, charge))
+        };
+        Ok(Self { inline, overflow })
+    }
+
+    /// The held handles in input order.
+    fn iter(&self) -> impl Iterator<Item = &ArrayRef> {
+        self.inline
+            .iter()
+            .map_while(Option::as_ref)
+            .chain(self.overflow.iter().flat_map(|(handles, _)| handles.iter()))
+    }
+}
+
 /// One trace batch with its histories shared within regions.
 ///
 /// Every id it returns is local to the region it names, and is only meaningful while the region
@@ -114,7 +167,7 @@ pub struct HistoryRegion {
     /// Index of the `attributes` column.
     attributes: usize,
     /// Every other input column, unchanged and shared with the input.
-    rest: RecordBatch,
+    rest: Columns,
     /// The `attributes` storage fields.
     fields: Fields,
     /// The `attributes` row validity.

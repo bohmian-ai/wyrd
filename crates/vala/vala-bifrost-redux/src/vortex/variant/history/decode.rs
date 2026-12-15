@@ -140,24 +140,17 @@ impl HistoryRegion {
             region: 0,
             detail: "rebuilt attributes column",
         })?;
-        let others = self.rest.columns();
-        let (before, after) =
-            others
-                .split_at_checked(self.attributes)
-                .ok_or(HistoryError::Corrupt {
-                    region: 0,
-                    detail: "attributes column position",
-                })?;
         let attributes: ArrayRef = Arc::new(attributes);
         let mut columns = TrackedVec::new();
         columns.extend_bounded(
             &mut charge,
-            others.len() + 1,
-            before
+            self.schema.fields().len(),
+            self.rest
                 .iter()
+                .take(self.attributes)
                 .cloned()
                 .chain(std::iter::once(attributes))
-                .chain(after.iter().cloned()),
+                .chain(self.rest.iter().skip(self.attributes).cloned()),
         )?;
         RecordBatch::try_new(Arc::clone(&self.schema), columns.into_output()).map_err(|_| {
             HistoryError::Corrupt {

@@ -22,6 +22,7 @@ pub mod promoted_object;
 pub mod seal;
 #[cfg(test)]
 mod test_session;
+pub mod text;
 pub mod variant;
 
 use std::collections::{HashMap, HashSet};

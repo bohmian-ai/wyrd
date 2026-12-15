@@ -1,0 +1,620 @@
+//! Caller-owned work limits, memory reservations and interruption checks.
+//!
+//! [`TextWork`] binds one operation's finite memory grant to the existing
+//! DataFusion memory pool the caller already owns, counts work in the REQ-012
+//! dimensions, and checks cancellation and the deadline at the first bound
+//! reached since the previous check. It is not a resource owner or scheduler:
+//! the pool arbitrates bytes and the caller owns the token and deadline.
+//!
+//! Every buffer an operation grows is a [`Charged`] vector. It reserves the
+//! new capacity from the grant and the pool before the vector grows, then
+//! reports the vector's actual capacity to the optional observation probe so
+//! an uncharged or overcharged growth is visible independently of the
+//! reservation call that preceded it.
+
+use std::mem::size_of;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use tokio_util::sync::CancellationToken;
+
+use super::error::SearchError;
+use super::probe::Observations;
+
+/// One REQ-012 work dimension and its maximum between checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkUnit {
+    /// Bytes of input consumed during analysis.
+    InputBytes,
+    /// Posting entries decoded.
+    Postings,
+    /// Dictionary terms examined during expansion.
+    Terms,
+    /// Candidates scored.
+    Candidates,
+}
+
+impl WorkUnit {
+    /// Every dimension, in probe index order.
+    pub(super) const ALL: [Self; 4] = [
+        Self::InputBytes,
+        Self::Postings,
+        Self::Terms,
+        Self::Candidates,
+    ];
+
+    /// Returns the approved maximum units between two checks.
+    #[must_use]
+    pub const fn limit(self) -> usize {
+        match self {
+            Self::InputBytes => 65_536,
+            Self::Postings => 8_192,
+            Self::Terms | Self::Candidates => 1_024,
+        }
+    }
+
+    /// Returns the dimension's slot in per-dimension arrays.
+    pub(super) const fn index(self) -> usize {
+        match self {
+            Self::InputBytes => 0,
+            Self::Postings => 1,
+            Self::Terms => 2,
+            Self::Candidates => 3,
+        }
+    }
+}
+
+/// What a reservation pays for; output reservations can be refused on demand
+/// in tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChargeKind {
+    /// Compiled query state retained by a bound query.
+    Compile,
+    /// Temporary buffers released before the operation returns.
+    Scratch,
+    /// Index or answer state returned to the caller.
+    Output,
+}
+
+impl ChargeKind {
+    /// Names the pool consumer so a refusal identifies the holder.
+    const fn consumer(self) -> &'static str {
+        match self {
+            Self::Compile => "vortex_text_compile",
+            Self::Scratch => "vortex_text_scratch",
+            Self::Output => "vortex_text_output",
+        }
+    }
+}
+
+/// One live reservation against the operation's grant and the caller's pool.
+///
+/// Dropping it returns its bytes to both. A charge never shrinks while its
+/// buffer lives, so the bytes it reports always cover the buffer's capacity.
+#[derive(Debug)]
+pub(crate) struct Charge {
+    /// Pool reservation; freed by its own drop.
+    reservation: MemoryReservation,
+    /// Operation-wide held bytes shared with [`TextWork`].
+    held: Arc<AtomicUsize>,
+    /// What the bytes pay for.
+    kind: ChargeKind,
+}
+
+impl Charge {
+    /// Returns the bytes this charge holds.
+    pub(super) fn bytes(&self) -> usize {
+        self.reservation.size()
+    }
+}
+
+impl Drop for Charge {
+    /// Returns this charge's bytes to the operation's held total; the pool
+    /// reservation frees itself afterwards.
+    fn drop(&mut self) {
+        self.held
+            .fetch_sub(self.reservation.size(), Ordering::AcqRel);
+    }
+}
+
+/// A vector whose every capacity change is reserved before it happens.
+#[derive(Debug)]
+pub(super) struct Charged<T> {
+    /// The buffer itself.
+    items: Vec<T>,
+    /// Reservation covering `items.capacity()` elements.
+    charge: Charge,
+}
+
+impl<T> Charged<T> {
+    /// Creates an empty buffer with no reserved bytes.
+    pub(super) fn new(work: &TextWork, kind: ChargeKind) -> Self {
+        Self {
+            items: Vec::new(),
+            charge: work.charge(kind),
+        }
+    }
+
+    /// Creates a buffer with room for exactly `capacity` elements.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when the grant or pool refuses the
+    /// bytes; nothing is allocated in that case.
+    pub(super) fn with_capacity(
+        capacity: usize,
+        work: &mut TextWork,
+        kind: ChargeKind,
+    ) -> Result<Self, SearchError> {
+        let mut buffer = Self::new(work, kind);
+        buffer.reserve_exact(capacity, work)?;
+        Ok(buffer)
+    }
+
+    /// Ensures room for `additional` more elements, doubling capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when the reservation is refused or
+    /// the size overflows; the buffer is unchanged in that case.
+    pub(super) fn reserve(
+        &mut self,
+        additional: usize,
+        work: &mut TextWork,
+    ) -> Result<(), SearchError> {
+        let needed = self
+            .items
+            .len()
+            .checked_add(additional)
+            .ok_or_else(|| SearchError::resource("buffer length overflows usize"))?;
+        if needed <= self.items.capacity() {
+            return Ok(());
+        }
+        let target = needed.max(self.items.capacity().saturating_mul(2));
+        self.grow_to(target, work)
+    }
+
+    /// Ensures room for `additional` more elements without over-allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when the reservation is refused or
+    /// the size overflows; the buffer is unchanged in that case.
+    pub(super) fn reserve_exact(
+        &mut self,
+        additional: usize,
+        work: &mut TextWork,
+    ) -> Result<(), SearchError> {
+        let needed = self
+            .items
+            .len()
+            .checked_add(additional)
+            .ok_or_else(|| SearchError::resource("buffer length overflows usize"))?;
+        if needed <= self.items.capacity() {
+            return Ok(());
+        }
+        self.grow_to(needed, work)
+    }
+
+    /// Charges the bytes for `target` elements, grows, then reports the
+    /// actual capacity change to the probe.
+    fn grow_to(&mut self, target: usize, work: &mut TextWork) -> Result<(), SearchError> {
+        let before = self.capacity_bytes();
+        let wanted = target
+            .checked_mul(size_of::<T>())
+            .ok_or_else(|| SearchError::resource("buffer bytes overflow usize"))?;
+        let additional = wanted.saturating_sub(self.charge.bytes());
+        if let Err(error) = work.grow(&mut self.charge, additional) {
+            work.observe_refused_capacity(before, self.capacity_bytes());
+            return Err(error);
+        }
+        self.items.reserve_exact(target - self.items.len());
+        work.observe_capacity(before, self.capacity_bytes(), self.charge.bytes());
+        Ok(())
+    }
+
+    /// Returns the bytes the vector's actual capacity occupies.
+    fn capacity_bytes(&self) -> usize {
+        self.items.capacity().saturating_mul(size_of::<T>())
+    }
+
+    /// Appends one element, charging any growth first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when growth is refused.
+    pub(super) fn push(&mut self, item: T, work: &mut TextWork) -> Result<(), SearchError> {
+        self.reserve(1, work)?;
+        self.items.push(item);
+        Ok(())
+    }
+
+    /// Removes every element and keeps the charged capacity.
+    pub(super) fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    /// Shortens the buffer to `len` elements and keeps the charged capacity.
+    pub(super) fn truncate(&mut self, len: usize) {
+        self.items.truncate(len);
+    }
+}
+
+impl<T: Copy> Charged<T> {
+    /// Appends a slice, charging any growth first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when growth is refused.
+    pub(super) fn extend_from_slice(
+        &mut self,
+        items: &[T],
+        work: &mut TextWork,
+    ) -> Result<(), SearchError> {
+        self.reserve(items.len(), work)?;
+        self.items.extend_from_slice(items);
+        Ok(())
+    }
+}
+
+impl<T> Deref for Charged<T> {
+    type Target = [T];
+
+    /// Borrows the elements.
+    fn deref(&self) -> &[T] {
+        &self.items
+    }
+}
+
+impl<T> DerefMut for Charged<T> {
+    /// Borrows the elements mutably; length and capacity cannot change.
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.items
+    }
+}
+
+/// How a test interrupts an operation after its first actual unit.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+enum Interruption {
+    /// Cancel the operation's real token.
+    Cancel,
+    /// Advance the work clock past the real deadline.
+    Expire,
+}
+
+/// Faults a test arms on the real work path.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct Faults {
+    /// Offset added to the monotonic clock reading.
+    skew: std::time::Duration,
+    /// Interruption fired after the first unit of the named dimension.
+    interruption: Option<(WorkUnit, Interruption)>,
+    /// Refuse the next output reservation.
+    refuse_output: bool,
+}
+
+/// One operation's memory grant, work meter, interruption state and probe.
+///
+/// The caller supplies the pool, a finite grant, the cancellation token and
+/// the deadline. Every bind, build and evaluation borrows it mutably; values
+/// those calls return hold their reservations until dropped, so
+/// [`Self::held_bytes`] returns to its earlier value once they are gone.
+#[derive(Debug)]
+pub struct TextWork {
+    /// Caller's existing memory pool.
+    pool: Arc<dyn MemoryPool>,
+    /// Finite caller ceiling, enforced before the pool is asked.
+    grant_bytes: usize,
+    /// Bytes every live charge of this operation holds.
+    held: Arc<AtomicUsize>,
+    /// Caller-owned cancellation.
+    cancel: CancellationToken,
+    /// Caller-owned deadline.
+    deadline: Instant,
+    /// Units per dimension since the previous check.
+    since_check: [usize; 4],
+    /// Dictionary terms buffered per expansion batch.
+    expansion_terms: usize,
+    /// Optional operation-local diagnostics; `None` records nothing.
+    probe: Option<Box<Observations>>,
+    /// Test-armed faults on the real path.
+    #[cfg(test)]
+    faults: Faults,
+}
+
+impl TextWork {
+    /// Binds a finite grant on `pool` to `cancel` and `deadline`.
+    ///
+    /// Diagnostics start disabled. Expansion buffers hold one check interval
+    /// of dictionary terms ([`WorkUnit::Terms`]).
+    #[must_use]
+    pub fn new(
+        pool: Arc<dyn MemoryPool>,
+        grant_bytes: usize,
+        cancel: CancellationToken,
+        deadline: Instant,
+    ) -> Self {
+        Self {
+            pool,
+            grant_bytes,
+            held: Arc::new(AtomicUsize::new(0)),
+            cancel,
+            deadline,
+            since_check: [0; 4],
+            expansion_terms: WorkUnit::Terms.limit(),
+            probe: None,
+            #[cfg(test)]
+            faults: Faults::default(),
+        }
+    }
+
+    /// Enables operation-local observations from this point on.
+    #[must_use]
+    pub fn with_observations(mut self) -> Self {
+        self.probe = Some(Box::new(Observations::starting_at(self.held_bytes())));
+        self
+    }
+
+    /// Returns the caller's finite grant.
+    #[must_use]
+    pub const fn grant_bytes(&self) -> usize {
+        self.grant_bytes
+    }
+
+    /// Returns the bytes every live value of this operation still holds.
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        self.held.load(Ordering::Acquire)
+    }
+
+    /// Returns the observations, or `None` when diagnostics are disabled.
+    #[must_use]
+    pub fn observations(&self) -> Option<&Observations> {
+        self.probe.as_deref()
+    }
+
+    /// Clears observed samples without releasing any charge.
+    pub fn reset_observations(&mut self) {
+        let held = self.held_bytes();
+        if let Some(probe) = self.probe.as_deref_mut() {
+            *probe = Observations::starting_at(held);
+        }
+    }
+
+    /// Returns the dictionary terms one expansion batch may buffer.
+    pub(super) const fn expansion_terms(&self) -> usize {
+        self.expansion_terms
+    }
+
+    /// Returns the probe for recording, when enabled.
+    pub(super) fn probe(&mut self) -> Option<&mut Observations> {
+        self.probe.as_deref_mut()
+    }
+
+    /// Adds `amount` to the counter `field` selects; does nothing when
+    /// diagnostics are disabled.
+    pub(super) fn record(&mut self, field: fn(&mut Observations) -> &mut usize, amount: usize) {
+        if let Some(probe) = self.probe.as_deref_mut() {
+            Observations::add(field(probe), amount);
+        }
+    }
+
+    /// Registers an empty reservation for `kind` on the caller's pool.
+    pub(super) fn charge(&self, kind: ChargeKind) -> Charge {
+        Charge {
+            reservation: MemoryConsumer::new(kind.consumer()).register(&self.pool),
+            held: Arc::clone(&self.held),
+            kind,
+        }
+    }
+
+    /// Adds `bytes` to `charge`, checking the caller ceiling before the pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when the grant or the pool refuses;
+    /// nothing is held in that case.
+    pub(super) fn grow(&mut self, charge: &mut Charge, bytes: usize) -> Result<(), SearchError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if charge.kind == ChargeKind::Output && std::mem::take(&mut self.faults.refuse_output) {
+            return Err(self.refuse(charge.kind, "the output reservation was denied".to_owned()));
+        }
+        let held = self.held_bytes();
+        if held
+            .checked_add(bytes)
+            .is_none_or(|total| total > self.grant_bytes)
+        {
+            let detail = format!(
+                "{bytes} bytes exceed the {} byte grant with {held} bytes held",
+                self.grant_bytes
+            );
+            return Err(self.refuse(charge.kind, detail));
+        }
+        if let Err(error) = charge.reservation.try_grow(bytes) {
+            return Err(self.refuse(charge.kind, error.to_string()));
+        }
+        let total = self.held.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        if let Some(probe) = self.probe.as_deref_mut() {
+            probe.admitted(total);
+        }
+        Ok(())
+    }
+
+    /// Records one refusal and builds its error.
+    fn refuse(&mut self, kind: ChargeKind, detail: String) -> SearchError {
+        if let Some(probe) = self.probe.as_deref_mut() {
+            probe.refused(kind == ChargeKind::Output);
+        }
+        SearchError::resource(format!("{}: {detail}", kind.consumer()))
+    }
+
+    /// Reports an actual capacity change and the live charge covering it.
+    pub(super) fn observe_capacity(&mut self, before: usize, after: usize, covered: usize) {
+        if let Some(probe) = self.probe.as_deref_mut() {
+            probe.capacity_changed(before, after, covered);
+        }
+    }
+
+    /// Reports the capacity seen after a refused reservation.
+    pub(super) fn observe_refused_capacity(&mut self, before: usize, after: usize) {
+        if let Some(probe) = self.probe.as_deref_mut() {
+            probe.refused_capacity(before, after);
+        }
+    }
+
+    /// Returns how many more `unit`s may run before the next check.
+    pub(super) fn room(&self, unit: WorkUnit) -> usize {
+        unit.limit().saturating_sub(self.since_check[unit.index()])
+    }
+
+    /// Records `units` of completed work and checks at the dimension's bound.
+    ///
+    /// Callers never exceed [`Self::room`], so a check runs exactly when a
+    /// dimension reaches its limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Cancelled`] or [`SearchError::Deadline`] when
+    /// the check at the bound observes either.
+    pub(super) fn advance(&mut self, unit: WorkUnit, units: usize) -> Result<(), SearchError> {
+        if units == 0 {
+            return Ok(());
+        }
+        let slot = &mut self.since_check[unit.index()];
+        *slot = slot.saturating_add(units);
+        let reached = *slot >= unit.limit();
+        if let Some(probe) = self.probe.as_deref_mut() {
+            probe.worked(unit, units);
+        }
+        #[cfg(test)]
+        self.fire_armed(unit);
+        if reached {
+            self.check()?;
+        }
+        Ok(())
+    }
+
+    /// Checks cancellation and the deadline and starts a new interval.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Cancelled`] when the token is cancelled, then
+    /// [`SearchError::Deadline`] when the deadline has passed.
+    pub(super) fn check(&mut self) -> Result<(), SearchError> {
+        self.since_check = [0; 4];
+        let cancelled = self.cancel.is_cancelled();
+        if let Some(probe) = self.probe.as_deref_mut() {
+            probe.polled();
+        }
+        if cancelled {
+            return Err(SearchError::Cancelled {
+                detail: "observed at a work-limit check".to_owned(),
+            });
+        }
+        if self.now() >= self.deadline {
+            return Err(SearchError::Deadline {
+                detail: "observed at a work-limit check".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Reads the monotonic clock the deadline is compared with.
+    #[cfg(not(test))]
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    /// Reads the monotonic clock plus any test-armed skew.
+    #[cfg(test)]
+    fn now(&self) -> Instant {
+        Instant::now() + self.faults.skew
+    }
+}
+
+/// Test constructors and fault injection on the real work path.
+#[cfg(test)]
+impl TextWork {
+    /// Deadline distance for test operations; tests expire it by skewing the
+    /// clock, never by sleeping.
+    const TEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+    /// Builds a work context over a fresh bounded test pool without diagnostics.
+    pub(crate) fn bounded(grant_bytes: usize) -> Self {
+        Self::new(
+            crate::resources::bounded_memory_pool(grant_bytes),
+            grant_bytes,
+            CancellationToken::new(),
+            Instant::now() + Self::TEST_DEADLINE,
+        )
+    }
+
+    /// Builds the same work context as [`Self::bounded`] with diagnostics on.
+    pub(crate) fn observed(grant_bytes: usize) -> Self {
+        Self::bounded(grant_bytes).with_observations()
+    }
+
+    /// Caps expansion buffers at `terms` (at least one), or restores the
+    /// default.
+    pub(crate) fn limit_expansion_terms_for_test(&mut self, terms: Option<usize>) {
+        self.expansion_terms = terms.unwrap_or(WorkUnit::Terms.limit()).max(1);
+    }
+
+    /// Holds `bytes` of this operation's grant and pool as a competing claim.
+    pub(crate) fn reserve_for_test(&mut self, bytes: usize) -> Result<Charge, SearchError> {
+        let mut charge = self.charge(ChargeKind::Scratch);
+        self.grow(&mut charge, bytes)?;
+        Ok(charge)
+    }
+
+    /// Cancels the real token after the first completed `unit`.
+    pub(crate) fn cancel_after_first_unit_for_test(&mut self, unit: WorkUnit) {
+        self.faults.interruption = Some((unit, Interruption::Cancel));
+    }
+
+    /// Moves the work clock past the real deadline after the first `unit`.
+    pub(crate) fn expire_after_first_unit_for_test(&mut self, unit: WorkUnit) {
+        self.faults.interruption = Some((unit, Interruption::Expire));
+    }
+
+    /// Denies the next output reservation at its real call site.
+    pub(crate) fn refuse_next_output_reservation_for_test(&mut self) {
+        self.faults.refuse_output = true;
+    }
+
+    /// Grows a real buffer without a charge and reports it to the probe.
+    pub(crate) fn exercise_uncharged_growth_for_test(&mut self) {
+        let mut buffer: Vec<u8> = Vec::new();
+        buffer.reserve_exact(64);
+        self.observe_capacity(0, buffer.capacity(), 0);
+    }
+
+    /// Fires an armed interruption once the first `unit` has completed.
+    fn fire_armed(&mut self, unit: WorkUnit) {
+        let Some((armed, interruption)) = self.faults.interruption else {
+            return;
+        };
+        if armed != unit {
+            return;
+        }
+        self.faults.interruption = None;
+        match interruption {
+            Interruption::Cancel => self.cancel.cancel(),
+            Interruption::Expire => {
+                self.faults.skew = self.deadline.saturating_duration_since(Instant::now())
+                    + std::time::Duration::from_nanos(1);
+            }
+        }
+        if let Some(probe) = self.probe.as_deref_mut() {
+            probe.injected(unit);
+        }
+    }
+}

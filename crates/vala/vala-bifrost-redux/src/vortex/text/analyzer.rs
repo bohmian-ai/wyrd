@@ -698,6 +698,7 @@ impl Tokenizer {
             // The segmenter has read a whole word before yielding its start,
             // so charge through that word's end before nested work runs.
             let mut charged = feed;
+            let mut restart = None;
             for (offset, word) in text[feed..end].split_word_bound_indices() {
                 let boundary = feed + offset;
                 if boundary > floor && boundary <= settled && boundary > segment {
@@ -706,7 +707,27 @@ impl Tokenizer {
                     charged = scanned;
                     self.segment(text, segment..boundary, position, out, work)?;
                     segment = boundary;
+                    // Nested work spent room this window claimed; scanning
+                    // on would pass the bound, so segment the rest again
+                    // from the same two characters of context a settled
+                    // window keeps before its floor.
+                    if end - charged > work.room(WorkUnit::InputBytes) {
+                        restart = Some(
+                            text[feed..segment]
+                                .char_indices()
+                                .rev()
+                                .filter(|&(_, c)| !is_ignorable(c))
+                                .nth(1)
+                                .map_or(feed, |(offset, _)| feed + offset),
+                        );
+                        break;
+                    }
                 }
+            }
+            if let Some(context) = restart {
+                floor = segment;
+                feed = context;
+                continue;
             }
             Self::consume(end - charged, work)?;
             if last {
@@ -818,13 +839,16 @@ impl Tokenizer {
 mod tests {
     use std::collections::HashMap;
     use std::ops::Range;
+    use std::time::{Duration, Instant};
 
     use icu_casemap::CaseMapper;
+    use tokio_util::sync::CancellationToken;
     use unicode_normalization::UnicodeNormalization;
     use unicode_segmentation::UnicodeSegmentation;
 
     use super::{Composer, Marks, Tokenizer, Tokens, is_separator, verify_profile};
     use crate::oracle::fused::test_support::count_thread_allocation_stats;
+    use crate::resources::bounded_memory_pool;
     use crate::vortex::text::error::SearchError;
     use crate::vortex::text::work::{ChargeKind, Charged, TextWork, WorkUnit};
 
@@ -1210,6 +1234,46 @@ mod tests {
         );
         drop(tokenizer);
         assert_eq!(work.held_bytes(), 0);
+        interrupted_within_one_interval(&text);
+    }
+
+    /// Normalizing a word spends room the open segmentation window claimed,
+    /// so the rest of the run is segmented again within what remains: a
+    /// 1,000-katakana word, an ideograph and a 62,000-letter word analyze at
+    /// most one input bound before the first check observes cancellation or
+    /// the deadline.
+    #[test]
+    fn nested_processing_narrows_the_open_segmentation_window() {
+        let limit = WorkUnit::InputBytes.limit();
+        let text = format!("{}中{}", "カ".repeat(1_000), "a".repeat(62_000));
+        for deadline in [false, true] {
+            let cancel = CancellationToken::new();
+            let expiry = if deadline {
+                Instant::now()
+            } else {
+                cancel.cancel();
+                Instant::now() + Duration::from_secs(3600)
+            };
+            let mut work = TextWork::new(bounded_memory_pool(64 << 20), 64 << 20, cancel, expiry)
+                .with_observations();
+            let mut tokenizer = Tokenizer::new(&work);
+            let mut words = Collect(Vec::new());
+            match tokenizer.analyze(&text, &mut words, &mut work) {
+                Err(SearchError::Deadline { .. }) if deadline => {}
+                Err(SearchError::Cancelled { .. }) if !deadline => {}
+                other => panic!("expected the first check to interrupt, got {other:?}"),
+            }
+            let probe = work.observations().expect("probe");
+            assert_eq!(probe.polls, 1);
+            assert!(
+                probe.analyzed_bytes <= limit,
+                "{} input bytes analyzed before the first check",
+                probe.analyzed_bytes
+            );
+            drop(tokenizer);
+            assert_eq!(work.held_bytes(), 0);
+        }
+        assert_eq!(analyze(&text, limit), reference(&text));
         interrupted_within_one_interval(&text);
     }
 }

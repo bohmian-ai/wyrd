@@ -1,0 +1,388 @@
+//! Reading every eligible text occurrence with its original coordinates.
+//!
+//! Committed histories are walked lazily from region storage, last message first, without
+//! allocating. Canonical rows are parsed by the same message parser encoding uses, in one charged
+//! pass before the first item, so a value yields the same occurrences whether or not it was
+//! shared. Text that needed unescaping is decoded into a charged buffer the work lends to the
+//! items; it is released at the work's next exclusive use.
+
+use super::json::Unescape;
+use super::plan::{FIELDS, Kind, Messages, Plan, Stop, TextRef, history_fields};
+use super::region::{Endpoint, NONE, Node, Part, Row, Span};
+use super::work::{Charge, HistoryWork, TrackedVec};
+use super::{HistoryError, HistoryRegion, Sealed};
+
+/// One eligible text in its original coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Occurrence<'a> {
+    /// Input row.
+    pub row: usize,
+    /// History field name.
+    pub field: &'static str,
+    /// The message role, when it is a string.
+    pub role: Option<&'a str>,
+    /// The part type: `text` or `tool_call_response`.
+    pub kind: &'static str,
+    /// Message index within the history.
+    pub message: usize,
+    /// Part index within the message.
+    pub part: usize,
+    /// The unescaped text.
+    pub text: &'a str,
+}
+
+/// Where a canonical occurrence's text lives.
+#[derive(Clone, Copy, Debug)]
+enum Loc {
+    /// Bytes of the retained row value.
+    Input(Span),
+    /// Bytes of the decoded text the work lends.
+    Escaped(Span),
+}
+
+/// One occurrence of a canonical row.
+#[derive(Clone, Copy, Debug)]
+struct Hit {
+    /// Input row.
+    row: usize,
+    /// History field index.
+    field: usize,
+    /// The message role.
+    role: Option<Loc>,
+    /// The part type.
+    kind: Kind,
+    /// Message index.
+    message: usize,
+    /// Part index.
+    part: usize,
+    /// The text.
+    text: Loc,
+}
+
+/// Position of the lazy walk over committed histories.
+#[derive(Clone, Copy, Debug, Default)]
+struct Walk {
+    /// Index into the sealed regions.
+    region: usize,
+    /// Index into the region's rows.
+    row: usize,
+    /// Index into the row's endpoints.
+    endpoint: usize,
+    /// The node being read, or `None` before the endpoint's first node.
+    node: Option<u32>,
+    /// Slot within the node.
+    slot: usize,
+    /// Text within the slot's part.
+    text: usize,
+}
+
+/// Every occurrence of a region: committed histories, then canonical rows.
+#[derive(Debug)]
+pub struct Occurrences<'a> {
+    /// The encoded batch.
+    history: &'a HistoryRegion,
+    /// The read's work, lending decoded text.
+    work: &'a HistoryWork,
+    /// Committed walk position.
+    walk: Walk,
+    /// Canonical occurrences, charged to `charge`.
+    hits: TrackedVec<Hit>,
+    /// Next canonical occurrence.
+    next_hit: usize,
+    /// Whether an error ended the read.
+    failed: bool,
+    /// The charge covering `hits`, released when the read drops.
+    _charge: Charge,
+}
+
+impl HistoryRegion {
+    /// Read every eligible occurrence, charging required scratch to `work`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Resource`] when the grant cannot cover reading the canonical rows.
+    /// Each item fails with [`HistoryError::Corrupt`] when stored links are inconsistent.
+    pub fn occurrences<'a>(
+        &'a self,
+        work: &'a mut HistoryWork,
+    ) -> Result<Occurrences<'a>, HistoryError> {
+        let (mut text_charge, mut text) = work.begin_escapes();
+        let mut charge = work.charge("history occurrence read");
+        let mut hits = TrackedVec::new();
+        if let Some((metadata, values)) = &self.input {
+            let mut plan = Plan::new(work.charge("history read scratch"));
+            let mut read = Read {
+                plan: &mut plan,
+                hits: &mut hits,
+                charge: &mut charge,
+                text: &mut text,
+                text_charge: &mut text_charge,
+            };
+            for row in (0..self.rows).filter(|row| self.coded(*row).is_none()) {
+                let (meta, value) = (metadata.value(row), values.value(row));
+                for (field, found) in history_fields(meta, value).into_iter().enumerate() {
+                    let Some((range, form)) = found else {
+                        continue;
+                    };
+                    let (first, decoded) = (read.hits.len(), read.text.len());
+                    match read.field(row, field, form, meta, value, range.start..range.end) {
+                        Ok(()) => {}
+                        Err(Stop::Unsupported) => {
+                            read.hits.truncate(first);
+                            read.text.truncate(decoded);
+                        }
+                        Err(Stop::Refused(refused)) => return Err(refused.into()),
+                        Err(Stop::Failed(error)) => return Err(error),
+                    }
+                }
+            }
+        }
+        work.lend_escapes((text_charge, text));
+        Ok(Occurrences {
+            history: self,
+            work,
+            walk: Walk::default(),
+            hits,
+            next_hit: 0,
+            failed: false,
+            _charge: charge,
+        })
+    }
+}
+
+/// The charged state of the canonical pass.
+struct Read<'r> {
+    /// Message scratch.
+    plan: &'r mut Plan,
+    /// Collected occurrences.
+    hits: &'r mut TrackedVec<Hit>,
+    /// Charge of `hits`.
+    charge: &'r mut Charge,
+    /// Decoded text.
+    text: &'r mut TrackedVec<u8>,
+    /// Charge of `text`.
+    text_charge: &'r mut Charge,
+}
+
+impl Read<'_> {
+    /// Collect the occurrences of history `field` at `range` of the canonical row `value`.
+    fn field(
+        &mut self,
+        row: usize,
+        field: usize,
+        form: super::plan::Form,
+        meta: &[u8],
+        value: &[u8],
+        range: std::ops::Range<usize>,
+    ) -> Result<(), Stop> {
+        let base = range.start;
+        let source = &value[range];
+        let mut messages = Messages::open(form, meta, source).ok_or(Stop::Unsupported)?;
+        let mut message = 0;
+        while messages.next(self.plan)? {
+            let role = match self.plan.role {
+                Some(role) => Some(self.locate(source, base, role)?),
+                None => None,
+            };
+            for index in 0..self.plan.parts.len() {
+                let part = self.plan.parts[index];
+                for at in part.texts.0..part.texts.1 {
+                    let text = self.locate(source, base, self.plan.texts[at])?;
+                    let hit = Hit {
+                        row,
+                        field,
+                        role,
+                        kind: part.kind,
+                        message,
+                        part: index,
+                        text,
+                    };
+                    self.hits.push(self.charge, hit).map_err(Stop::Refused)?;
+                }
+            }
+            message += 1;
+        }
+        Ok(())
+    }
+
+    /// Where `text` of `source`, which starts at `base` in its row, can be read unescaped.
+    fn locate(&mut self, source: &[u8], base: usize, text: TextRef) -> Result<Loc, Stop> {
+        if !text.escaped {
+            return Ok(Loc::Input(Span {
+                start: base + text.start,
+                end: base + text.end,
+            }));
+        }
+        let raw = &source[text.range()];
+        let start = self.text.len();
+        self.text
+            .extend_bounded(self.text_charge, raw.len(), Unescape::new(raw))
+            .map_err(Stop::Refused)?;
+        Ok(Loc::Escaped(Span {
+            start,
+            end: self.text.len(),
+        }))
+    }
+}
+
+impl<'a> Occurrences<'a> {
+    /// The next occurrence of a committed history.
+    fn committed(&mut self) -> Option<Result<Occurrence<'a>, HistoryError>> {
+        let history: &'a HistoryRegion = self.history;
+        loop {
+            let sealed: &'a Sealed = history.regions.get(self.walk.region)?;
+            let store = &sealed.store;
+            let Some(row) = store.rows().get(self.walk.row) else {
+                self.walk = Walk {
+                    region: self.walk.region + 1,
+                    ..Walk::default()
+                };
+                continue;
+            };
+            let Some(endpoint) = store.endpoints_of(row).get(self.walk.endpoint) else {
+                self.walk = Walk {
+                    region: self.walk.region,
+                    row: self.walk.row + 1,
+                    ..Walk::default()
+                };
+                continue;
+            };
+            let id = *self.walk.node.get_or_insert(endpoint.node);
+            if id == NONE {
+                self.walk.endpoint += 1;
+                self.walk.node = None;
+                continue;
+            }
+            let node = match store.node(sealed.number, id) {
+                Ok(node) => node,
+                Err(error) => return Some(Err(error)),
+            };
+            if let Some(slot) = store.slots_of(node).get(self.walk.slot) {
+                let Some(part) = store.part(slot.part) else {
+                    return Some(Err(HistoryError::Corrupt {
+                        region: sealed.number,
+                        detail: "part",
+                    }));
+                };
+                if let Some(span) = store.texts_of(part).get(self.walk.text) {
+                    self.walk.text += 1;
+                    let text = Committed {
+                        sealed,
+                        row,
+                        endpoint,
+                        node,
+                        part,
+                    };
+                    return Some(text.occurrence(self.walk.slot, *span));
+                }
+                self.walk.slot += 1;
+                self.walk.text = 0;
+                continue;
+            }
+            match store.parent(sealed.number, id) {
+                Ok(parent) => self.walk.node = Some(parent.unwrap_or(NONE)),
+                Err(error) => return Some(Err(error)),
+            }
+            self.walk.slot = 0;
+            self.walk.text = 0;
+        }
+    }
+
+    /// The canonical text at `loc` of `row`.
+    fn resolve(&self, row: usize, loc: Loc) -> Result<&'a str, HistoryError> {
+        let work: &'a HistoryWork = self.work;
+        let bytes = match loc {
+            Loc::Input(span) => self
+                .history
+                .input
+                .as_ref()
+                .and_then(|(_, values)| values.value(row).get(span.range())),
+            Loc::Escaped(span) => work.escaped_text().get(span.range()),
+        };
+        bytes
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .ok_or(HistoryError::Input {
+                detail: "canonical text is not UTF-8",
+            })
+    }
+
+    /// The next occurrence of a canonical row.
+    fn canonical(&mut self) -> Option<Result<Occurrence<'a>, HistoryError>> {
+        let hit = *self.hits.get(self.next_hit)?;
+        self.next_hit += 1;
+        Some(self.hit(hit))
+    }
+
+    /// The occurrence `hit` with its texts resolved.
+    fn hit(&self, hit: Hit) -> Result<Occurrence<'a>, HistoryError> {
+        Ok(Occurrence {
+            row: hit.row,
+            field: FIELDS[hit.field],
+            role: hit
+                .role
+                .map(|role| self.resolve(hit.row, role))
+                .transpose()?,
+            kind: hit.kind.name(),
+            message: hit.message,
+            part: hit.part,
+            text: self.resolve(hit.row, hit.text)?,
+        })
+    }
+}
+
+/// One committed part with eligible text, and where it was reached.
+struct Committed<'a> {
+    /// The part's region.
+    sealed: &'a Sealed,
+    /// The committed row.
+    row: &'a Row,
+    /// The history's endpoint.
+    endpoint: &'a Endpoint,
+    /// The message node.
+    node: &'a Node,
+    /// The part.
+    part: &'a Part,
+}
+
+impl<'a> Committed<'a> {
+    /// The occurrence of the text at `span` of the part in `slot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when the field or a stored text is invalid.
+    fn occurrence(&self, slot: usize, span: Span) -> Result<Occurrence<'a>, HistoryError> {
+        let (store, region) = (&self.sealed.store, self.sealed.number);
+        Ok(Occurrence {
+            row: self.row.index,
+            field: FIELDS
+                .get(self.endpoint.field)
+                .ok_or(HistoryError::Corrupt {
+                    region,
+                    detail: "field",
+                })?,
+            role: self
+                .node
+                .role
+                .map(|role| store.text(region, role))
+                .transpose()?,
+            kind: self.part.kind.name(),
+            message: self.node.depth - 1,
+            part: slot,
+            text: store.text(region, span)?,
+        })
+    }
+}
+
+impl<'a> Iterator for Occurrences<'a> {
+    type Item = Result<Occurrence<'a>, HistoryError>;
+
+    /// The next occurrence; the read ends after the first error.
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        let item = self.committed().or_else(|| self.canonical());
+        self.failed = matches!(item, Some(Err(_)));
+        item
+    }
+}

@@ -113,6 +113,12 @@ impl Answer {
     }
 
     /// Records the end offset of the row just appended.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Invalid`] when the evidence position count exceeds
+    /// `u32::MAX` and [`SearchError::Resource`] when the offset's growth is
+    /// refused.
     fn close_row(&mut self, work: &mut TextWork) -> Result<(), SearchError> {
         let end = coordinate(self.positions.len(), "evidence positions")?;
         self.offsets.push(end, work)

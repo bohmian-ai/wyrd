@@ -197,12 +197,24 @@ impl Postings {
     }
 
     /// Closes the current posting entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Invalid`] when the position count exceeds
+    /// `u32::MAX` and [`SearchError::Resource`] when the offset's growth is
+    /// refused.
     fn close_entry(&mut self, work: &mut TextWork) -> Result<(), SearchError> {
         let end = coordinate(self.positions.len(), "positions")?;
         self.entry_positions.push(end, work)
     }
 
     /// Closes the current term after its last entry was closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Invalid`] when the posting count exceeds
+    /// `u32::MAX` and [`SearchError::Resource`] when the offset's growth is
+    /// refused.
     fn close_term(&mut self, work: &mut TextWork) -> Result<(), SearchError> {
         let end = coordinate(self.deltas.len(), "postings")?;
         self.term_entries.push(end, work)

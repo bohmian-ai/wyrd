@@ -202,6 +202,11 @@ impl<T> Charged<T> {
 
     /// Charges the bytes for `target` elements, grows, then reports the
     /// actual capacity change to the probe.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when the byte size overflows or the
+    /// grant or pool refuses the growth; the buffer is unchanged in that case.
     fn grow_to(&mut self, target: usize, work: &mut TextWork) -> Result<(), SearchError> {
         let before = self.capacity_bytes();
         let wanted = target
@@ -521,6 +526,21 @@ impl TextWork {
         Ok(self.room(WorkUnit::InputBytes))
     }
 
+    /// Records `bytes` of consumed input, checking first when they would
+    /// carry the interval past [`WorkUnit::InputBytes`].
+    ///
+    /// Work nested inside an input window meters through here too, so no
+    /// combination of passes exceeds the bound between two checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Cancelled`] or [`SearchError::Deadline`] when
+    /// the early check or the check at the bound observes either.
+    pub(super) fn consume_input(&mut self, bytes: usize) -> Result<(), SearchError> {
+        self.input_room(bytes)?;
+        self.advance(WorkUnit::InputBytes, bytes)
+    }
+
     /// Records `units` of completed work and checks at the dimension's bound.
     ///
     /// Callers never exceed [`Self::room`], so a check runs exactly when a
@@ -615,6 +635,11 @@ impl TextWork {
     }
 
     /// Holds `bytes` of this operation's grant and pool as a competing claim.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when the grant or pool refuses the
+    /// bytes; nothing is held in that case.
     pub(crate) fn reserve_for_test(&mut self, bytes: usize) -> Result<Charge, SearchError> {
         let mut charge = self.charge(ChargeKind::Scratch);
         self.grow(&mut charge, bytes)?;

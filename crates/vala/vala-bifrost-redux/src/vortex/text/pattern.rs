@@ -41,13 +41,61 @@ const PROGRAM_BYTES: usize = 10 * PROGRAM_LIMIT;
 /// Lazy DFA cache capacity handed to the library.
 const CACHE_LIMIT: usize = 256 << 10;
 
-/// Bytes admitted per evaluation for one private matcher: the clone, both
-/// lazy DFA caches and the NFA simulation and backtracking scratch.
+/// Bytes admitted per evaluation for one private matcher beyond its NFA
+/// simulation tables ([`simulation_bytes`]): the clone, both lazy DFA caches,
+/// the backtracking scratch and the simulation's stack.
 pub(super) const MATCH_BYTES: usize = 2 << 20;
+
+/// Fewest bytes the library's NFA size limit charges per state: every
+/// builder state is counted at its full enum size, 32 bytes on 64-bit
+/// targets, so a program within [`PROGRAM_LIMIT`] has at most
+/// `PROGRAM_LIMIT / NFA_STATE_BYTES` states.
+const NFA_STATE_BYTES: usize = 32;
+
+/// Returns the bytes one matcher's NFA simulation tables can hold for
+/// `regex`, whatever the haystack.
+///
+/// The library sizes them from the capturing NFA when a matcher's cache is
+/// created, before any engine runs: two active-state sets, each a sparse set
+/// of two 4-byte entries per state plus a table of 8-byte capture slots,
+/// two per group, for every state and once more as search scratch. The
+/// state count is bounded by [`PROGRAM_LIMIT`] alone, so the bound holds
+/// for every program the compile admission accepted.
+fn simulation_bytes(regex: &Regex) -> usize {
+    let states = PROGRAM_LIMIT / NFA_STATE_BYTES;
+    let slots = regex.captures_len().saturating_mul(2);
+    let per_set = states
+        .saturating_mul(slots.saturating_add(1))
+        .saturating_add(slots.max(2))
+        .saturating_mul(8);
+    per_set.saturating_mul(2)
+}
+
+/// Returns the bytes admitted for one private matcher of `regex`.
+fn matcher_bytes(regex: &Regex) -> usize {
+    MATCH_BYTES.saturating_add(simulation_bytes(regex))
+}
 
 /// Returns the bytes one parse of `source_bytes` of pattern may request.
 const fn parse_bytes(source_bytes: usize) -> usize {
     source_bytes.saturating_mul(PARSE_BYTES_PER_SOURCE_BYTE)
+}
+
+/// Parses the bare `pattern` once, so a pattern that only parses inside the
+/// anchoring group is rejected; its compilation stops at an empty program.
+///
+/// The caller admits [`parse_bytes`] of the pattern first.
+///
+/// # Errors
+///
+/// Returns [`SearchError::Invalid`] when the bare pattern has invalid syntax.
+fn check_syntax(pattern: &str) -> Result<(), SearchError> {
+    match RegexBuilder::new(pattern).size_limit(0).build() {
+        Err(regex::Error::Syntax(detail)) => {
+            Err(SearchError::invalid(format!("invalid regex: {detail}")))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// One element of a parsed wildcard pattern.
@@ -125,10 +173,7 @@ impl Pattern {
         anchored.extend_from_slice(ANCHOR_END.as_bytes(), work)?;
         let mut charge = work.charge(ChargeKind::Compile);
         work.grow(&mut charge, parse_bytes(pattern.len()))?;
-        if let Err(regex::Error::Syntax(detail)) = RegexBuilder::new(pattern).size_limit(0).build()
-        {
-            return Err(SearchError::invalid(format!("invalid regex: {detail}")));
-        }
+        check_syntax(pattern)?;
         work.grow(
             &mut charge,
             parse_bytes(length).saturating_add(PROGRAM_BYTES),
@@ -197,8 +242,8 @@ impl Pattern {
 /// Pattern matching scratch owned by one evaluation.
 ///
 /// Each regex matches through a private clone whose lazily built cache is
-/// admitted as [`MATCH_BYTES`] before the clone exists and is freed with it,
-/// so no matching cache outlives or escapes the evaluation's charge.
+/// admitted as [`matcher_bytes`] before the clone exists and is freed with
+/// it, so no matching cache outlives or escapes the evaluation's charge.
 #[derive(Debug)]
 pub(super) struct Matching {
     /// Reusable fuzzy distance row.
@@ -217,14 +262,17 @@ impl Matching {
     /// Returns [`SearchError::Resource`] when the admission is refused;
     /// nothing is cloned in that case.
     pub(super) fn new(patterns: &[Pattern], work: &mut TextWork) -> Result<Self, SearchError> {
-        let count = patterns
+        let bytes = patterns
             .iter()
-            .filter(|pattern| matches!(pattern, Pattern::Regex { .. }))
-            .count();
+            .filter_map(|pattern| match pattern {
+                Pattern::Regex { regex, .. } => Some(matcher_bytes(regex)),
+                _ => None,
+            })
+            .fold(0, usize::saturating_add);
         let mut matchers = work.charge(ChargeKind::Scratch);
-        work.grow(&mut matchers, count.saturating_mul(MATCH_BYTES))?;
+        work.grow(&mut matchers, bytes)?;
         let mut regexes = Charged::new(work, ChargeKind::Scratch);
-        if count > 0 {
+        if bytes > 0 {
             regexes.reserve_exact(patterns.len(), work)?;
             for pattern in patterns {
                 let private = match pattern {
@@ -371,7 +419,10 @@ mod tests {
     use arrow::array::{ArrayRef, StringArray};
     use arrow::record_batch::RecordBatch;
 
-    use super::{ANCHOR_END, ANCHOR_START, MATCH_BYTES, Matching, Operands, Pattern, Wild, like};
+    use super::{
+        ANCHOR_END, ANCHOR_START, MATCH_BYTES, Matching, Operands, Pattern, Wild, check_syntax,
+        like, parse_bytes,
+    };
     use crate::oracle::fused::test_support::count_thread_allocation_stats;
     use crate::vortex::text::{BatchText, Predicate, SearchError, TextWork};
 
@@ -463,9 +514,10 @@ mod tests {
         assert!(admitted > 64 * refused, "{admitted} bytes when admitted");
     }
 
-    /// Everything the library requests while parsing and compiling, even
-    /// for refused programs, fits the compile admission, and every
-    /// evaluation's private matcher with its first matches fits its own.
+    /// The bare syntax parse fits the one parse admitted before it, everything
+    /// the library requests while parsing and compiling, even for refused
+    /// programs, fits the compile admission, and every evaluation's private
+    /// matcher with its first matches fits its own.
     #[test]
     fn regex_allocations_stay_within_admission() {
         let keys: Vec<Vec<u8>> = vec![
@@ -484,6 +536,13 @@ mod tests {
             "(?s:.){100}x",
             "\\w{50}",
         ] {
+            let (parsed, parsing) = requested(|| check_syntax(pattern));
+            assert!(parsed.is_ok(), "{pattern}");
+            let parse = parse_bytes(pattern.len());
+            assert!(
+                parsing <= parse,
+                "{pattern}: {parsing} > {parse} bare parse"
+            );
             let mut work = TextWork::observed(64 << 20);
             let (compiled, compiling) = requested(|| Pattern::regex(pattern, &mut work));
             let peak = work.observations().expect("probe").peak_bytes;
@@ -512,6 +571,43 @@ mod tests {
             assert!(matched <= admitted, "{pattern}: {matched} > {admitted}");
             drop((matching, patterns));
             assert_eq!(work.held_bytes(), 0);
+        }
+    }
+
+    /// A capture-heavy program whose match falls back to NFA simulation is
+    /// admitted for its capture-slot tables before the matcher exists: a
+    /// 2.5 MiB evaluation grant refuses it before the library grows anything,
+    /// and a grant that admits it covers every byte the match requests.
+    #[test]
+    fn capture_slot_tables_are_admitted_before_matching() {
+        let source = format!(r"\bé{}a{{1500}}", "(a)".repeat(64));
+        let key = format!("é{}", "a".repeat(1564));
+        let mut compile = TextWork::observed(64 << 20);
+        let patterns = [Pattern::regex(&source, &mut compile).expect("admitted program")];
+        for grant in [5 << 19, 256 << 20] {
+            let mut work = TextWork::observed(grant);
+            let (outcome, matched) = requested(|| {
+                let mut matching = Matching::new(&patterns, &mut work)?;
+                let found =
+                    matching.matches(0, &patterns[0], key.as_bytes(), NO_OPERANDS, &mut work)?;
+                Ok::<_, SearchError>((matching, found))
+            });
+            let probe = work.observations().expect("probe");
+            assert_eq!(probe.unadmitted_growths, 0);
+            match outcome {
+                Err(SearchError::Resource { .. }) => {
+                    assert_eq!((probe.admissions, work.held_bytes()), (0, 0));
+                    assert!(matched < 4096, "{matched} bytes before refusal");
+                }
+                Ok((matching, found)) => {
+                    assert!(found);
+                    let admitted = work.held_bytes();
+                    assert!(matched <= admitted, "{matched} > {admitted}");
+                    drop(matching);
+                    assert_eq!(work.held_bytes(), 0);
+                }
+                Err(other) => panic!("unexpected {other:?}"),
+            }
         }
     }
 }

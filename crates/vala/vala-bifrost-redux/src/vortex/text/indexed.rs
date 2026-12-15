@@ -4,6 +4,7 @@ use super::answer::Answer;
 use super::error::SearchError;
 use super::eval::{Evaluator, Keys, Occurrence, Value};
 use super::index::{BLOCK, Cursor, Postings};
+use super::pattern::Matching;
 use super::query::Query;
 use super::stats::FieldStats;
 use super::work::{ChargeKind, Charged, TextWork, WorkUnit};
@@ -108,7 +109,7 @@ pub(super) fn evaluate(
     }
     let capacity = work.expansion_terms();
     let mut buffer = Charged::with_capacity(capacity, work, ChargeKind::Scratch)?;
-    let mut fuzzy = Charged::new(work, ChargeKind::Scratch);
+    let mut matching = Matching::new(query.patterns(), work)?;
     for (pattern, compiled) in query.patterns().iter().enumerate() {
         let slot = query.term_count() + super::error::coordinate(pattern, "patterns")?;
         work.record(|probe| &mut probe.dictionary_lookups, 1);
@@ -124,7 +125,8 @@ pub(super) fn evaluate(
             while examined < take && buffer.len() < capacity {
                 let id = super::error::coordinate(next + examined, "dictionary terms")?;
                 examined += 1;
-                if compiled.matches(postings.term_key(id), query.operands(), &mut fuzzy, work)? {
+                let key = postings.term_key(id);
+                if matching.matches(pattern, compiled, key, query.operands(), work)? {
                     buffer.push(id, work)?;
                 }
             }
@@ -136,7 +138,7 @@ pub(super) fn evaluate(
         }
         flush(&mut reads, &mut buffer, slot, work)?;
     }
-    drop((buffer, fuzzy));
+    drop((buffer, matching));
     let keys = Keys::Dictionary(postings);
     let terms = query.term_count();
     let mut occurrences = reads.occurrences;
@@ -168,6 +170,10 @@ pub(super) fn evaluate(
 
 /// Reads the postings of every buffered expansion term, then empties the
 /// buffer.
+///
+/// # Errors
+///
+/// Returns the errors of reading one term's postings.
 fn flush(
     reads: &mut Reads<'_>,
     buffer: &mut Charged<u32>,

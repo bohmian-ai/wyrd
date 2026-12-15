@@ -10,9 +10,45 @@ use super::error::SearchError;
 use super::query::Span;
 use super::work::{Charge, ChargeKind, Charged, TextWork};
 
-/// Default compiled-program and lazy-DFA cache ceilings of the `regex`
-/// crate (10 MiB and 2 MiB), admitted before compilation.
-const REGEX_COMPILE_BYTES: usize = 12 << 20;
+/// Text before a pattern that anchors it at the start of the key.
+const ANCHOR_START: &str = "\\A(?:";
+
+/// Text after a pattern that closes its group and anchors the key's end.
+///
+/// `(?x)` and the newline end an extended-mode line comment the pattern may
+/// close with, and are ignored whitespace in every mode, so the group and the
+/// anchor always survive.
+const ANCHOR_END: &str = "(?x)\n)\\z";
+
+/// Bytes admitted per source byte for one parse of a pattern.
+///
+/// Parsing and Unicode class translation are not bounded by the library's
+/// size limits. The worst constructs measured with the counting allocator,
+/// case-insensitive Unicode classes such as `(?i)\pL`, request under 37 KiB
+/// in total per source byte, including memory freed during the parse.
+const PARSE_BYTES_PER_SOURCE_BYTE: usize = 64 << 10;
+
+/// Compiled NFA ceiling handed to the library for each direction.
+const PROGRAM_LIMIT: usize = 512 << 10;
+
+/// Bytes admitted for compiling one anchored pattern beyond its parse.
+///
+/// The library requests at most about eight times [`PROGRAM_LIMIT`] in
+/// total for both NFAs, the one-pass and small DFAs and prefilters,
+/// including memory freed during compilation and refused compilations.
+const PROGRAM_BYTES: usize = 10 * PROGRAM_LIMIT;
+
+/// Lazy DFA cache capacity handed to the library.
+const CACHE_LIMIT: usize = 256 << 10;
+
+/// Bytes admitted per evaluation for one private matcher: the clone, both
+/// lazy DFA caches and the NFA simulation and backtracking scratch.
+pub(super) const MATCH_BYTES: usize = 2 << 20;
+
+/// Returns the bytes one parse of `source_bytes` of pattern may request.
+const fn parse_bytes(source_bytes: usize) -> usize {
+    source_bytes.saturating_mul(PARSE_BYTES_PER_SOURCE_BYTE)
+}
 
 /// One element of a parsed wildcard pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,10 +70,11 @@ pub(super) enum Pattern {
     Like(Span),
     /// Keys fully matching a regular expression.
     Regex {
-        /// Anchored program over normalized key bytes.
+        /// Anchored program over normalized key bytes; evaluations match
+        /// through private clones so its own cache pool stays empty.
         regex: Regex,
-        /// Admission for the program and its matching cache, held until the
-        /// pattern drops.
+        /// Admission for the parse and the program, held until the pattern
+        /// drops.
         _admission: Charge,
     },
     /// Keys within a Levenshtein distance of one analyzed key's scalars.
@@ -63,32 +100,44 @@ pub(super) struct Operands<'q> {
 impl Pattern {
     /// Compiles `pattern` as a regular expression over whole normalized keys.
     ///
-    /// The syntax is checked on its own before it is anchored, so a pattern
-    /// cannot escape the anchoring group. Compilation is admitted first.
+    /// Nothing is parsed before it is admitted: the anchored source is
+    /// charged as scratch, then one parse of the bare pattern is charged and
+    /// its syntax checked on its own, so a pattern cannot escape the
+    /// anchoring group. The charge then grows by one parse of the anchored
+    /// source plus [`PROGRAM_BYTES`] before compilation, so it covers every
+    /// byte the library requests, including memory freed along the way.
     ///
     /// # Errors
     ///
-    /// Returns [`SearchError::Invalid`] for invalid syntax and
-    /// [`SearchError::Resource`] when admission is refused or the program
-    /// exceeds the admitted size.
+    /// Returns [`SearchError::Invalid`] for an empty pattern or invalid
+    /// syntax, and [`SearchError::Resource`] when an admission is refused or
+    /// the program exceeds [`PROGRAM_LIMIT`].
     pub(super) fn regex(pattern: &str, work: &mut TextWork) -> Result<Self, SearchError> {
-        let mut anchored = Charged::new(work, ChargeKind::Scratch);
-        anchored.reserve_exact(pattern.len().saturating_add(6), work)?;
-        anchored.extend_from_slice(b"^(?:", work)?;
+        if pattern.is_empty() {
+            return Err(SearchError::invalid("a regex pattern is empty"));
+        }
+        let length = pattern
+            .len()
+            .saturating_add(ANCHOR_START.len() + ANCHOR_END.len());
+        let mut anchored = Charged::with_capacity(length, work, ChargeKind::Scratch)?;
+        anchored.extend_from_slice(ANCHOR_START.as_bytes(), work)?;
         anchored.extend_from_slice(pattern.as_bytes(), work)?;
-        anchored.extend_from_slice(b")$", work)?;
+        anchored.extend_from_slice(ANCHOR_END.as_bytes(), work)?;
+        let mut charge = work.charge(ChargeKind::Compile);
+        work.grow(&mut charge, parse_bytes(pattern.len()))?;
         if let Err(regex::Error::Syntax(detail)) = RegexBuilder::new(pattern).size_limit(0).build()
         {
             return Err(SearchError::invalid(format!("invalid regex: {detail}")));
         }
-        let mut charge = work.charge(ChargeKind::Compile);
-        let budget = REGEX_COMPILE_BYTES.min(work.grant_bytes().saturating_sub(work.held_bytes()));
-        work.grow(&mut charge, budget)?;
+        work.grow(
+            &mut charge,
+            parse_bytes(length).saturating_add(PROGRAM_BYTES),
+        )?;
         let source = std::str::from_utf8(&anchored)
             .map_err(|_| SearchError::invalid("the regex is not UTF-8"))?;
         let regex = RegexBuilder::new(source)
-            .size_limit(budget / 6 * 5)
-            .dfa_size_limit(budget / 6)
+            .size_limit(PROGRAM_LIMIT)
+            .dfa_size_limit(CACHE_LIMIT)
             .build()
             .map_err(|error| match error {
                 regex::Error::CompiledTooBig(limit) => SearchError::resource(format!(
@@ -143,31 +192,87 @@ impl Pattern {
             _ => None,
         }
     }
+}
 
-    /// Returns whether `key` matches.
+/// Pattern matching scratch owned by one evaluation.
+///
+/// Each regex matches through a private clone whose lazily built cache is
+/// admitted as [`MATCH_BYTES`] before the clone exists and is freed with it,
+/// so no matching cache outlives or escapes the evaluation's charge.
+#[derive(Debug)]
+pub(super) struct Matching {
+    /// Reusable fuzzy distance row.
+    row: Charged<u32>,
+    /// Private matcher of each regex pattern, by pattern id.
+    regexes: Charged<Option<Regex>>,
+    /// Admission for every private matcher and its cache.
+    _matchers: Charge,
+}
+
+impl Matching {
+    /// Admits and clones a private matcher for every regex in `patterns`.
     ///
-    /// `row` is reusable fuzzy scratch.
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when the admission is refused;
+    /// nothing is cloned in that case.
+    pub(super) fn new(patterns: &[Pattern], work: &mut TextWork) -> Result<Self, SearchError> {
+        let count = patterns
+            .iter()
+            .filter(|pattern| matches!(pattern, Pattern::Regex { .. }))
+            .count();
+        let mut matchers = work.charge(ChargeKind::Scratch);
+        work.grow(&mut matchers, count.saturating_mul(MATCH_BYTES))?;
+        let mut regexes = Charged::new(work, ChargeKind::Scratch);
+        if count > 0 {
+            regexes.reserve_exact(patterns.len(), work)?;
+            for pattern in patterns {
+                let private = match pattern {
+                    Pattern::Regex { regex, .. } => Some(regex.clone()),
+                    _ => None,
+                };
+                regexes.push(private, work)?;
+            }
+        }
+        Ok(Self {
+            row: Charged::new(work, ChargeKind::Scratch),
+            regexes,
+            _matchers: matchers,
+        })
+    }
+
+    /// Returns whether `key` matches `pattern`, pattern `id` of the patterns
+    /// this scratch was created for.
     ///
     /// # Errors
     ///
     /// Returns [`SearchError::Corrupt`] when `key` is not UTF-8 and
     /// [`SearchError::Resource`] when fuzzy scratch is refused.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `pattern` is a regex that [`Self::new`] did not clone,
+    /// which only a call with another query's patterns could cause.
     pub(super) fn matches(
-        &self,
+        &mut self,
+        id: usize,
+        pattern: &Pattern,
         key: &[u8],
         operands: Operands<'_>,
-        row: &mut Charged<u32>,
         work: &mut TextWork,
     ) -> Result<bool, SearchError> {
-        match self {
-            Self::Prefix(span) => Ok(key.starts_with(span.of(operands.bytes))),
-            Self::Regex { regex, .. } => Ok(regex.is_match(key)),
-            Self::Like(span) => Ok(like(span.of(operands.wilds), text(key)?)),
-            Self::Fuzzy { chars, distance } => within(
+        match pattern {
+            Pattern::Prefix(span) => Ok(key.starts_with(span.of(operands.bytes))),
+            Pattern::Regex { .. } => Ok(self.regexes[id]
+                .as_ref()
+                .expect("Matching::new clones every regex of its patterns")
+                .is_match(key)),
+            Pattern::Like(span) => Ok(like(span.of(operands.wilds), text(key)?)),
+            Pattern::Fuzzy { chars, distance } => within(
                 chars.of(operands.chars),
                 text(key)?,
                 u32::from(*distance),
-                row,
+                &mut self.row,
                 work,
             ),
         }
@@ -175,6 +280,10 @@ impl Pattern {
 }
 
 /// Reads a stored key as text.
+///
+/// # Errors
+///
+/// Returns [`SearchError::Corrupt`] when `key` is not UTF-8.
 fn text(key: &[u8]) -> Result<&str, SearchError> {
     std::str::from_utf8(key).map_err(|_| SearchError::corrupt("a stored key is not UTF-8"))
 }
@@ -217,6 +326,11 @@ fn like(items: &[Wild], text: &str) -> bool {
 
 /// Returns whether `text` is within `distance` Levenshtein edits of
 /// `operand`, stopping once every alignment exceeds the distance.
+///
+/// # Errors
+///
+/// Returns [`SearchError::Resource`] when `row` growth is refused or a
+/// length exceeds `u32::MAX`.
 fn within(
     operand: &[char],
     text: &str,
@@ -252,7 +366,28 @@ fn within(
 
 #[cfg(test)]
 mod tests {
-    use super::{Wild, like};
+    use std::sync::Arc;
+
+    use arrow::array::{ArrayRef, StringArray};
+    use arrow::record_batch::RecordBatch;
+
+    use super::{ANCHOR_END, ANCHOR_START, MATCH_BYTES, Matching, Operands, Pattern, Wild, like};
+    use crate::oracle::fused::test_support::count_thread_allocation_stats;
+    use crate::vortex::text::{BatchText, Predicate, SearchError, TextWork};
+
+    /// Returns every byte the global allocator was asked for by `operation`,
+    /// including memory freed before it returns.
+    fn requested<R>(operation: impl FnOnce() -> R) -> (R, usize) {
+        let (result, stats) = count_thread_allocation_stats(operation);
+        (result, stats.allocated_bytes + stats.reallocated_bytes)
+    }
+
+    /// Operands of a query without literal, wildcard or fuzzy operands.
+    const NO_OPERANDS: Operands<'static> = Operands {
+        bytes: &[],
+        wilds: &[],
+        chars: &[],
+    };
 
     /// Parses ASCII wildcard text for the matcher without query arenas.
     fn items(pattern: &str) -> Vec<Wild> {
@@ -266,6 +401,7 @@ mod tests {
             .collect()
     }
 
+    /// `%` backtracks to its latest occurrence and `_` needs one scalar.
     #[test]
     fn like_backtracks_to_the_latest_wildcard() {
         assert!(like(&items("%a%b"), "xaxxb"));
@@ -273,5 +409,109 @@ mod tests {
         assert!(!like(&items("%a%b"), "xaxx"));
         assert!(like(&items("_é"), "xé"));
         assert!(!like(&items("_"), ""));
+    }
+
+    /// An empty regex is invalid before anything is admitted, and an
+    /// extended-mode trailing comment keeps whole-key anchoring in both
+    /// readers while an escaping pattern stays invalid.
+    #[test]
+    fn regex_operands_keep_whole_key_anchoring() {
+        let mut work = TextWork::observed(1 << 20);
+        assert!(matches!(
+            Pattern::regex("", &mut work),
+            Err(SearchError::Invalid { .. })
+        ));
+        let probe = work.observations().expect("probe");
+        assert_eq!((probe.admissions, work.held_bytes()), (0, 0));
+        assert!(matches!(
+            Pattern::regex("a)|(b", &mut work),
+            Err(SearchError::Invalid { .. })
+        ));
+        let column: ArrayRef = Arc::new(StringArray::from(vec!["cache", "cached", "xcache"]));
+        let batch = RecordBatch::try_from_iter([("detail", column)]).expect("one column");
+        let expected = [Some(true), Some(false), Some(false)];
+        for pattern in ["(?x)cache # comment", "(?x) c a c h e", "c.che"] {
+            let mut work = TextWork::observed(64 << 20);
+            let query = BatchText::bind(&batch, "detail", Predicate::Regex(pattern), &mut work)
+                .expect("valid regex");
+            let index = query.build(&mut work).expect("postings");
+            let exact = query.exact(None, &mut work).expect("exact");
+            let indexed = query.indexed(&index, None, &mut work).expect("indexed");
+            assert_eq!(exact.truth(), expected, "{pattern}");
+            assert_eq!(indexed.matches(), exact.matches(), "{pattern}");
+        }
+    }
+
+    /// A grant covering only the anchored source refuses before the
+    /// library parses anything.
+    #[test]
+    fn regex_admission_refuses_before_parsing() {
+        let pattern = "(?i)\\pL+";
+        let anchored = pattern.len() + ANCHOR_START.len() + ANCHOR_END.len();
+        let mut work = TextWork::observed(anchored);
+        let (result, refused) = requested(|| Pattern::regex(pattern, &mut work));
+        assert!(matches!(result, Err(SearchError::Resource { .. })));
+        let probe = work.observations().expect("probe");
+        assert_eq!((probe.admissions, probe.refusals), (1, 1));
+        assert_eq!(work.held_bytes(), 0);
+        let mut work = TextWork::observed(64 << 20);
+        let (result, admitted) = requested(|| Pattern::regex(pattern, &mut work));
+        assert!(result.is_ok());
+        // The source copy and the refusal messages are all that was
+        // requested; one parse of this pattern requests over 100 KiB.
+        assert!(refused < anchored + 1024, "{refused} bytes before refusal");
+        assert!(admitted > 64 * refused, "{admitted} bytes when admitted");
+    }
+
+    /// Everything the library requests while parsing and compiling, even
+    /// for refused programs, fits the compile admission, and every
+    /// evaluation's private matcher with its first matches fits its own.
+    #[test]
+    fn regex_allocations_stay_within_admission() {
+        let keys: Vec<Vec<u8>> = vec![
+            b"cache".to_vec(),
+            "日本語テキストé".repeat(64).into_bytes(),
+            vec![b'a'; 4096],
+            "ßssiσς".repeat(256).into_bytes(),
+        ];
+        for pattern in [
+            "c.che",
+            "(?i)\\pL+",
+            "(?i)\\pL\\pL\\pL\\pL\\pL\\pL\\pL\\pL",
+            "\\W+\\w+",
+            "(?:\\w|\\d|\\s){10}",
+            "(?:a+?b*?){300}",
+            "(?s:.){100}x",
+            "\\w{50}",
+        ] {
+            let mut work = TextWork::observed(64 << 20);
+            let (compiled, compiling) = requested(|| Pattern::regex(pattern, &mut work));
+            let peak = work.observations().expect("probe").peak_bytes;
+            assert!(compiling <= peak, "{pattern}: {compiling} > {peak}");
+            let Ok(compiled) = compiled else {
+                assert!(matches!(compiled, Err(SearchError::Resource { .. })));
+                assert_eq!(work.held_bytes(), 0);
+                continue;
+            };
+            let program = work.held_bytes();
+            let patterns = [compiled];
+            let (matching, matched) = requested(|| {
+                let mut matching = Matching::new(&patterns, &mut work).expect("admitted");
+                for _ in 0..16 {
+                    for key in &keys {
+                        let pattern = &patterns[0];
+                        matching
+                            .matches(0, pattern, key, NO_OPERANDS, &mut work)
+                            .expect("match");
+                    }
+                }
+                matching
+            });
+            let admitted = work.held_bytes() - program;
+            assert!(admitted >= MATCH_BYTES);
+            assert!(matched <= admitted, "{pattern}: {matched} > {admitted}");
+            drop((matching, patterns));
+            assert_eq!(work.held_bytes(), 0);
+        }
     }
 }

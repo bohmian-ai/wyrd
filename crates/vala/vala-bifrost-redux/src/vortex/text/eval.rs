@@ -1,9 +1,13 @@
 //! One shared row evaluator for exact scans and posting reads.
 //!
 //! Both readers reduce a value to the occurrences of query terms and pattern
-//! matches, sorted by slot, key bytes and position. The evaluator applies the
-//! predicate, collects evidence from satisfied positive clauses only and,
-//! when statistics are supplied, sums the REQ-005 term scores.
+//! matches, sorted by slot, key bytes and position. The evaluator first
+//! decides every node's truth without scoring. Only when the root is true
+//! does it walk the nodes that support that truth, collecting evidence from
+//! the satisfied clauses at even negation depth and, when statistics are
+//! supplied, scoring exactly those clauses for the REQ-005 sum. A rejected
+//! row therefore performs no scoring work, and every scored row is metered
+//! as one [`WorkUnit::Candidates`].
 
 use std::cmp::Ordering;
 
@@ -129,6 +133,8 @@ pub(super) struct Evaluator<'q> {
     stats: Option<&'q FieldStats>,
     /// Groups of the current value, ordered like occurrences.
     groups: Charged<Group>,
+    /// Truth of every node of the current value, by node id.
+    truths: Charged<bool>,
     /// Hits of satisfied positive clauses.
     evidence: Charged<Hit>,
     /// Scores of satisfied positive clauses.
@@ -146,6 +152,7 @@ impl<'q> Evaluator<'q> {
             query,
             stats,
             groups: Charged::new(work, ChargeKind::Scratch),
+            truths: Charged::new(work, ChargeKind::Scratch),
             evidence: Charged::new(work, ChargeKind::Scratch),
             contributions: Charged::new(work, ChargeKind::Scratch),
             flags: Charged::new(work, ChargeKind::Scratch),
@@ -192,7 +199,16 @@ impl<'q> Evaluator<'q> {
                 )?,
             }
         }
-        let truth = self.node(self.query.root(), value, work)?;
+        let root = self.query.root();
+        self.truths.clear();
+        for id in 0..=root {
+            let truth = self.truth(id, value, work)?;
+            self.truths.push(truth, work)?;
+        }
+        let truth = self.truths[root as usize];
+        if truth {
+            self.collect(root, true, value, work)?;
+        }
         self.evidence.sort_unstable_by_key(|hit| hit.position);
         let mut kept = 0;
         for index in 0..self.evidence.len() {
@@ -221,97 +237,131 @@ impl<'q> Evaluator<'q> {
         &self.groups[start..end]
     }
 
-    /// Evaluates node `id`, leaving evidence and contributions only when it
-    /// is satisfied.
-    fn node(
+    /// Decides node `id` from the value and the truths of its children,
+    /// which precede it; collects nothing and scores nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when phrase scratch is refused.
+    fn truth(
         &mut self,
         id: u32,
         value: Value<'_>,
         work: &mut TextWork,
     ) -> Result<bool, SearchError> {
         let query = self.query;
-        match query.node_at(id) {
-            Node::Term(term) => self.terms(&[term], 1, value, work),
+        Ok(match query.node_at(id) {
+            Node::Term(term) => self.present(&[term], 1),
             Node::All(span) => {
                 let terms = query.sequence(span);
-                self.terms(terms, terms.len(), value, work)
+                self.present(terms, terms.len())
             }
-            Node::Any(span, min) => self.terms(query.sequence(span), min as usize, value, work),
+            Node::Any(span, min) => self.present(query.sequence(span), min as usize),
+            Node::Pattern(pattern) => !self.slot(query.term_count() + pattern).is_empty(),
+            Node::Phrase {
+                terms,
+                min_gap,
+                max_gap,
+            } => self.phrase(query.sequence(terms), min_gap, max_gap, false, value, work)?,
+            Node::And(left, right) => self.truths[left as usize] && self.truths[right as usize],
+            Node::Or(left, right) => self.truths[left as usize] || self.truths[right as usize],
+            Node::Not(inner) => !self.truths[inner as usize],
+        })
+    }
+
+    /// Collects evidence and contributions under node `id`, whose truth
+    /// equals `positive` and so supports the root's truth.
+    ///
+    /// A leaf contributes only at even negation depth. A compound node
+    /// descends into the children whose truth also equals `positive`, and
+    /// `NOT` flips the polarity, so `NOT NOT a` keeps the evidence of `a`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when scratch is refused and
+    /// [`SearchError::Invalid`] when supplied statistics lack a scored key.
+    fn collect(
+        &mut self,
+        id: u32,
+        positive: bool,
+        value: Value<'_>,
+        work: &mut TextWork,
+    ) -> Result<(), SearchError> {
+        let query = self.query;
+        let node = query.node_at(id);
+        match node {
+            Node::And(left, right) | Node::Or(left, right) => {
+                for child in [left, right] {
+                    if self.truths[child as usize] == positive {
+                        self.collect(child, positive, value, work)?;
+                    }
+                }
+                return Ok(());
+            }
+            Node::Not(inner) => return self.collect(inner, !positive, value, work),
+            _ if !positive => return Ok(()),
+            _ => {}
+        }
+        match node {
+            Node::Term(term) => self.terms(&[term], value, work),
+            Node::All(span) | Node::Any(span, _) => self.terms(query.sequence(span), value, work),
             Node::Pattern(pattern) => self.pattern(query.term_count() + pattern, value, work),
             Node::Phrase {
                 terms,
                 min_gap,
                 max_gap,
-            } => self.phrase(query.sequence(terms), min_gap, max_gap, value, work),
-            Node::And(left, right) => {
-                let marks = self.marks();
-                let truth = self.node(left, value, work)? && self.node(right, value, work)?;
-                if !truth {
-                    self.reset(marks);
-                }
-                Ok(truth)
-            }
-            Node::Or(left, right) => {
-                let left = self.node(left, value, work)?;
-                let right = self.node(right, value, work)?;
-                Ok(left || right)
-            }
-            Node::Not(inner) => {
-                let marks = self.marks();
-                let truth = self.node(inner, value, work)?;
-                self.reset(marks);
-                Ok(!truth)
-            }
+            } => self
+                .phrase(query.sequence(terms), min_gap, max_gap, true, value, work)
+                .map(drop),
+            Node::And(..) | Node::Or(..) | Node::Not(_) => Ok(()),
         }
     }
 
-    /// Returns the evidence and contribution lengths to restore.
-    fn marks(&self) -> (usize, usize) {
-        (self.evidence.len(), self.contributions.len())
+    /// Returns whether at least `min` of the distinct literal `terms` occur.
+    fn present(&self, terms: &[u32], min: usize) -> bool {
+        terms
+            .iter()
+            .filter(|term| !self.slot(**term).is_empty())
+            .count()
+            >= min
     }
 
-    /// Discards evidence and contributions after `marks`.
-    fn reset(&mut self, marks: (usize, usize)) {
-        self.evidence.truncate(marks.0);
-        self.contributions.truncate(marks.1);
-    }
-
-    /// Requires at least `min` of the distinct literal `terms`.
+    /// Witnesses and scores every present term of a satisfied term node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when scratch is refused and
+    /// [`SearchError::Invalid`] when supplied statistics lack a term.
     fn terms(
         &mut self,
         terms: &[u32],
-        min: usize,
         value: Value<'_>,
         work: &mut TextWork,
-    ) -> Result<bool, SearchError> {
-        let present = terms
-            .iter()
-            .filter(|term| !self.slot(**term).is_empty())
-            .count();
-        if present < min {
-            return Ok(false);
-        }
+    ) -> Result<(), SearchError> {
         for term in terms {
             if let Some(&group) = self.slot(*term).first() {
                 self.witness(group, value, work)?;
                 self.contribute(Source::Term(*term), group, value, work)?;
             }
         }
-        Ok(true)
+        Ok(())
     }
 
-    /// Requires any key of a pattern slot; contributes its strongest key.
+    /// Witnesses every key of a satisfied pattern slot and contributes its
+    /// strongest key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when scratch is refused and
+    /// [`SearchError::Invalid`] when supplied statistics lack a matched key.
     fn pattern(
         &mut self,
         slot: u32,
         value: Value<'_>,
         work: &mut TextWork,
-    ) -> Result<bool, SearchError> {
+    ) -> Result<(), SearchError> {
         let start = self.groups.partition_point(|group| group.slot < slot);
         let end = self.groups.partition_point(|group| group.slot <= slot);
-        if start == end {
-            return Ok(false);
-        }
         let mut best: Option<(f64, Group)> = None;
         for index in start..end {
             let group = self.groups[index];
@@ -338,16 +388,23 @@ impl<'q> Evaluator<'q> {
                 work,
             )?;
         }
-        Ok(true)
+        Ok(())
     }
 
-    /// Requires an ordered chain of `terms` with every adjacent gap in
-    /// `min_gap..=max_gap`; witnesses every occurrence on some chain.
+    /// Returns whether an ordered chain of `terms` has every adjacent gap in
+    /// `min_gap..=max_gap`; when `collect`, also witnesses every occurrence
+    /// on some chain and scores the terms.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when scratch is refused and
+    /// [`SearchError::Invalid`] when supplied statistics lack a term.
     fn phrase(
         &mut self,
         terms: &[u32],
         min_gap: u32,
         max_gap: u32,
+        collect: bool,
         value: Value<'_>,
         work: &mut TextWork,
     ) -> Result<bool, SearchError> {
@@ -400,6 +457,9 @@ impl<'q> Evaluator<'q> {
         if self.counts[last_counts + positions(last).len()] == 0 {
             return Ok(false);
         }
+        if !collect {
+            return Ok(true);
+        }
         // Backward: keep occurrences that also reach a kept occurrence of the
         // next step, then witness every kept occurrence.
         let mut next = (last, last_flags, last_counts);
@@ -434,6 +494,10 @@ impl<'q> Evaluator<'q> {
     }
 
     /// Witnesses the flagged occurrences of one phrase step.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when evidence growth is refused.
     fn witness_flags(
         &mut self,
         group: Group,
@@ -453,6 +517,10 @@ impl<'q> Evaluator<'q> {
     }
 
     /// Witnesses every occurrence of `group`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when evidence growth is refused.
     fn witness(
         &mut self,
         group: Group,
@@ -467,7 +535,12 @@ impl<'q> Evaluator<'q> {
         Ok(())
     }
 
-    /// Scores one literal term's group when scoring.
+    /// Scores one key's group when scoring.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when contribution growth is refused
+    /// and [`SearchError::Invalid`] when supplied statistics lack the key.
     fn contribute(
         &mut self,
         source: Source,
@@ -527,4 +600,99 @@ fn window_before(position: u32, min_gap: u32, max_gap: u32) -> Option<(u32, u32)
 fn window_after(position: u32, min_gap: u32, max_gap: u32) -> (u64, u64) {
     let base = u64::from(position) + 1;
     (base + u64::from(min_gap), base + u64::from(max_gap))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{ArrayRef, StringArray};
+    use arrow::record_batch::RecordBatch;
+
+    use crate::vortex::text::stats::count_scores_for_test;
+    use crate::vortex::text::{Answer, BatchText, FieldStats, Predicate, TextWork, WorkUnit};
+
+    /// Builds a one-column batch of present values.
+    fn batch(values: &[&str]) -> RecordBatch {
+        let column: ArrayRef = Arc::new(StringArray::from(values.to_vec()));
+        RecordBatch::try_from_iter([("detail", column)]).expect("one column")
+    }
+
+    /// Evaluates `predicate` with `stats` through the exact and indexed
+    /// readers, returning both answers, the scores each computed and the
+    /// candidates each metered.
+    fn both(
+        values: &[&str],
+        predicate: Predicate<'_>,
+        stats: &FieldStats,
+    ) -> [(Answer, usize, usize); 2] {
+        let batch = batch(values);
+        let mut work = TextWork::observed(64 << 20);
+        let query = BatchText::bind(&batch, "detail", predicate, &mut work).expect("bind");
+        let index = query.build(&mut work).expect("postings");
+        [false, true].map(|indexed| {
+            work.reset_observations();
+            let mut answer = None;
+            let scores = count_scores_for_test(|| {
+                answer = Some(if indexed {
+                    query.indexed(&index, Some(stats), &mut work)
+                } else {
+                    query.exact(Some(stats), &mut work)
+                });
+            });
+            let probe = work.observations().expect("probe");
+            let metered = probe.completed_units(WorkUnit::Candidates);
+            assert_eq!(metered, probe.scored_candidates);
+            (answer.expect("ran").expect("evaluation"), scores, metered)
+        })
+    }
+
+    /// `NOT NOT a` keeps the evidence and BM25 contribution of `a`, and a
+    /// negated conjunction of negations keeps both positive leaves.
+    #[test]
+    fn double_negation_keeps_positive_evidence_and_score() {
+        use Predicate::{And, Not, Token};
+        let stats = FieldStats::try_new(1, 1, &[("a", 1)]).expect("population");
+        let twice = Not(Box::new(Not(Box::new(Token("a")))));
+        for (answer, scores, metered) in both(&["a"], twice, &stats) {
+            assert_eq!(answer.truth(), &[Some(true)]);
+            assert_eq!(answer.positions(0), &[0]);
+            assert_eq!(answer.source_ranges(0), std::slice::from_ref(&(0..1)));
+            let score = answer.scores().expect("scored")[0].expect("matched");
+            assert!((score - (4.0_f64 / 3.0).ln()).abs() < 1e-12, "{score}");
+            assert_eq!((scores, metered), (1, 1));
+        }
+        let stats = FieldStats::try_new(1, 2, &[("a", 1), ("b", 1)]).expect("population");
+        let either = Not(Box::new(And(
+            Box::new(Not(Box::new(Token("a")))),
+            Box::new(Not(Box::new(Token("b")))),
+        )));
+        for (answer, scores, _) in both(&["a b"], either, &stats) {
+            assert_eq!(answer.truth(), &[Some(true)]);
+            assert_eq!(answer.positions(0), &[0, 1]);
+            assert_eq!(answer.source_ranges(0), &[0..1, 2..3]);
+            assert_eq!(scores, 2);
+        }
+    }
+
+    /// Rows that fail a scored conjunction compute no score in either
+    /// reader, while every accepted row is scored and metered as one
+    /// candidate, so the candidate bound checks scorer work.
+    #[test]
+    fn rejected_rows_compute_no_scores() {
+        use Predicate::{And, Token};
+        let stats =
+            FieldStats::try_new(4096, 8192, &[("a", 4096), ("b", 2048)]).expect("population");
+        let rows = 2048;
+        let conjunction = || And(Box::new(Token("a")), Box::new(Token("b")));
+        for (answer, scores, metered) in both(&vec!["a"; rows], conjunction(), &stats) {
+            assert_eq!(answer.truth(), vec![Some(false); rows]);
+            assert_eq!(answer.scores().expect("requested"), vec![None; rows]);
+            assert_eq!((scores, metered), (0, 0));
+        }
+        for (answer, scores, metered) in both(&vec!["a b"; rows], conjunction(), &stats) {
+            assert_eq!(answer.truth(), vec![Some(true); rows]);
+            assert_eq!((scores, metered), (2 * rows, rows));
+        }
+    }
 }

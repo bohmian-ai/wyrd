@@ -223,7 +223,7 @@ fn predicate_matrix() {
                 assert_eq!(result.truth()[row], value.map(|_| hit));
                 if hit {
                     assert_eq!(result.positions(row), &[1]);
-                    assert_eq!(result.source_ranges(row), &[5..10]);
+                    assert_eq!(result.source_ranges(row), std::slice::from_ref(&(5..10)));
                 }
             }
             let probe = work.observations().expect("reused reader");
@@ -619,7 +619,7 @@ fn posting_decode_cost() {
             let mut blocks = 0;
             let mut calls = 0;
             let diagnostics = super::observe_diagnostic_operations_for_test(|| {
-                let (_, allocations) = count_thread_allocations(|| {
+                let ((), allocations) = count_thread_allocations(|| {
                     while let Some(ids) = reader.next_block().expect("decode") {
                         assert!(consecutive(ids, &mut total));
                         blocks += 1;

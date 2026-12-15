@@ -7,6 +7,7 @@ use super::answer::{Answer, Hit};
 use super::column::TextColumn;
 use super::error::{SearchError, coordinate};
 use super::eval::{Evaluator, Keys, Occurrence, Value};
+use super::pattern::Matching;
 use super::query::{Query, Span};
 use super::stats::FieldStats;
 use super::work::{ChargeKind, Charged, TextWork};
@@ -21,8 +22,8 @@ struct Matcher<'m> {
     bytes: &'m mut Charged<u8>,
     /// Spans of the copied keys.
     spans: &'m mut Charged<Span>,
-    /// Fuzzy matching scratch.
-    fuzzy: &'m mut Charged<u32>,
+    /// Pattern matching scratch.
+    matching: &'m mut Matching,
 }
 
 impl Tokens for Matcher<'_> {
@@ -52,7 +53,10 @@ impl Tokens for Matcher<'_> {
         }
         let mut copied: Option<u32> = None;
         for (pattern, compiled) in self.query.patterns().iter().enumerate() {
-            if !compiled.matches(key, self.query.operands(), self.fuzzy, work)? {
+            if !self
+                .matching
+                .matches(pattern, compiled, key, self.query.operands(), work)?
+            {
                 continue;
             }
             let id = if let Some(id) = copied {
@@ -100,7 +104,7 @@ pub(super) fn evaluate(
     let mut occurrences = Charged::new(work, ChargeKind::Scratch);
     let mut bytes = Charged::new(work, ChargeKind::Scratch);
     let mut spans = Charged::new(work, ChargeKind::Scratch);
-    let mut fuzzy = Charged::new(work, ChargeKind::Scratch);
+    let mut matching = Matching::new(query.patterns(), work)?;
     let mut evaluator = Evaluator::new(query, stats, work);
     for row in 0..column.len() {
         let Some(text) = column.value(row) else {
@@ -117,7 +121,7 @@ pub(super) fn evaluate(
             occurrences: &mut occurrences,
             bytes: &mut bytes,
             spans: &mut spans,
-            fuzzy: &mut fuzzy,
+            matching: &mut matching,
         };
         let length = tokenizer.analyze(text, &mut matcher, work)?;
         let keys = Keys::Row {

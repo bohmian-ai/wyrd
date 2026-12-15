@@ -39,6 +39,7 @@ pub enum WorkUnit {
 
 impl WorkUnit {
     /// Every dimension, in probe index order.
+    #[cfg(test)]
     pub(super) const ALL: [Self; 4] = [
         Self::InputBytes,
         Self::Postings,
@@ -293,6 +294,10 @@ struct Faults {
     /// Offset added to the monotonic clock reading.
     skew: std::time::Duration,
     /// Interruption fired after the first unit of the named dimension.
+    ///
+    /// While it is armed, [`TextWork::room`] offers one unit of that
+    /// dimension, so the first metered chunk is exactly one unit (one scalar
+    /// for input that cannot split below a scalar).
     interruption: Option<(WorkUnit, Interruption)>,
     /// Refuse the next output reservation.
     refuse_output: bool,
@@ -472,7 +477,48 @@ impl TextWork {
 
     /// Returns how many more `unit`s may run before the next check.
     pub(super) fn room(&self, unit: WorkUnit) -> usize {
-        unit.limit().saturating_sub(self.since_check[unit.index()])
+        let room = unit.limit().saturating_sub(self.since_check[unit.index()]);
+        #[cfg(test)]
+        if self
+            .faults
+            .interruption
+            .is_some_and(|(armed, _)| armed == unit)
+        {
+            return room.min(1);
+        }
+        room
+    }
+
+    /// Returns the input bytes that may run before the next check, never
+    /// fewer than `scalar`, the width of the next character to consume.
+    ///
+    /// When the remaining room cannot hold that character, the check runs
+    /// early and a full interval starts, so a window always makes progress
+    /// without exceeding [`WorkUnit::InputBytes`] between checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Cancelled`] or [`SearchError::Deadline`] when
+    /// the early check observes either.
+    pub(super) fn input_room(&mut self, scalar: usize) -> Result<usize, SearchError> {
+        let room = self.room(WorkUnit::InputBytes);
+        if room >= scalar {
+            return Ok(room);
+        }
+        #[cfg(test)]
+        if self
+            .faults
+            .interruption
+            .is_some_and(|(armed, _)| armed == WorkUnit::InputBytes)
+            && WorkUnit::InputBytes
+                .limit()
+                .saturating_sub(self.since_check[WorkUnit::InputBytes.index()])
+                >= scalar
+        {
+            return Ok(scalar);
+        }
+        self.check()?;
+        Ok(self.room(WorkUnit::InputBytes))
     }
 
     /// Records `units` of completed work and checks at the dimension's bound.
@@ -575,14 +621,25 @@ impl TextWork {
         Ok(charge)
     }
 
-    /// Cancels the real token after the first completed `unit`.
+    /// Cancels the real token after the first completed `unit` and records
+    /// interval history from here on.
     pub(crate) fn cancel_after_first_unit_for_test(&mut self, unit: WorkUnit) {
-        self.faults.interruption = Some((unit, Interruption::Cancel));
+        self.arm(unit, Interruption::Cancel);
     }
 
-    /// Moves the work clock past the real deadline after the first `unit`.
+    /// Moves the work clock past the real deadline after the first `unit`
+    /// and records interval history from here on.
     pub(crate) fn expire_after_first_unit_for_test(&mut self, unit: WorkUnit) {
-        self.faults.interruption = Some((unit, Interruption::Expire));
+        self.arm(unit, Interruption::Expire);
+    }
+
+    /// Arms `interruption` after the first `unit` and enables the probe's
+    /// test-only interval history.
+    fn arm(&mut self, unit: WorkUnit, interruption: Interruption) {
+        self.faults.interruption = Some((unit, interruption));
+        if let Some(probe) = self.probe.as_deref_mut() {
+            probe.record_intervals();
+        }
     }
 
     /// Denies the next output reservation at its real call site.
@@ -597,7 +654,8 @@ impl TextWork {
         self.observe_capacity(0, buffer.capacity(), 0);
     }
 
-    /// Fires an armed interruption once the first `unit` has completed.
+    /// Fires an armed interruption once the first `unit` has completed and
+    /// records the units completed at that moment.
     fn fire_armed(&mut self, unit: WorkUnit) {
         let Some((armed, interruption)) = self.faults.interruption else {
             return;
@@ -616,5 +674,74 @@ impl TextWork {
         if let Some(probe) = self.probe.as_deref_mut() {
             probe.injected(unit);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{ArrayRef, StringArray};
+    use arrow::record_batch::RecordBatch;
+
+    use super::{TextWork, WorkUnit};
+    use crate::oracle::fused::test_support::count_thread_allocation_stats;
+    use crate::vortex::text::{BatchText, Predicate, SearchError};
+
+    /// An armed interruption fires after exactly one unit of its dimension
+    /// and records that progress; the check at the bound then reports it.
+    #[test]
+    fn interruption_fires_after_the_first_unit() {
+        for unit in WorkUnit::ALL {
+            for deadline in [false, true] {
+                let mut work = TextWork::observed(1 << 10);
+                if deadline {
+                    work.expire_after_first_unit_for_test(unit);
+                } else {
+                    work.cancel_after_first_unit_for_test(unit);
+                }
+                assert_eq!(work.room(unit), 1);
+                work.advance(unit, 1).expect("one unit is below the bound");
+                let probe = work.observations().expect("probe");
+                assert_eq!(probe.injected_after(unit), Some(1), "{unit:?}");
+                assert_eq!(work.room(unit), unit.limit() - 1);
+                match work.advance(unit, unit.limit() - 1) {
+                    Err(SearchError::Deadline { .. }) if deadline => {}
+                    Err(SearchError::Cancelled { .. }) if !deadline => {}
+                    other => panic!("expected the armed interruption, got {other:?}"),
+                }
+                let probe = work.observations().expect("probe");
+                assert_eq!(probe.intervals_including_exit(unit), [unit.limit(), 0]);
+            }
+        }
+        let mut work = TextWork::observed(1 << 10);
+        work.cancel_after_first_unit_for_test(WorkUnit::InputBytes);
+        assert_eq!(work.input_room(3).expect("one whole scalar"), 3);
+    }
+
+    /// Enabled diagnostics grow no buffer of their own: scans with one and
+    /// with many checks make the same allocations beyond the charged
+    /// growths the probe matched.
+    #[test]
+    fn enabled_diagnostics_add_no_allocations_per_check() {
+        let mut extra = Vec::new();
+        for rows in [1_000, 70_000, 70_000] {
+            let column: ArrayRef = Arc::new(StringArray::from(vec!["dense"; rows]));
+            let batch = RecordBatch::try_from_iter([("detail", column)]).expect("one column");
+            let mut work = TextWork::bounded(64 << 20).with_observations();
+            let query = BatchText::bind(&batch, "detail", Predicate::Token("dense"), &mut work)
+                .expect("bind");
+            work.reset_observations();
+            let (answer, stats) =
+                count_thread_allocation_stats(|| query.exact(None, &mut work).expect("scan"));
+            let probe = work.observations().expect("enabled");
+            assert_eq!(probe.unadmitted_growths, 0);
+            extra.push((probe.polls > 5, stats.total_calls() - probe.growths));
+            drop((answer, query));
+            assert_eq!(work.held_bytes(), 0);
+        }
+        assert_eq!(extra[0].1, extra[1].1);
+        assert_eq!(extra[1], extra[2]);
+        assert!(!extra[0].0 && extra[1].0);
     }
 }

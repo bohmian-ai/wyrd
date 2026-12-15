@@ -74,6 +74,8 @@ impl FieldStats {
     /// no document frequency for `key`, since a supplied population that
     /// cannot contain a match is inconsistent with it.
     pub(super) fn score(&self, key: &[u8], tf: usize, length: u32) -> Result<f64, SearchError> {
+        #[cfg(test)]
+        SCORES.with(|scores| scores.set(scores.get() + 1));
         if self.documents == 0 {
             return Err(SearchError::invalid(
                 "the supplied population is empty but a value matched",
@@ -96,4 +98,19 @@ impl FieldStats {
         let ratio = f64::from(length) / average;
         Ok(idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * ratio)))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Term scores computed on this thread, counted independently of the
+    /// work meter.
+    static SCORES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns how many term scores `operation` computes on this thread.
+#[cfg(test)]
+pub(super) fn count_scores_for_test(operation: impl FnOnce()) -> usize {
+    let before = SCORES.with(std::cell::Cell::get);
+    operation();
+    SCORES.with(std::cell::Cell::get) - before
 }

@@ -52,14 +52,18 @@ pub struct Observations {
     pub chunks: usize,
     /// Cross-thread synchronizations: one cancellation-token read per check.
     pub synchronizations: usize,
-    /// Closed per-dimension intervals between checks.
-    intervals: [Vec<usize>; 4],
-    /// Units since the latest check, per dimension.
-    open: [usize; 4],
     /// Units completed, per dimension.
     completed: [usize; 4],
-    /// Interruptions fired after work, per dimension.
-    injected: [usize; 4],
+    /// Closed per-dimension intervals between checks; recorded only after a
+    /// test arms an interruption, so enabled diagnostics never grow a buffer.
+    #[cfg(test)]
+    intervals: Option<[Vec<usize>; 4]>,
+    /// Units since the latest check, per dimension.
+    #[cfg(test)]
+    open: [usize; 4],
+    /// Units completed in each dimension when its interruption fired.
+    #[cfg(test)]
+    injected: [Option<usize>; 4],
 }
 
 impl Observations {
@@ -71,20 +75,25 @@ impl Observations {
         }
     }
 
-    /// Returns how many interruptions fired after work in `unit`, or `None`
-    /// when none did.
+    /// Returns the units of `unit` completed when its armed interruption
+    /// fired, or `None` when none fired.
+    #[cfg(test)]
     #[must_use]
     pub fn injected_after(&self, unit: WorkUnit) -> Option<usize> {
-        let fired = self.injected[unit.index()];
-        (fired > 0).then_some(fired)
+        self.injected[unit.index()]
     }
 
-    /// Returns the units of `unit` between consecutive checks, ending with
-    /// the interval still open at exit.
+    /// Returns the units of `unit` between consecutive checks recorded since
+    /// an interruption was armed, ending with the interval still open at exit.
+    #[cfg(test)]
     #[must_use]
     pub fn intervals_including_exit(&self, unit: WorkUnit) -> Vec<usize> {
-        let mut intervals = self.intervals[unit.index()].clone();
-        intervals.push(self.open[unit.index()]);
+        let slot = unit.index();
+        let mut intervals = self
+            .intervals
+            .as_ref()
+            .map_or_else(Vec::new, |history| history[slot].clone());
+        intervals.push(self.open[slot]);
         intervals
     }
 
@@ -137,25 +146,39 @@ impl Observations {
     pub(super) fn worked(&mut self, unit: WorkUnit, units: usize) {
         let slot = unit.index();
         Self::add(&mut self.chunks, 1);
-        Self::add(&mut self.open[slot], units);
         Self::add(&mut self.completed[slot], units);
+        #[cfg(test)]
+        Self::add(&mut self.open[slot], units);
     }
 
-    /// Records one check and closes every dimension's open interval.
+    /// Records one check; in tests that armed an interruption, also closes
+    /// every dimension's open interval.
     pub(super) fn polled(&mut self) {
         Self::add(&mut self.polls, 1);
         Self::add(&mut self.synchronizations, 1);
+        #[cfg(test)]
         for unit in WorkUnit::ALL {
             let slot = unit.index();
-            note_update();
-            self.intervals[slot].push(std::mem::take(&mut self.open[slot]));
+            let closed = std::mem::take(&mut self.open[slot]);
+            if let Some(history) = self.intervals.as_mut() {
+                note_update();
+                history[slot].push(closed);
+            }
         }
     }
 
-    /// Records an interruption fired after work in `unit`.
+    /// Starts recording interval history.
+    #[cfg(test)]
+    pub(super) fn record_intervals(&mut self) {
+        self.intervals.get_or_insert_with(Default::default);
+    }
+
+    /// Records the units of `unit` completed when its interruption fired.
     #[cfg(test)]
     pub(super) fn injected(&mut self, unit: WorkUnit) {
-        Self::add(&mut self.injected[unit.index()], 1);
+        let slot = unit.index();
+        note_update();
+        self.injected[slot] = Some(self.completed[slot]);
     }
 }
 

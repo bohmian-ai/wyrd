@@ -26,16 +26,20 @@
 //! segmenter four non-ignorable characters back, which preserves UAX #29's
 //! left and right context exactly.
 //!
-//! Known limit: the key of one non-ASCII word is normalized in a single step
-//! after its bytes were metered, so a non-ASCII word longer than 64 KiB is
-//! normalized without an intermediate check.
+//! A non-ASCII word is classified, decomposed, folded and recomposed in
+//! passes that each read metered windows, so the same checks bound every
+//! pass of a word of any length. Decomposition reorders combining marks and
+//! composition holds blocked marks in charged buffers, never in a library's
+//! internal storage; the passes reproduce `unicode-normalization`'s
+//! `nfd` and `nfc` exactly from its per-character tables. Ranges always come
+//! from the original text, never from a normalized buffer.
 
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::LazyLock;
 
 use icu_casemap::CaseMapper;
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::{canonical_combining_class, compose, decompose_canonical};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::error::SearchError;
@@ -59,14 +63,14 @@ const FOLD_SENTINELS: [(&str, &str); 7] = [
     ("\u{390}", "\u{3B9}\u{308}\u{301}"),
 ];
 
-/// Upper bound on fold output capacity per input byte.
+/// Upper bound on fold output capacity per input byte of one window.
 ///
 /// Full case folding expands UTF-8 at most threefold (U+0390 and U+03B0), and
 /// the fold writer's doubling growth can at most double that capacity.
 const FOLD_CAPACITY_PER_BYTE: usize = 6;
 
 /// Smallest capacity a growing `String` allocates, which bounds the fold
-/// output of words shorter than two bytes after decomposition.
+/// output of windows shorter than two bytes.
 const FOLD_MINIMUM_CAPACITY: usize = 8;
 
 /// Result of checking the linked Unicode data once per process.
@@ -200,10 +204,282 @@ fn settle(text: &str, floor: usize, feed: usize, end: usize) -> Option<(usize, u
     (found == starts.len() && starts[1] > floor).then_some((starts[1], starts[3]))
 }
 
-/// Appends one character's UTF-8 bytes to a charged key buffer.
+/// Appends one character's UTF-8 bytes to a charged buffer.
+///
+/// # Errors
+///
+/// Returns [`SearchError::Resource`] when growth is refused.
 fn push_char(buffer: &mut Charged<u8>, c: char, work: &mut TextWork) -> Result<(), SearchError> {
     let mut bytes = [0_u8; 4];
     buffer.extend_from_slice(c.encode_utf8(&mut bytes).as_bytes(), work)
+}
+
+/// Returns the end of the next metered window of `text` from `at`: at most
+/// the remaining input room and always at least one whole scalar.
+///
+/// # Errors
+///
+/// Returns [`SearchError::Cancelled`] or [`SearchError::Deadline`] when an
+/// early check observes either.
+fn window(text: &str, at: usize, work: &mut TextWork) -> Result<usize, SearchError> {
+    let scalar = text[at..].chars().next().map_or(0, char::len_utf8);
+    let room = work.input_room(scalar)?;
+    Ok(text.floor_char_boundary(at.saturating_add(room).min(text.len())))
+}
+
+/// Returns whether the segmenter counts `c` as a letter or digit.
+///
+/// A one-character string is one segment, so `unicode_words` answers with
+/// the pinned segmenter's own alphanumeric table.
+fn alphanumeric(c: char) -> bool {
+    let mut bytes = [0_u8; 4];
+    c.is_ascii_alphanumeric() || c.encode_utf8(&mut bytes).unicode_words().next().is_some()
+}
+
+/// Returns whether `segment` contains a letter or digit, metering the bytes
+/// read up to the first one.
+///
+/// # Errors
+///
+/// Returns [`SearchError::Cancelled`] or [`SearchError::Deadline`] from a
+/// work check.
+fn wordlike(segment: &str, work: &mut TextWork) -> Result<bool, SearchError> {
+    let mut at = 0;
+    while at < segment.len() {
+        let end = window(segment, at, work)?;
+        let found = segment[at..end]
+            .char_indices()
+            .find(|&(_, c)| alphanumeric(c))
+            .map(|(offset, c)| at + offset + c.len_utf8());
+        Tokenizer::consume(found.unwrap_or(end) - at, work)?;
+        if found.is_some() {
+            return Ok(true);
+        }
+        at = end;
+    }
+    Ok(false)
+}
+
+/// Pending non-starters of one combining sequence, grouped by canonical
+/// combining class with each class in arrival order.
+///
+/// Releasing walks the classes in ascending order, which is the stable sort
+/// `unicode-normalization`'s `nfd` performs, in linear time with one work
+/// unit per emitted byte, so a sequence of any length is reordered between
+/// work checks instead of in one unchecked sort.
+#[derive(Debug)]
+struct Marks {
+    /// Each pending mark and the index of the next mark of its class; the
+    /// link of a class's last mark is unused.
+    links: Charged<(char, u32)>,
+    /// First and last index of each class in `links`, valid while its bit
+    /// in `used` is set.
+    ends: [(u32, u32); 256],
+    /// Bit `class` is set while that class holds a pending mark.
+    used: [u64; 4],
+}
+
+impl Marks {
+    /// Creates an empty sequence that reserves nothing until a mark arrives.
+    fn new(work: &TextWork) -> Self {
+        Self {
+            links: Charged::new(work, ChargeKind::Scratch),
+            ends: [(0, 0); 256],
+            used: [0; 4],
+        }
+    }
+
+    /// Writes the canonical decomposition of `text` to `emit` in canonical
+    /// order, metering every window it reads and every mark it releases.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when mark growth is refused,
+    /// interruptions from a work check, and any error `emit` raises.
+    fn decompose(
+        &mut self,
+        text: &str,
+        work: &mut TextWork,
+        emit: &mut impl FnMut(char, &mut TextWork) -> Result<(), SearchError>,
+    ) -> Result<(), SearchError> {
+        self.links.clear();
+        self.used = [0; 4];
+        let mut at = 0;
+        while at < text.len() {
+            let end = window(text, at, work)?;
+            for c in text[at..end].chars() {
+                let mut outcome = Ok(());
+                decompose_canonical(c, |part| {
+                    if outcome.is_ok() {
+                        outcome = self.arrange(part, work, emit);
+                    }
+                });
+                outcome?;
+            }
+            Tokenizer::consume(end - at, work)?;
+            at = end;
+        }
+        self.release(work, emit)
+    }
+
+    /// Holds one decomposed non-starter, or releases the pending marks and
+    /// then the starter `part`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when mark growth is refused or more
+    /// than `u32::MAX` marks are pending, interruptions from a work check,
+    /// and any error `emit` raises.
+    fn arrange(
+        &mut self,
+        part: char,
+        work: &mut TextWork,
+        emit: &mut impl FnMut(char, &mut TextWork) -> Result<(), SearchError>,
+    ) -> Result<(), SearchError> {
+        let class = canonical_combining_class(part);
+        if class == 0 {
+            self.release(work, emit)?;
+            return emit(part, work);
+        }
+        let index = u32::try_from(self.links.len())
+            .map_err(|_| SearchError::resource("a combining sequence exceeds u32::MAX marks"))?;
+        self.links.push((part, 0), work)?;
+        let (word, bit) = (usize::from(class / 64), 1u64 << (class % 64));
+        let ends = &mut self.ends[usize::from(class)];
+        if self.used[word] & bit == 0 {
+            self.used[word] |= bit;
+            *ends = (index, index);
+        } else {
+            self.links[ends.1 as usize].1 = index;
+            ends.1 = index;
+        }
+        Ok(())
+    }
+
+    /// Emits the pending marks stably ordered by combining class and clears
+    /// them, metering each emitted mark.
+    ///
+    /// # Errors
+    ///
+    /// Returns interruptions from a work check and any error `emit` raises.
+    fn release(
+        &mut self,
+        work: &mut TextWork,
+        emit: &mut impl FnMut(char, &mut TextWork) -> Result<(), SearchError>,
+    ) -> Result<(), SearchError> {
+        for word in 0..self.used.len() {
+            while self.used[word] != 0 {
+                let class = word * 64 + self.used[word].trailing_zeros() as usize;
+                self.used[word] &= self.used[word] - 1;
+                let (mut at, last) = self.ends[class];
+                loop {
+                    let (mark, next) = self.links[at as usize];
+                    emit(mark, work)?;
+                    work.advance(WorkUnit::InputBytes, mark.len_utf8())?;
+                    if at == last {
+                        break;
+                    }
+                    at = next;
+                }
+            }
+        }
+        self.links.clear();
+        Ok(())
+    }
+}
+
+/// Appends a finished key character, mapping U+2019 to `'`.
+///
+/// # Errors
+///
+/// Returns [`SearchError::Resource`] when key growth is refused.
+fn put(key: &mut Charged<u8>, c: char, work: &mut TextWork) -> Result<(), SearchError> {
+    push_char(key, if c == '\u{2019}' { '\'' } else { c }, work)
+}
+
+/// Canonical composition of a decomposed character stream into a key.
+///
+/// The state machine is `unicode-normalization`'s `nfc` recomposition; its
+/// blocked marks live in a caller-charged buffer.
+#[derive(Debug, Default)]
+struct Composer {
+    /// Starter that later characters may still compose with.
+    composee: Option<char>,
+    /// Combining class of the latest blocked mark.
+    last: Option<u8>,
+}
+
+impl Composer {
+    /// Composes `c` with the pending starter or writes finished characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when `blocked` or `key` growth is
+    /// refused.
+    fn push(
+        &mut self,
+        c: char,
+        blocked: &mut Charged<char>,
+        key: &mut Charged<u8>,
+        work: &mut TextWork,
+    ) -> Result<(), SearchError> {
+        let class = canonical_combining_class(c);
+        let Some(starter) = self.composee else {
+            if class != 0 {
+                return put(key, c, work);
+            }
+            self.composee = Some(c);
+            return Ok(());
+        };
+        if let Some(last) = self.last
+            && last >= class
+        {
+            if class == 0 {
+                self.flush(blocked, key, work)?;
+                self.composee = Some(c);
+                return Ok(());
+            }
+            self.last = Some(class);
+            return blocked.push(c, work);
+        }
+        if let Some(composed) = compose(starter, c) {
+            self.composee = Some(composed);
+            return Ok(());
+        }
+        if class == 0 {
+            // No mark is blocked here: `last` is set whenever one is.
+            put(key, starter, work)?;
+            self.composee = Some(c);
+            return Ok(());
+        }
+        self.last = Some(class);
+        blocked.push(c, work)
+    }
+
+    /// Writes the pending starter, then every blocked mark, and resets;
+    /// each blocked mark is one metered unit per byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when key growth is refused and
+    /// interruptions from a work check.
+    fn flush(
+        &mut self,
+        blocked: &mut Charged<char>,
+        key: &mut Charged<u8>,
+        work: &mut TextWork,
+    ) -> Result<(), SearchError> {
+        if let Some(starter) = self.composee.take() {
+            put(key, starter, work)?;
+        }
+        for &mark in blocked.iter() {
+            put(key, mark, work)?;
+            work.advance(WorkUnit::InputBytes, mark.len_utf8())?;
+        }
+        blocked.clear();
+        self.last = None;
+        Ok(())
+    }
 }
 
 /// Reusable analyzer scratch for one operation.
@@ -213,7 +489,13 @@ pub(super) struct Tokenizer {
     key: Charged<u8>,
     /// Canonical decomposition of a non-ASCII word.
     decomposed: Charged<u8>,
-    /// Admission for the case mapper's transient output.
+    /// Case folding of the decomposition.
+    folded: Charged<u8>,
+    /// Pending non-starters of the combining sequence being decomposed.
+    marks: Marks,
+    /// Marks blocked from composing with the pending starter.
+    blocked: Charged<char>,
+    /// Admission for the case mapper's transient output of one window.
     fold: Charge,
 }
 
@@ -223,6 +505,9 @@ impl Tokenizer {
         Self {
             key: Charged::new(work, ChargeKind::Scratch),
             decomposed: Charged::new(work, ChargeKind::Scratch),
+            folded: Charged::new(work, ChargeKind::Scratch),
+            marks: Marks::new(work),
+            blocked: Charged::new(work, ChargeKind::Scratch),
             fold: work.charge(ChargeKind::Scratch),
         }
     }
@@ -253,6 +538,11 @@ impl Tokenizer {
     }
 
     /// Meters `bytes` of consumed input.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Cancelled`] or [`SearchError::Deadline`] when
+    /// the check at the bound observes either.
     fn consume(bytes: usize, work: &mut TextWork) -> Result<(), SearchError> {
         work.record(|probe| &mut probe.analyzed_bytes, bytes);
         work.advance(WorkUnit::InputBytes, bytes)
@@ -260,6 +550,11 @@ impl Tokenizer {
 
     /// Runs the ASCII loop from `start`; returns the end of `text` or the
     /// settled boundary where the Unicode loop must take over.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when key growth is refused,
+    /// interruptions from a work check, and any error `out` raises.
     fn ascii(
         &mut self,
         text: &str,
@@ -320,6 +615,12 @@ impl Tokenizer {
 
     /// Segments the run from the settled boundary `start` to the next ASCII
     /// separator and returns where that run ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when scratch is refused or a
+    /// boundary needs more than one input window of context, interruptions
+    /// from a work check, and any error `out` raises.
     fn unicode(
         &mut self,
         text: &str,
@@ -333,7 +634,8 @@ impl Tokenizer {
         let mut feed = start;
         let mut floor = start;
         loop {
-            let room = work.room(WorkUnit::InputBytes);
+            let scalar = text[feed..].chars().next().map_or(0, char::len_utf8);
+            let room = work.input_room(scalar)?;
             let mut end = text.floor_char_boundary(feed.saturating_add(room).min(text.len()));
             let separator = bytes[feed..end].iter().position(|&byte| is_separator(byte));
             let last = separator.is_some() || end == text.len();
@@ -377,6 +679,11 @@ impl Tokenizer {
     }
 
     /// Emits one UAX #29 segment when it contains a letter or digit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when scratch is refused,
+    /// interruptions from a work check, and any error `out` raises.
     fn segment(
         &mut self,
         text: &str,
@@ -386,9 +693,7 @@ impl Tokenizer {
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
         let word = &text[source.clone()];
-        let wordlike = word.bytes().any(|byte| byte.is_ascii_alphanumeric())
-            || word.unicode_words().next().is_some();
-        if !wordlike {
+        if !wordlike(word, work)? {
             return Ok(());
         }
         self.normalize(word, work)?;
@@ -396,31 +701,63 @@ impl Tokenizer {
     }
 
     /// Writes `NFC(fold(NFD(word)))` with U+2019 mapped to `'` into the key.
+    ///
+    /// Each of the three passes reads metered windows, and every buffer it
+    /// grows, including combining-sequence scratch, is charged first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when scratch is refused,
+    /// [`SearchError::Corrupt`] if a pass produced invalid UTF-8, and
+    /// interruptions from a work check.
     fn normalize(&mut self, word: &str, work: &mut TextWork) -> Result<(), SearchError> {
-        self.decomposed.clear();
-        for c in word.nfd() {
-            push_char(&mut self.decomposed, c, work)?;
-        }
-        let decomposed = std::str::from_utf8(&self.decomposed)
+        let Self {
+            key,
+            decomposed,
+            folded,
+            marks,
+            blocked,
+            fold,
+        } = self;
+        decomposed.clear();
+        marks.decompose(word, work, &mut |c, work| push_char(decomposed, c, work))?;
+        let text = std::str::from_utf8(decomposed)
             .map_err(|_| SearchError::corrupt("canonical decomposition produced invalid UTF-8"))?;
-        let bound = decomposed
-            .len()
-            .saturating_mul(FOLD_CAPACITY_PER_BYTE)
-            .max(FOLD_MINIMUM_CAPACITY);
-        let held = self.fold.bytes();
-        work.grow(&mut self.fold, bound.saturating_sub(held))?;
-        let folded = CaseMapper::new().fold_string(decomposed);
-        if let Cow::Owned(owned) = &folded {
-            work.observe_capacity(0, owned.capacity(), self.fold.bytes());
+        folded.clear();
+        let mut at = 0;
+        while at < text.len() {
+            let end = window(text, at, work)?;
+            let piece = &text[at..end];
+            let bound = piece
+                .len()
+                .saturating_mul(FOLD_CAPACITY_PER_BYTE)
+                .max(FOLD_MINIMUM_CAPACITY);
+            work.grow(fold, bound.saturating_sub(fold.bytes()))?;
+            let mapped = CaseMapper::new().fold_string(piece);
+            if let Cow::Owned(owned) = &mapped {
+                work.observe_capacity(0, owned.capacity(), fold.bytes());
+            }
+            folded.extend_from_slice(mapped.as_bytes(), work)?;
+            Self::consume(end - at, work)?;
+            at = end;
         }
-        self.key.clear();
-        for c in folded.nfc() {
-            push_char(&mut self.key, if c == '\u{2019}' { '\'' } else { c }, work)?;
-        }
-        Ok(())
+        let text = std::str::from_utf8(folded)
+            .map_err(|_| SearchError::corrupt("case folding produced invalid UTF-8"))?;
+        key.clear();
+        blocked.clear();
+        let mut composer = Composer::default();
+        marks.decompose(text, work, &mut |c, work| {
+            composer.push(c, blocked, key, work)
+        })?;
+        composer.flush(blocked, key, work)
     }
 
     /// Hands the current key to `out` and advances the position.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Invalid`] past `u32::MAX` words and any error
+    /// `out` raises.
     fn emit(
         &self,
         source: Range<usize>,
@@ -445,9 +782,10 @@ mod tests {
     use unicode_normalization::UnicodeNormalization;
     use unicode_segmentation::UnicodeSegmentation;
 
-    use super::{Tokenizer, Tokens, is_separator, verify_profile};
+    use super::{Composer, Marks, Tokenizer, Tokens, is_separator, verify_profile};
+    use crate::oracle::fused::test_support::count_thread_allocation_stats;
     use crate::vortex::text::error::SearchError;
-    use crate::vortex::text::work::{TextWork, WorkUnit};
+    use crate::vortex::text::work::{ChargeKind, Charged, TextWork, WorkUnit};
 
     /// Status C and F mappings of Unicode 17.0.0 `CaseFolding.txt`.
     const CASE_FOLDING: &str = include_str!("casefold-17.0.0.txt");
@@ -459,6 +797,7 @@ mod tests {
     struct Collect(Vec<Word>);
 
     impl Tokens for Collect {
+        /// Copies the word.
         fn token(
             &mut self,
             key: &[u8],
@@ -537,6 +876,21 @@ mod tests {
             .collect()
     }
 
+    /// The borrowed mapper's raw fold of every Unicode 17 C and F source
+    /// equals the fixture mapping before any normalization.
+    #[test]
+    fn raw_folds_match_unicode_17_case_folding() {
+        let mapper = CaseMapper::new();
+        let table = folding();
+        assert_eq!(table.len(), 1585);
+        for (source, folded) in &table {
+            let mut bytes = [0; 4];
+            let raw = mapper.fold_string(source.encode_utf8(&mut bytes));
+            assert_eq!(raw, folded.as_str(), "U+{:04X}", u32::from(*source));
+        }
+    }
+
+    /// Keys of every C and F source equal NFC of the fixture fold of NFD.
     #[test]
     fn keys_follow_unicode_17_full_case_folding() {
         verify_profile().expect("pinned profile");
@@ -555,6 +909,7 @@ mod tests {
         }
     }
 
+    /// Tailored separators split words that keep their original ranges.
     #[test]
     fn tailored_words_keep_original_ranges() {
         let words = analyze("HTTP/2 503 payment_failed", WorkUnit::InputBytes.limit());
@@ -571,6 +926,7 @@ mod tests {
         assert_eq!(words[4].0, "can't");
     }
 
+    /// Every window size reproduces whole-string segmentation and keys.
     #[test]
     fn bounded_windows_match_whole_string_segmentation() {
         let samples = [
@@ -593,5 +949,133 @@ mod tests {
         assert_eq!(words, reference(&word));
         assert_eq!(words.len(), 1);
         assert_eq!(words[0].0, "é".repeat(30_000));
+    }
+
+    /// Checks every word against one expected key without allocating.
+    struct Expect<'e> {
+        /// The expected key.
+        key: &'e [u8],
+        /// Words seen.
+        words: usize,
+        /// Range of the latest word.
+        source: Range<usize>,
+    }
+
+    impl Tokens for Expect<'_> {
+        /// Compares the word with the expected key and keeps its range.
+        fn token(
+            &mut self,
+            key: &[u8],
+            source: Range<usize>,
+            _position: u32,
+            _work: &mut TextWork,
+        ) -> Result<(), SearchError> {
+            assert!(key == self.key, "unexpected key of {} bytes", key.len());
+            self.words += 1;
+            self.source = source;
+            Ok(())
+        }
+    }
+
+    /// A non-ASCII word longer than one input window stops at the first
+    /// check inside normalization with a typed error and releases its
+    /// scratch; a fresh analysis keeps the original range.
+    #[test]
+    fn long_non_ascii_word_is_interrupted_during_normalization() {
+        let word = "É".repeat(40_000);
+        assert!(word.len() > WorkUnit::InputBytes.limit());
+        for deadline in [false, true] {
+            let mut work = TextWork::observed(64 << 20);
+            let mut tokenizer = Tokenizer::new(&work);
+            if deadline {
+                work.expire_after_first_unit_for_test(WorkUnit::InputBytes);
+            } else {
+                work.cancel_after_first_unit_for_test(WorkUnit::InputBytes);
+            }
+            match tokenizer.normalize(&word, &mut work) {
+                Err(SearchError::Deadline { .. }) if deadline => {}
+                Err(SearchError::Cancelled { .. }) if !deadline => {}
+                other => panic!("expected the armed interruption, got {other:?}"),
+            }
+            let probe = work.observations().expect("probe");
+            assert_eq!(probe.injected_after(WorkUnit::InputBytes), Some(2));
+            let intervals = probe.intervals_including_exit(WorkUnit::InputBytes);
+            assert_eq!(intervals, [WorkUnit::InputBytes.limit(), 0]);
+            assert_eq!(probe.unadmitted_growths, 0);
+            drop(tokenizer);
+            assert_eq!(work.held_bytes(), 0);
+        }
+        let words = analyze(&word, WorkUnit::InputBytes.limit());
+        assert_eq!(words, reference(&word));
+        assert_eq!(words[0].1, 0..word.len());
+        assert_eq!(words[0].0, "é".repeat(40_000));
+    }
+
+    /// A long combining sequence is reordered and composed in charged
+    /// scratch: every heap allocation of the analysis is a growth the probe
+    /// matched to a live charge.
+    #[test]
+    fn long_combining_sequence_stays_in_charged_scratch() {
+        let word = format!("e{}", "\u{301}\u{323}\u{31b}".repeat(6_000));
+        let expected = key(&word);
+        let mut work = TextWork::observed(64 << 20);
+        let mut tokenizer = Tokenizer::new(&work);
+        let mut out = Expect {
+            key: expected.as_bytes(),
+            words: 0,
+            source: 0..0,
+        };
+        let (result, stats) =
+            count_thread_allocation_stats(|| tokenizer.analyze(&word, &mut out, &mut work));
+        assert_eq!(result.expect("analysis"), 1);
+        assert_eq!((out.words, out.source), (1, 0..word.len()));
+        let probe = work.observations().expect("probe");
+        assert!(probe.growths > 0);
+        assert_eq!(probe.unadmitted_growths, 0);
+        assert_eq!(stats.total_calls(), probe.growths);
+        drop(tokenizer);
+        assert_eq!(work.held_bytes(), 0);
+    }
+
+    /// Reordering and flushing a combining sequence several input windows
+    /// long checks the work meter as marks leave: no stretch between two
+    /// checks emits more than one interval, and the order still matches
+    /// `nfd` and `nfc`.
+    #[test]
+    fn long_combining_sequences_are_checked_while_released() {
+        let limit = WorkUnit::InputBytes.limit();
+        let text = format!("e{}", "\u{301}\u{323}".repeat(limit));
+        let mut work = TextWork::observed(64 << 20);
+        let mut marks = Marks::new(&work);
+        let (mut polls, mut since, mut emitted) = (0, 0, String::new());
+        marks
+            .decompose(&text, &mut work, &mut |c, work| {
+                let now = work.observations().expect("probe").polls;
+                if now != polls {
+                    (polls, since) = (now, 0);
+                }
+                since += c.len_utf8();
+                assert!(since <= limit + 4, "{since} bytes emitted without a check");
+                emitted.push(c);
+                Ok(())
+            })
+            .expect("decomposition");
+        assert_eq!(emitted, text.nfd().collect::<String>());
+
+        let text = format!("a{}", "\u{301}".repeat(limit));
+        let mut composer = Composer::default();
+        let mut blocked = Charged::new(&work, ChargeKind::Scratch);
+        let mut key = Charged::new(&work, ChargeKind::Scratch);
+        for c in text.chars() {
+            composer
+                .push(c, &mut blocked, &mut key, &mut work)
+                .expect("composition");
+        }
+        let before = work.observations().expect("probe").polls;
+        composer
+            .flush(&mut blocked, &mut key, &mut work)
+            .expect("flush");
+        assert!(work.observations().expect("probe").polls - before >= 1);
+        assert_eq!(&key[..], text.nfc().collect::<String>().as_bytes());
     }
 }

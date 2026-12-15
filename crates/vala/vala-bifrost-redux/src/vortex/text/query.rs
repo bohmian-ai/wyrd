@@ -114,12 +114,13 @@ struct Arenas {
 impl Arenas {
     /// Returns the id of the literal `key`, interning it when new.
     ///
+    /// Lookup is linear in the interned terms, so binding is quadratic in a
+    /// query's literal terms.
+    ///
     /// # Errors
     ///
     /// Returns [`SearchError::Resource`] when an arena is refused.
     fn intern(&mut self, key: &[u8], work: &mut TextWork) -> Result<u32, SearchError> {
-        // ponytail: linear interning, O(terms²) at bind; sort first if
-        // bound queries grow to thousands of literal terms.
         if let Some(id) = self
             .terms
             .iter()
@@ -134,6 +135,11 @@ impl Arenas {
     }
 
     /// Appends `key` to the byte arena and returns its span.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when the arena is refused or grows
+    /// past `u32` coordinates.
     fn append(&mut self, key: &[u8], work: &mut TextWork) -> Result<Span, SearchError> {
         let start = coordinate(self.bytes.len(), "query bytes")?;
         self.bytes.extend_from_slice(key, work)?;
@@ -239,6 +245,14 @@ impl Query {
     }
 
     /// Compiles one predicate and returns its node id.
+    ///
+    /// `negated` is the parity of enclosing `NOT`s: a leaf at even depth is
+    /// a positive clause that can score.
+    ///
+    /// # Errors
+    ///
+    /// Returns the validation, resource and interruption errors of
+    /// [`Self::compile`] for this subtree.
     fn node(
         &mut self,
         predicate: &Predicate<'_>,
@@ -348,6 +362,11 @@ impl Query {
     }
 
     /// Analyzes a literal operand into the sequence arena.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when an arena is refused and
+    /// analysis interruptions.
     fn literal(
         &mut self,
         text: &str,
@@ -367,6 +386,12 @@ impl Query {
     }
 
     /// Analyzes list elements, each exactly one term, and keeps distinct ids.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Invalid`] for an empty list or an element that
+    /// is not exactly one term, [`SearchError::Resource`] when an arena is
+    /// refused, and analysis interruptions.
     fn list(
         &mut self,
         list: &[&str],
@@ -402,6 +427,12 @@ impl Query {
     }
 
     /// Analyzes a pattern operand that must be exactly one key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Invalid`] unless the operand is exactly one
+    /// term, [`SearchError::Resource`] when an arena is refused, and analysis
+    /// interruptions.
     fn single(
         &mut self,
         text: &str,
@@ -424,6 +455,10 @@ impl Query {
     }
 
     /// Stores a compiled pattern and returns its leaf node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when the pattern arena is refused.
     fn pattern(&mut self, pattern: Pattern, work: &mut TextWork) -> Result<Node, SearchError> {
         let id = coordinate(self.patterns.len(), "patterns")?;
         self.patterns.push(pattern, work)?;

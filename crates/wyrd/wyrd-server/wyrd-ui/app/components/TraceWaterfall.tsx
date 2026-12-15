@@ -17,12 +17,15 @@ interface LiveTraceWaterfallProps {
   onFilterAction?: (action: 'include' | 'exclude' | 'logs' | 'trace', value: string) => void;
   /** The detail pane of a host whose spans have no record to read; it replaces the record. */
   detail?: ReactNode;
+  /** Select the first span when none is chosen; a host that shows the trace's own facts instead passes false. */
+  selectFirst?: boolean;
 }
 
 type Span = ReturnType<typeof spanTree>[number];
 
 const INDENT = 14;
-const COLUMNS = 'minmax(180px, 38%) 104px minmax(140px, 1fr) 64px';
+// The last column is room for the duration that follows a bar ending at the right edge.
+const COLUMNS = 'minmax(180px, 40%) minmax(140px, 1fr) 52px';
 const GRID = 'grid items-center gap-2 px-3';
 const TOOL = 'h-[26px] rounded-[2px] border px-2 text-[11.5px] cursor-pointer';
 const LINE = 'absolute bg-[var(--border)]';
@@ -81,6 +84,7 @@ export function LiveTraceWaterfall({
   onSelectSpan,
   onFilterAction,
   detail,
+  selectFirst = true,
 }: LiveTraceWaterfallProps) {
   const spans = useMemo(
     () => (waterfall.result.state === 'populated' ? spanTree(waterfall.result.data) : []),
@@ -95,12 +99,15 @@ export function LiveTraceWaterfall({
   const [errorsOnly, setErrorsOnly] = useState(false);
   const [spanQuery, setSpanQuery] = useState('');
   const [viewMode, setViewMode] = useState<'waterfall' | 'tree'>('waterfall');
-  const [splitPct, setSplitPct] = useState(56);
+  /** The span detail pane's width in CSS px; the rule between the panes drags it. */
+  const [paneWidth, setPaneWidth] = useState(384);
   const timeline = useRef<HTMLSpanElement>(null);
   const crosshair = useRef<HTMLElement>(null);
   const crossLabel = useRef<HTMLSpanElement>(null);
 
-  const activeSpanId = selectedSpanId ?? waterfall.input.spanId ?? spans[0]?.spanId;
+  const activeSpanId = selectedSpanId ?? waterfall.input.spanId ?? (selectFirst ? spans[0]?.spanId : undefined);
+  /** Each span's service, so a row names its service only where it changes from its parent's. */
+  const serviceOf = useMemo(() => new Map(spans.map((s) => [s.spanId, s.service])), [spans]);
 
   const { selectedAncestors, ancestorHops } = useMemo(() => {
     const byId = new Map(spans.map((s) => [s.spanId, s]));
@@ -180,8 +187,7 @@ export function LiveTraceWaterfall({
   const startSplitDrag = (e: React.PointerEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.parentElement?.getBoundingClientRect();
     if (!rect) return;
-    const onMove = (ev: PointerEvent) =>
-      setSplitPct(Math.max(36, Math.min(72, Math.round(((ev.clientX - rect.left) / rect.width) * 100))));
+    const onMove = (ev: PointerEvent) => setPaneWidth(Math.max(300, Math.min(Math.round(rect.width * 0.64), Math.round(rect.right - ev.clientX))));
     const onUp = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
@@ -319,7 +325,7 @@ export function LiveTraceWaterfall({
 
       {/* Split band */}
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-        <div className="min-h-0 min-w-0 overflow-auto" style={{ flex: `0 0 ${splitPct}%` }}>
+        <div className="min-h-0 min-w-0 flex-1 overflow-auto">
           {viewMode === 'waterfall' ? (
             <div
               className="relative min-w-[620px] font-mono text-[12px]"
@@ -332,7 +338,6 @@ export function LiveTraceWaterfall({
                 style={{ gridTemplateColumns: COLUMNS }}
               >
                 <span>Name</span>
-                <span>Service</span>
                 <span className="relative h-full normal-case tracking-normal">
                   {ticks.map((at, idx) => (
                     <span
@@ -351,12 +356,12 @@ export function LiveTraceWaterfall({
                     className="absolute top-1 hidden -translate-x-1/2 rounded-[2px] bg-[var(--declare-fill)] px-1 text-[10px] text-[var(--declare-ink)]"
                   />
                 </span>
-                <span className="text-right">Duration</span>
+                <span />
               </div>
 
               {/* Gridlines and crosshair: one layer on the row grid, under the bars */}
               <div aria-hidden="true" className={cn(GRID, 'pointer-events-none absolute inset-0 z-[1]')} style={{ gridTemplateColumns: COLUMNS }}>
-                <span ref={timeline} className="relative col-start-3 h-full">
+                <span ref={timeline} className="relative col-start-2 h-full">
                   {ticks.map((at, idx) => (
                     <i key={idx} className="absolute top-0 bottom-0 w-px bg-[var(--border-soft)]" style={{ left: `${pct(at)}%` }} />
                   ))}
@@ -369,11 +374,13 @@ export function LiveTraceWaterfall({
                   const selected = span.spanId === activeSpanId;
                   const color = span.error ? 'var(--danger)' : serviceColor(span.service);
                   const bar = { left: `${pct(span.startMs)}%`, width: `${Math.max(0, pct(span.durationMs))}%` };
+                  const parentService = span.depth === 0 || !span.parentId ? undefined : serviceOf.get(span.parentId);
+                  const named = span.service && (span.depth === 0 || parentService !== span.service);
                   return (
                     <li
                       key={span.spanId}
                       {...rowProps(span)}
-                      className={cn(GRID, 'h-7', rowTone(selected))}
+                      className={cn(GRID, 'h-[26px]', rowTone(selected))}
                       style={{ gridTemplateColumns: COLUMNS }}
                     >
                       <span className="flex h-full min-w-0 items-center whitespace-nowrap">
@@ -384,28 +391,38 @@ export function LiveTraceWaterfall({
                         >
                           {span.name}
                         </span>
-                      </span>
-                      <span className="truncate text-[11px] text-[var(--muted)]" title={span.service ?? undefined}>
-                        {span.service ?? '∅'}
-                      </span>
-                      <span className="relative z-[2] h-full">
-                        {span.children > 0 && isOpen(span) && !query ? (
-                          /* An open parent: end-capped |———| */
-                          <span className="absolute top-1/2 flex h-[10px] min-w-[5px] -translate-y-1/2 items-center" style={bar}>
-                            <i className="h-full w-[2px] flex-none" style={{ background: color }} />
-                            <i className="h-[3px] flex-1" style={{ background: color }} />
-                            <i className="h-full w-[2px] flex-none" style={{ background: color }} />
+                        {named && (
+                          <span className="ml-1.5 min-w-0 flex-none truncate font-sans text-[11px] text-[var(--muted)]" title={span.service ?? undefined}>
+                            {span.service}
                           </span>
-                        ) : (
-                          <span
-                            className="absolute top-1/2 h-[9px] min-w-[2px] -translate-y-1/2 rounded-[1px]"
-                            style={{ ...bar, background: color }}
-                          />
                         )}
                       </span>
-                      <span className={cn('text-right text-[11px] tabular-nums', span.error ? 'text-[var(--danger-text)]' : 'text-[var(--muted)]')}>
-                        {fmtDuration(Math.round(span.durationMs))}
+                      <span className="relative z-[2] h-full">
+                        <span className="absolute top-1/2 flex -translate-y-1/2 items-center" style={bar}>
+                          {span.children > 0 && isOpen(span) && !query ? (
+                            /* An open parent: end-capped |———| */
+                            <span className="flex h-[10px] w-full min-w-[5px] items-center">
+                              <i className="h-full w-[2px] flex-none" style={{ background: color }} />
+                              <i className="h-[3px] flex-1" style={{ background: color }} />
+                              <i className="h-full w-[2px] flex-none" style={{ background: color }} />
+                            </span>
+                          ) : (
+                            <span
+                              className={cn('w-full min-w-[2px] rounded-[1px]', span.children === 0 ? 'h-[12px]' : 'h-[9px]')}
+                              style={{ background: color }}
+                            />
+                          )}
+                          <span
+                            className={cn(
+                              'absolute left-full ml-1.5 text-[11px] whitespace-nowrap tabular-nums',
+                              span.error ? 'text-[var(--danger-text)]' : 'text-[var(--muted)]'
+                            )}
+                          >
+                            {fmtDuration(Math.round(span.durationMs))}
+                          </span>
+                        </span>
                       </span>
+                      <span />
                     </li>
                   );
                 })}
@@ -454,7 +471,11 @@ export function LiveTraceWaterfall({
           className="relative h-px w-full flex-none bg-[var(--border)] lg:h-auto lg:w-px lg:cursor-col-resize lg:after:absolute lg:after:inset-y-0 lg:after:-inset-x-[3px] lg:after:content-['']"
         />
 
-        <div className={cn('min-h-0 min-w-0 flex-1 transition-opacity', pending && 'opacity-60')} aria-busy={pending || undefined}>
+        <div
+          className={cn('min-h-0 min-w-0 flex-none overflow-y-auto bg-[var(--nav-surface)] transition-opacity max-lg:w-full!', pending && 'opacity-60')}
+          style={{ width: paneWidth }}
+          aria-busy={pending || undefined}
+        >
           {detail !== undefined ? (
             detail
           ) : record ? (

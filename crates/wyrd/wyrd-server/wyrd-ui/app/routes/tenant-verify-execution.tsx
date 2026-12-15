@@ -6,7 +6,7 @@
  * same view; changing the selection only navigates and reads nothing again.
  * Refresh rereads recorded state and keeps the view where it is.
  */
-import { useRef, useState } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { useLoaderData, useNavigate, useRevalidator, useSearchParams } from 'react-router';
 import type { LoaderFunctionArgs, ShouldRevalidateFunctionArgs } from 'react-router';
 import { failed, type ActionIntent, type ActionState } from 'wyrd-ai-ui/contract';
@@ -19,6 +19,11 @@ import { readExecution, writeExecution } from '$lib/verify-host';
 import { ActionButton, ActionNote, EmptyState } from '~/components/verify/parts';
 import { VerificationExecution, type ExecutionSelection, type ExecutionTab, type InspectorView } from '~/components/verify/VerificationExecution';
 import { requireTenantSession } from '~/server/session';
+import { OWN_FRAME, ShellFrame } from '~/components/Shell';
+import { fmtShortId } from 'wyrd-ai-ui/format';
+
+/** This page supplies its own breadcrumb, actions and status line. */
+export const handle = OWN_FRAME;
 
 /** The server's answer for an execution that ran directly: it has a result and no queued record, so no recorded progress. */
 const NOT_QUEUED = 'WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND';
@@ -236,36 +241,37 @@ export default function TenantVerifyExecution() {
 
   const status = data.result?.state === 'populated' ? data.result.data.status.status : undefined;
 
+  const crumbs = [
+    { label: 'Verify', to: `${base}/verify` },
+    { label: 'Executions', to: `${base}/verify` },
+    { label: fmtShortId(data.executionId), title: data.executionId },
+  ];
+  const tools = (
+    <span className="wyrd-verify flex items-center gap-3">
+      <ActionButton variant="link" label="Refresh" state={actions.refresh} onClick={refresh} />
+      <ActionButton variant="link" lead="⧉" label="Copy link" state={actions.copy} onClick={copy} />
+      {status && !settled(status) ? <ActionButton variant="link" label="Cancel" state={actions['execution.cancel']} onClick={() => void cancel()} /> : <ActionNote state={actions['execution.cancel']} />}
+    </span>
+  );
+  const frame = (text: string, body: ReactNode) => (
+    <ShellFrame crumbs={crumbs} tools={tools} status={text} scroll={false}>
+      <div className="wyrd-verify flex h-full min-h-0 flex-col">{body}</div>
+    </ShellFrame>
+  );
+
+  if (data.problem) return frame('', <EmptyState state="error" problem={data.problem} />);
+  if (!data.result) return frame('', null);
   return (
-    <div className="wyrd-verify">
-      <header className="bar">
-        <span>Verify</span>
-        <span>/</span>
-        <span>Executions</span>
-        <span>/</span>
-        <span className="here">{data.executionId}</span>
-        <span className="tools">
-          <ActionButton variant="link" label="Refresh" state={actions.refresh} onClick={refresh} />
-          <ActionButton variant="link" lead="⧉" label="Copy link" state={actions.copy} onClick={copy} />
-          {status && !settled(status) ? <ActionButton variant="link" label="Cancel" state={actions['execution.cancel']} onClick={() => void cancel()} /> : <ActionNote state={actions['execution.cancel']} />}
-        </span>
-      </header>
-      <div className="content">
-        {data.problem ? (
-          <EmptyState state="error" problem={data.problem} />
-        ) : data.result ? (
-          <VerificationExecution
-            executionId={data.executionId}
-            base={here}
-            result={data.result}
-            selection={selection}
-            detailsOff={params.get('details') === '0'}
-            actions={actions}
-            onaction={onaction}
-            onselect={(next) => void routerNavigate(linkTo(next), { preventScrollReset: true })}
-          />
-        ) : null}
-      </div>
-    </div>
+    <VerificationExecution
+      executionId={data.executionId}
+      base={here}
+      result={data.result}
+      selection={selection}
+      detailsOff={params.get('details') === '0'}
+      actions={actions}
+      onaction={onaction}
+      onselect={(next) => void routerNavigate(linkTo(next), { preventScrollReset: true })}
+      renderFrame={frame}
+    />
   );
 }

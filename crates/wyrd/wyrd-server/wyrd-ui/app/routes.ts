@@ -38,6 +38,7 @@ export default [
     route('t/:tenantKey/observe/overview', 'routes/tenant-observe-overview.tsx'),
     route('t/:tenantKey/observe/dashboards', 'routes/tenant-observe-dashboards.tsx'),
     route('t/:tenantKey/observe/dashboards/:id', 'routes/tenant-observe-dashboard-detail.tsx'),
+    route('t/:tenantKey/observe/traces/:traceId', 'routes/tenant-observe-trace.tsx'),
     route('t/:tenantKey/rum', 'routes/tenant-rum.tsx'),
     // Resource routes: the Observe and Browser pages fetch these as JSON, and only their loader or action answers.
     route('t/:tenantKey/observe/support', 'routes/tenant-observe-support.tsx'),

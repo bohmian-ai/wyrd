@@ -79,6 +79,8 @@ interface LiveRecordTableProps {
   dense?: boolean;
   /** A Live list's hold, which this table watches and offers to resume. */
   hold?: ListHold;
+  /** Drawn on the page's surface, with no border or shadow of its own. */
+  flush?: boolean;
 }
 
 const NOUNS = {
@@ -106,6 +108,7 @@ export function LiveRecordTable({
   controls,
   dense,
   hold,
+  flush,
 }: LiveRecordTableProps) {
   const { input, result } = table;
   const signal = 'signal' in input ? input.signal : undefined;
@@ -444,10 +447,14 @@ export function LiveRecordTable({
     }
 
     if (signal === 'executions' && col === 'verdict') {
-      if (!str) return <Badge tone="neutral">no verdict</Badge>;
-      if (str === 'passed') return <Badge tone="ok">✓ passed</Badge>;
-      if (str === 'failed') return <Badge tone="danger">✕ failed</Badge>;
-      return <Badge tone="neutral">{str}</Badge>;
+      const mark = str ? EXECUTION_MARKS[str] : undefined;
+      const color = str === 'passed' ? 'text-[var(--ok-text)]' : str === 'failed' ? 'text-[var(--danger-text)] font-medium' : 'text-[var(--muted)]';
+      return (
+        <span className={cn('inline-flex items-center gap-1.5 font-mono text-[12px] whitespace-nowrap', color)}>
+          {mark?.[0] && <span aria-hidden="true">{mark[0]}</span>}
+          {str ? (mark?.[1] ?? str) : 'no verdict'}
+        </span>
+      );
     }
 
     if (signal === 'executions' && (val === null || val === undefined)) {
@@ -542,7 +549,7 @@ export function LiveRecordTable({
   );
 
   return (
-    <div className="min-w-0 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--card-shadow)]">
+    <div className={flush ? 'min-w-0 bg-[var(--surface)]' : 'min-w-0 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--card-shadow)]'}>
       {controls !== undefined ? (
         controls && createPortal(tools, controls)
       ) : (

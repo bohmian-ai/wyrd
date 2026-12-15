@@ -28,6 +28,10 @@ import { TimePicker } from '~/components/TimePicker';
 import { Filter } from 'lucide-react';
 import { cn } from '~/components/ui/primitives';
 import { useThemeMode } from '~/lib/chartTheme';
+import { OWN_FRAME, ShellFrame } from '~/components/Shell';
+
+/** This page supplies its own breadcrumb, time control and status line. */
+export const handle = OWN_FRAME;
 
 const VERDICTS = {
   passed: 'var(--declare)',
@@ -168,197 +172,165 @@ export default function TenantVerify() {
   const charts = support.value?.charts;
   const facetProblems = [support.problem, ...Object.values(extras.reads).map((read) => read.problem)].filter((p) => p !== undefined);
 
+  const loaded = data.list?.result.state === 'populated' ? data.list.result.data.rows.rows.length : undefined;
+  const tool = 'inline-flex h-[26px] items-center rounded-[2px] border-0 bg-[var(--surface-2)] px-2 text-[12.5px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-50';
+
   return (
-    <div>
-      <header className="flex min-h-[58px] items-center border-b border-[var(--border)] px-6">
-        <h1 className="sr-only">Verify</h1>
-        <p className="m-0 text-[13px] text-[var(--muted)]">
-          <span>{data.tenantKey}</span> / <strong className="font-semibold text-[var(--text)]">Verify</strong>
-        </p>
-      </header>
-
-      <div className="flex flex-col gap-4 px-6 py-4 pb-6">
-        {/* Toolbar — 1:1 with Svelte verify/+page.svelte */}
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex min-h-[34px] flex-1 basis-[360px] flex-wrap items-center gap-2 rounded-[2px] border border-dashed border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-[12px] text-[var(--muted)]">
-            <span className="text-[11px] font-semibold uppercase tracking-[0.06em]">Filters</span>
-            {current.where.length === 0 ? (
-              <span className="font-mono text-[12px] text-[var(--muted)]">select facet values to filter</span>
-            ) : (
-              <>
-                <span className="flex flex-1 flex-wrap gap-1.5">
-                  {current.where.map((f, idx) => (
-                    <Link
-                      key={`${f.column}-${idx}`}
-                      to={href({ ...current, where: current.where.filter((_, i) => i !== idx) })}
-                      className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--selected-border)] bg-[var(--declare-soft)] px-2 py-0.5 font-mono text-[12px] text-[var(--text)] no-underline hover:border-[var(--declare)]"
-                    >
-                      {f.column} = {String(f.value)} ×
-                    </Link>
-                  ))}
-                </span>
-                <Link to={href({ ...current, where: [] })} className="text-[12px] text-[var(--muted)] no-underline hover:text-[var(--text)]">
-                  Clear
-                </Link>
-              </>
-            )}
-          </div>
-
-          <span className="inline-flex">
-            <button
-              type="button"
-              aria-label="Zoom out"
-              disabled={!data.range}
-              onClick={() => zoom(2)}
-              className="inline-flex h-[34px] min-w-[34px] items-center justify-center rounded-l-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[13px] text-[var(--text)] cursor-pointer disabled:opacity-50"
-            >
+    <ShellFrame
+      crumbs={[{ label: 'Verify', to: `${base}/verify` }, { label: 'Executions' }]}
+      status={loaded === undefined ? undefined : `${loaded.toLocaleString('en-US')} executions loaded`}
+      tools={
+        <>
+          <span className="inline-flex gap-px">
+            <button type="button" aria-label="Zoom out" disabled={!data.range} onClick={() => zoom(2)} className={cn(tool, 'w-[26px] justify-center')}>
               −
             </button>
-            <button
-              type="button"
-              aria-label="Zoom in"
-              disabled={!data.range}
-              onClick={() => zoom(0.5)}
-              className="-ml-px inline-flex h-[34px] min-w-[34px] items-center justify-center rounded-r-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[13px] text-[var(--text)] cursor-pointer disabled:opacity-50"
-            >
+            <button type="button" aria-label="Zoom in" disabled={!data.range} onClick={() => zoom(0.5)} className={cn(tool, 'w-[26px] justify-center')}>
               +
             </button>
           </span>
-
           <TimePicker
             range={appliedRange(current)}
             zone={current.tz}
             presets={PRESETS}
-            onApply={(range, tz) =>
-              go({ ...current, tz, ...('last' in range ? { last: range.last, from: undefined, to: undefined } : range) })
-            }
+            onApply={(range, tz) => go({ ...current, tz, ...('last' in range ? { last: range.last, from: undefined, to: undefined } : range) })}
           />
-
-          <button
-            type="button"
-            aria-pressed={current.live}
-            onClick={() => go({ ...current, live: !current.live })}
-            className="inline-flex h-[34px] items-center gap-1.5 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-3 text-[13px] text-[var(--text)] cursor-pointer"
-          >
-            <span
-              className={cn(
-                'h-2 w-2 rounded-full border',
-                current.live ? 'border-[var(--ok)] bg-[var(--ok)]' : 'border-[var(--muted)]'
-              )}
-            />
+          <button type="button" aria-pressed={current.live} onClick={() => go({ ...current, live: !current.live })} className={cn(tool, 'gap-1.5')}>
+            <span className={cn('h-2 w-2 rounded-full border', current.live ? 'border-[var(--ok)] bg-[var(--ok)]' : 'border-[var(--muted)]')} />
             {current.live ? 'Live' : 'Paused'}
           </button>
-        </div>
+        </>
+      }
+    >
+      <div className="flex items-baseline gap-2.5 px-4 pt-3.5 pb-3">
+        <h1 className="m-0 text-[17px] font-semibold tracking-[-0.02em]">Executions</h1>
+        {totalExecutions !== undefined && <span className="font-mono text-[12px] text-[var(--muted)]">{totalExecutions.toLocaleString('en-US')} in range</span>}
+      </div>
 
-        {data.problem ? (
-          <div className="rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-4 font-mono text-[12px] text-[var(--danger-text)]">
-            {data.problem.title}: {data.problem.detail}
-          </div>
+      <div className="flex min-h-[36px] items-center gap-2 border-y border-[var(--border-soft)] bg-[var(--surface-2)] px-4 py-1 text-[12px] text-[var(--muted)]">
+        <Filter className="h-3 w-3 flex-none" aria-hidden="true" />
+        <span className="text-[12px]">Filters</span>
+        {current.where.length === 0 ? (
+          <span className="font-mono text-[12px] text-[var(--muted)]">select facet values to filter</span>
         ) : (
           <>
-            {/* 2 Compact Stacked Bar Charts — 1:1 with Svelte */}
-            {(charts || current.from) && (
-              <section className="grid gap-2" aria-label="Timelines" aria-busy={support.pending}>
-                <p className="m-0 flex items-center gap-3 font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]">
-                  Drag across either chart to zoom both
-                  {current.from && (
-                    <button
-                      type="button"
-                      onClick={() => go({ ...current, from: undefined, to: undefined })}
-                      className="border-0 bg-transparent p-0 font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--declare)] hover:underline cursor-pointer"
-                    >
-                      Reset zoom
-                    </button>
-                  )}
-                </p>
-                {charts && <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                  <WyrdChart chart={charts.verdicts} bars colors={VERDICTS} headline={counted(charts.verdicts)} themeMode={themeMode} onRangeSelect={brushed} />
-                  <WyrdChart chart={charts.verifiers} bars colors={verifierColors} headline={counted(charts.verifiers)} themeMode={themeMode} onRangeSelect={brushed} />
-                </div>}
-              </section>
-            )}
-            {!charts && !support.problem && counts && (
-              <p role="status" className="m-0 font-mono text-[12px] text-[var(--muted)]">
-                Reading timelines…
-              </p>
-            )}
-            {facetProblems.map((issue, i) => (
-              <p key={i} role="alert" className="m-0 rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-3 font-mono text-[12px] text-[var(--danger-text)]">
-                {issue.title}: {issue.detail}
-              </p>
-            ))}
+            <span className="flex flex-1 flex-wrap gap-1.5">
+              {current.where.map((f, idx) => (
+                <Link
+                  key={`${f.column}-${idx}`}
+                  to={href({ ...current, where: current.where.filter((_, i) => i !== idx) })}
+                  className="inline-flex h-5 items-center gap-1 rounded-[2px] bg-[var(--surface-hover)] px-1.5 font-mono text-[11.5px] text-[var(--text)] no-underline hover:text-[var(--declare)]"
+                >
+                  {f.column} = {String(f.value)} ×
+                </Link>
+              ))}
+            </span>
+            <Link to={href({ ...current, where: [] })} className="ml-auto text-[12px] text-[var(--declare)] no-underline hover:underline">
+              Clear
+            </Link>
+          </>
+        )}
+      </div>
 
-            {/* Listbar — 1:1 with Svelte */}
-            <div className="flex flex-wrap items-center gap-3 font-mono text-[12px]">
-              <span role="group" aria-label="Group by" className="inline-flex flex-wrap items-center gap-1.5 text-[var(--muted)]">
-                <span>Group by</span>
-                {([undefined, ...VERIFY_GROUPS] as const).map((col) => (
-                  <button
-                    key={col ?? 'none'}
-                    type="button"
-                    aria-pressed={current.group === col}
-                    onClick={() => go({ ...current, group: col })}
-                    className={cn(
-                      '-ml-px h-7 min-w-[34px] rounded-[2px] border px-2.5 font-mono text-[12px] text-[var(--text)] cursor-pointer',
-                      current.group === col
-                        ? 'border-[var(--selected-border)] bg-[var(--selected)]'
-                        : 'border-[var(--border)] bg-[var(--surface)]'
-                    )}
-                  >
-                    {col ? GROUP_NAMES[col] : 'none'}
-                  </button>
-                ))}
-              </span>
-              <button
-                type="button"
-                aria-expanded={filtersOpen}
-                onClick={() => setFiltersOpen((o) => !o)}
-                className={cn(
-                  'inline-flex h-7 items-center gap-1.5 rounded-[2px] border px-2.5 text-[12px] text-[var(--text)] cursor-pointer',
-                  filtersOpen ? 'border-[var(--selected-border)] bg-[var(--selected)]' : 'border-[var(--border)] bg-[var(--surface)]'
-                )}
-              >
-                <Filter className="h-3 w-3" />
-                Filters{current.where.length ? ` · ${current.where.length}` : ''}
-              </button>
-              {totalExecutions !== undefined && (
-                <span className="ml-auto text-[var(--muted)]">{totalExecutions.toLocaleString('en-US')} executions</span>
+      {data.problem ? (
+        <div className="m-4 font-mono text-[12px] text-[var(--danger-text)]">
+          {data.problem.title}: {data.problem.detail}
+        </div>
+      ) : (
+        <>
+          {(charts || current.from) && (
+            <section className="border-b border-[var(--border-soft)]" aria-label="Timelines" aria-busy={support.pending}>
+              {charts && (
+                <div className="grid grid-cols-2 divide-x divide-[var(--border-soft)]">
+                  <WyrdChart flat chart={charts.verdicts} bars colors={VERDICTS} headline={counted(charts.verdicts)} themeMode={themeMode} onRangeSelect={brushed} />
+                  <WyrdChart flat chart={charts.verifiers} bars colors={verifierColors} headline={counted(charts.verifiers)} themeMode={themeMode} onRangeSelect={brushed} />
+                </div>
               )}
+              <p className="m-0 flex items-center gap-3 border-t border-[var(--border-soft)] px-4 py-1 font-mono text-[11px] text-[var(--muted)]">
+                Drag across either chart to zoom both
+                {current.from && (
+                  <button
+                    type="button"
+                    onClick={() => go({ ...current, from: undefined, to: undefined })}
+                    className="border-0 bg-transparent p-0 font-mono text-[11px] text-[var(--declare)] hover:underline cursor-pointer"
+                  >
+                    Reset zoom
+                  </button>
+                )}
+              </p>
+            </section>
+          )}
+          {!charts && !support.problem && counts && (
+            <p role="status" className="m-0 border-b border-[var(--border-soft)] px-4 py-2 font-mono text-[12px] text-[var(--muted)]">
+              Reading timelines…
+            </p>
+          )}
+          {facetProblems.map((issue, i) => (
+            <p key={i} role="alert" className="m-0 border-b border-[var(--border-soft)] bg-[var(--danger-soft)] px-4 py-2 font-mono text-[12px] text-[var(--danger-text)]">
+              {issue.title}: {issue.detail}
+            </p>
+          ))}
+
+          <div className={cn('grid items-stretch', filtersOpen ? 'grid-cols-[184px_minmax(0,1fr)]' : 'grid-cols-1')}>
+            <div className="min-w-0 border-r border-[var(--border-soft)] px-3 py-3" hidden={!filtersOpen}>
+              {combinedRail && <LiveFacetRail rail={combinedRail} labels={labels} onFilter={toggleWhere} />}
+              <ul className="m-0 mt-3 flex list-none flex-col gap-0.5 p-0" aria-label="More facets">
+                {extraVerifyFacets.map((col) => {
+                  const isOpen = openFacets.includes(col);
+                  return (
+                    <li key={col}>
+                      <button
+                        type="button"
+                        aria-expanded={isOpen}
+                        onClick={() => toggleExtraFacet(col)}
+                        className="h-6 border-0 bg-transparent text-left text-[12px] whitespace-nowrap text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                      >
+                        {isOpen ? '−' : '+'} {columnLabel(col)}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
             </div>
 
-            {/* Split: 1:1 FacetRail + 1:1 RecordTable with working row click */}
-            <div className={cn('grid grid-cols-1 items-start gap-4', filtersOpen && 'min-[721px]:grid-cols-[minmax(180px,220px)_minmax(0,1fr)]')}>
-              <div className="space-y-3" hidden={!filtersOpen}>
-                {combinedRail && (
-                  <LiveFacetRail
-                    rail={combinedRail}
-                    labels={labels}
-                    onFilter={toggleWhere}
-                  />
-                )}
-                <ul className="m-0 flex flex-col gap-0.5 list-none p-0" aria-label="More facets">
-                  {extraVerifyFacets.map((col) => {
-                    const isOpen = openFacets.includes(col);
-                    return (
-                      <li key={col}>
-                        <button
-                          type="button"
-                          aria-expanded={isOpen}
-                          onClick={() => toggleExtraFacet(col)}
-                          className="border-0 bg-transparent py-1 text-left font-mono text-[11px] uppercase tracking-[0.06em] whitespace-nowrap text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
-                        >
-                          {isOpen ? '−' : '+'} {columnLabel(col)}
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
+            <div className="min-w-0">
+              <div className="flex h-9 items-center gap-3 border-b border-[var(--border-soft)] px-4 text-[12.5px]">
+                <span role="group" aria-label="Group by" className="inline-flex items-center gap-1 text-[var(--muted)]">
+                  <span className="mr-1">Group by</span>
+                  {([undefined, ...VERIFY_GROUPS] as const).map((col) => (
+                    <button
+                      key={col ?? 'none'}
+                      type="button"
+                      aria-pressed={current.group === col}
+                      onClick={() => go({ ...current, group: col })}
+                      className={cn(
+                        'relative h-9 border-0 bg-transparent px-2 text-[12.5px] cursor-pointer',
+                        current.group === col
+                          ? 'font-medium text-[var(--text)] after:absolute after:right-2 after:bottom-0 after:left-2 after:h-[1.5px] after:bg-[var(--text)] after:content-[""]'
+                          : 'text-[var(--muted)] hover:text-[var(--text)]'
+                      )}
+                    >
+                      {col ? GROUP_NAMES[col] : 'none'}
+                    </button>
+                  ))}
+                </span>
+                <button
+                  type="button"
+                  aria-expanded={filtersOpen}
+                  onClick={() => setFiltersOpen((o) => !o)}
+                  className={cn(tool, 'ml-auto gap-1.5', filtersOpen && 'bg-[var(--surface-hover)]')}
+                >
+                  <Filter className="h-3 w-3" />
+                  Filters{current.where.length ? ` · ${current.where.length}` : ''}
+                </button>
               </div>
 
               {data.list && (
                 <LiveRecordTable
                   table={data.list}
                   labels={labels}
+                  dense
+                  flush
                   onSort={(sort) => go({ ...current, sort })}
                   onPage={(page) => go({ ...current, page: 'after' in page ? { after: [...page.after] } : { before: [...page.before] } })}
                   onOpenPullRequest={(ref) => navigate(pullHref(base, ref))}
@@ -368,9 +340,9 @@ export default function TenantVerify() {
                 />
               )}
             </div>
-          </>
-        )}
-      </div>
-    </div>
+          </div>
+        </>
+      )}
+    </ShellFrame>
   );
 }

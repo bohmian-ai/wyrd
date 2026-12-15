@@ -17,6 +17,8 @@ interface CompactChartProps {
   full?: boolean;
   /** Draw the plot alone: the caller already frames and titles it. */
   bare?: boolean;
+  /** Keep the title and headline but draw no border or shadow: the page's hairlines frame it. */
+  flat?: boolean;
   /** The series keys to draw; a hidden series keeps its colour. Unset draws every series. */
   shown?: ReadonlySet<string>;
   /** Set to let the reader drag across the plot: called with the absolute instants the drag spanned. */
@@ -45,6 +47,7 @@ export function WyrdChart({
   height = 56,
   full = false,
   bare = false,
+  flat = false,
   shown,
   onRangeSelect,
   legend = false,
@@ -150,7 +153,7 @@ export function WyrdChart({
   const keyed = legend && lines.length > 1;
 
   return (
-    <div className={bare ? 'min-w-0' : 'min-w-0 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 shadow-[var(--card-shadow)]'}>
+    <div className={bare ? 'min-w-0' : flat ? 'min-w-0 px-4 py-2.5' : 'min-w-0 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 shadow-[var(--card-shadow)]'}>
       <div className={bare ? 'hidden' : 'mb-1 flex flex-wrap items-baseline gap-x-2.5 gap-y-1'}>
         <h3 className="m-0 font-mono text-[11px] font-normal uppercase tracking-[0.06em] text-[var(--muted)]">
           {headingTitle}

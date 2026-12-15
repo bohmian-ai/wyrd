@@ -61,6 +61,8 @@ interface VerificationExecutionProps extends ActionProps {
   readonly detailsOff?: boolean;
   /** Show this selection: a host navigation that reads nothing again. */
   readonly onselect: (next: ExecutionSelection) => void;
+  /** Wrap the workbench in the host's frame, given the status line's text (`<n> nodes · <selected node>`). */
+  readonly renderFrame?: (status: string, body: ReactNode) => ReactNode;
 }
 
 type Producer = CardTypes.Producer;
@@ -240,22 +242,24 @@ function DriftEvidence({ base, requirement, final, report, executionId }: { base
   return <DriftView report={report} context={context} executionId={executionId} />;
 }
 
-export function VerificationExecution({ executionId, base, result, selection, detailsOff = false, actions = {}, onaction, onselect }: VerificationExecutionProps) {
+export function VerificationExecution({ executionId, base, result, selection, detailsOff = false, actions = {}, onaction, onselect, renderFrame = (_, body) => body }: VerificationExecutionProps) {
   /** The reason typed for each pending occurrence, by approval id. */
   const [reasons, setReasons] = useState<Record<string, string>>({});
   /** The occurrence the last decision was sent for: the host's answer belongs to it alone, whatever is selected since. */
   const [decidedFor, setDecidedFor] = useState<string>();
   /** The graph's share of the pipeline's width, and whether it takes all of it. */
-  const [split, setSplit] = useState(40);
-  const [expanded, setExpanded] = useState(true);
+  const [split, setSplit] = useState(48);
+  const [expanded, setExpanded] = useState(false);
+  /** The pipeline's left column: the node list, or the Verifier's graph. */
+  const [mode, setMode] = useState<'list' | 'graph'>('list');
   const pipeline = useRef<HTMLDivElement>(null);
   /** Ends the splitter drag in progress, when there is one. */
   const endDrag = useRef<(() => void) | undefined>(undefined);
   useEffect(() => () => endDrag.current?.(), []);
 
-  if (result.state === 'loading') return <EmptyState state="loading" title={`Loading execution ${executionId}`} />;
-  if (result.state === 'empty') return null;
-  if (result.state !== 'populated') return <EmptyState state={result.state} problem={result.problem} />;
+  if (result.state === 'loading') return renderFrame('', <EmptyState state="loading" title={`Loading execution ${executionId}`} />);
+  if (result.state === 'empty') return renderFrame('', null);
+  if (result.state !== 'populated') return renderFrame('', <EmptyState state={result.state} problem={result.problem} />);
 
   const data = result.data;
   const status = data.status;
@@ -825,16 +829,70 @@ export function VerificationExecution({ executionId, base, result, selection, de
     </section>
   );
 
+  /** Each step's recorded duration; inputs and requirements record none. One scale serves every row. */
+  const durations = new Map((completed?.steps ?? []).map((step) => [`step:${step.id}`, step.duration_ms]));
+  const longest = Math.max(0, ...durations.values());
+  const GROUP_WORDS = { input: 'Inputs', step: 'Steps', req: 'Requirements', task: 'Waiting tasks' } as const;
+  const markOf = (key: string): { value: string; word?: string } | undefined => {
+    const [kindOf, name] = key.split(/:(.*)/s) as [keyof typeof WORDS, string];
+    if (kindOf === 'step' && awaiting(name)) return { value: 'awaiting_approval' };
+    if (states?.[key]) return states[key];
+    if (kindOf === 'req') return requirementState(status, items, name);
+    if (kindOf === 'task') return { value: 'awaiting_input' };
+    const last = kindOf === 'step' ? attemptsOf(items, name).at(-1) : undefined;
+    return last ? { value: recorded(last) } : undefined;
+  };
+  const kindLabel = (key: string) =>
+    key.startsWith('step:') ? (graph?.steps.find((each) => each.key === key)?.kind ?? 'step') : key.startsWith('req:') ? requirementRows.find((each) => each.key === key)?.kind || 'requirement' : key.split(':')[0];
+  const nodeList = order.length ? (
+    <div className="nodes" role="listbox" aria-label="Pipeline nodes">
+      {order.map((key, at) => {
+        const [kindOf, name] = key.split(/:(.*)/s) as [keyof typeof GROUP_WORDS, string];
+        const heading = at === 0 || !order[at - 1].startsWith(`${kindOf}:`);
+        const mark = markOf(key);
+        const ms = durations.get(key);
+        return (
+          <div key={key} role="presentation">
+            {heading && (
+              <div className="nodes-head" role="presentation">
+                <span>{GROUP_WORDS[kindOf]}</span>
+                <span>State</span>
+                <span className="axis">{kindOf === 'step' && longest > 0 ? <>0 – {fmtDuration(longest)}</> : null}</span>
+                <span className="num">Time</span>
+              </div>
+            )}
+            <button type="button" role="option" className="node" aria-selected={key === node} onClick={() => select({ node: key })}>
+              <span className="nm" title={name}>
+                {name} <span className="muted small">{kindLabel(key)}</span>
+              </span>
+              <span>{mark ? <StatusMark value={mark.value} label={mark.word} /> : <span className="muted small">not recorded</span>}</span>
+              <span className="track" aria-hidden="true">
+                {ms !== undefined && longest > 0 && <i style={{ width: `${Math.max(1, (ms / longest) * 100)}%` }} />}
+              </span>
+              <span className="num mono small">{ms !== undefined ? fmtDuration(ms) : '—'}</span>
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  ) : (
+    <p className="hint">{final ? 'This execution recorded no input, step or requirement.' : 'Nothing is recorded yet. Refresh to read the execution again.'}</p>
+  );
+
   const invocations = data.invocations?.state === 'populated' ? data.invocations.data : undefined;
   const pull = status.pull_request;
   const repository = data.review?.repository ?? (status.result?.subject.kind === 'Repository' ? status.result.subject.name : undefined);
   const generation = data.review?.generation;
   const delivery = status.github_delivery;
 
-  return (
-    <div className="execution">
-      <h1 className="sr-only">Execution {status.execution_id}</h1>
+  return renderFrame(
+    `${order.length} nodes${id ? ` · ${id}` : ''}`,
+    <div className="execution" data-frame>
       <section className="xhead" aria-label="Execution">
+        <div className="xtitle">
+          <h1 title={`Execution ${status.execution_id}`}>{definition?.ref.name ?? status.result?.verifier.name ?? 'Execution'}</h1>
+          <span className="muted mono small">execution {fmtShortId(status.execution_id)}</span>
+        </div>
         <dl className="summary">
           <div className="fact">
             <dt>Status</dt>
@@ -856,6 +914,7 @@ export function VerificationExecution({ executionId, base, result, selection, de
             <dt>Verdict</dt>
             <dd data-verdict={status.result?.outcome.verdict ?? ''}>{status.result ? <StatusMark value={status.result.outcome.verdict} badge /> : <span className="muted">{final ? 'no recorded verdict' : 'none while running'}</span>}</dd>
           </div>
+          {status.result && fact('Card', <span title={fmtCardRef(status.result.subject)}>{status.result.subject.name}</span>)}
           {definition && fact('Judged', `${judged} of ${declared} requirements`)}
           <div className="fact">
             <dt>Verifier</dt>
@@ -960,9 +1019,14 @@ export function VerificationExecution({ executionId, base, result, selection, de
               </button>
             </p>
           )}
-          <div className="pipeline" ref={pipeline} data-expanded={expanded ? 'true' : undefined} style={{ '--split': `${split}%` } as CSSProperties}>
+          <div className="pipeline" ref={pipeline} data-expanded={expanded && mode === 'graph' ? 'true' : undefined} style={{ '--split': `${split}%` } as CSSProperties}>
             <div className="pipe-graph">
-              {graph && states ? (
+              <div className="pipe-mode">
+                <Tabs small label="Pipeline view" tabs={[{ id: 'list', label: 'List' }, { id: 'graph', label: 'Graph' }]} value={mode} onChange={setMode} />
+              </div>
+              {mode === 'list' ? (
+                nodeList
+              ) : graph && states ? (
                 <VerifierGraph
                   key={`${fmtCardRef(definition.ref)}/${expanded}`}
                   graph={graph}

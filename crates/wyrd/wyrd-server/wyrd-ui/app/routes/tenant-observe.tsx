@@ -326,13 +326,11 @@ export default function TenantObserve() {
       points: false,
     }).toString()}`;
 
+  /** A trace opens as its own page, carrying this list's search so its reads use the same range and Back returns here. */
   const openTrace = (traceId: string, spanId?: string) => {
-    const next = withFacets(writeState(current));
-    next.set('trace', traceId);
+    const next = withFacets(writeState(closed(current)));
     if (spanId) next.set('span', spanId);
-    else next.delete('span');
-    next.delete('log');
-    navigate(`${base}/observe?${next.toString()}`);
+    navigate(`${base}/observe/traces/${encodeURIComponent(traceId)}?${next.toString()}`);
   };
 
   const openLog = (keyObj: { time_unix_nano: string; wyrd_row_id: string }) => {
@@ -383,8 +381,7 @@ export default function TenantObserve() {
       );
     } else if (act === 'trace') {
       const next = writeState({ ...closed(current), at: undefined, signal: 'traces', where: [], where_sql: '' });
-      next.set('trace', val);
-      navigate(`${base}/observe?${next.toString()}`);
+      navigate(`${base}/observe/traces/${encodeURIComponent(val)}?${next.toString()}`);
     }
   };
 

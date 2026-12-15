@@ -1,11 +1,11 @@
 import { useState, useEffect } from 'react';
-import { Link, Outlet, useLoaderData, useLocation, useNavigate } from 'react-router';
+import { Form, Link, Outlet, useLoaderData, useLocation, useMatches, useNavigate } from 'react-router';
 import type { LoaderFunctionArgs, ShouldRevalidateFunctionArgs } from 'react-router';
 import * as Dialog from '@radix-ui/react-dialog';
+import * as Popover from '@radix-ui/react-popover';
 import {
   Home,
   Layers,
-  GitBranch,
   Cpu,
   Activity,
   ShieldCheck,
@@ -13,15 +13,35 @@ import {
   Settings,
   Sun,
   Moon,
-  ChevronLeft,
-  ChevronRight,
   Search,
   X,
   FlaskConical,
+  GitPullRequest,
+  GitBranch,
+  Server,
+  ListChecks,
+  LayoutDashboard,
+  Gauge,
+  Globe,
+  Rocket,
+  SlidersHorizontal,
+  Coins,
+  CircleUser,
+  Users,
+  Building2,
+  LogIn,
+  KeyRound,
+  Plug,
+  Clock,
+  Waypoints,
+  LogOut,
+  type LucideIcon,
 } from 'lucide-react';
 import { writeInventory } from '$lib/cards-host';
+import { tabOf } from '$lib/gateway';
 import { requireTenantSession } from '~/server/session';
 import { WyrdLogo, cn } from '~/components/ui/primitives';
+import { ShellFrame } from '~/components/Shell';
 import { useThemeMode } from '~/lib/chartTheme';
 import type { BrowserSession } from '$lib/server/auth/browser-sessions';
 import { currentProfile } from '$lib/server/profile';
@@ -59,16 +79,48 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   };
 }
 
+type ProductId = 'home' | 'registry' | 'verify' | 'review' | 'observe' | 'gateway' | 'bifrost' | 'settings';
+type Destination = { label: string; to: string; icon: LucideIcon; current: boolean };
+type Product = { id: ProductId; label: string; icon: LucideIcon; to: string; groups: { heading?: string; items: Destination[] }[] };
+type Recent = { href: string; label: string };
+
+/** Record pages the sidebar's Recent list keeps, by path under the tenant. */
+const RECORD_PAGES = [/^cards\/detail$/, /^verify\/executions\/[^/]+$/, /^observe\/traces\/[^/]+$/, /^repositories\/(?!github$)[^/]+$/, /^repositories\/[^/]+\/pulls\/\d+$/];
+const RECENT_ICONS: [RegExp, LucideIcon][] = [
+  [/^cards/, Layers],
+  [/^verify/, ListChecks],
+  [/^observe/, Waypoints],
+  [/^repositories\/[^/]+\/pulls/, GitPullRequest],
+  [/^repositories/, GitBranch],
+];
+
+/** Which product a path under the tenant belongs to; the first rule that matches wins. */
+function productOf(path: string, kind: string | null): ProductId {
+  if (path.startsWith('settings/gateway')) return 'gateway';
+  if (path.startsWith('settings')) return 'settings';
+  if (path.startsWith('cards')) return kind === 'Verifier' ? 'verify' : 'registry';
+  if (path.startsWith('verify')) return 'verify';
+  if (path.startsWith('repositories')) return 'review';
+  if (path.startsWith('observe') || path.startsWith('rum')) return 'observe';
+  if (path.startsWith('query')) return 'bifrost';
+  return 'home';
+}
+
 export default function TenantLayout() {
   const { tenant, me } = useLoaderData<typeof loader>();
   const location = useLocation();
   const navigate = useNavigate();
+  const matches = useMatches();
   const themeMode = useThemeMode();
-  const [collapsed, setCollapsed] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState('');
+  const [recents, setRecents] = useState<Recent[]>([]);
 
   const base = `/t/${encodeURIComponent(tenant.key)}`;
+  /** The path under the tenant, without a leading slash. */
+  const path = location.pathname.slice(base.length).replace(/^\//, '');
+  const search = new URLSearchParams(location.search);
+  const kind = search.get('kind');
 
   const toggleTheme = () => {
     const next = themeMode === 'dark' ? 'light' : 'dark';
@@ -93,34 +145,124 @@ export default function TenantLayout() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const isCurrent = (to?: string, exact?: boolean) =>
-    Boolean(to && (exact ? location.pathname === to : location.pathname.startsWith(to)));
+  /** The last five record pages visited in this tab, per tenant, newest first, labelled with the document title. No request. */
+  useEffect(() => {
+    const key = `wyrd-recent:${tenant.key}`;
+    let kept: Recent[] = [];
+    try {
+      kept = JSON.parse(sessionStorage.getItem(key) ?? '[]') as Recent[];
+    } catch {
+      kept = [];
+    }
+    if (RECORD_PAGES.some((page) => page.test(path))) {
+      const href = location.pathname + location.search;
+      const label = document.title.replace(/ · Wyrd$/, '').split(' · ')[0] || path;
+      kept = [{ href, label }, ...kept.filter((each) => each.href !== href)].slice(0, 5);
+      try {
+        sessionStorage.setItem(key, JSON.stringify(kept));
+      } catch {
+        // ignore storage failure
+      }
+    }
+    setRecents(kept);
+  }, [tenant.key, location.pathname, location.search]);
 
-  /**
-   * Experiments are the Cards inventory filtered to the Experiment kind, so
-   * that inventory and an Experiment's detail page (its workspace) are
-   * Experiments; every other Cards page stays Cards.
-   */
-  const inExperiments = isCurrent(`${base}/cards`) && new URLSearchParams(location.search).get('kind') === 'Experiment';
-  const experiments = `${base}/cards${writeInventory({ kind: 'Experiment' })}`;
+  const inventory = (k: 'Service' | 'Experiment' | 'Verifier') => `${base}/cards${writeInventory({ kind: k })}`;
+  const under = (prefix: string) => path === prefix || path.startsWith(`${prefix}/`);
+  const gatewayTab = under('settings/gateway') ? tabOf(search.get('tab')) : undefined;
+  const dest = (label: string, to: string, icon: LucideIcon, current: boolean): Destination => ({ label, to, icon, current });
+  const setting = (label: string, to: string, icon: LucideIcon) => dest(label, `${base}/settings/${to}`, icon, under(`settings/${to}`));
 
-  const navGroups: Array<Array<{ label: string; to?: string; icon: typeof Home; exact?: boolean; also?: string; current?: boolean }>> = [
-    [
-      { label: 'Home', to: base, icon: Home, exact: true },
-      { label: 'Cards', to: `${base}/cards`, icon: Layers, current: isCurrent(`${base}/cards`) && !inExperiments },
-      { label: 'Experiments', to: experiments, icon: FlaskConical, current: inExperiments },
-      { label: 'Repositories', to: `${base}/repositories`, icon: GitBranch },
-      { label: 'LLM Gateway', to: `${base}/settings/gateway`, icon: Cpu },
-    ],
-    [
-      { label: 'Observe', to: `${base}/observe`, icon: Activity, also: `${base}/rum` },
-      { label: 'Verify', to: `${base}/verify`, icon: ShieldCheck },
-      { label: 'Query', to: `${base}/query`, icon: Database },
-    ],
+  const products: Product[] = [
+    { id: 'home', label: 'Home', icon: Home, to: base, groups: [] },
+    {
+      id: 'registry',
+      label: 'Registry',
+      icon: Layers,
+      to: `${base}/cards`,
+      groups: [
+        {
+          items: [
+            dest('Services', inventory('Service'), Server, under('cards') && kind === 'Service'),
+            dest('Cards', `${base}/cards`, Layers, under('cards') && !['Service', 'Experiment', 'Verifier'].includes(kind ?? '')),
+            dest('Experiments', inventory('Experiment'), FlaskConical, under('cards') && kind === 'Experiment'),
+          ],
+        },
+      ],
+    },
+    {
+      id: 'verify',
+      label: 'Verify',
+      icon: ShieldCheck,
+      to: `${base}/verify`,
+      groups: [{ items: [dest('Executions', `${base}/verify`, ListChecks, under('verify')), dest('Verifiers', inventory('Verifier'), ShieldCheck, under('cards') && kind === 'Verifier')] }],
+    },
+    { id: 'review', label: 'Review', icon: GitPullRequest, to: `${base}/repositories`, groups: [{ items: [dest('Repositories', `${base}/repositories`, GitBranch, under('repositories'))] }] },
+    {
+      id: 'observe',
+      label: 'Observe',
+      icon: Activity,
+      to: `${base}/observe`,
+      groups: [
+        {
+          items: [
+            dest('Overview', `${base}/observe/overview`, Gauge, under('observe/overview')),
+            dest('Traces', `${base}/observe`, Waypoints, path === 'observe' || under('observe/traces')),
+            dest('Browser', `${base}/rum`, Globe, under('rum')),
+            dest('Dashboards', `${base}/observe/dashboards`, LayoutDashboard, under('observe/dashboards')),
+          ],
+        },
+      ],
+    },
+    {
+      id: 'gateway',
+      label: 'Gateway',
+      icon: Cpu,
+      to: `${base}/settings/gateway`,
+      groups: [
+        {
+          items: (
+            [
+              ['Overview', 'overview', Gauge],
+              ['Deployments', 'deployments', Rocket],
+              ['Controls', 'controls', SlidersHorizontal],
+              ['Pricing', 'pricing', Coins],
+            ] as const
+          ).map(([label, tab, icon]) => dest(label, `${base}/settings/gateway?tab=${tab}`, icon, gatewayTab === tab)),
+        },
+      ],
+    },
+    { id: 'bifrost', label: 'Bifrost', icon: Database, to: `${base}/query`, groups: [{ items: [dest('Query', `${base}/query`, Database, under('query'))] }] },
+    {
+      id: 'settings',
+      label: 'Settings',
+      icon: Settings,
+      to: `${base}/settings/people`,
+      groups: [
+        { heading: 'Account', items: [setting('Account', 'account', CircleUser)] },
+        {
+          heading: 'Workspace',
+          items: [
+            setting('People', 'people', Users),
+            setting('Roles', 'roles', ShieldCheck),
+            setting('Service accounts', 'service-accounts', Building2),
+            setting('Sign-in', 'sign-in', LogIn),
+            setting('Secrets', 'secrets', KeyRound),
+            setting('Integrations', 'integrations', Plug),
+            setting('Usage', 'usage', Gauge),
+            setting('Data expiration', 'expiration', Clock),
+          ],
+        },
+      ],
+    },
   ];
+  // Home lists the other six products.
+  products[0].groups = [{ items: products.slice(1, 7).map((p) => dest(p.label, p.to, p.icon, false)) }];
 
-  /** Settings is current on every section but the Gateway, which has its own destination. */
-  const inSettings = isCurrent(`${base}/settings`) && !isCurrent(`${base}/settings/gateway`);
+  const current = products.find((p) => p.id === productOf(path, kind)) ?? products[0];
+  const destination = current.groups.flatMap((g) => g.items).find((d) => d.current);
+  /** A page that draws its own location row and status line says so in its route handle. */
+  const ownFrame = matches.some((match) => (match.handle as { frame?: boolean } | undefined)?.frame);
 
   const initials = (/\s/.test(me.name.trim())
     ? me.name
@@ -133,6 +275,7 @@ export default function TenantLayout() {
     .slice(0, 2)
     .toUpperCase();
 
+  const experiments = inventory('Experiment');
   const commands = [
     { id: 'home', label: 'Go to Home', hint: base, run: () => navigate(base) },
     { id: 'cards', label: 'Go to Cards', hint: `${base}/cards`, run: () => navigate(`${base}/cards`) },
@@ -143,126 +286,165 @@ export default function TenantLayout() {
     { id: 'theme', label: `Switch to ${themeMode === 'dark' ? 'light' : 'dark'} mode`, hint: 'Appearance', run: toggleTheme },
   ].filter((c) => c.label.toLowerCase().includes(cmdQuery.toLowerCase()));
 
-  return (
-    <div
-      className="flex min-h-screen bg-[var(--bg)] text-[var(--text)]"
-      style={{ '--nav-w': collapsed ? '56px' : '212px' } as React.CSSProperties}
-    >
-      {/* Persistent Left Rail — faithful to Shell.svelte */}
-      <aside
-        aria-label="Primary"
+  const openPalette = () => {
+    setCmdQuery('');
+    setCmdOpen(true);
+  };
+
+  const rail = (p: Product) => {
+    const Icon = p.icon;
+    const active = p.id === current.id;
+    return (
+      <Link
+        key={p.id}
+        to={p.to}
+        title={p.label}
+        aria-current={active ? 'page' : undefined}
         className={cn(
-          'sticky top-0 flex h-screen shrink-0 flex-col gap-0.5 border-r border-[var(--border)] bg-[var(--nav-surface)] px-2.5 py-3.5 transition-[width]',
-          collapsed ? 'w-[56px]' : 'w-[212px]'
+          'relative grid h-[42px] w-[44px] place-items-center content-center gap-[3px] rounded-[2px] text-[10px] font-medium no-underline',
+          active
+            ? 'bg-[var(--surface-hover)] text-[var(--text)] before:absolute before:top-[11px] before:bottom-[11px] before:-left-[4px] before:w-[2px] before:bg-[var(--declare)] before:content-[""]'
+            : 'text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]'
         )}
       >
-        <div className="flex items-center justify-between px-1.5 pb-3">
-          <Link to={base} className="flex items-center gap-2 text-[15px] font-semibold text-[var(--text)] no-underline">
-            <WyrdLogo size={22} />
-            {!collapsed && <span className="font-wordmark font-normal">Wyrd</span>}
-          </Link>
-          <button
-            type="button"
-            aria-label={collapsed ? 'Expand navigation' : 'Collapse navigation'}
-            onClick={() => setCollapsed((c) => !c)}
-            className="inline-flex h-7 w-7 items-center justify-center border-0 bg-transparent text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
-          >
-            {collapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronLeft className="h-3.5 w-3.5" />}
-          </button>
-        </div>
+        <Icon className="h-4 w-4" aria-hidden="true" />
+        <span>{p.label}</span>
+      </Link>
+    );
+  };
 
-        <nav aria-label="Destinations" className="flex flex-col gap-0.5">
-          {navGroups.map((group, gIdx) => (
-            <div key={gIdx} className="flex flex-col gap-0.5">
-              {gIdx > 0 && <div className="mx-1 my-2 h-px bg-[var(--border-soft)]" aria-hidden="true" />}
-              {group.map((dest) => {
-                const Icon = dest.icon;
-                const active = dest.current ?? (isCurrent(dest.to, dest.exact) || isCurrent(dest.also));
-                if (dest.to) {
-                  return (
-                    <Link
-                      key={dest.label}
-                      to={dest.to}
-                      title={dest.label}
-                      aria-current={active ? 'page' : undefined}
-                      className={cn(
-                        'flex h-[34px] items-center gap-2.5 rounded-[2px] px-2.5 text-[14px] no-underline transition-colors',
-                        active
-                          ? 'bg-[var(--declare-soft)] font-semibold text-[var(--text)]'
-                          : 'text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]'
-                      )}
-                    >
-                      <Icon className="h-4 w-4 shrink-0" />
-                      {!collapsed && <span className="truncate">{dest.label}</span>}
-                    </Link>
-                  );
-                }
+  const row = 'flex h-7 items-center gap-2 rounded-[2px] mx-1.5 px-1.5 text-[13px] no-underline';
+
+  return (
+    <div className="flex h-screen overflow-hidden bg-[var(--bg)] text-[var(--text)]" style={{ '--nav-w': '264px' } as React.CSSProperties}>
+      {/* Product rail */}
+      <aside aria-label="Products" className="flex h-full w-[52px] flex-none flex-col items-center gap-0.5 border-r border-[var(--border-soft)] bg-[var(--bg)] pt-2.5 pb-2">
+        <Link to={base} aria-label="Wyrd home" className="mb-3 grid h-[22px] w-[22px] place-items-center no-underline">
+          <WyrdLogo size={22} />
+        </Link>
+        <nav aria-label="Products" className="flex flex-col items-center gap-0.5">
+          {products.slice(0, 7).map(rail)}
+        </nav>
+        <span className="flex-1" />
+        {rail(products[7])}
+        <Popover.Root>
+          <Popover.Trigger asChild>
+            <button
+              type="button"
+              aria-label={`Signed in as ${me.name}`}
+              className="mt-1.5 grid h-[24px] w-[24px] place-items-center rounded-full border-0 bg-[var(--surface-hover)] text-[10px] font-semibold text-[var(--text)] cursor-pointer"
+            >
+              {initials}
+            </button>
+          </Popover.Trigger>
+          <Popover.Portal>
+            <Popover.Content
+              side="right"
+              align="end"
+              sideOffset={8}
+              className="z-50 w-[220px] rounded-[2px] border border-[var(--border)] bg-[var(--surface)] p-1 text-[13px] focus:outline-none"
+            >
+              <div className="border-b border-[var(--border-soft)] px-2.5 pt-1.5 pb-2 leading-tight">
+                <b className="block truncate font-semibold text-[var(--text)]">{me.name}</b>
+                {me.detail && <span className="block truncate text-[11.5px] text-[var(--muted)]">{me.detail}</span>}
+              </div>
+              <Popover.Close asChild>
+                <Link to={`${base}/settings/account`} className="mt-1 flex h-7 items-center gap-2 rounded-[2px] px-2.5 text-[var(--text)] no-underline hover:bg-[var(--surface-hover)]">
+                  <CircleUser className="h-3.5 w-3.5 text-[var(--muted)]" aria-hidden="true" />
+                  Account
+                </Link>
+              </Popover.Close>
+              <button
+                type="button"
+                onClick={toggleTheme}
+                className="flex h-7 w-full items-center gap-2 rounded-[2px] border-0 bg-transparent px-2.5 text-left text-[13px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
+              >
+                {themeMode === 'dark' ? <Sun className="h-3.5 w-3.5 text-[var(--muted)]" aria-hidden="true" /> : <Moon className="h-3.5 w-3.5 text-[var(--muted)]" aria-hidden="true" />}
+                Switch to {themeMode === 'dark' ? 'light' : 'dark'} mode
+              </button>
+              <Form method="post" action={`${base}/settings/account`}>
+                <input type="hidden" name="intent" value="logout" />
+                <button
+                  type="submit"
+                  className="flex h-7 w-full items-center gap-2 rounded-[2px] border-0 bg-transparent px-2.5 text-left text-[13px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
+                >
+                  <LogOut className="h-3.5 w-3.5 text-[var(--muted)]" aria-hidden="true" />
+                  Sign out
+                </button>
+              </Form>
+            </Popover.Content>
+          </Popover.Portal>
+        </Popover.Root>
+      </aside>
+
+      {/* Product sidebar */}
+      <aside aria-label={current.label} className="flex h-full w-[212px] flex-none flex-col border-r border-[var(--border-soft)] bg-[var(--nav-surface)]">
+        <div className="flex h-10 flex-none items-center gap-2 border-b border-[var(--border-soft)] pr-2.5 pl-3 text-[13px] font-semibold">
+          <span className="truncate" title={tenant.key}>
+            {tenant.name}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={openPalette}
+          className="mx-2 mt-2 mb-1 flex h-7 items-center gap-2 rounded-[2px] border-0 bg-[var(--surface)] px-2 text-left text-[13px] text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+        >
+          <Search className="h-3.5 w-3.5" aria-hidden="true" />
+          <span className="flex-1">Jump to…</span>
+          <kbd className="rounded-[2px] border border-[var(--border)] px-1 font-mono text-[10.5px] text-[var(--muted)]">⌘K</kbd>
+        </button>
+        <nav aria-label={`${current.label} destinations`} className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-2">
+          <h4 className="m-0 mx-3 mt-3.5 mb-1 text-[11px] font-medium tracking-[0.02em] text-[var(--muted)]">{current.label}</h4>
+          {current.groups.map((group, at) => (
+            <div key={at} className="flex flex-col">
+              {group.heading && <h4 className="m-0 mx-3 mt-3 mb-1 text-[11px] font-medium tracking-[0.02em] text-[var(--muted)]">{group.heading}</h4>}
+              {group.items.map((d) => {
+                const Icon = d.icon;
                 return (
-                  <span
-                    key={dest.label}
-                    title={`${dest.label} (ported in later phase)`}
-                    className="flex h-[34px] items-center gap-2.5 rounded-[2px] px-2.5 text-[14px] text-[var(--muted)] opacity-50 cursor-not-allowed"
+                  <Link
+                    key={d.label}
+                    to={d.to}
+                    aria-current={d.current ? 'page' : undefined}
+                    className={cn(
+                      row,
+                      d.current
+                        ? 'relative bg-[var(--surface-hover)] font-medium text-[var(--text)] before:absolute before:top-[6px] before:bottom-[6px] before:-left-[6px] before:w-[2px] before:bg-[var(--declare)] before:content-[""]'
+                        : 'text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]'
+                    )}
                   >
-                    <Icon className="h-4 w-4 shrink-0" />
-                    {!collapsed && <span className="truncate">{dest.label}</span>}
-                  </span>
+                    <Icon className="h-3.5 w-3.5 flex-none" aria-hidden="true" />
+                    <span className="truncate">{d.label}</span>
+                  </Link>
                 );
               })}
             </div>
           ))}
+          {recents.length > 0 && (
+            <>
+              <h4 className="m-0 mx-3 mt-4 mb-1 text-[11px] font-medium tracking-[0.02em] text-[var(--muted)]">Recent</h4>
+              {recents.map((r) => {
+                const at = r.href.slice(base.length + 1);
+                const Icon = RECENT_ICONS.find(([test]) => test.test(at))?.[1] ?? Layers;
+                return (
+                  <Link key={r.href} to={r.href} title={r.label} className={cn(row, 'h-[26px] text-[12px] text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]')}>
+                    <Icon className="h-3.5 w-3.5 flex-none" aria-hidden="true" />
+                    <span className="truncate">{r.label}</span>
+                  </Link>
+                );
+              })}
+            </>
+          )}
         </nav>
-
-        <div className="mt-auto flex flex-col gap-0.5">
-          <Link
-            to={`${base}/settings`}
-            title="Settings"
-            aria-current={inSettings ? 'page' : undefined}
-            className={cn(
-              'flex h-[34px] items-center gap-2.5 rounded-[2px] px-2.5 text-[14px] no-underline transition-colors',
-              inSettings
-                ? 'bg-[var(--declare-soft)] font-semibold text-[var(--text)]'
-                : 'text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]'
-            )}
-          >
-            <Settings className="h-4 w-4 shrink-0" />
-            {!collapsed && <span>Settings</span>}
-          </Link>
-
-          <div
-            className={cn(
-              'mt-1.5 flex items-center gap-2.5 border-t border-[var(--border-soft)] pt-2',
-              collapsed ? 'flex-col px-0' : 'px-2.5'
-            )}
-          >
-            <span
-              aria-hidden="true"
-              className="grid h-[26px] w-[26px] shrink-0 place-items-center rounded-full bg-[var(--declare-soft)] text-[11px] font-semibold text-[var(--text)]"
-            >
-              {initials}
-            </span>
-            {!collapsed && (
-              <div className="min-w-0 leading-tight">
-                <b className="block truncate text-[13px] font-semibold text-[var(--text)]">{me.name}</b>
-                <span className="block truncate text-[11px] text-[var(--muted)]">{me.detail}</span>
-              </div>
-            )}
-            <button
-              type="button"
-              aria-label={`Switch to ${themeMode === 'dark' ? 'light' : 'dark'} mode`}
-              onClick={toggleTheme}
-              className={cn(
-                'grid h-7 w-7 shrink-0 place-items-center rounded-[2px] border border-transparent bg-transparent text-[var(--muted)] hover:border-[var(--border)] hover:text-[var(--text)] cursor-pointer',
-                !collapsed && 'ml-auto'
-              )}
-            >
-              {themeMode === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-            </button>
-          </div>
-        </div>
       </aside>
 
-      <main id="main" className="min-w-0 flex-1">
-        <Outlet />
+      <main id="main" className="h-full min-w-0 flex-1 bg-[var(--surface)]">
+        {ownFrame ? (
+          <Outlet />
+        ) : (
+          <ShellFrame crumbs={[{ label: current.label, to: current.to }, ...(destination && current.id !== 'home' ? [{ label: destination.label }] : [])]}>
+            <Outlet />
+          </ShellFrame>
+        )}
       </main>
 
       {/* Accessible ⌘K Command Palette via Radix Dialog */}

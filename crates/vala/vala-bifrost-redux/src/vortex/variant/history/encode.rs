@@ -1,14 +1,16 @@
 //! Encoding a trace batch's histories into regions under the caller grant.
 //!
 //! Rows are committed one at a time. A row stages its parts and messages into the open region,
-//! then takes its final reservation for the residual row. When a non-empty region cannot admit a
-//! row, at staging or at that final reservation, the row is rolled back, the region is sealed and
-//! the row is retried once in a fresh region. A row that does not fit an empty region keeps its
-//! canonical form, so encoding never fails for lack of optional bytes.
+//! then takes its optional final reservation for the residual row. When a non-empty region cannot
+//! admit a row's staging, the row is rolled back, the region is sealed and the row is retried once
+//! in a fresh region. A row whose staging does not fit an empty region, or whose final reservation
+//! is refused, is rolled back and keeps its canonical form while every committed row stays, so
+//! encoding never fails for lack of optional bytes.
 //!
-//! Sealing retains a region against the caller's finite output budget: its directory slot is
-//! admitted first, then its exact content, with every buffer shrunk to its length. A region the
-//! budget cannot retain is dropped and its rows keep their canonical form.
+//! Sealing retains a region against the caller's finite output budget: its exact content is
+//! admitted first, with every buffer shrunk to its length, then its directory slot. A region the
+//! budget cannot retain is dropped with every byte it was charged and its rows keep their
+//! canonical form.
 
 use std::ops::Range;
 
@@ -88,9 +90,11 @@ enum Attempt {
     Committed,
     /// The row has no supported history and keeps its canonical form.
     Canonical,
-    /// An optional admission, at staging or at the final reservation, was refused; the row is
-    /// rolled back.
-    Refused,
+    /// An optional admission while staging was refused; the row is rolled back.
+    Overflow,
+    /// The optional final reservation was refused; the row is rolled back and keeps its
+    /// canonical form without a retry.
+    FinalRefused,
 }
 
 /// The open region and its scratch.
@@ -143,7 +147,7 @@ impl Builder {
             }
             Err(Stop::Refused(_)) => {
                 self.arena.rollback(mark);
-                return Ok(Attempt::Refused);
+                return Ok(Attempt::Overflow);
             }
             Err(Stop::Failed(error)) => return Err(error),
         };
@@ -156,7 +160,7 @@ impl Builder {
             let staged = *parts - first_part;
             work.record(|observed| observed.push(Event::FinalRefusal { row, staged }));
             self.arena.rollback(mark);
-            return Ok(Attempt::Refused);
+            return Ok(Attempt::FinalRefused);
         }
         self.committed += 1;
         Ok(Attempt::Committed)
@@ -313,19 +317,16 @@ impl Builder {
     }
 }
 
-/// Seal `builder` into `regions`, admitting its directory slot before anything moves.
+/// Seal `builder` into `regions`, admitting its content and then its directory slot.
 ///
-/// Returns `false` when the output budget cannot retain the region, which is then dropped so its
-/// rows keep their canonical form.
+/// Returns `false` when the output budget cannot retain the region, which is then dropped with
+/// every byte it was charged so its rows keep their canonical form.
 fn retain(
     builder: Builder,
     work: &HistoryWork,
     regions: &mut TrackedVec<Sealed>,
     directory: &mut Charge,
 ) -> bool {
-    if regions.reserve(directory, 1).is_err() {
-        return false;
-    }
     builder
         .seal(work)
         .is_ok_and(|sealed| regions.push(directory, sealed).is_ok())
@@ -364,7 +365,7 @@ impl HistoryRegion {
             let committed = match attempt {
                 Attempt::Committed => true,
                 Attempt::Canonical => false,
-                Attempt::Refused if builder.committed > 0 => {
+                Attempt::Overflow if builder.committed > 0 => {
                     let number = builder.number;
                     work.record(|observed| {
                         observed.push(Event::Overflow {
@@ -383,12 +384,13 @@ impl HistoryRegion {
                         });
                     });
                     let retried = builder.attempt(work, row, meta, value, &fields, &mut parts)?;
-                    if retried == Attempt::Refused {
+                    if retried != Attempt::Committed {
                         builder = Builder::new(work, region);
                     }
                     retried == Attempt::Committed
                 }
-                Attempt::Refused => {
+                Attempt::FinalRefused if builder.committed > 0 => false,
+                Attempt::Overflow | Attempt::FinalRefused => {
                     builder = Builder::new(work, builder.number);
                     false
                 }

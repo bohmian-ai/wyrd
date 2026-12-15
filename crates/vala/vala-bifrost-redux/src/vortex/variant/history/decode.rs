@@ -2,7 +2,8 @@
 //!
 //! Decode is required work: it charges its exact output buffers, and the column lists it hands to
 //! Arrow, to the caller grant before writing them and fails with [`HistoryError::Resource`] when
-//! they do not fit. Coded rows are rebuilt from their residual bytes by writing each history's
+//! they do not fit. Every one of them stays charged until the batch is assembled, because all of
+//! them are live together; the charge is released when decode returns the batch to its caller. Coded rows are rebuilt from their residual bytes by writing each history's
 //! messages back into its cut, last message first, checking every stored link and range on the
 //! way. Cancellation is checked before every row and every message written.
 
@@ -53,16 +54,16 @@ impl Output {
         Ok(self.offsets.push(charge, offset)?)
     }
 
-    /// The finished column, handing the buffers to Arrow.
+    /// The finished column, handing the buffers to Arrow while they stay charged.
     ///
     /// Offsets start at zero and only grow, so they are valid by construction.
     ///
     /// # Errors
     ///
     /// Returns [`HistoryError::Corrupt`] when Arrow rejects the column.
-    fn finish(self, charge: &mut Charge) -> Result<ArrayRef, HistoryError> {
-        let offsets = OffsetBuffer::new(ScalarBuffer::from(self.offsets.into_output(charge)));
-        let bytes = Buffer::from_vec(self.bytes.into_output(charge));
+    fn finish(self) -> Result<ArrayRef, HistoryError> {
+        let offsets = OffsetBuffer::new(ScalarBuffer::from(self.offsets.into_output()));
+        let bytes = Buffer::from_vec(self.bytes.into_output());
         BinaryArray::try_new(offsets, bytes, None)
             .map(|array| Arc::new(array) as ArrayRef)
             .map_err(|_| HistoryError::Corrupt {
@@ -128,13 +129,11 @@ impl HistoryRegion {
         }
         let mut children = TrackedVec::new();
         children.reserve_total(&mut charge, 2)?;
-        let metadata = metadata.finish(&mut charge)?;
-        children.push(&mut charge, metadata)?;
-        let value = value.finish(&mut charge)?;
-        children.push(&mut charge, value)?;
+        children.push(&mut charge, metadata.finish()?)?;
+        children.push(&mut charge, value.finish()?)?;
         let attributes = StructArray::try_new(
             self.fields.clone(),
-            children.into_output(&mut charge),
+            children.into_output(),
             self.nulls.clone(),
         )
         .map_err(|_| HistoryError::Corrupt {
@@ -160,11 +159,11 @@ impl HistoryRegion {
                 .chain(std::iter::once(attributes))
                 .chain(after.iter().cloned()),
         )?;
-        RecordBatch::try_new(Arc::clone(&self.schema), columns.into_output(&mut charge)).map_err(
-            |_| HistoryError::Corrupt {
+        RecordBatch::try_new(Arc::clone(&self.schema), columns.into_output()).map_err(|_| {
+            HistoryError::Corrupt {
                 region: 0,
                 detail: "rebuilt batch",
-            },
-        )
+            }
+        })
     }
 }

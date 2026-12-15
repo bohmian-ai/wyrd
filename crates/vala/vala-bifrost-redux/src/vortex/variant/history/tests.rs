@@ -1,7 +1,10 @@
 //! Regression coverage for bounded output, finalization recovery, opaque parts, native identity,
-//! cancellation, damaged references and lent fallback text, through the real trace projection.
+//! cancellation, damaged references, decode capacity and lent fallback text, through the real
+//! trace projection.
 
-use arrow::array::AsArray;
+use std::mem::size_of;
+
+use arrow::array::{ArrayRef, AsArray};
 use arrow::record_batch::RecordBatch;
 use tokio_util::sync::CancellationToken;
 use wyrd_tonic::otlp::common::v1::{
@@ -114,6 +117,10 @@ fn exact(batch: &RecordBatch, region: &HistoryRegion, read: &mut HistoryWork) {
 }
 
 /// Every occurrence of `region`, sorted, or the first error.
+///
+/// # Errors
+///
+/// Returns the error of opening the read or of its first failed item.
 fn read_all(region: &HistoryRegion, read: &mut HistoryWork) -> Result<Vec<Owned>, HistoryError> {
     let mut all = region
         .occurrences(read)?
@@ -241,6 +248,29 @@ fn region_splits_retain_exact_bounded_output() {
     assert_eq!(short.held_bytes(), 0);
 }
 
+/// An output budget one byte short of AB's retained cost keeps the row canonical and retains
+/// nothing while the result lives, although part of the region was admitted.
+#[test]
+fn one_byte_short_output_budget_retains_nothing() {
+    let (grant, retained) = cost(&["AB"]);
+    let batch = histories(&["AB"]);
+    let mut work = HistoryWork::observed_with(grant, retained - 1, CancellationToken::new());
+    let region = HistoryRegion::encode(&batch, &mut work).expect("canonical");
+    bounded(&work, grant);
+    let probe = work.observations().expect("observed");
+    assert!(probe.refusals > 0 && probe.peak_retained_bytes > 0);
+    assert_eq!(region.endpoint(0), None);
+    assert_eq!(region.published_references_for_test(0), 0);
+    assert_eq!(work.retained_bytes(), 0);
+    assert_eq!(work.held_bytes(), 0);
+    let mut read = HistoryWork::observed(16 << 20);
+    exact(&batch, &region, &mut read);
+    assert_eq!(
+        read_all(&region, &mut read).expect("read"),
+        letters(&["AB"])
+    );
+}
+
 /// A zero output budget keeps every row canonical and holds nothing.
 #[test]
 fn zero_output_budget_keeps_rows_canonical() {
@@ -308,26 +338,27 @@ fn competing_reservation_bounds_encode() {
     }
 }
 
-/// A final reservation refused inside finalization after an earlier committed history seals the
-/// region and commits the history on its single retry in an empty region.
+/// A final reservation of CD refused at its real admission after AB committed keeps CD canonical
+/// without a retry, and AB stays committed in the same region.
 #[test]
-fn final_refusal_after_committed_history_retries_fresh_region() {
+fn final_refusal_after_committed_history_keeps_it_canonical() {
     let batch = histories(&["AB", "CD"]);
     let grant = 16 << 20;
     let mut work = HistoryWork::observed(grant);
     work.refuse_finalization_for_test(1);
-    let region = HistoryRegion::encode(&batch, &mut work).expect("retry");
+    let region = HistoryRegion::encode(&batch, &mut work).expect("canonical CD");
     bounded(&work, grant);
     let probe = work.observations().expect("observed");
     assert!(probe.refusals > 0);
     assert_eq!(probe.finalization_refusals_for_row(1), 1);
     assert!(probe.staged_parts_before_final_refusal(1) > 0);
-    assert!(probe.overflowed_in(1, 0));
-    assert_eq!(probe.retry_region(1), Some(1));
-    assert_eq!(probe.histories_before_retry(1), 0);
+    assert!(!probe.overflowed_in(1, 0));
+    assert_eq!(probe.retries_for_row(1), 0);
     let ab = region.endpoint(0).expect("AB");
-    let cd = region.endpoint(1).expect("CD");
-    assert_eq!((region.region_of(ab), region.region_of(cd)), (0, 1));
+    assert_eq!(region.region_of(ab), 0);
+    assert_eq!(region.endpoint(1), None);
+    assert_eq!(region.published_references_for_test(1), 0);
+    assert_eq!(work.held_bytes(), work.retained_bytes());
     let mut read = HistoryWork::observed(32 << 20);
     exact(&batch, &region, &mut read);
     assert_eq!(
@@ -500,6 +531,93 @@ fn pre_cancelled_zero_grant_encode_is_cancelled() {
     assert_eq!(work.held_bytes(), 0);
 }
 
+/// A committed tool response with two texts in one part stops at the second text once the caller
+/// cancels between them, and the read ends having released its scratch.
+#[test]
+fn committed_read_observes_cancellation_between_texts_of_one_part() {
+    let batch = project(vec![vec![attribute(
+        INPUT,
+        string(
+            r#"[{"role":"tool","parts":[{"type":"tool_call_response","id":"x","response":[{"type":"text","content":"a"},{"type":"text","content":"b"}]}]}]"#,
+        ),
+    )]]);
+    let region =
+        HistoryRegion::encode(&batch, &mut HistoryWork::observed(16 << 20)).expect("coded");
+    assert!(region.endpoint(0).is_some());
+    let cancel = CancellationToken::new();
+    let mut read = HistoryWork::observed_with(16 << 20, 0, cancel.clone());
+    let mut items = region.occurrences(&mut read).expect("read");
+    assert_eq!(items.next().expect("first").expect("text").text, "a");
+    cancel.cancel();
+    assert!(matches!(
+        items.next(),
+        Some(Err(HistoryError::Cancelled { parts: 1 }))
+    ));
+    assert!(items.next().is_none());
+    drop(items);
+    assert_eq!(read.held_bytes(), 0);
+}
+
+/// A canonical read stops before a row whose histories hold no parts once the caller cancels, and
+/// releases its scratch.
+#[test]
+fn canonical_read_observes_cancellation_between_partless_rows() {
+    let empty = r#"[{"role":"user","parts":[]}]"#;
+    let batch = project(vec![
+        vec![attribute(INPUT, string(empty))],
+        vec![attribute(INPUT, string(empty))],
+    ]);
+    let region = HistoryRegion::encode(&batch, &mut HistoryWork::observed(0)).expect("plain");
+    assert_eq!(region.endpoint(0), None);
+    assert_eq!(region.endpoint(1), None);
+    let mut read = HistoryWork::observed(16 << 20);
+    assert_eq!(read_all(&region, &mut read).expect("read"), Vec::new());
+    read.cancel_at_canonical_row_for_test(1);
+    assert!(matches!(
+        region.occurrences(&mut read),
+        Err(HistoryError::Cancelled { parts: 0 })
+    ));
+    assert_eq!(read.held_bytes(), 0);
+}
+
+/// Decode holds its rebuilt buffers and both column lists at once: a grant of exactly their sum
+/// decodes at that peak, and one byte less fails as a resource error holding nothing.
+#[test]
+fn decode_charges_simultaneous_output_capacity() {
+    let batch = histories(&["AB", "AB"]);
+    let region =
+        HistoryRegion::encode(&batch, &mut HistoryWork::observed(16 << 20)).expect("coded");
+    assert!(region.endpoint(0).is_some());
+    let attributes = batch
+        .column_by_name("attributes")
+        .expect("attributes")
+        .as_struct();
+    let rows = batch.num_rows();
+    let binary: usize = (0..2)
+        .map(|at| {
+            let child = attributes.column(at).as_binary::<i32>();
+            (0..rows).map(|row| child.value(row).len()).sum::<usize>()
+        })
+        .sum();
+    let offsets = 2 * (rows + 1) * size_of::<i32>();
+    let lists = (2 + batch.num_columns()) * size_of::<ArrayRef>();
+    let simultaneous = offsets + binary + lists;
+
+    let mut read = HistoryWork::observed(simultaneous);
+    exact(&batch, &region, &mut read);
+    let probe = read.observations().expect("observed");
+    assert_eq!(probe.peak_bytes, simultaneous);
+    assert_eq!(probe.unadmitted_growths, 0);
+    assert_eq!(read.held_bytes(), 0);
+
+    let mut short = HistoryWork::observed(simultaneous - 1);
+    assert!(matches!(
+        region.decode(&mut short),
+        Err(HistoryError::Resource { .. })
+    ));
+    assert_eq!(short.held_bytes(), 0);
+}
+
 /// Required decode and both occurrence passes stop on cancellation and release their scratch.
 #[test]
 fn required_reads_observe_cancellation() {
@@ -536,29 +654,35 @@ fn required_reads_observe_cancellation() {
     assert_eq!(read.held_bytes(), 0);
 }
 
-/// A damaged endpoint range fails decode and the occurrence read, releases everything, and the
-/// same reader then reads a valid region in full.
+/// A damaged endpoint range, or an endpoint naming no node, fails decode and the occurrence read,
+/// releases everything, and the same reader then reads a valid region in full.
 #[test]
-fn damaged_endpoint_range_is_corrupt() {
+fn damaged_endpoints_are_corrupt() {
     let batch = histories(&["AB"]);
     let mut writer = HistoryWork::observed(16 << 20);
     let valid = HistoryRegion::encode(&batch, &mut writer).expect("valid");
-    let mut damaged = HistoryRegion::encode(&batch, &mut writer).expect("damaged");
-    damaged.damage_endpoints_for_test(0);
-    let mut read = HistoryWork::observed(16 << 20);
-    assert!(matches!(
-        damaged.decode(&mut read),
-        Err(HistoryError::Corrupt { .. })
-    ));
-    assert_eq!(read.held_bytes(), 0);
-    assert!(matches!(
-        read_all(&damaged, &mut read),
-        Err(HistoryError::Corrupt { .. })
-    ));
-    assert_eq!(read.held_bytes(), 0);
-    exact(&batch, &valid, &mut read);
-    assert_eq!(read_all(&valid, &mut read).expect("read"), letters(&["AB"]));
-    assert_eq!(read.held_bytes(), 0);
+    let damages: [fn(&mut HistoryRegion, usize); 2] = [
+        HistoryRegion::damage_endpoints_for_test,
+        HistoryRegion::clear_endpoint_nodes_for_test,
+    ];
+    for damage in damages {
+        let mut damaged = HistoryRegion::encode(&batch, &mut writer).expect("damaged");
+        damage(&mut damaged, 0);
+        let mut read = HistoryWork::observed(16 << 20);
+        assert!(matches!(
+            damaged.decode(&mut read),
+            Err(HistoryError::Corrupt { .. })
+        ));
+        assert_eq!(read.held_bytes(), 0);
+        assert!(matches!(
+            read_all(&damaged, &mut read),
+            Err(HistoryError::Corrupt { .. })
+        ));
+        assert_eq!(read.held_bytes(), 0);
+        exact(&batch, &valid, &mut read);
+        assert_eq!(read_all(&valid, &mut read).expect("read"), letters(&["AB"]));
+        assert_eq!(read.held_bytes(), 0);
+    }
 }
 
 /// A damaged text range fails the occurrence read instead of hiding the part's text, while the

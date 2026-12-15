@@ -645,8 +645,9 @@ impl Arena {
 
     /// Commit `row`: its residual value and one endpoint per hole, holes in value order.
     ///
-    /// `refuse` is the test perturbation of this seam: it denies the final reservation itself,
-    /// exactly where a full grant would.
+    /// `refuse` is the test perturbation of this seam: it denies the first admission the final
+    /// reservation actually makes, exactly where a full grant would, and nothing when the final
+    /// reservation needs no growth.
     ///
     /// # Errors
     ///
@@ -659,12 +660,27 @@ impl Arena {
         holes: &[Option<Hole>; 2],
         refuse: bool,
     ) -> Result<(), Refused> {
+        self.charge.refuse_next(refuse);
+        let committed = self.commit_row(row, meta, value, holes);
+        self.charge.refuse_next(false);
+        committed
+    }
+
+    /// Reserve and write the residual value, endpoints and record of `row`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refused`] when any of them cannot be admitted.
+    fn commit_row(
+        &mut self,
+        row: usize,
+        meta: u32,
+        value: &[u8],
+        holes: &[Option<Hole>; 2],
+    ) -> Result<(), Refused> {
         let cut: usize = holes.iter().flatten().map(|hole| hole.range.len()).sum();
         let residual = value.len() - cut;
         let start = self.store.bytes.len();
-        if refuse {
-            return Err(self.charge.refuse(residual));
-        }
         self.store.bytes.reserve(&mut self.charge, residual)?;
         self.store
             .endpoints
@@ -1027,6 +1043,19 @@ impl Store {
     pub(super) fn invalidate_parent(&mut self, id: u32) {
         if let Some(node) = self.nodes.get_mut(id as usize) {
             node.parent = id;
+        }
+    }
+
+    /// Point every endpoint of the committed record of `row` at no node.
+    #[cfg(test)]
+    pub(super) fn clear_endpoint_nodes(&mut self, row: usize) {
+        let Some(record) = self.rows.iter().find(|record| record.index == row) else {
+            return;
+        };
+        if let Some(endpoints) = self.endpoints.get_mut(record.endpoints.range()) {
+            for endpoint in endpoints {
+                endpoint.node = NONE;
+            }
         }
     }
 

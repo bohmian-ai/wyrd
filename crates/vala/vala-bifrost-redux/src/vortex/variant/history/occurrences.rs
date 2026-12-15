@@ -4,7 +4,8 @@
 //! allocating; a damaged stored range fails the item with [`HistoryError::Corrupt`] instead of
 //! hiding occurrences. Canonical rows are parsed by the same message parser encoding uses, in one
 //! charged pass before the first item, so a value yields the same occurrences whether or not it
-//! was shared. Cancellation is checked at the start and once per part read, in either pass.
+//! was shared. Cancellation is checked at the start, before every canonical row, once per part
+//! read in either pass, and before every item the iterator yields.
 //!
 //! Text that needed unescaping is decoded into a charged buffer the work lends to the items. The
 //! items borrow it for as long as the work stays borrowed, so it outlives the iterator: it stays
@@ -13,7 +14,7 @@
 
 use super::json::Unescape;
 use super::plan::{FIELDS, Kind, Messages, Plan, Stop, TextRef, history_fields};
-use super::region::{Endpoint, NONE, Node, Part, Row, Span};
+use super::region::{Endpoint, Node, Part, Row, Span};
 use super::work::{Charge, HistoryWork, TrackedVec};
 use super::{HistoryError, HistoryRegion, Sealed};
 
@@ -73,7 +74,7 @@ struct Walk {
     row: usize,
     /// Index into the row's endpoints.
     endpoint: usize,
-    /// The node being read, or `None` before the endpoint's first node.
+    /// The node being read, or `None` before the endpoint's last node.
     node: Option<u32>,
     /// Slot within the node.
     slot: usize,
@@ -111,7 +112,8 @@ impl HistoryRegion {
     /// # Errors
     ///
     /// Returns [`HistoryError::Resource`] when the grant cannot cover reading the canonical rows,
-    /// and [`HistoryError::Cancelled`] when the caller cancels before or during that pass. Each
+    /// and [`HistoryError::Cancelled`] when the caller cancels before or during that pass, checked
+    /// before every canonical row whether or not it holds parts. Each
     /// item fails with [`HistoryError::Corrupt`] when stored links or ranges are inconsistent and
     /// with [`HistoryError::Cancelled`] once the caller cancels; the read ends after its first
     /// error.
@@ -136,6 +138,7 @@ impl HistoryRegion {
                 text_charge: &mut text_charge,
             };
             for row in (0..self.rows).filter(|row| self.coded(*row).is_none()) {
+                read.work.before_canonical_row(row, *read.parts)?;
                 let (meta, value) = (metadata.value(row), values.value(row));
                 for (field, found) in history_fields(meta, value).into_iter().enumerate() {
                     let Some((range, form)) = found else {
@@ -259,7 +262,13 @@ impl Read<'_> {
 }
 
 impl<'a> Occurrences<'a> {
-    /// The next occurrence of a committed history.
+    /// The next occurrence of a committed history, or `None` once every one was read.
+    ///
+    /// # Errors
+    ///
+    /// The item fails with [`HistoryError::Corrupt`] when a stored endpoint, link or range is
+    /// inconsistent, including an endpoint naming no node, and with [`HistoryError::Cancelled`]
+    /// once the caller cancels, checked once per part read.
     fn committed(&mut self) -> Option<Result<Occurrence<'a>, HistoryError>> {
         let history: &'a HistoryRegion = self.history;
         loop {
@@ -285,11 +294,6 @@ impl<'a> Occurrences<'a> {
                 continue;
             };
             let id = *self.walk.node.get_or_insert(endpoint.node);
-            if id == NONE {
-                self.walk.endpoint += 1;
-                self.walk.node = None;
-                continue;
-            }
             let node = match store.node(sealed.number, id) {
                 Ok(node) => node,
                 Err(error) => return Some(Err(error)),
@@ -331,7 +335,11 @@ impl<'a> Occurrences<'a> {
                 continue;
             }
             match store.parent(sealed.number, id) {
-                Ok(parent) => self.walk.node = Some(parent.unwrap_or(NONE)),
+                Ok(Some(parent)) => self.walk.node = Some(parent),
+                Ok(None) => {
+                    self.walk.endpoint += 1;
+                    self.walk.node = None;
+                }
                 Err(error) => return Some(Err(error)),
             }
             self.walk.slot = 0;
@@ -361,13 +369,14 @@ impl<'a> Occurrences<'a> {
             })
     }
 
-    /// The next occurrence of a canonical row, or cancellation once the caller cancels.
+    /// The next occurrence of a canonical row, or `None` once every one was read.
+    ///
+    /// # Errors
+    ///
+    /// The item fails with [`HistoryError::Input`] when a located text is missing or not UTF-8.
     fn canonical(&mut self) -> Option<Result<Occurrence<'a>, HistoryError>> {
         let hit = *self.hits.get(self.next_hit)?;
         self.next_hit += 1;
-        if let Err(error) = self.work.check_cancelled(self.parts) {
-            return Some(Err(error));
-        }
         Some(self.hit(hit))
     }
 
@@ -439,11 +448,17 @@ impl<'a> Iterator for Occurrences<'a> {
     type Item = Result<Occurrence<'a>, HistoryError>;
 
     /// The next occurrence; the read ends after the first error.
+    ///
+    /// Cancellation is checked before every item, so a read resumed after the caller cancelled
+    /// fails with [`HistoryError::Cancelled`] even inside a part with several texts.
     fn next(&mut self) -> Option<Self::Item> {
         if self.failed {
             return None;
         }
-        let item = self.committed().or_else(|| self.canonical());
+        let item = match self.work.check_cancelled(self.parts) {
+            Ok(()) => self.committed().or_else(|| self.canonical()),
+            Err(error) => Some(Err(error)),
+        };
         self.failed = matches!(item, Some(Err(_)));
         item
     }

@@ -56,6 +56,10 @@ impl Cursor<'_> {
     }
 
     /// Consume `byte` or stop as unsupported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when the next byte is not `byte`.
     fn expect(&mut self, byte: u8) -> Result<(), Stop> {
         if self.bump() == Some(byte) {
             Ok(())
@@ -65,6 +69,11 @@ impl Cursor<'_> {
     }
 
     /// Consume a string, returning its validated content range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when the string is unterminated, holds a raw control byte or an
+    /// invalid escape.
     fn string(&mut self) -> Result<TextRef, Stop> {
         self.expect(b'"')?;
         let start = self.at;
@@ -89,6 +98,10 @@ impl Cursor<'_> {
     }
 
     /// Validate one escape after its backslash, including surrogate pairing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when the escape is unknown, truncated or an unpaired surrogate.
     fn escape(&mut self) -> Result<(), Stop> {
         match self.bump().ok_or(UNSUPPORTED)? {
             b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => Ok(()),
@@ -113,6 +126,10 @@ impl Cursor<'_> {
     }
 
     /// Consume four hex digits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when fewer than four hex digits follow.
     fn hex4(&mut self) -> Result<u32, Stop> {
         let mut unit = 0;
         for _ in 0..4 {
@@ -125,6 +142,10 @@ impl Cursor<'_> {
     }
 
     /// Consume one or more decimal digits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when no decimal digit follows.
     fn digits(&mut self) -> Result<(), Stop> {
         if !matches!(self.peek(), Some(b'0'..=b'9')) {
             return Err(UNSUPPORTED);
@@ -136,6 +157,10 @@ impl Cursor<'_> {
     }
 
     /// Consume a number.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when the text is not a JSON number.
     fn number(&mut self) -> Result<(), Stop> {
         if self.peek() == Some(b'-') {
             self.at += 1;
@@ -160,6 +185,10 @@ impl Cursor<'_> {
     }
 
     /// Consume the literal `word`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when the text does not continue with `word`.
     fn literal(&mut self, word: &[u8]) -> Result<(), Stop> {
         let end = self.at.checked_add(word.len()).ok_or(UNSUPPORTED)?;
         if end <= self.end && &self.bytes[self.at..end] == word {
@@ -173,6 +202,10 @@ impl Cursor<'_> {
     /// Consume one scalar, or open one container onto `plan.stack`.
     ///
     /// Returns whether a container was opened and still needs its contents.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when the value is malformed, and [`Stop::Refused`] when the skip stack cannot be admitted.
     fn open_value(&mut self, plan: &mut Plan) -> Result<bool, Stop> {
         match self.peek().ok_or(UNSUPPORTED)? {
             open @ (b'{' | b'[') => {
@@ -200,6 +233,10 @@ impl Cursor<'_> {
     }
 
     /// Consume an object key and its colon, leaving the cursor at the member value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when the key is not a string or its colon is missing.
     fn member(&mut self) -> Result<TextRef, Stop> {
         let key = self.string()?;
         self.ws();
@@ -209,6 +246,10 @@ impl Cursor<'_> {
     }
 
     /// Consume one complete value of any shape, validating it without recursion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when the value is malformed, and [`Stop::Refused`] when the skip stack cannot be admitted.
     fn skip(&mut self, plan: &mut Plan) -> Result<(), Stop> {
         let base = plan.stack.len();
         let mut opened = self.open_value(plan)?;
@@ -241,6 +282,10 @@ impl Cursor<'_> {
     /// Visit each member of the object at the cursor, ending after its closing brace.
     ///
     /// `visit` must consume exactly the member's value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when the object is malformed, and whatever `visit` returns.
     fn object(
         &mut self,
         plan: &mut Plan,
@@ -267,6 +312,10 @@ impl Cursor<'_> {
     /// Visit each element of the array at the cursor, ending after its closing bracket.
     ///
     /// `visit` must consume exactly one element.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when the array is malformed, and whatever `visit` returns.
     fn array(
         &mut self,
         plan: &mut Plan,
@@ -290,6 +339,10 @@ impl Cursor<'_> {
     }
 
     /// A string member value, or `None` after skipping any other value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when the value is malformed, and [`Stop::Refused`] when the skip stack cannot be admitted.
     fn string_or_skip(&mut self, plan: &mut Plan) -> Result<Option<TextRef>, Stop> {
         if self.peek() == Some(b'"') {
             return self.string().map(Some);
@@ -373,6 +426,11 @@ impl Cursor<'_> {
     }
 
     /// Push the content of every `text` part in the response array at the cursor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when the array is malformed or an element repeats a key the model
+    /// reads, and [`Stop::Refused`] when scratch cannot be admitted.
     fn nested_texts(&mut self, plan: &mut Plan) -> Result<(), Stop> {
         self.array(plan, |cursor, plan| {
             if cursor.peek() != Some(b'{') {
@@ -402,6 +460,11 @@ impl Cursor<'_> {
     }
 
     /// Fill `plan` with the message object at the cursor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when the message is malformed, has no `parts` or repeats a key
+    /// the model reads, and [`Stop::Refused`] when scratch cannot be admitted.
     fn message(&mut self, plan: &mut Plan) -> Result<(), Stop> {
         let (mut role, mut parts) = (None, false);
         self.object(plan, |cursor, plan, key| {
@@ -459,6 +522,11 @@ impl<'s> JsonMessages<'s> {
     ///
     /// The first message's range starts at the text, so it carries the opening bracket; later
     /// ranges carry the separator before them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when the text is not a well-formed message array, and
+    /// [`Stop::Refused`] when scratch cannot be admitted.
     pub(super) fn next(&mut self, plan: &mut Plan) -> Result<bool, Stop> {
         if self.tail.is_some() {
             return Ok(false);

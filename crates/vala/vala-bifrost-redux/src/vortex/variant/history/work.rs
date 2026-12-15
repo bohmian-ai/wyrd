@@ -161,6 +161,7 @@ impl HistoryWork {
             reservation: MemoryConsumer::new(name).register(pool),
             covered: 0,
             denied: false,
+            refuse_next: false,
             grant: Arc::clone(&self.grant),
             output: Arc::clone(&self.output),
             probe: self.probe.clone(),
@@ -184,6 +185,22 @@ impl HistoryWork {
             return true;
         }
         false
+    }
+
+    /// Stop when cancellation has fired, before the canonical row `row` of an occurrence read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Cancelled`] naming `parts` once the caller's token has fired.
+    pub(super) fn before_canonical_row(
+        &self,
+        row: usize,
+        parts: usize,
+    ) -> Result<(), HistoryError> {
+        if self.hooks.cancel_at_canonical_row == Some(row) {
+            self.cancel.cancel();
+        }
+        self.check_cancelled(parts)
     }
 
     /// Account one processed part and stop when cancellation has fired.
@@ -246,7 +263,9 @@ impl HistoryWork {
         self.hooks.collide = true;
     }
 
-    /// Refuse the final reservation of `row` once, inside its real finalization after staging.
+    /// Refuse the first real admission of the final reservation of `row` once, after staging.
+    ///
+    /// A final reservation that needs no growth admits nothing and is not refused.
     #[cfg(test)]
     pub fn refuse_finalization_for_test(&mut self, row: usize) {
         self.hooks.refuse_final = Some(row);
@@ -256,6 +275,12 @@ impl HistoryWork {
     #[cfg(test)]
     pub fn cancel_after_first_part_for_test(&mut self) {
         self.hooks.cancel_after_first_part = true;
+    }
+
+    /// Fire the cancellation token just before the canonical row `row` of the next occurrence read.
+    #[cfg(test)]
+    pub fn cancel_at_canonical_row_for_test(&mut self, row: usize) {
+        self.hooks.cancel_at_canonical_row = Some(row);
     }
 
     /// Grow one buffer without any admission, through the same capacity observer.
@@ -310,6 +335,8 @@ struct Hooks {
     refuse_final: Option<usize>,
     /// Fire cancellation after the first processed part.
     cancel_after_first_part: bool,
+    /// Fire cancellation before this canonical row of an occurrence read.
+    cancel_at_canonical_row: Option<usize>,
 }
 
 /// Apply `update` to `probe` when present; a poisoned probe records nothing.
@@ -477,6 +504,9 @@ pub(super) struct Charge {
     covered: usize,
     /// Whether the last admission was refused.
     denied: bool,
+    /// Whether the next admission is refused whatever the pool holds: the test perturbation of
+    /// the final reservation.
+    refuse_next: bool,
     /// The working grant, sampled for the working peak after each admission.
     grant: Arc<GrantPool>,
     /// The output budget, sampled for the retained peak after each admission.
@@ -490,9 +520,10 @@ impl Charge {
     ///
     /// # Errors
     ///
-    /// Returns [`Refused`] when the pool cannot cover `bytes`; nothing is reserved.
+    /// Returns [`Refused`] when the pool cannot cover `bytes` or a refusal is armed; nothing is
+    /// reserved.
     pub(super) fn admit(&mut self, bytes: usize) -> Result<(), Refused> {
-        if self.reservation.try_grow(bytes).is_err() {
+        if std::mem::take(&mut self.refuse_next) || self.reservation.try_grow(bytes).is_err() {
             return Err(self.refuse(bytes));
         }
         self.denied = false;
@@ -505,8 +536,13 @@ impl Charge {
         Ok(())
     }
 
+    /// Arm or disarm the refusal of the next admission.
+    pub(super) const fn refuse_next(&mut self, armed: bool) {
+        self.refuse_next = armed;
+    }
+
     /// Refuse an admission of `bytes` at this seam.
-    pub(super) fn refuse(&mut self, bytes: usize) -> Refused {
+    fn refuse(&mut self, bytes: usize) -> Refused {
         self.denied = true;
         self.record(|observed| observed.refusals += 1);
         Refused { requested: bytes }
@@ -693,11 +729,11 @@ impl<T> TrackedVec<T> {
         self.items.len() * size_of::<T>()
     }
 
-    /// Hand the storage to a caller-owned output, returning its bytes to `charge`.
-    pub(super) fn into_output(self, charge: &mut Charge) -> Vec<T> {
-        let bytes = self.bytes();
-        charge.observe(bytes, 0);
-        charge.release(bytes);
+    /// Hand the storage to a caller-owned output.
+    ///
+    /// The output still holds the allocation, so its bytes stay charged and covered by the bound
+    /// charge until that charge drops.
+    pub(super) fn into_output(self) -> Vec<T> {
         self.items
     }
 

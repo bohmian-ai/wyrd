@@ -292,6 +292,14 @@ impl HistoryRegion {
         }
     }
 
+    /// Point every stored endpoint of `row` at no node.
+    #[cfg(test)]
+    pub fn clear_endpoint_nodes_for_test(&mut self, row: usize) {
+        for sealed in self.regions.iter_mut() {
+            sealed.store.clear_endpoint_nodes(row);
+        }
+    }
+
     /// Invert the stored text range of the first part of the input history of `row`.
     #[cfg(test)]
     pub fn damage_texts_for_test(&mut self, row: usize) {

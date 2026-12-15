@@ -669,15 +669,33 @@ impl Tokenizer {
         let mut segment = start;
         let mut feed = start;
         let mut floor = start;
+        // Separator discovery resumes at `scanned` and keeps the separator
+        // it finds, so a window narrowed or restarted by nested work never
+        // inspects a byte twice or past the room a window claimed.
+        let mut scanned = start;
+        let mut separator = None;
         loop {
             let scalar = text[feed..].chars().next().map_or(0, char::len_utf8);
             let room = work.input_room(scalar)?;
             let mut end = text.floor_char_boundary(feed.saturating_add(room).min(text.len()));
-            let separator = bytes[feed..end].iter().position(|&byte| is_separator(byte));
-            let last = separator.is_some() || end == text.len();
-            if let Some(offset) = separator {
-                end = feed + offset;
+            if separator.is_none() && scanned < end {
+                separator = bytes[scanned..end]
+                    .iter()
+                    .position(|&byte| is_separator(byte))
+                    .map(|offset| scanned + offset);
+                #[cfg(test)]
+                tests::SEPARATOR_BYTES.with(|inspected| {
+                    inspected.set(inspected.get() + separator.map_or(end, |at| at + 1) - scanned);
+                });
+                scanned = end;
             }
+            let last = match separator {
+                Some(at) if at <= end => {
+                    end = at;
+                    true
+                }
+                _ => end == text.len(),
+            };
             let limits = if last {
                 Some((end, end))
             } else {
@@ -837,6 +855,7 @@ impl Tokenizer {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::HashMap;
     use std::ops::Range;
     use std::time::{Duration, Instant};
@@ -857,6 +876,11 @@ mod tests {
 
     /// One analyzed word: key, original byte range and position.
     type Word = (String, Range<usize>, u32);
+
+    thread_local! {
+        /// Bytes separator discovery inspected on this thread.
+        pub(super) static SEPARATOR_BYTES: Cell<usize> = const { Cell::new(0) };
+    }
 
     /// Collects every analyzed word.
     struct Collect(Vec<Word>);
@@ -1274,6 +1298,48 @@ mod tests {
             assert_eq!(work.held_bytes(), 0);
         }
         assert_eq!(analyze(&text, limit), reference(&text));
+        interrupted_within_one_interval(&text);
+    }
+
+    /// Separator discovery resumes where it stopped when nested work
+    /// narrows the open window, so 25,000 ideographs, each its own word and
+    /// none followed by a separator, inspect at most one input bound before
+    /// the first check observes cancellation or the deadline.
+    #[test]
+    fn narrowed_window_never_rescans_for_a_separator() {
+        let limit = WorkUnit::InputBytes.limit();
+        let text = "中".repeat(25_000);
+        for deadline in [false, true] {
+            let cancel = CancellationToken::new();
+            let expiry = if deadline {
+                Instant::now()
+            } else {
+                cancel.cancel();
+                Instant::now() + Duration::from_secs(3600)
+            };
+            let mut work = TextWork::new(bounded_memory_pool(64 << 20), 64 << 20, cancel, expiry)
+                .with_observations();
+            let mut tokenizer = Tokenizer::new(&work);
+            let mut words = Collect(Vec::new());
+            SEPARATOR_BYTES.set(0);
+            match tokenizer.analyze(&text, &mut words, &mut work) {
+                Err(SearchError::Deadline { .. }) if deadline => {}
+                Err(SearchError::Cancelled { .. }) if !deadline => {}
+                other => panic!("expected the first check to interrupt, got {other:?}"),
+            }
+            let inspected = SEPARATOR_BYTES.get();
+            assert!(
+                inspected <= limit,
+                "{inspected} bytes inspected for a separator before the first check"
+            );
+            let probe = work.observations().expect("probe");
+            assert_eq!(probe.polls, 1);
+            assert!(probe.analyzed_bytes <= limit);
+            drop(tokenizer);
+            assert_eq!(work.held_bytes(), 0);
+        }
+        assert_eq!(analyze(&text, limit), reference(&text));
+        assert_eq!(analyze(&text, 7), reference(&text));
         interrupted_within_one_interval(&text);
     }
 }

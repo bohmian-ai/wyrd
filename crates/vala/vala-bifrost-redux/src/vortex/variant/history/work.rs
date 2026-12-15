@@ -2,10 +2,11 @@
 //!
 //! Every byte history coding allocates is charged to a DataFusion [`MemoryReservation`] before
 //! the allocation happens. The optional working set of a region under construction, its scratch,
-//! and every read or decode buffer spend the caller's finite grant. A sealed region is encoded
-//! output: sealing moves its exact bytes to a separate output pool owned by the same work, so a
-//! fresh region can reuse the whole grant while the sealed bytes stay attributed until the region
-//! drops.
+//! and every read or decode buffer spend the caller's finite working grant. A sealed region is
+//! encoded output: sealing admits its exact content against the caller's separate finite output
+//! budget and shrinks every buffer to its length, so a fresh region can reuse the whole working
+//! grant, staging abandoned by a rolled-back history is freed rather than retained, and the
+//! retained bytes stay attributed until the region drops.
 //!
 //! [`TrackedVec`] is the only growable buffer in this module tree. It charges before it grows and
 //! reports every observed capacity change to its [`Charge`], which compares the buffer's actual
@@ -18,7 +19,6 @@ use std::sync::{Arc, Mutex};
 
 use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation, TrackConsumersPool,
-    UnboundedMemoryPool,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -30,43 +30,57 @@ const REGION_CONSUMER: &str = "history region ";
 /// The caller grant: a greedy pool at the grant size that also tracks each consumer.
 type GrantPool = TrackConsumersPool<GreedyMemoryPool>;
 
-/// One caller's history work: its byte grant, output attribution, cancellation and probe.
+/// Output budget of [`HistoryWork::observed`], large enough for every test batch.
+#[cfg(test)]
+pub(super) const OBSERVED_OUTPUT_BYTES: usize = 64 << 20;
+
+/// One caller's history work: its byte grants, cancellation and probe.
 ///
-/// A work is scoped to one tenant and file by its caller. Encode spends the grant optionally and
-/// falls back to canonical values on refusal; occurrence reads and decode spend it as required
-/// work and fail with [`HistoryError::Resource`] on refusal. Every charge is released when its
-/// owner drops, so [`Self::held_bytes`] returns to zero once every region and iterator is gone.
+/// A work is scoped to one tenant and file by its caller. Encode spends the working grant
+/// optionally and falls back to canonical values on refusal; occurrence reads and decode spend it
+/// as required work and fail with [`HistoryError::Resource`] on refusal. Encoded output — sealed
+/// regions and their directory — is retained against the separate finite output budget; a region
+/// the budget cannot retain is discarded and its rows keep their canonical form. Every charge is
+/// released when its owner drops, so [`Self::held_bytes`] returns to zero once every region and
+/// lent fallback text is gone.
 #[derive(Debug)]
 pub struct HistoryWork {
     /// The caller's grant, the hard ceiling for every optional and required working byte.
     grant: Arc<GrantPool>,
-    /// Exact bytes of sealed regions, which have left the working set.
-    output: Arc<dyn MemoryPool>,
+    /// The caller's output budget, the hard ceiling for every retained encoded byte.
+    output: Arc<GreedyMemoryPool>,
     /// Shared observation record when the work is observed.
     probe: Option<Arc<Mutex<Observations>>>,
-    /// Caller cancellation, polled after every processed part.
+    /// Caller cancellation, polled once per processed part and at the start of every row.
     cancel: CancellationToken,
     /// Test perturbations at the production seams.
     hooks: Hooks,
-    /// Decoded fallback text a finished occurrence read still lends out.
+    /// Decoded fallback text the last occurrence read lent to its items.
     ///
-    /// Items borrow it for the read's lifetime, so it is released at the next exclusive use of
-    /// this work rather than when the iterator drops, and stays counted in [`Self::held_bytes`].
+    /// Items borrow it for the read's lifetime, so it outlives the iterator: it stays charged and
+    /// counted in [`Self::held_bytes`] until the next [`HistoryRegion::encode`],
+    /// [`HistoryRegion::decode`] or [`HistoryRegion::occurrences`] call on this work, or until
+    /// the work drops.
+    ///
+    /// [`HistoryRegion::encode`]: super::HistoryRegion::encode
+    /// [`HistoryRegion::decode`]: super::HistoryRegion::decode
+    /// [`HistoryRegion::occurrences`]: super::HistoryRegion::occurrences
     escapes: Option<(Charge, TrackedVec<u8>)>,
 }
 
 impl HistoryWork {
-    /// A work whose optional and required working bytes never exceed `grant_bytes`.
+    /// A work whose working bytes never exceed `grant_bytes` and whose retained encoded output
+    /// never exceeds `output_bytes`.
     ///
-    /// `cancel` stops encoding after the part being processed when it fires.
+    /// `cancel` stops any call on this work at its next part or row once it fires.
     #[must_use]
-    pub fn new(grant_bytes: usize, cancel: CancellationToken) -> Self {
+    pub fn new(grant_bytes: usize, output_bytes: usize, cancel: CancellationToken) -> Self {
         Self {
             grant: Arc::new(TrackConsumersPool::new(
                 GreedyMemoryPool::new(grant_bytes),
                 NonZeroUsize::MIN,
             )),
-            output: Arc::new(UnboundedMemoryPool::default()),
+            output: Arc::new(GreedyMemoryPool::new(output_bytes)),
             probe: None,
             cancel,
             hooks: Hooks::default(),
@@ -77,15 +91,31 @@ impl HistoryWork {
     /// A work under `grant_bytes` that records [`Observations`] at its real seams.
     #[cfg(test)]
     pub fn observed(grant_bytes: usize) -> Self {
-        let mut work = Self::new(grant_bytes, CancellationToken::new());
+        Self::observed_with(grant_bytes, OBSERVED_OUTPUT_BYTES, CancellationToken::new())
+    }
+
+    /// An observed work with an explicit output budget and cancellation token.
+    #[cfg(test)]
+    pub fn observed_with(
+        grant_bytes: usize,
+        output_bytes: usize,
+        cancel: CancellationToken,
+    ) -> Self {
+        let mut work = Self::new(grant_bytes, output_bytes, cancel);
         work.probe = Some(Arc::new(Mutex::new(Observations::default())));
         work
     }
 
-    /// Bytes currently charged by this work: live working charges plus sealed regions.
+    /// Bytes currently charged by this work: live working charges plus retained output.
     #[must_use]
     pub fn held_bytes(&self) -> usize {
         self.grant.reserved() + self.output.reserved()
+    }
+
+    /// Bytes of encoded output currently retained against the output budget.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        self.output.reserved()
     }
 
     /// A snapshot of the observations, or `None` when the work is not observed.
@@ -98,12 +128,13 @@ impl HistoryWork {
 
     /// Clear every observation sample while keeping every live charge.
     ///
-    /// The peak restarts at the bytes the grant currently holds.
+    /// The working and retained peaks restart at the bytes each budget currently holds.
     pub fn reset_observations(&mut self) {
-        let held = self.grant.reserved();
+        let (held, retained) = (self.grant.reserved(), self.output.reserved());
         self.record(|observed| {
             *observed = Observations {
                 peak_bytes: held,
+                peak_retained_bytes: retained,
                 ..Observations::default()
             };
         });
@@ -119,25 +150,21 @@ impl HistoryWork {
         self.charge(&format!("{REGION_CONSUMER}{region}"))
     }
 
-    /// A charge for encoded output that has left the working set.
+    /// A charge against the output budget for encoded output that has left the working set.
     pub(super) fn output_charge(&self, name: &str) -> Charge {
-        self.charge_in(&self.output, name)
+        self.charge_in(&(Arc::clone(&self.output) as Arc<dyn MemoryPool>), name)
     }
 
-    /// Register a charge named `name` in `pool`, sampling the grant for the peak.
+    /// Register a charge named `name` in `pool`, sampling both budgets for their peaks.
     fn charge_in(&self, pool: &Arc<dyn MemoryPool>, name: &str) -> Charge {
         Charge {
             reservation: MemoryConsumer::new(name).register(pool),
             covered: 0,
             denied: false,
             grant: Arc::clone(&self.grant),
+            output: Arc::clone(&self.output),
             probe: self.probe.clone(),
         }
-    }
-
-    /// The pool sealed regions move their bytes into.
-    pub(super) fn output_pool(&self) -> &Arc<dyn MemoryPool> {
-        &self.output
     }
 
     /// Apply `update` to the observations when the work is observed.
@@ -161,7 +188,8 @@ impl HistoryWork {
 
     /// Account one processed part and stop when cancellation has fired.
     ///
-    /// `parts` counts the parts this encode has processed, this one included.
+    /// `parts` counts the parts this encode has processed, this one included, whether or not the
+    /// part was admitted.
     ///
     /// # Errors
     ///
@@ -189,6 +217,8 @@ impl HistoryWork {
     }
 
     /// Release decoded fallback text lent by a previous occurrence read.
+    ///
+    /// Every exclusive use of the work calls this first, which is what bounds the text's life.
     pub(super) fn release_escapes(&mut self) {
         self.escapes = None;
     }
@@ -199,7 +229,8 @@ impl HistoryWork {
         (self.charge("history fallback text"), TrackedVec::new())
     }
 
-    /// Keep `escapes` charged here while occurrence items borrow it.
+    /// Keep `escapes` charged here while occurrence items borrow it, until the next exclusive use
+    /// of the work or its drop.
     pub(super) fn lend_escapes(&mut self, escapes: (Charge, TrackedVec<u8>)) {
         self.escapes = Some(escapes);
     }
@@ -215,7 +246,7 @@ impl HistoryWork {
         self.hooks.collide = true;
     }
 
-    /// Refuse the final reservation of `row` once, after its parts are staged.
+    /// Refuse the final reservation of `row` once, inside its real finalization after staging.
     #[cfg(test)]
     pub fn refuse_finalization_for_test(&mut self, row: usize) {
         self.hooks.refuse_final = Some(row);
@@ -249,6 +280,12 @@ impl HistoryWork {
             .try_grow(bytes)
             .map_err(|_| HistoryError::Resource { requested: bytes })?;
         Ok(reservation)
+    }
+
+    /// The working grant pool, so a test can observe it after the work drops.
+    #[cfg(test)]
+    pub fn grant_for_test(&self) -> Arc<dyn MemoryPool> {
+        Arc::clone(&self.grant) as Arc<dyn MemoryPool>
     }
 
     /// Optional bytes the grant currently attributes to `region`.
@@ -287,11 +324,13 @@ fn record(probe: Option<&Arc<Mutex<Observations>>>, update: impl FnOnce(&mut Obs
 pub struct Observations {
     /// Exact byte comparisons made after a hash match while interning.
     pub byte_comparisons: usize,
-    /// Highest grant occupancy sampled after an admission.
+    /// Highest working grant occupancy sampled after an admission.
     pub peak_bytes: usize,
+    /// Highest retained output occupancy sampled after an admission.
+    pub peak_retained_bytes: usize,
     /// Successful admissions against any charge.
     pub admissions: usize,
-    /// Refused admissions, including an injected final refusal.
+    /// Refused admissions, including an injected final refusal and output refusals.
     pub refusals: usize,
     /// Observed buffer capacity increases.
     pub growths: usize,
@@ -328,7 +367,7 @@ pub(super) enum Event {
         /// Histories already committed in that region when the retry began.
         committed: usize,
     },
-    /// The final reservation of `row` was refused after `staged` parts were staged.
+    /// The final reservation of `row` was refused inside finalization after `staged` parts.
     FinalRefusal {
         /// Input row.
         row: usize,
@@ -438,8 +477,10 @@ pub(super) struct Charge {
     covered: usize,
     /// Whether the last admission was refused.
     denied: bool,
-    /// The caller grant, sampled for the peak after each admission.
+    /// The working grant, sampled for the working peak after each admission.
     grant: Arc<GrantPool>,
+    /// The output budget, sampled for the retained peak after each admission.
+    output: Arc<GreedyMemoryPool>,
     /// Observation record of the owning work.
     probe: Option<Arc<Mutex<Observations>>>,
 }
@@ -455,10 +496,11 @@ impl Charge {
             return Err(self.refuse(bytes));
         }
         self.denied = false;
-        let held = self.grant.reserved();
+        let (held, retained) = (self.grant.reserved(), self.output.reserved());
         self.record(|observed| {
             observed.admissions += 1;
             observed.peak_bytes = observed.peak_bytes.max(held);
+            observed.peak_retained_bytes = observed.peak_retained_bytes.max(retained);
         });
         Ok(())
     }
@@ -494,14 +536,6 @@ impl Charge {
     /// Apply `update` to the owning work's observations.
     pub(super) fn record(&self, update: impl FnOnce(&mut Observations)) {
         record(self.probe.as_ref(), update);
-    }
-
-    /// Move this charge's exact bytes into `output` without a moment uncharged.
-    pub(super) fn into_output(self, output: &Arc<dyn MemoryPool>, name: &str) -> MemoryReservation {
-        let moved = MemoryConsumer::new(name).register(output);
-        moved.grow(self.reservation.size());
-        self.reservation.free();
-        moved
     }
 }
 
@@ -642,12 +676,45 @@ impl<T> TrackedVec<T> {
         charge.release(bytes);
     }
 
+    /// Shrink to exactly the elements held, moving the buffer from `from` to `to`.
+    ///
+    /// `to` must already have admitted the exact bytes, so the shrunk copy is covered while the
+    /// old buffer is still charged to `from`; the old bytes return to `from` once it is gone.
+    pub(super) fn compact(&mut self, from: &mut Charge, to: &mut Charge) {
+        let before = self.bytes();
+        self.items.shrink_to_fit();
+        to.observe(0, self.bytes());
+        from.observe(before, 0);
+        from.release(before);
+    }
+
+    /// Bytes of exactly the elements held.
+    pub(super) fn exact_bytes(&self) -> usize {
+        self.items.len() * size_of::<T>()
+    }
+
     /// Hand the storage to a caller-owned output, returning its bytes to `charge`.
     pub(super) fn into_output(self, charge: &mut Charge) -> Vec<T> {
         let bytes = self.bytes();
         charge.observe(bytes, 0);
         charge.release(bytes);
         self.items
+    }
+
+    /// Append every item of `items`, which yields at most `bound` elements.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refused`] when room for `bound` elements cannot be admitted.
+    pub(super) fn extend_bounded(
+        &mut self,
+        charge: &mut Charge,
+        bound: usize,
+        items: impl Iterator<Item = T>,
+    ) -> Result<(), Refused> {
+        self.reserve(charge, bound)?;
+        self.within(charge, |vec| vec.extend(items.take(bound)));
+        Ok(())
     }
 
     /// Grow by `additional` elements with no admission, reporting the change to `charge`.
@@ -689,22 +756,6 @@ impl<T: Copy> TrackedVec<T> {
         self.reserve(charge, count)?;
         let len = self.items.len() + count;
         self.within(charge, |vec| vec.resize(len, value));
-        Ok(())
-    }
-
-    /// Append every item of `items`, which yields at most `bound` elements.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Refused`] when room for `bound` elements cannot be admitted.
-    pub(super) fn extend_bounded(
-        &mut self,
-        charge: &mut Charge,
-        bound: usize,
-        items: impl Iterator<Item = T>,
-    ) -> Result<(), Refused> {
-        self.reserve(charge, bound)?;
-        self.within(charge, |vec| vec.extend(items.take(bound)));
         Ok(())
     }
 }

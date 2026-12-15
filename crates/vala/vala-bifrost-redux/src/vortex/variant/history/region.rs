@@ -4,12 +4,16 @@
 //! its representation and exact bytes. A prefix node is one message keyed by its parent node, its
 //! representation, its literal bytes with the parts cut out, and the ids and positions of those
 //! parts, so two histories share a node only when everything before it is byte-identical. A
-//! committed row keeps its metadata id and its value with each history's message bytes cut out;
-//! each cut is an endpoint naming the last node of that history.
+//! native part or message also names its keys through the row's metadata dictionary, so its
+//! identity includes the dictionary names its own field ids resolve to, and nothing else of the
+//! dictionary: an unrelated attribute key never prevents sharing. A committed row keeps its
+//! metadata id and its value with each history's message bytes cut out; each cut is an endpoint
+//! naming the last node of that history.
 //!
 //! Every id is region-local. The [`Arena`] builds a region under one optional charge with
 //! checkpoints, so a history that does not fit is rolled back without disturbing older ids; a
-//! [`Store`] is the immutable content of a sealed region and checks every link it follows.
+//! [`Store`] is the immutable content of a sealed region and checks every link and range it
+//! follows, failing with [`HistoryError::Corrupt`] rather than reading past a damaged one.
 
 use std::hash::{DefaultHasher, Hasher};
 use std::ops::Range;
@@ -18,13 +22,94 @@ use super::HistoryError;
 use super::index::Index;
 use super::json::Unescape;
 use super::plan::{Kind, PartPlan, Plan, TextRef};
+use super::variant::Metadata;
 use super::work::{Charge, Refused, TrackedVec};
 
 /// Marks a missing parent: the node is a history's first message.
 pub(super) const NONE: u32 = u32::MAX;
 
-/// Representation of JSON parts and nodes; a native one is its metadata id.
-pub(super) const JSON: u32 = u32::MAX;
+/// Stored representation of JSON parts and nodes; a native one is its first row's metadata id.
+const JSON: u32 = u32::MAX;
+
+/// How the bytes of one part or message are read.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Repr<'r> {
+    /// JSON text, which references no dictionary.
+    Json,
+    /// A native value read under the row's dictionary.
+    Native {
+        /// The row's interned metadata id.
+        meta: u32,
+        /// The row's dictionary.
+        dictionary: Metadata<'r>,
+        /// Every field id the value references, in layout order.
+        refs: &'r [u32],
+    },
+}
+
+impl<'r> Repr<'r> {
+    /// JSON when `dictionary` is `None`, else a native value of the row interned as `meta`
+    /// referencing `refs`.
+    pub(super) const fn new(meta: u32, dictionary: Option<Metadata<'r>>, refs: &'r [u32]) -> Self {
+        match dictionary {
+            None => Self::Json,
+            Some(dictionary) => Self::Native {
+                meta,
+                dictionary,
+                refs,
+            },
+        }
+    }
+
+    /// The id stored with a new entry: [`JSON`] or the row's metadata id.
+    const fn stored(&self) -> u32 {
+        match self {
+            Self::Json => JSON,
+            Self::Native { meta, .. } => *meta,
+        }
+    }
+
+    /// Feed the representation and the names its field ids resolve to.
+    fn digest(&self, digest: &mut Digest) {
+        match self {
+            Self::Json => digest.number(0),
+            Self::Native {
+                dictionary, refs, ..
+            } => {
+                digest.number(1);
+                for id in *refs {
+                    let name = dictionary.name(*id as usize).unwrap_or_default();
+                    digest.number(name.len());
+                    digest.bytes(name);
+                }
+            }
+        }
+    }
+
+    /// Whether an entry stored under `stored` with the same bytes reads the same under `self`.
+    ///
+    /// Equal bytes reference the same field ids, so a native entry matches exactly when each of
+    /// those ids names the same key in both dictionaries.
+    fn matches(&self, store: &Store, stored: u32) -> bool {
+        match self {
+            Self::Json => stored == JSON,
+            Self::Native {
+                meta,
+                dictionary,
+                refs,
+            } => {
+                stored != JSON
+                    && (stored == *meta
+                        || store.dictionary(stored).is_some_and(|other| {
+                            refs.iter().all(|id| {
+                                let id = *id as usize;
+                                other.name(id).is_some() && other.name(id) == dictionary.name(id)
+                            })
+                        }))
+            }
+        }
+    }
+}
 
 /// A byte range in a region's byte arena.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,6 +124,21 @@ impl Span {
     /// The range this span covers.
     pub(super) const fn range(self) -> Range<usize> {
         self.start..self.end
+    }
+
+    /// The elements of `items` this span covers; an empty span in bounds is valid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] naming `detail` when the span is inverted or ends past
+    /// `items`.
+    pub(super) fn of<'i, T>(
+        self,
+        items: &'i [T],
+        region: usize,
+        detail: &'static str,
+    ) -> Result<&'i [T], HistoryError> {
+        items.get(self.range()).ok_or(corrupt(region, detail))
     }
 
     /// Covered bytes.
@@ -270,7 +370,10 @@ impl Arena {
         }
     }
 
-    /// Forget everything added after `mark`, newest first; capacity stays charged.
+    /// Forget everything added after `mark`, newest first.
+    ///
+    /// Capacity stays charged to the open region and is reused by later histories; sealing frees
+    /// whatever is left unused, so abandoned staging is never retained as output.
     pub(super) fn rollback(&mut self, mark: Mark) {
         let store = &mut self.store;
         let ids = |from: usize, to: usize| (from..to).rev().filter_map(|id| u32::try_from(id).ok());
@@ -294,6 +397,10 @@ impl Arena {
     }
 
     /// Append `bytes` to the arena.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refused`] when the growth cannot be admitted.
     fn store_bytes(&mut self, bytes: &[u8]) -> Result<Span, Refused> {
         let start = self.store.bytes.len();
         self.store
@@ -306,6 +413,10 @@ impl Arena {
     }
 
     /// Append the text `text` of `source`, unescaped, to the arena.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refused`] when the growth cannot be admitted.
     fn store_text(&mut self, source: &[u8], text: TextRef) -> Result<Span, Refused> {
         let raw = &source[text.range()];
         if !text.escaped {
@@ -351,14 +462,14 @@ impl Arena {
         Ok(id)
     }
 
-    /// The id of the part `part` of `source` under `repr`, interning it when new.
+    /// The id of the part `part` of `source` read as `repr`, interning it when new.
     ///
     /// # Errors
     ///
     /// Returns [`Refused`] when the new entry cannot be admitted.
     pub(super) fn intern_part(
         &mut self,
-        repr: u32,
+        repr: Repr<'_>,
         source: &[u8],
         part: PartPlan,
         texts: &[TextRef],
@@ -366,15 +477,15 @@ impl Arena {
     ) -> Result<u32, Refused> {
         let bytes = &source[part.start..part.end];
         let mut digest = Digest::new(collide);
-        digest.number(repr as usize);
+        repr.digest(&mut digest);
         digest.bytes(bytes);
         let hash = digest.finish();
         let (store, charge) = (&self.store, &self.charge);
         let found = self.parts.find(hash, |id| {
             let stored = store.parts[id as usize];
-            stored.hash == hash && stored.repr == repr && {
+            stored.hash == hash && {
                 charge.record(|observed| observed.byte_comparisons += 1);
-                &store.bytes[stored.bytes.range()] == bytes
+                &store.bytes[stored.bytes.range()] == bytes && repr.matches(store, stored.repr)
             }
         });
         if let Some(id) = found {
@@ -397,7 +508,7 @@ impl Arena {
         }
         let stored = Part {
             bytes: span,
-            repr,
+            repr: repr.stored(),
             kind: part.kind,
             texts: Span {
                 start: first_text,
@@ -410,9 +521,11 @@ impl Arena {
         Ok(id)
     }
 
-    /// The id of the message `plan` describes after `parent`, interning it when new.
+    /// The id of the message `plan` describes after `parent`, read as `repr`, interning it
+    /// when new.
     ///
-    /// `plan.ids` holds the interned ids of the message's parts.
+    /// `plan.ids` holds the interned ids of the message's parts; a native `repr` references the
+    /// field ids of the message outside its parts.
     ///
     /// # Errors
     ///
@@ -420,7 +533,7 @@ impl Arena {
     pub(super) fn intern_node(
         &mut self,
         parent: u32,
-        repr: u32,
+        repr: Repr<'_>,
         source: &[u8],
         plan: &Plan,
         collide: bool,
@@ -428,7 +541,7 @@ impl Arena {
         let parts = &plan.parts[..];
         let mut digest = Digest::new(collide);
         digest.number(parent as usize);
-        digest.number(repr as usize);
+        repr.digest(&mut digest);
         let mut lits_len = 0;
         for segment in literals(source, &plan.chunk, parts) {
             digest.bytes(segment);
@@ -445,7 +558,6 @@ impl Arena {
             let node = store.nodes[id as usize];
             if node.hash != hash
                 || node.parent != parent
-                || node.repr != repr
                 || node.lits.len() != lits_len
                 || node.slots.len() != parts.len()
             {
@@ -463,6 +575,7 @@ impl Arena {
                 .iter()
                 .copied()
                 .eq(slots.clone())
+                && repr.matches(store, node.repr)
         });
         if let Some(id) = found {
             return Ok(id);
@@ -495,7 +608,7 @@ impl Arena {
             .transpose()?;
         let node = Node {
             parent,
-            repr,
+            repr: repr.stored(),
             depth: depth + 1,
             prefix_len: prefix + plan.chunk.len(),
             lits,
@@ -512,6 +625,10 @@ impl Arena {
     }
 
     /// Make room in `lookup` for one more entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refused`] when the larger lookup cannot be admitted.
     fn ensure(&mut self, lookup: Lookup) -> Result<(), Refused> {
         let store = &self.store;
         let (index, existing) = match lookup {
@@ -528,6 +645,9 @@ impl Arena {
 
     /// Commit `row`: its residual value and one endpoint per hole, holes in value order.
     ///
+    /// `refuse` is the test perturbation of this seam: it denies the final reservation itself,
+    /// exactly where a full grant would.
+    ///
     /// # Errors
     ///
     /// Returns [`Refused`] when the row cannot be admitted; the caller rolls it back.
@@ -537,12 +657,15 @@ impl Arena {
         meta: u32,
         value: &[u8],
         holes: &[Option<Hole>; 2],
+        refuse: bool,
     ) -> Result<(), Refused> {
         let cut: usize = holes.iter().flatten().map(|hole| hole.range.len()).sum();
+        let residual = value.len() - cut;
         let start = self.store.bytes.len();
-        self.store
-            .bytes
-            .reserve(&mut self.charge, value.len() - cut)?;
+        if refuse {
+            return Err(self.charge.refuse(residual));
+        }
+        self.store.bytes.reserve(&mut self.charge, residual)?;
         self.store
             .endpoints
             .reserve(&mut self.charge, holes.len())?;
@@ -578,7 +701,7 @@ impl Arena {
         self.store.rows.push(&mut self.charge, record)
     }
 
-    /// Free the lookups, leaving the charge covering exactly the content.
+    /// Free the lookups, leaving the charge covering only the content buffers.
     pub(super) fn into_store(self) -> (Charge, Store) {
         let Self {
             mut charge,
@@ -655,11 +778,13 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`HistoryError::Corrupt`] when the link does not point to a shorter, older prefix.
+    /// Returns [`HistoryError::Corrupt`] when the link does not point to a shorter, older prefix
+    /// or the node's own ranges are damaged.
     pub(super) fn parent(&self, region: usize, id: u32) -> Result<Option<u32>, HistoryError> {
         let node = self.node(region, id)?;
+        let chunk = self.chunk_len(region, node)?;
         if node.parent == NONE {
-            return if node.depth == 1 && node.prefix_len == self.chunk_len(node) {
+            return if node.depth == 1 && node.prefix_len == chunk {
                 Ok(None)
             } else {
                 Err(corrupt(region, "first message has a prefix"))
@@ -668,28 +793,33 @@ impl Store {
         let parent = self.node(region, node.parent)?;
         let consistent = node.parent < id
             && parent.depth + 1 == node.depth
-            && parent.prefix_len.checked_add(self.chunk_len(node)) == Some(node.prefix_len);
+            && parent.prefix_len.checked_add(chunk) == Some(node.prefix_len);
         consistent
             .then_some(Some(node.parent))
             .ok_or(corrupt(region, "parent link"))
     }
 
     /// Bytes of the message `node` itself.
-    fn chunk_len(&self, node: &Node) -> usize {
-        let parts: usize = self
-            .slots
-            .get(node.slots.range())
-            .unwrap_or_default()
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when its slots or parts are damaged.
+    fn chunk_len(&self, region: usize, node: &Node) -> Result<usize, HistoryError> {
+        self.slots_of(region, node)?
             .iter()
-            .filter_map(|slot| self.parts.get(slot.part as usize))
-            .map(|part| part.bytes.len())
-            .sum();
-        node.lits.len() + parts
+            .try_fold(node.lits.len(), |total, slot| {
+                let part = self.part(slot.part).ok_or(corrupt(region, "part"))?;
+                Ok(total + part.bytes.len())
+            })
     }
 
     /// The slots of `node`.
-    pub(super) fn slots_of(&self, node: &Node) -> &[Slot] {
-        self.slots.get(node.slots.range()).unwrap_or_default()
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when the node's slot range is damaged.
+    pub(super) fn slots_of(&self, region: usize, node: &Node) -> Result<&[Slot], HistoryError> {
+        node.slots.of(&self.slots, region, "slots")
     }
 
     /// Part `id`.
@@ -698,8 +828,18 @@ impl Store {
     }
 
     /// The eligible text spans of `part`.
-    pub(super) fn texts_of(&self, part: &Part) -> &[Span] {
-        self.texts.get(part.texts.range()).unwrap_or_default()
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when the part's text range is damaged.
+    pub(super) fn texts_of(&self, region: usize, part: &Part) -> Result<&[Span], HistoryError> {
+        part.texts.of(&self.texts, region, "text range")
+    }
+
+    /// The dictionary interned as metadata `id`, when it parses.
+    fn dictionary(&self, id: u32) -> Option<Metadata<'_>> {
+        let meta = self.metas.get(id as usize)?;
+        Metadata::new(self.bytes.get(meta.bytes.range())?)
     }
 
     /// The stored text at `span`.
@@ -708,10 +848,8 @@ impl Store {
     ///
     /// Returns [`HistoryError::Corrupt`] when the span is out of range or not UTF-8.
     pub(super) fn text(&self, region: usize, span: Span) -> Result<&str, HistoryError> {
-        self.bytes
-            .get(span.range())
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .ok_or(corrupt(region, "text"))
+        std::str::from_utf8(span.of(&self.bytes, region, "text")?)
+            .map_err(|_| corrupt(region, "text"))
     }
 
     /// Committed rows in input order.
@@ -728,31 +866,39 @@ impl Store {
     }
 
     /// The endpoints of `row`.
-    pub(super) fn endpoints_of(&self, row: &Row) -> &[Endpoint] {
-        self.endpoints
-            .get(row.endpoints.range())
-            .unwrap_or_default()
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when the row's endpoint range is damaged.
+    pub(super) fn endpoints_of(
+        &self,
+        region: usize,
+        row: &Row,
+    ) -> Result<&[Endpoint], HistoryError> {
+        row.endpoints.of(&self.endpoints, region, "endpoints")
     }
 
     /// The metadata bytes of `row`.
     ///
     /// # Errors
     ///
-    /// Returns [`HistoryError::Corrupt`] when the dictionary is missing.
+    /// Returns [`HistoryError::Corrupt`] when the dictionary is missing or its range damaged.
     pub(super) fn metadata(&self, region: usize, row: &Row) -> Result<&[u8], HistoryError> {
-        self.metas
+        let meta = self
+            .metas
             .get(row.meta as usize)
-            .and_then(|meta| self.bytes.get(meta.bytes.range()))
-            .ok_or(corrupt(region, "metadata"))
+            .ok_or(corrupt(region, "metadata"))?;
+        meta.bytes.of(&self.bytes, region, "metadata")
     }
 
     /// The reconstructed length of the value of `row`.
     ///
     /// # Errors
     ///
-    /// Returns [`HistoryError::Corrupt`] when an endpoint names no node.
+    /// Returns [`HistoryError::Corrupt`] when the endpoint range is damaged or an endpoint names
+    /// no node.
     pub(super) fn value_len(&self, region: usize, row: &Row) -> Result<usize, HistoryError> {
-        self.endpoints_of(row)
+        self.endpoints_of(region, row)?
             .iter()
             .try_fold(row.residual.len(), |total, endpoint| {
                 Ok(total + self.node(region, endpoint.node)?.prefix_len)
@@ -761,23 +907,24 @@ impl Store {
 
     /// Append the reconstructed value of `row` to `out`, which has room for it.
     ///
+    /// `tick` is called with the part count of every message before it is written and stops the
+    /// write when it fails.
+    ///
     /// # Errors
     ///
-    /// Returns [`HistoryError::Corrupt`] when any stored link or length is inconsistent, and
-    /// [`HistoryError::Resource`] when `out` lacks the room.
+    /// Returns [`HistoryError::Corrupt`] when any stored link, range or length is inconsistent,
+    /// [`HistoryError::Resource`] when `out` lacks the room, and whatever `tick` returns.
     pub(super) fn write_value(
         &self,
         region: usize,
         row: &Row,
         out: &mut TrackedVec<u8>,
         charge: &mut Charge,
+        tick: &mut impl FnMut(usize) -> Result<(), HistoryError>,
     ) -> Result<(), HistoryError> {
-        let residual = self
-            .bytes
-            .get(row.residual.range())
-            .ok_or(corrupt(region, "residual"))?;
+        let residual = row.residual.of(&self.bytes, region, "residual")?;
         let mut from = 0;
-        for endpoint in self.endpoints_of(row) {
+        for endpoint in self.endpoints_of(region, row)? {
             let before = residual
                 .get(from..endpoint.at)
                 .ok_or(corrupt(region, "endpoint"))?;
@@ -785,10 +932,10 @@ impl Store {
             let len = self.node(region, endpoint.node)?.prefix_len;
             let start = out.len();
             out.extend_filled(charge, len, 0)?;
-            self.fill(region, endpoint.node, &mut out[start..])?;
+            self.fill(region, endpoint.node, &mut out[start..], tick)?;
             from = endpoint.at;
         }
-        out.extend_from_slice(charge, residual.get(from..).unwrap_or_default())?;
+        out.extend_from_slice(charge, &residual[from..])?;
         Ok(())
     }
 
@@ -796,8 +943,15 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`HistoryError::Corrupt`] when a link or length disagrees with `hole`.
-    fn fill(&self, region: usize, node: u32, hole: &mut [u8]) -> Result<(), HistoryError> {
+    /// Returns [`HistoryError::Corrupt`] when a link, range or length disagrees with `hole`, and
+    /// whatever `tick` returns.
+    fn fill(
+        &self,
+        region: usize,
+        node: u32,
+        hole: &mut [u8],
+        tick: &mut impl FnMut(usize) -> Result<(), HistoryError>,
+    ) -> Result<(), HistoryError> {
         let mut current = Some(node);
         let mut end = hole.len();
         while let Some(id) = current {
@@ -806,14 +960,13 @@ impl Store {
                 return Err(corrupt(region, "prefix length"));
             }
             let parent = self.parent(region, id)?;
-            let start = end - self.chunk_len(node);
+            let slots = self.slots_of(region, node)?;
+            tick(slots.len())?;
+            let start = end - self.chunk_len(region, node)?;
             let out = &mut hole[start..end];
-            let lits = self
-                .bytes
-                .get(node.lits.range())
-                .ok_or(corrupt(region, "literals"))?;
+            let lits = node.lits.of(&self.bytes, region, "literals")?;
             let (mut written, mut used) = (0, 0);
-            for slot in self.slots_of(node) {
+            for slot in slots {
                 let part = self.part(slot.part).ok_or(corrupt(region, "part"))?;
                 let bytes = self
                     .bytes
@@ -826,7 +979,7 @@ impl Store {
                 written += bytes.len();
                 used = slot.at;
             }
-            let rest = lits.get(used..).unwrap_or_default();
+            let rest = lits.get(used..).ok_or(corrupt(region, "slot"))?;
             out[written..].copy_from_slice(rest);
             end = start;
             current = parent;
@@ -838,11 +991,65 @@ impl Store {
         }
     }
 
+    /// Exact bytes of every content buffer.
+    fn exact_bytes(&self) -> usize {
+        self.bytes.exact_bytes()
+            + self.parts.exact_bytes()
+            + self.texts.exact_bytes()
+            + self.nodes.exact_bytes()
+            + self.slots.exact_bytes()
+            + self.metas.exact_bytes()
+            + self.rows.exact_bytes()
+            + self.endpoints.exact_bytes()
+    }
+
+    /// Move the content from the working charge `from` to the output charge `to`, shrinking
+    /// every buffer to its length so capacity left by rolled-back histories is freed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refused`] when `to` cannot admit the exact content; nothing has moved.
+    pub(super) fn compact(&mut self, from: &mut Charge, to: &mut Charge) -> Result<(), Refused> {
+        to.admit(self.exact_bytes())?;
+        self.bytes.compact(from, to);
+        self.parts.compact(from, to);
+        self.texts.compact(from, to);
+        self.nodes.compact(from, to);
+        self.slots.compact(from, to);
+        self.metas.compact(from, to);
+        self.rows.compact(from, to);
+        self.endpoints.compact(from, to);
+        Ok(())
+    }
+
     /// Point the parent of node `id` at itself.
     #[cfg(test)]
     pub(super) fn invalidate_parent(&mut self, id: u32) {
         if let Some(node) = self.nodes.get_mut(id as usize) {
             node.parent = id;
+        }
+    }
+
+    /// Point the endpoint range of the committed record of `row` past the stored endpoints.
+    #[cfg(test)]
+    pub(super) fn damage_endpoints(&mut self, row: usize) {
+        let past = self.endpoints.len() + 1;
+        if let Some(record) = self.rows.iter_mut().find(|record| record.index == row) {
+            record.endpoints = Span {
+                start: record.endpoints.start,
+                end: past,
+            };
+        }
+    }
+
+    /// Invert the text range of part `id`.
+    #[cfg(test)]
+    pub(super) fn damage_texts(&mut self, id: u32) {
+        if let Some(part) = self.parts.get_mut(id as usize) {
+            part.texts = Span {
+                start: part.texts.end + 1,
+                end: part.texts.end,
+            };
         }
     }
 }

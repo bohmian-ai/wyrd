@@ -124,7 +124,7 @@ fn check_labels(region: &HistoryRegion, labels: &[&str], read: &mut HistoryWork)
                 "text",
                 message,
                 0,
-                &label[message..message + 1],
+                &label[message..=message],
             ));
         }
     }

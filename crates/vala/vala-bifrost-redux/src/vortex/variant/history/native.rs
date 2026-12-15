@@ -1,11 +1,21 @@
 //! Reads of a history recorded as a native Variant list of message objects.
 //!
 //! Every range points into the recorded list value. Field names resolve through the row's
-//! metadata dictionary, so the same bytes under another dictionary are a different history; the
-//! caller keys native parts and messages by that dictionary.
+//! metadata dictionary, so the same bytes mean the same history under another dictionary only
+//! when every field id they reference names the same key there; [`NativeMessages::refs`] lists
+//! those ids so the caller can key native parts and messages by exactly those names.
 
 use super::plan::{Kind, Plan, Stop, TextRef};
 use super::variant::{Container, Metadata, string};
+
+/// One open container of a field-id walk: where it starts and its next child.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Frame {
+    /// First byte of the container in the source.
+    start: usize,
+    /// Next field or element to visit.
+    next: usize,
+}
 
 /// The messages of one native history, read one at a time.
 #[derive(Clone, Copy, Debug)]
@@ -33,6 +43,11 @@ impl<'s> NativeMessages<'s> {
     }
 
     /// Fill `plan` with the next message; `false` after the last one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when the message is not a well-formed object with `parts`,
+    /// and [`Stop::Refused`] when scratch cannot be admitted.
     pub(super) fn next(&mut self, plan: &mut Plan) -> Result<bool, Stop> {
         if self.next == self.list.count {
             return Ok(false);
@@ -78,7 +93,12 @@ impl<'s> NativeMessages<'s> {
         Some((start + range.start, start + range.end))
     }
 
-    /// Fill one part at `start..end`: its type and eligible texts.
+    /// Fill one part at `start..end`: its type and eligible texts; any non-object is opaque.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when a nested response list is malformed, and
+    /// [`Stop::Refused`] when scratch cannot be admitted.
     fn part(&self, plan: &mut Plan, start: usize, end: usize) -> Result<(), Stop> {
         let first_text = plan.texts.len();
         let Some(object) = Container::object(&self.source[start..end]) else {
@@ -110,6 +130,11 @@ impl<'s> NativeMessages<'s> {
     }
 
     /// Push the content of every `text` part in the response `list` starting at `at`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when an element is malformed, and [`Stop::Refused`] when
+    /// scratch cannot be admitted.
     fn nested_texts(&self, plan: &mut Plan, list: &Container<'_>, at: usize) -> Result<(), Stop> {
         for index in 0..list.count {
             let element = list.element(index).ok_or(Stop::Unsupported)?;
@@ -129,6 +154,72 @@ impl<'s> NativeMessages<'s> {
             }
         }
         Ok(())
+    }
+
+    /// Fill `plan.refs` with every field id that part `part` of the current message references,
+    /// or, when `None`, that the message references outside its parts, at any depth.
+    ///
+    /// The walk keeps its open containers in `plan.frames`, so depth costs charged scratch rather
+    /// than stack.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when a container is malformed or an id names no dictionary
+    /// key, and [`Stop::Refused`] when scratch cannot be admitted.
+    pub(super) fn refs(&self, plan: &mut Plan, part: Option<usize>) -> Result<(), Stop> {
+        let Plan {
+            charge,
+            chunk,
+            parts,
+            refs,
+            frames,
+            ..
+        } = plan;
+        let root = match part {
+            Some(index) => parts.get(index).map_or(0..0, |part| part.start..part.end),
+            None => chunk.clone(),
+        };
+        refs.clear();
+        frames.clear();
+        let source = &self.source[..root.end];
+        let mut opened = Container::new(&source[root.start..]).map(|_| Frame {
+            start: root.start,
+            next: 0,
+        });
+        loop {
+            if let Some(frame) = opened.take() {
+                frames.push(charge, frame).map_err(Stop::Refused)?;
+            }
+            let Some(frame) = frames.last_mut() else {
+                return Ok(());
+            };
+            let container = Container::new(&source[frame.start..]).ok_or(Stop::Unsupported)?;
+            if frame.next == container.count {
+                let depth = frames.len() - 1;
+                frames.truncate(depth);
+                continue;
+            }
+            let (id, child) = container.child(frame.next).ok_or(Stop::Unsupported)?;
+            frame.next += 1;
+            let start = frame.start;
+            if let Some(id) = id {
+                self.metadata.name(id).ok_or(Stop::Unsupported)?;
+                let id = u32::try_from(id).map_err(|_| Stop::Unsupported)?;
+                refs.push(charge, id).map_err(Stop::Refused)?;
+            }
+            let at = start + child.start;
+            let skipped =
+                part.is_none() && parts.binary_search_by_key(&at, |part| part.start).is_ok();
+            if !skipped {
+                opened = Container::new(&source[at..start + child.end])
+                    .map(|_| Frame { start: at, next: 0 });
+            }
+        }
+    }
+
+    /// The row's dictionary.
+    pub(super) const fn dictionary(&self) -> Metadata<'s> {
+        self.metadata
     }
 
     /// The recorded list value the ranges index.

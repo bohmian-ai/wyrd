@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use super::HistoryError;
 use super::json::JsonMessages;
-use super::native::NativeMessages;
+use super::native::{Frame, NativeMessages};
 use super::variant::{Container, Metadata, is_list, value_len};
 use super::work::{Charge, Refused, TrackedVec};
 
@@ -93,6 +93,10 @@ pub(super) struct Plan {
     pub(super) stack: TrackedVec<u8>,
     /// Region part ids of the current message's parts.
     pub(super) ids: TrackedVec<u32>,
+    /// Field ids the native part or message being interned references.
+    pub(super) refs: TrackedVec<u32>,
+    /// Open containers while walking a native value for its field ids.
+    pub(super) frames: TrackedVec<Frame>,
 }
 
 impl Plan {
@@ -106,6 +110,8 @@ impl Plan {
             texts: TrackedVec::new(),
             stack: TrackedVec::new(),
             ids: TrackedVec::new(),
+            refs: TrackedVec::new(),
+            frames: TrackedVec::new(),
         }
     }
 
@@ -117,9 +123,15 @@ impl Plan {
         self.texts.clear();
         self.stack.clear();
         self.ids.clear();
+        self.refs.clear();
+        self.frames.clear();
     }
 
     /// Record `text` as the next eligible text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Refused`] when the scratch growth cannot be admitted.
     pub(super) fn push_text(&mut self, text: TextRef) -> Result<(), Stop> {
         self.texts
             .push(&mut self.charge, text)
@@ -127,6 +139,10 @@ impl Plan {
     }
 
     /// Record one part whose texts were pushed since `first_text`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Refused`] when the scratch growth cannot be admitted.
     pub(super) fn push_part(
         &mut self,
         start: usize,
@@ -222,11 +238,38 @@ impl<'s> Messages<'s> {
 
     /// Fill `plan` with the next message; `false` once every message was read and the value
     /// ended well-formed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when the history is malformed and [`Stop::Refused`] when
+    /// scratch cannot be admitted.
     pub(super) fn next(&mut self, plan: &mut Plan) -> Result<bool, Stop> {
         plan.clear();
         match self {
             Self::Json(messages) => messages.next(plan),
             Self::Native(messages) => messages.next(plan),
+        }
+    }
+
+    /// The dictionary part `part` of the current message, or the message outside its parts when
+    /// `None`, is read under, having filled `plan.refs` with the field ids it references; `None`
+    /// for JSON, which references no dictionary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when a native value is malformed or names an id its
+    /// dictionary lacks, and [`Stop::Refused`] when the walk's scratch cannot be admitted.
+    pub(super) fn refs(
+        &self,
+        plan: &mut Plan,
+        part: Option<usize>,
+    ) -> Result<Option<Metadata<'s>>, Stop> {
+        match self {
+            Self::Json(_) => Ok(None),
+            Self::Native(messages) => {
+                messages.refs(plan, part)?;
+                Ok(Some(messages.dictionary()))
+            }
         }
     }
 

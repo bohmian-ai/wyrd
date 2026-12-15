@@ -317,10 +317,21 @@ impl Cursor<'_> {
 
     /// Fill one part: its range, type and eligible texts.
     ///
-    /// Members may come in any order, so texts are kept only once the type is known.
+    /// Members may come in any order, so texts are kept only once the type is known. A part that
+    /// is not an object is opaque: it keeps its position and bytes and yields no text, as in a
+    /// native list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when the part is malformed or repeats a key the model reads,
+    /// and [`Stop::Refused`] when scratch cannot be admitted.
     fn part(&mut self, plan: &mut Plan) -> Result<(), Stop> {
         let start = self.at;
         let first_text = plan.texts.len();
+        if self.peek() != Some(b'{') {
+            self.skip(plan)?;
+            return plan.push_part(start, self.at, Kind::Other, first_text);
+        }
         let (mut kind, mut content, mut response, mut nested) = (None, None, None, false);
         self.object(plan, |cursor, plan, key| {
             if cursor.spells(key, TYPE) {
@@ -626,5 +637,25 @@ mod tests {
             }
             assert!(failed, "{}", String::from_utf8_lossy(bad));
         }
+    }
+
+    /// A non-object part is opaque: it keeps its ordinal and exact bytes, and its siblings are read.
+    #[test]
+    fn opaque_part_keeps_position() {
+        let work = HistoryWork::observed(1 << 20);
+        let mut plan = Plan::new(work.charge("json test"));
+        let text = br#"[{"parts":[null,{"type":"text","content":"A"},[1,{"k":"v"}]]}]"#;
+        let mut messages = JsonMessages::open(text, 0..text.len()).expect("open");
+        plan.clear();
+        assert!(messages.next(&mut plan).expect("message"));
+        let kinds: Vec<_> = plan.parts.iter().map(|part| part.kind).collect();
+        assert_eq!(kinds, [Kind::Other, Kind::Text, Kind::Other]);
+        assert_eq!(&text[plan.parts[0].start..plan.parts[0].end], b"null");
+        assert_eq!(
+            &text[plan.parts[2].start..plan.parts[2].end],
+            br#"[1,{"k":"v"}]"#
+        );
+        assert_eq!(plan.texts.len(), 1);
+        assert_eq!(&text[plan.texts[0].range()], b"A");
     }
 }

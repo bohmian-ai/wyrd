@@ -2,17 +2,21 @@
 //!
 //! Rows are committed one at a time. A row stages its parts and messages into the open region,
 //! then takes its final reservation for the residual row. When a non-empty region cannot admit a
-//! row, the row is rolled back, the region is sealed and the row is retried once in a fresh
-//! region. A row that does not fit an empty region, or whose final reservation is refused, keeps
-//! its canonical form, so encoding never fails for lack of optional bytes.
+//! row, at staging or at that final reservation, the row is rolled back, the region is sealed and
+//! the row is retried once in a fresh region. A row that does not fit an empty region keeps its
+//! canonical form, so encoding never fails for lack of optional bytes.
+//!
+//! Sealing retains a region against the caller's finite output budget: its directory slot is
+//! admitted first, then its exact content, with every buffer shrunk to its length. A region the
+//! budget cannot retain is dropped and its rows keep their canonical form.
 
 use std::ops::Range;
 
 use arrow::array::{Array, AsArray, BinaryArray, RecordBatch, StructArray};
 
 use super::plan::{Form, Messages, Plan, Stop, history_fields};
-use super::region::{Arena, Hole, JSON, NONE};
-use super::work::{Event, HistoryWork, TrackedVec};
+use super::region::{Arena, Hole, NONE, Repr};
+use super::work::{Charge, Event, HistoryWork, Refused, TrackedVec};
 use super::{HistoryError, HistoryRegion, Sealed};
 
 /// Name of the Variant column whose histories are coded.
@@ -53,12 +57,12 @@ impl<'b> Attributes<'b> {
             .column(index)
             .as_struct_opt()
             .ok_or(input("attributes is not Variant storage"))?;
-        let names: Vec<&str> = column
+        let storage = column
             .fields()
             .iter()
             .map(|field| field.name().as_str())
-            .collect();
-        if names != ["metadata", "value"] {
+            .eq(["metadata", "value"]);
+        if !storage {
             return Err(input("attributes is not Variant storage"));
         }
         let child = |at: usize| {
@@ -84,10 +88,9 @@ enum Attempt {
     Committed,
     /// The row has no supported history and keeps its canonical form.
     Canonical,
-    /// An optional admission was refused; the row is rolled back.
+    /// An optional admission, at staging or at the final reservation, was refused; the row is
+    /// rolled back.
     Refused,
-    /// The final reservation was refused after staging; the row is rolled back.
-    FinalRefused,
 }
 
 /// The open region and its scratch.
@@ -115,7 +118,8 @@ impl Builder {
 
     /// Try to commit `row`, whose recorded `value` holds the history `fields`.
     ///
-    /// `parts` counts the parts this encoding processed.
+    /// `parts` counts the parts this encoding processed. A refused final reservation is
+    /// recorded with the parts this attempt staged before it.
     ///
     /// # Errors
     ///
@@ -131,7 +135,7 @@ impl Builder {
     ) -> Result<Attempt, HistoryError> {
         let mark = self.arena.mark();
         let first_part = *parts;
-        let staged = match self.stage(work, meta, value, fields, parts) {
+        let (meta_id, holes) = match self.stage(work, meta, value, fields, parts) {
             Ok(Some(staged)) => staged,
             Ok(None) | Err(Stop::Unsupported) => {
                 self.arena.rollback(mark);
@@ -143,16 +147,14 @@ impl Builder {
             }
             Err(Stop::Failed(error)) => return Err(error),
         };
-        let (meta_id, holes) = staged;
-        if work.take_final_refusal(row) {
-            let cut: usize = holes.iter().flatten().map(|hole| hole.range.len()).sum();
-            self.arena.charge.refuse(value.len() - cut);
+        let refuse = work.take_final_refusal(row);
+        if self
+            .arena
+            .finalize(row, meta_id, value, &holes, refuse)
+            .is_err()
+        {
             let staged = *parts - first_part;
             work.record(|observed| observed.push(Event::FinalRefusal { row, staged }));
-            self.arena.rollback(mark);
-            return Ok(Attempt::FinalRefused);
-        }
-        if self.arena.finalize(row, meta_id, value, &holes).is_err() {
             self.arena.rollback(mark);
             return Ok(Attempt::Refused);
         }
@@ -163,6 +165,11 @@ impl Builder {
     /// Stage every supported history of the row; `None` when none is supported.
     ///
     /// Holes are returned in value order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Refused`] when an optional admission is refused and [`Stop::Failed`] when
+    /// the caller cancelled; an unsupported field is rolled back and skipped.
     fn stage(
         &mut self,
         work: &mut HistoryWork,
@@ -206,6 +213,14 @@ impl Builder {
     }
 
     /// Stage one history recorded as `source` in `form`; its last node and message bytes.
+    ///
+    /// Every part counts as processed, and cancellation is checked, whether or not its interning
+    /// was admitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when the history is not supported, [`Stop::Refused`] when an
+    /// optional admission is refused and [`Stop::Failed`] when the caller cancelled.
     fn stage_field(
         &mut self,
         work: &mut HistoryWork,
@@ -216,25 +231,22 @@ impl Builder {
         parts: &mut usize,
     ) -> Result<(u32, Range<usize>), Stop> {
         let collide = work.collide();
-        let repr = match form {
-            Form::Json => JSON,
-            Form::Native => meta_id,
-        };
         let mut messages = Messages::open(form, meta, source).ok_or(Stop::Unsupported)?;
         let mut parent = NONE;
         while messages.next(&mut self.plan)? {
-            let plan = &mut self.plan;
-            for index in 0..plan.parts.len() {
-                let part = plan.parts[index];
-                let texts = &plan.texts[part.texts.0..part.texts.1];
-                let id = self
-                    .arena
-                    .intern_part(repr, source, part, texts, collide)
-                    .map_err(Stop::Refused)?;
-                plan.ids.push(&mut plan.charge, id).map_err(Stop::Refused)?;
+            for index in 0..self.plan.parts.len() {
+                let interned = self.intern_part(&messages, meta_id, source, index, collide);
                 *parts += 1;
                 work.after_part(*parts)?;
+                let id = interned?;
+                self.plan
+                    .ids
+                    .push(&mut self.plan.charge, id)
+                    .map_err(Stop::Refused)?;
             }
+            let dictionary = messages.refs(&mut self.plan, None)?;
+            let plan = &self.plan;
+            let repr = Repr::new(meta_id, dictionary, &plan.refs);
             parent = self
                 .arena
                 .intern_node(parent, repr, source, plan, collide)
@@ -246,8 +258,43 @@ impl Builder {
         Ok((parent, messages.body()))
     }
 
-    /// Seal the region: free its lookups and scratch and move its bytes to encoded output.
-    fn seal(self, work: &HistoryWork) -> Sealed {
+    /// Intern part `index` of the current message of `messages`, read under the row's metadata
+    /// id `meta`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when a native part is malformed and [`Stop::Refused`] when
+    /// the part or its scratch cannot be admitted.
+    fn intern_part(
+        &mut self,
+        messages: &Messages<'_>,
+        meta: u32,
+        source: &[u8],
+        index: usize,
+        collide: bool,
+    ) -> Result<u32, Stop> {
+        let dictionary = messages.refs(&mut self.plan, Some(index))?;
+        let plan = &self.plan;
+        let part = plan.parts[index];
+        let texts = &plan.texts[part.texts.0..part.texts.1];
+        self.arena
+            .intern_part(
+                Repr::new(meta, dictionary, &plan.refs),
+                source,
+                part,
+                texts,
+                collide,
+            )
+            .map_err(Stop::Refused)
+    }
+
+    /// Seal the region: free its lookups and scratch and retain its exact content as output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refused`] when the output budget cannot retain the content; every byte of the
+    /// region is then released.
+    fn seal(self, work: &HistoryWork) -> Result<Sealed, Refused> {
         let Self {
             number,
             arena,
@@ -255,37 +302,58 @@ impl Builder {
             ..
         } = self;
         drop(plan);
-        let (charge, store) = arena.into_store();
-        let reservation = charge.into_output(
-            work.output_pool(),
-            &format!("history sealed region {number}"),
-        );
-        Sealed {
+        let (mut working, mut store) = arena.into_store();
+        let mut retained = work.output_charge(&format!("history sealed region {number}"));
+        store.compact(&mut working, &mut retained)?;
+        Ok(Sealed {
             number,
             store,
-            _reservation: reservation,
-        }
+            _charge: retained,
+        })
     }
+}
+
+/// Seal `builder` into `regions`, admitting its directory slot before anything moves.
+///
+/// Returns `false` when the output budget cannot retain the region, which is then dropped so its
+/// rows keep their canonical form.
+fn retain(
+    builder: Builder,
+    work: &HistoryWork,
+    regions: &mut TrackedVec<Sealed>,
+    directory: &mut Charge,
+) -> bool {
+    if regions.reserve(directory, 1).is_err() {
+        return false;
+    }
+    builder
+        .seal(work)
+        .is_ok_and(|sealed| regions.push(directory, sealed).is_ok())
 }
 
 impl HistoryRegion {
     /// Share the histories of the trace batch `batch` within regions under `work`'s grant.
     ///
-    /// Rows without a supported history, and rows that do not fit, keep their canonical bytes;
-    /// the result then retains the input column without copying it.
+    /// Rows without a supported history, rows that do not fit, and rows of a region the output
+    /// budget cannot retain keep their canonical bytes; the result then retains the input column
+    /// without copying it.
     ///
     /// # Errors
     ///
     /// Returns [`HistoryError::Input`] when `batch` has no Variant `attributes` column, and
-    /// [`HistoryError::Cancelled`] when the caller cancels; every charge is released on error.
+    /// [`HistoryError::Cancelled`] when the caller cancels, checked before the first row, before
+    /// every row and after every part whether or not it was admitted; every charge is released
+    /// on error.
     pub fn encode(batch: &RecordBatch, work: &mut HistoryWork) -> Result<Self, HistoryError> {
         work.release_escapes();
+        work.check_cancelled(0)?;
         let attributes = Attributes::of(batch)?;
-        let mut charge = work.output_charge("history regions");
+        let mut directory = work.output_charge("history regions");
         let mut regions = TrackedVec::new();
         let mut builder = Builder::new(work, 0);
         let (mut parts, mut canonical) = (0, false);
         for row in 0..batch.num_rows() {
+            work.check_cancelled(parts)?;
             let (meta, value) = (attributes.metadata.value(row), attributes.value.value(row));
             let fields = history_fields(meta, value);
             let attempt = if fields.iter().all(Option::is_none) {
@@ -305,54 +373,45 @@ impl HistoryRegion {
                         });
                     });
                     let full = std::mem::replace(&mut builder, Builder::new(work, number + 1));
-                    // A region the list cannot hold is dropped; its rows stay canonical.
-                    canonical |= regions.push(&mut charge, full.seal(work)).is_err();
+                    canonical |= !retain(full, work, &mut regions, &mut directory);
+                    let (region, occupied) = (builder.number, builder.committed);
                     work.record(|observed| {
                         observed.push(Event::Retry {
                             row,
-                            region: number + 1,
-                            committed: 0,
+                            region,
+                            committed: occupied,
                         });
                     });
                     let retried = builder.attempt(work, row, meta, value, &fields, &mut parts)?;
-                    if matches!(retried, Attempt::Refused | Attempt::FinalRefused) {
-                        builder = Builder::new(work, number + 1);
+                    if retried == Attempt::Refused {
+                        builder = Builder::new(work, region);
                     }
                     retried == Attempt::Committed
                 }
-                Attempt::Refused | Attempt::FinalRefused => {
-                    if builder.committed == 0 {
-                        builder = Builder::new(work, builder.number);
-                    }
+                Attempt::Refused => {
+                    builder = Builder::new(work, builder.number);
                     false
                 }
             };
             canonical |= !committed;
         }
         if builder.committed > 0 {
-            canonical |= regions.push(&mut charge, builder.seal(work)).is_err();
+            canonical |= !retain(builder, work, &mut regions, &mut directory);
         } else {
             drop(builder);
         }
-        let (fields, _, nulls) = attributes.column.clone().into_parts();
-        let schema = batch.schema();
-        let columns = batch
-            .columns()
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| *index != attributes.index)
-            .map(|(_, column)| column.clone())
-            .collect();
+        let mut rest = batch.clone();
+        rest.remove_column(attributes.index);
         Ok(Self {
-            schema,
+            schema: batch.schema(),
             attributes: attributes.index,
-            columns,
-            fields,
-            nulls,
+            rest,
+            fields: attributes.column.fields().clone(),
+            nulls: attributes.column.nulls().cloned(),
             input: canonical.then(|| (attributes.metadata.clone(), attributes.value.clone())),
             rows: batch.num_rows(),
             regions,
-            _charge: charge,
+            _directory: directory,
         })
     }
 }

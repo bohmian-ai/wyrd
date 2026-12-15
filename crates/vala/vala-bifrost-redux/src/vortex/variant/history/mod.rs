@@ -11,10 +11,13 @@
 //! [`HistoryRegion::occurrences`]. Histories recorded as native Variant lists and as JSON strings
 //! are both supported and yield the same texts; any other value keeps its canonical form.
 //!
-//! All memory comes from the caller's [`HistoryWork`] grant. Encoding spends it optionally:
-//! a region that cannot admit a history is sealed and the history retried once in a fresh region,
-//! and a history that still does not fit keeps its canonical form. Decoding and reading spend it
-//! as required work and fail with [`HistoryError::Resource`] when it is exhausted.
+//! All memory comes from the caller's [`HistoryWork`] budgets. Encoding spends the working grant
+//! optionally: a region that cannot admit a history is sealed and the history retried once in a
+//! fresh region, and a history that still does not fit keeps its canonical form. Sealed regions
+//! are retained against the separate finite output budget. Decoding and reading spend the
+//! working grant as required work and fail with [`HistoryError::Resource`] when it is exhausted.
+//! Every call stops with [`HistoryError::Cancelled`] once the caller's token fires, and a read of
+//! damaged region bytes fails with [`HistoryError::Corrupt`].
 
 #[cfg(test)]
 mod acceptance;
@@ -26,13 +29,14 @@ mod native;
 mod occurrences;
 mod plan;
 mod region;
+#[cfg(test)]
+mod tests;
 mod variant;
 mod work;
 
-use arrow::array::{Array, ArrayRef, BinaryArray};
+use arrow::array::{Array, BinaryArray, RecordBatch};
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::{Fields, SchemaRef};
-use datafusion::execution::memory_pool::MemoryReservation;
 
 pub use occurrences::{Occurrence, Occurrences};
 use region::{Row, Store};
@@ -56,10 +60,10 @@ pub enum HistoryError {
         /// What was inconsistent.
         detail: &'static str,
     },
-    /// The caller cancelled encoding.
-    #[error("history encoding was cancelled after {parts} parts")]
+    /// The caller cancelled the encode, decode or occurrence read.
+    #[error("history work was cancelled after {parts} parts")]
     Cancelled {
-        /// Parts processed before encoding stopped.
+        /// Parts the cancelled call processed before it stopped.
         parts: usize,
     },
     /// The batch is not a trace batch with a Variant `attributes` column.
@@ -88,15 +92,15 @@ pub struct PartId {
     index: u32,
 }
 
-/// A sealed region: immutable content whose bytes are attributed as encoded output.
+/// A sealed region: immutable content whose bytes are retained as encoded output.
 #[derive(Debug)]
 struct Sealed {
     /// Region number within its encoding.
     number: usize,
-    /// The content.
+    /// The content, every buffer exactly its length.
     store: Store,
-    /// The content's exact bytes in the work's output pool, released on drop.
-    _reservation: MemoryReservation,
+    /// The content's exact bytes against the work's output budget, released on drop.
+    _charge: Charge,
 }
 
 /// One trace batch with its histories shared within regions.
@@ -110,7 +114,7 @@ pub struct HistoryRegion {
     /// Index of the `attributes` column.
     attributes: usize,
     /// Every other input column, unchanged and shared with the input.
-    columns: Vec<ArrayRef>,
+    rest: RecordBatch,
     /// The `attributes` storage fields.
     fields: Fields,
     /// The `attributes` row validity.
@@ -121,8 +125,8 @@ pub struct HistoryRegion {
     rows: usize,
     /// Sealed regions in row order.
     regions: TrackedVec<Sealed>,
-    /// Output charge covering `regions`.
-    _charge: Charge,
+    /// Output charge covering the `regions` directory.
+    _directory: Charge,
 }
 
 impl HistoryRegion {
@@ -163,13 +167,15 @@ impl HistoryRegion {
             .sum()
     }
 
-    /// The last node of the committed input history of `row`.
+    /// The last node of the committed input history of `row`, or `None` when it is canonical or
+    /// its stored endpoints are damaged.
     #[must_use]
     pub fn endpoint(&self, row: usize) -> Option<NodeId> {
         let (sealed, record) = self.coded(row)?;
         let endpoint = sealed
             .store
-            .endpoints_of(record)
+            .endpoints_of(sealed.number, record)
+            .ok()?
             .iter()
             .find(|endpoint| endpoint.field == 0)?;
         Some(NodeId {
@@ -203,7 +209,8 @@ impl HistoryRegion {
 
     /// Bytes of committed histories still pinned by the retained canonical input.
     ///
-    /// Zero when every row was coded, because the input is then not retained.
+    /// Zero when every row was coded, because the input is then not retained; damaged
+    /// references count nothing.
     #[must_use]
     pub fn residual_shared_part_bytes(&self) -> usize {
         if self.input.is_none() {
@@ -215,7 +222,8 @@ impl HistoryRegion {
                 let store = &sealed.store;
                 store.rows().iter().flat_map(move |row| {
                     store
-                        .endpoints_of(row)
+                        .endpoints_of(sealed.number, row)
+                        .unwrap_or_default()
                         .iter()
                         .filter_map(move |endpoint| store.node(sealed.number, endpoint.node).ok())
                         .map(|node| node.prefix_len)
@@ -229,7 +237,8 @@ impl HistoryRegion {
     pub fn part_target_for_test(&self, node: NodeId, slot: usize) -> Option<PartId> {
         let store = &self.sealed(node.region)?.store;
         let target = store
-            .slots_of(store.node(node.region, node.index).ok()?)
+            .slots_of(node.region, store.node(node.region, node.index).ok()?)
+            .ok()?
             .get(slot)?;
         Some(PartId {
             region: node.region,
@@ -243,7 +252,7 @@ impl HistoryRegion {
         self.sealed(part.region)
             .and_then(|sealed| {
                 let stored = sealed.store.part(part.index)?;
-                let span = *sealed.store.texts_of(stored).first()?;
+                let span = *sealed.store.texts_of(part.region, stored).ok()?.first()?;
                 sealed.store.text(part.region, span).ok()
             })
             .unwrap_or_default()
@@ -253,7 +262,10 @@ impl HistoryRegion {
     #[cfg(test)]
     pub fn published_references_for_test(&self, row: usize) -> usize {
         self.coded(row).map_or(0, |(sealed, record)| {
-            sealed.store.endpoints_of(record).len()
+            sealed
+                .store
+                .endpoints_of(sealed.number, record)
+                .map_or(0, <[_]>::len)
         })
     }
 
@@ -269,6 +281,32 @@ impl HistoryRegion {
             .find(|sealed| sealed.number == node.region)
         {
             sealed.store.invalidate_parent(node.index);
+        }
+    }
+
+    /// Point the stored endpoint range of `row` past the stored endpoints.
+    #[cfg(test)]
+    pub fn damage_endpoints_for_test(&mut self, row: usize) {
+        for sealed in self.regions.iter_mut() {
+            sealed.store.damage_endpoints(row);
+        }
+    }
+
+    /// Invert the stored text range of the first part of the input history of `row`.
+    #[cfg(test)]
+    pub fn damage_texts_for_test(&mut self, row: usize) {
+        let Some(part) = self
+            .endpoint(row)
+            .and_then(|node| self.part_target_for_test(node, 0))
+        else {
+            return;
+        };
+        if let Some(sealed) = self
+            .regions
+            .iter_mut()
+            .find(|sealed| sealed.number == part.region)
+        {
+            sealed.store.damage_texts(part.index);
         }
     }
 }

@@ -1,10 +1,15 @@
 //! Reading every eligible text occurrence with its original coordinates.
 //!
 //! Committed histories are walked lazily from region storage, last message first, without
-//! allocating. Canonical rows are parsed by the same message parser encoding uses, in one charged
-//! pass before the first item, so a value yields the same occurrences whether or not it was
-//! shared. Text that needed unescaping is decoded into a charged buffer the work lends to the
-//! items; it is released at the work's next exclusive use.
+//! allocating; a damaged stored range fails the item with [`HistoryError::Corrupt`] instead of
+//! hiding occurrences. Canonical rows are parsed by the same message parser encoding uses, in one
+//! charged pass before the first item, so a value yields the same occurrences whether or not it
+//! was shared. Cancellation is checked at the start and once per part read, in either pass.
+//!
+//! Text that needed unescaping is decoded into a charged buffer the work lends to the items. The
+//! items borrow it for as long as the work stays borrowed, so it outlives the iterator: it stays
+//! charged and counted in [`HistoryWork::held_bytes`] until the work's next exclusive use — an
+//! encode, decode or occurrence read — or until the work drops.
 
 use super::json::Unescape;
 use super::plan::{FIELDS, Kind, Messages, Plan, Stop, TextRef, history_fields};
@@ -81,8 +86,10 @@ struct Walk {
 pub struct Occurrences<'a> {
     /// The encoded batch.
     history: &'a HistoryRegion,
-    /// The read's work, lending decoded text.
+    /// The read's work, lending decoded text and carrying the cancellation token.
     work: &'a HistoryWork,
+    /// Parts read so far, for cancellation.
+    parts: usize,
     /// Committed walk position.
     walk: Walk,
     /// Canonical occurrences, charged to `charge`.
@@ -98,20 +105,30 @@ pub struct Occurrences<'a> {
 impl HistoryRegion {
     /// Read every eligible occurrence, charging required scratch to `work`.
     ///
+    /// Decoded canonical text stays lent by `work` after the iterator drops, until the work's
+    /// next exclusive use or its drop.
+    ///
     /// # Errors
     ///
-    /// Returns [`HistoryError::Resource`] when the grant cannot cover reading the canonical rows.
-    /// Each item fails with [`HistoryError::Corrupt`] when stored links are inconsistent.
+    /// Returns [`HistoryError::Resource`] when the grant cannot cover reading the canonical rows,
+    /// and [`HistoryError::Cancelled`] when the caller cancels before or during that pass. Each
+    /// item fails with [`HistoryError::Corrupt`] when stored links or ranges are inconsistent and
+    /// with [`HistoryError::Cancelled`] once the caller cancels; the read ends after its first
+    /// error.
     pub fn occurrences<'a>(
         &'a self,
         work: &'a mut HistoryWork,
     ) -> Result<Occurrences<'a>, HistoryError> {
         let (mut text_charge, mut text) = work.begin_escapes();
+        work.check_cancelled(0)?;
         let mut charge = work.charge("history occurrence read");
         let mut hits = TrackedVec::new();
+        let mut parts = 0;
         if let Some((metadata, values)) = &self.input {
             let mut plan = Plan::new(work.charge("history read scratch"));
             let mut read = Read {
+                work,
+                parts: &mut parts,
                 plan: &mut plan,
                 hits: &mut hits,
                 charge: &mut charge,
@@ -141,6 +158,7 @@ impl HistoryRegion {
         Ok(Occurrences {
             history: self,
             work,
+            parts,
             walk: Walk::default(),
             hits,
             next_hit: 0,
@@ -152,6 +170,10 @@ impl HistoryRegion {
 
 /// The charged state of the canonical pass.
 struct Read<'r> {
+    /// The read's work, carrying the cancellation token.
+    work: &'r HistoryWork,
+    /// Parts read so far, for cancellation.
+    parts: &'r mut usize,
     /// Message scratch.
     plan: &'r mut Plan,
     /// Collected occurrences.
@@ -166,6 +188,11 @@ struct Read<'r> {
 
 impl Read<'_> {
     /// Collect the occurrences of history `field` at `range` of the canonical row `value`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Unsupported`] when the history is not supported, [`Stop::Refused`] when
+    /// scratch cannot be admitted, and [`Stop::Failed`] when the caller cancelled.
     fn field(
         &mut self,
         row: usize,
@@ -185,6 +212,8 @@ impl Read<'_> {
                 None => None,
             };
             for index in 0..self.plan.parts.len() {
+                *self.parts += 1;
+                self.work.check_cancelled(*self.parts)?;
                 let part = self.plan.parts[index];
                 for at in part.texts.0..part.texts.1 {
                     let text = self.locate(source, base, self.plan.texts[at])?;
@@ -206,6 +235,10 @@ impl Read<'_> {
     }
 
     /// Where `text` of `source`, which starts at `base` in its row, can be read unescaped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Stop::Refused`] when the decoded text cannot be admitted.
     fn locate(&mut self, source: &[u8], base: usize, text: TextRef) -> Result<Loc, Stop> {
         if !text.escaped {
             return Ok(Loc::Input(Span {
@@ -239,7 +272,11 @@ impl<'a> Occurrences<'a> {
                 };
                 continue;
             };
-            let Some(endpoint) = store.endpoints_of(row).get(self.walk.endpoint) else {
+            let endpoints = match store.endpoints_of(sealed.number, row) {
+                Ok(endpoints) => endpoints,
+                Err(error) => return Some(Err(error)),
+            };
+            let Some(endpoint) = endpoints.get(self.walk.endpoint) else {
                 self.walk = Walk {
                     region: self.walk.region,
                     row: self.walk.row + 1,
@@ -257,14 +294,28 @@ impl<'a> Occurrences<'a> {
                 Ok(node) => node,
                 Err(error) => return Some(Err(error)),
             };
-            if let Some(slot) = store.slots_of(node).get(self.walk.slot) {
+            let slots = match store.slots_of(sealed.number, node) {
+                Ok(slots) => slots,
+                Err(error) => return Some(Err(error)),
+            };
+            if let Some(slot) = slots.get(self.walk.slot) {
                 let Some(part) = store.part(slot.part) else {
                     return Some(Err(HistoryError::Corrupt {
                         region: sealed.number,
                         detail: "part",
                     }));
                 };
-                if let Some(span) = store.texts_of(part).get(self.walk.text) {
+                if self.walk.text == 0 {
+                    self.parts += 1;
+                    if let Err(error) = self.work.check_cancelled(self.parts) {
+                        return Some(Err(error));
+                    }
+                }
+                let texts = match store.texts_of(sealed.number, part) {
+                    Ok(texts) => texts,
+                    Err(error) => return Some(Err(error)),
+                };
+                if let Some(span) = texts.get(self.walk.text) {
                     self.walk.text += 1;
                     let text = Committed {
                         sealed,
@@ -289,6 +340,10 @@ impl<'a> Occurrences<'a> {
     }
 
     /// The canonical text at `loc` of `row`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Input`] when the located bytes are missing or not UTF-8.
     fn resolve(&self, row: usize, loc: Loc) -> Result<&'a str, HistoryError> {
         let work: &'a HistoryWork = self.work;
         let bytes = match loc {
@@ -306,14 +361,21 @@ impl<'a> Occurrences<'a> {
             })
     }
 
-    /// The next occurrence of a canonical row.
+    /// The next occurrence of a canonical row, or cancellation once the caller cancels.
     fn canonical(&mut self) -> Option<Result<Occurrence<'a>, HistoryError>> {
         let hit = *self.hits.get(self.next_hit)?;
         self.next_hit += 1;
+        if let Err(error) = self.work.check_cancelled(self.parts) {
+            return Some(Err(error));
+        }
         Some(self.hit(hit))
     }
 
     /// The occurrence `hit` with its texts resolved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Input`] when a located text is missing or not UTF-8.
     fn hit(&self, hit: Hit) -> Result<Occurrence<'a>, HistoryError> {
         Ok(Occurrence {
             row: hit.row,

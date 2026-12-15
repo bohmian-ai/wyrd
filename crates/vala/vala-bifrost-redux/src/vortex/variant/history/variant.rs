@@ -135,7 +135,7 @@ pub(super) struct Container<'v> {
 
 impl<'v> Container<'v> {
     /// Parse the object or list header at `value[0]`.
-    fn new(value: &'v [u8]) -> Option<Self> {
+    pub(super) fn new(value: &'v [u8]) -> Option<Self> {
         let header = *value.first()?;
         let value_header = header >> 2;
         let offset_width = usize::from(value_header & 0b11) + 1;
@@ -203,6 +203,19 @@ impl<'v> Container<'v> {
         let start = self.value_start(index)?;
         let end = start.checked_add(value_len(self.bytes.get(start..self.len)?)?)?;
         Some((id, start..end))
+    }
+
+    /// The field id, for an object, and exact value range of field or element `index`.
+    pub(super) fn child(&self, index: usize) -> Option<(Option<usize>, Range<usize>)> {
+        if self.object {
+            return self.field(index).map(|(id, range)| (Some(id), range));
+        }
+        if index >= self.count {
+            return None;
+        }
+        let start = self.value_start(index)?;
+        let end = start.checked_add(value_len(self.bytes.get(start..self.len)?)?)?;
+        Some((None, start..end))
     }
 
     /// The exact value range of the field named `name`, if present.

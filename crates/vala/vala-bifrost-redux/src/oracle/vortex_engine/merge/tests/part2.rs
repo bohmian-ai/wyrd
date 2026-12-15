@@ -864,12 +864,14 @@ fn ingest_wave_s4_cross_dict_pair(
 }
 
 /// Verifies cross-dictionary `Fp128` exact merge (flat + front-coded dicts)
-/// and `StreamingTopK` lexical tie-breaking.
+/// with exact `StrStore::eq` verification on matching cross-dictionary
+/// fingerprints, zero merge hashing/arena copies, and `StreamingTopK` lexical
+/// tie-breaking.
 ///
 /// # Panics
 ///
 /// Panics if cross-dictionary keys fail to merge, Top-K order mismatches,
-/// counters are non-zero, or pool reservations leak.
+/// exact verification / zero-copy counters mismatch, or pool reservations leak.
 fn assert_wave_s4_cross_dict_topk(
     u64_layout: &KeyLayout,
     u64_output_schema: &Arc<Schema>,
@@ -962,7 +964,7 @@ fn assert_wave_s4_cross_dict_topk(
         assert_eq!(*cnt, 2);
     }
     let snap = merge_scatter_metrics_snapshot();
-    assert_eq!(snap.str_store_eq_calls, 0);
+    assert_eq!(snap.str_store_eq_calls, 64);
     assert_eq!(snap.merge_string_bytes_hashed, 0);
     assert_eq!(snap.string_arena_bytes_copied, 0);
     drop((tracked, frozen_dicts));

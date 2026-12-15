@@ -2,19 +2,16 @@
 use super::DictWorkDiagnosticCounts;
 use super::{
     AggLaneSlot, Arc, Array, ArrayRef, BinaryArray, BinaryBuilder, BinaryViewArray,
-    BinaryViewBuilder, BooleanArray, CachedPrefixDelimLookup, CancellationToken, DataFusionError,
-    DataFusionResult, DataType, Date32Array, Date64Array, DerivedExprChunkEstimator,
-    DerivedFpGroupKeys, DerivedFpRep, DerivedRepResolveScratch, DictGroupAccumulator,
-    DictGroupAggKind, DictValuesSlice, FieldRef, Float32Array, Float64Array, FusedReservation,
-    GroupKey, IncomingDerivedRep, Int8Array, Int16Array, Int32Array, Int64Array, LEN_MINMAX_EMPTY,
+    BinaryViewBuilder, BooleanArray, CancellationToken, DataFusionError, DataFusionResult,
+    DataType, Date32Array, Date64Array, DerivedExprChunkEstimator, DerivedFpGroupKeys,
+    DictGroupAccumulator, DictGroupAggKind, DictValuesSlice, FieldRef, Float32Array, Float64Array,
+    FusedReservation, GroupKey, Int8Array, Int16Array, Int32Array, Int64Array, LEN_MINMAX_EMPTY,
     LargeBinaryArray, LargeBinaryBuilder, LargeStringArray, LargeStringBuilder, LengthMetric,
-    NATIVE_DERIVED_CHUNK_CODES, NATIVE_DERIVED_RUN_BATCH, NativeKernel, PREFETCH_AHEAD,
-    PendingDerivedRun, PhysicalExpr, PrefixDelimChunkCursor, PrefixDelimPattern,
-    RADIX_CANCEL_POLL_MASK, RecordBatch, Schema, SliceCodeCounter, StringArray, StringBuilder,
-    StringViewArray, StringViewBuilder, TimeUnit, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
-    UInt16Array, UInt32Array, UInt64Array, detect_native_kernel, extract_prefix_delim_bytes,
-    new_null_array, prefetch_slice_element, utf8_char_len,
+    NATIVE_DERIVED_CHUNK_CODES, NativeKernel, PREFETCH_AHEAD, PhysicalExpr, RADIX_CANCEL_POLL_MASK,
+    RecordBatch, Schema, SliceCodeCounter, StringArray, StringBuilder, StringViewArray,
+    StringViewBuilder, TimeUnit, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array, detect_native_kernel, new_null_array, prefetch_slice_element,
 };
 
 impl DictGroupAccumulator {
@@ -403,6 +400,70 @@ impl DictGroupAccumulator {
         Ok(())
     }
 
+    /// Dispatches one derived-key expression flush (`PrefixDelimExtract`,
+    /// native scalar kernel, or generic DataFusion expression) and returns the
+    /// dictionary-level `NULL` count folded during this flush.
+    ///
+    /// # Errors
+    ///
+    /// Propagates memory exhaustion, cancellation, or expression evaluation
+    /// errors.
+    fn consume_live_codes_with_key_expr(
+        &mut self,
+        dict_slice: &DictValuesSlice,
+        counter: &SliceCodeCounter,
+        dense: bool,
+        expr: &Arc<dyn PhysicalExpr>,
+        ctx: &super::super::DictFlushCtx<'_>,
+        pre_admit: &mut Option<(&mut FusedReservation, usize)>,
+    ) -> DataFusionResult<u64> {
+        let input_schema = Arc::new(Schema::new(vec![Arc::clone(ctx.source_field)]));
+        let detected_kernel = detect_native_kernel(expr, &input_schema);
+        // Initialize `derived_fp_keys` BEFORE either the non-null or NULL-only
+        // branch so a NULL-first flush interns SQL `NULL` into
+        // `derived_fp_keys` and never collides with group index 0 later.
+        if let Some(NativeKernel::PrefixDelimExtract(pattern)) = detected_kernel {
+            if self.derived_fp_keys.is_none() && self.keys.len() == 0 {
+                self.derived_fp_keys = Some(DerivedFpGroupKeys::new(pattern));
+            }
+            return self.consume_native_prefix_delim_direct(
+                dict_slice, counter, dense, pattern, ctx, pre_admit,
+            );
+        }
+
+        let (valid_touched, dict_nulls) =
+            self.collect_valid_live_codes(dict_slice, counter, dense, ctx.cancel, pre_admit)?;
+        if !valid_touched.is_empty() {
+            let native_handled = match detected_kernel {
+                Some(
+                    kernel @ (NativeKernel::ByteLength
+                    | NativeKernel::BitLength
+                    | NativeKernel::CharLength
+                    | NativeKernel::IsNonEmpty
+                    | NativeKernel::IsEmpty),
+                ) => self.try_consume_live_codes_native_scalar(
+                    dict_slice,
+                    counter,
+                    &valid_touched,
+                    kernel,
+                    ctx,
+                    pre_admit,
+                )?,
+                _ => false,
+            };
+            if !native_handled {
+                self.consume_live_codes_generic_expr(
+                    dict_slice,
+                    counter,
+                    &valid_touched,
+                    ctx,
+                    pre_admit,
+                )?;
+            }
+        }
+        Ok(dict_nulls)
+    }
+
     /// Variant of [`Self::consume_live_codes`] that pre-admits evaluated
     /// derived-expression output string growth (e.g., `concat` producing longer
     /// strings than input dictionary entries) against `pre_admit` BEFORE
@@ -432,67 +493,15 @@ impl DictGroupAccumulator {
             }
 
             if let Some(expr) = ctx.key_expr {
-                let (mut valid_touched, dict_nulls) = self.collect_valid_live_codes(
+                let dict_nulls = self.consume_live_codes_with_key_expr(
                     &dict_slice,
                     counter,
                     dense,
-                    ctx.cancel,
+                    expr,
+                    ctx,
                     &mut pre_admit,
                 )?;
                 total_null_count = total_null_count.saturating_add(dict_nulls);
-
-                let input_schema = Arc::new(Schema::new(vec![Arc::clone(ctx.source_field)]));
-                let detected_kernel = detect_native_kernel(expr, &input_schema);
-                // Initialize `derived_fp_keys` BEFORE either the non-null or
-                // NULL-only branch so a NULL-first flush interns SQL `NULL`
-                // into `derived_fp_keys` and never collides with group index 0
-                // on a subsequent non-null flush.
-                if let Some(NativeKernel::PrefixDelimExtract(pattern)) = detected_kernel
-                    && self.derived_fp_keys.is_none()
-                    && self.keys.len() == 0
-                {
-                    self.derived_fp_keys = Some(DerivedFpGroupKeys::new(pattern));
-                }
-
-                if !valid_touched.is_empty() {
-                    let native_handled = match detected_kernel {
-                        Some(NativeKernel::PrefixDelimExtract(pattern)) => {
-                            self.consume_live_codes_native_prefix_delim(
-                                &dict_slice,
-                                counter,
-                                &mut valid_touched,
-                                pattern,
-                                ctx,
-                                &mut pre_admit,
-                            )?;
-                            true
-                        }
-                        Some(
-                            kernel @ (NativeKernel::ByteLength
-                            | NativeKernel::BitLength
-                            | NativeKernel::CharLength
-                            | NativeKernel::IsNonEmpty
-                            | NativeKernel::IsEmpty),
-                        ) => self.try_consume_live_codes_native_scalar(
-                            &dict_slice,
-                            counter,
-                            &valid_touched,
-                            kernel,
-                            ctx,
-                            &mut pre_admit,
-                        )?,
-                        _ => false,
-                    };
-                    if !native_handled {
-                        self.consume_live_codes_generic_expr(
-                            &dict_slice,
-                            counter,
-                            &valid_touched,
-                            ctx,
-                            &mut pre_admit,
-                        )?;
-                    }
-                }
             } else {
                 self.consume_live_codes_direct_dict(
                     &dict_slice,
@@ -862,127 +871,6 @@ impl DictGroupAccumulator {
         Ok(())
     }
 
-    /// Evaluates the original byte and Unicode character lengths of one
-    /// dictionary entry, scanning characters only when a `CharLength`
-    /// aggregate is requested.
-    fn orig_lens(&mut self, orig: &[u8]) -> (u64, u64) {
-        let blen = if self.has_byte_len_agg {
-            u64::try_from(orig.len()).unwrap_or(u64::MAX)
-        } else {
-            0
-        };
-        let clen = if self.has_char_len_agg {
-            #[cfg(test)]
-            {
-                self.char_len_evals += 1;
-            }
-            u64::try_from(utf8_char_len(orig)).unwrap_or(u64::MAX)
-        } else {
-            0
-        };
-        (blen, clen)
-    }
-
-    /// Flushes a stack-buffered batch of coalesced derived-key runs into
-    /// `self.derived_fp_keys`, `self.count_lanes`, length accumulators, and
-    /// extremum trackers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Execution`] on cancellation or propagates
-    /// dictionary lookup errors from extremum tracking.
-    ///
-    /// # Panics
-    ///
-    /// Panics if any run's `run.run_start..run.next_idx` range is out of
-    /// bounds for `chunk_codes` when scanning unsorted dictionary extremums.
-    fn flush_pending_derived_runs(
-        &mut self,
-        runs: &[PendingDerivedRun],
-        chunk_codes: &[u32],
-        active_dict_slot: u32,
-        (pattern, is_sorted, allow_rep_arena_grow): (PrefixDelimPattern, bool, bool),
-        resolve_scratch: &mut DerivedRepResolveScratch,
-        cancel: Option<&CancellationToken>,
-    ) -> DataFusionResult<()> {
-        let needs_len = self.has_length_agg();
-        let needs_registry = self.has_extremum();
-        if self.derived_fp_keys.is_none() {
-            self.derived_fp_keys = Some(DerivedFpGroupKeys::new(pattern));
-        }
-        if let Some(dfp) = self.derived_fp_keys.as_ref() {
-            for run in runs {
-                dfp.prefetch(run.fp[0]);
-            }
-        }
-        for run in runs {
-            debug_assert_eq!(chunk_codes[run.run_start], run.rep_code);
-            #[cfg(test)]
-            {
-                self.derived_key_interns = self.derived_key_interns.saturating_add(1);
-            }
-            let (group_id, is_new) = self
-                .derived_fp_keys
-                .as_mut()
-                .expect("derived_fp_keys initialized")
-                .intern_rep_with_hint(
-                    IncomingDerivedRep {
-                        fp: run.fp,
-                        rep: DerivedFpRep::DictCode {
-                            slot: active_dict_slot,
-                            code: run.rep_code,
-                        },
-                        compact: run.compact_rep,
-                        bytes: None,
-                    },
-                    &self.registry,
-                    resolve_scratch,
-                    allow_rep_arena_grow,
-                )?;
-            if is_new {
-                self.push_new_group();
-            }
-            for lane in &mut self.count_lanes {
-                lane[group_id] = lane[group_id].saturating_add(run.run_count);
-            }
-            if needs_len {
-                self.fold_length_run(
-                    group_id,
-                    run.run_count,
-                    (run.byte_sum, run.byte_min, run.byte_max),
-                    (run.char_sum, run.char_min, run.char_max),
-                );
-            }
-            if needs_registry {
-                if is_sorted {
-                    self.update_extremums_from_dict_code(
-                        group_id,
-                        Some(active_dict_slot),
-                        run.min_code,
-                    )?;
-                    if run.max_code != run.min_code {
-                        self.update_extremums_from_dict_code(
-                            group_id,
-                            Some(active_dict_slot),
-                            run.max_code,
-                        )?;
-                    }
-                } else {
-                    for (ext_idx, &c) in chunk_codes[run.run_start..run.next_idx].iter().enumerate()
-                    {
-                        if (ext_idx & RADIX_CANCEL_POLL_MASK) == 0
-                            && cancel.is_some_and(CancellationToken::is_cancelled)
-                        {
-                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                        }
-                        self.update_extremums_from_dict_code(group_id, Some(active_dict_slot), c)?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Pre-admits a bounded native derived-key chunk length (up to
     /// `NATIVE_DERIVED_CHUNK_CODES`), halving down to `1` when memory headroom
     /// is tight.
@@ -991,7 +879,7 @@ impl DictGroupAccumulator {
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if even a 1-code chunk
     /// exceeds the pool.
-    pub(super) fn pre_admit_native_derived_chunk(
+    fn pre_admit_native_derived_chunk(
         &self,
         remaining: usize,
         extra_bytes: usize,
@@ -1023,405 +911,6 @@ impl DictGroupAccumulator {
                 Err(err) => return Err(err),
             }
         }
-    }
-
-    /// Resolves `(byte_len, char_len)` for dictionary `code` when length
-    /// aggregates are active, using `O(1)` byte-length metadata when character
-    /// lengths are not requested and returning `Ok(None)` if `code` is SQL
-    /// `NULL`.
-    ///
-    /// # Errors
-    ///
-    /// Propagates dictionary lookup or front-coded resolution errors.
-    pub(super) fn resolve_code_orig_lens(
-        &mut self,
-        dict_slice: &DictValuesSlice,
-        code: u32,
-        fp_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
-    ) -> DataFusionResult<Option<(u64, u64)>> {
-        if !self.has_length_agg() {
-            return Ok(Some((0, 0)));
-        }
-        if !self.has_char_len_agg {
-            return Ok(dict_slice.byte_len(code)?.map(|bl| (bl, 0)));
-        }
-        if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = dict_slice {
-            let scratch = fp_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
-            fp_entry.with_resolved_entry_bytes(code, scratch, |opt| {
-                opt.map(|bytes| self.orig_lens(bytes))
-            })
-        } else {
-            let Some(orig) = dict_slice.get_opt_bytes(code)? else {
-                return Ok(None);
-            };
-            Ok(Some(self.orig_lens(orig)))
-        }
-    }
-
-    /// Evaluates one uncached dictionary `code` under `pattern`, storing its
-    /// derived bytes into `out_buf` (pre-admitting any capacity growth against
-    /// `buf_res` alongside `sibling_cap`) and returning
-    /// `Ok(Some((fp128, byte_len, char_len)))` or `Ok(None)` for SQL `NULL`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if `out_buf` growth
-    /// exceeds `buf_res`, or propagates dictionary lookup or front-coded
-    /// resolution errors.
-    pub(super) fn eval_uncached_prefix_delim_code(
-        &mut self,
-        dict_slice: &DictValuesSlice,
-        code: u32,
-        (pattern, check_tail_newline): (PrefixDelimPattern, bool),
-        fp_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
-        (out_buf, sibling_cap, buf_res): (&mut Vec<u8>, usize, &mut Option<FusedReservation>),
-    ) -> DataFusionResult<Option<([u64; 2], u64, u64)>> {
-        let needs_len = self.has_length_agg();
-        if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = dict_slice {
-            let scratch = fp_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
-            fp_entry.with_resolved_entry_bytes(code, scratch, |opt| {
-                let Some(bytes) = opt else {
-                    return Ok(None);
-                };
-                let (out, _) = extract_prefix_delim_bytes(bytes, pattern, check_tail_newline);
-                super::derived_cache::replace_admitted_byte_buf(
-                    out_buf,
-                    out,
-                    sibling_cap,
-                    buf_res,
-                )?;
-                let fp = crate::oracle::vortex_scan::fp128_bytes(out);
-                let (bl, cl) = if needs_len {
-                    self.orig_lens(bytes)
-                } else {
-                    (0, 0)
-                };
-                Ok(Some((fp, bl, cl)))
-            })?
-        } else {
-            let Some(orig) = dict_slice.get_opt_bytes(code)? else {
-                return Ok(None);
-            };
-            let (out, _) = extract_prefix_delim_bytes(orig, pattern, check_tail_newline);
-            super::derived_cache::replace_admitted_byte_buf(out_buf, out, sibling_cap, buf_res)?;
-            let fp = crate::oracle::vortex_scan::fp128_bytes(out);
-            let (bl, cl) = if needs_len {
-                self.orig_lens(orig)
-            } else {
-                (0, 0)
-            };
-            Ok(Some((fp, bl, cl)))
-        }
-    }
-
-    /// Collapses one run starting at `run_start` inside `chunk_codes` under
-    /// `pattern`, returning `Ok(Some(PendingDerivedRun))` or `Ok(None)` when
-    /// `chunk_codes[run_start]` resolves to SQL `NULL`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Execution`] on cooperative cancellation or
-    /// propagates dictionary lookup errors.
-    fn collect_prefix_delim_run(
-        &mut self,
-        dict_slice: &DictValuesSlice,
-        counter: &SliceCodeCounter,
-        chunk_codes: &[u32],
-        run_start: usize,
-        cursor: &mut PrefixDelimChunkCursor<'_>,
-        cancel: Option<&CancellationToken>,
-    ) -> DataFusionResult<Option<PendingDerivedRun>> {
-        let chunk_len = chunk_codes.len();
-        let first_code = chunk_codes[run_start];
-        let Some(head) = cursor.resolve_run_head(self, dict_slice, first_code)? else {
-            return Ok(None);
-        };
-
-        let first_freq = counter.count_of(first_code);
-        let mut run = CodeRunAccum::start(first_code, first_freq);
-        if self.has_length_agg() {
-            run.record_precomputed_lengths(
-                first_freq,
-                head.blen,
-                head.clen,
-                self.has_byte_len_agg,
-                self.has_char_len_agg,
-            );
-        }
-
-        let mut next_idx = run_start + 1;
-        while next_idx < chunk_len {
-            if (next_idx & RADIX_CANCEL_POLL_MASK) == 0
-                && cancel.is_some_and(CancellationToken::is_cancelled)
-            {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            if next_idx + PREFETCH_AHEAD < chunk_len {
-                dict_slice.prefetch_code(chunk_codes[next_idx + PREFETCH_AHEAD]);
-            }
-            let c = chunk_codes[next_idx];
-            let Some((blen, clen)) =
-                cursor.try_match_next_code(self, dict_slice, first_code, head.fp, c)?
-            else {
-                break;
-            };
-            let freq = counter.count_of(c);
-            run.record_code(c, freq, cursor.is_sorted);
-            if self.has_length_agg() {
-                run.record_precomputed_lengths(
-                    freq,
-                    blen,
-                    clen,
-                    self.has_byte_len_agg,
-                    self.has_char_len_agg,
-                );
-            }
-            next_idx += 1;
-        }
-
-        let compact_rep = cursor.final_head_compact(head.compact);
-        Ok(Some(PendingDerivedRun {
-            fp: head.fp,
-            rep_code: first_code,
-            compact_rep,
-            run_count: run.count,
-            run_start,
-            next_idx,
-            min_code: run.min_code,
-            max_code: run.max_code,
-            byte_sum: run.byte_sum,
-            byte_min: run.byte_min,
-            byte_max: run.byte_max,
-            char_sum: run.char_sum,
-            char_min: run.char_min,
-            char_max: run.char_max,
-        }))
-    }
-
-    /// Looks up or builds the query-scoped cached `Fp128` key-image table and
-    /// optional per-dictionary derived group map for `dict_slice`.
-    ///
-    /// # Errors
-    ///
-    /// Propagates cooperative cancellation or dictionary lookup errors.
-    fn resolve_prefix_delim_cache_with_groups(
-        &self,
-        dict_slice: &DictValuesSlice,
-        counter: &SliceCodeCounter,
-        valid_len: usize,
-        pattern: PrefixDelimPattern,
-        cancel: Option<&CancellationToken>,
-    ) -> DataFusionResult<Option<CachedPrefixDelimLookup>> {
-        let Some(cache) = self.derived_key_cache.as_ref() else {
-            return Ok(None);
-        };
-        if let Some(hit) = cache.get_if_cached_with_groups(dict_slice.identity_key()) {
-            return Ok(Some(hit));
-        }
-        if counter.is_dense() || valid_len.saturating_mul(16) >= dict_slice.len() {
-            return cache.get_or_build_prefix_delim_with_groups(dict_slice, pattern, cancel);
-        }
-        Ok(None)
-    }
-
-    /// Executes Pass-2 native [`PrefixDelimPattern`] live-code countwalk,
-    /// folding weighted code contributions per dictionary before interning when
-    /// [`CachedDerivedDictGroups`] is available and falling back cleanly to
-    /// bounded chunked run collapse under sparse or tight-memory conditions.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if `pre_admit` rejects
-    /// accumulator growth, [`DataFusionError::Execution`] on cooperative
-    /// cancellation, or propagates dictionary lookup errors.
-    fn consume_live_codes_native_prefix_delim(
-        &mut self,
-        dict_slice: &DictValuesSlice,
-        counter: &SliceCodeCounter,
-        valid_touched: &mut Vec<u32>,
-        pattern: PrefixDelimPattern,
-        ctx: &super::super::DictFlushCtx<'_>,
-        pre_admit: &mut Option<(&mut FusedReservation, usize)>,
-    ) -> DataFusionResult<()> {
-        let cancel = ctx.cancel;
-        #[cfg(test)]
-        {
-            self.native_derived_flushes = self.native_derived_flushes.saturating_add(1);
-        }
-
-        let lookup = self.resolve_prefix_delim_cache_with_groups(
-            dict_slice,
-            counter,
-            valid_touched.len(),
-            pattern,
-            cancel,
-        )?;
-        let cached = lookup.as_ref().map(|l| Arc::clone(&l.dict));
-        let cached_groups = lookup.and_then(|l| l.groups);
-        if let Some(groups) = cached_groups.as_deref()
-            && self.try_consume_native_prefix_delim_local_fold(
-                dict_slice,
-                counter,
-                (valid_touched.as_slice(), valid_touched.capacity()),
-                (groups, pattern),
-                ctx,
-                pre_admit,
-            )?
-        {
-            return Ok(());
-        }
-
-        let is_sorted = dict_slice.is_sorted();
-        let check_tail_newline = match dict_slice {
-            DictValuesSlice::Flat(retained) => retained.flat().bytes.contains(&b'\n'),
-            DictValuesSlice::VarBinView { .. } | DictValuesSlice::FrontCodedFingerprints(_) => true,
-        };
-        let local_bytes = valid_touched.capacity().saturating_mul(size_of::<u32>());
-        let mut dict_slot: Option<u32> = None;
-        let buf_res = pre_admit.as_ref().map(|(res, _)| res.new_empty());
-        let mut cursor = PrefixDelimChunkCursor::new(
-            cached.as_deref(),
-            cached_groups.as_deref(),
-            pattern,
-            is_sorted,
-            check_tail_newline,
-            buf_res,
-        );
-        let mut resolve_scratch = DerivedRepResolveScratch::default();
-        let allow_rep_arena_grow = pre_admit.is_none();
-        let mut offset = 0_usize;
-
-        while offset < valid_touched.len() {
-            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            let reg_growth = if dict_slot.is_none() {
-                self.registry_growth_bytes(1)
-                    .saturating_add(dict_slice.owned_heap_bytes())
-            } else {
-                0
-            };
-            let chunk_len = self.pre_admit_native_derived_chunk(
-                valid_touched.len() - offset,
-                local_bytes.saturating_add(reg_growth),
-                true,
-                pre_admit,
-            )?;
-
-            if let Some(diag) = ctx.work_diag {
-                diag.deferred_materializations.add(chunk_len);
-            }
-            let active_dict_slot =
-                *dict_slot.get_or_insert_with(|| self.registry.register(dict_slice.clone()));
-            let chunk_codes = &mut valid_touched[offset..offset + chunk_len];
-            sort_prefix_delim_chunk(
-                chunk_codes,
-                is_sorted,
-                cached_groups.as_deref(),
-                cached.as_deref(),
-            );
-
-            if let Err(err) = self.fold_prefix_delim_chunk(
-                dict_slice,
-                counter,
-                chunk_codes,
-                (active_dict_slot, allow_rep_arena_grow),
-                (&mut cursor, &mut resolve_scratch),
-                cancel,
-            ) {
-                drop(cursor);
-                if let Some((reservation, external_bytes)) = pre_admit.as_mut() {
-                    let target = (*external_bytes)
-                        .saturating_add(local_bytes)
-                        .saturating_add(self.allocated_bytes());
-                    let _ = reservation.sync(target);
-                }
-                return Err(err);
-            }
-            if let Some((reservation, external_bytes)) = pre_admit.as_mut() {
-                reservation.sync(
-                    (*external_bytes)
-                        .saturating_add(local_bytes)
-                        .saturating_add(self.allocated_bytes()),
-                )?;
-            }
-            offset += chunk_len;
-        }
-        Ok(())
-    }
-
-    /// Scans one admitted prefix-delim chunk, collapsing runs of equal derived
-    /// keys into [`PendingDerivedRun`] batches and flushing them into `self`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Execution`] on cancellation or propagates
-    /// dictionary resolution and hash-table flush errors.
-    fn fold_prefix_delim_chunk(
-        &mut self,
-        dict_slice: &DictValuesSlice,
-        counter: &SliceCodeCounter,
-        chunk_codes: &[u32],
-        (active_dict_slot, allow_rep_arena_grow): (u32, bool),
-        (cursor, resolve_scratch): (
-            &mut PrefixDelimChunkCursor<'_>,
-            &mut DerivedRepResolveScratch,
-        ),
-        cancel: Option<&CancellationToken>,
-    ) -> DataFusionResult<()> {
-        let chunk_len = chunk_codes.len();
-        cursor.pending_next = None;
-        let mut run_batch = [PendingDerivedRun::EMPTY; NATIVE_DERIVED_RUN_BATCH];
-        let mut batch_len = 0_usize;
-        let mut run_start = 0_usize;
-        while run_start < chunk_len {
-            if (run_start & RADIX_CANCEL_POLL_MASK) == 0
-                && cancel.is_some_and(CancellationToken::is_cancelled)
-            {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            if run_start + PREFETCH_AHEAD < chunk_len {
-                dict_slice.prefetch_code(chunk_codes[run_start + PREFETCH_AHEAD]);
-            }
-            let Some(run) = self.collect_prefix_delim_run(
-                dict_slice,
-                counter,
-                chunk_codes,
-                run_start,
-                cursor,
-                cancel,
-            )?
-            else {
-                run_start += 1;
-                continue;
-            };
-            run_start = run.next_idx;
-            run_batch[batch_len] = run;
-            batch_len += 1;
-
-            if batch_len == NATIVE_DERIVED_RUN_BATCH || run_start >= chunk_len {
-                self.flush_pending_derived_runs(
-                    &run_batch[..batch_len],
-                    chunk_codes,
-                    active_dict_slot,
-                    (cursor.pattern, cursor.is_sorted, allow_rep_arena_grow),
-                    resolve_scratch,
-                    cancel,
-                )?;
-                batch_len = 0;
-            }
-        }
-        if batch_len > 0 {
-            self.flush_pending_derived_runs(
-                &run_batch[..batch_len],
-                chunk_codes,
-                active_dict_slot,
-                (cursor.pattern, cursor.is_sorted, allow_rep_arena_grow),
-                resolve_scratch,
-                cancel,
-            )?;
-        }
-        Ok(())
     }
 
     /// Walks one chunk of live dictionary codes under `mode` with adjacent
@@ -1898,32 +1387,6 @@ impl CodeRunAccum {
         }
     }
 
-    /// Adds precomputed `(byte_len, char_len)` for a code of weight `freq`.
-    #[inline]
-    fn record_precomputed_lengths(
-        &mut self,
-        freq: u64,
-        blen: u64,
-        clen: u64,
-        has_byte_len: bool,
-        has_char_len: bool,
-    ) {
-        if has_byte_len {
-            self.byte_sum = self
-                .byte_sum
-                .saturating_add(u128::from(blen) * u128::from(freq));
-            self.byte_min = self.byte_min.min(blen);
-            self.byte_max = self.byte_max.max(blen);
-        }
-        if has_char_len {
-            self.char_sum = self
-                .char_sum
-                .saturating_add(u128::from(clen) * u128::from(freq));
-            self.char_min = self.char_min.min(clen);
-            self.char_max = self.char_max.max(clen);
-        }
-    }
-
     /// Reads and accumulates byte/char lengths for `code` directly from
     /// `dict_slice`.
     ///
@@ -2283,22 +1746,4 @@ fn build_live_codes_batch(
     let schema = Arc::new(Schema::new(vec![Arc::clone(source_field)]));
     RecordBatch::try_new(schema, vec![col])
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
-}
-
-/// Groups unsorted chunk codes by cached local derived group id (or cached
-/// 128-bit fingerprint) so adjacent equal derived keys collapse into one run.
-fn sort_prefix_delim_chunk(
-    chunk_codes: &mut [u32],
-    is_sorted: bool,
-    cached_groups: Option<&super::derived_cache::CachedDerivedDictGroups>,
-    cached: Option<&super::derived_cache::CachedPrefixDelimDict>,
-) {
-    if is_sorted {
-        return;
-    }
-    if let Some(groups) = cached_groups {
-        chunk_codes.sort_unstable_by_key(|&code| groups.code_to_local[code as usize]);
-    } else if let Some(images) = cached {
-        chunk_codes.sort_unstable_by_key(|&code| images.fp128(code));
-    }
 }

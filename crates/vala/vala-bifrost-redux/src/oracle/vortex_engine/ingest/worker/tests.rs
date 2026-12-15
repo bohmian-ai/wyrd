@@ -1650,6 +1650,10 @@ impl<K: super::GroupKey> WorkerKeyState<K> {
             .swwc_heap
             .as_ref()
             .map_or(0, super::SwwcHeapScratch::allocated_bytes);
+        let count_front_bytes = self.count_front.as_ref().map_or(
+            0,
+            super::super::super::key_layout::CountFront::allocated_bytes,
+        );
         let null_side = self
             .null_acc
             .as_ref()
@@ -1662,6 +1666,7 @@ impl<K: super::GroupKey> WorkerKeyState<K> {
         .saturating_add(completed_scatter)
         .saturating_add(active_scatter)
         .saturating_add(swwc_heap_bytes)
+        .saturating_add(count_front_bytes)
         .saturating_add(null_side)
     }
 }
@@ -1791,4 +1796,705 @@ fn worker_incremental_allocated_bytes_matches_exhaustive_across_mutations() {
         0,
         "O(1) allocated_bytes must never walk the 2,048-partition directories"
     );
+}
+
+/// Ingests `keys` through the production fixed-width count-only entry point.
+fn ingest_u64_count_keys_for_test(
+    worker: &mut WorkerKeyState<u64>,
+    keys: &[u64],
+    aggs: &[AggKind],
+    spec: &ScatterSpec,
+    pool: &Arc<dyn MemoryPool>,
+) {
+    use super::super::super::{
+        agg_state::RowSelection,
+        german_str::{BYTE_HASHER_SEED, SharedBorrowedDictRegistry},
+        ingest::SegmentScratchBufs,
+        vector::{DecodedSegment, DictValuesCache},
+    };
+    use datafusion::common::hash_utils::LocalByteHasher;
+
+    let seg = DecodedSegment {
+        columns: Vec::new(),
+        len: keys.len(),
+    };
+    let mut bufs = SegmentScratchBufs::default();
+    let mut local_dicts = Vec::new();
+    let mut arena = StrArena::new();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let mut dict_cache = DictValuesCache::default();
+    let shared_dicts = SharedBorrowedDictRegistry::new(pool, false);
+    let mut ctx = vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
+    let mut scratch = WorkerScratch {
+        shared_dicts: &shared_dicts,
+        local_dicts: &mut local_dicts,
+        arena: &mut arena,
+        hasher: &hasher,
+        dict_cache: &mut dict_cache,
+        shared_eval: None,
+        ctx: &mut ctx,
+    };
+    super::super::fixed::ingest_fixed_slice_into_worker(
+        worker,
+        keys,
+        RowSelection::Dense,
+        (&seg, aggs, spec),
+        &mut scratch,
+        &mut bufs,
+    )
+    .expect("ingest fixed slice");
+}
+
+/// Verifies `CountFront` folds repeated non-contiguous keys on both the direct
+/// (`<= 256` partitions) and wide heap-SWWC (`> 256` partitions) scatter paths,
+/// preserving exact group counts and O(1) `allocated_bytes` accounting.
+#[test]
+fn count_front_folds_repeated_keys_and_matches_exact_accounting() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let aggs = [AggKind::CountStar];
+    let spec = ScatterSpec::build(&aggs);
+
+    for bits in [6u8, 10u8] {
+        let plan = PartitionPlan::with_bits(bits);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let mut worker =
+            WorkerKeyState::<u64>::new_with_plan(&aggs, &spec, Some(&pool), plan).expect("worker");
+        worker.enter_scatter_mode();
+
+        // Interleave 64 hot keys across 200 rounds so consecutive RLE cannot
+        // collapse them, exercising `CountFront` two-home pre-aggregation.
+        let mut keys = Vec::with_capacity(64 * 200);
+        for _ in 0..200 {
+            for k in 1u64..=64 {
+                keys.push(k);
+            }
+        }
+        ingest_u64_count_keys_for_test(&mut worker, &keys, &aggs, &spec, &pool);
+        assert_eq!(
+            worker.allocated_bytes(),
+            worker.exhaustive_allocated_bytes()
+        );
+        worker.take_oom_err().expect("scatter admitted");
+
+        assert!(
+            worker
+                .count_front
+                .as_ref()
+                .is_some_and(|f| f.allocated_bytes() > 0)
+        );
+
+        worker.flush_l2_to_parts(false);
+        assert_eq!(
+            worker.allocated_bytes(),
+            worker.exhaustive_allocated_bytes()
+        );
+        worker.take_oom_err().expect("drain admitted");
+        assert!(
+            worker.total_scattered_entries() <= 128,
+            "12,800 interleaved rows must collapse via CountFront (bits={bits}, got {})",
+            worker.total_scattered_entries()
+        );
+        assert_eq!(
+            worker.count_front.as_ref().map_or(
+                0,
+                super::super::super::key_layout::CountFront::allocated_bytes
+            ),
+            0,
+            "CountFront slot array must be released on drain"
+        );
+
+        let finished = worker.finish(0, &aggs).expect("finish");
+        let mut totals: HashMap<u64, u64> = HashMap::new();
+        for part in finished.scattered {
+            for block in part {
+                for (&k, &rl) in block.keys.iter().zip(block.run_lens.iter()) {
+                    *totals.entry(k).or_insert(0) += u64::from(rl);
+                }
+            }
+        }
+        assert_eq!(totals.len(), 64);
+        for k in 1u64..=64 {
+            assert_eq!(totals.get(&k).copied(), Some(200));
+        }
+    }
+}
+
+/// Verifies `CountFront` switches to adaptive bypass on a high-cardinality
+/// unique stream, releases its slot array back to `scatter_res`, and preserves
+/// every single key across evictions, drain, and bypassed emissions.
+#[test]
+fn count_front_switches_to_bypass_on_unique_stream_and_releases_memory() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    let plan = PartitionPlan::with_bits(6);
+    let aggs = [AggKind::CountStar];
+    let spec = ScatterSpec::build(&aggs);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let mut worker =
+        WorkerKeyState::<u64>::new_with_plan(&aggs, &spec, Some(&pool), plan).expect("worker");
+    worker.enter_scatter_mode();
+
+    let total_keys = 32_768usize;
+    let keys: Vec<u64> = (1..=total_keys as u64).collect();
+    ingest_u64_count_keys_for_test(&mut worker, &keys, &aggs, &spec, &pool);
+    worker.take_oom_err().expect("unique scatter admitted");
+    assert_eq!(
+        worker.allocated_bytes(),
+        worker.exhaustive_allocated_bytes()
+    );
+    assert_eq!(
+        worker.count_front.as_ref().map_or(
+            0,
+            super::super::super::key_layout::CountFront::allocated_bytes
+        ),
+        0,
+        "unique stream must trigger adaptive bypass and release CountFront memory"
+    );
+
+    let finished = worker.finish(0, &aggs).expect("finish");
+    let mut seen = HashSet::with_capacity(total_keys);
+    let mut total_count = 0u64;
+    for part in finished.scattered {
+        for block in part {
+            for (&k, &rl) in block.keys.iter().zip(block.run_lens.iter()) {
+                assert!(seen.insert(k), "duplicate key {k} emitted for unique input");
+                total_count += u64::from(rl);
+            }
+        }
+    }
+    assert_eq!(seen.len(), total_keys);
+    assert_eq!(total_count, total_keys as u64);
+}
+
+/// Verifies `CountFront` bypasses compressed `OnPair` keys so re-decoding never
+/// misses them, and silently falls back to bypass under tight memory headroom.
+#[test]
+fn count_front_bypasses_compressed_keys_and_tight_memory() {
+    use super::super::super::german_str::{
+        GermanStr, HashedGermanStr, StrComparisonScratch, StrStore,
+    };
+    use super::super::super::key_layout::{CountFront, CountFrontOutcome};
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use std::sync::Arc;
+
+    let mut front = CountFront::<HashedGermanStr>::with_capacity(64);
+    let store = StrStore::single(&[], &[]);
+    let mut cmp = StrComparisonScratch::default();
+    let compressed = HashedGermanStr {
+        str: GermanStr::from_compressed_dict_entry(b"compressed_tok", 0, 0),
+        hash: 0x1234_5678_9abc_def0,
+    };
+    let outcome = front
+        .probe_or_evict(compressed, compressed.hash, 1, &store, &mut cmp)
+        .expect("compressed key probe");
+    assert!(
+        matches!(outcome, CountFrontOutcome::Bypass),
+        "compressed OnPair keys must bypass CountFront so redecode sees every instance"
+    );
+
+    // Tight memory pool: enough for worker directory + 1 scatter block, too small
+    // for `CountFront` (`avail / 4` < minimum 64 slots) — must bypass without OOM.
+    let plan = PartitionPlan::with_bits(4);
+    let aggs = [AggKind::CountStar];
+    let spec = ScatterSpec::build(&aggs);
+    let dir_probe = WorkerKeyState::<u64>::new_with_plan(&aggs, &spec, None, plan).expect("probe");
+    let tight_limit = dir_probe.allocated_bytes() + 8192;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_limit));
+    let mut worker =
+        WorkerKeyState::<u64>::new_with_plan(&aggs, &spec, Some(&pool), plan).expect("worker");
+    worker.enter_scatter_mode();
+    ingest_u64_count_keys_for_test(&mut worker, &[1, 2, 3, 1, 2], &aggs, &spec, &pool);
+    worker.take_oom_err().expect("tight memory bypass succeeds");
+    assert_eq!(
+        worker
+            .count_front
+            .as_ref()
+            .map_or(0, CountFront::allocated_bytes),
+        0
+    );
+    let finished = worker.finish(0, &aggs).expect("finish");
+    let count: u64 = finished
+        .scattered
+        .iter()
+        .flatten()
+        .flat_map(|b| &b.run_lens)
+        .copied()
+        .map(u64::from)
+        .sum();
+    assert_eq!(count, 5);
+}
+
+mod batch3b_regressions {
+    use super::super::super::super::{
+        AggregateOutputMode,
+        german_str::{BYTE_HASHER_SEED, BorrowedDict, GermanStr, SharedBorrowedDictRegistry},
+        key_layout::{CompactFixed64StrKey, CountFront, FixedKeySchema, StrKeySchema},
+        memory::IngestReservationPool,
+        merge::{
+            MergeAdmission, MergeContext, MergeRunRequest, aggregate_output_partition,
+            execute_merge_partition_with_max_groups,
+        },
+        partitions::{IngestOutput, IngestPartitions, PartitionInput},
+        top_k::{BorrowedSortVal, TopKSortCol, TopKSpec},
+    };
+    use super::super::super::spill::{
+        FRAME_INDEX_INIT_CAP, SPILL_IO_BUF_BYTES, spill_store_base_bytes,
+    };
+    use super::*;
+    use arrow::array::{Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use vortex::array::{IntoArray as _, arrays::VarBinViewArray};
+
+    /// Creates a `CountStar` worker with a 64-slot `CountFront` budget and optional disk manager.
+    fn new_front_worker(
+        plan: PartitionPlan,
+        limit: usize,
+        with_disk: bool,
+    ) -> (
+        Arc<dyn MemoryPool>,
+        WorkerKeyState<u64>,
+        [AggKind; 1],
+        ScatterSpec,
+    ) {
+        let aggs = [AggKind::CountStar];
+        let spec = ScatterSpec::build(&aggs);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let mut worker =
+            WorkerKeyState::<u64>::new_with_plan(&aggs, &spec, Some(&pool), plan).expect("worker");
+        if with_disk {
+            let dm = DiskManagerBuilder::default()
+                .with_mode(DiskManagerMode::OsTmpDirectory)
+                .build()
+                .expect("disk manager");
+            worker = worker.with_disk_manager(Arc::new(dm));
+        }
+        worker.l2_budget_bytes = CountFront::<u64>::required_bytes(64) * 2;
+        assert!(worker.l2_max_entries > 0);
+        (pool, worker, aggs, spec)
+    }
+
+    /// Returns the live `CountFront` byte allocation on `worker`.
+    fn front_bytes(worker: &WorkerKeyState<u64>) -> usize {
+        worker
+            .count_front
+            .as_ref()
+            .map_or(0, CountFront::allocated_bytes)
+    }
+
+    /// Seeds `blocks` full RLE scatter blocks into `part` and returns total seeded rows.
+    fn seed_rle_blocks(
+        worker: &mut WorkerKeyState<u64>,
+        plan: PartitionPlan,
+        part: usize,
+        blocks: usize,
+    ) -> usize {
+        worker.enter_scatter_mode();
+        let cap = worker.block_records[1];
+        let seed = vec![keys_for_partition(plan, part, 1)[0]; cap];
+        let ones = vec![1u16; cap];
+        for _ in 0..blocks {
+            worker.push_scatter_rle_burst(part, &seed, &ones);
+        }
+        worker.take_oom_err().expect("seed blocks");
+        blocks * cap
+    }
+
+    /// Asserts exact pre-seal, post-seal, streamed count, and post-drop zero reservations.
+    fn assert_spill_settled(
+        worker: WorkerKeyState<u64>,
+        pool: &Arc<dyn MemoryPool>,
+        pressure: TrackedReservation,
+        aggs: &[AggKind],
+        expected_spill: usize,
+        expected_rows: u64,
+    ) {
+        let plan = worker.partition_plan();
+        assert_eq!(front_bytes(&worker), 0);
+        assert_eq!(
+            worker.scatter_preadmit_bytes(),
+            worker.allocated_bytes() + expected_spill
+        );
+        assert_eq!(
+            pool.reserved(),
+            pressure.reserved() + worker.scatter_preadmit_bytes()
+        );
+        let finished = worker.finish(0, aggs).expect("finish");
+        assert!(finished.spill.is_some());
+        assert_eq!(
+            pool.reserved(),
+            pressure.reserved() + (expected_spill - SPILL_IO_BUF_BYTES)
+        );
+        assert_eq!(
+            total_streamed_counts(&finished, plan.num_partitions(), aggs),
+            expected_rows
+        );
+        drop((finished, pressure));
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Forces first spill during `drain_count_front` and checks exact reservations.
+    fn assert_first_spill_during_drain() {
+        let (plan, limit) = (PartitionPlan::with_bits(6), 4 << 20);
+        let (pool, mut worker, aggs, spec) = new_front_worker(plan, limit, true);
+        let seeded = seed_rle_blocks(&mut worker, plan, 0, 7);
+        assert_eq!(worker.spilled_records(), 0);
+        let front_keys: Vec<u64> = (1..=4usize)
+            .flat_map(|p| std::iter::repeat_n(keys_for_partition(plan, p, 1)[0], 4))
+            .collect();
+        ingest_u64_count_keys_for_test(&mut worker, &front_keys, &aggs, &spec, &pool);
+        worker.take_oom_err().expect("front ingest");
+        assert_eq!(worker.spilled_records(), 0);
+        assert_eq!(front_bytes(&worker), CountFront::<u64>::required_bytes(64));
+
+        let expected_spill = spill_store_base_bytes(plan.num_partitions())
+            + FRAME_INDEX_INIT_CAP * size_of::<(u64, u32)>();
+        let mut pressure = TrackedReservation::new("sibling", &pool);
+        pressure
+            .sync_exact(limit - pool.reserved() - (expected_spill + 40_000))
+            .expect("pressure");
+        worker.drain_count_front();
+        worker.take_oom_err().expect("drain spill admitted");
+        assert!(worker.spilled_records() > 0);
+        assert_spill_settled(
+            worker,
+            &pool,
+            pressure,
+            &aggs,
+            expected_spill,
+            (seeded + front_keys.len()) as u64,
+        );
+    }
+
+    /// Forces `frame_index` growth (`128 -> 256`) during adaptive bypass drain.
+    fn assert_frame_index_growth_during_bypass() {
+        let (plan, limit) = (PartitionPlan::with_bits(8), 8 << 20);
+        let (pool, mut worker, aggs, spec) = new_front_worker(plan, limit, true);
+        let seed_128: Vec<u64> = (0..FRAME_INDEX_INIT_CAP)
+            .map(|p| keys_for_partition(plan, p, 1)[0])
+            .collect();
+        worker.ingest_fixed_count_star_l2(&seed_128, &aggs);
+        worker.flush_l2_to_parts(true);
+        assert!(worker.spill_completed_blocks() > 0);
+        let growth = FRAME_INDEX_INIT_CAP * size_of::<(u64, u32)>();
+        assert_eq!(
+            worker
+                .spill_store
+                .as_ref()
+                .expect("spill")
+                .next_offset_growth_bytes(0),
+            growth
+        );
+
+        let seeded = seed_rle_blocks(&mut worker, plan, 1, 32);
+        let spilled_before = worker.spilled_records();
+        let mut pressure = TrackedReservation::new("sibling", &pool);
+        pressure
+            .sync_exact(limit - pool.reserved() - 32_000)
+            .expect("pressure");
+
+        let mut stream: Vec<u64> = (2..64usize)
+            .map(|slot| {
+                (0u64..10_000_000)
+                    .find(|&k| {
+                        let h = k.hash_fixed();
+                        plan.partition_for_hash(h) == slot && (h >> 58) as usize == slot
+                    })
+                    .expect("slot key")
+            })
+            .collect();
+        stream.extend(
+            (0u64..10_000_000)
+                .filter(|&k| {
+                    let h = k.hash_fixed();
+                    plan.partition_for_hash(h) == 0 && (h >> 58) == 0
+                })
+                .take(130),
+        );
+        ingest_u64_count_keys_for_test(&mut worker, &stream, &aggs, &spec, &pool);
+        worker.take_oom_err().expect("bypass drain admitted");
+        assert!(worker.spilled_records() > spilled_before);
+        assert_eq!(
+            worker
+                .spill_store
+                .as_ref()
+                .expect("spill")
+                .next_offset_growth_bytes(0),
+            0
+        );
+        let expected_spill = spill_store_base_bytes(plan.num_partitions()) + growth * 2;
+        assert_spill_settled(
+            worker,
+            &pool,
+            pressure,
+            &aggs,
+            expected_spill,
+            (seed_128.len() + seeded + stream.len()) as u64,
+        );
+    }
+
+    /// Regression for P1 #1: `drain_count_front` preserves spill reservations
+    /// across first spill, bypass frame-index growth, cancellation, and OOM.
+    #[test]
+    fn count_front_drain_preserves_spill_reservations() {
+        assert_first_spill_during_drain();
+        assert_frame_index_growth_during_bypass();
+        let plan = PartitionPlan::with_bits(4);
+        let drain_keys: Vec<u64> = (0..8usize)
+            .map(|p| keys_for_partition(plan, p, 1)[0])
+            .collect();
+        for is_cancel in [true, false] {
+            let limit = 1 << 20;
+            let (pool, worker, aggs, spec) = new_front_worker(plan, limit, false);
+            let cancel = CancellationToken::new();
+            let mut worker = worker.with_cancel(cancel.clone());
+            worker.enter_scatter_mode();
+            ingest_u64_count_keys_for_test(&mut worker, &drain_keys, &aggs, &spec, &pool);
+            assert!(front_bytes(&worker) > 0);
+            let mut pressure = TrackedReservation::new("sibling", &pool);
+            if is_cancel {
+                cancel.cancel();
+            } else {
+                pressure
+                    .sync_exact(limit - pool.reserved() - 1024)
+                    .expect("pressure");
+            }
+            worker.drain_count_front();
+            let Err(err) = worker.finish(0, &aggs) else {
+                panic!("expected drain error");
+            };
+            if is_cancel {
+                assert!(matches!(err, DataFusionError::Execution(m) if m == "query cancelled"));
+            } else {
+                assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+            }
+            drop(pressure);
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
+
+    /// Collects `(string_key, count)` pairs from `batches` into a sorted map.
+    fn collect_str_counts(batches: &[arrow::record_batch::RecordBatch]) -> BTreeMap<String, i64> {
+        let mut out = BTreeMap::new();
+        for b in batches {
+            let strs = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("s");
+            let cnts = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("n");
+            for r in 0..b.num_rows() {
+                out.insert(strs.value(r).to_owned(), cnts.value(r));
+            }
+        }
+        out
+    }
+
+    /// Runs worker L2/scatter ingest and final merge for one colliding 128-bit
+    /// fingerprint key triplet `(a0, b1, a1)` and asserts exact separation.
+    fn assert_fp128_worker_and_merge_separates<K: GroupKey>(
+        (a0, b1, a1): (K, K, K),
+        dicts: &[BorrowedDict],
+        ctx: &MergeContext<'_>,
+        pool: &Arc<dyn MemoryPool>,
+    ) {
+        let (plan, arena) = (PartitionPlan::with_bits(4), StrArena::new());
+        let h = a0.hash_key(ctx.store, ctx.hasher);
+        assert_eq!(b1.hash_key(ctx.store, ctx.hasher), h);
+        assert_eq!(a1.hash_key(ctx.store, ctx.hasher), h);
+        let mut w =
+            WorkerKeyState::<K>::new_with_plan(ctx.aggs, ctx.scatter_spec, Some(pool), plan)
+                .expect("collision worker");
+        w.ingest_count_run(a0, h, 3, ctx.aggs, dicts, &arena);
+        w.ingest_count_run(b1, h, 5, ctx.aggs, dicts, &arena);
+        w.enter_scatter_mode();
+        w.ingest_count_run(a1, h, 7, ctx.aggs, dicts, &arena);
+        w.ingest_count_run(b1, h, 2, ctx.aggs, dicts, &arena);
+        let mut fin = w.finish(0, ctx.aggs).expect("finish");
+        let p = plan.partition_for_hash(h);
+        let inp = PartitionInput {
+            flushed: std::mem::take(&mut fin.flushed[p]),
+            scattered: std::mem::take(&mut fin.scattered[p]),
+            ..Default::default()
+        };
+        let s_schema = StrKeySchema {
+            proj_col: 0,
+            data_type: DataType::Utf8,
+            nullable: true,
+        };
+        let to_str = |k: Option<K>| {
+            k.and_then(GroupKey::output_string)
+                .unwrap_or(GermanStr::NULL)
+        };
+        let mut tracked = TrackedReservation::new("fp128_collision_merge", pool);
+        let batches = execute_merge_partition_with_max_groups(
+            inp,
+            ctx,
+            &mut tracked,
+            64,
+            &|k, _| BorrowedSortVal::German(to_str(k)),
+            &|ks| {
+                let raw: Vec<_> = ks.iter().copied().map(to_str).collect();
+                Ok(vec![s_schema.decode_keys(&raw, ctx.store)?])
+            },
+        )
+        .expect("final merge");
+        let got = collect_str_counts(&batches);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got.get("alpha_merge_collision"), Some(&10));
+        assert_eq!(got.get("bravo_merge_collision"), Some(&7));
+        drop((batches, tracked, fin));
+    }
+
+    /// Verifies exact group separation across worker scatter and final merge
+    /// for `HashedGermanStr`, `CompactFixed64StrKey`, and `(u128, HashedGermanStr)`
+    /// when unequal strings across two dictionaries share identical 128-bit fps.
+    #[test]
+    fn fp128_cross_dict_collision_separates_groups_in_worker_and_final_merge() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+        let reg = SharedBorrowedDictRegistry::new(&pool, false);
+        let mut vx = vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
+        let d0 = VarBinViewArray::from_iter_str(["alpha_merge_collision"]).into_array();
+        let d1 = VarBinViewArray::from_iter_str(["bravo_merge_collision", "alpha_merge_collision"])
+            .into_array();
+        let (slot0, _) = reg.get_or_decode_varbinview(&d0, &mut vx).expect("d0");
+        let (slot1, _) = reg.get_or_decode_varbinview(&d1, &mut vx).expect("d1");
+        let frozen = reg.freeze().expect("freeze");
+        let d = frozen.as_slice();
+        let (store, aggs) = (StrStore::new(d, &[]), [AggKind::CountStar]);
+        let (spec, hasher) = (
+            ScatterSpec::build(&aggs),
+            LocalByteHasher::with_seed(BYTE_HASHER_SEED),
+        );
+        let ingest_res = IngestReservationPool::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, true),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let ctx = MergeContext {
+            aggs: &aggs,
+            scatter_spec: &spec,
+            mode: AggregateOutputMode::Final,
+            having: &[],
+            top_k: None,
+            num_key_cols: 1,
+            arrow_rows: false,
+            store: &store,
+            hasher: &hasher,
+            output_schema: &schema,
+            ingest_res: &ingest_res,
+        };
+        let (fp_lo, fp_hi) = (0xfeed_face_dead_beef_u64, 0x9988_7766_5544_3322_u64);
+        let a0 = HashedGermanStr::new(GermanStr::from_fp128_dict_entry(slot0, 0, fp_hi), fp_lo);
+        let b1 = HashedGermanStr::new(GermanStr::from_fp128_dict_entry(slot1, 0, fp_hi), fp_lo);
+        let a1 = HashedGermanStr::new(GermanStr::from_fp128_dict_entry(slot1, 1, fp_hi), fp_lo);
+        let c64 = |h: HashedGermanStr| CompactFixed64StrKey::new(42, h.str, h.hash);
+        let wide = ((42u128, a0), (42u128, b1), (42u128, a1));
+        assert_fp128_worker_and_merge_separates((a0, b1, a1), d, &ctx, &pool);
+        assert_fp128_worker_and_merge_separates((c64(a0), c64(b1), c64(a1)), d, &ctx, &pool);
+        assert_fp128_worker_and_merge_separates(wide, d, &ctx, &pool);
+        drop(frozen);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies `run_merge_parts` shares ONE stripe-wide `StreamingTopK` heap
+    /// across multiple packed merge batches in one stripe.
+    #[test]
+    fn stripe_wide_streaming_topk_reuses_one_heap_across_multiple_batches() {
+        let (plan, aggs) = (PartitionPlan::with_bits(3), [AggKind::CountStar]);
+        let spec = ScatterSpec::build(&aggs);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let top_k = TopKSpec {
+            limit: 3,
+            sort_cols: Arc::from([
+                TopKSortCol {
+                    output_col: 1,
+                    descending: true,
+                    nulls_first: false,
+                },
+                TopKSortCol {
+                    output_col: 0,
+                    descending: false,
+                    nulls_first: false,
+                },
+            ]),
+        };
+        let parts: Box<[_]> = (0..plan.num_partitions())
+            .map(|p| {
+                let keys = keys_for_partition(plan, p, 250);
+                let accs = (0..keys.len())
+                    .map(|i| AccSlot {
+                        lo: (p as u64 + 1) * 1_000 + i as u64,
+                        hi: 0,
+                    })
+                    .collect();
+                Mutex::new(Some(PartitionInput {
+                    flushed: vec![FlushedPart {
+                        keys,
+                        accs,
+                        depot: None,
+                    }],
+                    ..Default::default()
+                }))
+            })
+            .collect();
+        let mut data = IngestPartitions::FixedU64 {
+            schema: FixedKeySchema::try_new(&[(0, DataType::Int64, false)], 64, false).expect("k"),
+            parts,
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 << 10));
+        let merge_grant =
+            MergeAdmission::acquire(&mut data, &aggs, Some(&top_k), &pool, 1).expect("admission");
+        assert!(merge_grant.batch_count() >= 3);
+        let ingest = IngestOutput {
+            borrowed_dicts: SharedBorrowedDictRegistry::new(&pool, false)
+                .freeze()
+                .expect("dicts"),
+            worker_arenas: Vec::new(),
+            partition_plan: plan,
+            data,
+            total_rows: 2_000,
+            ingest_reservations: IngestReservationPool::default(),
+            merge_grant,
+        };
+        let batches = aggregate_output_partition(MergeRunRequest {
+            out_part: 0,
+            num_out_parts: 1,
+            ingest: &ingest,
+            aggs: &aggs,
+            scatter_spec: &spec,
+            mode: AggregateOutputMode::Final,
+            having: &[],
+            top_k: Some(&top_k),
+            output_schema: &schema,
+            memory_pool: &pool,
+        })
+        .expect("merge");
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 3);
+        let cnts = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("cnt");
+        assert_eq!(cnts.values(), &[8_249, 8_248, 8_247]);
+        drop((batches, ingest));
+        assert_eq!(pool.reserved(), 0);
+    }
 }

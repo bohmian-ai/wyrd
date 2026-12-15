@@ -625,8 +625,16 @@ fn scatter_partials_into_radix_buckets(
     cancel: Option<&CancellationToken>,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> DataFusionResult<ScatteredRadixPartials> {
-    let base_parts = target_partitions.max(1).next_power_of_two();
     let est_total_bytes: usize = partials.iter().map(|(acc, _)| acc.allocated_bytes()).sum();
+    let is_derived_fp = partials.iter().any(|(acc, _)| acc.is_derived_fp());
+    let base_parts = if is_derived_fp && est_total_bytes >= 4 * 1024 * 1024 {
+        target_partitions
+            .max(1)
+            .next_power_of_two()
+            .saturating_mul(4)
+    } else {
+        target_partitions.max(1).next_power_of_two()
+    };
     let target_part_bytes = match (has_top_k, pool.memory_limit()) {
         (true, MemoryLimit::Finite(limit)) => {
             let avail = limit.saturating_sub(pool.reserved());
@@ -636,7 +644,12 @@ fn scatter_partials_into_radix_buckets(
         (true, _) => TARGET_TOPK_RADIX_PART_BYTES,
         (false, _) => TARGET_RADIX_PART_BYTES,
     };
-    let byte_parts = est_total_bytes
+    let effective_total_bytes = if is_derived_fp {
+        est_total_bytes.saturating_mul(2)
+    } else {
+        est_total_bytes
+    };
+    let byte_parts = effective_total_bytes
         .div_ceil(target_part_bytes)
         .max(1)
         .next_power_of_two();
@@ -797,7 +810,17 @@ async fn run_radix_merge_worker(
         cancel: cancel_opt.as_ref(),
         pool: &shared.pool,
         worker_budget: shared.worker_budget,
-        dest_acc: DictGroupAccumulator::new(&shared.spec.aggs),
+        dest_acc: {
+            let mut acc = DictGroupAccumulator::new(&shared.spec.aggs);
+            if let Some(pattern) = shared
+                .sources
+                .iter()
+                .find_map(DictGroupAccumulator::derived_fp_pattern)
+            {
+                acc.init_derived_fp_pattern(pattern);
+            }
+            acc
+        },
         slot_remap: MergeSlotRemapScratch::default(),
         dest_res: FusedReservation::new(
             format!("FusedDictGroupExec[merge_dest:{worker_idx}]"),

@@ -281,7 +281,7 @@ fn derived_dict_cache_canonical_id_and_cached_orig_lengths_skip_source_refetch()
         .expect("flush");
     }
     assert_eq!(acc.native_derived_flushes(), DICTS);
-    assert_eq!(shared_cache.hit_miss_counts().1, DICTS);
+    assert_eq!(shared_cache.hit_miss_counts(), (0, 0));
     let total_urls = DICTS * URLS_PER_DICT;
     let interns = acc.derived_key_interns();
     assert!(
@@ -295,6 +295,7 @@ fn derived_dict_cache_canonical_id_and_cached_orig_lengths_skip_source_refetch()
     expected_acc
         .consume_fallback_arrow(&arrow_arr, None, &source_field, Some(&regex_expr), None)
         .expect("fallback");
+    assert_eq!(acc.len(), expected_acc.len());
 
     let out_schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Utf8, true),
@@ -406,12 +407,11 @@ fn assert_byte_only_and_multi_dict_bounds(
         byte_acc.char_len_evals, 0,
         "byte-only demand must not scan UTF-8 character lengths"
     );
-    let cached = shared_cache
-        .get_if_cached(slice.identity_key())
-        .expect("dictionary key images cached");
-    assert_eq!(cached.len(), D);
-    assert!(cached.fingerprints.capacity() * size_of::<[u64; 2]>() <= 16 * D);
-    drop(cached);
+    assert_eq!(
+        shared_cache.hit_miss_counts(),
+        (0, 0),
+        "direct single-pass fold must not allocate a dict-wide derived cache"
+    );
     let batch = byte_acc
         .emit_batch(
             &out_schema,
@@ -495,12 +495,17 @@ fn assert_sparse_char_len_demand_bounded(
             Some((&mut char_res, 0)),
         )
         .expect("char-length flush");
-    assert!(
-        shared_cache
-            .get_if_cached(sparse_slice.identity_key())
-            .is_some()
+    assert_eq!(
+        shared_cache.hit_miss_counts(),
+        (0, 0),
+        "direct single-pass sparse fold must not allocate a dict-wide derived cache"
     );
     assert!(char_acc.char_len_evals > 0 && char_acc.char_len_evals <= L);
+    let sparse_interns = char_acc.derived_key_interns();
+    assert!(
+        sparse_interns > 0 && sparse_interns <= L,
+        "sparse derived interns {sparse_interns} must scale with live codes ({L}), not dict len ({SPARSE_D})"
+    );
     let batch = char_acc
         .emit_batch(
             out_schema,
@@ -653,9 +658,10 @@ fn assert_prefix_delim_oom_and_cancel(
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Runs two workers sharing a [`super::DerivedDictKeyCache`] over `dict_slice`,
-/// verifying cache reuse (`(1, 1)`), bit-identical parity against DataFusion
-/// fallback evaluation, and zero memory reservation settlement.
+/// Runs two workers over `dict_slice`, verifying direct single-pass native
+/// execution without dict-wide cache build allocations (`(0, 0)`), bit-identical
+/// parity against DataFusion fallback evaluation, and zero memory reservation
+/// settlement.
 ///
 /// # Panics
 /// Panics if flush, cache hit/miss, parity, or settlement assertions fail.
@@ -696,7 +702,7 @@ fn assert_native_prefix_delim_two_worker_parity(
 
     assert_eq!(w0.native_derived_flushes(), 1);
     assert_eq!(w1.native_derived_flushes(), 1);
-    assert_eq!(shared_cache.hit_miss_counts(), (1, 1));
+    assert_eq!(shared_cache.hit_miss_counts(), (0, 0));
     w0.clear_derived_key_cache();
     w1.clear_derived_key_cache();
     drop(shared_cache);
@@ -1297,16 +1303,17 @@ fn build_nullable_front_coded_entry(
     )
 }
 
-/// Verifies forced 64-bit hash collisions (`same fp_lo, distinct fp_hi`)
-/// separate into distinct derived groups.
+/// Verifies that a deliberate 64-bit primary hash collision across distinct
+/// derived keys separates into distinct derived groups via the production
+/// [`super::DerivedFpGroupKeys::intern_derived_bytes_fast`] path.
 fn assert_derived_forced_64bit_collision(
-    flush_ctx: &crate::oracle::fused::dictionary::DictFlushCtx<'_>,
     out_schema: &Arc<Schema>,
-    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     vx_ctx: &mut vortex::array::ExecutionCtx,
 ) {
-    use super::{CachedPrefixDelimDict, DerivedDictKeyCache};
-    use crate::oracle::fused::memory::FusedReservation;
+    use super::derived_cache::{DERIVED_FP128_SECONDARY_SEED, FastDerivedKey};
+    use super::{DerivedFpGroupKeys, DerivedFpRep, DerivedRepResolveScratch};
+    use crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern;
+    use datafusion::common::hash_utils::LocalByteHasher;
 
     let coll_slice = make_vbv_slice(
         [
@@ -1315,32 +1322,35 @@ fn assert_derived_forced_64bit_collision(
         ],
         vx_ctx,
     );
-    let coll_cache = Arc::new(DerivedDictKeyCache::new(Arc::clone(pool)));
-    {
-        let mut guard = coll_cache.entries.write().expect("write lock");
-        let slot = Arc::new(super::PrefixDelimCacheSlot::new());
-        let _ = slot.ready.set(Arc::new(CachedPrefixDelimDict {
-            fingerprints: vec![[0xDEAD_BEEF_u64, 1], [0xDEAD_BEEF_u64, 2]],
-            validity: None,
-            _pin: coll_slice.clone(),
-            _reservation: FusedReservation::new("coll_test", pool),
-            adjacent_reuses: 0,
-            entries_visited: 2,
-        }));
-        guard.slots.insert(coll_slice.identity_key(), slot);
-    }
-    let coll_counter = make_all_valid_counter(2, &[0_u32, 1_u32]);
     let mut coll_acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
-    coll_acc.set_derived_key_cache(Some(Arc::clone(&coll_cache)));
-    let mut coll_res = FusedReservation::new("coll_res", pool);
-    coll_acc
-        .consume_live_codes_with_reservation(
-            coll_slice,
-            &coll_counter,
-            flush_ctx,
-            Some((&mut coll_res, 0)),
-        )
-        .expect("flush collision");
+    let slot = coll_acc.registry.register(coll_slice);
+    let mut keys = DerivedFpGroupKeys::new(PrefixDelimPattern { strip_www: true });
+    let secondary = LocalByteHasher::with_seed(DERIVED_FP128_SECONDARY_SEED);
+    let mut scratch = DerivedRepResolveScratch::default();
+    let forced_lo = 0xDEAD_BEEF_u64;
+    for (code, derived) in [
+        (0_u32, b"coll-a.example".as_slice()),
+        (1_u32, b"coll-b.example".as_slice()),
+    ] {
+        let (gid, is_new) = keys
+            .intern_derived_bytes_fast(
+                FastDerivedKey {
+                    fp_lo: forced_lo,
+                    bytes: derived,
+                    rep: DerivedFpRep::DictCode { slot, code },
+                },
+                &secondary,
+                &coll_acc.registry,
+                &mut scratch,
+                true,
+            )
+            .expect("intern colliding 64-bit derived key");
+        if is_new {
+            coll_acc.push_new_group();
+        }
+        coll_acc.count_lanes[0][gid] = coll_acc.count_lanes[0][gid].saturating_add(1);
+    }
+    coll_acc.derived_fp_keys = Some(keys);
     let coll_batch = coll_acc
         .emit_batch(
             out_schema,
@@ -1636,7 +1646,7 @@ fn derived_dictionary_keys_build_images_in_one_pass() {
     assert!(fp_entry.resolve_block_calls() > resolves_before_emit);
     assert_derived_one_pass_counts_and_stream_oom(&extract_key_count_map(&batch), &fp_entry);
 
-    assert_derived_forced_64bit_collision(&flush_ctx, &out_schema, &pool, &mut vx_ctx);
+    assert_derived_forced_64bit_collision(&out_schema, &mut vx_ctx);
     let null_first_acc = build_and_assert_null_first_derived_acc(
         &dict_slice,
         dict_len,
@@ -1845,8 +1855,40 @@ fn assert_uncached_miss_scratch_reuse(
         Some((&mut res, 0)),
     )
     .expect("uncached front-coded flush");
+    let dense_metrics = snapshot_front_coded_resolve_metrics();
+    assert_eq!(dense_metrics.valid_misses, 0);
+    assert_eq!(dense_metrics.warm_resolution_alloc_calls, 0);
+    assert_eq!(dense_metrics.warm_resolution_realloc_calls, 0);
+    assert_eq!(dense_metrics.warm_resolution_allocated_bytes, 0);
+    assert_eq!(acc.keys().arena().slab_bytes(), 0);
+
+    // Sparse uncached flush (`live * 32 < dict_len`) exercises per-code
+    // `FrontCodedStringResolver` scratch reuse with zero warm allocs.
+    let sparse_n = (n / 64).max(1);
+    let mut sparse_counter = SliceCodeCounter::default();
+    sparse_counter.prepare_for_dict(n);
+    let sparse_codes: Vec<u32> = (0..u32::try_from(sparse_n).expect("fits"))
+        .map(|i| i * 64)
+        .collect();
+    sparse_counter
+        .consume_tile(PrimitiveTile {
+            values: &sparse_codes,
+            validity: TileValidity::AllValid,
+        })
+        .expect("consume sparse tile");
+    let mut sparse_acc = DictGroupAccumulator::new(&aggs);
+    let mut sparse_res = FusedReservation::new("uncached_sparse_fc_flush", pool);
+    reset_front_coded_resolve_metrics();
+    sparse_acc
+        .consume_live_codes_with_reservation(
+            DictValuesSlice::FrontCodedFingerprints(Arc::clone(fp_entry)),
+            &sparse_counter,
+            flush_ctx,
+            Some((&mut sparse_res, 0)),
+        )
+        .expect("sparse uncached front-coded flush");
     let miss_metrics = snapshot_front_coded_resolve_metrics();
-    assert_eq!(miss_metrics.valid_misses, n);
+    assert_eq!(miss_metrics.valid_misses, sparse_n);
     assert_eq!(miss_metrics.memo_hits, 0);
     assert_eq!(miss_metrics.scratch_constructions, 1);
     assert_eq!(miss_metrics.consumer_registrations, 1);
@@ -1854,7 +1896,8 @@ fn assert_uncached_miss_scratch_reuse(
     assert_eq!(miss_metrics.warm_resolution_alloc_calls, 0);
     assert_eq!(miss_metrics.warm_resolution_realloc_calls, 0);
     assert_eq!(miss_metrics.warm_resolution_allocated_bytes, 0);
-    assert_eq!(acc.keys().arena().slab_bytes(), 0);
+    assert_eq!(sparse_acc.len(), sparse_n);
+    drop((sparse_acc, sparse_res));
 
     let batch = acc
         .emit_batch(
@@ -1956,6 +1999,7 @@ fn assert_memo_hit_scratch_reuse(
     };
 
     const MEMO_N: usize = 1_024;
+    const SPARSE_MEMO_N: usize = 16;
     let compressed_arr = compress_front_coded_onpair_pco(&raw_entries[..MEMO_N]);
     let compressed_entry = Arc::new(
         CachedFrontCodedFingerprintsEntry::new_for_test(
@@ -1994,14 +2038,46 @@ fn assert_memo_hit_scratch_reuse(
             Some((&mut memo_res, 0)),
         )
         .expect("memo hit flush");
+    let dense_hit_metrics = snapshot_front_coded_resolve_metrics();
+    assert_eq!(dense_hit_metrics.valid_misses, 0);
+    assert_eq!(dense_hit_metrics.memo_hit_alloc_calls, 0);
+    assert_eq!(dense_hit_metrics.memo_hit_realloc_calls, 0);
+    assert_eq!(dense_hit_metrics.memo_hit_allocated_bytes, 0);
+    assert_eq!(memo_acc.len(), MEMO_N);
+
+    // Sparse flush (`live * 32 < MEMO_N`) exercises per-code memo-hit lookup
+    // with zero block re-decodes and zero allocations.
+    let mut sparse_memo_counter = SliceCodeCounter::default();
+    sparse_memo_counter.prepare_for_dict(MEMO_N);
+    let sparse_memo_codes: Vec<u32> = (0..u32::try_from(SPARSE_MEMO_N).expect("fits"))
+        .map(|i| i * 64)
+        .collect();
+    sparse_memo_counter
+        .consume_tile(PrimitiveTile {
+            values: &sparse_memo_codes,
+            validity: TileValidity::AllValid,
+        })
+        .expect("consume sparse memo codes");
+    let mut sparse_memo_acc = DictGroupAccumulator::new(&aggs);
+    let mut sparse_memo_res = FusedReservation::new("sparse_memo_hit_flush", pool);
+    reset_front_coded_resolve_metrics();
+    sparse_memo_acc
+        .consume_live_codes_with_reservation(
+            DictValuesSlice::FrontCodedFingerprints(Arc::clone(&compressed_entry)),
+            &sparse_memo_counter,
+            flush_ctx,
+            Some((&mut sparse_memo_res, 0)),
+        )
+        .expect("sparse memo hit flush");
     let hit_metrics = snapshot_front_coded_resolve_metrics();
-    assert_eq!(hit_metrics.memo_hits, MEMO_N);
+    assert_eq!(hit_metrics.memo_hits, SPARSE_MEMO_N);
     assert_eq!(hit_metrics.valid_misses, 0);
     assert_eq!(compressed_entry.decoded_compressed_views(), views_before);
     assert_eq!(hit_metrics.scratch_growths, 0);
     assert_eq!(hit_metrics.memo_hit_alloc_calls, 0);
     assert_eq!(hit_metrics.memo_hit_realloc_calls, 0);
     assert_eq!(hit_metrics.memo_hit_allocated_bytes, 0);
+    assert_eq!(sparse_memo_acc.len(), SPARSE_MEMO_N);
 }
 
 fn assert_decode_and_tight_pool_refusal(

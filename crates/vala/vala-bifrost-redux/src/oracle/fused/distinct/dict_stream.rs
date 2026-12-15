@@ -1,3 +1,4 @@
+use super::grouped_stream::{DEDUP_EMPTY_PART_U16, DedupInsertOutcome};
 use super::{
     ArenaStr, ByteArena, DISTINCT_SWWC_BURST, DataFusionError, DataFusionResult, DataType,
     DictCodeRef, DictComparisonScratch, DictRegistry, DistinctValKind, DistinctValue, IngestBudget,
@@ -64,22 +65,16 @@ impl<V: DistinctValue> DictDistinctPair<V> {
     }
 }
 
-/// One slot inside a worker's direct-mapped [`DictLocalDedupFront`].
-#[derive(Clone, Copy)]
-struct DictDirectDedupSlot<V: DistinctValue> {
-    /// Non-zero 64-bit mixed pair hash (`0` denotes empty slot).
-    hash: u64,
-    /// Resident 8-byte dictionary group key.
-    key: DictCodeRef,
-    /// Resident distinct value.
-    val: V,
-}
-
-/// Adaptive L2-resident direct-mapped dedup front for [`DictDistinctPair<V>`]
-/// streams. Resolves bytes from [`DictRegistry`] only on hash match.
+/// Adaptive L2-resident 2-way LRU pair accumulator for [`DictDistinctPair<V>`]
+/// streams. Keeps compact 24-byte pairs in `slots` with a parallel 32 KiB
+/// `u16` partition-index array (`DEDUP_EMPTY_PART_U16` denotes an empty slot),
+/// retaining pairs until eviction or ingest end and resolving dictionary bytes
+/// only on hash match.
 struct DictLocalDedupFront<V: DistinctValue> {
-    /// Lazily allocated direct-mapped slots (`0` or [`LOCAL_DEDUP_DIRECT_SLOTS`]).
-    slots: Vec<DictDirectDedupSlot<V>>,
+    /// Lazily allocated 2-way bucketed pairs (`0` or [`LOCAL_DEDUP_DIRECT_SLOTS`]).
+    slots: Vec<DictDistinctPair<V>>,
+    /// Parallel `u16` partition index per slot (`DEDUP_EMPTY_PART_U16` = empty).
+    parts: Vec<u16>,
     /// Consecutive misses since last hit.
     miss_streak: u32,
     /// Remaining pairs to skip probing while in adaptive bypass mode.
@@ -88,10 +83,9 @@ struct DictLocalDedupFront<V: DistinctValue> {
     cmp_scratch: DictComparisonScratch,
     /// Duplicates absorbed before SWWC scatter.
     hits: usize,
-    /// Distinct slots populated at least once.
-    #[cfg(test)]
+    /// Live resident pairs currently retained in `self.slots`.
     occupied: usize,
-    /// Slot overwrites on collision.
+    /// 2-way LRU slot evictions emitted to SWWC scatter.
     #[cfg(test)]
     evictions: usize,
     /// Pairs that skipped probing due to adaptive bypass mode.
@@ -106,11 +100,11 @@ impl<V: DistinctValue> DictLocalDedupFront<V> {
     const fn new() -> Self {
         Self {
             slots: Vec::new(),
+            parts: Vec::new(),
             miss_streak: 0,
             bypass_remaining: 0,
             cmp_scratch: DictComparisonScratch::new(),
             hits: 0,
-            #[cfg(test)]
             occupied: 0,
             #[cfg(test)]
             evictions: 0,
@@ -119,19 +113,38 @@ impl<V: DistinctValue> DictLocalDedupFront<V> {
         }
     }
 
-    /// Fast warm-path probe/update once `self.slots` is already initialized.
+    /// Computes the aligned 2-way bucket start index (`even`) for `pair_hash`.
+    #[inline]
+    fn bucket_start(pair_hash: u64) -> usize {
+        usize::try_from(pair_hash & ((LOCAL_DEDUP_DIRECT_SLOTS - 2) as u64))
+            .expect("2-way dict dedup bucket index fits in usize")
+    }
+
+    /// Records a miss and enters adaptive bypass mode once `miss_streak`
+    /// reaches [`LOCAL_DEDUP_BYPASS_MISS_STREAK`].
+    #[inline]
+    fn record_miss(&mut self) {
+        self.miss_streak = self.miss_streak.saturating_add(1);
+        if self.miss_streak >= LOCAL_DEDUP_BYPASS_MISS_STREAK {
+            self.bypass_remaining = LOCAL_DEDUP_REPROBE_INTERVAL;
+        }
+    }
+
+    /// Fast warm-path 2-way LRU probe/retain/evict once `self.slots` is
+    /// initialized, preserving exact dictionary key equality on hash matches.
     ///
     /// # Errors
     ///
     /// Propagates front-coded dictionary comparison errors from
     /// [`DictRegistry::try_eq_ref`].
     #[inline]
-    fn try_absorb_warm(
+    fn probe_or_evict_warm(
         &mut self,
         pair: DictDistinctPair<V>,
+        part_idx: usize,
         arena: &ByteArena,
         dicts: &DictRegistry,
-    ) -> DataFusionResult<bool> {
+    ) -> DataFusionResult<DedupInsertOutcome<(DictDistinctPair<V>, usize)>> {
         if self.bypass_remaining > 0 {
             self.bypass_remaining -= 1;
             #[cfg(test)]
@@ -141,116 +154,112 @@ impl<V: DistinctValue> DictLocalDedupFront<V> {
             if self.bypass_remaining == 0 {
                 self.miss_streak = LOCAL_DEDUP_BYPASS_MISS_STREAK - LOCAL_DEDUP_REPROBE_WINDOW;
             }
-            return Ok(false);
+            return Ok(DedupInsertOutcome::Bypass);
         }
-        let nz_hash = if pair.pair_hash == 0 {
-            1
-        } else {
-            pair.pair_hash
-        };
-        let slot_idx = usize::try_from(nz_hash & ((LOCAL_DEDUP_DIRECT_SLOTS - 1) as u64))
-            .expect("direct dedup slot index fits in usize");
-        let slot = &mut self.slots[slot_idx];
-        if slot.hash == nz_hash
-            && slot.val.eq_val(pair.val, arena)
-            && dicts.try_eq_ref(slot.key, pair.key, &mut self.cmp_scratch)?
+        let s0 = Self::bucket_start(pair.pair_hash);
+        let s1 = s0 + 1;
+        let part_u16 = u16::try_from(part_idx).expect("partition index fits in u16");
+        debug_assert_ne!(part_u16, DEDUP_EMPTY_PART_U16);
+        let p0 = self.parts[s0];
+        if p0 == DEDUP_EMPTY_PART_U16 {
+            self.slots[s0] = pair;
+            self.parts[s0] = part_u16;
+            self.occupied = self.occupied.saturating_add(1);
+            self.record_miss();
+            return Ok(DedupInsertOutcome::Retained);
+        }
+        let slot0 = self.slots[s0];
+        if slot0.pair_hash == pair.pair_hash
+            && slot0.val.eq_val(pair.val, arena)
+            && dicts.try_eq_ref(slot0.key, pair.key, &mut self.cmp_scratch)?
         {
             self.miss_streak = 0;
             self.hits = self.hits.saturating_add(1);
-            return Ok(true);
+            return Ok(DedupInsertOutcome::Hit);
         }
+        let p1 = self.parts[s1];
+        if p1 == DEDUP_EMPTY_PART_U16 {
+            self.slots[s1] = pair;
+            self.parts[s1] = part_u16;
+            self.occupied = self.occupied.saturating_add(1);
+            self.record_miss();
+            return Ok(DedupInsertOutcome::Retained);
+        }
+        let slot1 = self.slots[s1];
+        if slot1.pair_hash == pair.pair_hash
+            && slot1.val.eq_val(pair.val, arena)
+            && dicts.try_eq_ref(slot1.key, pair.key, &mut self.cmp_scratch)?
+        {
+            self.slots[s0] = slot1;
+            self.parts[s0] = p1;
+            self.slots[s1] = slot0;
+            self.parts[s1] = p0;
+            self.miss_streak = 0;
+            self.hits = self.hits.saturating_add(1);
+            return Ok(DedupInsertOutcome::Hit);
+        }
+        self.slots[s1] = slot0;
+        self.parts[s1] = p0;
+        self.slots[s0] = pair;
+        self.parts[s0] = part_u16;
         #[cfg(test)]
         {
-            if slot.hash == 0 {
-                self.occupied = self.occupied.saturating_add(1);
-            } else {
-                self.evictions = self.evictions.saturating_add(1);
-            }
+            self.evictions = self.evictions.saturating_add(1);
         }
-        *slot = DictDirectDedupSlot {
-            hash: nz_hash,
-            key: pair.key,
-            val: pair.val,
-        };
-        self.miss_streak = self.miss_streak.saturating_add(1);
-        if self.miss_streak >= LOCAL_DEDUP_BYPASS_MISS_STREAK {
-            self.bypass_remaining = LOCAL_DEDUP_REPROBE_INTERVAL;
-        }
-        Ok(false)
+        self.record_miss();
+        Ok(DedupInsertOutcome::Evicted((slot1, usize::from(p1))))
     }
 
-    /// Probes or updates the direct-mapped slot for `pair`, resolving bytes
-    /// from `dicts` only on hash match.
+    /// Lazily pre-admits and allocates [`LOCAL_DEDUP_DIRECT_SLOTS`] slots on
+    /// the first pair and retains `pair` inside its home bucket.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if lazy allocation
     /// exceeds `budget`.
     #[inline]
-    fn try_absorb(
+    fn init_and_retain(
         &mut self,
         pair: DictDistinctPair<V>,
-        arena: &ByteArena,
-        dicts: &DictRegistry,
+        part_idx: usize,
         budget: &mut IngestBudget<'_>,
-        pending_block_bytes: usize,
-    ) -> DataFusionResult<bool> {
-        if !self.slots.is_empty() {
-            return self.try_absorb_warm(pair, arena, dicts);
-        }
-        let nz_hash = if pair.pair_hash == 0 {
-            1
-        } else {
-            pair.pair_hash
-        };
-        let slot_idx = usize::try_from(nz_hash & ((LOCAL_DEDUP_DIRECT_SLOTS - 1) as u64))
-            .expect("direct dedup slot index fits in usize");
-        let front_bytes =
-            LOCAL_DEDUP_DIRECT_SLOTS.saturating_mul(size_of::<DictDirectDedupSlot<V>>());
-        if pending_block_bytes > 0 {
-            budget.reservation.try_grow_to(
-                budget
-                    .accounted
-                    .saturating_add(front_bytes)
-                    .saturating_add(pending_block_bytes),
-            )?;
-        }
+    ) -> DataFusionResult<()> {
+        let front_bytes = LOCAL_DEDUP_DIRECT_SLOTS
+            .saturating_mul(size_of::<DictDistinctPair<V>>().saturating_add(size_of::<u16>()));
         budget.pre_admit(front_bytes)?;
-        self.slots = vec![
-            DictDirectDedupSlot {
-                hash: 0,
-                key: DictCodeRef::NULL,
-                val: V::ZERO,
-            };
-            LOCAL_DEDUP_DIRECT_SLOTS
-        ];
-        self.slots[slot_idx] = DictDirectDedupSlot {
-            hash: nz_hash,
-            key: pair.key,
-            val: pair.val,
-        };
+        self.slots = vec![DictDistinctPair::ZERO; LOCAL_DEDUP_DIRECT_SLOTS];
+        self.parts = vec![DEDUP_EMPTY_PART_U16; LOCAL_DEDUP_DIRECT_SLOTS];
+        let s0 = Self::bucket_start(pair.pair_hash);
+        let part_u16 = u16::try_from(part_idx).expect("partition index fits in u16");
+        debug_assert_ne!(part_u16, DEDUP_EMPTY_PART_U16);
+        self.slots[s0] = pair;
+        self.parts[s0] = part_u16;
+        self.occupied = 1;
         self.miss_streak = 1;
-        #[cfg(test)]
-        {
-            self.occupied = 1;
-        }
-        Ok(false)
+        Ok(())
     }
 
     /// Drops all heap buffers retained by this dedup front before merge.
     fn release(&mut self) {
+        debug_assert_eq!(
+            self.occupied, 0,
+            "DictLocalDedupFront must be drained before release"
+        );
         self.slots = Vec::new();
+        self.parts = Vec::new();
+        self.occupied = 0;
         self.miss_streak = 0;
         self.bypass_remaining = 0;
     }
 
-    /// Returns heap bytes currently retained by this dedup front.
+    /// Returns heap bytes currently retained by this dedup front in `O(1)`.
     #[inline]
     #[must_use]
     fn allocated_bytes(&self) -> usize {
         self.slots
             .capacity()
-            .saturating_mul(size_of::<DictDirectDedupSlot<V>>())
+            .saturating_mul(size_of::<DictDistinctPair<V>>())
+            .saturating_add(self.parts.capacity().saturating_mul(size_of::<u16>()))
     }
 }
 
@@ -347,6 +356,66 @@ impl<V: DistinctValue> DictDistinctWorkerStream<V> {
         Ok(self)
     }
 
+    /// Returns the number of live pairs currently retained inside
+    /// [`DictLocalDedupFront`] awaiting eviction or end-of-ingest drain.
+    #[inline]
+    #[must_use]
+    pub(super) const fn resident_dedup_pairs(&self) -> usize {
+        self.dedup_front.occupied
+    }
+
+    /// Drains all surviving pairs retained in [`DictLocalDedupFront`] into
+    /// their target partition blocks through `budget`, then drops the dedup
+    /// table and releases its transient bytes from `budget`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM; restores any
+    /// undrained slots on error.
+    pub(super) fn drain_dedup_front(
+        &mut self,
+        _arena: &ByteArena,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<()> {
+        if self.dedup_front.occupied == 0 {
+            let front_bytes = self.dedup_front.allocated_bytes();
+            self.dedup_front.release();
+            budget.release_transient(front_bytes);
+            return Ok(());
+        }
+        let mut stage = DictDistinctSwwcStage::from_stream(self.prepare_stage(budget)?);
+        let slots = std::mem::take(&mut self.dedup_front.slots);
+        let mut parts = std::mem::take(&mut self.dedup_front.parts);
+        let front_bytes = slots
+            .capacity()
+            .saturating_mul(size_of::<DictDistinctPair<V>>())
+            .saturating_add(parts.capacity().saturating_mul(size_of::<u16>()));
+        for (slot, part) in slots.iter().zip(parts.iter_mut()) {
+            if *part != DEDUP_EMPTY_PART_U16 {
+                let part_idx = usize::from(*part);
+                if let Err(err) = stage.stage_pair(*slot, part_idx, self, budget) {
+                    self.dedup_front.slots = slots;
+                    self.dedup_front.parts = parts;
+                    return Err(err);
+                }
+                *part = DEDUP_EMPTY_PART_U16;
+                self.dedup_front.occupied = self.dedup_front.occupied.saturating_sub(1);
+            }
+        }
+        if let Err(err) = stage.try_flush(self, budget) {
+            self.dedup_front.slots = slots;
+            self.dedup_front.parts = parts;
+            return Err(err);
+        }
+        drop(slots);
+        drop(parts);
+        self.dedup_front.occupied = 0;
+        self.dedup_front.miss_streak = 0;
+        self.dedup_front.bypass_remaining = 0;
+        budget.release_transient(front_bytes);
+        Ok(())
+    }
+
     /// Releases the worker-local dedup front before merge starts.
     fn release_dedup_front(&mut self) {
         self.dedup_front.release();
@@ -354,10 +423,13 @@ impl<V: DistinctValue> DictDistinctWorkerStream<V> {
         self.lengths = Vec::new();
     }
 
-    /// Returns `true` when this stream contains zero pairs across all partitions.
+    /// Returns `true` when this stream contains zero pairs across all
+    /// partitions and its local dedup accumulator.
     #[must_use]
     fn is_empty(&self) -> bool {
-        self.completed_bytes == 0 && self.active_parts.iter().all(Vec::is_empty)
+        self.completed_bytes == 0
+            && self.dedup_front.occupied == 0
+            && self.active_parts.iter().all(Vec::is_empty)
     }
 
     /// Appends a burst of [`DictDistinctPair<V>`] entries to partition
@@ -491,10 +563,50 @@ impl<V: DistinctValue> DictDistinctSwwcStage<V> {
             && lv.eq_val(val, arena)
             && dicts.try_eq_ref(lk, gk, &mut stream.dedup_front.cmp_scratch)?
         {
+            stream.consecutive_hits = stream.consecutive_hits.saturating_add(1);
             return Ok(());
         }
         self.try_push_skip_last((gk, gh), (val, vh), arena, dicts, stream, budget)?;
         self.staged_last = Some((gk, val));
+        Ok(())
+    }
+
+    /// Records variable-width payload metadata for a non-duplicate distinct
+    /// value accepted by `stream` (immediately upon first retention or bypass
+    /// so `Partial` merge sizing sees exact payload stats before drain).
+    #[inline]
+    fn record_payload(val: V, arena: &ByteArena, stream: &mut DictDistinctWorkerStream<V>) {
+        let bytes = val.scalar_extra_heap_bytes(arena);
+        if bytes > 0 {
+            stream.payload.include(PayloadStats {
+                largest: bytes,
+                total: bytes,
+            });
+        }
+    }
+
+    /// Stages one surviving or evicted `pair` into `part_idx`'s SWWC burst
+    /// buffer and flushes full bursts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM.
+    #[inline]
+    fn stage_pair(
+        &mut self,
+        pair: DictDistinctPair<V>,
+        part_idx: usize,
+        stream: &mut DictDistinctWorkerStream<V>,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<()> {
+        let cur = usize::from(self.lens[part_idx]);
+        self.buf[part_idx][cur] = pair;
+        if cur + 1 == DISTINCT_SWWC_BURST {
+            stream.try_push_burst(part_idx, &self.buf[part_idx], budget)?;
+            self.lens[part_idx] = 0;
+        } else {
+            self.lens[part_idx] = u8::try_from(cur + 1).expect("burst fits in u8");
+        }
         Ok(())
     }
 
@@ -518,43 +630,30 @@ impl<V: DistinctValue> DictDistinctSwwcStage<V> {
         let (val, vh) = value;
         let ph = combine_pair_hash(gh, vh);
         let pair = DictDistinctPair::new(gk, val, ph);
+        let part_idx = self.plan.partition_for_hash(gh);
         if stream.dedup_front.slots.is_empty() {
-            let part_idx = self.plan.partition_for_hash(gh);
-            let cur = usize::from(self.lens[part_idx]);
-            let active = &stream.active_parts[part_idx];
-            let pending_block_bytes =
-                ScatterBlockPolicy::for_plan::<DictDistinctPair<V>>(self.plan)
-                    .pending_block_bytes::<DictDistinctPair<V>>(
-                        active.len(),
-                        active.capacity(),
-                        cur + 1,
-                    );
-            if stream
-                .dedup_front
-                .try_absorb(pair, arena, dicts, budget, pending_block_bytes)?
-            {
-                return Ok(());
-            }
-        } else if stream.dedup_front.try_absorb_warm(pair, arena, dicts)? {
+            stream.dedup_front.init_and_retain(pair, part_idx, budget)?;
+            Self::record_payload(val, arena, stream);
             return Ok(());
         }
-        let part_idx = self.plan.partition_for_hash(gh);
-        let cur = usize::from(self.lens[part_idx]);
-        let bytes = val.scalar_extra_heap_bytes(arena);
-        if bytes > 0 {
-            stream.payload.include(PayloadStats {
-                largest: bytes,
-                total: bytes,
-            });
+        match stream
+            .dedup_front
+            .probe_or_evict_warm(pair, part_idx, arena, dicts)?
+        {
+            DedupInsertOutcome::Hit => Ok(()),
+            DedupInsertOutcome::Retained => {
+                Self::record_payload(val, arena, stream);
+                Ok(())
+            }
+            DedupInsertOutcome::Evicted((evicted, evicted_part)) => {
+                Self::record_payload(val, arena, stream);
+                self.stage_pair(evicted, evicted_part, stream, budget)
+            }
+            DedupInsertOutcome::Bypass => {
+                Self::record_payload(val, arena, stream);
+                self.stage_pair(pair, part_idx, stream, budget)
+            }
         }
-        self.buf[part_idx][cur] = pair;
-        if cur + 1 == DISTINCT_SWWC_BURST {
-            stream.try_push_burst(part_idx, &self.buf[part_idx], budget)?;
-            self.lens[part_idx] = 0;
-        } else {
-            self.lens[part_idx] = u8::try_from(cur + 1).expect("burst fits in u8");
-        }
-        Ok(())
     }
 
     /// Flushes all staged bursts into `stream` and commits `staged_last`.
@@ -602,6 +701,37 @@ impl TypedDictDistinctStream {
             DistinctValKind::I64 => Self::I64(DictDistinctWorkerStream::new(plan)),
             DistinctValKind::U64 => Self::U64(DictDistinctWorkerStream::new(plan)),
             DistinctValKind::Bytes => Self::Bytes(DictDistinctWorkerStream::new(plan)),
+        }
+    }
+
+    /// Drains surviving resident pairs from [`DictLocalDedupFront`] into
+    /// partition blocks through `budget` and frees the dedup table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM.
+    pub(super) fn drain_dedup_front(
+        &mut self,
+        arena: &ByteArena,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<()> {
+        match self {
+            Self::I32(s) => s.drain_dedup_front(arena, budget),
+            Self::I64(s) => s.drain_dedup_front(arena, budget),
+            Self::U64(s) => s.drain_dedup_front(arena, budget),
+            Self::Bytes(s) => s.drain_dedup_front(arena, budget),
+        }
+    }
+
+    /// Returns the number of live pairs currently retained inside
+    /// [`DictLocalDedupFront`].
+    #[must_use]
+    pub(super) const fn resident_dedup_pairs(&self) -> usize {
+        match self {
+            Self::I32(s) => s.resident_dedup_pairs(),
+            Self::I64(s) => s.resident_dedup_pairs(),
+            Self::U64(s) => s.resident_dedup_pairs(),
+            Self::Bytes(s) => s.resident_dedup_pairs(),
         }
     }
 

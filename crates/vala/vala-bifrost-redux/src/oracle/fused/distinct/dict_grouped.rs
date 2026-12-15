@@ -725,6 +725,15 @@ impl DictGroupCodeCache {
         Ok(dict_id)
     }
 
+    /// Returns `true` when this cache holds per-code group-table slot entries
+    /// that must be invalidated on first access in a new generation.
+    #[cfg(not(test))]
+    #[inline]
+    #[must_use]
+    pub(super) fn has_cached_slots(&self) -> bool {
+        !self.cached_slot.is_empty()
+    }
+
     /// Resolves the canonical 64-bit hash for `code` in `O(1)`.
     ///
     /// # Errors
@@ -749,6 +758,12 @@ impl DictGroupCodeCache {
             )));
         }
         let entry_hashes = dict.entry_hashes();
+        #[cfg(not(test))]
+        if self.cached_slot.is_empty()
+            && let Some(h) = entry_hashes.and_then(|hs| hs.get(idx).copied())
+        {
+            return Ok(h);
+        }
         if self.seen_gen[idx] == self.cur_gen {
             #[cfg(test)]
             {

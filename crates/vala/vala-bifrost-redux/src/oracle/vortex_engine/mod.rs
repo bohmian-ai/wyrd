@@ -89,7 +89,7 @@ use self::ingest::{FixedPlusStrLane, SegmentScratchBufs, WorkerKeyState, WorkerS
 use self::key_layout::{CompactFixed64StrKey, GroupKey, KeyLayout};
 use self::memory::{IngestReservationPool, TrackedReservation};
 use self::merge::{MergeRunRequest, aggregate_output_partition_with_cancel};
-use self::morsel::{MorselScheduler, file_scanned_bytes};
+use self::morsel::{COALESCED_SCAN_GRANULES, MorselScheduler, file_scanned_bytes};
 use self::partitions::{
     FixedPlusStrPartitions, IngestOutput, IngestPartitions, PartitionInput, PartitionSlot,
 };
@@ -1571,7 +1571,10 @@ async fn run_ingest_worker(
                 0,
             )
         } else {
-            let Some(morsel) = shared.scheduler.next_for_worker(worker_idx) else {
+            let Some(morsel) = shared
+                .scheduler
+                .next_coalesced_for_worker(worker_idx, COALESCED_SCAN_GRANULES)
+            else {
                 range_opener.release();
                 break;
             };

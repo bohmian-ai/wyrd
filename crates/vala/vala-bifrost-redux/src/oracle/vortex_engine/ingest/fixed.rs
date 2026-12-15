@@ -1,14 +1,294 @@
 //! Ingestion kernels for fixed-width keys and fixed keys paired with a string.
 
-use super::super::key_layout::FixedKeyCol;
+use datafusion::execution::memory_pool::MemoryLimit;
+
+use crate::oracle::hash_partition::PartitionPlan;
+
+use super::super::key_layout::{COUNT_FRONT_MAX_BYTES, CountFront, CountFrontOutcome, FixedKeyCol};
+use super::swwc::{INGEST_SWWC_BURST, SwwcHeapScratch};
 use super::{
     AccSlot, AggKind, Arc, BorrowedDict, CompactFixed64StrKey, DataFusionResult, DecodedSegment,
     DenseU32Mode, DenseU32Table, DictCodes, FixedIntKey, FixedKeySchema, GermanStr, GroupKey,
-    HashedGermanStr, IngestSwwcRunStage, LocalByteHasher, MemoryPool, RowSelection, STR_NULL_HASH,
-    ScatterSpec, SegmentScratchBufs, StrArena, StrStore, VortexColumn, WorkerKeyState,
-    WorkerScratch, extract_retained_flat_dict_any, hash_opt_bytes, mix_u64, mix_u128,
-    update_direct_aggs_slice, visit_dict_codes,
+    HashedGermanStr, LocalByteHasher, MemoryPool, RowSelection, STR_NULL_HASH, ScatterSpec,
+    SegmentScratchBufs, StrArena, StrStore, VortexColumn, WorkerKeyState, WorkerScratch,
+    extract_retained_flat_dict_any, hash_opt_bytes, mix_u64, mix_u128, update_direct_aggs_slice,
+    visit_dict_codes,
 };
+
+/// Partition-count threshold up to which count-only scatter appends directly
+/// into active destination blocks; higher fanout (`512..=2,048`) stages bursts
+/// through [`SwwcHeapScratch`] to preserve TLB locality.
+const DIRECT_SCATTER_MAX_PARTS: usize = 256;
+
+impl<K: GroupKey> WorkerKeyState<K> {
+    /// Appends one pre-collapsed `(key, run_len)` RLE entry directly into
+    /// partition `p`'s active scatter block, invoking the cold rollover path
+    /// only when the active block is absent, full, or in non-RLE mode.
+    #[inline]
+    pub(super) fn push_scatter_rle_direct(&mut self, p: usize, key: K, run_len: u16) {
+        if self.oom_err.is_none() {
+            let cur_limit = self.active_block_limit(p, true);
+            let part = &mut self.scatter_parts[p];
+            if part.keys.len() < cur_limit && !part.keys.is_empty() && !part.run_lens.is_empty() {
+                part.keys.push(key);
+                part.run_lens.push(run_len);
+                return;
+            }
+        }
+        self.push_scatter_rle_direct_slow(p, key, run_len);
+    }
+
+    /// Cold rollover path for [`Self::push_scatter_rle_direct`].
+    #[cold]
+    #[inline(never)]
+    fn push_scatter_rle_direct_slow(&mut self, p: usize, key: K, run_len: u16) {
+        if !self.roll_scatter_block(p, 1, true) {
+            return;
+        }
+        let part = &mut self.scatter_parts[p];
+        part.keys.push(key);
+        part.run_lens.push(run_len);
+    }
+
+    /// Appends a pre-collapsed `run_len` RLE run directly into partition `p`,
+    /// splitting into `u16::MAX` chunks only when `run_len > u16::MAX`.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if an internal clamped `u16` conversion invariant fails
+    /// (unreachable).
+    #[inline]
+    pub(super) fn push_scatter_rle_run_direct(&mut self, p: usize, key: K, mut run_len: u64) {
+        if let Ok(chunk) = u16::try_from(run_len) {
+            self.push_scatter_rle_direct(p, key, chunk);
+            return;
+        }
+        while run_len > 0 {
+            let chunk = u16::try_from(run_len.min(u64::from(u16::MAX))).expect("clamped to u16");
+            self.push_scatter_rle_direct(p, key, chunk);
+            if self.oom_err.is_some() {
+                return;
+            }
+            run_len -= u64::from(chunk);
+        }
+    }
+
+    /// Borrows or lazily initializes this worker's [`CountFront`],
+    /// pre-admitting its slot array against [`Self::scatter_res`] and falling
+    /// back cleanly to bypass mode on tight memory or disabled L2.
+    fn take_or_init_count_front(&mut self) -> CountFront<K> {
+        if let Some(front) = self.count_front.take() {
+            return front;
+        }
+        if self.l2_max_entries == 0 || !self.scatter_parts[0].cols.is_empty() {
+            return CountFront::bypassed();
+        }
+        let mut budget = (self.l2_budget_bytes / 2).min(COUNT_FRONT_MAX_BYTES);
+        if let Some(pool) = self.memory_pool()
+            && let MemoryLimit::Finite(limit) = pool.memory_limit()
+        {
+            let avail = limit.saturating_sub(pool.reserved());
+            budget = budget.min(avail / 4);
+        }
+        let cap = CountFront::<K>::capacity_for_budget(budget);
+        if cap == 0 {
+            return CountFront::bypassed();
+        }
+        let need = CountFront::<K>::required_bytes(cap);
+        if let Some(res) = self.scatter_res.as_mut()
+            && res.try_grow(need).is_err()
+        {
+            return CountFront::bypassed();
+        }
+        CountFront::with_capacity(cap)
+    }
+
+    /// Returns a checked-out [`CountFront`] to this worker state.
+    #[inline]
+    fn return_count_front(&mut self, front: CountFront<K>) {
+        self.count_front = Some(front);
+    }
+
+    /// Drains any resident [`CountFront`] entries into active scatter blocks,
+    /// releases the front's slot array, and shrinks [`Self::scatter_res`] by
+    /// only the front's exact allocation while preserving independently
+    /// admitted scatter and spill reservations.
+    pub(super) fn drain_count_front(&mut self) {
+        let Some(front) = self.count_front.take() else {
+            return;
+        };
+        let front_bytes = front.allocated_bytes();
+        if front_bytes == 0 {
+            self.count_front = Some(front);
+            return;
+        }
+        let plan = self.partition_plan();
+        front.drain_into(|key, hash, count| {
+            let p = plan.partition_for_hash(hash);
+            self.push_scatter_rle_run_direct(p, key, count);
+        });
+        self.release_scatter_credit();
+        self.count_front = Some(CountFront::bypassed());
+        if let Some(res) = self.scatter_res.as_mut() {
+            res.shrink(front_bytes.min(res.size()));
+        }
+    }
+}
+
+/// Unified count-only scatter lane pairing a worker-owned [`CountFront`] with
+/// direct destination writes (`<= 256` partitions) or heap-only SWWC staging
+/// (`> 256` partitions, avoiding any stack staging buffer initialization).
+struct CountScatterLane<K: GroupKey> {
+    /// Runtime partition routing plan.
+    plan: PartitionPlan,
+    /// Bounded two-home pre-aggregation front checked out from the worker.
+    front: CountFront<K>,
+    /// Reusable heap SWWC staging used only when `num_partitions > DIRECT_SCATTER_MAX_PARTS`.
+    heap: Option<SwwcHeapScratch<K>>,
+}
+
+impl<K: GroupKey> CountScatterLane<K> {
+    /// Borrows staging and front state from `state`. Returns `None` if wide
+    /// heap staging admission fails (recording the refusal on `state`).
+    #[inline]
+    fn from_state(state: &mut WorkerKeyState<K>) -> Option<Self> {
+        let plan = state.partition_plan();
+        let heap = if plan.num_partitions() > DIRECT_SCATTER_MAX_PARTS {
+            Some(state.take_or_alloc_swwc_heap(true)?)
+        } else {
+            None
+        };
+        let front = state.take_or_init_count_front();
+        Some(Self { plan, front, heap })
+    }
+
+    /// Emits a pre-collapsed `(key, hash, run_len)` directly to destination
+    /// partition blocks (`<= 256` partitions) or stages it into heap SWWC
+    /// bursts (`> 256` partitions).
+    #[inline]
+    fn emit_raw(&mut self, key: K, hash: u64, mut run_len: u64, state: &mut WorkerKeyState<K>) {
+        let p = self.plan.partition_for_hash(hash);
+        let Some(h) = self.heap.as_mut() else {
+            state.push_scatter_rle_run_direct(p, key, run_len);
+            return;
+        };
+        while run_len > 0 {
+            let chunk = u16::try_from(run_len.min(u64::from(u16::MAX))).expect("clamped to u16");
+            let buf_slot = &mut h.buf[p];
+            let rle_slot = &mut h.rle_lens[p];
+            let len_slot = &mut h.lens[p];
+            let cur = usize::from(*len_slot);
+            buf_slot[cur] = key;
+            rle_slot[cur] = chunk;
+            if cur + 1 == INGEST_SWWC_BURST {
+                state.push_scatter_rle_burst(p, buf_slot, rle_slot);
+                *len_slot = 0;
+            } else {
+                *len_slot = u8::try_from(cur + 1).expect("burst fits in u8");
+            }
+            run_len -= u64::from(chunk);
+        }
+    }
+
+    /// Folds `(key, hash, run_len)` through [`Self::front`], emitting evicted
+    /// or bypassed records and switching cleanly to bypass mode on low locality.
+    #[inline]
+    fn push_run(
+        &mut self,
+        key: K,
+        hash: u64,
+        run_len: u64,
+        store: &StrStore<'_>,
+        state: &mut WorkerKeyState<K>,
+    ) {
+        match self
+            .front
+            .probe_or_evict(key, hash, run_len, store, &mut state.cmp_scratch)
+        {
+            Ok(CountFrontOutcome::Absorbed) => {}
+            Ok(CountFrontOutcome::Bypass) => self.emit_raw(key, hash, run_len, state),
+            Ok(CountFrontOutcome::Evicted(ek, eh, ec)) => {
+                self.emit_raw(ek, eh, ec, state);
+                if self.front.observe_bypass() {
+                    self.switch_to_bypass(state);
+                }
+            }
+            Err(err) => state.record_err(err),
+        }
+    }
+
+    /// Drains [`Self::front`] into scatter storage, releases its slot backing
+    /// and reservation, and switches to permanent bypass mode.
+    #[cold]
+    #[inline(never)]
+    fn switch_to_bypass(&mut self, state: &mut WorkerKeyState<K>) {
+        let front = std::mem::replace(&mut self.front, CountFront::bypassed());
+        state.return_count_front(front);
+        state.drain_count_front();
+        self.front = state.take_or_init_count_front();
+    }
+
+    /// Flushes any partial wide heap SWWC bursts and returns reusable staging
+    /// and [`CountFront`] state back to `state`.
+    #[inline]
+    fn finish(self, state: &mut WorkerKeyState<K>) {
+        if let Some(mut h) = self.heap {
+            let num_parts = self.plan.num_partitions();
+            state.preadmit_swwc_flush(
+                h.lens
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .take(num_parts)
+                    .map(|(p, cnt)| (p, usize::from(cnt))),
+                true,
+            );
+            for (p, cnt) in h.lens.iter_mut().enumerate().take(num_parts) {
+                let n = usize::from(*cnt);
+                if n > 0 {
+                    state.push_scatter_rle_burst(p, &h.buf[p][..n], &h.rle_lens[p][..n]);
+                    *cnt = 0;
+                }
+            }
+            state.release_scatter_credit();
+            state.return_swwc_heap(h);
+        }
+        state.return_count_front(self.front);
+    }
+}
+
+/// Scatters fixed-width count-only runs through [`CountScatterLane`],
+/// returning the number of key hashes computed.
+fn scatter_fixed_count_runs_via_front<K: FixedIntKey>(
+    state: &mut WorkerKeyState<K>,
+    keys: &[K],
+) -> usize {
+    if keys.is_empty() {
+        return 0;
+    }
+    if state.l2_max_entries == 0 {
+        return state.scatter_fixed_count_only_runs(keys);
+    }
+    let Some(mut lane) = CountScatterLane::<K>::from_state(state) else {
+        return 0;
+    };
+    let store = StrStore::single(&[], &[]);
+    let mut hashes = 0usize;
+    let mut pos = 0usize;
+    while pos < keys.len() {
+        let k = keys[pos];
+        let start = pos;
+        pos += 1;
+        while pos < keys.len() && keys[pos] == k {
+            pos += 1;
+        }
+        let h = k.hash_fixed();
+        hashes += 1;
+        lane.push_run(k, h, (pos - start) as u64, &store, state);
+    }
+    lane.finish(state);
+    hashes
+}
 
 /// Attempts zero-copy extraction of single-column non-null primitive `u32`
 /// keys directly into `out`, bypassing `pack_segment_u128_with_nulls`.
@@ -791,7 +1071,7 @@ pub(super) fn ingest_fixed_slice_into_worker<K: FixedIntKey>(
     let (seg, aggs, scatter_spec) = plan;
     let tail_keys = &keys[consumed..];
     if scatter_spec.l2_scatter_cols().is_empty() || aggs.is_empty() {
-        let hashes = state.scatter_fixed_count_only_runs(tail_keys);
+        let hashes = scatter_fixed_count_runs_via_front(state, tail_keys);
         bufs.hashes_computed = bufs.hashes_computed.saturating_add(hashes);
     } else {
         let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
@@ -1233,6 +1513,14 @@ trait FixedPlusStrDictReader {
     /// Returns the `(GermanStr, hash)` pair used when a row's dictionary code
     /// is SQL `NULL`.
     fn null_key(&self) -> (GermanStr, u64);
+
+    /// Returns the unique dictionary code representing `""` when one exists so
+    /// [`DictCountSource`] can route empty strings without clobbering its
+    /// cached non-empty code.
+    #[inline]
+    fn unique_empty_code(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Dictionary code reader over a governed `16 B/code` front-coded fingerprint
@@ -1271,6 +1559,11 @@ impl FixedPlusStrDictReader for FrontCodedFp128Reader<'_> {
     #[inline]
     fn null_key(&self) -> (GermanStr, u64) {
         (GermanStr::FP128_NULL, STR_NULL_HASH)
+    }
+
+    #[inline]
+    fn unique_empty_code(&self) -> Option<usize> {
+        self.unique_empty.map(|c| c as usize)
     }
 }
 
@@ -1349,6 +1642,11 @@ impl FixedPlusStrDictReader for DecodedDictFp128Reader<'_> {
     fn null_key(&self) -> (GermanStr, u64) {
         (GermanStr::FP128_NULL, STR_NULL_HASH)
     }
+
+    #[inline]
+    fn unique_empty_code(&self) -> Option<usize> {
+        self.fast_empty
+    }
 }
 
 /// Fallback dictionary code reader over a non-decoded
@@ -1381,22 +1679,10 @@ impl FixedPlusStrDictReader for CachedStrDictReader<'_> {
     fn null_key(&self) -> (GermanStr, u64) {
         (GermanStr::NULL, self.null_hash)
     }
-}
 
-/// Pushes a pre-collapsed `run_len` run of `(key, hash)` into an active SWWC
-/// scatter stage, splitting into `u16::MAX` chunks when needed.
-#[inline]
-fn push_stage_run_u64<K: GroupKey>(
-    stage: &mut IngestSwwcRunStage<K>,
-    state: &mut WorkerKeyState<K>,
-    key: K,
-    hash: u64,
-    mut run_len: u64,
-) {
-    while run_len > 0 {
-        let chunk = u16::try_from(run_len.min(u64::from(u16::MAX))).expect("clamped to u16::MAX");
-        stage.push_run(key, hash, chunk, state);
-        run_len -= u64::from(chunk);
+    #[inline]
+    fn unique_empty_code(&self) -> Option<usize> {
+        self.fast_empty
     }
 }
 
@@ -1420,43 +1706,51 @@ fn flush_direct_count_run<K: GroupKey>(
     }
 }
 
+/// Lazily initializes `es` like `main` and records one empty-string run into L2/scatter.
+#[inline]
+fn emit_lazy_empty_run<W: FixedPlusStrWord>(
+    main: &mut WorkerKeyState<W::MainKey>,
+    es: &mut LazyEmptyLane<'_, W>,
+    fixed: W,
+    run_len: u64,
+    aggs: &[AggKind],
+    local_dicts: &[BorrowedDict],
+    arena: &StrArena,
+) {
+    let es_state =
+        match WorkerKeyState::empty_lane_like(es.state, main, aggs, es.scatter_spec, es.pool) {
+            Ok(s) => s,
+            Err(err) => {
+                main.record_err(err);
+                return;
+            }
+        };
+    flush_direct_count_run(
+        es_state,
+        fixed,
+        fixed.hash_fixed(),
+        run_len,
+        aggs,
+        local_dicts,
+        arena,
+    );
+}
+
 /// Sink interface for the single shared `FixedPlusStr` count-only ingest stage.
 ///
 /// Receives pre-collapsed `(fixed, run_len)` and `(fixed, gs, sh, run_len)`
-/// runs, keeping `empty_str` lazy until an empty string arrives and staging
-/// scattered lanes independently through [`IngestSwwcRunStage`].
+/// runs, keeping `empty_str` lazy until an empty string arrives and routing
+/// scattered lanes through [`CountScatterLane`].
 trait FixedPlusStrCountSink<W: FixedPlusStrWord> {
-    /// Records `run_len` consecutive rows whose string key is the non-null
-    /// empty string `""`.
+    /// Records `run_len` consecutive rows whose string key is `""`.
     fn push_empty_run(&mut self, fixed: W, run_len: u64);
 
-    /// Records `run_len` consecutive rows whose string key is non-empty or
-    /// SQL `NULL`.
+    /// Records `run_len` consecutive rows whose string key is non-empty or `NULL`.
     fn push_main_run(&mut self, fixed: W, gs: GermanStr, sh: u64, run_len: u64);
-}
-
-/// Pending collapsed main-lane run buffered in registers before flushing.
-#[derive(Clone, Copy)]
-struct PendingMainRun<W: FixedPlusStrWord> {
-    /// Packed fixed-width prefix key.
-    fixed: W,
-    /// Raw `(lo, hi)` bit representation of `gs` for O(1) run coalescing.
-    raw_gs: (u64, u64),
-    /// String key handle.
-    gs: GermanStr,
-    /// Precomputed string hash.
-    str_hash: u64,
-    /// Accumulated consecutive row count.
-    run_len: u64,
 }
 
 /// Fast scattered-mode count-only sink used when `main` is scattered and
 /// `empty_str` is either absent or already scattered.
-///
-/// Coalesces consecutive identical `(fixed, raw_gs)` and `fixed` runs across
-/// interleaved main/empty rows with register-only bitwise comparisons (no
-/// `StrStore` lookups) and keeps `empty_str` unallocated unless an empty
-/// string actually arrives.
 struct ScatteredCountSink<'a, W: FixedPlusStrWord> {
     /// Main `(fixed, str)` worker state (already in scattered mode).
     main: &'a mut WorkerKeyState<W::MainKey>,
@@ -1464,27 +1758,18 @@ struct ScatteredCountSink<'a, W: FixedPlusStrWord> {
     es: LazyEmptyLane<'a, W>,
     /// Aggregate kinds used only if an empty string lazily opens `es` in L2.
     aggs: &'a [AggKind],
-    /// Worker-local dictionary snapshot for lazy `es` L2 fallback.
+    /// Worker-local dictionary snapshot.
     local_dicts: &'a [BorrowedDict],
-    /// Worker-local string arena for lazy `es` L2 fallback.
+    /// Worker-local string arena.
     arena: &'a StrArena,
-    /// SWWC scatter stage for `main`.
-    main_stage: IngestSwwcRunStage<W::MainKey>,
-    /// SWWC scatter stage for `es` when `es` is present and scattered.
-    es_stage: Option<IngestSwwcRunStage<W>>,
-    /// Pending main run buffered in registers.
-    main_prev: Option<PendingMainRun<W>>,
-    /// Pending empty-string run `(fixed, run_len)`.
-    es_prev: Option<(W, u64)>,
+    /// Two-home front + direct/wide scatter lane for `main`.
+    main_lane: CountScatterLane<W::MainKey>,
+    /// Two-home front + direct/wide scatter lane for `es` when already scattered.
+    es_lane: Option<CountScatterLane<W>>,
 }
 
 impl<'a, W: FixedPlusStrWord> ScatteredCountSink<'a, W> {
-    /// Creates a new scattered count-only sink over scattered `main` and lazy
-    /// `es`.
-    ///
-    /// Returns `None` if heap SWWC scratch admission fails on either state;
-    /// any previously borrowed `main` heap scratch is returned cleanly before
-    /// returning `None`.
+    /// Creates a new scattered count-only sink over scattered `main` and lazy `es`.
     fn new(
         main: &'a mut WorkerKeyState<W::MainKey>,
         es: LazyEmptyLane<'a, W>,
@@ -1492,15 +1777,15 @@ impl<'a, W: FixedPlusStrWord> ScatteredCountSink<'a, W> {
         local_dicts: &'a [BorrowedDict],
         arena: &'a StrArena,
     ) -> Option<Self> {
-        let main_stage = IngestSwwcRunStage::from_state(main)?;
-        let es_stage = if let Some(es_state) = es.state.as_deref_mut()
+        let main_lane = CountScatterLane::from_state(main)?;
+        let es_lane = if let Some(es_state) = es.state.as_deref_mut()
             && es_state.is_scattered()
         {
-            let Some(stage) = IngestSwwcRunStage::from_state(es_state) else {
-                main_stage.flush(main);
+            let Some(lane) = CountScatterLane::from_state(es_state) else {
+                main_lane.finish(main);
                 return None;
             };
-            Some(stage)
+            Some(lane)
         } else {
             None
         };
@@ -1510,62 +1795,18 @@ impl<'a, W: FixedPlusStrWord> ScatteredCountSink<'a, W> {
             aggs,
             local_dicts,
             arena,
-            main_stage,
-            es_stage,
-            main_prev: None,
-            es_prev: None,
+            main_lane,
+            es_lane,
         })
     }
 
-    /// Emits one completed empty-string run into `es_stage` or lazily
-    /// initializes `es` when the first `""` row arrives after `main` scattered.
-    #[inline]
-    fn emit_empty_run(&mut self, fixed: W, run_len: u64) {
-        if let Some(stage) = self.es_stage.as_mut()
+    /// Flushes partial wide SWWC bursts and returns front state to `main` and `es`.
+    fn finish(self) {
+        self.main_lane.finish(self.main);
+        if let Some(lane) = self.es_lane
             && let Some(es_state) = self.es.state.as_deref_mut()
         {
-            push_stage_run_u64(stage, es_state, fixed, fixed.hash_fixed(), run_len);
-            return;
-        }
-        let es_state = match WorkerKeyState::empty_lane_like(
-            self.es.state,
-            self.main,
-            self.aggs,
-            self.es.scatter_spec,
-            self.es.pool,
-        ) {
-            Ok(s) => s,
-            Err(err) => {
-                self.main.record_err(err);
-                return;
-            }
-        };
-        flush_direct_count_run(
-            es_state,
-            fixed,
-            fixed.hash_fixed(),
-            run_len,
-            self.aggs,
-            self.local_dicts,
-            self.arena,
-        );
-    }
-
-    /// Flushes any pending RLE runs and SWWC staging buffers into `main` and
-    /// `es`.
-    fn finish(mut self) {
-        if let Some(prev) = self.main_prev.take() {
-            let (key, hash) = prev.fixed.make_main_key_and_hash(prev.gs, prev.str_hash);
-            push_stage_run_u64(&mut self.main_stage, self.main, key, hash, prev.run_len);
-        }
-        if let Some((fixed, run_len)) = self.es_prev.take() {
-            self.emit_empty_run(fixed, run_len);
-        }
-        self.main_stage.flush(self.main);
-        if let Some(stage) = self.es_stage
-            && let Some(es_state) = self.es.state.as_deref_mut()
-        {
-            stage.flush(es_state);
+            lane.finish(es_state);
         }
     }
 }
@@ -1573,42 +1814,36 @@ impl<'a, W: FixedPlusStrWord> ScatteredCountSink<'a, W> {
 impl<W: FixedPlusStrWord> FixedPlusStrCountSink<W> for ScatteredCountSink<'_, W> {
     #[inline]
     fn push_empty_run(&mut self, fixed: W, run_len: u64) {
-        if let Some((prev_ek, prev_run)) = &mut self.es_prev {
-            if *prev_ek == fixed {
-                *prev_run = prev_run.saturating_add(run_len);
-                return;
-            }
-            let (ek, er) = (*prev_ek, *prev_run);
-            self.emit_empty_run(ek, er);
+        if let Some(lane) = self.es_lane.as_mut()
+            && let Some(es_state) = self.es.state.as_deref_mut()
+        {
+            let store = StrStore::single(self.local_dicts, self.arena.as_slice());
+            lane.push_run(fixed, fixed.hash_fixed(), run_len, &store, es_state);
+            return;
         }
-        self.es_prev = Some((fixed, run_len));
+        emit_lazy_empty_run(
+            self.main,
+            &mut self.es,
+            fixed,
+            run_len,
+            self.aggs,
+            self.local_dicts,
+            self.arena,
+        );
     }
 
     #[inline]
     fn push_main_run(&mut self, fixed: W, gs: GermanStr, sh: u64, run_len: u64) {
-        let raw_gs = gs.to_u64_pair();
-        if let Some(prev) = &mut self.main_prev {
-            if prev.fixed == fixed && prev.raw_gs == raw_gs {
-                prev.run_len = prev.run_len.saturating_add(run_len);
-                return;
-            }
-            let (key, hash) = prev.fixed.make_main_key_and_hash(prev.gs, prev.str_hash);
-            let pending = prev.run_len;
-            push_stage_run_u64(&mut self.main_stage, self.main, key, hash, pending);
-        }
-        self.main_prev = Some(PendingMainRun {
-            fixed,
-            raw_gs,
-            gs,
-            str_hash: sh,
-            run_len,
-        });
+        let (key, hash) = fixed.make_main_key_and_hash(gs, sh);
+        let store = StrStore::single(self.local_dicts, self.arena.as_slice());
+        self.main_lane
+            .push_run(key, hash, run_len, &store, self.main);
     }
 }
 
 /// Hybrid count-only sink used while at least one lane is still in L2 mode,
-/// independently attaching [`IngestSwwcRunStage`] to whichever lane has already
-/// transitioned to scattered mode and keeping `empty_str` lazy until needed.
+/// independently attaching [`CountScatterLane`] to whichever lane is already
+/// scattered and keeping `empty_str` lazy until needed.
 struct HybridCountSink<'a, W: FixedPlusStrWord> {
     /// Main `(fixed, str)` worker state.
     main: &'a mut WorkerKeyState<W::MainKey>,
@@ -1620,18 +1855,14 @@ struct HybridCountSink<'a, W: FixedPlusStrWord> {
     local_dicts: &'a [BorrowedDict],
     /// Worker-local string arena.
     arena: &'a StrArena,
-    /// Optional SWWC scatter stage when `main` is already scattered.
-    main_stage: Option<IngestSwwcRunStage<W::MainKey>>,
-    /// Optional SWWC scatter stage when `es` is present and already scattered.
-    es_stage: Option<IngestSwwcRunStage<W>>,
-    /// Pending main run buffered in registers.
-    main_prev: Option<PendingMainRun<W>>,
-    /// Pending empty-string run `(fixed, run_len)`.
-    es_prev: Option<(W, u64)>,
+    /// Optional scatter lane when `main` is already scattered.
+    main_lane: Option<CountScatterLane<W::MainKey>>,
+    /// Optional scatter lane when `es` is present and already scattered.
+    es_lane: Option<CountScatterLane<W>>,
 }
 
 impl<'a, W: FixedPlusStrWord> HybridCountSink<'a, W> {
-    /// Creates a new hybrid count-only sink, attaching SWWC staging to any
+    /// Creates a new hybrid count-only sink, attaching scatter lanes to any
     /// lane already in scattered mode.
     fn new(
         main: &'a mut WorkerKeyState<W::MainKey>,
@@ -1640,21 +1871,21 @@ impl<'a, W: FixedPlusStrWord> HybridCountSink<'a, W> {
         local_dicts: &'a [BorrowedDict],
         arena: &'a StrArena,
     ) -> Option<Self> {
-        let main_stage = if main.is_scattered() {
-            Some(IngestSwwcRunStage::from_state(main)?)
+        let main_lane = if main.is_scattered() {
+            Some(CountScatterLane::from_state(main)?)
         } else {
             None
         };
-        let es_stage = if let Some(es_state) = es.state.as_deref_mut()
+        let es_lane = if let Some(es_state) = es.state.as_deref_mut()
             && es_state.is_scattered()
         {
-            let Some(stage) = IngestSwwcRunStage::from_state(es_state) else {
-                if let Some(ms) = main_stage {
-                    ms.flush(main);
+            let Some(lane) = CountScatterLane::from_state(es_state) else {
+                if let Some(ml) = main_lane {
+                    ml.finish(main);
                 }
                 return None;
             };
-            Some(stage)
+            Some(lane)
         } else {
             None
         };
@@ -1664,19 +1895,51 @@ impl<'a, W: FixedPlusStrWord> HybridCountSink<'a, W> {
             aggs,
             local_dicts,
             arena,
-            main_stage,
-            es_stage,
-            main_prev: None,
-            es_prev: None,
+            main_lane,
+            es_lane,
         })
     }
 
-    /// Emits one completed main run into `main_stage` (if scattered) or L2.
+    /// Flushes any attached scatter lanes back into `main` and `es`.
+    fn finish(self) {
+        if let Some(lane) = self.main_lane {
+            lane.finish(self.main);
+        }
+        if let Some(lane) = self.es_lane
+            && let Some(es_state) = self.es.state.as_deref_mut()
+        {
+            lane.finish(es_state);
+        }
+    }
+}
+
+impl<W: FixedPlusStrWord> FixedPlusStrCountSink<W> for HybridCountSink<'_, W> {
     #[inline]
-    fn emit_main_run(&mut self, fixed: W, gs: GermanStr, sh: u64, run_len: u64) {
+    fn push_empty_run(&mut self, fixed: W, run_len: u64) {
+        if let Some(lane) = self.es_lane.as_mut()
+            && let Some(es_state) = self.es.state.as_deref_mut()
+        {
+            let store = StrStore::single(self.local_dicts, self.arena.as_slice());
+            lane.push_run(fixed, fixed.hash_fixed(), run_len, &store, es_state);
+            return;
+        }
+        emit_lazy_empty_run(
+            self.main,
+            &mut self.es,
+            fixed,
+            run_len,
+            self.aggs,
+            self.local_dicts,
+            self.arena,
+        );
+    }
+
+    #[inline]
+    fn push_main_run(&mut self, fixed: W, gs: GermanStr, sh: u64, run_len: u64) {
         let (key, hash) = fixed.make_main_key_and_hash(gs, sh);
-        if let Some(stage) = self.main_stage.as_mut() {
-            push_stage_run_u64(stage, self.main, key, hash, run_len);
+        if let Some(lane) = self.main_lane.as_mut() {
+            let store = StrStore::single(self.local_dicts, self.arena.as_slice());
+            lane.push_run(key, hash, run_len, &store, self.main);
         } else {
             flush_direct_count_run(
                 self.main,
@@ -1688,94 +1951,6 @@ impl<'a, W: FixedPlusStrWord> HybridCountSink<'a, W> {
                 self.arena,
             );
         }
-    }
-
-    /// Emits one completed empty-string run into `es_stage` (if scattered) or
-    /// lazily initializes `es` and routes through L2.
-    #[inline]
-    fn emit_empty_run(&mut self, fixed: W, run_len: u64) {
-        if let Some(stage) = self.es_stage.as_mut()
-            && let Some(es_state) = self.es.state.as_deref_mut()
-        {
-            push_stage_run_u64(stage, es_state, fixed, fixed.hash_fixed(), run_len);
-            return;
-        }
-        let es_state = match WorkerKeyState::empty_lane_like(
-            self.es.state,
-            self.main,
-            self.aggs,
-            self.es.scatter_spec,
-            self.es.pool,
-        ) {
-            Ok(s) => s,
-            Err(err) => {
-                self.main.record_err(err);
-                return;
-            }
-        };
-        flush_direct_count_run(
-            es_state,
-            fixed,
-            fixed.hash_fixed(),
-            run_len,
-            self.aggs,
-            self.local_dicts,
-            self.arena,
-        );
-    }
-
-    /// Flushes any pending RLE runs and optional SWWC stages into `main` and
-    /// `es`.
-    fn finish(mut self) {
-        if let Some(prev) = self.main_prev.take() {
-            self.emit_main_run(prev.fixed, prev.gs, prev.str_hash, prev.run_len);
-        }
-        if let Some((fixed, run_len)) = self.es_prev.take() {
-            self.emit_empty_run(fixed, run_len);
-        }
-        if let Some(stage) = self.main_stage {
-            stage.flush(self.main);
-        }
-        if let Some(stage) = self.es_stage
-            && let Some(es_state) = self.es.state.as_deref_mut()
-        {
-            stage.flush(es_state);
-        }
-    }
-}
-
-impl<W: FixedPlusStrWord> FixedPlusStrCountSink<W> for HybridCountSink<'_, W> {
-    #[inline]
-    fn push_empty_run(&mut self, fixed: W, run_len: u64) {
-        if let Some((prev_ek, prev_run)) = &mut self.es_prev {
-            if *prev_ek == fixed {
-                *prev_run = prev_run.saturating_add(run_len);
-                return;
-            }
-            let (ek, er) = (*prev_ek, *prev_run);
-            self.emit_empty_run(ek, er);
-        }
-        self.es_prev = Some((fixed, run_len));
-    }
-
-    #[inline]
-    fn push_main_run(&mut self, fixed: W, gs: GermanStr, sh: u64, run_len: u64) {
-        let raw_gs = gs.to_u64_pair();
-        if let Some(prev) = &mut self.main_prev {
-            if prev.fixed == fixed && prev.raw_gs == raw_gs {
-                prev.run_len = prev.run_len.saturating_add(run_len);
-                return;
-            }
-            let emitted = *prev;
-            self.emit_main_run(emitted.fixed, emitted.gs, emitted.str_hash, emitted.run_len);
-        }
-        self.main_prev = Some(PendingMainRun {
-            fixed,
-            raw_gs,
-            gs,
-            str_hash: sh,
-            run_len,
-        });
     }
 }
 
@@ -1804,6 +1979,93 @@ struct DictCountSource<'a, W: FixedPlusStrWord, R: FixedPlusStrDictReader> {
     reader: R,
 }
 
+impl<W: FixedPlusStrWord, R: FixedPlusStrDictReader> DictCountSource<'_, W, R> {
+    /// Fast non-null dictionary feed when a single `empty_code` holds `""`,
+    /// routing empty rows directly without clobbering the cached non-empty key.
+    ///
+    /// # Errors
+    ///
+    /// Propagates dictionary code unpacking errors.
+    fn feed_all_valid_fast_empty<S: FixedPlusStrCountSink<W>>(
+        self,
+        empty_code: usize,
+        sink: &mut S,
+    ) -> DataFusionResult<()> {
+        const UNSET: u64 = u64::MAX;
+        let fixed_keys = self.fixed_keys;
+        let mut reader = self.reader;
+        let (null_gs, null_sh) = reader.null_key();
+        let mut cached_code = UNSET;
+        let mut cached_main = (null_gs, null_sh);
+        let mut prev_is_empty = false;
+        let mut prev_fixed = W::ZERO;
+        let mut prev_code = UNSET;
+        let mut run_len = 0u64;
+
+        let flush_prev =
+            |sink: &mut S, is_empty: bool, fixed: W, main: (GermanStr, u64), len: u64| {
+                if is_empty {
+                    sink.push_empty_run(fixed, len);
+                } else {
+                    sink.push_main_run(fixed, main.0, main.1, len);
+                }
+            };
+
+        visit_dict_codes(
+            self.dict.codes,
+            self.dict.offset,
+            self.dict.len,
+            self.ctx,
+            |r, code| {
+                let fixed = fixed_keys[r];
+                if code == empty_code {
+                    if run_len > 0 && prev_is_empty && fixed == prev_fixed {
+                        run_len += 1;
+                        return;
+                    }
+                    if run_len > 0 {
+                        flush_prev(sink, prev_is_empty, prev_fixed, cached_main, run_len);
+                    }
+                    prev_is_empty = true;
+                    prev_fixed = fixed;
+                    run_len = 1;
+                    return;
+                }
+                let code_tag = u64::from(u32::try_from(code).expect("dict code fits in u32"));
+                if run_len > 0 && !prev_is_empty && code_tag == prev_code && fixed == prev_fixed {
+                    run_len += 1;
+                    return;
+                }
+                if run_len > 0 {
+                    flush_prev(sink, prev_is_empty, prev_fixed, cached_main, run_len);
+                }
+                if code_tag != cached_code {
+                    match reader.resolve_code(code) {
+                        DictCodeKey::Main(gs, sh) => {
+                            cached_main = (gs, sh);
+                            cached_code = code_tag;
+                        }
+                        DictCodeKey::Empty => {
+                            prev_is_empty = true;
+                            prev_fixed = fixed;
+                            run_len = 1;
+                            return;
+                        }
+                    }
+                }
+                prev_is_empty = false;
+                prev_code = code_tag;
+                prev_fixed = fixed;
+                run_len = 1;
+            },
+        )?;
+        if run_len > 0 {
+            flush_prev(sink, prev_is_empty, prev_fixed, cached_main, run_len);
+        }
+        Ok(())
+    }
+}
+
 impl<W: FixedPlusStrWord, R: FixedPlusStrDictReader> FixedPlusStrCountSource<W>
     for DictCountSource<'_, W, R>
 {
@@ -1812,6 +2074,12 @@ impl<W: FixedPlusStrWord, R: FixedPlusStrDictReader> FixedPlusStrCountSource<W>
         const UNSET_CODE_SENTINEL: u64 = u64::MAX;
         /// Sentinel `cached_code` value representing a SQL `NULL` code entry.
         const NULL_CODE_SENTINEL: u64 = u64::MAX - 1;
+
+        if self.dict.codes_validity.all_true()
+            && let Some(empty_code) = self.reader.unique_empty_code()
+        {
+            return self.feed_all_valid_fast_empty(empty_code, sink);
+        }
 
         let off = self.dict.offset;
         let fixed_keys = self.fixed_keys;

@@ -11,7 +11,7 @@ use super::{
     DistinctLayout, DistinctStreamSet, DistinctSwwcStage, DistinctValKind, DistinctWorkerStream,
     FusedDistinctSpec, FusedGroupKey, GlobalDictEntry, GlobalDictStream, GlobalDictSwwcStage,
     GroupReservations, IngestBudget, IngestReservationPool, LocalByteHasher, MemoryPool,
-    MergedGroup, NULL_KEY_HASH, PartitionPlan, RecordBatch, RetainedFlatDict, RiderKind,
+    MergeGroupKey, MergedGroup, PartitionPlan, RecordBatch, RetainedFlatDict, RiderKind,
     RiderState, T1_DEFAULT_BYTES, TileColumn, TileScratch, TrackedReservation,
     TypedDictDistinctStream, TypedDistinctStream, WorkerGroupTable, WorkerStringCaches,
     extract_composite_group_keys, extract_tile_i64_group_keys, fold_global_rider_tile,
@@ -416,9 +416,38 @@ impl FusedDistinctAggregator {
     #[inline]
     #[must_use]
     pub(crate) fn distinct_ingest_counts(&self) -> (usize, usize, usize, usize) {
-        let (local_dups, emitted) = self.stream_set.distinct_ingest_counts();
+        let (local_dups, flushed) = self.stream_set.distinct_ingest_counts();
+        let emitted = flushed.saturating_add(self.total_resident_dedup_pairs());
         let rider_contributions = self.consumed_rows.saturating_mul(self.spec.riders.len());
         (self.consumed_rows, local_dups, emitted, rider_contributions)
+    }
+
+    /// Returns total live pairs currently retained in local dedup accumulators
+    /// across all active distinct streams before drain.
+    #[inline]
+    #[must_use]
+    fn total_resident_dedup_pairs(&self) -> usize {
+        fn typed_resident<K: MergeGroupKey>(streams: &[TypedDistinctStream<K>]) -> usize {
+            streams
+                .iter()
+                .map(|stream| match stream {
+                    TypedDistinctStream::I32(s) => s.resident_dedup_pairs(),
+                    TypedDistinctStream::I64(s) => s.resident_dedup_pairs(),
+                    TypedDistinctStream::U64(s) => s.resident_dedup_pairs(),
+                    TypedDistinctStream::Bytes(s) => s.resident_dedup_pairs(),
+                })
+                .sum()
+        }
+        match &self.stream_set {
+            DistinctStreamSet::Global { streams, .. } => typed_resident(streams),
+            DistinctStreamSet::GroupedInt32 { streams, .. } => typed_resident(streams),
+            DistinctStreamSet::GroupedInt64 { streams, .. } => typed_resident(streams),
+            DistinctStreamSet::GroupedDict { streams, .. } => streams
+                .iter()
+                .map(TypedDictDistinctStream::resident_dedup_pairs)
+                .sum(),
+            DistinctStreamSet::Grouped { streams, .. } => typed_resident(streams),
+        }
     }
 
     /// Returns the number of unique groups stored in the worker-local group
@@ -469,11 +498,12 @@ impl FusedDistinctAggregator {
         self.caches.str_interner.hashes_computed
     }
 
-    /// Returns total pairs scattered into partition blocks across all distinct
-    /// streams (after the 1-register cache and [`LocalDedupFront`]).
+    /// Returns total pairs already flushed into partition scatter blocks across
+    /// all distinct streams (excluding pairs still retained in local dedup
+    /// accumulators).
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn total_scattered_pairs(&self) -> usize {
+    pub(crate) fn total_flushed_scatter_pairs(&self) -> usize {
         match &self.stream_set {
             DistinctStreamSet::Global {
                 streams,
@@ -506,6 +536,16 @@ impl FusedDistinctAggregator {
                 .map(TypedDistinctStream::scattered_pairs)
                 .sum(),
         }
+    }
+
+    /// Returns total pairs destined for merge across all distinct streams
+    /// (flushed scatter pairs plus resident pairs retained in local dedup
+    /// accumulators).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn total_scattered_pairs(&self) -> usize {
+        self.total_flushed_scatter_pairs()
+            .saturating_add(self.total_resident_dedup_pairs())
     }
 
     /// Returns total non-adjacent duplicates absorbed by [`LocalDedupFront`]
@@ -1233,37 +1273,26 @@ impl FusedDistinctAggregator {
         let mut budget = IngestBudget::new(&mut self.ingest_reservation, initial_bytes);
 
         let mut hash_scratch = DictComparisonScratch::new();
-        let mut intern_ref = |r: DictCodeRef,
-                              arena: &mut ByteArena,
-                              dicts: &DictRegistry,
-                              hasher: &LocalByteHasher,
-                              budget: &mut IngestBudget<'_>|
-         -> DataFusionResult<(FusedGroupKey, u64)> {
-            if r.is_null() {
-                return Ok((FusedGroupKey::Str(None), NULL_KEY_HASH));
-            }
-            let bytes = dicts.get_bytes(r);
-            let h = dicts.try_hash_ref(r, hasher, &mut hash_scratch)?;
-            let s = self
-                .caches
-                .str_interner
-                .try_intern_hashed(bytes, h, arena, budget)?;
-            Ok((FusedGroupKey::Str(Some(s)), h))
-        };
-
         for (slot, (&gk, &gh)) in old_groups
             .keys
             .iter()
             .zip(old_groups.hashes.iter())
             .enumerate()
         {
-            let (fgk, _) = intern_ref(
-                gk,
-                &mut self.arena,
-                &self.dict_registry,
-                &self.caches.hasher,
-                &mut budget,
-            )?;
+            let fgk = if gk.is_null() {
+                FusedGroupKey::Str(None)
+            } else {
+                let bytes = self.dict_registry.get_bytes(gk);
+                let h =
+                    self.dict_registry
+                        .try_hash_ref(gk, &self.caches.hasher, &mut hash_scratch)?;
+                FusedGroupKey::Str(Some(self.caches.str_interner.try_intern_hashed(
+                    bytes,
+                    h,
+                    &mut self.arena,
+                    &mut budget,
+                )?))
+            };
             let new_slot = new_groups.try_probe_or_insert(fgk, gh, &self.arena, &mut budget)?;
             for (dst_col, src_col) in new_groups
                 .rider_cols
@@ -1279,7 +1308,11 @@ impl FusedDistinctAggregator {
         budget.release_transient(group_bytes);
 
         self.compact = old_streams;
+        let before_drain = self.allocated_bytes();
+        self.ingest_reservation.sync_exact(before_drain)?;
+        let mut drain_budget = IngestBudget::new_exact(&mut self.ingest_reservation, before_drain);
         for stream in &mut self.compact {
+            stream.drain_dedup_front(&self.arena, &mut drain_budget)?;
             stream.release_dedup_front();
         }
         let current = self.allocated_bytes();
@@ -2087,17 +2120,67 @@ impl FusedDistinctAggregator {
         self.caches.unbind_all();
     }
 
-    /// Releases per-tile scratch buffers and bound dictionary handles, syncing
-    /// [`Self::ingest_reservation`] to the exact retained state before merge.
+    /// Drains all surviving pairs retained in local dedup accumulators into
+    /// partition blocks under [`Self::ingest_reservation`].
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if syncing retained
-    /// bytes against the query memory pool fails.
+    /// Returns [`DataFusionError::ResourcesExhausted`] if admitting destination
+    /// scatter blocks exceeds the query memory pool.
+    fn drain_dedup_fronts(&mut self) -> DataFusionResult<()> {
+        fn drain_typed<K: MergeGroupKey>(
+            streams: &mut [TypedDistinctStream<K>],
+            arena: &ByteArena,
+            budget: &mut IngestBudget<'_>,
+        ) -> DataFusionResult<()> {
+            for stream in streams {
+                match stream {
+                    TypedDistinctStream::I32(s) => s.drain_dedup_front(arena, budget)?,
+                    TypedDistinctStream::I64(s) => s.drain_dedup_front(arena, budget)?,
+                    TypedDistinctStream::U64(s) => s.drain_dedup_front(arena, budget)?,
+                    TypedDistinctStream::Bytes(s) => s.drain_dedup_front(arena, budget)?,
+                }
+            }
+            Ok(())
+        }
+        let accounted = self.allocated_bytes();
+        self.ingest_reservation.sync_exact(accounted)?;
+        let mut budget = IngestBudget::new_exact(&mut self.ingest_reservation, accounted);
+        match &mut self.stream_set {
+            DistinctStreamSet::Global { streams, .. } => {
+                drain_typed(streams, &self.arena, &mut budget)?;
+            }
+            DistinctStreamSet::GroupedInt32 { streams, .. } => {
+                drain_typed(streams, &self.arena, &mut budget)?;
+            }
+            DistinctStreamSet::GroupedInt64 { streams, .. } => {
+                drain_typed(streams, &self.arena, &mut budget)?;
+            }
+            DistinctStreamSet::GroupedDict { streams, .. } => {
+                for stream in streams {
+                    stream.drain_dedup_front(&self.arena, &mut budget)?;
+                }
+            }
+            DistinctStreamSet::Grouped { streams, .. } => {
+                drain_typed(streams, &self.arena, &mut budget)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drains surviving local dedup pairs, releases per-tile scratch buffers
+    /// and bound dictionary handles, and syncs [`Self::ingest_reservation`] to
+    /// the exact retained state before merge.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if draining retained
+    /// pairs or syncing retained bytes against the query memory pool fails.
     pub(super) fn release_ingest_scratch(&mut self) -> DataFusionResult<()> {
         self.caches.reset_scratch();
-        self.stream_set.release_dedup_fronts();
         self.scratch.release();
+        self.drain_dedup_fronts()?;
+        self.stream_set.release_dedup_fronts();
         let retained = self.allocated_bytes();
         self.ingest_reservation.sync_exact(retained)
     }

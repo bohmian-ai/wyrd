@@ -17,6 +17,9 @@ pub(in crate::oracle::fused) struct IngestBudget<'a> {
     pub(super) reservation: &'a mut TrackedReservation,
     /// Running accounted heap bytes already committed or pre-admitted.
     pub(super) accounted: usize,
+    /// When `true`, pre-admits exact `needed` bytes without adding the
+    /// speculative 8-block slab cushion (used during end-of-ingest drain).
+    exact_only: bool,
 }
 
 impl<'a> IngestBudget<'a> {
@@ -29,6 +32,21 @@ impl<'a> IngestBudget<'a> {
         Self {
             reservation,
             accounted: current_allocated_bytes,
+            exact_only: false,
+        }
+    }
+
+    /// Creates an exact-admission [`IngestBudget`] anchored at
+    /// `current_allocated_bytes` without speculative slab-batch over-reserving.
+    #[inline]
+    pub(super) fn new_exact(
+        reservation: &'a mut TrackedReservation,
+        current_allocated_bytes: usize,
+    ) -> Self {
+        Self {
+            reservation,
+            accounted: current_allocated_bytes,
+            exact_only: true,
         }
     }
 
@@ -94,16 +112,23 @@ impl<'a> IngestBudget<'a> {
         }
         let needed = self.accounted.saturating_add(delta);
         if needed > self.reservation.reserved() {
-            // Amortize small 32 KiB block-roll reservations in 8-block slabs
-            // so DataFusion pool lock/growth frequency stays bounded, falling
-            // back to exact `needed` on tight pools so OOM boundaries stay exact.
-            let batch_target = needed.max(
-                self.reservation
-                    .reserved()
-                    .saturating_add(crate::oracle::hash_partition::SCATTER_BLOCK_BYTES * 8),
-            );
-            if self.reservation.try_grow_to(batch_target).is_err() {
+            if self.exact_only {
                 self.reservation.try_grow_to(needed)?;
+            } else {
+                // Amortize full scatter-block rolls (`~32 KiB` payload) in
+                // 8-block slabs while capping small metadata/progressive-block
+                // cushions at 1 block so small governed workloads never inflate
+                // peak by 256 KiB on a tiny growth, falling back to exact
+                // `needed` on tight pools.
+                let cushion = if delta >= crate::oracle::hash_partition::SCATTER_BLOCK_BYTES / 2 {
+                    crate::oracle::hash_partition::SCATTER_BLOCK_BYTES * 8
+                } else {
+                    crate::oracle::hash_partition::SCATTER_BLOCK_BYTES
+                };
+                let batch_target = needed.max(self.reservation.reserved().saturating_add(cushion));
+                if self.reservation.try_grow_to(batch_target).is_err() {
+                    self.reservation.try_grow_to(needed)?;
+                }
             }
         }
         self.accounted = needed;
@@ -347,7 +372,31 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctPair<K, V> {
     }
 }
 
-/// One slot inside a worker's fixed-size direct-mapped [`LocalDedupFront`].
+/// Sentinel `u16` partition index denoting an empty slot in
+/// [`DictLocalDedupFront`].
+pub(super) const DEDUP_EMPTY_PART_U16: u16 = u16::MAX;
+
+/// Outcome of probing or inserting one pair into a bounded 2-way LRU local
+/// pair accumulator.
+pub(super) enum DedupInsertOutcome<P> {
+    /// Pair matched an existing resident slot (duplicate absorbed).
+    Hit,
+    /// Pair was retained in an empty slot (no scatter write needed).
+    Retained,
+    /// Both ways in the bucket were occupied; the LRU occupant was evicted and
+    /// must be emitted to SWWC scatter.
+    Evicted(P),
+    /// Adaptive bypass mode is active; caller should emit the incoming pair
+    /// directly behind consecutive-run collapse.
+    Bypass,
+}
+
+/// One slot inside a worker's fixed-size 2-way LRU [`LocalDedupFront`].
+///
+/// Matches the exact size of [`DistinctPair<K, V>`] (`24 B` for integer keys,
+/// `48 B` for composite keys) by using `hash == 0` as the empty-slot sentinel
+/// and deriving partition indices from precomputed inline hashes on eviction
+/// or drain.
 #[derive(Clone, Copy)]
 pub(super) struct DirectDedupSlot<K: MergeGroupKey, V: DistinctValue> {
     /// Non-zero 64-bit mixed pair hash (`0` denotes an empty slot).
@@ -358,20 +407,51 @@ pub(super) struct DirectDedupSlot<K: MergeGroupKey, V: DistinctValue> {
     val: V,
 }
 
-/// Fixed-size L2-resident direct-mapped worker-local deduplication cache
-/// sitting ahead of SWWC scatter in [`DistinctWorkerStream`].
+impl<K: MergeGroupKey, V: DistinctValue> DirectDedupSlot<K, V> {
+    /// Empty slot sentinel.
+    const EMPTY: Self = Self {
+        hash: 0,
+        key: K::ZERO,
+        val: V::ZERO,
+    };
+
+    /// Reconstructs `(DistinctPair<K, V>, part_idx)` for an occupied slot.
+    #[inline]
+    fn into_pair_and_part(
+        self,
+        global_part: Option<u16>,
+        plan: PartitionPlan,
+        arena: &ByteArena,
+    ) -> (DistinctPair<K, V>, usize) {
+        let part_idx = global_part.map_or_else(
+            || {
+                let dummy_hasher = LocalByteHasher::with_seed(0);
+                plan.partition_for_hash(self.key.hash_key(arena, &dummy_hasher))
+            },
+            usize::from,
+        );
+        (DistinctPair::new(self.key, self.val, self.hash), part_idx)
+    }
+}
+
+/// Fixed-size L2-resident 2-way LRU worker-local pair accumulator sitting
+/// ahead of SWWC scatter in [`DistinctWorkerStream`].
 ///
-/// Lazily allocates [`LOCAL_DEDUP_DIRECT_SLOTS`] slots on the first miss
-/// (strictly pre-admitted against `ingest_reservation`). Collisions overwrite
-/// the slot in `O(1)`. After [`LOCAL_DEDUP_BYPASS_MISS_STREAK`] consecutive
-/// misses, enters adaptive bypass mode for [`LOCAL_DEDUP_REPROBE_INTERVAL`]
-/// pairs (skipping hashing and table probes completely) before re-opening a
+/// Lazily allocates [`LOCAL_DEDUP_DIRECT_SLOTS`] slots on the first pair
+/// (strictly pre-admitted against `ingest_reservation`). Pairs are retained in
+/// their 2-way bucket until evicted by a collision or drained at ingest end,
+/// avoiding scatter writes for non-evicted pairs. After
+/// [`LOCAL_DEDUP_BYPASS_MISS_STREAK`] consecutive misses, enters adaptive
+/// bypass mode for [`LOCAL_DEDUP_REPROBE_INTERVAL`] pairs (skipping table
+/// probes while preserving consecutive-run collapse) before re-opening a
 /// [`LOCAL_DEDUP_REPROBE_WINDOW`]-pair probe window so skewed runs re-engage
-/// automatically. Can only produce false negatives (never drops a distinct
-/// pair), and downstream exact dedup removes any emitted duplicates.
+/// automatically.
 pub(super) struct LocalDedupFront<K: MergeGroupKey, V: DistinctValue> {
-    /// Lazily allocated direct-mapped table (`0` or [`LOCAL_DEDUP_DIRECT_SLOTS`]).
+    /// Lazily allocated 2-way bucketed table (`0` or [`LOCAL_DEDUP_DIRECT_SLOTS`]).
     pub(super) slots: Vec<DirectDedupSlot<K, V>>,
+    /// Parallel `u16` partition index per slot populated only for global
+    /// (`is_global = true`) streams; stays empty (`0` bytes) for grouped streams.
+    global_parts: Vec<u16>,
     /// Consecutive misses since the last hit (triggers bypass at
     /// [`LOCAL_DEDUP_BYPASS_MISS_STREAK`]).
     miss_streak: u32,
@@ -379,14 +459,13 @@ pub(super) struct LocalDedupFront<K: MergeGroupKey, V: DistinctValue> {
     bypass_remaining: u32,
     /// Number of non-adjacent duplicate pairs absorbed before SWWC scatter.
     pub(super) hits: usize,
-    /// Number of distinct slots populated at least once.
-    #[cfg(test)]
+    /// Number of live resident pairs currently retained in `self.slots`.
     pub(super) occupied: usize,
-    /// Number of direct-mapped slot overwrites on hash collision.
+    /// Number of 2-way LRU slot evictions emitted to SWWC scatter.
     #[cfg(test)]
     pub(super) evictions: usize,
-    /// Number of pairs that completely skipped hashing and probing because
-    /// adaptive bypass mode was active.
+    /// Number of pairs that completely skipped table probing because adaptive
+    /// bypass mode was active.
     #[cfg(test)]
     pub(super) probes_skipped: usize,
 }
@@ -398,10 +477,10 @@ impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
     fn new() -> Self {
         Self {
             slots: Vec::new(),
+            global_parts: Vec::new(),
             miss_streak: 0,
             bypass_remaining: 0,
             hits: 0,
-            #[cfg(test)]
             occupied: 0,
             #[cfg(test)]
             evictions: 0,
@@ -410,9 +489,35 @@ impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
         }
     }
 
-    /// Fast warm-path probe/update once `self.slots` is already initialized.
+    /// Computes the aligned 2-way bucket start index (`even`) for `pair_hash`.
     #[inline]
-    fn try_absorb_warm(&mut self, pair: DistinctPair<K, V>, arena: &ByteArena) -> bool {
+    fn bucket_start(pair_hash: u64) -> usize {
+        usize::try_from(pair_hash & ((LOCAL_DEDUP_DIRECT_SLOTS - 2) as u64))
+            .expect("2-way dedup bucket index fits in usize")
+    }
+
+    /// Records a miss and enters adaptive bypass mode once `miss_streak`
+    /// reaches [`LOCAL_DEDUP_BYPASS_MISS_STREAK`].
+    #[inline]
+    fn record_miss(&mut self) {
+        self.miss_streak = self.miss_streak.saturating_add(1);
+        if self.miss_streak >= LOCAL_DEDUP_BYPASS_MISS_STREAK {
+            self.bypass_remaining = LOCAL_DEDUP_REPROBE_INTERVAL;
+        }
+    }
+
+    /// Fast warm-path 2-way LRU probe/retain/evict once `self.slots` is
+    /// initialized.
+    #[inline]
+    fn probe_or_evict_warm(
+        &mut self,
+        pair: DistinctPair<K, V>,
+        global_part: Option<u16>,
+        arena: &ByteArena,
+    ) -> DedupInsertOutcome<(DirectDedupSlot<K, V>, Option<u16>)> {
+        if pair.pair_hash == 0 {
+            return DedupInsertOutcome::Bypass;
+        }
         if self.bypass_remaining > 0 {
             self.bypass_remaining -= 1;
             #[cfg(test)]
@@ -422,130 +527,150 @@ impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
             if self.bypass_remaining == 0 {
                 self.miss_streak = LOCAL_DEDUP_BYPASS_MISS_STREAK - LOCAL_DEDUP_REPROBE_WINDOW;
             }
-            return false;
+            return DedupInsertOutcome::Bypass;
         }
-        let group_key = pair.key;
-        let val = pair.val;
         let ph = pair.pair_hash;
-        let nz_hash = if ph == 0 { 1 } else { ph };
-        let slot_idx = usize::try_from(nz_hash & ((LOCAL_DEDUP_DIRECT_SLOTS - 1) as u64))
-            .expect("direct dedup slot index fits in usize");
-        let slot = &mut self.slots[slot_idx];
-        if slot.hash == nz_hash && slot.key.eq_key(group_key, arena) && slot.val.eq_val(val, arena)
+        let s0 = Self::bucket_start(ph);
+        let s1 = s0 + 1;
+        let slot0 = self.slots[s0];
+        if slot0.hash == 0 {
+            self.slots[s0] = DirectDedupSlot {
+                hash: ph,
+                key: pair.key,
+                val: pair.val,
+            };
+            if let Some(p) = global_part {
+                self.global_parts[s0] = p;
+            }
+            self.occupied = self.occupied.saturating_add(1);
+            self.record_miss();
+            return DedupInsertOutcome::Retained;
+        }
+        if slot0.hash == ph
+            && slot0.key.eq_key(pair.key, arena)
+            && slot0.val.eq_val(pair.val, arena)
         {
             self.miss_streak = 0;
             self.hits = self.hits.saturating_add(1);
-            return true;
+            return DedupInsertOutcome::Hit;
         }
+        let slot1 = self.slots[s1];
+        if slot1.hash == 0 {
+            self.slots[s1] = DirectDedupSlot {
+                hash: ph,
+                key: pair.key,
+                val: pair.val,
+            };
+            if let Some(p) = global_part {
+                self.global_parts[s1] = p;
+            }
+            self.occupied = self.occupied.saturating_add(1);
+            self.record_miss();
+            return DedupInsertOutcome::Retained;
+        }
+        if slot1.hash == ph
+            && slot1.key.eq_key(pair.key, arena)
+            && slot1.val.eq_val(pair.val, arena)
+        {
+            self.slots[s0] = slot1;
+            self.slots[s1] = slot0;
+            if global_part.is_some() {
+                self.global_parts.swap(s0, s1);
+            }
+            self.miss_streak = 0;
+            self.hits = self.hits.saturating_add(1);
+            return DedupInsertOutcome::Hit;
+        }
+        let evicted_part = if let Some(p) = global_part {
+            let old_p1 = self.global_parts[s1];
+            self.global_parts[s1] = self.global_parts[s0];
+            self.global_parts[s0] = p;
+            Some(old_p1)
+        } else {
+            None
+        };
+        self.slots[s1] = slot0;
+        self.slots[s0] = DirectDedupSlot {
+            hash: ph,
+            key: pair.key,
+            val: pair.val,
+        };
         #[cfg(test)]
         {
-            if slot.hash == 0 {
-                self.occupied = self.occupied.saturating_add(1);
-            } else {
-                self.evictions = self.evictions.saturating_add(1);
-            }
+            self.evictions = self.evictions.saturating_add(1);
         }
-        *slot = DirectDedupSlot {
-            hash: nz_hash,
-            key: group_key,
-            val,
-        };
-        self.miss_streak = self.miss_streak.saturating_add(1);
-        if self.miss_streak >= LOCAL_DEDUP_BYPASS_MISS_STREAK {
-            self.bypass_remaining = LOCAL_DEDUP_REPROBE_INTERVAL;
-        }
-        false
+        self.record_miss();
+        DedupInsertOutcome::Evicted((slot1, evicted_part))
     }
 
-    /// Checks whether `(group_key, val)` is currently resident in its direct-mapped
-    /// slot, lazily pre-admitting [`LOCAL_DEDUP_DIRECT_SLOTS`] plus any imminent
-    /// `pending_block_bytes` against `budget` BEFORE allocating so a boundary OOM
-    /// leaves both the front and downstream stream unallocated.
-    ///
-    /// When adaptive bypass mode is active (`bypass_remaining > 0`), skips
-    /// pair hashing and table probing completely in `O(1)` and re-opens a
-    /// [`LOCAL_DEDUP_REPROBE_WINDOW`]-pair probe window once the interval expires.
-    ///
-    /// - Returns `Ok(true)` if the pair is a duplicate absorbed by the front
-    ///   (caller must skip SWWC scatter).
-    /// - Returns `Ok(false)` on a bypass, miss, or collision after updating the
-    ///   slot (caller must emit the pair to SWWC scatter).
+    /// Lazily pre-admits and allocates [`LOCAL_DEDUP_DIRECT_SLOTS`] slots on
+    /// the first pair and retains `pair` inside its home bucket without
+    /// emitting to SWWC scatter.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if lazily allocating the
-    /// direct-mapped table (plus any imminent downstream block roll) exceeds
-    /// `budget`; `self` remains unchanged on refusal.
-    ///
-    /// # Panics
-    ///
-    /// Never panics because `LOCAL_DEDUP_DIRECT_SLOTS - 1` fits in `usize`.
+    /// Returns [`DataFusionError::ResourcesExhausted`] if allocating the
+    /// bounded table exceeds `budget`; `self` remains unchanged on refusal.
     #[inline]
-    fn try_absorb_with_reserve_hint(
+    fn init_and_retain(
         &mut self,
         pair: DistinctPair<K, V>,
-        arena: &ByteArena,
+        global_part: Option<u16>,
         budget: Option<&mut IngestBudget<'_>>,
-        pending_block_bytes: usize,
-    ) -> DataFusionResult<bool> {
-        if !self.slots.is_empty() {
-            return Ok(self.try_absorb_warm(pair, arena));
-        }
-        let group_key = pair.key;
-        let val = pair.val;
-        let ph = pair.pair_hash;
-        let nz_hash = if ph == 0 { 1 } else { ph };
-        let slot_idx = usize::try_from(nz_hash & ((LOCAL_DEDUP_DIRECT_SLOTS - 1) as u64))
-            .expect("direct dedup slot index fits in usize");
-        let front_bytes =
-            LOCAL_DEDUP_DIRECT_SLOTS.saturating_mul(size_of::<DirectDedupSlot<K, V>>());
+    ) -> DataFusionResult<()> {
+        let per_slot =
+            size_of::<DirectDedupSlot<K, V>>().saturating_add(if global_part.is_some() {
+                size_of::<u16>()
+            } else {
+                0
+            });
+        let front_bytes = LOCAL_DEDUP_DIRECT_SLOTS.saturating_mul(per_slot);
         if let Some(b) = budget {
-            if pending_block_bytes > 0 {
-                // Verify imminent downstream block roll fits BEFORE allocating `self.slots`,
-                // without advancing `b.accounted` for the block until `try_push_burst`.
-                b.reservation.try_grow_to(
-                    b.accounted
-                        .saturating_add(front_bytes)
-                        .saturating_add(pending_block_bytes),
-                )?;
-            }
             b.pre_admit(front_bytes)?;
         }
-        self.slots = vec![
-            DirectDedupSlot {
-                hash: 0,
-                key: K::ZERO,
-                val: V::ZERO,
-            };
-            LOCAL_DEDUP_DIRECT_SLOTS
-        ];
-        self.slots[slot_idx] = DirectDedupSlot {
-            hash: nz_hash,
-            key: group_key,
-            val,
-        };
-        self.miss_streak = 1;
-        #[cfg(test)]
-        {
-            self.occupied = 1;
+        self.slots = vec![DirectDedupSlot::EMPTY; LOCAL_DEDUP_DIRECT_SLOTS];
+        if global_part.is_some() {
+            self.global_parts = vec![DEDUP_EMPTY_PART_U16; LOCAL_DEDUP_DIRECT_SLOTS];
         }
-        Ok(false)
+        let s0 = Self::bucket_start(pair.pair_hash);
+        self.slots[s0] = DirectDedupSlot {
+            hash: pair.pair_hash,
+            key: pair.key,
+            val: pair.val,
+        };
+        if let Some(p) = global_part {
+            self.global_parts[s0] = p;
+        }
+        self.occupied = 1;
+        self.miss_streak = 1;
+        Ok(())
     }
 
     /// Drops all heap buffers retained by this dedup front before merge starts.
     fn release(&mut self) {
+        debug_assert_eq!(
+            self.occupied, 0,
+            "LocalDedupFront must be drained before release"
+        );
         self.slots = Vec::new();
+        self.global_parts = Vec::new();
+        self.occupied = 0;
         self.miss_streak = 0;
         self.bypass_remaining = 0;
     }
 
-    /// Estimates heap bytes currently retained by this dedup front.
+    /// Estimates heap bytes currently retained by this dedup front in `O(1)`.
     #[inline]
     #[must_use]
     fn allocated_bytes(&self) -> usize {
         self.slots
             .capacity()
             .saturating_mul(size_of::<DirectDedupSlot<K, V>>())
+            .saturating_add(
+                self.global_parts
+                    .capacity()
+                    .saturating_mul(size_of::<u16>()),
+            )
     }
 }
 
@@ -685,17 +810,57 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctSwwcStage<K, V> {
         Ok(())
     }
 
-    /// Stages `(group_key, val)` into `stream`'s SWWC buffer after checking
-    /// `LocalDedupFront`, skipping the 1-register consecutive-run comparison
-    /// when the caller has already performed a cheaper integer-key adjacent
-    /// check (e.g. `(dict_code, primitive_val)`). Callers must update
-    /// [`Self::set_staged_last`] with the last pushed pair before
-    /// [`Self::try_flush`].
+    /// Records variable-width payload metadata for a non-duplicate distinct
+    /// value accepted by `stream` (immediately upon first retention or bypass
+    /// so `Partial` merge sizing sees exact payload stats before drain).
+    #[inline]
+    fn record_payload(val: V, arena: &ByteArena, stream: &mut DistinctWorkerStream<K, V>) {
+        let bytes = val.scalar_extra_heap_bytes(arena);
+        if bytes > 0 {
+            stream.payload.include(PayloadStats {
+                largest: bytes,
+                total: bytes,
+            });
+        }
+    }
+
+    /// Stages one surviving or evicted `pair` into `part_idx`'s SWWC burst
+    /// buffer and flushes full bursts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if rolling a new block
+    /// exceeds `budget`.
+    #[inline]
+    fn stage_pair(
+        &mut self,
+        pair: DistinctPair<K, V>,
+        part_idx: usize,
+        stream: &mut DistinctWorkerStream<K, V>,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<()> {
+        let cur = usize::from(self.lens[part_idx]);
+        self.buf[part_idx][cur] = pair;
+        if cur + 1 == DISTINCT_SWWC_BURST {
+            stream.try_push_burst(part_idx, &self.buf[part_idx], Some(budget))?;
+            self.lens[part_idx] = 0;
+        } else {
+            self.lens[part_idx] = u8::try_from(cur + 1).expect("burst fits in u8");
+        }
+        Ok(())
+    }
+
+    /// Probes or retains `(group_key, val)` in `stream`'s 2-way LRU
+    /// [`LocalDedupFront`], emitting only evicted occupants (or bypass pairs)
+    /// into `stream`'s SWWC buffer. Skips the 1-register consecutive-run
+    /// comparison when the caller already verified inequality via integer
+    /// registers. Callers must update [`Self::set_staged_last`] with the last
+    /// pushed pair before [`Self::try_flush`].
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if rolling a new
-    /// 8,192-pair block or lazily allocating `LocalDedupFront` exceeds the
+    /// scatter block or lazily allocating [`LocalDedupFront`] exceeds the
     /// query memory pool.
     ///
     /// # Panics
@@ -714,57 +879,45 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctSwwcStage<K, V> {
         let (group_key, group_hash) = group;
         let (val, val_hash) = value;
         let pair = DistinctPair::new(group_key, val, combine_pair_hash(group_hash, val_hash));
+        let global_part = stream.is_global.then(|| {
+            u16::try_from(self.plan.partition_for_hash(val_hash))
+                .expect("partition index fits in u16")
+        });
         if stream.dedup_front.slots.is_empty() {
-            // Cold first-row path: pre-check any imminent block roll BEFORE
-            // growing `dedup_front` so a boundary OOM leaves both unallocated.
-            let part_hash = if stream.is_global {
-                val_hash
-            } else {
-                group_hash
-            };
-            let part_idx = self.plan.partition_for_hash(part_hash);
-            let cur = usize::from(self.lens[part_idx]);
-            let active = &stream.active_parts[part_idx];
-            let pending_block_bytes = ScatterBlockPolicy::for_plan::<DistinctPair<K, V>>(self.plan)
-                .pending_block_bytes::<DistinctPair<K, V>>(
-                    active.len(),
-                    active.capacity(),
-                    cur + 1,
-                );
-            if stream.dedup_front.try_absorb_with_reserve_hint(
-                pair,
-                arena,
-                Some(budget),
-                pending_block_bytes,
-            )? {
-                return Ok(());
+            if pair.pair_hash == 0 {
+                Self::record_payload(val, arena, stream);
+                let part_idx = global_part
+                    .map_or_else(|| self.plan.partition_for_hash(group_hash), usize::from);
+                return self.stage_pair(pair, part_idx, stream, budget);
             }
-        } else if stream.dedup_front.try_absorb_warm(pair, arena) {
+            stream
+                .dedup_front
+                .init_and_retain(pair, global_part, Some(budget))?;
+            Self::record_payload(val, arena, stream);
             return Ok(());
         }
-
-        let part_hash = if stream.is_global {
-            val_hash
-        } else {
-            group_hash
-        };
-        let part_idx = self.plan.partition_for_hash(part_hash);
-        let cur = usize::from(self.lens[part_idx]);
-        let bytes = val.scalar_extra_heap_bytes(arena);
-        if bytes > 0 {
-            stream.payload.include(PayloadStats {
-                largest: bytes,
-                total: bytes,
-            });
+        match stream
+            .dedup_front
+            .probe_or_evict_warm(pair, global_part, arena)
+        {
+            DedupInsertOutcome::Hit => Ok(()),
+            DedupInsertOutcome::Retained => {
+                Self::record_payload(val, arena, stream);
+                Ok(())
+            }
+            DedupInsertOutcome::Evicted((evicted, ev_global_part)) => {
+                Self::record_payload(val, arena, stream);
+                let (ev_pair, ev_part) =
+                    evicted.into_pair_and_part(ev_global_part, self.plan, arena);
+                self.stage_pair(ev_pair, ev_part, stream, budget)
+            }
+            DedupInsertOutcome::Bypass => {
+                Self::record_payload(val, arena, stream);
+                let part_idx = global_part
+                    .map_or_else(|| self.plan.partition_for_hash(group_hash), usize::from);
+                self.stage_pair(pair, part_idx, stream, budget)
+            }
         }
-        self.buf[part_idx][cur] = pair;
-        if cur + 1 == DISTINCT_SWWC_BURST {
-            stream.try_push_burst(part_idx, &self.buf[part_idx], Some(budget))?;
-            self.lens[part_idx] = 0;
-        } else {
-            self.lens[part_idx] = u8::try_from(cur + 1).expect("burst fits in u8");
-        }
-        Ok(())
     }
 
     /// Updates the staged 1-register consecutive-run cache prior to
@@ -895,6 +1048,67 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
             [DistinctPair::ZERO; DISTINCT_SWWC_BURST],
         )?;
         Ok(self)
+    }
+
+    /// Returns the number of live pairs currently retained inside
+    /// [`LocalDedupFront`] awaiting eviction or end-of-ingest drain.
+    #[inline]
+    #[must_use]
+    pub(super) const fn resident_dedup_pairs(&self) -> usize {
+        self.dedup_front.occupied
+    }
+
+    /// Drains all surviving pairs retained in [`LocalDedupFront`] into their
+    /// target partition blocks through `budget`, then drops the dedup table
+    /// and releases its transient bytes from `budget`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if admitting destination
+    /// scatter blocks exceeds `budget`; restores any undrained slots on error.
+    pub(super) fn drain_dedup_front(
+        &mut self,
+        arena: &ByteArena,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<()> {
+        if self.dedup_front.occupied == 0 {
+            let front_bytes = self.dedup_front.allocated_bytes();
+            self.dedup_front.release();
+            budget.release_transient(front_bytes);
+            return Ok(());
+        }
+        let mut stage = DistinctSwwcStage::from_stream(self.prepare_stage(budget)?);
+        let mut slots = std::mem::take(&mut self.dedup_front.slots);
+        let global_parts = std::mem::take(&mut self.dedup_front.global_parts);
+        let front_bytes = slots
+            .capacity()
+            .saturating_mul(size_of::<DirectDedupSlot<K, V>>())
+            .saturating_add(global_parts.capacity().saturating_mul(size_of::<u16>()));
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            if slot.hash != 0 {
+                let gp = global_parts.get(idx).copied();
+                let (pair, part_idx) = slot.into_pair_and_part(gp, self.plan, arena);
+                if let Err(err) = stage.stage_pair(pair, part_idx, self, budget) {
+                    self.dedup_front.slots = slots;
+                    self.dedup_front.global_parts = global_parts;
+                    return Err(err);
+                }
+                slot.hash = 0;
+                self.dedup_front.occupied = self.dedup_front.occupied.saturating_sub(1);
+            }
+        }
+        if let Err(err) = stage.try_flush(self, budget) {
+            self.dedup_front.slots = slots;
+            self.dedup_front.global_parts = global_parts;
+            return Err(err);
+        }
+        drop(slots);
+        drop(global_parts);
+        self.dedup_front.occupied = 0;
+        self.dedup_front.miss_streak = 0;
+        self.dedup_front.bypass_remaining = 0;
+        budget.release_transient(front_bytes);
+        Ok(())
     }
 
     /// Releases the worker-local [`LocalDedupFront`] buffers before merge.

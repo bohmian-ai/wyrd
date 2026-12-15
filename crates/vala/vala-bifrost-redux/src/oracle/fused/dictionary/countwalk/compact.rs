@@ -28,6 +28,7 @@ pub(crate) use emit::{
     CompactEmitOpts, CompactLateReduceCtx, merge_and_emit_compact_top_k,
     reduce_and_emit_compact_top_k_candidates,
 };
+use extract::CompactResolveScratch;
 pub(crate) use table::CompactCandidateExtractCtx;
 
 /// Sentinel [`CompactHashRecord::dict_slot`] value indicating that
@@ -41,7 +42,7 @@ pub(crate) const COMPACT_FALLBACK_DICT_SLOT: u32 = u32::MAX;
 /// Partitioned across `P` owner radix partitions by top bits of [`Self::hash`]
 /// so equal strings from any worker or dictionary slice always land in the same
 /// owner partition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub(crate) struct CompactHashRecord {
     /// Cached 64-bit string fingerprint (`LocalByteHasher` with `BYTE_HASHER_SEED`).
@@ -320,13 +321,71 @@ impl CompactWorkerRegistry {
     }
 }
 
+/// Number of slots in [`CompactFingerprintCollector::front`] (`4,096`
+/// 2-way cache-line sets = 256 KiB L2-resident pre-combiner).
+const COMPACT_FRONT_SLOTS: usize = 8_192;
+
+/// Bitmask selecting the even base index of a 2-way cache-line set inside
+/// [`CompactFingerprintCollector::front`].
+const COMPACT_FRONT_SET_MASK: usize = COMPACT_FRONT_SLOTS - 2;
+
+/// Exact heap byte footprint of one [`CompactFingerprintCollector::front`]
+/// buffer (`8,192 * 32 = 262,144` bytes).
+const COMPACT_FRONT_BYTES: usize = COMPACT_FRONT_SLOTS * size_of::<CompactFrontSlot>();
+
+/// Maximum live slot count staged on the stack (4 KiB, zero heap bytes) so
+/// sparse fronts can release their 256 KiB buffer even with zero free pool
+/// headroom before allocating destination partition blocks.
+const COMPACT_FRONT_STACK_STAGE_CAP: usize = 128;
+
+/// 32-byte slot in the worker-local 2-way count-aware pre-combiner.
+///
+/// Two adjacent slots (`base`, `base + 1`) share one 64-byte cache line.
+/// `count == 0` marks an empty slot. Front-coded entries merge strictly on
+/// exact provenance equality (`dict_slot`, `code`) or verified exact resolved
+/// byte equality on 128-bit `Fp128` matches (never on fingerprint alone), while
+/// `Flat` dictionary entries verify exact provenance or dictionary-byte
+/// equality on 64-bit hash matches before merging.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct CompactFrontSlot {
+    /// 128-bit fingerprint (`[fp_lo, fp_hi]` for front-coded entries, or
+    /// `[hash, 0]` for `Flat` cached-hash entries).
+    fp: [u64; 2],
+    /// Accumulated positive row count (`0` marks an empty slot).
+    count: u64,
+    /// Representative slot index in the emitting worker's [`DictRegistry`].
+    dict_slot: u32,
+    /// Representative dictionary code within `dict_slot`.
+    code: u32,
+}
+
+const _: () = {
+    assert!(size_of::<CompactFrontSlot>() == 32);
+    assert!(COMPACT_FRONT_SLOTS.is_power_of_two() && COMPACT_FRONT_SLOTS >= 2);
+    assert!(COMPACT_FRONT_STACK_STAGE_CAP * size_of::<(usize, CompactHashRecord)>() == 4_096);
+};
+
+impl CompactFrontSlot {
+    /// Converts this occupied pre-combiner slot into a 24-byte partition record.
+    #[inline]
+    const fn into_record(self) -> CompactHashRecord {
+        CompactHashRecord {
+            hash: self.fp[0],
+            count: self.count,
+            dict_slot: self.dict_slot,
+            code: self.code,
+        }
+    }
+}
+
 /// Worker-local compact fingerprint-count collector for single-dictionary
 /// `COUNT(*)` / `COUNT(col)` Top-K queries.
 ///
 /// Bypasses worker-local generic `GroupKeyTable` interning completely on
-/// dictionary spans: for each positive-count code, emits a 24-byte
-/// [`CompactHashRecord`] directly into `num_parts` radix partitions using
-/// cached [`DictValuesSlice::entry_hashes`] with zero string-byte reads.
+/// dictionary spans: uses a bounded 2-way count-aware L2-resident pre-combiner
+/// to absorb repeated heavy-hitter keys across segments before emitting
+/// 24-byte [`CompactHashRecord`]s into `num_parts` radix partitions.
 pub(crate) struct CompactFingerprintCollector {
     /// Pinned dictionary slices referenced by emitted [`CompactHashRecord`]s.
     registry: DictRegistry,
@@ -336,6 +395,14 @@ pub(crate) struct CompactFingerprintCollector {
     /// Running sum of [`CompactPartitionBlocks::allocated_bytes`] across all
     /// partitions, maintained incrementally in `O(1)`.
     partition_allocated_bytes: usize,
+    /// Lazily allocated 2-way count-aware pre-combiner absorbing repeated keys
+    /// across segments on multi-partition collectors (`0` bytes until admitted).
+    front: Vec<CompactFrontSlot>,
+    /// Number of currently occupied slots in [`Self::front`].
+    front_live: usize,
+    /// Set to `true` when tight pool headroom rejected [`Self::front`] so
+    /// subsequent flushes skip retry overhead cleanly.
+    front_disabled: bool,
     /// Total `NULL` rows observed by this worker across dictionary and fallback
     /// spans.
     null_count: u64,
@@ -354,6 +421,10 @@ pub(crate) struct CompactFingerprintCollector {
     fallback_acc: Option<DictGroupAccumulator>,
     /// Aggregate kinds mirrored for lazy fallback accumulator creation.
     aggs: Vec<DictGroupAggKind>,
+    /// Diagnostic count of duplicate cross-segment records absorbed by
+    /// [`Self::front`] without emitting a partition record.
+    #[cfg(test)]
+    front_absorbed: usize,
 }
 
 impl CompactFingerprintCollector {
@@ -366,13 +437,27 @@ impl CompactFingerprintCollector {
             registry: DictRegistry::default(),
             partitions: (0..parts).map(|_| CompactPartitionBlocks::new()).collect(),
             partition_allocated_bytes: 0,
+            front: Vec::new(),
+            front_live: 0,
+            front_disabled: false,
             null_count: 0,
             has_null_group: false,
             total_records: 0,
             hasher: datafusion::common::hash_utils::LocalByteHasher::with_seed(BYTE_HASHER_SEED),
             fallback_acc: None,
             aggs: aggs.to_vec(),
+            #[cfg(test)]
+            front_absorbed: 0,
         }
+    }
+
+    /// Returns the diagnostic count of duplicate records absorbed by the
+    /// worker-local pre-combiner without emitting partition records.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn front_absorbed(&self) -> usize {
+        self.front_absorbed
     }
 
     /// Returns `true` when this collector has observed zero records and zero
@@ -381,6 +466,7 @@ impl CompactFingerprintCollector {
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
         self.total_records == 0
+            && self.front_live == 0
             && self.null_count == 0
             && !self.has_null_group
             && self
@@ -398,8 +484,8 @@ impl CompactFingerprintCollector {
     }
 
     /// Returns exact heap bytes currently allocated by this collector's
-    /// partition block chains, pinned dictionary registry, and optional
-    /// fallback accumulator in `O(1)`.
+    /// partition block chains, optional pre-combiner front, pinned dictionary
+    /// registry, and optional fallback accumulator in `O(1)`.
     #[inline]
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
@@ -407,14 +493,565 @@ impl CompactFingerprintCollector {
             .partitions
             .capacity()
             .saturating_mul(size_of::<CompactPartitionBlocks>());
+        let front_bytes = self
+            .front
+            .capacity()
+            .saturating_mul(size_of::<CompactFrontSlot>());
         part_headers
             .saturating_add(self.partition_allocated_bytes)
+            .saturating_add(front_bytes)
             .saturating_add(self.registry.allocated_bytes())
             .saturating_add(
                 self.fallback_acc
                     .as_ref()
                     .map_or(0, DictGroupAccumulator::allocated_bytes),
             )
+    }
+
+    /// Returns a conservative upper bound on additional partition-block and
+    /// spine bytes needed to drain `front_live` records from [`Self::front`]
+    /// into [`Self::partitions`] while the front buffer is still resident.
+    fn worst_case_front_drain_bytes(&self, front_live: usize) -> usize {
+        if front_live == 0 {
+            return 0;
+        }
+        let num_parts = self.partitions.len();
+        let extra_blocks = front_live / COMPACT_PARTITION_BLOCK_MIN_ELEMS;
+        let max_new_blocks = num_parts.min(front_live).saturating_add(extra_blocks);
+        let block_bytes = max_new_blocks.saturating_mul(COMPACT_PARTITION_BLOCK_BYTES);
+        let max_per_part_add = 1_usize.saturating_add(extra_blocks);
+        let mut spine_bytes = 0_usize;
+        for part in &self.partitions {
+            let cap = part.blocks.capacity();
+            let needed = part.blocks.len().saturating_add(max_per_part_add);
+            if needed > cap {
+                let grown_cap = needed.max(4).next_power_of_two();
+                spine_bytes = spine_bytes
+                    .saturating_add(grown_cap.saturating_mul(size_of::<Vec<CompactHashRecord>>()));
+            }
+        }
+        block_bytes.saturating_add(spine_bytes)
+    }
+
+    /// Attempts to lazily admit and allocate the 256 KiB 2-way L2-resident
+    /// pre-combiner on multi-partition collectors ONLY when pool headroom
+    /// covers both the front buffer and worst-case destination partition-block
+    /// drain capacity, degrading cleanly to direct emission otherwise.
+    fn try_enable_front(&mut self, pre_admit: &mut Option<(&mut FusedReservation, usize)>) {
+        if !self.front.is_empty() || self.front_disabled || self.partitions.len() < 2 {
+            return;
+        }
+        let base = pre_admit
+            .as_ref()
+            .map(|(_, ext)| ext.saturating_add(self.allocated_bytes()));
+        if let (Some((res, _)), Some(b)) = (pre_admit.as_mut(), base) {
+            let probe = b
+                .saturating_add(COMPACT_FRONT_BYTES)
+                .saturating_add(self.worst_case_front_drain_bytes(COMPACT_FRONT_SLOTS));
+            if res.sync(probe).is_err() {
+                self.front_disabled = true;
+                return;
+            }
+        }
+        let mut front = Vec::new();
+        if front.try_reserve_exact(COMPACT_FRONT_SLOTS).is_err() {
+            if let (Some((res, _)), Some(b)) = (pre_admit.as_mut(), base) {
+                let _ = res.sync_exact(b);
+            }
+            self.front_disabled = true;
+            return;
+        }
+        front.resize(COMPACT_FRONT_SLOTS, CompactFrontSlot::default());
+        self.front = front;
+        self.sync_front_flush_res(pre_admit, 0);
+    }
+
+    /// Verifies that the memory pool still has headroom for `upcoming_add_bytes`
+    /// plus worst-case [`Self::front`] draining while [`Self::front`] is active.
+    ///
+    /// When headroom tightens mid-ingest, proactively drains and releases
+    /// [`Self::front`] (reclaiming 256 KiB) and disables further front use so
+    /// subsequent partition allocations never suffer an avoidable OOM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if flushing the active
+    /// front itself exceeds `pre_admit`.
+    fn ensure_front_drain_headroom_or_flush(
+        &mut self,
+        upcoming_add_bytes: usize,
+        pre_admit: &mut Option<(&mut FusedReservation, usize)>,
+    ) -> DataFusionResult<()> {
+        if self.front.is_empty() {
+            return Ok(());
+        }
+        let Some((reservation, external_bytes)) = pre_admit.as_mut() else {
+            return Ok(());
+        };
+        let cur_total = (*external_bytes).saturating_add(self.allocated_bytes());
+        let drain_headroom = self.worst_case_front_drain_bytes(self.front_live);
+        let probe_target = cur_total
+            .saturating_add(upcoming_add_bytes)
+            .saturating_add(drain_headroom);
+        if reservation.sync(probe_target).is_ok() {
+            let _ = reservation.sync_exact(cur_total);
+            return Ok(());
+        }
+        self.front_disabled = true;
+        self.flush_front_into_partitions(Some((&mut **reservation, *external_bytes)))
+    }
+
+    /// Returns `true` when resident slot `slot` holds an entry whose resolved
+    /// exact bytes equal `(incoming_entry, incoming_code)`.
+    ///
+    /// Declines to combine (`Ok(false)`) if scratch admission fails under tight
+    /// memory headroom so optional pre-combining never triggers avoidable OOM.
+    ///
+    /// # Errors
+    ///
+    /// Propagates non-OOM dictionary lookup or front-coded decoding errors.
+    fn front_slot_matches_fp_entry(
+        &self,
+        slot: CompactFrontSlot,
+        incoming_entry: &crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry,
+        incoming_code: u32,
+        incoming_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    ) -> DataFusionResult<bool> {
+        let scratch_in =
+            incoming_scratch.get_or_insert_with(|| incoming_entry.resolution_scratch());
+        let cmp_res: DataFusionResult<bool> = match self.registry.get(slot.dict_slot) {
+            DictValuesSlice::FrontCodedFingerprints(existing_entry) => {
+                if std::ptr::eq(existing_entry.as_ref(), incoming_entry)
+                    && slot.code == incoming_code
+                {
+                    return Ok(true);
+                }
+                let mut existing_scratch = existing_entry.resolution_scratch();
+                existing_entry
+                    .with_resolved_entry_bytes(slot.code, &mut existing_scratch, |existing_opt| {
+                        let Some(existing_bytes) = existing_opt else {
+                            return Ok(false);
+                        };
+                        incoming_entry.with_resolved_entry_bytes(
+                            incoming_code,
+                            scratch_in,
+                            |incoming_opt| incoming_opt == Some(existing_bytes),
+                        )
+                    })
+                    .and_then(|inner| inner)
+            }
+            DictValuesSlice::Flat(_) | DictValuesSlice::VarBinView { .. } => {
+                match self.registry.get(slot.dict_slot).get_opt_bytes(slot.code) {
+                    Ok(Some(existing_bytes)) => incoming_entry.with_resolved_entry_bytes(
+                        incoming_code,
+                        scratch_in,
+                        |incoming_opt| incoming_opt == Some(existing_bytes),
+                    ),
+                    Ok(None) => Ok(false),
+                    Err(err) => Err(err),
+                }
+            }
+        };
+        match cmp_res {
+            Ok(matched) => Ok(matched),
+            Err(DataFusionError::ResourcesExhausted(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Absorbs `count` into resident front slot `slot_idx` and bumps test metrics.
+    #[inline]
+    fn absorb_front_slot(&mut self, slot_idx: usize, count: u64) {
+        self.front[slot_idx].count = self.front[slot_idx].count.saturating_add(count);
+        #[cfg(test)]
+        {
+            self.front_absorbed = self.front_absorbed.saturating_add(1);
+        }
+    }
+
+    /// Attempts to absorb a front-coded `(fp, count, dict_slot, code)` entry
+    /// into resident front slot `slot_idx`, matching ONLY on exact provenance
+    /// equality (`dict_slot`, `code`) or verified exact resolved byte equality.
+    ///
+    /// # Errors
+    ///
+    /// Propagates non-OOM dictionary lookup or front-coded decoding errors.
+    #[inline]
+    fn try_combine_front_fp128_slot(
+        &mut self,
+        slot_idx: usize,
+        fp: [u64; 2],
+        count: u64,
+        (dict_slot, code, fp_entry, incoming_scratch): (
+            u32,
+            u32,
+            &crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry,
+            &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+        ),
+    ) -> DataFusionResult<bool> {
+        let slot = self.front[slot_idx];
+        if slot.count == 0 || slot.fp != fp {
+            return Ok(false);
+        }
+        let same_prov = slot.dict_slot == dict_slot && slot.code == code;
+        if !(same_prov
+            || self.front_slot_matches_fp_entry(slot, fp_entry, code, incoming_scratch)?)
+        {
+            return Ok(false);
+        }
+        self.absorb_front_slot(slot_idx, count);
+        Ok(true)
+    }
+
+    /// Evicts resident `cold_idx` from [`Self::front`] into `self.partitions`
+    /// and either installs `incoming` in `cold_idx` (returning `Ok(1)`) or, if
+    /// eviction triggered a proactive front flush, emits `incoming` directly to
+    /// `self.partitions` as well (returning `Ok(2)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if partition block
+    /// emission exceeds `pre_admit`.
+    fn evict_front_slot_and_install(
+        &mut self,
+        cold_idx: usize,
+        incoming: CompactFrontSlot,
+        (part_shift, part_mask): (u32, usize),
+        pre_admit: &mut Option<(&mut FusedReservation, usize)>,
+    ) -> DataFusionResult<usize> {
+        let cold = self.front[cold_idx];
+        self.front[cold_idx] = CompactFrontSlot::default();
+        self.front_live = self.front_live.saturating_sub(1);
+        let ev_part = usize::try_from(cold.fp[0] >> part_shift).unwrap_or(0) & part_mask;
+        if let Err(err) = self.push_into_part_reserved(ev_part, cold.into_record(), pre_admit) {
+            if !self.front.is_empty() {
+                self.front[cold_idx] = cold;
+                self.front_live = self.front_live.saturating_add(1);
+            }
+            return Err(err);
+        }
+        if !self.front.is_empty() {
+            self.front[cold_idx] = incoming;
+            self.front_live = self.front_live.saturating_add(1);
+            return Ok(1);
+        }
+        let in_part = usize::try_from(incoming.fp[0] >> part_shift).unwrap_or(0) & part_mask;
+        self.push_into_part_reserved(in_part, incoming.into_record(), pre_admit)?;
+        Ok(2)
+    }
+
+    /// Installs `slot` into the first empty way of set `base..base + 2` and
+    /// increments [`Self::front_live`], returning `false` when both ways are full.
+    #[inline]
+    fn try_install_empty_front_slot(&mut self, base: usize, slot: CompactFrontSlot) -> bool {
+        let target = if self.front[base].count == 0 {
+            base
+        } else if self.front[base + 1].count == 0 {
+            base + 1
+        } else {
+            return false;
+        };
+        self.front[target] = slot;
+        self.front_live = self.front_live.saturating_add(1);
+        true
+    }
+
+    /// Absorbs or emits a front-coded `(fp128, count, dict_slot, code)` record
+    /// through the 2-way count-aware pre-combiner using exact provenance or
+    /// verified exact byte equality, returning the number of records emitted
+    /// directly to `self.partitions` (`0`, `1`, or `2`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if emitting a record
+    /// exceeds `pre_admit`, or propagates non-OOM dictionary lookup errors.
+    #[inline]
+    fn emit_or_combine_fp128(
+        &mut self,
+        fp: [u64; 2],
+        count: u64,
+        (dict_slot, code, fp_entry, incoming_scratch): (
+            u32,
+            u32,
+            &crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry,
+            &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+        ),
+        (part_shift, part_mask): (u32, usize),
+        pre_admit: &mut Option<(&mut FusedReservation, usize)>,
+    ) -> DataFusionResult<usize> {
+        let hash = fp[0];
+        if !self.front.is_empty() {
+            let base = usize::try_from(hash).unwrap_or(0) & COMPACT_FRONT_SET_MASK;
+            if self.try_combine_front_fp128_slot(
+                base,
+                fp,
+                count,
+                (dict_slot, code, fp_entry, &mut *incoming_scratch),
+            )? || self.try_combine_front_fp128_slot(
+                base + 1,
+                fp,
+                count,
+                (dict_slot, code, fp_entry, incoming_scratch),
+            )? {
+                return Ok(0);
+            }
+            let incoming = CompactFrontSlot {
+                fp,
+                count,
+                dict_slot,
+                code,
+            };
+            if self.try_install_empty_front_slot(base, incoming) {
+                return Ok(0);
+            }
+            let cold_idx = base + usize::from(self.front[base].count > self.front[base + 1].count);
+            if count > self.front[cold_idx].count {
+                return self.evict_front_slot_and_install(
+                    cold_idx,
+                    incoming,
+                    (part_shift, part_mask),
+                    pre_admit,
+                );
+            }
+        }
+        let part_idx = usize::try_from(hash >> part_shift).unwrap_or(0) & part_mask;
+        let rec = CompactHashRecord {
+            hash,
+            count,
+            dict_slot,
+            code,
+        };
+        self.push_into_part_reserved(part_idx, rec, pre_admit)?;
+        Ok(1)
+    }
+
+    /// Returns `true` when resident slot `slot` holds a `Flat` dictionary
+    /// entry with exact bytes equal to `incoming_bytes`.
+    #[inline]
+    fn front_slot_matches_flat_bytes(&self, slot: CompactFrontSlot, incoming_bytes: &[u8]) -> bool {
+        let DictValuesSlice::Flat(retained) = self.registry.get(slot.dict_slot) else {
+            return false;
+        };
+        let flat = retained.flat();
+        let idx = slot.code as usize;
+        idx < flat.len()
+            && &flat.bytes[flat.offsets[idx] as usize..flat.offsets[idx + 1] as usize]
+                == incoming_bytes
+    }
+
+    /// Attempts to absorb a `Flat` cached-hash entry into resident front slot
+    /// `slot_idx` using exact provenance or verified dictionary-byte equality.
+    #[inline]
+    fn try_combine_front_flat_slot(
+        &mut self,
+        slot_idx: usize,
+        hash: u64,
+        count: u64,
+        (dict_slot, code): (u32, u32),
+        flat: &crate::storage::file_cache::FlatDict,
+    ) -> bool {
+        let slot = self.front[slot_idx];
+        if slot.count == 0 || slot.fp[0] != hash {
+            return false;
+        }
+        let idx_c = code as usize;
+        let same_prov = slot.dict_slot == dict_slot && slot.code == code;
+        let matched = same_prov
+            || (idx_c < flat.len()
+                && self.front_slot_matches_flat_bytes(
+                    slot,
+                    &flat.bytes[flat.offsets[idx_c] as usize..flat.offsets[idx_c + 1] as usize],
+                ));
+        if !matched {
+            return false;
+        }
+        self.absorb_front_slot(slot_idx, count);
+        true
+    }
+
+    /// Absorbs or emits a `Flat` cached-hash `(hash, count, dict_slot, code)`
+    /// record through the 2-way count-aware pre-combiner using exact byte
+    /// verification on 64-bit hash matches, returning `0` if absorbed or `1`
+    /// if emitted to `self.partitions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if emitting a record
+    /// exceeds `pre_admit`.
+    #[inline]
+    fn emit_or_combine_flat_hash(
+        &mut self,
+        hash: u64,
+        count: u64,
+        (dict_slot, code): (u32, u32),
+        flat: &crate::storage::file_cache::FlatDict,
+        (part_shift, part_mask): (u32, usize),
+        pre_admit: &mut Option<(&mut FusedReservation, usize)>,
+    ) -> DataFusionResult<usize> {
+        if !self.front.is_empty() {
+            let base = usize::try_from(hash).unwrap_or(0) & COMPACT_FRONT_SET_MASK;
+            if self.try_combine_front_flat_slot(base, hash, count, (dict_slot, code), flat)
+                || self.try_combine_front_flat_slot(base + 1, hash, count, (dict_slot, code), flat)
+            {
+                return Ok(0);
+            }
+            let incoming = CompactFrontSlot {
+                fp: [hash, 0],
+                count,
+                dict_slot,
+                code,
+            };
+            if self.try_install_empty_front_slot(base, incoming) {
+                return Ok(0);
+            }
+            let cold_idx = base + usize::from(self.front[base].count > self.front[base + 1].count);
+            let cold = self.front[cold_idx];
+            if count > cold.count && cold.fp[0] != hash {
+                return self.evict_front_slot_and_install(
+                    cold_idx,
+                    incoming,
+                    (part_shift, part_mask),
+                    pre_admit,
+                );
+            }
+        }
+        let part_idx = usize::try_from(hash >> part_shift).unwrap_or(0) & part_mask;
+        let rec = CompactHashRecord {
+            hash,
+            count,
+            dict_slot,
+            code,
+        };
+        self.push_into_part_reserved(part_idx, rec, pre_admit)?;
+        Ok(1)
+    }
+
+    /// Syncs `pre_admit` to `ext + self.allocated_bytes() + extra` when present.
+    #[inline]
+    fn sync_front_flush_res(
+        &self,
+        pre_admit: &mut Option<(&mut FusedReservation, usize)>,
+        extra: usize,
+    ) {
+        if let Some((res, ext)) = pre_admit.as_mut() {
+            let t = ext.saturating_add(self.allocated_bytes());
+            let _ = res.sync_exact(t.saturating_add(extra));
+        }
+    }
+
+    /// Stages occupied slots from `front` (`<= COMPACT_FRONT_STACK_STAGE_CAP`)
+    /// into a 4 KiB stack array, drops `front` and releases its reservation
+    /// immediately, and emits all staged records into `self.partitions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if emitting staged
+    /// records exceeds `pre_admit`.
+    fn flush_front_via_stack(
+        &mut self,
+        front: Vec<CompactFrontSlot>,
+        part_of: impl Fn(u64) -> usize,
+        pre_admit: &mut Option<(&mut FusedReservation, usize)>,
+    ) -> DataFusionResult<()> {
+        let mut buf = [(0_usize, CompactHashRecord::default()); COMPACT_FRONT_STACK_STAGE_CAP];
+        let mut len = 0_usize;
+        for s in front.iter().filter(|s| s.count != 0) {
+            buf[len] = (part_of(s.fp[0]), s.into_record());
+            len += 1;
+        }
+        drop(front);
+        self.sync_front_flush_res(pre_admit, 0);
+        let (mut res, mut emitted) = (Ok(()), 0_usize);
+        for &(part_idx, rec) in &buf[..len] {
+            if let Err(err) = self.push_into_part_reserved(part_idx, rec, pre_admit) {
+                res = Err(err);
+                break;
+            }
+            emitted += 1;
+        }
+        self.total_records = self.total_records.saturating_add(emitted);
+        self.sync_front_flush_res(pre_admit, 0);
+        res
+    }
+
+    /// Flushes all occupied slots from [`Self::front`] into `self.partitions`,
+    /// releasing or shrinking the 256 KiB pre-combiner buffer in place before
+    /// allocating destination partition blocks so tight shared-pool headroom
+    /// never triggers an avoidable OOM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if emitting buffered
+    /// records exceeds `pre_admit`.
+    fn flush_front_into_partitions(
+        &mut self,
+        mut pre_admit: Option<(&mut FusedReservation, usize)>,
+    ) -> DataFusionResult<()> {
+        if self.front.is_empty() {
+            self.front_live = 0;
+            return Ok(());
+        }
+        let mut front = std::mem::take(&mut self.front);
+        let live_count = std::mem::take(&mut self.front_live);
+        let (part_shift, part_mask) = self.partition_shift_and_mask();
+        let part_of = |h: u64| usize::try_from(h >> part_shift).unwrap_or(0) & part_mask;
+        if live_count == 0 {
+            drop(front);
+            self.sync_front_flush_res(&mut pre_admit, 0);
+            return Ok(());
+        }
+        if live_count <= COMPACT_FRONT_STACK_STAGE_CAP {
+            return self.flush_front_via_stack(front, part_of, &mut pre_admit);
+        }
+        front.retain(|s| s.count != 0);
+        front.sort_unstable_by_key(|s| part_of(s.fp[0]));
+        front.shrink_to_fit();
+        let mut held = front
+            .capacity()
+            .saturating_mul(size_of::<CompactFrontSlot>());
+        let mut shrink_at = front.len() / 2;
+        self.sync_front_flush_res(&mut pre_admit, held);
+        let (mut res, mut emitted) = (Ok(()), 0_usize);
+        while let Some(slot) = front.pop() {
+            let mut mapped = pre_admit
+                .as_mut()
+                .map(|(r, ext)| (&mut **r, ext.saturating_add(held)));
+            if let Err(err) =
+                self.push_into_part_reserved(part_of(slot.fp[0]), slot.into_record(), &mut mapped)
+            {
+                res = Err(err);
+                break;
+            }
+            emitted += 1;
+            if front.len() <= COMPACT_FRONT_STACK_STAGE_CAP {
+                self.total_records = self.total_records.saturating_add(emitted);
+                return self.flush_front_via_stack(front, part_of, &mut pre_admit);
+            }
+            if front.len() <= shrink_at {
+                front.shrink_to_fit();
+                held = front
+                    .capacity()
+                    .saturating_mul(size_of::<CompactFrontSlot>());
+                self.sync_front_flush_res(&mut pre_admit, held);
+                shrink_at = front.len() / 2;
+            }
+        }
+        self.total_records = self.total_records.saturating_add(emitted);
+        drop(front);
+        self.sync_front_flush_res(&mut pre_admit, 0);
+        res
+    }
+
+    /// Computes `(old_spine_cap, need_spine_grow, new_spine_cap, peak_add_bytes)`
+    /// for appending one new 64 KiB block to partition `part_idx`.
+    #[inline]
+    fn next_block_peak_bytes(&self, part_idx: usize) -> (usize, bool, usize, usize) {
+        let old = self.partitions[part_idx].blocks.capacity();
+        let grow = self.partitions[part_idx].blocks.len() == old;
+        let new = if old == 0 { 4 } else { old.saturating_mul(2) };
+        let spine = usize::from(grow) * new.saturating_mul(size_of::<Vec<CompactHashRecord>>());
+        let peak = spine.saturating_add(COMPACT_PARTITION_BLOCK_BYTES);
+        (old, grow, new, peak)
     }
 
     /// Cold path for [`Self::push_record_reserved`] that pre-admits a new
@@ -436,22 +1073,20 @@ impl CompactFingerprintCollector {
         record: CompactHashRecord,
         pre_admit: &mut Option<(&mut FusedReservation, usize)>,
     ) -> DataFusionResult<()> {
-        let old_spine_cap = self.partitions[part_idx].blocks.capacity();
-        let need_spine_grow = self.partitions[part_idx].blocks.len() == old_spine_cap;
-        let new_spine_cap = if old_spine_cap == 0 {
-            4
-        } else {
-            old_spine_cap.saturating_mul(2)
-        };
-        // During spine reallocation both old and new spine buffers coexist in
-        // memory; `old_spine_cap` is already counted in `self.allocated_bytes()`,
-        // so adding `new_spine_cap` bytes admits the exact `(old + new)` peak.
-        let spine_peak_add_bytes = if need_spine_grow {
-            new_spine_cap.saturating_mul(size_of::<Vec<CompactHashRecord>>())
-        } else {
-            0
-        };
-        let peak_add_bytes = spine_peak_add_bytes.saturating_add(COMPACT_PARTITION_BLOCK_BYTES);
+        if !self.front.is_empty() {
+            let (_, _, _, peak_add_bytes) = self.next_block_peak_bytes(part_idx);
+            self.ensure_front_drain_headroom_or_flush(peak_add_bytes, pre_admit)?;
+            if self.front.is_empty()
+                && let Some(tail) = self.partitions[part_idx].blocks.last_mut()
+                && tail.len() < tail.capacity()
+            {
+                tail.push(record);
+                self.partitions[part_idx].len = self.partitions[part_idx].len.saturating_add(1);
+                return Ok(());
+            }
+        }
+        let (old_spine_cap, need_spine_grow, new_spine_cap, peak_add_bytes) =
+            self.next_block_peak_bytes(part_idx);
         if let Some((reservation, external_bytes)) = pre_admit.as_mut() {
             let peak_target = external_bytes
                 .saturating_add(self.allocated_bytes())
@@ -604,6 +1239,8 @@ impl CompactFingerprintCollector {
             )));
         }
         let mut null_rows = 0_u64;
+        let mut incoming_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch> =
+            None;
         let mut base = 0_usize;
         while base < valid_len {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
@@ -621,19 +1258,14 @@ impl CompactFingerprintCollector {
                     if validity.is_some_and(|bits| !bits.value(base + i)) {
                         null_rows = null_rows.saturating_add(count);
                     } else {
-                        let hash = fp_chunk[i][0];
-                        let part_idx = usize::try_from(hash >> part_shift).unwrap_or(0) & part_mask;
-                        self.push_into_part_reserved(
-                            part_idx,
-                            CompactHashRecord {
-                                hash,
-                                count,
-                                dict_slot,
-                                code,
-                            },
+                        let added = self.emit_or_combine_fp128(
+                            fp_chunk[i],
+                            count,
+                            (dict_slot, code, fp_entry, &mut incoming_scratch),
+                            (part_shift, part_mask),
                             pre_admit,
                         )?;
-                        chunk_added = chunk_added.saturating_add(1);
+                        chunk_added = chunk_added.saturating_add(added);
                     }
                 }
                 code = code.wrapping_add(1);
@@ -668,6 +1300,8 @@ impl CompactFingerprintCollector {
         let validity = fp_entry.table.validity.as_ref();
         let fps_len = fps.len();
         let mut null_rows = 0_u64;
+        let mut incoming_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch> =
+            None;
         for code_chunk in counter.touched().chunks(poll_chunk) {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -697,19 +1331,14 @@ impl CompactFingerprintCollector {
                     null_rows = null_rows.saturating_add(count);
                     continue;
                 }
-                let hash = fp[0];
-                let part_idx = usize::try_from(hash >> part_shift).unwrap_or(0) & part_mask;
-                self.push_into_part_reserved(
-                    part_idx,
-                    CompactHashRecord {
-                        hash,
-                        count,
-                        dict_slot,
-                        code,
-                    },
+                let added = self.emit_or_combine_fp128(
+                    fp,
+                    count,
+                    (dict_slot, code, fp_entry, &mut incoming_scratch),
+                    (part_shift, part_mask),
                     pre_admit,
                 )?;
-                chunk_added = chunk_added.saturating_add(1);
+                chunk_added = chunk_added.saturating_add(added);
             }
             self.total_records = self.total_records.saturating_add(chunk_added);
         }
@@ -726,6 +1355,7 @@ impl CompactFingerprintCollector {
     fn consume_cached_hashes_dense(
         &mut self,
         hashes: &[u64],
+        flat: &crate::storage::file_cache::FlatDict,
         dict_slot: u32,
         counts: &[u32],
         cancel: Option<&CancellationToken>,
@@ -752,19 +1382,15 @@ impl CompactFingerprintCollector {
             for i in 0..cnt_chunk.len() {
                 let cnt = cnt_chunk[i];
                 if cnt != 0 {
-                    let hash = hash_chunk[i];
-                    let part_idx = usize::try_from(hash >> part_shift).unwrap_or(0) & part_mask;
-                    self.push_into_part_reserved(
-                        part_idx,
-                        CompactHashRecord {
-                            hash,
-                            count: u64::from(cnt),
-                            dict_slot,
-                            code,
-                        },
+                    let added = self.emit_or_combine_flat_hash(
+                        hash_chunk[i],
+                        u64::from(cnt),
+                        (dict_slot, code),
+                        flat,
+                        (part_shift, part_mask),
                         pre_admit,
                     )?;
-                    chunk_added = chunk_added.saturating_add(1);
+                    chunk_added = chunk_added.saturating_add(added);
                 }
                 code = code.wrapping_add(1);
             }
@@ -848,6 +1474,7 @@ impl CompactFingerprintCollector {
     fn consume_cached_hashes_sparse(
         &mut self,
         hashes: &[u64],
+        flat: &crate::storage::file_cache::FlatDict,
         dict_slot: u32,
         counter: &SliceCodeCounter,
         cancel: Option<&CancellationToken>,
@@ -881,18 +1508,15 @@ impl CompactFingerprintCollector {
                         "dictionary code {code} out of bounds for dict_len={hashes_len}"
                     ))
                 })?;
-                let part_idx = usize::try_from(hash >> part_shift).unwrap_or(0) & part_mask;
-                self.push_into_part_reserved(
-                    part_idx,
-                    CompactHashRecord {
-                        hash,
-                        count,
-                        dict_slot,
-                        code,
-                    },
+                let added = self.emit_or_combine_flat_hash(
+                    hash,
+                    count,
+                    (dict_slot, code),
+                    flat,
+                    (part_shift, part_mask),
                     pre_admit,
                 )?;
-                chunk_added = chunk_added.saturating_add(1);
+                chunk_added = chunk_added.saturating_add(added);
             }
             self.total_records = self.total_records.saturating_add(chunk_added);
         }
@@ -973,10 +1597,19 @@ impl CompactFingerprintCollector {
             let dict_slot = if let Some(existing) = self.registry.slot_of(&dict_slice) {
                 existing
             } else {
+                let reg_add = self
+                    .registry_growth_bytes(1)
+                    .saturating_add(dict_slice.owned_heap_bytes());
+                self.ensure_front_drain_headroom_or_flush(reg_add, &mut pre_admit)?;
                 self.registry.register(dict_slice.clone())
             };
             let cached_hashes = dict_slice.entry_hashes();
             let dense = counter.is_dense();
+            if matches!(dict_slice, DictValuesSlice::FrontCodedFingerprints(_))
+                || cached_hashes.is_some()
+            {
+                self.try_enable_front(&mut pre_admit);
+            }
             let dict_nulls =
                 if let DictValuesSlice::FrontCodedFingerprints(ref fp_entry) = dict_slice {
                     if dense {
@@ -997,9 +1630,12 @@ impl CompactFingerprintCollector {
                         )?
                     }
                 } else if dense {
-                    if let Some(hashes) = cached_hashes {
+                    if let (DictValuesSlice::Flat(retained), Some(hashes)) =
+                        (&dict_slice, cached_hashes)
+                    {
                         self.consume_cached_hashes_dense(
                             hashes,
+                            retained.flat(),
                             dict_slot,
                             counter.counts(),
                             cancel,
@@ -1015,9 +1651,12 @@ impl CompactFingerprintCollector {
                             &mut pre_admit,
                         )?
                     }
-                } else if let Some(hashes) = cached_hashes {
+                } else if let (DictValuesSlice::Flat(retained), Some(hashes)) =
+                    (&dict_slice, cached_hashes)
+                {
                     self.consume_cached_hashes_sparse(
                         hashes,
+                        retained.flat(),
                         dict_slot,
                         counter,
                         cancel,
@@ -1093,6 +1732,7 @@ impl CompactFingerprintCollector {
         &mut self,
         reservation: &mut FusedReservation,
     ) -> DataFusionResult<()> {
+        self.flush_front_into_partitions(Some((reservation, 0)))?;
         if self
             .fallback_acc
             .as_ref()
@@ -1156,16 +1796,18 @@ impl CompactFingerprintCollector {
     }
 
     /// Consumes this collector into
-    /// `(worker_registry, partitions, null_count, has_null_group)`.
+    /// `(worker_registry, partitions, null_count, has_null_group)`, flushing
+    /// any remaining pre-combined front records first.
     #[must_use]
     pub(crate) fn into_parts(
-        self,
+        mut self,
     ) -> (
         CompactWorkerRegistry,
         Vec<CompactPartitionBlocks>,
         u64,
         bool,
     ) {
+        let _ = self.flush_front_into_partitions(None);
         (
             CompactWorkerRegistry {
                 registry: self.registry,
@@ -1587,289 +2229,6 @@ fn estimate_compact_hash_table_bytes(cap: usize, entry_bytes: usize) -> usize {
         .saturating_add(16)
 }
 
-/// Reusable, memory-reserved scratch state owned by [`CompactHashBucketTable`]
-/// and reused across resolution rounds and across radix partitions on one merge
-/// worker.
-///
-/// Field declaration order drops all owned heap containers BEFORE dropping
-/// [`Self::reservation`], ensuring heap memory is freed before the
-/// corresponding `MemoryPool` charge is released.
-#[derive(Default)]
-struct CompactResolveScratch {
-    /// Reusable min-heap buffer for Round 1 top-`batch_size` candidate
-    /// selection (`Reverse((total_count, hash, slot_idx))`).
-    cand_heap: BinaryHeap<std::cmp::Reverse<(u64, u64, usize)>>,
-    /// Reusable sorted candidate batch `(total_count, hash, slot_idx)` for
-    /// Round 1.
-    batch: Vec<(u64, u64, usize)>,
-    /// Reusable sorted list of remaining unresolved candidates
-    /// `(total_count, hash, slot_idx)` populated at most once per partition
-    /// when Round 1 does not prove completion, eliminating full-table slot
-    /// rescans on Rounds 2..N.
-    remaining: Vec<(u64, u64, usize)>,
-    /// Boundary hashes (`total_count == max_remaining_unresolved`) resolved in
-    /// Round 1, consulted only once during the Round 2 filtered scan.
-    round1_boundary_hashes: HashSet<u64>,
-    /// Reusable `hash -> multi_contribs index` lookup table for Phase B
-    /// multi-source candidate collection.
-    multi_map: HashMap<u64, usize>,
-    /// Reusable per-candidate contribution lists for Phase B (inner `Vec`
-    /// capacities are retained across rounds and partitions).
-    multi_contribs: Vec<Vec<(u32, u32, u32, u64)>>,
-    /// Incremental sum of `v.capacity() * size_of::<(u32, u32, u32, u64)>()`
-    /// across all inner vectors in [`Self::multi_contribs`].
-    multi_contrib_cap_bytes: usize,
-    /// Reusable governed byte buffer for deferred single-block front-coded
-    /// dictionary resolution via `resolve_entry_bytes_into`.
-    block_buf: Vec<u8>,
-    /// Pool identity to which [`Self::reservation`] is currently bound.
-    pool: Option<Arc<dyn MemoryPool>>,
-    /// Continuous memory reservation covering all heap buffers in this struct.
-    reservation: Option<FusedReservation>,
-    /// Diagnostic count of backing-capacity growths for `cand_heap` / `batch`
-    /// (for verifying cross-round and cross-partition scratch reuse in tests).
-    #[cfg(test)]
-    alloc_count: usize,
-}
-
-impl CompactResolveScratch {
-    /// Releases all retained scratch buffers and drops the bound
-    /// [`FusedReservation`], immediately returning all reserved bytes to the
-    /// memory pool.
-    fn release(&mut self) {
-        self.cand_heap = BinaryHeap::new();
-        self.batch = Vec::new();
-        self.remaining = Vec::new();
-        self.round1_boundary_hashes = HashSet::new();
-        self.multi_map = HashMap::new();
-        self.multi_contribs = Vec::new();
-        self.multi_contrib_cap_bytes = 0;
-        self.block_buf = Vec::new();
-        self.reservation = None;
-        self.pool = None;
-    }
-
-    /// Returns exact heap bytes currently retained by the non-Phase-B scratch
-    /// buffers (`cand_heap`, `batch`, `remaining`, `round1_boundary_hashes`).
-    #[inline]
-    #[must_use]
-    fn base_allocated_bytes(&self) -> usize {
-        self.cand_heap
-            .capacity()
-            .saturating_mul(size_of::<std::cmp::Reverse<(u64, u64, usize)>>())
-            .saturating_add(
-                self.batch
-                    .capacity()
-                    .saturating_mul(size_of::<(u64, u64, usize)>()),
-            )
-            .saturating_add(
-                self.remaining
-                    .capacity()
-                    .saturating_mul(size_of::<(u64, u64, usize)>()),
-            )
-            .saturating_add(estimate_compact_hash_table_bytes(
-                self.round1_boundary_hashes.capacity(),
-                size_of::<u64>(),
-            ))
-    }
-
-    /// Returns exact heap bytes currently retained by Phase B multi-source
-    /// scratch buffers (`multi_map`, outer `multi_contribs`, and inner
-    /// contribution vectors).
-    #[inline]
-    #[must_use]
-    fn multi_allocated_bytes(&self) -> usize {
-        estimate_compact_hash_table_bytes(self.multi_map.capacity(), size_of::<(u64, usize)>())
-            .saturating_add(
-                self.multi_contribs
-                    .capacity()
-                    .saturating_mul(size_of::<Vec<(u32, u32, u32, u64)>>()),
-            )
-            .saturating_add(self.multi_contrib_cap_bytes)
-    }
-
-    /// Returns total heap bytes currently retained by all scratch buffers.
-    #[inline]
-    #[must_use]
-    fn allocated_bytes(&self) -> usize {
-        self.base_allocated_bytes()
-            .saturating_add(self.multi_allocated_bytes())
-            .saturating_add(self.block_buf.capacity())
-    }
-
-    /// Prepares this scratch state for a new resolution call on `pool`,
-    /// clearing logical contents while retaining backing capacities whenever
-    /// `pool` matches the previously bound pool.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if syncing the retained
-    /// reservation against `pool` fails.
-    fn prepare_for_pool(&mut self, pool: &Arc<dyn MemoryPool>) -> DataFusionResult<()> {
-        if self.pool.as_ref().is_none_or(|p| !Arc::ptr_eq(p, pool)) {
-            self.release();
-            self.pool = Some(Arc::clone(pool));
-            self.reservation = Some(FusedReservation::new(
-                "FusedDictGroupExec[compact_resolve]",
-                pool,
-            ));
-        } else {
-            self.cand_heap.clear();
-            self.batch.clear();
-            self.remaining.clear();
-            self.round1_boundary_hashes.clear();
-            self.multi_map.clear();
-            for v in &mut self.multi_contribs {
-                v.clear();
-            }
-            self.block_buf.clear();
-        }
-        let cur = self.allocated_bytes();
-        if let Some(res) = self.reservation.as_mut() {
-            res.sync_exact(cur)?;
-        }
-        Ok(())
-    }
-
-    /// Ensures [`Self::cand_heap`] and [`Self::batch`] have capacity for at
-    /// least `cand_heap_cap` and `batch_cap` elements respectively,
-    /// pre-admitting reallocation peak bytes BEFORE allocating.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if memory admission or
-    /// fallible allocation fails.
-    fn ensure_round1_capacity(
-        &mut self,
-        cand_heap_cap: usize,
-        batch_cap: usize,
-    ) -> DataFusionResult<()> {
-        if self.cand_heap.capacity() < cand_heap_cap {
-            let add_peak =
-                cand_heap_cap.saturating_mul(size_of::<std::cmp::Reverse<(u64, u64, usize)>>());
-            let cur = self.allocated_bytes();
-            if let Some(res) = self.reservation.as_mut() {
-                res.sync_exact(cur.saturating_add(add_peak))?;
-            }
-            let mut buf = std::mem::take(&mut self.cand_heap).into_vec();
-            buf.clear();
-            buf.try_reserve_exact(cand_heap_cap).map_err(|e| {
-                DataFusionError::ResourcesExhausted(format!(
-                    "compact candidate heap allocation failed: {e}"
-                ))
-            })?;
-            self.cand_heap = BinaryHeap::from(buf);
-            #[cfg(test)]
-            {
-                self.alloc_count = self.alloc_count.saturating_add(1);
-            }
-            let after = self.allocated_bytes();
-            if let Some(res) = self.reservation.as_mut() {
-                res.sync_exact(after)?;
-            }
-        }
-        if self.batch.capacity() < batch_cap {
-            let add_peak = batch_cap.saturating_mul(size_of::<(u64, u64, usize)>());
-            let cur = self.allocated_bytes();
-            if let Some(res) = self.reservation.as_mut() {
-                res.sync_exact(cur.saturating_add(add_peak))?;
-            }
-            self.batch.clear();
-            self.batch.try_reserve_exact(batch_cap).map_err(|e| {
-                DataFusionError::ResourcesExhausted(format!(
-                    "compact candidate batch allocation failed: {e}"
-                ))
-            })?;
-            #[cfg(test)]
-            {
-                self.alloc_count = self.alloc_count.saturating_add(1);
-            }
-            let after = self.allocated_bytes();
-            if let Some(res) = self.reservation.as_mut() {
-                res.sync_exact(after)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Ensures [`Self::round1_boundary_hashes`] can hold at least `needed`
-    /// hashes without rehashing, pre-admitting peak bytes BEFORE growing.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if memory admission
-    /// fails.
-    fn ensure_boundary_hashes_capacity(&mut self, needed: usize) -> DataFusionResult<()> {
-        if needed <= self.round1_boundary_hashes.capacity() {
-            return Ok(());
-        }
-        let target_cap = needed.max(16).next_power_of_two();
-        let add_peak = estimate_compact_hash_table_bytes(target_cap, size_of::<u64>());
-        let cur = self.allocated_bytes();
-        if let Some(res) = self.reservation.as_mut() {
-            res.sync_exact(cur.saturating_add(add_peak))?;
-        }
-        self.round1_boundary_hashes
-            .reserve(target_cap.saturating_sub(self.round1_boundary_hashes.len()));
-        let after = self.allocated_bytes();
-        if let Some(res) = self.reservation.as_mut() {
-            res.sync_exact(after)?;
-        }
-        Ok(())
-    }
-
-    /// Appends `entry` to [`Self::remaining`], pre-admitting geometric growth
-    /// peak bytes BEFORE reallocating.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if memory admission or
-    /// fallible allocation fails.
-    #[inline]
-    fn push_remaining(&mut self, entry: (u64, u64, usize)) -> DataFusionResult<()> {
-        if self.remaining.len() == self.remaining.capacity() {
-            self.grow_remaining()?;
-        }
-        self.remaining.push(entry);
-        Ok(())
-    }
-
-    /// Cold path that doubles [`Self::remaining`] capacity after pre-admitting
-    /// old + new buffer overlap on [`Self::reservation`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if memory admission or
-    /// fallible allocation fails.
-    #[cold]
-    #[inline(never)]
-    fn grow_remaining(&mut self) -> DataFusionResult<()> {
-        let old_cap = self.remaining.capacity();
-        let new_cap = if old_cap == 0 {
-            64
-        } else {
-            old_cap.saturating_mul(2)
-        };
-        let add_peak = new_cap.saturating_mul(size_of::<(u64, u64, usize)>());
-        let cur = self.allocated_bytes();
-        if let Some(res) = self.reservation.as_mut() {
-            res.sync_exact(cur.saturating_add(add_peak))?;
-        }
-        self.remaining
-            .try_reserve_exact(new_cap - old_cap)
-            .map_err(|e| {
-                DataFusionError::ResourcesExhausted(format!(
-                    "compact remaining-candidate allocation failed: {e}"
-                ))
-            })?;
-        let after = self.allocated_bytes();
-        if let Some(res) = self.reservation.as_mut() {
-            res.sync_exact(after)?;
-        }
-        Ok(())
-    }
-}
-
 /// Bijective 64-bit avalanche mixer used to derive uniformly distributed
 /// overflow-subdivision route bits from any 64-bit bucket hash.
 ///
@@ -2014,6 +2373,22 @@ pub struct CompactHashBucketTable {
     /// partition via [`Self::fold_partition_bounded`] leaf subdivision instead
     /// of in-place table growth.
     overflowed: bool,
+    /// Maximum `total_count` observed across all live buckets in the current
+    /// generation (`0` when empty), enabling `O(1)` full-partition elimination
+    /// when `max_bucket_count < effective_floor`.
+    max_bucket_count: u64,
+    /// Exact inclusive count threshold governing [`Self::touched_slots`]
+    /// (`1` while all live slots fit; raised adaptively via in-place
+    /// compaction on dense partitions so every live bucket with
+    /// `total_count >= hot_floor` remains indexed without duplicates).
+    hot_floor: u64,
+    /// `true` while [`Self::touched_slots`] holds the exact duplicate-free set
+    /// of every live bucket with `total_count >= hot_floor`.
+    hot_slots_valid: bool,
+    /// Monotonic highest [`CompactGlobalCountFloor`] observed by this worker
+    /// table across partitions, used to seed [`Self::hot_floor`] compaction on
+    /// dense partitions.
+    last_known_global_floor: u64,
     /// Reusable, memory-reserved candidate resolution scratch retained across
     /// resolution rounds and across radix partitions on one merge worker.
     resolve_scratch: CompactResolveScratch,

@@ -271,6 +271,28 @@ impl DictGroupAccumulator {
         self.derived_fp_keys.is_some()
     }
 
+    /// Returns the active [`crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern`]
+    /// when this accumulator stores derived `Fp128` group keys.
+    #[inline]
+    #[must_use]
+    pub(crate) fn derived_fp_pattern(
+        &self,
+    ) -> Option<crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern> {
+        self.derived_fp_keys.as_ref().map(|dfp| dfp.pattern)
+    }
+
+    /// Initializes empty derived `Fp128` key storage for `pattern` before the
+    /// first radix merge partition so [`Self::reserve_for_empty_merge`]
+    /// pre-sizes derived key tables on partition 0.
+    pub(crate) fn init_derived_fp_pattern(
+        &mut self,
+        pattern: crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern,
+    ) {
+        if self.derived_fp_keys.is_none() && self.keys.len() == 0 {
+            self.derived_fp_keys = Some(DerivedFpGroupKeys::new(pattern));
+        }
+    }
+
     /// Ensures this currently empty accumulator has enough capacity for
     /// `expected_groups` distinct entries and `arena_bytes` of out-of-line
     /// string payload without mid-merge rehashing, returning `true` when the

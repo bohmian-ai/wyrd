@@ -1222,8 +1222,13 @@ where
     let (arena, dict_registry, hasher) = stores;
     let mut stage = DictDistinctSwwcStage::from_stream(stream.prepare_stage(budget)?);
     let mut prev: Option<(u32, V)> = None;
+    let mut last_code: Option<(u32, u64)> = None;
     let mut last_pushed: Option<(DictCodeRef, V)> = None;
     let mut tile_hashes = 0usize;
+    #[cfg(not(test))]
+    let direct_hashes = (!dict_cache.has_cached_slots())
+        .then(|| dict_ref.entry_hashes())
+        .flatten();
     for (&raw_code, &raw_val) in code_vals.iter().zip(vals.iter()) {
         let code = raw_code.into();
         let val = d_conv(raw_val);
@@ -1236,7 +1241,26 @@ where
         }
         let is_first = prev.is_none();
         prev = Some((code, val));
-        let gh = dict_cache.resolve_hash_ref(dict_ref, code, hasher)?;
+        let gh = if let Some((lc, lgh)) = last_code
+            && lc == code
+        {
+            #[cfg(test)]
+            {
+                dict_cache.dedup_skips = dict_cache.dedup_skips.saturating_add(1);
+            }
+            lgh
+        } else {
+            #[cfg(not(test))]
+            let h = if let Some(h) = direct_hashes.and_then(|hs| hs.get(code as usize).copied()) {
+                h
+            } else {
+                dict_cache.resolve_hash_ref(dict_ref, code, hasher)?
+            };
+            #[cfg(test)]
+            let h = dict_cache.resolve_hash_ref(dict_ref, code, hasher)?;
+            last_code = Some((code, h));
+            h
+        };
         let gk = DictCodeRef::new(dict_id, code);
         let vh = hash_d(val);
         tile_hashes = tile_hashes.saturating_add(1);

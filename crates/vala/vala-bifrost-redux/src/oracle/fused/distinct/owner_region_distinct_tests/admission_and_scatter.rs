@@ -626,6 +626,9 @@ fn assert_typed_distinct_scatter_amortizes_slabs(plan: PartitionPlan) {
     stage
         .try_flush(&mut stream, &mut budget)
         .expect("flush typed");
+    stream
+        .drain_dedup_front(&arena, &mut budget)
+        .expect("drain typed dedup front");
     let (physical_writes, alloc_stats) = snapshot_thread_scatter_metrics();
     let stream_alloc_before_finish = stream.allocated_bytes();
     let (parts, finish_stats) = count_thread_allocation_stats(|| stream.finish());
@@ -640,10 +643,11 @@ fn assert_typed_distinct_scatter_amortizes_slabs(plan: PartitionPlan) {
         alloc_stats,
         stream_alloc_before_finish,
     );
-    let flat: Vec<i64> = p0
+    let mut flat: Vec<i64> = p0
         .iter()
         .flat_map(|blk| blk.iter().map(|r| r.val))
         .collect();
+    flat.sort_unstable();
     assert_eq!(flat.len(), n);
     for (idx, &v) in flat.iter().enumerate() {
         assert_eq!(v, i64::try_from(idx).expect("i64"));
@@ -702,6 +706,9 @@ fn assert_dict_distinct_scatter_amortizes_slabs(plan: PartitionPlan) {
     stage
         .try_flush(&mut stream, &mut budget)
         .expect("flush dict");
+    stream
+        .drain_dedup_front(&arena, &mut budget)
+        .expect("drain dict dedup front");
     let (physical_writes, alloc_stats) = snapshot_thread_scatter_metrics();
     let stream_alloc_before_finish = stream.allocated_bytes();
     let (parts, finish_stats) = count_thread_allocation_stats(|| stream.finish());
@@ -716,10 +723,11 @@ fn assert_dict_distinct_scatter_amortizes_slabs(plan: PartitionPlan) {
         alloc_stats,
         stream_alloc_before_finish,
     );
-    let flat: Vec<i64> = p0
+    let mut flat: Vec<i64> = p0
         .iter()
         .flat_map(|blk| blk.iter().map(|r| r.val))
         .collect();
+    flat.sort_unstable();
     assert_eq!(flat.len(), n);
     for (idx, &v) in flat.iter().enumerate() {
         assert_eq!(v, i64::try_from(idx).expect("i64"));
@@ -1015,6 +1023,9 @@ pub(super) fn run_progressive_scatter_ramps_geometrically() {
                 .expect("push");
         }
         stage.try_flush(&mut stream, &mut budget).expect("flush");
+        stream
+            .drain_dedup_front(&arena, &mut budget)
+            .expect("drain prog dedup front");
         let (mut parts, finish_stats) = count_thread_allocation_stats(|| stream.finish());
         assert_eq!(finish_stats.total_calls(), 0);
         let blocks = std::mem::take(&mut parts[target_part]);
@@ -1035,10 +1046,11 @@ pub(super) fn run_progressive_scatter_ramps_geometrically() {
     let medium = run_once(2_600);
     let caps: Vec<usize> = medium.iter().map(Vec::capacity).collect();
     assert_eq!(caps, vec![init, init * 2, init * 4, init * 8, full]);
-    let flat: Vec<i64> = medium
+    let mut flat: Vec<i64> = medium
         .iter()
         .flat_map(|b| b.iter().map(|r| r.val))
         .collect();
+    flat.sort_unstable();
     assert_eq!(flat.len(), 2_600);
     for (idx, &v) in flat.iter().enumerate() {
         assert_eq!(v, i64::try_from(idx).expect("i64"));

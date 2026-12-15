@@ -1354,61 +1354,6 @@ const NATIVE_DERIVED_CHUNK_CODES: usize = 1_024;
 /// latency across multiple runs before interning.
 const NATIVE_DERIVED_RUN_BATCH: usize = 8;
 
-/// Coalesced run of consecutive dictionary codes sharing one derived key image
-/// inside [`DictGroupAccumulator::consume_live_codes_native_prefix_delim`].
-#[derive(Clone, Copy)]
-struct PendingDerivedRun {
-    /// Precomputed 128-bit derived key fingerprint (`[fp_lo, fp_hi]`).
-    fp: [u64; 2],
-    /// Representative source dictionary code for lazy derived key rendering.
-    rep_code: u32,
-    /// Optional pre-extracted compact representative for `rep_code`.
-    compact_rep: CompactDerivedRep,
-    /// Sum of code frequencies across the run.
-    run_count: u64,
-    /// Start index of the run in `chunk_codes`.
-    run_start: usize,
-    /// Exclusive end index of the run in `chunk_codes`.
-    next_idx: usize,
-    /// Minimum code observed in the run (used when the dictionary is sorted).
-    min_code: u32,
-    /// Maximum code observed in the run (used when the dictionary is sorted).
-    max_code: u32,
-    /// Frequency-weighted sum of original byte lengths across the run.
-    byte_sum: u128,
-    /// Minimum original byte length across the run.
-    byte_min: u64,
-    /// Maximum original byte length across the run.
-    byte_max: u64,
-    /// Frequency-weighted sum of original UTF-8 char lengths across the run.
-    char_sum: u128,
-    /// Minimum original UTF-8 char length across the run.
-    char_min: u64,
-    /// Maximum original UTF-8 char length across the run.
-    char_max: u64,
-}
-
-impl PendingDerivedRun {
-    /// Empty sentinel used to initialize fixed-size stack run batches without
-    /// heap allocation.
-    const EMPTY: Self = Self {
-        fp: [0, 0],
-        rep_code: u32::MAX,
-        compact_rep: CompactDerivedRep::Unresolved,
-        run_count: 0,
-        run_start: 0,
-        next_idx: 0,
-        min_code: 0,
-        max_code: 0,
-        byte_sum: 0,
-        byte_min: LEN_MINMAX_EMPTY,
-        byte_max: 0,
-        char_sum: 0,
-        char_min: LEN_MINMAX_EMPTY,
-        char_max: 0,
-    };
-}
-
 /// Maximum derived-key byte length stored inline inside [`CompactDerivedRep`].
 pub(super) const COMPACT_DERIVED_INLINE_MAX: usize = 24;
 
@@ -1490,23 +1435,6 @@ impl CompactDerivedRep {
         match self {
             Self::Inline { len, bytes } => Some(&bytes[..usize::from(*len)]),
             _ => None,
-        }
-    }
-
-    /// Returns `true` when `self` proves in `O(1)` that this representative
-    /// cannot equal `target` without consulting any arena or dictionary.
-    #[inline]
-    #[must_use]
-    fn fast_neq_bytes(self, target: &[u8]) -> bool {
-        match self {
-            Self::Inline { len, bytes } => &bytes[..usize::from(len)] != target,
-            Self::Arena { len, prefix, .. } | Self::PrefixOnly { len, prefix } => {
-                (len as usize) != target.len()
-                    || target.len() < COMPACT_DERIVED_PREFIX_LEN
-                    || target[..COMPACT_DERIVED_PREFIX_LEN] != prefix
-            }
-            Self::Null => true,
-            Self::Unresolved | Self::Owned => false,
         }
     }
 
@@ -2041,11 +1969,40 @@ impl DerivedFpGroupKeys {
         cand_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
         allow_rep_arena_grow: bool,
     ) -> DataFusionResult<bool> {
-        if self.compact_reps[cand_idx].fast_neq_bytes(target) {
-            return Ok(false);
-        }
-        if let Some(cached) = self.cached_bytes_of(cand_idx) {
-            return Ok(cached == target);
+        match &self.compact_reps[cand_idx] {
+            CompactDerivedRep::Inline { len, bytes } => {
+                return Ok(&bytes[..usize::from(*len)] == target);
+            }
+            CompactDerivedRep::Arena {
+                offset,
+                len,
+                prefix,
+            } => {
+                if (*len as usize) != target.len()
+                    || target.len() < COMPACT_DERIVED_PREFIX_LEN
+                    || target[..COMPACT_DERIVED_PREFIX_LEN] != *prefix
+                {
+                    return Ok(false);
+                }
+                let start = *offset as usize;
+                return Ok(&self.rep_arena[start..start + *len as usize] == target);
+            }
+            CompactDerivedRep::Owned => {
+                return Ok(match self.reps[cand_idx] {
+                    DerivedFpRep::Owned { offset, len } => self.owned_slice(offset, len) == target,
+                    _ => false,
+                });
+            }
+            CompactDerivedRep::Null => return Ok(false),
+            CompactDerivedRep::PrefixOnly { len, prefix } => {
+                if (*len as usize) != target.len()
+                    || target.len() < COMPACT_DERIVED_PREFIX_LEN
+                    || target[..COMPACT_DERIVED_PREFIX_LEN] != *prefix
+                {
+                    return Ok(false);
+                }
+            }
+            CompactDerivedRep::Unresolved => {}
         }
         let DerivedFpRep::DictCode { slot, code } = self.reps[cand_idx] else {
             return Ok(false);
@@ -2089,6 +2046,9 @@ impl DerivedFpGroupKeys {
         )? {
             return Ok(Some(head_gid as usize));
         }
+        if self.collisions.is_empty() {
+            return Ok(None);
+        }
         let chain_len = self.collisions.get(&fp).map_or(0, Vec::len);
         for i in 0..chain_len {
             let cand_idx = self.collisions[&fp][i] as usize;
@@ -2117,7 +2077,9 @@ impl DerivedFpGroupKeys {
         if self.reps[head_gid as usize] == rep {
             return Some(head_gid as usize);
         }
-        if let Some(chain) = self.collisions.get(&fp) {
+        if !self.collisions.is_empty()
+            && let Some(chain) = self.collisions.get(&fp)
+        {
             for &cand in chain {
                 if self.reps[cand as usize] == rep {
                     return Some(cand as usize);
@@ -2189,7 +2151,7 @@ impl DerivedFpGroupKeys {
             .copied();
         let Some(head_gid) = existing_head else {
             let stored = if let Some(bytes) = incoming.bytes {
-                self.store_compact_rep(bytes, allow_rep_arena_grow)
+                CompactDerivedRep::from_bytes_no_arena(bytes)
             } else if matches!(
                 incoming.compact,
                 CompactDerivedRep::Inline { .. } | CompactDerivedRep::PrefixOnly { .. }
@@ -2463,6 +2425,3 @@ mod tests;
 
 pub(crate) use compact::*;
 pub(crate) use derived_cache::DerivedDictKeyCache;
-#[cfg(test)]
-use derived_cache::{CachedPrefixDelimDict, PrefixDelimCacheSlot};
-use derived_cache::{CachedPrefixDelimLookup, PrefixDelimChunkCursor};

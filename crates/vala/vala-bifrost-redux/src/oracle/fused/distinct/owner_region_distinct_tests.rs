@@ -569,6 +569,7 @@ fn build_global_owner_handoff_workers(
                 }))],
             )
             .expect("populate");
+        worker.release_ingest_scratch().expect("settle");
         let DistinctStreamSet::Global { streams, .. } = &worker.stream_set else {
             unreachable!()
         };

@@ -815,7 +815,10 @@ fn build_distinct_morsel_scheduler(
     )?);
     let mut seeded = Vec::with_capacity(target_partitions);
     for worker_idx in 0..target_partitions {
-        match sched.next_for_worker(worker_idx) {
+        match sched.next_coalesced_for_worker(
+            worker_idx,
+            crate::oracle::vortex_engine::morsel::COALESCED_SCAN_GRANULES,
+        ) {
             Some(first_morsel) => seeded.push(first_morsel),
             None => break,
         }
@@ -1326,9 +1329,12 @@ impl DistinctScanWorker {
     ) -> DataFusionResult<()> {
         let unfiltered = !self.spec.has_filter && self.spec.vortex_source.predicate().is_none();
         let mut next_morsel = first_morsel.or_else(|| {
-            self.scheduler
-                .as_ref()
-                .and_then(|s| s.next_for_worker(self.worker_idx))
+            self.scheduler.as_ref().and_then(|s| {
+                s.next_coalesced_for_worker(
+                    self.worker_idx,
+                    crate::oracle::vortex_engine::morsel::COALESCED_SCAN_GRANULES,
+                )
+            })
         });
         while let Some(morsel) = next_morsel {
             if self.cancel.is_cancelled() {
@@ -1343,24 +1349,19 @@ impl DistinctScanWorker {
                 && morsel.file.extensions.get::<VortexAccessPlan>().is_none();
             let mode = FullDictFastPathMode::for_scan(unfiltered, morsel_is_whole_file, false);
             let morsel_batches = self
-                .open_and_consume_file(
-                    morsel.group_idx,
-                    morsel.file.clone(),
-                    mode,
-                    true,
-                    driver,
-                    counts,
-                )
+                .open_and_consume_file(morsel.group_idx, morsel.file, mode, true, driver, counts)
                 .await?;
             if morsel_batches == 0
                 && let Some(s) = self.scheduler.as_ref()
             {
                 s.record_skipped_for_worker(self.worker_idx, morsel_units);
             }
-            next_morsel = self
-                .scheduler
-                .as_ref()
-                .and_then(|s| s.next_for_worker(self.worker_idx));
+            next_morsel = self.scheduler.as_ref().and_then(|s| {
+                s.next_coalesced_for_worker(
+                    self.worker_idx,
+                    crate::oracle::vortex_engine::morsel::COALESCED_SCAN_GRANULES,
+                )
+            });
         }
         Ok(())
     }

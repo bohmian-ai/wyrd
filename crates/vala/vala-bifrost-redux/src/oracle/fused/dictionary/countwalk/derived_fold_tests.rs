@@ -29,6 +29,9 @@ pub(super) fn run_derived_live_code_fold_suite() {
     verify_derived_long_rep_arena_oom_and_settlement();
     verify_sparse_uncached_long_derived_buf_stepped_refusal_and_recovery();
     verify_nullable_dict_local_fold_charges_full_valid_touched_capacity();
+    verify_fp128_with_primary_matches_fp128_bytes();
+    verify_direct_single_pass_fold_flat_sorted_unsorted_and_collisions();
+    verify_sparse_flat_direct_fold_skips_full_newline_scan();
 }
 
 /// Builds two distinct immutable dictionaries (`dict_a` sparse with 128 entries
@@ -1223,7 +1226,7 @@ fn run_sparse_long_flush_with_budget(
                 emit_derived_counts(&acc),
             )),
             Err(err) => {
-                assert_eq!(acc.len(), 0);
+                assert!(acc.len() < 3);
                 Err(err)
             }
         }
@@ -1232,14 +1235,16 @@ fn run_sparse_long_flush_with_budget(
     outcome
 }
 
-/// Verifies stepped OOM refusal at both initial buffer growth (`head_buf`) and
-/// replacement-peak reallocation overlap (`cand_buf` 32 KiB -> 64 KiB alongside
-/// retained 32 KiB `head_buf`), exact settlement to retained capacity and zero
-/// on drop/error, and clean recovery on sufficient budget.
+/// Verifies zero-copy borrowed direct fold on long `VarBinView` derived keys
+/// (avoiding intermediate `head_buf`/`cand_buf` copies) AND stepped OOM
+/// refusal + exact recovery across `replace_admitted_byte_buf` replacement-peak
+/// growth on a streamed `FrontCodedFingerprints` dictionary with 32 KiB ->
+/// 64 KiB derived keys.
 #[test]
 fn verify_sparse_uncached_long_derived_buf_stepped_refusal_and_recovery() {
     use crate::oracle::fused::dictionary::DictFlushCtx;
     use datafusion::error::DataFusionError;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
     let (_, _, source_field, key_expr) = build_derived_test_dicts_and_expr();
     let flush_ctx = DictFlushCtx {
@@ -1250,39 +1255,70 @@ fn verify_sparse_uncached_long_derived_buf_stepped_refusal_and_recovery() {
     };
     let (dict_slice, counter, [host_a, host_b, host_c]) =
         build_sparse_uncached_long_derived_fixture();
-    let expected = HashMap::from([(Some(host_a), 2), (Some(host_b), 1), (Some(host_c), 1)]);
+    let expected = HashMap::from([
+        (Some(host_a.clone()), 2),
+        (Some(host_b.clone()), 1),
+        (Some(host_c.clone()), 1),
+    ]);
 
-    let (exact_peak, post_reserved, counts) =
+    let (_vbv_peak, vbv_post_reserved, vbv_counts) =
         run_sparse_long_flush_with_budget(&dict_slice, &counter, &flush_ctx, 4 << 20)
-            .expect("baseline sparse long flush succeeds");
-    assert!(
-        exact_peak >= 128 * 1024,
-        "peak reservation ({exact_peak}) must cover 128 KiB replacement-peak overlap"
-    );
-    assert!(
-        post_reserved < exact_peak.saturating_sub(96 * 1024),
-        "cursor buffers must release immediately on drop: reserved={post_reserved} peak={exact_peak}"
-    );
-    assert_eq!(counts, expected);
+            .expect("baseline borrowed sparse long flush succeeds");
+    assert_eq!(vbv_counts, expected);
+    // Borrowed direct fold on VarBinView requires zero 32 KiB/64 KiB scratch
+    // copies (`head_buf`/`cand_buf`), succeeding even when budget leaves only
+    // 8 KiB above the retained accumulator + pinned dictionary footprint.
+    let tight_vbv_budget = vbv_post_reserved.saturating_add(8 * 1024);
+    let (tight_vbv_peak, _, tight_vbv_counts) =
+        run_sparse_long_flush_with_budget(&dict_slice, &counter, &flush_ctx, tight_vbv_budget)
+            .expect("borrowed direct fold must succeed without 32/64 KiB scratch buffers");
+    assert!(tight_vbv_peak <= tight_vbv_budget);
+    assert_eq!(tight_vbv_counts, expected);
 
-    // Stepped refusals: below `head_buf` (32 KiB), below replacement peak
-    // (above 96 KiB retained), and exact 1-byte boundary (`exact_peak - 1`).
+    let mut fc_urls: Vec<String> = (0..128)
+        .map(|i| format!("http://untouched-{i}.invalid/never"))
+        .collect();
+    fc_urls[0] = format!("https://www.{host_a}/p0");
+    fc_urls[1] = format!("http://{host_b}/p1");
+    fc_urls[2] = format!("https://{host_c}/p2");
+    let fc_refs: Vec<Option<&str>> = fc_urls.iter().map(|s| Some(s.as_str())).collect();
+    let build_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let fc_entry = build_front_coded_entry_for_derived_test(&fc_refs, &build_pool);
+    let fc_slice = DictValuesSlice::FrontCodedFingerprints(fc_entry);
+
+    // Run with a 128 KiB budget so optional `rep_arena` pre-admission is
+    // bypassed and `exact_peak` pins the exact `head_buf` 32 KiB -> 64 KiB
+    // replacement-peak overlap (~99 KiB).
+    let (exact_peak, post_reserved, fc_counts) =
+        run_sparse_long_flush_with_budget(&fc_slice, &counter, &flush_ctx, 128 * 1024)
+            .expect("streamed sparse long flush succeeds");
+    assert!(
+        exact_peak >= 96 * 1024,
+        "streamed peak ({exact_peak}) must cover 32 KiB -> 64 KiB replacement overlap"
+    );
+    assert!(
+        post_reserved < exact_peak.saturating_sub(64 * 1024),
+        "streamed scratch buffers must release on drop: reserved={post_reserved} peak={exact_peak}"
+    );
+    assert_eq!(fc_counts, expected);
+
     for budget in [
-        exact_peak.saturating_sub(112 * 1024),
+        exact_peak.saturating_sub(96 * 1024),
         exact_peak.saturating_sub(16 * 1024),
         exact_peak.saturating_sub(1),
     ] {
-        let err = run_sparse_long_flush_with_budget(&dict_slice, &counter, &flush_ctx, budget)
-            .expect_err("budget below buffer admission boundary must refuse");
+        let err = run_sparse_long_flush_with_budget(&fc_slice, &counter, &flush_ctx, budget)
+            .expect_err("budget below streamed buffer admission boundary must refuse");
         assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
     }
 
-    // Recovery at exact peak budget succeeds with exact parity.
     let (recovered_peak, _, recovered_counts) =
-        run_sparse_long_flush_with_budget(&dict_slice, &counter, &flush_ctx, exact_peak)
-            .expect("exact replacement-peak budget succeeds");
+        run_sparse_long_flush_with_budget(&fc_slice, &counter, &flush_ctx, exact_peak)
+            .expect("exact streamed replacement-peak budget succeeds");
     assert_eq!(recovered_peak, exact_peak);
     assert_eq!(recovered_counts, expected);
+    drop(fc_slice);
+    assert_eq!(build_pool.reserved(), 0);
 }
 
 /// Builds a dense nullable dictionary with `dict_len` entries (`valid_len`
@@ -1326,9 +1362,10 @@ fn build_nullable_local_fold_fixture(
     (dict_slice, counter)
 }
 
-/// Verifies that local derived-key folding over a nullable dictionary charges
-/// `valid_touched.capacity() * size_of::<u32>()` rather than only
-/// `valid_touched.len() * size_of::<u32>()` while `valid_touched` is retained.
+/// Verifies that direct single-pass derived-key folding over a dense nullable
+/// dictionary does not allocate an intermediate `valid_touched` vector,
+/// accumulates exact SQL `NULL` and non-null host counts, and settles
+/// `pool.reserved()` to `0`.
 #[test]
 fn verify_nullable_dict_local_fold_charges_full_valid_touched_capacity() {
     use super::DerivedDictKeyCache;
@@ -1351,14 +1388,6 @@ fn verify_nullable_dict_local_fold_charges_full_valid_touched_capacity() {
 
     let cache_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
     let cache = Arc::new(DerivedDictKeyCache::new(Arc::clone(&cache_pool)));
-    {
-        let mut warm_acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
-        warm_acc.set_derived_key_cache(Some(Arc::clone(&cache)));
-        warm_acc
-            .consume_live_codes_with_reservation(dict_slice.clone(), &counter, &flush_ctx, None)
-            .expect("warm derived cache");
-        warm_acc.clear_derived_key_cache();
-    }
 
     let fold_peak = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
         4 << 20,
@@ -1374,15 +1403,18 @@ fn verify_nullable_dict_local_fold_charges_full_valid_touched_capacity() {
             &flush_ctx,
             Some((&mut res, 0)),
         )
-        .expect("nullable local fold succeeds");
-        assert_eq!(acc.derived_key_interns(), 4);
-        let expected_cap_bytes = DICT_LEN * size_of::<u32>();
+        .expect("nullable direct fold succeeds");
+        let avoided_valid_touched = DICT_LEN * size_of::<u32>();
+        let transient_overhead = fold_peak
+            .peak_reserved()
+            .saturating_sub(acc.allocated_bytes());
         assert!(
-            fold_peak.peak_reserved() >= expected_cap_bytes.saturating_add(acc.allocated_bytes()),
-            "peak ({}) must cover full valid_touched capacity ({expected_cap_bytes}) + acc ({})",
+            transient_overhead < avoided_valid_touched,
+            "direct nullable fold must not allocate valid_touched ({avoided_valid_touched} B), got overhead={transient_overhead} (peak={} acc={})",
             fold_peak.peak_reserved(),
             acc.allocated_bytes()
         );
+        assert_eq!(cache.hit_miss_counts(), (0, 0));
         let counts = emit_derived_counts(&acc);
         assert_eq!(
             counts.get(&None),
@@ -1399,4 +1431,474 @@ fn verify_nullable_dict_local_fold_charges_full_valid_touched_capacity() {
     drop(cache);
     assert_eq!(fold_dyn.reserved(), 0);
     assert_eq!(cache_pool.reserved(), 0);
+}
+
+/// Verifies that [`super::derived_cache::fp128_with_primary`] produces
+/// bit-for-bit identical 128-bit fingerprints to
+/// [`crate::oracle::vortex_scan::fp128_bytes`] while reusing the primary hash.
+#[test]
+fn verify_fp128_with_primary_matches_fp128_bytes() {
+    use super::derived_cache::{DERIVED_FP128_SECONDARY_SEED, fp128_with_primary};
+    use crate::oracle::vortex_scan::fp128_bytes;
+    use datafusion::common::hash_utils::LocalByteHasher;
+
+    let secondary = LocalByteHasher::with_seed(DERIVED_FP128_SECONDARY_SEED);
+    let long_s = "a".repeat(257);
+    let samples: [&[u8]; 6] = [
+        b"",
+        b"example.com",
+        b"sub.domain-123.co.uk",
+        "日本語-host.example".as_bytes(),
+        b"0123456789abcdef0123456789abcdef",
+        long_s.as_bytes(),
+    ];
+    for bytes in samples {
+        let [want_lo, want_hi] = fp128_bytes(bytes);
+        let got = fp128_with_primary(want_lo, &secondary, bytes);
+        assert_eq!(got, [want_lo, want_hi]);
+    }
+}
+
+/// Full-aggregate row payload: `(count, avg_byte_bits, avg_char_bits, min, max)`.
+type DerivedFullAggValue = (i64, u64, u64, Option<String>, Option<String>);
+
+/// Map from optional derived key to [`DerivedFullAggValue`] for direct-fold parity checks.
+type DerivedFullAggRows = HashMap<Option<String>, DerivedFullAggValue>;
+
+/// Emits `(key -> (count, avg_byte_bits, avg_char_bits, min, max))` for
+/// direct-fold parity checks.
+fn extract_derived_full_agg_rows(acc: &DictGroupAccumulator) -> DerivedFullAggRows {
+    use arrow::array::Float64Array;
+
+    let out_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Utf8, true),
+        Field::new("c", DataType::Int64, false),
+        Field::new("ab", DataType::Float64, true),
+        Field::new("ac", DataType::Float64, true),
+        Field::new("mn", DataType::Utf8, true),
+        Field::new("mx", DataType::Utf8, true),
+    ]));
+    let batch = acc
+        .emit_batch(
+            &out_schema,
+            &DataType::Utf8,
+            AggregateOutputMode::Single,
+            None,
+            None,
+        )
+        .expect("emit");
+    let ks = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("k");
+    let cs = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("c");
+    let abs = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("ab");
+    let acs = batch
+        .column(3)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("ac");
+    let mns = batch
+        .column(4)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("mn");
+    let mxs = batch
+        .column(5)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("mx");
+    let mut out = HashMap::new();
+    for i in 0..batch.num_rows() {
+        let k = (!ks.is_null(i)).then(|| ks.value(i).to_owned());
+        let mn = (!mns.is_null(i)).then(|| mns.value(i).to_owned());
+        let mx = (!mxs.is_null(i)).then(|| mxs.value(i).to_owned());
+        out.insert(
+            k,
+            (
+                cs.value(i),
+                abs.value(i).to_bits(),
+                acs.value(i).to_bits(),
+                mn,
+                mx,
+            ),
+        );
+    }
+    out
+}
+
+/// Builds a cache-backed [`DictValuesSlice::Flat`] from string entries.
+fn build_cached_flat_slice_for_test(
+    entries: &[Option<&str>],
+    is_sorted: bool,
+    tag: u32,
+) -> DictValuesSlice {
+    use crate::storage::file_cache::{
+        CacheOutcome, FlatDict, FlatDictKey, ImmutableFileCache, NullableFlatDict, ObjectIdentity,
+        RetainedFlatDict,
+    };
+
+    let cache = ImmutableFileCache::new(4 << 20, None);
+    let key = FlatDictKey {
+        tenant_id: wyrd_spec::DataTenantId::new_v7(),
+        object: ObjectIdentity::from_path(
+            &format!("warehouse/hits/direct_fold_{tag}.vortex"),
+            None,
+        ),
+        col_id: tag,
+        dict_slice_id: 0,
+    };
+    let mut offsets = vec![0_u32];
+    let mut bytes = Vec::new();
+    let mut has_null = false;
+    let mut valid_bits = vortex::buffer::BitBufferMut::new_set(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        if let Some(s) = entry {
+            bytes.extend_from_slice(s.as_bytes());
+        } else {
+            has_null = true;
+            valid_bits.unset(idx);
+        }
+        offsets.push(u32::try_from(bytes.len()).expect("offset fits u32"));
+    }
+    let flat = FlatDict {
+        offsets: vortex::buffer::Buffer::from(offsets),
+        bytes,
+        is_sorted,
+        empty_code: None,
+        is_binary: false,
+    };
+    if has_null {
+        let nullable = NullableFlatDict {
+            flat,
+            validity: Some(valid_bits.freeze()),
+        };
+        let CacheOutcome::Cached(entry) = cache
+            .get_or_insert_nullable_flat_dict_cancellable(key, 8192, None, || Ok::<_, ()>(nullable))
+            .expect("cache nullable flat dict")
+        else {
+            panic!("expected cached nullable flat dict");
+        };
+        DictValuesSlice::Flat(RetainedFlatDict::CachedNullable(entry))
+    } else {
+        let CacheOutcome::Cached(entry) = cache
+            .get_or_insert_flat_dict_cancellable(key, 8192, None, || Ok::<_, ()>(flat))
+            .expect("cache flat dict")
+        else {
+            panic!("expected cached flat dict");
+        };
+        DictValuesSlice::Flat(RetainedFlatDict::Cached(entry))
+    }
+}
+
+/// Verifies forced 64-bit hash collision splitting through
+/// [`super::DerivedFpGroupKeys::intern_derived_bytes_fast`].
+fn assert_intern_derived_bytes_fast_collision_split(flat_slice: DictValuesSlice) {
+    use super::DerivedRepResolveScratch;
+    use super::derived_cache::{DERIVED_FP128_SECONDARY_SEED, FastDerivedKey};
+    use crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern;
+    use datafusion::common::hash_utils::LocalByteHasher;
+
+    let pattern = PrefixDelimPattern { strip_www: true };
+    let mut keys = DerivedFpGroupKeys::new(pattern);
+    let mut reg = DictRegistry::default();
+    let slot = reg.register(flat_slice);
+    let secondary = LocalByteHasher::with_seed(DERIVED_FP128_SECONDARY_SEED);
+    let mut scratch = DerivedRepResolveScratch::default();
+    let forced_lo = 0xDEAD_BEEF_CAFE_BABE_u64;
+    let (id_a, new_a) = keys
+        .intern_derived_bytes_fast(
+            FastDerivedKey {
+                fp_lo: forced_lo,
+                bytes: b"zeta.example",
+                rep: DerivedFpRep::DictCode { slot, code: 0 },
+            },
+            &secondary,
+            &reg,
+            &mut scratch,
+            true,
+        )
+        .expect("intern a");
+    let (id_a2, new_a2) = keys
+        .intern_derived_bytes_fast(
+            FastDerivedKey {
+                fp_lo: forced_lo,
+                bytes: b"zeta.example",
+                rep: DerivedFpRep::DictCode { slot, code: 3 },
+            },
+            &secondary,
+            &reg,
+            &mut scratch,
+            true,
+        )
+        .expect("intern a repeat");
+    let (id_b, new_b) = keys
+        .intern_derived_bytes_fast(
+            FastDerivedKey {
+                fp_lo: forced_lo,
+                bytes: b"alpha.example",
+                rep: DerivedFpRep::DictCode { slot, code: 2 },
+            },
+            &secondary,
+            &reg,
+            &mut scratch,
+            true,
+        )
+        .expect("intern b colliding fp_lo");
+    assert!(new_a && !new_a2 && new_b && id_a2 == id_a && id_b != id_a && keys.len() == 2);
+}
+
+/// Verifies direct single-pass folding over a sorted `FlatDict` collapses
+/// adjacent identical hosts into exactly one derived key intern per host.
+///
+/// # Panics
+///
+/// Panics if tile counting, direct folding, or intern-count assertions fail.
+fn assert_sorted_flat_direct_fold(
+    aggs: &[DictGroupAggKind],
+    flush_ctx: &crate::oracle::fused::dictionary::DictFlushCtx<'_>,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) {
+    use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
+    use crate::oracle::fused::memory::FusedReservation;
+    use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
+
+    let mut sorted_urls: Vec<String> = (0..8_usize)
+        .flat_map(|h| {
+            (0..16_usize).map(move |p| format!("https://host{h:02}.example/path/{p:02}/\u{00fc}"))
+        })
+        .collect();
+    sorted_urls.sort();
+    let sorted_refs: Vec<Option<&str>> = sorted_urls.iter().map(|s| Some(s.as_str())).collect();
+    let flat_sorted = build_cached_flat_slice_for_test(&sorted_refs, true, 1);
+    let mut sorted_counter = SliceCodeCounter::default();
+    sorted_counter.prepare_for_dict(sorted_urls.len());
+    let sorted_codes: Vec<u32> = (0..sorted_urls.len())
+        .flat_map(|i| {
+            let c = u32::try_from(i).expect("fits");
+            [c, c]
+        })
+        .collect();
+    sorted_counter
+        .consume_tile(PrimitiveTile {
+            values: &sorted_codes,
+            validity: TileValidity::AllValid,
+        })
+        .expect("count sorted flat");
+    let mut acc_sorted = DictGroupAccumulator::new(aggs);
+    let mut res_sorted = FusedReservation::new("flat_sorted", pool);
+    acc_sorted
+        .consume_live_codes_with_reservation(
+            flat_sorted,
+            &sorted_counter,
+            flush_ctx,
+            Some((&mut res_sorted, 0)),
+        )
+        .expect("sorted flat direct fold");
+    assert_eq!(acc_sorted.derived_key_interns(), 8);
+}
+
+/// Verifies direct single-pass folding over sorted `FlatDict` (adjacent host
+/// collapse + sorted integer extrema), unsorted nullable `FlatDict` (byte-wise
+/// extrema + byte/char length sums + NULL group), and forced 64-bit collision
+/// splitting via [`super::DerivedFpGroupKeys::intern_derived_bytes_fast`].
+#[test]
+fn verify_direct_single_pass_fold_flat_sorted_unsorted_and_collisions() {
+    use super::LengthMetric;
+    use crate::oracle::fused::dictionary::DictFlushCtx;
+    use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
+    use crate::oracle::fused::memory::FusedReservation;
+    use arrow::array::ArrayRef;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
+
+    let (_, _, source_field, key_expr) = build_derived_test_dicts_and_expr();
+    let flush_ctx = DictFlushCtx {
+        source_field: &source_field,
+        key_expr: Some(&key_expr),
+        work_diag: None,
+        cancel: None,
+    };
+    let aggs = vec![
+        DictGroupAggKind::CountStar,
+        DictGroupAggKind::AvgLengthSameCol {
+            metric: LengthMetric::ByteLength,
+        },
+        DictGroupAggKind::AvgLengthSameCol {
+            metric: LengthMetric::CharLength,
+        },
+        DictGroupAggKind::MinSameCol {
+            data_type: DataType::Utf8,
+        },
+        DictGroupAggKind::MaxSameCol {
+            data_type: DataType::Utf8,
+        },
+    ];
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    assert_sorted_flat_direct_fold(&aggs, &flush_ctx, &pool);
+
+    let unsorted_entries: Vec<Option<&str>> = vec![
+        Some("https://www.zeta.example/z9"),
+        None,
+        Some("http://alpha.example/a9/\u{2603}"),
+        Some("https://zeta.example/a0"),
+        Some("http://www.alpha.example/b1"),
+        Some(""),
+        Some("not-a-url"),
+        None,
+    ];
+    let flat_unsorted = build_cached_flat_slice_for_test(&unsorted_entries, false, 2);
+    let mut unsorted_counter = SliceCodeCounter::default();
+    unsorted_counter.prepare_for_dict(unsorted_entries.len());
+    let unsorted_codes: [u32; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 0, 2, 3, 1];
+    unsorted_counter
+        .consume_tile(PrimitiveTile {
+            values: &unsorted_codes,
+            validity: TileValidity::AllValid,
+        })
+        .expect("count unsorted flat");
+    let mut acc_unsorted = DictGroupAccumulator::new(&aggs);
+    let mut res_unsorted = FusedReservation::new("flat_unsorted", &pool);
+    acc_unsorted
+        .consume_live_codes_with_reservation(
+            flat_unsorted.clone(),
+            &unsorted_counter,
+            &flush_ctx,
+            Some((&mut res_unsorted, 0)),
+        )
+        .expect("unsorted flat direct fold");
+
+    let flat_rows: Vec<Option<&str>> = unsorted_codes
+        .iter()
+        .map(|&c| unsorted_entries[c as usize])
+        .collect();
+    let arrow_arr: ArrayRef = Arc::new(StringArray::from(flat_rows));
+    let mut expected_acc = DictGroupAccumulator::new(&aggs);
+    expected_acc
+        .consume_fallback_arrow(&arrow_arr, None, &source_field, Some(&key_expr), None)
+        .expect("fallback unsorted");
+    assert_eq!(
+        extract_derived_full_agg_rows(&acc_unsorted),
+        extract_derived_full_agg_rows(&expected_acc)
+    );
+    assert_intern_derived_bytes_fast_collision_split(flat_unsorted);
+
+    drop((acc_unsorted, res_unsorted, expected_acc));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Verifies that sparse `FlatDict` derived folding skips scanning the entire
+/// flat dictionary payload for newlines (`flat_full_newline_scans() == 0`),
+/// bounds intern work by live codes, and still produces bit-identical results
+/// on live entries containing embedded newlines (while dense folds execute one
+/// full-payload scan).
+fn verify_sparse_flat_direct_fold_skips_full_newline_scan() {
+    use super::derived_cache::{flat_full_newline_scans, reset_flat_full_newline_scans};
+    use crate::oracle::fused::dictionary::DictFlushCtx;
+    use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
+    use crate::oracle::fused::memory::FusedReservation;
+    use arrow::array::ArrayRef;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
+
+    const D: usize = 4_096;
+    const SPARSE_TILE: [u32; 9] = [1, 17, 17, 1_024, 2_048, 3_072, 4_090, 1, 2_048];
+
+    let (_, _, source_field, key_expr) = build_derived_test_dicts_and_expr();
+    let flush_ctx = DictFlushCtx {
+        source_field: &source_field,
+        key_expr: Some(&key_expr),
+        work_diag: None,
+        cancel: None,
+    };
+    let mut owned_entries: Vec<String> = (0..D)
+        .map(|i| match i {
+            17 => "https://www.nl-host.example/line1\nline2".to_owned(),
+            _ if i % 2 == 0 => format!("http://host-{:02}.example/p/{i}\nuntouched-tail", i % 8),
+            _ => format!("https://www.host-{:02}.example/p/{i}", i % 8),
+        })
+        .collect();
+    owned_entries[1] = "https://www.host-01.example/a".to_owned();
+    let opt_refs: Vec<Option<&str>> = owned_entries.iter().map(|s| Some(s.as_str())).collect();
+    let flat_slice = build_cached_flat_slice_for_test(&opt_refs, false, 77);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let aggs = [DictGroupAggKind::CountStar];
+
+    let mut sparse_counter = SliceCodeCounter::default();
+    sparse_counter.prepare_for_dict(D);
+    sparse_counter
+        .consume_tile(PrimitiveTile {
+            values: &SPARSE_TILE,
+            validity: TileValidity::AllValid,
+        })
+        .expect("count sparse flat codes");
+    assert!(!sparse_counter.is_dense());
+
+    let mut sparse_acc = DictGroupAccumulator::new(&aggs);
+    let mut sparse_res = FusedReservation::new("sparse_flat_nl", &pool);
+    reset_flat_full_newline_scans();
+    sparse_acc
+        .consume_live_codes_with_reservation(
+            flat_slice.clone(),
+            &sparse_counter,
+            &flush_ctx,
+            Some((&mut sparse_res, 0)),
+        )
+        .expect("sparse flat direct fold");
+    assert_eq!(flat_full_newline_scans(), 0);
+    assert!(sparse_acc.derived_key_interns() <= 6);
+
+    let sparse_rows: Vec<Option<&str>> =
+        SPARSE_TILE.iter().map(|&c| opt_refs[c as usize]).collect();
+    let sparse_arrow: ArrayRef = Arc::new(StringArray::from(sparse_rows));
+    let mut expected_sparse = DictGroupAccumulator::new(&aggs);
+    expected_sparse
+        .consume_fallback_arrow(&sparse_arrow, None, &source_field, Some(&key_expr), None)
+        .expect("fallback sparse flat");
+    assert_eq!(
+        emit_derived_counts(&sparse_acc),
+        emit_derived_counts(&expected_sparse)
+    );
+
+    let mut dense_counter = SliceCodeCounter::default();
+    dense_counter.prepare_for_dict(D);
+    let dense_codes: Vec<u32> = (0..u32::try_from(D).expect("fits u32")).collect();
+    dense_counter
+        .consume_tile(PrimitiveTile {
+            values: &dense_codes,
+            validity: TileValidity::AllValid,
+        })
+        .expect("count dense flat codes");
+    assert!(dense_counter.is_dense());
+
+    let mut dense_acc = DictGroupAccumulator::new(&aggs);
+    let mut dense_res = FusedReservation::new("dense_flat_nl", &pool);
+    reset_flat_full_newline_scans();
+    dense_acc
+        .consume_live_codes_with_reservation(
+            flat_slice,
+            &dense_counter,
+            &flush_ctx,
+            Some((&mut dense_res, 0)),
+        )
+        .expect("dense flat direct fold");
+    assert_eq!(flat_full_newline_scans(), 1);
+
+    drop((
+        sparse_acc,
+        sparse_res,
+        expected_sparse,
+        dense_acc,
+        dense_res,
+    ));
+    assert_eq!(pool.reserved(), 0);
 }

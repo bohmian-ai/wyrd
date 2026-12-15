@@ -2174,3 +2174,184 @@ fn ingest_global_full_varbinview_precomputed_hashes_nulls_dedup_and_collisions()
     drop(coll_out);
     assert_eq!(pool.reserved(), 0);
 }
+
+/// Verifies retain-until-eviction in [`LocalDedupFront`]: pairs fitting in the
+/// 2-way LRU front stay resident during ingest (`total_flushed_scatter_pairs() == 0`)
+/// and drain cleanly before merge with exact grouped `COUNT(DISTINCT)` + rider parity.
+#[test]
+fn retain_until_eviction_cuts_scatter_emissions_with_rider_parity() {
+    use std::collections::{HashMap, HashSet};
+
+    use arrow::array::ArrayRef;
+    use arrow::datatypes::Int32Type;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let int_spec = FusedDistinctSpec {
+        group_cols: vec![(0, DataType::Int32)],
+        distincts: vec![DistinctColSpec {
+            col_idx: 1,
+            data_type: DataType::Int64,
+            val_kind: DistinctValKind::I64,
+        }],
+        riders: vec![
+            RiderColSpec {
+                col_idx: None,
+                kind: RiderKind::CountStar,
+            },
+            RiderColSpec {
+                col_idx: Some(2),
+                kind: RiderKind::Sum {
+                    input_type: DataType::Int64,
+                    output_type: DataType::Int64,
+                },
+            },
+        ],
+        output_mode: AggregateOutputMode::Single,
+    };
+    let (mut gs, mut vs, mut rs) = (Vec::new(), Vec::new(), Vec::new());
+    let mut ref_d: HashMap<i32, HashSet<i64>> = HashMap::new();
+    let mut ref_c: HashMap<i32, i64> = HashMap::new();
+    let mut ref_s: HashMap<i32, i64> = HashMap::new();
+    for _ in 0..15 {
+        for p in 0..400_i64 {
+            let g = i32::try_from(p % 25).expect("fits i32");
+            let r_val = (p % 7) + 1;
+            gs.push(g);
+            vs.push(p);
+            rs.push(r_val);
+            ref_d.entry(g).or_default().insert(p);
+            *ref_c.entry(g).or_default() += 1;
+            *ref_s.entry(g).or_default() += r_val;
+        }
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int32, false),
+        Field::new("u", DataType::Int64, false),
+        Field::new("r", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(arrow::array::PrimitiveArray::<Int32Type>::from(gs)) as ArrayRef,
+            Arc::new(Int64Array::from(vs)) as ArrayRef,
+            Arc::new(Int64Array::from(rs)) as ArrayRef,
+        ],
+    )
+    .expect("batch");
+    let mut agg = FusedDistinctAggregator::new(int_spec, Arc::clone(&pool), None);
+    agg.ingest_batch(&batch).expect("ingest int32+riders");
+    assert_eq!(
+        agg.total_flushed_scatter_pairs(),
+        0,
+        "pairs fitting in 2-way LRU front must stay resident without flushing scatter blocks"
+    );
+    assert_eq!(agg.total_scattered_pairs(), 400);
+    let out = agg.finish_final().expect("finish int32+riders");
+    assert_eq!(out.num_rows(), 25);
+    let out_g = out
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::PrimitiveArray<Int32Type>>()
+        .expect("i32");
+    let out_d = out
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("distinct");
+    let out_c = out
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("count");
+    let out_s = out
+        .column(3)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("sum");
+    for row in 0..out.num_rows() {
+        let g = out_g.value(row);
+        assert_eq!(
+            usize::try_from(out_d.value(row)).expect("non-neg"),
+            ref_d[&g].len()
+        );
+        assert_eq!(out_c.value(row), ref_c[&g]);
+        assert_eq!(out_s.value(row), ref_s[&g]);
+    }
+    drop(out);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Verifies [`DictLocalDedupFront`] retains pairs until 2-way LRU eviction and
+/// enforces exact dictionary byte equality under forced hash collisions.
+#[test]
+fn dict_dedup_front_retains_until_eviction_and_preserves_hash_collisions() {
+    use std::collections::HashMap;
+
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::mask::Mask;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let dict_spec = FusedDistinctSpec {
+        group_cols: vec![(0, DataType::Utf8)],
+        distincts: vec![DistinctColSpec {
+            col_idx: 1,
+            data_type: DataType::Int64,
+            val_kind: DistinctValKind::I64,
+        }],
+        riders: Vec::new(),
+        output_mode: AggregateOutputMode::Single,
+    };
+    let cached_dict = Arc::new(crate::storage::CachedDecodedVarBinView::new_uncached(
+        VarBinViewArray::from_iter_str(["aaa", "bbb", "ccc"]),
+    ));
+    let dict_validity = Mask::AllTrue(3);
+    let colliding_hashes = [0x1234_5678_9ABC_DEF0_u64; 3];
+    let codes = [0_u32, 1, 2, 0, 1, 2, 0, 2];
+    let vals = [77_i64, 77, 77, 77, 77, 77, 88, 77];
+    let mut dict_agg = FusedDistinctAggregator::new(dict_spec, Arc::clone(&pool), None);
+    dict_agg
+        .ingest_tile(
+            codes.len(),
+            &[
+                Some(TileColumn::DictVarBinViewU32 {
+                    dict: &cached_dict,
+                    validity: &dict_validity,
+                    entry_hashes: Some(&colliding_hashes),
+                    codes: PrimitiveTile {
+                        values: &codes,
+                        validity: TileValidity::AllValid,
+                    },
+                }),
+                Some(TileColumn::I64(PrimitiveTile {
+                    values: &vals,
+                    validity: TileValidity::AllValid,
+                })),
+            ],
+        )
+        .expect("ingest colliding dict tile");
+    assert!(
+        dict_agg.total_dedup_front_evictions() > 0,
+        "3 colliding keys sharing one 2-way bucket must trigger eviction"
+    );
+    let dict_out = dict_agg.finish_final().expect("finish colliding dict");
+    assert_eq!(dict_out.num_rows(), 3);
+    let mut got_dict: HashMap<String, i64> = HashMap::new();
+    let k_col = dict_out
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::StringArray>()
+        .expect("utf8");
+    let d_col = dict_out
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("i64");
+    for r in 0..dict_out.num_rows() {
+        got_dict.insert(k_col.value(r).to_owned(), d_col.value(r));
+    }
+    assert_eq!(got_dict.get("aaa"), Some(&2));
+    assert_eq!(got_dict.get("bbb"), Some(&1));
+    assert_eq!(got_dict.get("ccc"), Some(&1));
+    drop(dict_out);
+    assert_eq!(pool.reserved(), 0);
+}

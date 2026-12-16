@@ -2978,7 +2978,8 @@ test('only Account switches live workspaces', async () => {
     // Control: a switch posted from another origin is refused before any session read.
     let mark = proxy.seen.length;
     const foreign = await send(context, 'POST', 'https://elsewhere.example', `/t/${A.key}/settings/account`, JSON.stringify({ intent: 'switch', tenantKey: B.key }));
-    expect(foreign.status).toBe(403);
+    // React Router rejects cross-origin document actions before requestGate.
+    expect(foreign.status).toBe(400);
     expect(calls(mark)).toEqual([]);
 
     // A second tab on A's Home.

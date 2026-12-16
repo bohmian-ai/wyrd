@@ -6,19 +6,29 @@ use std::sync::Arc;
 
 use arrow::datatypes::DataType;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
 use vortex::array::arrays::VarBinViewArray;
 use vortex::array::{ArrayRef as VortexArrayRef, VortexSessionExecute as _};
 
-use crate::oracle::engine::key::{CodeRepresentative, FingerprintKeys};
+use crate::oracle::engine::key::{CodeRepresentative, FingerprintKeys, KeyHash, KeyHashStream};
+use crate::oracle::engine::owner::{dense_pays, fill_threshold};
 use crate::oracle::engine::region::{GroupKeyKind, OwnerPlan, ResultForm};
 use crate::oracle::engine::t1::MachineFacts;
 use crate::oracle::engine::topk::{KeyComponent, KeyTieCmp, KeyWordOrder};
-use crate::oracle::engine::{DistinctDesc, FoldDesc, MINCODE_NONE, RecordDesc, SlotKind};
+use crate::oracle::engine::{
+    DistinctDesc, FoldDesc, MINCODE_NONE, RecordDesc, SlotKind, fold_slot_between,
+    record_null_seen, record_valid, set_record_null_seen, set_record_valid,
+};
+use crate::oracle::fused::memory::FusedReservation;
 use crate::oracle::fused::merge::{DistinctTopKOrderBy, DistinctTopKSpec, RiderKind};
 use crate::oracle::vortex_engine::german_str::varbinview_bytes_at;
 use crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictOptions;
 use crate::storage::file_cache::RetainedFlatDict;
 
+use super::extract::{
+    ResolvedNumSlice, ResolvedTileCol, ResolvedTileCols, ResolvedValidity, build_hoisted_riders,
+    fold_hoisted_riders_row, fold_resolved_rider_in_place, is_int_num_slice, read_int_slice_word,
+};
 use super::spec::{DistinctValKind, FusedDistinctSpec, is_str_group_type};
 
 /// Maximum local dictionary/string parts per scan worker (`1 << 20`).
@@ -96,6 +106,17 @@ pub(crate) struct RiderPlan {
     pub(crate) valid_bit: usize,
 }
 
+/// Descriptor for ordinary riders accumulated directly by group key when
+/// separated from distinct pairs in [`DistinctEngineLayout`].
+#[derive(Clone)]
+pub(crate) struct GroupRiderPlan {
+    /// Ordinary 1-round group-keyed rider record (`key_words = 2`,
+    /// `slots = riders`, implicit sentinel, validity bitmap).
+    pub(crate) rider_desc: RecordDesc,
+    /// Ordinary rider plans matching `rider_desc.slots[0..riders.len()]`.
+    pub(crate) riders: Vec<RiderPlan>,
+}
+
 /// Complete immutable engine descriptor layout derived from [`FusedDistinctSpec`].
 #[derive(Clone)]
 pub(crate) struct DistinctEngineLayout {
@@ -107,8 +128,10 @@ pub(crate) struct DistinctEngineLayout {
     pub(crate) group_words: usize,
     /// Whether `acc_desc` appends a group null-flags word after `group_words`.
     pub(crate) has_group_flags: bool,
-    /// Ordinary rider plans (`0..num_riders`).
+    /// Ordinary rider plans (`0..num_riders`) carried in distinct pairs.
     pub(crate) riders: Vec<RiderPlan>,
+    /// Optional separated group-local ordinary rider plan (empty `riders`).
+    pub(crate) group_rider_plan: Option<Arc<GroupRiderPlan>>,
     /// Total `u64` rider words per pair record (ordinary riders + group string `MinCode` reps).
     pub(crate) total_rider_words: usize,
     /// Pair-to-accumulator fold descriptor.
@@ -125,6 +148,8 @@ pub(crate) struct DistinctEngineLayout {
     pub(crate) fp_keys: FingerprintKeys,
     /// Optional exact/bounded distinct group-count estimate from scan statistics.
     pub(crate) est_groups: Option<u64>,
+    /// Optional estimated input row count from scan statistics.
+    pub(crate) est_rows: Option<u64>,
     /// Optional bounded signed integer group-key domain `(lo, span)` for dense
     /// Round-1/Round-2 direct indexing.
     pub(crate) dense_domain: Option<(i64, u32)>,
@@ -357,9 +382,49 @@ fn build_rider_plans(
     })
 }
 
+/// Classifies group columns and resolves whether ordinary riders separate
+/// from distinct pairs.
+fn classify_group_cols(
+    spec: &FusedDistinctSpec,
+    separate_group_riders: bool,
+) -> DataFusionResult<(Vec<GroupColRep>, usize, usize, bool)> {
+    let mut group_cols = Vec::with_capacity(spec.group_cols.len());
+    let mut group_words = 0_usize;
+    let can_separate_base = separate_group_riders
+        && !spec.output_mode.is_partial()
+        && !spec.riders.is_empty()
+        && spec.group_cols.len() == 1;
+    let mut next_rep_rider = if can_separate_base {
+        0
+    } else {
+        spec.riders.len()
+    };
+    for &(col_idx, ref dt) in &spec.group_cols {
+        let (rep, w) = classify_group_col(col_idx, dt, group_words, &mut next_rep_rider)?;
+        group_cols.push(rep);
+        group_words += w;
+    }
+    let can_separate = can_separate_base
+        && matches!(
+            group_cols.as_slice(),
+            [GroupColRep::SignedI64 { .. } | GroupColRep::UnsignedU64 { .. }]
+        );
+    if can_separate_base && !can_separate {
+        next_rep_rider = spec.riders.len();
+        group_cols.clear();
+        group_words = 0;
+        for &(col_idx, ref dt) in &spec.group_cols {
+            let (rep, w) = classify_group_col(col_idx, dt, group_words, &mut next_rep_rider)?;
+            group_cols.push(rep);
+            group_words += w;
+        }
+    }
+    Ok((group_cols, group_words, next_rep_rider, can_separate))
+}
+
 impl DistinctEngineLayout {
     /// Compiles [`FusedDistinctSpec`] and optional [`DistinctTopKSpec`] into
-    /// validated engine descriptors.
+    /// validated engine descriptors with ordinary riders carried on pairs.
     ///
     /// # Errors
     ///
@@ -370,14 +435,25 @@ impl DistinctEngineLayout {
         top_k: Option<DistinctTopKSpec>,
         group_routed: bool,
     ) -> DataFusionResult<Self> {
-        let mut group_cols = Vec::with_capacity(spec.group_cols.len());
-        let mut group_words = 0_usize;
-        let mut next_rep_rider = spec.riders.len();
-        for &(col_idx, ref dt) in &spec.group_cols {
-            let (rep, w) = classify_group_col(col_idx, dt, group_words, &mut next_rep_rider)?;
-            group_cols.push(rep);
-            group_words += w;
-        }
+        Self::try_new_with_rider_mode(spec, top_k, group_routed, false)
+    }
+
+    /// Compiles [`FusedDistinctSpec`] and optional [`DistinctTopKSpec`] into
+    /// validated engine descriptors, optionally separating group-local
+    /// ordinary riders from distinct pairs when eligible.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Plan`] if any column type, rider kind, or
+    /// descriptor invariant is unsupported.
+    pub(crate) fn try_new_with_rider_mode(
+        spec: &FusedDistinctSpec,
+        top_k: Option<DistinctTopKSpec>,
+        group_routed: bool,
+        separate_group_riders: bool,
+    ) -> DataFusionResult<Self> {
+        let (group_cols, group_words, next_rep_rider, can_separate) =
+            classify_group_cols(spec, separate_group_riders)?;
         let has_group_flags = !group_cols.is_empty();
         let has_bytes_group = group_cols
             .iter()
@@ -398,11 +474,23 @@ impl DistinctEngineLayout {
             pair_key_words
         };
 
-        let CompiledRiders {
-            riders,
-            pair_slots,
-            total_rider_words: rider_word_off,
-        } = build_rider_plans(spec, next_rep_rider)?;
+        let compiled = build_rider_plans(spec, next_rep_rider)?;
+        let (riders, group_rider_plan, pair_slots, rider_word_off) = if can_separate {
+            let slot_kinds: Vec<SlotKind> = compiled.riders.iter().map(|r| r.slot_kind).collect();
+            let rider_desc = RecordDesc::try_new(2, 2, &slot_kinds, None, true)?;
+            let plan = Arc::new(GroupRiderPlan {
+                rider_desc,
+                riders: compiled.riders,
+            });
+            (Vec::new(), Some(plan), Vec::new(), 0_usize)
+        } else {
+            (
+                compiled.riders,
+                None,
+                compiled.pair_slots,
+                compiled.total_rider_words,
+            )
+        };
 
         let has_validity = !pair_slots.is_empty();
         let pair_desc = RecordDesc::try_new(
@@ -448,6 +536,7 @@ impl DistinctEngineLayout {
             group_words,
             has_group_flags,
             riders,
+            group_rider_plan,
             total_rider_words: rider_word_off,
             fold,
             group_key_kind,
@@ -456,10 +545,40 @@ impl DistinctEngineLayout {
             has_bytes_distinct,
             fp_keys: FingerprintKeys::process(),
             est_groups: None,
+            est_rows: None,
             dense_domain: None,
             native_count_topk,
             top_k,
         })
+    }
+
+    /// Attaches estimated input row count hint.
+    #[must_use]
+    pub(crate) fn with_est_rows(mut self, est_rows: Option<u64>) -> Self {
+        self.est_rows = est_rows;
+        self
+    }
+
+    /// Returns the active ordinary rider plans (carried on pairs or separated by group).
+    #[inline]
+    #[must_use]
+    pub(crate) fn effective_riders(&self) -> &[RiderPlan] {
+        match &self.group_rider_plan {
+            Some(grp) => &grp.riders,
+            None => &self.riders,
+        }
+    }
+
+    /// Returns the riders physically carried on distinct pair records (`&[]`
+    /// when ordinary riders are accumulated in the separated group-rider table).
+    #[inline]
+    #[must_use]
+    pub(crate) fn carried_riders(&self) -> &[RiderPlan] {
+        if self.group_rider_plan.is_some() {
+            &[]
+        } else {
+            &self.riders
+        }
     }
 
     /// Attaches scan-derived distinct group-count and dense integer-domain
@@ -868,4 +987,617 @@ pub(crate) fn distinct_dict_options<'a>(
         opts = opts.with_cancel(c);
     }
     opts
+}
+
+/// Backing storage for [`GroupRiderTable`].
+enum GroupRiderStorage {
+    /// Direct-indexed dense array for small bounded signed-integer domains
+    /// (`slot span` holds SQL `NULL`).
+    Dense {
+        lo: i64,
+        span: usize,
+        slots: Vec<u64>,
+    },
+    /// Open-addressed hash table keyed by `[group_word, group_flag]`.
+    Hash {
+        cap: usize,
+        len: usize,
+        slots: Vec<u64>,
+    },
+}
+
+impl GroupRiderStorage {
+    #[inline]
+    fn slots(&self) -> &[u64] {
+        match self {
+            Self::Dense { slots, .. } | Self::Hash { slots, .. } => slots,
+        }
+    }
+
+    #[inline]
+    fn slots_mut(&mut self) -> &mut [u64] {
+        match self {
+            Self::Dense { slots, .. } | Self::Hash { slots, .. } => slots,
+        }
+    }
+}
+
+/// Per-worker reservation-backed group-rider accumulator for separated
+/// low-cardinality single-integer grouped `COUNT(DISTINCT)`.
+pub(crate) struct GroupRiderTable {
+    plan: Arc<GroupRiderPlan>,
+    group_col: GroupColRep,
+    rw: usize,
+    sentinel: usize,
+    v_off: usize,
+    null_seen_mask: u64,
+    pool: Arc<dyn MemoryPool>,
+    storage: GroupRiderStorage,
+    res: FusedReservation,
+}
+
+impl GroupRiderTable {
+    /// Maximum span (`65,536`) and dense byte size (`2 MiB`) for per-worker
+    /// direct dense group-rider indexing before using the bounded hash table.
+    const MAX_WORKER_DENSE_SPAN: u32 = 65_536;
+    const MAX_WORKER_DENSE_BYTES: usize = 2 << 20;
+
+    /// Opens a worker group-rider table when `layout.group_rider_plan` is set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `pool` refuses even
+    /// the minimum hash table reservation.
+    pub(crate) fn try_open(
+        layout: &DistinctEngineLayout,
+        worker_idx: usize,
+        worker_count: usize,
+        est_groups: u64,
+        est_rows: u64,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> DataFusionResult<Option<Self>> {
+        let Some(plan_ref) = layout.group_rider_plan.as_ref() else {
+            return Ok(None);
+        };
+        let plan = Arc::clone(plan_ref);
+        let group_col = layout.group_cols[0];
+        let rw = plan.rider_desc.words();
+        let sentinel = plan.rider_desc.sentinel();
+        let v_off = plan.rider_desc.validity.ok_or_else(|| {
+            DataFusionError::Internal("group rider desc missing validity".to_owned())
+        })?;
+        let byte_idx = plan.rider_desc.slots.len().div_ceil(8);
+        let null_seen_mask = 1_u64 << ((byte_idx % 8) * 8);
+
+        let mut res = FusedReservation::new(format!("DistinctGroupRiders[{worker_idx}]"), pool);
+        let storage = if let Some(dense) = Self::try_open_dense(
+            layout,
+            group_col,
+            rw,
+            worker_count,
+            est_rows,
+            pool,
+            &mut res,
+        ) {
+            dense
+        } else {
+            Self::open_hash(rw, est_groups, pool, &mut res)?
+        };
+        Ok(Some(Self {
+            plan,
+            group_col,
+            rw,
+            sentinel,
+            v_off,
+            null_seen_mask,
+            pool: Arc::clone(pool),
+            storage,
+            res,
+        }))
+    }
+
+    /// Attempts dense direct-indexed backing when `dense_domain` fits worker grant.
+    fn try_open_dense(
+        layout: &DistinctEngineLayout,
+        group_col: GroupColRep,
+        rw: usize,
+        worker_count: usize,
+        est_rows: u64,
+        pool: &Arc<dyn MemoryPool>,
+        res: &mut FusedReservation,
+    ) -> Option<GroupRiderStorage> {
+        let (lo, span_u32) = layout.dense_domain?;
+        if !matches!(group_col, GroupColRep::SignedI64 { .. })
+            || span_u32 == 0
+            || span_u32 > Self::MAX_WORKER_DENSE_SPAN
+        {
+            return None;
+        }
+        let span = span_u32 as usize;
+        let slot_count = span + 1;
+        let rec_bytes = rw * 8;
+        let dense_bytes = slot_count.saturating_mul(rec_bytes);
+        if dense_bytes > Self::MAX_WORKER_DENSE_BYTES {
+            return None;
+        }
+        let avail = match pool.memory_limit() {
+            MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()),
+            MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
+        };
+        let worker_grant = avail / worker_count.max(1);
+        if !dense_pays(
+            slot_count as u64,
+            rec_bytes as u64,
+            est_rows.max(1),
+            worker_grant as u64,
+        ) || res.sync_exact(dense_bytes).is_err()
+        {
+            let _ = res.sync_exact(0);
+            return None;
+        }
+        let total_words = slot_count * rw;
+        let mut slots = Vec::new();
+        if slots.try_reserve_exact(total_words).is_err() {
+            let _ = res.sync_exact(0);
+            return None;
+        }
+        slots.resize(total_words, 0);
+        let actual = slots.capacity().saturating_mul(8);
+        if actual > res.reserved() && res.sync_exact(actual).is_err() {
+            drop(slots);
+            let _ = res.sync_exact(0);
+            return None;
+        }
+        Some(GroupRiderStorage::Dense { lo, span, slots })
+    }
+
+    /// Opens an open-addressed hash table backing with pool-pressure backoff.
+    fn open_hash(
+        rw: usize,
+        est_groups: u64,
+        pool: &Arc<dyn MemoryPool>,
+        res: &mut FusedReservation,
+    ) -> DataFusionResult<GroupRiderStorage> {
+        let rec_bytes = rw * 8;
+        let mut cap = usize::try_from(est_groups.max(16))
+            .unwrap_or(65_536)
+            .saturating_mul(2)
+            .checked_next_power_of_two()
+            .unwrap_or(65_536)
+            .clamp(64, 131_072);
+        let avail = match pool.memory_limit() {
+            MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()),
+            MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
+        };
+        while cap > 8 && cap.saturating_mul(rec_bytes) > avail {
+            cap /= 2;
+        }
+        loop {
+            match res.sync_exact(cap.saturating_mul(rec_bytes)) {
+                Ok(()) => break,
+                Err(DataFusionError::ResourcesExhausted(_)) if cap > 8 => {
+                    cap /= 2;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let total_words = cap * rw;
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(total_words).map_err(|e| {
+            DataFusionError::ResourcesExhausted(format!("group rider hash alloc failed: {e}"))
+        })?;
+        slots.resize(total_words, 0);
+        let actual = slots.capacity().saturating_mul(8);
+        if actual > res.reserved() {
+            res.sync_exact(actual)?;
+        }
+        Ok(GroupRiderStorage::Hash { cap, len: 0, slots })
+    }
+
+    /// Returns the number of ordinary riders tracked per group.
+    #[inline]
+    #[must_use]
+    pub(crate) fn num_riders(&self) -> usize {
+        self.plan.riders.len()
+    }
+
+    /// Returns the [`RecordDesc`] of records stored in this table.
+    #[inline]
+    #[must_use]
+    pub(crate) fn rider_desc(&self) -> &RecordDesc {
+        &self.plan.rider_desc
+    }
+
+    #[inline]
+    fn hash_group_key(g_word: u64, g_flag: u64) -> KeyHash {
+        let mut s = KeyHashStream::new(2);
+        s.push(g_word);
+        s.push(g_flag);
+        s.finish()
+    }
+
+    /// Spills dense storage into an open-addressed hash table on out-of-domain key.
+    fn spill_dense_to_hash(&mut self) -> DataFusionResult<()> {
+        let GroupRiderStorage::Dense {
+            span: _,
+            slots: old_slots,
+            ..
+        } = &mut self.storage
+        else {
+            return Ok(());
+        };
+        let rw = self.rw;
+        let sentinel = self.sentinel;
+        let count = old_slots
+            .chunks_exact(rw)
+            .filter(|rec| rec[sentinel] != 0)
+            .count();
+        let new_cap = count.saturating_mul(2).max(64).next_power_of_two();
+        let new_words = new_cap.checked_mul(rw).ok_or_else(|| {
+            DataFusionError::ResourcesExhausted("group rider spill size overflow".to_owned())
+        })?;
+        let mut grow_res = FusedReservation::new("DistinctGroupRidersSpill", &self.pool);
+        grow_res.sync_exact(new_words.saturating_mul(8))?;
+        let mut new_slots = Vec::new();
+        new_slots.try_reserve_exact(new_words).map_err(|e| {
+            DataFusionError::ResourcesExhausted(format!("group rider spill alloc failed: {e}"))
+        })?;
+        new_slots.resize(new_words, 0);
+        let actual = new_slots.capacity().saturating_mul(8);
+        if actual > grow_res.reserved() {
+            grow_res.sync_exact(actual)?;
+        }
+        Self::rehash_into(old_slots, &mut new_slots, new_cap, rw, sentinel);
+        self.storage = GroupRiderStorage::Hash {
+            cap: new_cap,
+            len: count,
+            slots: new_slots,
+        };
+        self.res = grow_res;
+        Ok(())
+    }
+
+    /// Doubles hash table capacity under a live temporary [`FusedReservation`].
+    fn grow_hash(&mut self) -> DataFusionResult<()> {
+        let GroupRiderStorage::Hash { cap, len, slots } = &self.storage else {
+            return Ok(());
+        };
+        let rw = self.rw;
+        let sentinel = self.sentinel;
+        let new_cap = cap.checked_mul(2).ok_or_else(|| {
+            DataFusionError::ResourcesExhausted("group rider hash capacity overflow".to_owned())
+        })?;
+        let new_words = new_cap.checked_mul(rw).ok_or_else(|| {
+            DataFusionError::ResourcesExhausted("group rider hash word overflow".to_owned())
+        })?;
+        let mut grow_res = FusedReservation::new("DistinctGroupRidersGrow", &self.pool);
+        grow_res.sync_exact(new_words.saturating_mul(8))?;
+        let mut new_slots = Vec::new();
+        new_slots.try_reserve_exact(new_words).map_err(|e| {
+            DataFusionError::ResourcesExhausted(format!("group rider grow alloc failed: {e}"))
+        })?;
+        new_slots.resize(new_words, 0);
+        let actual = new_slots.capacity().saturating_mul(8);
+        if actual > grow_res.reserved() {
+            grow_res.sync_exact(actual)?;
+        }
+        Self::rehash_into(slots, &mut new_slots, new_cap, rw, sentinel);
+        let kept_len = *len;
+        self.storage = GroupRiderStorage::Hash {
+            cap: new_cap,
+            len: kept_len,
+            slots: new_slots,
+        };
+        self.res = grow_res;
+        Ok(())
+    }
+
+    /// Rehashes all occupied records from `src` into `dst[..new_cap * rw]`.
+    fn rehash_into(src: &[u64], dst: &mut [u64], new_cap: usize, rw: usize, sentinel: usize) {
+        let cap_bits = new_cap.trailing_zeros();
+        let mask = new_cap - 1;
+        for rec in src.chunks_exact(rw) {
+            if rec[sentinel] == 0 {
+                continue;
+            }
+            let mut slot = Self::hash_group_key(rec[0], rec[1]).home(cap_bits, 0);
+            for _ in 0..new_cap {
+                let off = slot * rw;
+                if dst[off + sentinel] == 0 {
+                    dst[off..off + rw].copy_from_slice(rec);
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+    }
+
+    /// Resolves or opens the slot word offset for `(g_word, g_flag)`, returning
+    /// `(word_offset, is_new_slot, storage_reallocated)`.
+    fn slot_mut_for(&mut self, g_word: u64, g_flag: u64) -> DataFusionResult<(usize, bool, bool)> {
+        let mut realloc = false;
+        if let GroupRiderStorage::Dense { lo, span, slots } = &mut self.storage {
+            if g_flag != 0 {
+                let off = *span * self.rw;
+                let is_new = slots[off + self.sentinel] == 0;
+                if is_new {
+                    slots[off] = g_word;
+                    slots[off + 1] = g_flag;
+                    slots[off + self.sentinel] = 1;
+                }
+                return Ok((off, is_new, false));
+            }
+            let ri_u64 = i64::from_ne_bytes(g_word.to_ne_bytes())
+                .wrapping_sub(*lo)
+                .cast_unsigned();
+            if let Ok(ri) = usize::try_from(ri_u64)
+                && ri < *span
+            {
+                let off = ri * self.rw;
+                let is_new = slots[off + self.sentinel] == 0;
+                if is_new {
+                    slots[off] = g_word;
+                    slots[off + 1] = g_flag;
+                    slots[off + self.sentinel] = 1;
+                }
+                return Ok((off, is_new, false));
+            }
+            self.spill_dense_to_hash()?;
+            realloc = true;
+        }
+        if let GroupRiderStorage::Hash { cap, slots, .. } = &self.storage {
+            let cap_bits = cap.trailing_zeros();
+            let mask = *cap - 1;
+            let mut slot = Self::hash_group_key(g_word, g_flag).home(cap_bits, 0);
+            for _ in 0..*cap {
+                let off = slot * self.rw;
+                if slots[off + self.sentinel] == 0 {
+                    break;
+                }
+                if slots[off] == g_word && slots[off + 1] == g_flag {
+                    return Ok((off, false, realloc));
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        if let GroupRiderStorage::Hash { cap, len, .. } = &self.storage
+            && *len >= fill_threshold(*cap)
+        {
+            self.grow_hash()?;
+            realloc = true;
+        }
+        let GroupRiderStorage::Hash { cap, len, slots } = &mut self.storage else {
+            return Err(DataFusionError::Internal(
+                "expected Hash group rider storage".to_owned(),
+            ));
+        };
+        let cap_bits = cap.trailing_zeros();
+        let mask = *cap - 1;
+        let mut slot = Self::hash_group_key(g_word, g_flag).home(cap_bits, 0);
+        for _ in 0..*cap {
+            let off = slot * self.rw;
+            if slots[off + self.sentinel] == 0 {
+                slots[off] = g_word;
+                slots[off + 1] = g_flag;
+                slots[off + self.sentinel] = 1;
+                *len += 1;
+                return Ok((off, true, realloc));
+            }
+            if slots[off] == g_word && slots[off + 1] == g_flag {
+                return Ok((off, false, realloc));
+            }
+            slot = (slot + 1) & mask;
+        }
+        Err(DataFusionError::Internal(
+            "group rider hash table full without grow".to_owned(),
+        ))
+    }
+
+    /// Accumulates all rows of one decoded tile into this worker's group-rider table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on lane extraction failure, float overflow,
+    /// or pool exhaustion.
+    pub(super) fn ingest_tile(
+        &mut self,
+        resolved: &ResolvedTileCols<'_>,
+        group_v_pos: usize,
+        rider_v_pos: &[Option<usize>],
+        tile_len: usize,
+        fallback_group_key: &mut impl FnMut(usize) -> DataFusionResult<(u64, u64)>,
+    ) -> DataFusionResult<()> {
+        let num_riders = self.plan.riders.len();
+        let signed = matches!(self.group_col, GroupColRep::SignedI64 { .. });
+        if let ResolvedTileCol::Numeric { values, validity } = *resolved.get(group_v_pos)
+            && is_int_num_slice(values, signed)
+            && num_riders <= 8
+        {
+            return self.ingest_tile_int_hoisted(
+                values,
+                validity,
+                signed,
+                resolved,
+                rider_v_pos,
+                tile_len,
+            );
+        }
+        let rw = self.rw;
+        for row in 0..tile_len {
+            let (g_word, g_flag) =
+                if let ResolvedTileCol::Numeric { values, validity } = *resolved.get(group_v_pos) {
+                    if validity.is_valid(row) {
+                        (read_int_slice_word(values, row, signed), 0_u64)
+                    } else {
+                        (0_u64, 1_u64)
+                    }
+                } else {
+                    fallback_group_key(row)?
+                };
+            let (off, is_new, _) = self.slot_mut_for(g_word, g_flag)?;
+            let plan = Arc::clone(&self.plan);
+            let dst = &mut self.storage.slots_mut()[off..off + rw];
+            Self::fold_generic_row(&plan, resolved, rider_v_pos, row, dst, !is_new)?;
+        }
+        Ok(())
+    }
+
+    /// Fast hoisted tile loop for integer group columns with `<= 8` riders.
+    fn ingest_tile_int_hoisted(
+        &mut self,
+        values: ResolvedNumSlice<'_>,
+        validity: ResolvedValidity<'_>,
+        signed: bool,
+        resolved: &ResolvedTileCols<'_>,
+        rider_v_pos: &[Option<usize>],
+        tile_len: usize,
+    ) -> DataFusionResult<()> {
+        let plan = Arc::clone(&self.plan);
+        let num_riders = plan.riders.len();
+        let (hoisted, _) =
+            build_hoisted_riders(&plan.riders, rider_v_pos, |pos| resolved.get(pos), 2);
+        let rw = self.rw;
+        let v_off = self.v_off;
+        let null_seen_mask = self.null_seen_mask;
+        let all_valid = matches!(validity, ResolvedValidity::AllValid);
+        let mut last_key: Option<(u64, u64)> = None;
+        let mut last_off = 0_usize;
+
+        for row in 0..tile_len {
+            let (g_word, g_flag) = if all_valid || validity.is_valid(row) {
+                (read_int_slice_word(values, row, signed), 0_u64)
+            } else {
+                (0_u64, 1_u64)
+            };
+            let (off, is_new) = if last_key == Some((g_word, g_flag)) {
+                (last_off, false)
+            } else {
+                let (slot_off, new_slot, _) = self.slot_mut_for(g_word, g_flag)?;
+                last_key = Some((g_word, g_flag));
+                last_off = slot_off;
+                (slot_off, new_slot)
+            };
+            let dst = &mut self.storage.slots_mut()[off..off + rw];
+            let mut valid_bits = if is_new {
+                0
+            } else {
+                dst[v_off] & !null_seen_mask
+            };
+            let mut null_seen = !is_new && (dst[v_off] & null_seen_mask) != 0;
+            fold_hoisted_riders_row(
+                &hoisted[..num_riders],
+                row,
+                dst,
+                &mut valid_bits,
+                &mut null_seen,
+                !is_new,
+            )?;
+            dst[v_off] = valid_bits | if null_seen { null_seen_mask } else { 0 };
+        }
+        Ok(())
+    }
+
+    /// Folds one row for generic/fallback group or `> 8` rider layouts.
+    fn fold_generic_row(
+        plan: &GroupRiderPlan,
+        resolved: &ResolvedTileCols<'_>,
+        rider_v_pos: &[Option<usize>],
+        row: usize,
+        dst: &mut [u64],
+        is_continuation: bool,
+    ) -> DataFusionResult<()> {
+        let desc = &plan.rider_desc;
+        for (idx, rider) in plan.riders.iter().enumerate() {
+            let d_valid = is_continuation && record_valid(desc, dst, idx);
+            let col = rider_v_pos[idx].map(|p| resolved.get(p));
+            let slot = &desc.slots[idx];
+            if fold_resolved_rider_in_place(
+                &rider.kind,
+                rider.slot_kind,
+                col,
+                row,
+                &mut dst[slot.offset..slot.offset + slot.words],
+                d_valid,
+            )? {
+                set_record_valid(desc, dst, idx);
+            } else {
+                set_record_null_seen(desc, dst);
+            }
+        }
+        Ok(())
+    }
+
+    /// Merges every occupied group record from `other` into `self` and drops `other`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on float overflow or pool exhaustion.
+    pub(crate) fn merge_from(&mut self, other: Self) -> DataFusionResult<()> {
+        let rw = self.rw;
+        let sentinel = self.sentinel;
+        let plan = Arc::clone(&self.plan);
+        let desc = &plan.rider_desc;
+        for src in other.storage.slots().chunks_exact(rw) {
+            if src[sentinel] == 0 {
+                continue;
+            }
+            let (off, is_new, _) = self.slot_mut_for(src[0], src[1])?;
+            let dst = &mut self.storage.slots_mut()[off..off + rw];
+            if is_new {
+                dst.copy_from_slice(src);
+            } else {
+                if record_null_seen(desc, src) {
+                    set_record_null_seen(desc, dst);
+                }
+                for j in 0..desc.riding_slots() {
+                    if record_valid(desc, src, j) {
+                        fold_slot_between(desc, dst, j, desc, src, j)?;
+                    }
+                }
+            }
+        }
+        drop(other);
+        Ok(())
+    }
+}
+
+/// Owned `T1` backing storage that returns resident capacity to [`oracle_region_depot`].
+pub(super) struct T1StorageBuf(pub(super) Vec<u64>);
+
+impl Drop for T1StorageBuf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.0);
+        if buf.capacity() > 0 {
+            crate::oracle::memory::oracle_region_depot().put_vec(buf);
+        }
+    }
+}
+
+impl GroupRiderTable {
+    /// Returns the number of occupied group entries currently stored.
+    #[must_use]
+    pub(crate) fn occupied_count(&self) -> usize {
+        let sentinel = self.sentinel;
+        self.storage
+            .slots()
+            .chunks_exact(self.rw)
+            .filter(|src| src[sentinel] != 0)
+            .count()
+    }
+
+    /// Iterates over every occupied group rider record slice `(g_word, g_flag, riders...)`.
+    pub(crate) fn iter_occupied(&self) -> impl Iterator<Item = &[u64]> {
+        let sentinel = self.sentinel;
+        self.storage
+            .slots()
+            .chunks_exact(self.rw)
+            .filter(move |src| src[sentinel] != 0)
+    }
+
+    /// Returns `true` if this table is backed by open-addressed hash storage.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_hash_storage(&self) -> bool {
+        matches!(self.storage, GroupRiderStorage::Hash { .. })
+    }
 }

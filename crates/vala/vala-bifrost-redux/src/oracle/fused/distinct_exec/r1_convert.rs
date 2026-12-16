@@ -16,8 +16,8 @@ use crate::oracle::engine::distinct::{
     init_distinct_accumulator_in_place,
 };
 use crate::oracle::engine::key::{KeyHash, KeyHashStream, MAX_ROUTE_BITS, SUB_SPLIT_BITS};
-use crate::oracle::engine::owner::{DENSE_SPAN_MAX, PartitionInput, fill_threshold};
-use crate::oracle::engine::region::{GroupKeyKind, OWNER_TABLE_CAP_DEFAULT};
+use crate::oracle::engine::owner::{DENSE_SPAN_MAX, PartitionInput, dense_pays, fill_threshold};
+use crate::oracle::engine::region::{GRANT_FLOOR_BYTES, GroupKeyKind, OWNER_TABLE_CAP_DEFAULT};
 use crate::oracle::engine::t1::{
     BLOCK_HALVED_MIN, T1, T1_HDR_BYTES, T1Plan, T1PushOutcome, T1State, t1_open_bytes,
     t1_request_bytes,
@@ -91,7 +91,21 @@ impl R1SubState {
     }
 }
 
-/// Precomputed dense-identity domain specification for Round-1 fused probing.
+/// Computes the per-owner dense workspace grant from remaining pool headroom.
+#[inline]
+fn owner_dense_grant(owners: usize, pool: &Arc<dyn MemoryPool>) -> usize {
+    let w = owners.max(1);
+    match pool.memory_limit() {
+        MemoryLimit::Finite(limit) => {
+            (limit.saturating_sub(pool.reserved()) / w).saturating_sub(64 << 10)
+        }
+        MemoryLimit::Infinite | MemoryLimit::Unknown => {
+            usize::try_from(GRANT_FLOOR_BYTES).unwrap_or(64 << 20)
+        }
+    }
+}
+
+/// Precomputed dense-identity domain specification for Round-1/Round-2 fused probing.
 #[derive(Clone, Copy)]
 struct DenseDomainSpec {
     lo: i64,
@@ -99,13 +113,22 @@ struct DenseDomainSpec {
     slots_len: usize,
     acc_rw: usize,
     total_bytes: usize,
+    owner_rows: u64,
     has_group_flags: bool,
     flags_word: Option<usize>,
     null_arg_bit: Option<u32>,
 }
 
 impl DenseDomainSpec {
-    fn from_layout(layout: &DistinctEngineLayout) -> Option<Self> {
+    /// Unified grant-aware dense layout check for both R1 identity probing
+    /// (`require_identity = true`) and R2 dense accumulator sink (`false`).
+    fn compute(
+        layout: &DistinctEngineLayout,
+        require_identity: bool,
+        owner_rows: u64,
+        owners: usize,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Option<Self> {
         let (lo, span) = layout.dense_domain?;
         if layout.group_key_kind != GroupKeyKind::SignedInt
             || layout.group_words != 1
@@ -115,8 +138,22 @@ impl DenseDomainSpec {
             return None;
         }
         let distinct = layout.fold.distinct.as_ref()?;
-        if !is_dense_identity_eligible(&layout.fold.record, &layout.fold.accumulator, distinct) {
-            return None;
+        if require_identity {
+            if !is_dense_identity_eligible(&layout.fold.record, &layout.fold.accumulator, distinct)
+            {
+                return None;
+            }
+        } else {
+            let riders_ok = layout
+                .fold
+                .record
+                .slots
+                .iter()
+                .take(layout.fold.record.riding_slots())
+                .all(|s| s.kind.is_dense_rider_compatible());
+            if !riders_ok {
+                return None;
+            }
         }
         let slot_span = span.checked_add(u32::from(layout.has_group_flags))?;
         let slots_len = usize::try_from(slot_span).ok()?;
@@ -126,7 +163,9 @@ impl DenseDomainSpec {
             .checked_mul(acc_rw)?
             .checked_mul(8)?
             .checked_add(slot_bytes)?;
-        if total_bytes > (4 << 20) {
+        let acc_bytes = u64::try_from(acc_rw.checked_mul(8)?).ok()?;
+        let grant = u64::try_from(owner_dense_grant(owners, pool)).ok()?;
+        if !dense_pays(u64::from(slot_span), acc_bytes, owner_rows, grant) {
             return None;
         }
         Some(Self {
@@ -135,6 +174,7 @@ impl DenseDomainSpec {
             slots_len,
             acc_rw,
             total_bytes,
+            owner_rows,
             has_group_flags: layout.has_group_flags,
             flags_word: distinct.flags_word,
             null_arg_bit: distinct.null_argument_bit,
@@ -154,14 +194,15 @@ impl OwnedTentativeDense {
         spec: DenseDomainSpec,
         label: &'static str,
         owners: usize,
-        existing_dense_bytes: usize,
         pool: &Arc<dyn MemoryPool>,
     ) -> DataFusionResult<Option<Self>> {
-        if existing_dense_bytes.saturating_add(spec.total_bytes) > (4 << 20) {
-            return Ok(None);
-        }
         let avail = pool_available_bytes(pool);
         if avail / owners.max(1) < spec.total_bytes.saturating_add(64 << 10) {
+            return Ok(None);
+        }
+        let acc_bytes = u64::try_from(spec.acc_rw.saturating_mul(8)).unwrap_or(u64::MAX);
+        let grant = u64::try_from(owner_dense_grant(owners, pool)).unwrap_or(u64::MAX);
+        if !dense_pays(spec.slots_len as u64, acc_bytes, spec.owner_rows, grant) {
             return Ok(None);
         }
         let mut res = FusedReservation::new(label, pool);
@@ -182,9 +223,6 @@ impl OwnedTentativeDense {
             .capacity()
             .saturating_mul(4)
             .saturating_add(accs.capacity().saturating_mul(8));
-        if existing_dense_bytes.saturating_add(actual_bytes) > (4 << 20) {
-            return Ok(None);
-        }
         if actual_bytes > res.reserved() && res.sync_exact(actual_bytes).is_err() {
             return Ok(None);
         }
@@ -227,6 +265,7 @@ struct R1OwnerCtx<'a, P: PartitionInput> {
     input: &'a P,
     pbits: u8,
     owners: usize,
+    owner_rows: u64,
     r2_target: (u8, usize),
     fit: usize,
     ident_fit: usize,
@@ -811,18 +850,11 @@ fn prepare_dense_ident_workspace<P: PartitionInput>(
     tail_need: usize,
     spec: DenseDomainSpec,
 ) -> DataFusionResult<Option<(bool, Option<OwnedTentativeDense>)>> {
-    let existing_dense_bytes = match ctx.sink.as_ref() {
-        Some(R2StageSink::Dense(dense)) => dense.res.reserved(),
-        _ => 0,
-    };
     let use_table_tail =
         matches!(ctx.sink, Some(R2StageSink::Dense(_))) && tail_need <= ctx.table.capacity();
     let owned_tent = if use_table_tail {
         None
     } else if let Some(mut t) = ctx.tentative.take() {
-        if existing_dense_bytes.saturating_add(t.res.reserved()) > (4 << 20) {
-            return Ok(None);
-        }
         t.reset();
         Some(t)
     } else {
@@ -831,9 +863,7 @@ fn prepare_dense_ident_workspace<P: PartitionInput>(
         } else {
             "DistinctR2DenseTentative"
         };
-        let Some(t) =
-            OwnedTentativeDense::try_open(spec, label, ctx.owners, existing_dense_bytes, ctx.pool)?
-        else {
+        let Some(t) = OwnedTentativeDense::try_open(spec, label, ctx.owners, ctx.pool)? else {
             return Ok(None);
         };
         Some(t)
@@ -870,6 +900,10 @@ fn commit_dense_ident_result<P: PartitionInput>(
                 ));
             };
             dense.merge_tentative_accs(&ctx.table[acc_start..acc_end], ctx.cancel)?;
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                ctx.stats.dense_r1_converted = true;
+            }
         }
         return Ok(());
     }
@@ -903,6 +937,10 @@ fn commit_dense_ident_result<P: PartitionInput>(
                 "owned tentative dense unexpectedly paired with ordinary sink".to_owned(),
             ));
         }
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        ctx.stats.dense_r1_converted = true;
     }
     Ok(())
 }
@@ -1029,9 +1067,15 @@ fn fold_r1_pair_sub_ordinary<P: PartitionInput>(
                     Arc::clone(ctx.layout),
                     ctx.r2_target,
                     ctx.stats.groups_folded.max(16),
+                    ctx.owner_rows,
                     ctx.owners,
+                    !ctx.dense_ident_disabled,
                     ctx.pool,
                 )?;
+                #[cfg(any(test, feature = "test-support"))]
+                if matches!(opened, R2StageSink::Dense(_)) {
+                    ctx.stats.dense_r1_converted = true;
+                }
                 ctx.sink.insert(opened)
             };
             active_sink.push_dedup_table(&ctx.table[..need_words], cap, ctx.cancel)?;
@@ -1157,9 +1201,10 @@ pub(crate) fn fold_and_convert_owner_r1(
     let rec_bytes = pair_desc.bytes().max(8);
     let (mut table, table_res, table_bytes) =
         alloc_r1_pair_table(rec_bytes, max_part, owners, pool)?;
+    let owner_rows = u64::try_from(total_assigned).unwrap_or(u64::MAX);
     let fit = floor_pow2((table_bytes / 8) / rw.max(1));
     let ident_fit = floor_pow2((table_bytes / 8) / 2);
-    let dense_spec = DenseDomainSpec::from_layout(layout);
+    let dense_spec = DenseDomainSpec::compute(layout, true, owner_rows, owners, pool);
     let cap_cap = if pbits >= 11 {
         usize::MAX
     } else {
@@ -1180,6 +1225,7 @@ pub(crate) fn fold_and_convert_owner_r1(
             input,
             pbits,
             owners,
+            owner_rows,
             r2_target,
             fit,
             ident_fit,
@@ -1226,10 +1272,15 @@ impl R2StageSink {
         layout: Arc<DistinctEngineLayout>,
         r2_target: (u8, usize),
         est_groups: u64,
+        owner_rows: u64,
         owners: usize,
+        allow_dense: bool,
         pool: &Arc<dyn MemoryPool>,
     ) -> DataFusionResult<Self> {
-        if let Some(dense) = R2DenseSink::try_open(&layout, r2_target, owners, pool)? {
+        if allow_dense
+            && let Some(dense) =
+                R2DenseSink::try_open(&layout, r2_target, owner_rows, owners, pool)?
+        {
             return Ok(Self::Dense(dense));
         }
         Ok(Self::Ordinary(Box::new(R2AccumulatorSink::try_open(
@@ -1281,67 +1332,42 @@ impl R2DenseSink {
     fn try_open(
         layout: &Arc<DistinctEngineLayout>,
         r2_target: (u8, usize),
+        owner_rows: u64,
         owners: usize,
         pool: &Arc<dyn MemoryPool>,
     ) -> DataFusionResult<Option<Self>> {
-        let Some((lo, span)) = layout.dense_domain else {
-            return Ok(None);
-        };
-        if layout.group_key_kind != GroupKeyKind::SignedInt
-            || layout.group_words != 1
-            || span == 0
-            || u64::from(span) > DENSE_SPAN_MAX
-        {
-            return Ok(None);
-        }
-        let riders_ok = layout
-            .fold
-            .record
-            .slots
-            .iter()
-            .take(layout.fold.record.riding_slots())
-            .all(|s| s.kind.is_dense_rider_compatible());
-        if !riders_ok {
-            return Ok(None);
-        }
-        let Some(slot_span) = span.checked_add(u32::from(layout.has_group_flags)) else {
-            return Ok(None);
-        };
-        let acc_rw = layout.fold.accumulator.words();
-        let slots_len = usize::try_from(slot_span).unwrap_or(usize::MAX);
-        let Some(slot_bytes) = slots_len.checked_mul(4) else {
-            return Ok(None);
-        };
-        let Some(acc_cap_words) = slots_len.checked_mul(acc_rw) else {
-            return Ok(None);
-        };
-        let Some(total_bytes) = acc_cap_words
-            .checked_mul(8)
-            .and_then(|b| b.checked_add(slot_bytes))
-        else {
+        let Some(spec) = DenseDomainSpec::compute(layout, false, owner_rows, owners, pool) else {
             return Ok(None);
         };
         let avail = pool_available_bytes(pool);
-        if total_bytes > (4 << 20) || avail / owners.max(1) < total_bytes.saturating_add(64 << 10) {
+        if avail / owners.max(1) < spec.total_bytes.saturating_add(64 << 10) {
             return Ok(None);
         }
         let mut res = FusedReservation::new("DistinctR2Dense", pool);
-        if res.sync_exact(total_bytes).is_err() {
+        if res.sync_exact(spec.total_bytes).is_err() {
             return Ok(None);
         }
         let mut slots = Vec::new();
-        slots.try_reserve_exact(slots_len).map_err(|e| {
+        slots.try_reserve_exact(spec.slots_len).map_err(|e| {
             DataFusionError::ResourcesExhausted(format!("R2 dense slots alloc failed: {e}"))
         })?;
-        slots.resize(slots_len, 0);
+        slots.resize(spec.slots_len, 0);
+        let acc_cap_words = spec.slots_len * spec.acc_rw;
         let mut accs = Vec::new();
         accs.try_reserve_exact(acc_cap_words).map_err(|e| {
             DataFusionError::ResourcesExhausted(format!("R2 dense accs alloc failed: {e}"))
         })?;
+        let actual_bytes = slots
+            .capacity()
+            .saturating_mul(4)
+            .saturating_add(accs.capacity().saturating_mul(8));
+        if actual_bytes > res.reserved() && res.sync_exact(actual_bytes).is_err() {
+            return Ok(None);
+        }
         Ok(Some(Self {
             layout: Arc::clone(layout),
-            lo,
-            span,
+            lo: spec.lo,
+            span: spec.span,
             r2_target,
             owners,
             pool: Arc::clone(pool),

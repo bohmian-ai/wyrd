@@ -260,6 +260,48 @@ impl vortex::session::SessionVar for VortexStoreSession {
     }
 }
 
+/// Per-scan session variable carrying merged `wyrd.col_stats.v1` heavy-hitter
+/// `top_q16` shares computed from validated cached footers at planning time.
+#[derive(Debug, Clone, Default)]
+struct ColumnTopQ16Session(Arc<std::sync::OnceLock<std::collections::HashMap<String, u16>>>);
+
+impl vortex::session::SessionVar for ColumnTopQ16Session {
+    /// Returns this session variable as a shared `&dyn Any` for `SessionExt::get_opt`.
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    /// Returns this session variable as a mutable `&mut dyn Any`.
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// Records merged per-column `top_q16` heavy-hitter shares onto `source`'s
+/// [`VortexSession`] from validated persisted footers at planning time.
+pub(crate) fn set_source_column_top_q16(
+    source: &dyn datafusion::datasource::physical_plan::FileSource,
+    map: std::collections::HashMap<String, u16>,
+) {
+    use vortex::session::SessionExt as _;
+    if let Some(vs) = (source as &dyn std::any::Any).downcast_ref::<VortexSource>()
+        && let Some(var) = vs.vortex_session().get_opt::<ColumnTopQ16Session>()
+    {
+        let _ = var.0.set(map);
+    }
+}
+
+/// Returns the persisted `wyrd.col_stats.v1` heavy-hitter `top_q16` share for
+/// `col_name` from `session`, or `0` when absent.
+#[must_use]
+pub(crate) fn session_column_top_q16(session: &VortexSession, col_name: &str) -> u32 {
+    use vortex::session::SessionExt as _;
+    session
+        .get_opt::<ColumnTopQ16Session>()
+        .and_then(|var| var.0.get().and_then(|map| map.get(col_name)).copied())
+        .map_or(0, u32::from)
+}
+
 /// Session variable attaching the node's [`DecodedOnPairCache`] onto a
 /// [`VortexSource`]'s [`VortexSession`] so fused dictionary operators reuse
 /// cached decoded dictionaries (and [`ImmutableFileCache`] [`FlatDict`]s)
@@ -946,7 +988,8 @@ fn build_tenant_vortex_session(
             counters,
             metadata_cache,
         })
-        .with_some(crate::oracle::fused::top_k_scan::Phase2AdaptiveLaneSession::new());
+        .with_some(crate::oracle::fused::top_k_scan::Phase2AdaptiveLaneSession::new())
+        .with_some(ColumnTopQ16Session::default());
     if let Some(depot) = decode_depot
         && depot.max_retained_bytes() > 0
     {

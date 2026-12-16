@@ -27,7 +27,7 @@ use crate::oracle::engine::distinct::{
 use crate::oracle::engine::key::FingerprintKeys;
 use crate::oracle::engine::t1::{T1, T1_PHASE_MIN_BYTES, T1Plan, T1State};
 use crate::oracle::fused::memory::FusedReservation;
-use crate::oracle::memory::TrackedReservation;
+use crate::oracle::memory::{TrackedReservation, oracle_region_depot};
 use crate::oracle::vortex_engine::vector::peel_chunked_and_slice;
 use crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictLane;
 use crate::oracle::vortex_scan::prepared_lanes::{
@@ -41,7 +41,9 @@ use super::extract::{
     extract_resolved_rider_value, fold_hoisted_riders_row, fold_resolved_rider_in_place,
     is_int_num_slice, read_int_slice_word, resolved_col_rows_equal,
 };
-use super::plan::{DistinctEngineLayout, TextPart, WorkerTextRegistry, distinct_dict_options};
+use super::plan::{
+    DistinctEngineLayout, GroupRiderTable, TextPart, WorkerTextRegistry, distinct_dict_options,
+};
 use super::spec::DistinctValKind;
 
 /// Completed worker ingest state handed off to the bounded `OwnerFold` merge.
@@ -51,6 +53,8 @@ pub(crate) struct WorkerIngestResult {
     pub(crate) worker_idx: usize,
     /// Bounded partition block store populated by `T1::finish`.
     pub(crate) block_store: BlockStore,
+    /// Optional separated group-local ordinary rider accumulator table.
+    pub(crate) group_riders: Option<GroupRiderTable>,
     /// Radix partition fanout exponent used by `T1` and `block_store`.
     pub(crate) pbits: u8,
     /// Worker-local text parts indexed by `CodeRepresentative::part`.
@@ -115,6 +119,7 @@ struct TileIngestSink<'a> {
     rider_v_pos: &'a [Option<usize>],
     distinct_v_pos: &'a [usize],
     block_store: &'a mut BlockStore,
+    group_riders: &'a mut Option<GroupRiderTable>,
     text_reg: &'a mut WorkerTextRegistry,
     text_res: &'a mut FusedReservation,
     partial_arg_reps: &'a mut HashMap<[u64; 2], u64>,
@@ -134,6 +139,37 @@ struct TileIngestSink<'a> {
     pub(super) forced_composite_hash: Option<u64>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) forced_composite_hash_hits: &'a mut usize,
+}
+
+macro_rules! sink_extract_ctx {
+    ($sink:expr, $partial:expr, $riders:expr) => {
+        sink_extract_ctx!(
+            $sink,
+            $partial,
+            $riders,
+            $sink.scratch_group,
+            $sink.scratch_rider_words,
+            $sink.scratch_valid_words
+        )
+    };
+    ($sink:expr, $partial:expr, $riders:expr, $sg:expr, $sr:expr, $sv:expr) => {
+        ExtractCtx {
+            fp_keys: $sink.layout.fp_keys,
+            record_partial_rep: $partial,
+            text_reg: $sink.text_reg,
+            text_res: $sink.text_res,
+            partial_arg_reps: $sink.partial_arg_reps,
+            scratch_group: $sg,
+            scratch_rider_words: $sr,
+            scratch_valid_words: $sv,
+            riders: $riders,
+            fallback_rows: $sink.full_string_fallback_rows,
+            #[cfg(any(test, feature = "test-support"))]
+            forced_composite_hash: $sink.forced_composite_hash,
+            #[cfg(any(test, feature = "test-support"))]
+            forced_composite_hash_hits: $sink.forced_composite_hash_hits,
+        }
+    };
 }
 
 /// Plans common grant-aware `(pbits, t1_bytes)` for all workers within `pool`
@@ -178,11 +214,12 @@ pub(crate) struct EngineIngestWorker {
     rider_v_pos: Vec<Option<usize>>,
     distinct_v_pos: Vec<usize>,
     col_storages: Vec<PreparedLaneStorage>,
-    t1_storage: Vec<u64>,
-    t1_res: FusedReservation,
+    t1_storage: super::plan::T1StorageBuf,
+    t1_res: TrackedReservation,
     t1_state: Option<T1State>,
     pbits: u8,
     block_store: BlockStore,
+    group_riders: Option<GroupRiderTable>,
     text_reg: WorkerTextRegistry,
     text_res: FusedReservation,
     partial_arg_reps: HashMap<[u64; 2], u64>,
@@ -242,6 +279,58 @@ impl EngineIngestWorker {
         )
     }
 
+    fn open_worker_t1(
+        layout: &DistinctEngineLayout,
+        worker_idx: usize,
+        est_groups: u64,
+        worker_count: usize,
+        t1_budget: (u8, usize),
+        pool: &Arc<dyn MemoryPool>,
+    ) -> DataFusionResult<(super::plan::T1StorageBuf, TrackedReservation, T1State)> {
+        let (pbits, mut t1_bytes) = t1_budget;
+        let mut t1_res = TrackedReservation::new(format!("DistinctT1[{worker_idx}]"), pool);
+        let mut buf = loop {
+            let words = t1_bytes / 8;
+            match oracle_region_depot().try_take_vec_admitting::<u64>(words, &mut t1_res) {
+                Ok(v) => {
+                    let cap_bytes = v.capacity().saturating_mul(std::mem::size_of::<u64>());
+                    if cap_bytes > t1_res.reserved() {
+                        t1_res.sync_exact(cap_bytes)?;
+                    }
+                    break v;
+                }
+                Err(DataFusionError::ResourcesExhausted(_)) if t1_bytes > T1_PHASE_MIN_BYTES => {
+                    let next = DistinctEngineLayout::align_u64_words_len(
+                        (t1_bytes / 2).max(T1_PHASE_MIN_BYTES),
+                    ) * 8;
+                    t1_bytes = if next < t1_bytes {
+                        next
+                    } else {
+                        T1_PHASE_MIN_BYTES
+                    };
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        buf.resize(t1_bytes / 8, 0);
+        let mut t1_storage = super::plan::T1StorageBuf(buf);
+        let t1_plan = T1Plan {
+            machine: DistinctEngineLayout::machine_facts(),
+            groups: est_groups.max(16),
+            width: u16::try_from(worker_count.max(1)).unwrap_or(u16::MAX),
+            pinned_partition_bits: Some(pbits),
+            ..T1Plan::default()
+        };
+        #[cfg(test)]
+        let t1 = crate::oracle::fused::test_support::run_in_worker_setup_scope(|| {
+            T1::try_open(&mut t1_storage.0, &layout.fold.record, t1_plan)
+        })?;
+        #[cfg(not(test))]
+        let t1 = T1::try_open(&mut t1_storage.0, &layout.fold.record, t1_plan)?;
+        let t1_state = t1.suspend();
+        Ok((t1_storage, t1_res, t1_state))
+    }
+
     /// Opens a fresh worker with a pre-planned common `(pbits, t1_bytes)` so
     /// every worker in a multi-worker execution shares compatible partitioning.
     ///
@@ -258,48 +347,30 @@ impl EngineIngestWorker {
         pool: &Arc<dyn MemoryPool>,
         cancel: CancellationToken,
     ) -> DataFusionResult<Self> {
-        let (pbits, mut t1_bytes) = t1_budget;
-        let mut t1_res = FusedReservation::new(format!("DistinctT1[{worker_idx}]"), pool);
-        loop {
-            match t1_res.sync_exact(t1_bytes) {
-                Ok(()) => break,
-                Err(DataFusionError::ResourcesExhausted(_)) if t1_bytes > T1_PHASE_MIN_BYTES => {
-                    let next = DistinctEngineLayout::align_u64_words_len(
-                        (t1_bytes / 2).max(T1_PHASE_MIN_BYTES),
-                    ) * 8;
-                    if next >= t1_bytes {
-                        t1_bytes = T1_PHASE_MIN_BYTES;
-                    } else {
-                        t1_bytes = next;
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        let mut t1_storage = Vec::new();
-        t1_storage
-            .try_reserve_exact(t1_bytes / 8)
-            .map_err(|e| DataFusionError::ResourcesExhausted(format!("T1 alloc failed: {e}")))?;
-        t1_storage.resize(t1_bytes / 8, 0);
-
-        let t1_plan = T1Plan {
-            machine: DistinctEngineLayout::machine_facts(),
-            groups: est_groups.max(16),
-            width: u16::try_from(worker_count.max(1)).unwrap_or(u16::MAX),
-            pinned_partition_bits: Some(pbits),
-            ..T1Plan::default()
-        };
-        #[cfg(test)]
-        let t1 = crate::oracle::fused::test_support::run_in_worker_setup_scope(|| {
-            T1::try_open(&mut t1_storage, &layout.fold.record, t1_plan)
-        })?;
-        #[cfg(not(test))]
-        let t1 = T1::try_open(&mut t1_storage, &layout.fold.record, t1_plan)?;
-        let t1_state = t1.suspend();
+        let pbits = t1_budget.0;
+        let (t1_storage, t1_res, t1_state) = Self::open_worker_t1(
+            &layout,
+            worker_idx,
+            est_groups,
+            worker_count,
+            t1_budget,
+            pool,
+        )?;
 
         let num_parts = 1_usize << pbits;
         let bs_tracked = TrackedReservation::new(format!("DistinctBlockStore[{worker_idx}]"), pool);
         let block_store = BlockStore::new(num_parts, layout.fold.record.words(), bs_tracked)?;
+        let est_rows = layout
+            .est_rows
+            .unwrap_or_else(|| est_groups.saturating_mul(4));
+        let group_riders = GroupRiderTable::try_open(
+            &layout,
+            worker_idx,
+            worker_count,
+            est_groups,
+            est_rows,
+            pool,
+        )?;
 
         let needed_cols = collect_needed_cols(&layout);
         let col_storages = (0..needed_cols.len())
@@ -333,6 +404,7 @@ impl EngineIngestWorker {
             t1_state: Some(t1_state),
             pbits,
             block_store,
+            group_riders,
             text_reg: WorkerTextRegistry::new(worker_u32),
             text_res: FusedReservation::new(format!("DistinctText[{worker_idx}]"), pool),
             partial_arg_reps: HashMap::new(),
@@ -442,7 +514,7 @@ impl EngineIngestWorker {
         let Some(state) = self.t1_state.take() else {
             return Err(DataFusionError::Internal("missing T1State".to_owned()));
         };
-        let mut t1 = T1::resume(&mut self.t1_storage, &self.layout.fold.record, state)?;
+        let mut t1 = T1::resume(&mut self.t1_storage.0, &self.layout.fold.record, state)?;
         if self.carried_key.take().is_some() {
             let pair_rw = self.layout.fold.record.words();
             t1.push(&self.carried_pair[..pair_rw], &mut self.block_store)?;
@@ -526,7 +598,7 @@ impl EngineIngestWorker {
             .t1_state
             .take()
             .ok_or_else(|| DataFusionError::Internal("missing T1State".to_owned()))?;
-        let mut t1 = T1::resume(&mut self.t1_storage, &self.layout.fold.record, state)?;
+        let mut t1 = T1::resume(&mut self.t1_storage.0, &self.layout.fold.record, state)?;
         let ancestor_valid = [true; TILE_ROWS];
         let mut cols: Vec<TileColView<'_>> = Vec::with_capacity(self.needed_cols.len());
         let mut sink = TileIngestSink {
@@ -535,6 +607,7 @@ impl EngineIngestWorker {
             rider_v_pos: &self.rider_v_pos,
             distinct_v_pos: &self.distinct_v_pos,
             block_store: &mut self.block_store,
+            group_riders: &mut self.group_riders,
             text_reg: &mut self.text_reg,
             text_res: &mut self.text_res,
             partial_arg_reps: &mut self.partial_arg_reps,
@@ -957,7 +1030,7 @@ impl EngineIngestWorker {
             .t1_state
             .take()
             .ok_or_else(|| DataFusionError::Internal("missing T1State".to_owned()))?;
-        let mut t1 = T1::resume(&mut self.t1_storage, &self.layout.fold.record, state)?;
+        let mut t1 = T1::resume(&mut self.t1_storage.0, &self.layout.fold.record, state)?;
         let mut ancestor_tile_valid = [true; TILE_ROWS];
         let mut sink = TileIngestSink {
             layout: &self.layout,
@@ -965,6 +1038,7 @@ impl EngineIngestWorker {
             rider_v_pos: &self.rider_v_pos,
             distinct_v_pos: &self.distinct_v_pos,
             block_store: &mut self.block_store,
+            group_riders: &mut self.group_riders,
             text_reg: &mut self.text_reg,
             text_res: &mut self.text_res,
             partial_arg_reps: &mut self.partial_arg_reps,
@@ -1042,7 +1116,7 @@ impl EngineIngestWorker {
             .t1_state
             .take()
             .ok_or_else(|| DataFusionError::Internal("missing T1State on finish".to_owned()))?;
-        let mut t1 = T1::resume(&mut self.t1_storage, &self.layout.fold.record, state)?;
+        let mut t1 = T1::resume(&mut self.t1_storage.0, &self.layout.fold.record, state)?;
         if self.carried_key.take().is_some() {
             let pair_rw = self.layout.fold.record.words();
             t1.push(&self.carried_pair[..pair_rw], &mut self.block_store)?;
@@ -1055,6 +1129,7 @@ impl EngineIngestWorker {
         Ok(WorkerIngestResult {
             worker_idx: self.worker_idx,
             block_store: self.block_store,
+            group_riders: self.group_riders,
             pbits: self.pbits,
             text_parts: self.text_reg.into_parts(),
             text_res: self.text_res,
@@ -1407,7 +1482,7 @@ fn try_ingest_global_int_distinct_tile(
     t1: &mut T1<'_>,
 ) -> DataFusionResult<bool> {
     if !sink.layout.group_cols.is_empty()
-        || !sink.layout.riders.is_empty()
+        || !sink.layout.carried_riders().is_empty()
         || sink.layout.spec.distincts.len() != 1
     {
         return Ok(false);
@@ -1510,22 +1585,8 @@ fn extract_tile_row_to_carried(
 
     let mut group_flags = 0_u64;
     let mut rider_null_seen = false;
-    let mut ext_ctx = ExtractCtx {
-        fp_keys: sink.layout.fp_keys,
-        record_partial_rep: false,
-        text_reg: sink.text_reg,
-        text_res: sink.text_res,
-        partial_arg_reps: sink.partial_arg_reps,
-        scratch_group: group_dst,
-        scratch_rider_words: rider_dst,
-        scratch_valid_words: tail,
-        riders: &sink.layout.riders,
-        fallback_rows: sink.full_string_fallback_rows,
-        #[cfg(any(test, feature = "test-support"))]
-        forced_composite_hash: sink.forced_composite_hash,
-        #[cfg(any(test, feature = "test-support"))]
-        forced_composite_hash_hits: sink.forced_composite_hash_hits,
-    };
+    let carried_riders = sink.layout.carried_riders();
+    let mut ext_ctx = sink_extract_ctx!(sink, false, carried_riders, group_dst, rider_dst, tail);
     for (g_idx, &rep) in sink.layout.group_cols.iter().enumerate() {
         if extract_resolved_group_value(
             rep,
@@ -1536,7 +1597,7 @@ fn extract_tile_row_to_carried(
             group_flags |= 1_u64 << g_idx;
         }
     }
-    for (r_idx, rider) in sink.layout.riders.iter().enumerate() {
+    for (r_idx, rider) in sink.layout.carried_riders().iter().enumerate() {
         let valid = match sink.rider_v_pos[r_idx] {
             None => {
                 ext_ctx.scratch_rider_words[rider.rider_word_off] = 1;
@@ -1607,7 +1668,7 @@ fn fold_adjacent_riders_into_carried(
     let pair_desc = &sink.layout.fold.record;
     let key_w = pair_desc.key_words;
     if all_count_star {
-        for rider in &sink.layout.riders {
+        for rider in sink.layout.carried_riders() {
             carried[key_w + rider.rider_word_off] =
                 carried[key_w + rider.rider_word_off].wrapping_add(1);
         }
@@ -1615,7 +1676,7 @@ fn fold_adjacent_riders_into_carried(
     }
     let v_off = pair_desc.validity.expect("validity when riders > 0");
     let mut rider_null_seen = false;
-    for (r_idx, rider) in sink.layout.riders.iter().enumerate() {
+    for (r_idx, rider) in sink.layout.carried_riders().iter().enumerate() {
         let v_word_idx = v_off + (rider.valid_bit / 64);
         let v_bit_mask = 1_u64 << (rider.valid_bit % 64);
         let d_valid = (carried[v_word_idx] & v_bit_mask) != 0;
@@ -1657,22 +1718,8 @@ fn extract_tile_row_to_scratch(
     }
     let mut group_flags = 0_u64;
     let mut rider_null_seen = false;
-    let mut ext_ctx = ExtractCtx {
-        fp_keys: sink.layout.fp_keys,
-        record_partial_rep: need_partial_rep,
-        text_reg: sink.text_reg,
-        text_res: sink.text_res,
-        partial_arg_reps: sink.partial_arg_reps,
-        scratch_group: sink.scratch_group,
-        scratch_rider_words: sink.scratch_rider_words,
-        scratch_valid_words: sink.scratch_valid_words,
-        riders: &sink.layout.riders,
-        fallback_rows: sink.full_string_fallback_rows,
-        #[cfg(any(test, feature = "test-support"))]
-        forced_composite_hash: sink.forced_composite_hash,
-        #[cfg(any(test, feature = "test-support"))]
-        forced_composite_hash_hits: sink.forced_composite_hash_hits,
-    };
+    let carried_riders = sink.layout.carried_riders();
+    let mut ext_ctx = sink_extract_ctx!(sink, need_partial_rep, carried_riders);
     for (g_idx, &rep) in sink.layout.group_cols.iter().enumerate() {
         if extract_resolved_group_value(
             rep,
@@ -1683,7 +1730,7 @@ fn extract_tile_row_to_scratch(
             group_flags |= 1_u64 << g_idx;
         }
     }
-    for (r_idx, rider) in sink.layout.riders.iter().enumerate() {
+    for (r_idx, rider) in carried_riders.iter().enumerate() {
         let valid = match sink.rider_v_pos[r_idx] {
             None => {
                 ext_ctx.scratch_rider_words[rider.rider_word_off] = 1;
@@ -1823,7 +1870,7 @@ fn try_ingest_grouped_int_distinct_tile(
         return Ok(false);
     }
 
-    let num_riders = sink.layout.riders.len();
+    let num_riders = sink.layout.carried_riders().len();
     if num_riders == 0
         && pair_rw == 4
         && pair_desc.sentinel() == 3
@@ -1874,13 +1921,14 @@ fn ingest_grouped_int_hoisted(
 ) -> DataFusionResult<()> {
     let pair_desc = &sink.layout.fold.record;
     let pair_rw = pair_desc.words();
-    let num_riders = sink.layout.riders.len();
+    let carried_riders = sink.layout.carried_riders();
+    let num_riders = carried_riders.len();
     let v_off = pair_desc.validity.expect("validity when riders > 0");
     let sentinel = pair_desc.sentinel();
     let all_valid = matches!(group_lane.1, ResolvedValidity::AllValid)
         && matches!(distinct_lane.1, ResolvedValidity::AllValid);
     let (hoisted, all_count_star) = build_hoisted_riders(
-        &sink.layout.riders,
+        carried_riders,
         sink.rider_v_pos,
         |pos| resolved.get(pos),
         pair_desc.key_words,
@@ -1965,7 +2013,8 @@ fn ingest_grouped_int_with_riders(
 ) -> DataFusionResult<()> {
     let pair_desc = &sink.layout.fold.record;
     let pair_rw = pair_desc.words();
-    let num_riders = sink.layout.riders.len();
+    let carried_riders = sink.layout.carried_riders();
+    let num_riders = carried_riders.len();
     let v_off = pair_desc.validity.expect("validity when riders > 0");
     if pair_rw - v_off == 1 && num_riders <= 8 {
         ingest_grouped_int_hoisted(sink, resolved, group_lane, distinct_lane, tile_len, t1)?;
@@ -1973,9 +2022,7 @@ fn ingest_grouped_int_with_riders(
         let all_valid = matches!(group_lane.1, ResolvedValidity::AllValid)
             && matches!(distinct_lane.1, ResolvedValidity::AllValid);
         let sentinel = pair_desc.sentinel();
-        let all_count_star = sink
-            .layout
-            .riders
+        let all_count_star = carried_riders
             .iter()
             .all(|r| matches!(r.kind, crate::oracle::fused::merge::RiderKind::CountStar));
         let mut carried = *sink.carried_pair;
@@ -2002,7 +2049,7 @@ fn ingest_grouped_int_with_riders(
             carried[2] = flags;
             carried[sentinel] = 1;
             let mut rider_null_seen = false;
-            for (r_idx, rider) in sink.layout.riders.iter().enumerate() {
+            for (r_idx, rider) in carried_riders.iter().enumerate() {
                 let dst_off = 3 + rider.rider_word_off;
                 let valid = match sink.rider_v_pos[r_idx] {
                     None => {
@@ -2036,6 +2083,44 @@ fn ingest_grouped_int_with_riders(
     Ok(())
 }
 
+/// Accumulates separated group-local ordinary riders for `0..tile_len` rows.
+fn ingest_separated_group_riders(
+    sink: &mut TileIngestSink<'_>,
+    resolved: &ResolvedTileCols<'_>,
+    tile_len: usize,
+) -> DataFusionResult<()> {
+    let Some(mut gr) = sink.group_riders.take() else {
+        return Ok(());
+    };
+    let group_rep = sink.layout.group_cols[0];
+    let group_v_pos = sink.group_v_pos[0];
+    let rider_v_pos = sink.rider_v_pos;
+    let res = {
+        let mut fallback_fn = |row: usize| -> DataFusionResult<(u64, u64)> {
+            let mut ext_ctx = sink_extract_ctx!(sink, false, &[]);
+            let is_null = extract_resolved_group_value(
+                group_rep,
+                resolved.get(group_v_pos),
+                row,
+                &mut ext_ctx,
+            )?;
+            Ok((ext_ctx.scratch_group[0], u64::from(is_null)))
+        };
+        gr.ingest_tile(
+            resolved,
+            group_v_pos,
+            rider_v_pos,
+            tile_len,
+            &mut fallback_fn,
+        )
+    };
+    let num_riders = gr.num_riders();
+    *sink.group_riders = Some(gr);
+    res?;
+    *sink.rider_contributions += tile_len.saturating_mul(num_riders);
+    Ok(())
+}
+
 /// Runs the inner per-row loop against an already-resumed [`T1`], collapsing
 /// adjacent identical group+distinct keys inside each prepared tile.
 ///
@@ -2053,6 +2138,7 @@ fn ingest_tile_rows(
         return Ok(());
     }
     let resolved = ResolvedTileCols::resolve(views, tile_len);
+    ingest_separated_group_riders(sink, &resolved, tile_len)?;
     if try_ingest_grouped_int_distinct_tile(sink, &resolved, tile_len, t1)? {
         return Ok(());
     }
@@ -2065,14 +2151,13 @@ fn ingest_tile_rows(
         Some(v) => v.as_mut_slice(),
         None => &mut stack_meta[..num_distincts],
     };
-    let num_riders = sink.layout.riders.len();
+    let carried_riders = sink.layout.carried_riders();
+    let num_riders = carried_riders.len();
     let pair_rw = sink.layout.fold.record.words();
     let can_carry_riders =
         num_riders > 0 && num_distincts == 1 && !need_partial_rep && pair_rw <= 16;
     let all_count_star = can_carry_riders
-        && sink
-            .layout
-            .riders
+        && carried_riders
             .iter()
             .all(|r| matches!(r.kind, crate::oracle::fused::merge::RiderKind::CountStar));
 
@@ -2239,7 +2324,7 @@ fn resolve_col_positions(
         .map(|g| find_col_pos(needed_cols, g.col_idx()))
         .collect::<DataFusionResult<Vec<_>>>()?;
     let riders = layout
-        .riders
+        .effective_riders()
         .iter()
         .map(|r| r.col_idx.map(|c| find_col_pos(needed_cols, c)).transpose())
         .collect::<DataFusionResult<Vec<_>>>()?;
@@ -2259,21 +2344,20 @@ fn resolve_col_positions(
 /// Collects deduplicated input column indices needed by `layout`.
 fn collect_needed_cols(layout: &DistinctEngineLayout) -> Vec<usize> {
     let mut cols = Vec::new();
-    for g in &layout.group_cols {
-        if !cols.contains(&g.col_idx()) {
-            cols.push(g.col_idx());
+    let mut push_uniq = |c| {
+        if !cols.contains(&c) {
+            cols.push(c);
         }
+    };
+    for g in &layout.group_cols {
+        push_uniq(g.col_idx());
     }
     for d in &layout.spec.distincts {
-        if !cols.contains(&d.col_idx) {
-            cols.push(d.col_idx);
-        }
+        push_uniq(d.col_idx);
     }
-    for r in &layout.riders {
-        if let Some(c) = r.col_idx
-            && !cols.contains(&c)
-        {
-            cols.push(c);
+    for r in layout.effective_riders() {
+        if let Some(c) = r.col_idx {
+            push_uniq(c);
         }
     }
     cols

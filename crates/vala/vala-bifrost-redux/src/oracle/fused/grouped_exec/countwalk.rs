@@ -204,6 +204,7 @@ struct RetainedCountWalkDict {
     dict_slice: DictValuesSlice,
     dict_len: usize,
     is_sorted: bool,
+    has_newline: bool,
     base_part_id: u32,
     flushes_done: usize,
 }
@@ -591,8 +592,9 @@ struct CountWalkWorkerState<'a> {
     ctx: vortex::array::ExecutionCtx,
     derived_res: FusedReservation,
     derived_caches: DerivedDictCodeCache,
-    seen_dicts: HashMap<(u8, usize, usize), RetainedCountWalkDict>,
+    seen_dicts: HashMap<DictCacheKey, RetainedCountWalkDict>,
     code_counter: LocalCodeCounter,
+    active_cw_dict_key: DictCacheKey,
     decline_counts: crate::oracle::engine::countwalk::CountWalkDeclineCounts,
     local_parts: Vec<(u32, RetainedPartSource)>,
     null_group: NullGroupState,
@@ -602,6 +604,8 @@ struct CountWalkWorkerState<'a> {
     fc_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
     live_scratch: Vec<(u32, u64)>,
     chunk_scratch: CountWalkChunkScratch,
+    active_borrowed: Option<(DictCacheKey, bool)>,
+    miss_buf: Vec<u8>,
 }
 
 impl CountWalkWorkerState<'_> {
@@ -629,10 +633,16 @@ impl CountWalkWorkerState<'_> {
     fn retain_dict_entry(
         &mut self,
         values: &vortex::array::ArrayRef,
-    ) -> DataFusionResult<Option<(DictIdentityKey, RetainedCountWalkDict)>> {
+    ) -> DataFusionResult<Option<(DictCacheKey, RetainedCountWalkDict)>> {
         use crate::oracle::fused::dictionary::resolve_dict_values_slice;
 
-        let (unwrapped, id_key) = dict_values_identity_key(values);
+        let (unwrapped, base_key) = dict_values_identity_key(values);
+        let extra = if base_key.0 == 1 {
+            varbin_view_extra_id(&unwrapped)
+        } else {
+            0
+        };
+        let id_key: DictCacheKey = (base_key.0, base_key.1, base_key.2, extra);
         if let Some(existing) = self.seen_dicts.get(&id_key) {
             return Ok(Some((id_key, existing.clone())));
         }
@@ -648,12 +658,17 @@ impl CountWalkWorkerState<'_> {
         };
         let dict_len = dict_slice.len();
         let is_sorted = dict_slice.is_sorted();
+        let has_newline = match &dict_slice {
+            DictValuesSlice::Flat(retained) => retained.flat().bytes.contains(&b'\n'),
+            DictValuesSlice::VarBinView { .. } | DictValuesSlice::FrontCodedFingerprints(_) => true,
+        };
         let base_part_id = self.register_part(RetainedPartSource::Dict(dict_slice.clone()))?;
         let entry = RetainedCountWalkDict {
             _source: unwrapped,
             dict_slice,
             dict_len,
             is_sorted,
+            has_newline,
             base_part_id,
             flushes_done: 0,
         };
@@ -666,7 +681,10 @@ impl CountWalkWorkerState<'_> {
         self.seen_dicts.clear();
         self.derived_caches.clear();
         self.code_counter = LocalCodeCounter::new();
+        self.active_cw_dict_key = (u8::MAX, 0, 0, 0);
         self.live_scratch = Vec::new();
+        self.active_borrowed = None;
+        self.miss_buf = Vec::new();
         self.chunk_scratch.release_all();
         let _ = self.derived_res.sync_exact(0);
     }
@@ -924,6 +942,7 @@ impl CountWalkWorkerState<'_> {
         if !self.code_counter.is_empty() {
             self.flush_pending_counter()?;
         }
+        self.flush_active_borrowed()?;
         let (part_id, slice, span_len, mut off) =
             (entry.base_part_id, entry.dict_slice, lane.len(), 0_usize);
         let mut total_source_nulls = 0_u64;
@@ -978,16 +997,19 @@ impl CountWalkWorkerState<'_> {
                 .record(CountWalkDeclineReason::MissingPreparation);
             return Ok(false);
         };
-        if self.code_counter.id_key != id_key {
+        if self.active_cw_dict_key != id_key {
             if !self.code_counter.is_empty() {
                 self.flush_pending_counter()?;
             }
+            self.flush_active_borrowed()?;
+            self.active_cw_dict_key = id_key;
             let live_bytes = self
                 .live_scratch
                 .capacity()
-                .saturating_mul(size_of::<(u32, u64)>());
+                .saturating_mul(size_of::<(u32, u64)>())
+                .saturating_add(self.miss_buf.capacity());
             self.code_counter.reset_for_dict_with_live(
-                id_key,
+                (id_key.0, id_key.1, id_key.2),
                 entry.dict_len,
                 live_bytes,
                 &mut self.derived_res,
@@ -1039,7 +1061,7 @@ impl CountWalkWorkerState<'_> {
         if self.code_counter.is_empty() {
             return Ok(());
         }
-        let id_key = self.code_counter.id_key;
+        let id_key = self.active_cw_dict_key;
         let Some(mut entry) = self.seen_dicts.get(&id_key).cloned() else {
             return Err(DataFusionError::Internal(
                 "missing retained dictionary for active local code counter".to_owned(),
@@ -1052,31 +1074,123 @@ impl CountWalkWorkerState<'_> {
         res
     }
 
+    /// Flushes any active borrowed derived run and bucket table to `T1`.
+    fn flush_active_borrowed(&mut self) -> DataFusionResult<()> {
+        self.flush_active_borrowed_buckets(true)
+    }
+
+    /// Flushes `chunk_scratch.table` (and optionally `carried`) to `T1`.
+    fn flush_active_borrowed_buckets(&mut self, flush_carried: bool) -> DataFusionResult<()> {
+        let Some((id_key, has_derived)) = self.active_borrowed else {
+            return Ok(());
+        };
+        if flush_carried {
+            self.active_borrowed = None;
+        }
+        let Some(entry) = self.seen_dicts.get(&id_key).cloned() else {
+            return Err(DataFusionError::Internal(
+                "missing retained dictionary for active borrowed state".to_owned(),
+            ));
+        };
+        let lay = &self.shared.layout;
+        if flush_carried {
+            let mut ctx = BorrowedDerivedCtx {
+                dict_slice: &entry.dict_slice,
+                fc_scratch: &mut self.fc_scratch,
+                pattern: lay.native_prefix_pattern,
+                check_tail_newline: entry.has_newline,
+            };
+            self.chunk_scratch
+                .flush_carried_derived_with_ctx((lay, entry.is_sorted, has_derived), Some(&mut ctx))?;
+        }
+        if self.chunk_scratch.table_is_empty() {
+            return Ok(());
+        }
+        let distinct_per_flush = !entry.is_sorted
+            && lay.has_min_same_col
+            && self.shared.spec.key_expr.is_some();
+        let part_id = if distinct_per_flush && entry.flushes_done > 0 {
+            self.register_part(RetainedPartSource::Dict(entry.dict_slice.clone()))?
+        } else {
+            entry.base_part_id
+        };
+        if let Some(slot) = self.seen_dicts.get_mut(&id_key) {
+            slot.flushes_done = slot.flushes_done.saturating_add(1);
+        }
+        flush_derived_buckets_keep_carried(
+            lay,
+            part_id,
+            &mut self.chunk_scratch,
+            (&mut self.t1, &mut self.store),
+            self.shared.cancel.as_ref(),
+        )
+    }
+
     /// Streams bounded [`COUNTWALK_SPARSE_FLUSH_CODES`] chunks from
     /// `self.code_counter` through `live` and consumes each chunk immediately.
     fn stream_pending_counter_chunks(
         &mut self,
-        id_key: (u8, usize, usize),
+        id_key: DictCacheKey,
         entry: &mut RetainedCountWalkDict,
         live: &mut Vec<(u32, u64)>,
     ) -> DataFusionResult<()> {
-        ensure_live_scratch_reserved(live, &self.code_counter, &mut self.derived_res)?;
+        use crate::oracle::engine::countwalk::DerivedLengthMetric;
+
+        ensure_live_scratch_reserved(
+            live,
+            &self.code_counter,
+            self.miss_buf.capacity(),
+            &mut self.derived_res,
+        )?;
+        let (spec, lay) = (&self.shared.spec, &self.shared.layout);
+        let pred = spec
+            .has_filter
+            .then(|| {
+                spec.vortex_source
+                    .predicate()
+                    .filter(|p| is_single_col_expr(p, spec.source_field.name()))
+            })
+            .flatten();
+        let has_derived = spec.key_expr.is_some() || lay.native_prefix_pattern.is_some();
+        let is_fc_nonderived = !has_derived
+            && pred.is_none()
+            && lay.length_metric == DerivedLengthMetric::ByteLength
+            && matches!(&entry.dict_slice, DictValuesSlice::FrontCodedFingerprints(_));
+        let need_expr = lay.native_prefix_pattern.is_none() && spec.key_expr.is_some();
+        let pred_inline = pred
+            .is_none_or(|p| eval_inline_str_pred_value(p, spec.source_field.name(), None).is_some());
+        let use_borrowed = !is_fc_nonderived && !need_expr && pred_inline;
+        if !use_borrowed {
+            self.flush_active_borrowed()?;
+        }
         let distinct_per_flush = !entry.is_sorted
-            && self.shared.layout.has_min_same_col
-            && self.shared.spec.key_expr.is_some();
+            && lay.has_min_same_col
+            && spec.key_expr.is_some();
         let mut cursor = self.code_counter.begin_drain();
         while self.code_counter.next_live_chunk(&mut cursor, live)? {
             check_cw_cancel(self.shared.cancel.as_ref())?;
-            let flush_part_id = if distinct_per_flush && entry.flushes_done > 0 {
+            if use_borrowed {
+                self.flush_borrowed_live_code_chunk(id_key, entry, live, pred, has_derived)?;
+                continue;
+            }
+            let cur_flushes = self.seen_dicts.get(&id_key).map_or(entry.flushes_done, |s| s.flushes_done);
+            let flush_part_id = if distinct_per_flush && cur_flushes > 0 {
                 self.register_part(RetainedPartSource::Dict(entry.dict_slice.clone()))?
             } else {
                 entry.base_part_id
             };
-            entry.flushes_done = entry.flushes_done.saturating_add(1);
+            entry.flushes_done = cur_flushes.saturating_add(1);
             if let Some(slot) = self.seen_dicts.get_mut(&id_key) {
                 slot.flushes_done = entry.flushes_done;
             }
-            self.flush_live_code_chunk(entry, flush_part_id, live)?;
+            if is_fc_nonderived
+                && let DictValuesSlice::FrontCodedFingerprints(fp_entry) = &entry.dict_slice
+            {
+                let fp_entry = Arc::clone(fp_entry);
+                self.flush_front_coded_non_derived_chunk(&fp_entry, flush_part_id, live)?;
+            } else {
+                self.flush_arena_live_code_chunk(entry, flush_part_id, live, pred, has_derived)?;
+            }
         }
         Ok(())
     }
@@ -1120,56 +1234,6 @@ impl CountWalkWorkerState<'_> {
             )?;
         }
         Ok(())
-    }
-
-    /// Evaluates and folds one bounded (`<= 16,384`) slice of sorted `(code, count)`
-    /// entries into `T1`, checking both `[u64; 2]` fingerprints and exact derived bytes.
-    ///
-    /// # Errors
-    ///
-    /// Propagates predicate/expression evaluation, UTF-8, cancellation, memory
-    /// reservation, or `T1` spill errors.
-    fn flush_live_code_chunk(
-        &mut self,
-        entry: &RetainedCountWalkDict,
-        part_id: u32,
-        live_chunk: &[(u32, u64)],
-    ) -> DataFusionResult<()> {
-        use crate::oracle::engine::countwalk::DerivedLengthMetric;
-
-        let (spec, lay) = (&self.shared.spec, &self.shared.layout);
-        let pred = spec
-            .has_filter
-            .then(|| {
-                spec.vortex_source
-                    .predicate()
-                    .filter(|p| is_single_col_expr(p, spec.source_field.name()))
-            })
-            .flatten();
-        let has_derived = spec.key_expr.is_some() || lay.native_prefix_pattern.is_some();
-
-        if !has_derived
-            && pred.is_none()
-            && lay.length_metric == DerivedLengthMetric::ByteLength
-            && let DictValuesSlice::FrontCodedFingerprints(fp_entry) = &entry.dict_slice
-        {
-            let fp_entry = Arc::clone(fp_entry);
-            return self.flush_front_coded_non_derived_chunk(&fp_entry, part_id, live_chunk);
-        }
-
-        let need_expr = lay.native_prefix_pattern.is_none() && spec.key_expr.is_some();
-        let pred_inline = pred
-            .is_none_or(|p| eval_inline_str_pred_value(p, spec.source_field.name(), None).is_some());
-        if !need_expr && pred_inline {
-            return self.flush_borrowed_live_code_chunk(
-                entry,
-                part_id,
-                live_chunk,
-                pred,
-                has_derived,
-            );
-        }
-        self.flush_arena_live_code_chunk(entry, part_id, live_chunk, pred, has_derived)
     }
 
     /// Evaluates expression-derived or non-inline-predicate chunks via
@@ -1271,107 +1335,100 @@ impl CountWalkWorkerState<'_> {
     }
 
     /// Evaluates inline predicates, lengths, and native derived keys directly
-    /// on borrowed dictionary entry slices without copying into `scratch.arena`.
+    /// on borrowed dictionary entry slices, carrying active runs across chunks.
     ///
     /// # Errors
     ///
     /// Propagates UTF-8, cancellation, memory reservation, or `T1` spill errors.
     fn flush_borrowed_live_code_chunk(
         &mut self,
+        id_key: DictCacheKey,
         entry: &RetainedCountWalkDict,
-        part_id: u32,
         live_chunk: &[(u32, u64)],
         pred: Option<&Arc<dyn PhysicalExpr>>,
         has_derived: bool,
     ) -> DataFusionResult<()> {
-        use crate::oracle::vortex_engine::dict_eval::extract_prefix_delim_bytes;
-
         let (spec, lay) = (&self.shared.spec, &self.shared.layout);
         let col_name = spec.source_field.name();
-        self.chunk_scratch
-            .prepare_for_borrowed_chunk(live_chunk.len())?;
-        let mut dict_cache = self
-            .derived_caches
-            .ensure_dict(self.code_counter.id_key, entry.dict_len);
+        if self.active_borrowed == Some((id_key, has_derived)) {
+            self.chunk_scratch
+                .ensure_borrowed_table_capacity(live_chunk.len())?;
+        } else {
+            self.flush_active_borrowed()?;
+            self.chunk_scratch
+                .prepare_for_borrowed_chunk(live_chunk.len())?;
+            self.active_borrowed = Some((id_key, has_derived));
+        }
+        let mut active_cache = if entry.flushes_done > 0 {
+            self.derived_caches.activate_dict(id_key, entry.dict_len)
+        } else {
+            None
+        };
+        let fast_pred = pred.and_then(|p| classify_inline_str_pred(p, col_name));
         let mut source_nulls = 0_u64;
+        let mut prev_prefix_fp: Option<[u64; 2]> = None;
+        let shape = (lay.as_ref(), entry.is_sorted, has_derived);
+        let live_len = live_chunk.len();
         for (idx, &(code, count)) in live_chunk.iter().enumerate() {
+            if idx + 16 < live_len {
+                entry.dict_slice.prefetch_code(live_chunk[idx + 16].0);
+            }
             if idx.trailing_zeros() >= 10 {
                 check_cw_cancel(self.shared.cancel.as_ref())?;
             }
-            let fc_scratch = &mut self.fc_scratch;
-            let chunk_scratch = &mut self.chunk_scratch;
-            let mut cache_slot = dict_cache
-                .as_deref_mut()
-                .and_then(|c| c.get_mut(code as usize));
-            if try_fold_cached_derived_code(
-                cache_slot.as_deref(),
-                &entry.dict_slice,
-                fc_scratch,
-                chunk_scratch,
-                (lay, entry.is_sorted, has_derived),
-                (code, count),
-                &mut source_nulls,
-            )? {
+            if let Some(ref handle) = active_cache
+                && let Some(slot) = handle.table.get(code)
+            {
+                prev_prefix_fp = None;
+                let mut ctx = BorrowedDerivedCtx {
+                    dict_slice: &entry.dict_slice,
+                    fc_scratch: &mut self.fc_scratch,
+                    pattern: lay.native_prefix_pattern,
+                    check_tail_newline: entry.has_newline,
+                };
+                try_fold_cached_derived_code(
+                    slot,
+                    &mut self.chunk_scratch,
+                    &mut ctx,
+                    shape,
+                    (code, count),
+                    &mut source_nulls,
+                )?;
                 continue;
             }
-            with_dict_code_opt_bytes(&entry.dict_slice, code, fc_scratch, |opt_orig| {
-                if let Some(p) = pred
-                    && !eval_inline_str_pred_value(p, col_name, opt_orig).unwrap_or(false)
-                {
-                    if let Some(slot) = cache_slot.as_deref_mut() {
-                        slot.state = DerivedCodeCacheEntry::STATE_FILTERED;
-                    }
-                    return Ok(());
-                }
-                let Some(orig) = opt_orig else {
-                    source_nulls = source_nulls.saturating_add(count);
-                    if let Some(slot) = cache_slot.as_deref_mut() {
-                        slot.state = DerivedCodeCacheEntry::STATE_NULL;
-                    }
-                    return Ok(());
-                };
-                let code_len = measure_fallback_row_len(orig, lay)?;
-                let derived = match lay.native_prefix_pattern {
-                    Some(p) => extract_prefix_delim_bytes(orig, p, true).0,
-                    None => orig,
-                };
-                let fp = crate::oracle::engine::key::fp128_bytes(derived);
-                if let Some(slot) = cache_slot
-                    && let Some(start) =
-                        (derived.as_ptr() as usize).checked_sub(orig.as_ptr() as usize)
-                    && let Ok(start_u32) = u32::try_from(start)
-                    && let Ok(end_u32) = u32::try_from(start.saturating_add(derived.len()))
-                    && start.saturating_add(derived.len()) <= orig.len()
-                {
-                    *slot = DerivedCodeCacheEntry {
-                        fp,
-                        code_len,
-                        derived_start: start_u32,
-                        derived_end: end_u32,
-                        state: DerivedCodeCacheEntry::STATE_VALID,
-                    };
-                }
-                chunk_scratch.fold_or_carry_derived(
-                    (lay, entry.is_sorted, has_derived),
-                    (code, count, code_len),
-                    fp,
-                    orig,
-                    derived,
-                )
-            })?;
+            let opt_orig = resolve_dict_code_opt_bytes_opt(
+                &entry.dict_slice,
+                code,
+                &mut self.miss_buf,
+                &mut self.fc_scratch,
+                Some(&mut self.derived_res),
+            )?;
+            fold_borrowed_miss_code(
+                &mut self.chunk_scratch,
+                &mut active_cache,
+                BorrowedMissArgs {
+                    dict_slice: &entry.dict_slice,
+                    has_newline: entry.has_newline,
+                    col_name,
+                    pred,
+                    fast_pred,
+                    shape,
+                    code,
+                    count,
+                    opt_orig,
+                    fc_scratch: &mut self.fc_scratch,
+                    prev_prefix_fp: &mut prev_prefix_fp,
+                    source_nulls: &mut source_nulls,
+                },
+            )?;
         }
-        self.chunk_scratch
-            .flush_carried_derived((lay, entry.is_sorted, has_derived))?;
         if source_nulls > 0 {
             self.consume_source_nulls(source_nulls)?;
         }
-        flush_derived_buckets(
-            lay,
-            part_id,
-            &mut self.chunk_scratch,
-            (&mut self.t1, &mut self.store),
-            self.shared.cancel.as_ref(),
-        )
+        if self.chunk_scratch.table_should_flush() {
+            self.flush_active_borrowed_buckets(false)?;
+        }
+        Ok(())
     }
 
     /// Converts a non-dictionary Vortex leaf to Arrow in `<= 1,024`-row slices and pushes rows.
@@ -1502,8 +1559,6 @@ impl CountWalkWorkerState<'_> {
     }
 }
 
-/// Dictionary identity key alias matching `dict_values_identity_key`.
-type DictIdentityKey = (u8, usize, usize);
 /// Exact-`MIN` bucket entry storing `(derived_bytes, count, sum_len, min_row, orig_bytes)`.
 type ArrowExactMinBucket<'a> = (Vec<u8>, u64, u64, u32, &'a [u8]);
 /// Collision-safe Arrow exact-`MIN` map keyed by `[u64; 2]` fingerprint.
@@ -1769,6 +1824,7 @@ pub(crate) fn fold_unsorted_group_entry(
 /// # Errors
 ///
 /// Returns [`DataFusionError::Execution`] on invalid UTF-8 for `CharLength`.
+#[inline]
 fn measure_fallback_row_len(
     orig_bytes: &[u8],
     layout: &EngineCountWalkLayout,
@@ -1912,19 +1968,7 @@ fn resolve_dict_code_opt_bytes<'a>(
     scratch_buf: &'a mut Vec<u8>,
     fc_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
 ) -> DataFusionResult<Option<&'a [u8]>> {
-    if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = dict_slice {
-        let sc = fc_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
-        let has_val = fp_entry.with_resolved_entry_bytes(code, sc, |opt| {
-            let Some(bytes) = opt else {
-                return false;
-            };
-            scratch_buf.clear();
-            scratch_buf.extend_from_slice(bytes);
-            true
-        })?;
-        return Ok(has_val.then_some(scratch_buf.as_slice()));
-    }
-    dict_slice.get_opt_bytes(code)
+    resolve_dict_code_opt_bytes_opt(dict_slice, code, scratch_buf, fc_scratch, None)
 }
 
 /// Evaluates an arbitrary single-column `expr` on `col` into an Arrow array.
@@ -2207,6 +2251,7 @@ async fn run_countwalk_scan_worker(
         derived_caches: DerivedDictCodeCache::new(&shared.pool),
         seen_dicts: HashMap::new(),
         code_counter: LocalCodeCounter::new(),
+        active_cw_dict_key: (u8::MAX, 0, 0, 0),
         decline_counts: CountWalkDeclineCounts::default(),
         local_parts: Vec::new(),
         null_group: NullGroupState::with_pool(null_tag, &shared.pool),
@@ -2216,6 +2261,8 @@ async fn run_countwalk_scan_worker(
         fc_scratch: None,
         live_scratch: Vec::new(),
         chunk_scratch: CountWalkChunkScratch::new(&shared.pool),
+        active_borrowed: None,
+        miss_buf: Vec::new(),
     };
 
     Box::pin(drain_and_finish_cw_worker(
@@ -2257,6 +2304,7 @@ async fn drain_and_finish_cw_worker(
         )
         .await?;
     worker.flush_pending_counter()?;
+    worker.flush_active_borrowed()?;
     worker.scan_counts = scan_counts;
     worker.clear_segment_derived_state();
     #[cfg(test)]

@@ -16,6 +16,7 @@
 //! admits.
 
 pub mod bloom;
+pub mod col_stats;
 pub mod edition;
 pub mod evidence;
 pub mod promoted_object;
@@ -82,6 +83,7 @@ use crate::tables::fields::PARQUET_FIELD_ID;
 
 use edition::{BloomColumn, WYRD_2026_11_0, WYRD_2026_12_0, wyrd_table_strategy};
 
+pub use col_stats::{ColumnSketchSummary, KEY_COL_STATS, MergedColumnSketch};
 pub use seal::{
     KEY_IDENTITY, KEY_SCHEMA, KEY_TENANT, SealRefusal, StagedMemberFacts, VortexFileIdentityV1,
     VortexSeal,
@@ -1414,6 +1416,8 @@ pub struct BifrostVortexWriter<W> {
     object_identity: String,
     /// Compression preset applied to this file and recorded in its seal.
     compression_preset: VortexCompressionPreset,
+    /// Streaming per-column NDV and heavy-hitter sketches accumulated across batches.
+    col_sketches: col_stats::TableColumnSketches,
 }
 
 impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
@@ -1775,6 +1779,7 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             write_options = write_options.with_field_file_statistics(path, varlen_stats.clone());
         }
         let writer = write_options.writer(SharedSink(Arc::clone(&sink)), dtype);
+        let col_sketches = col_stats::TableColumnSketches::new(&schema);
         Ok(Self {
             runtime,
             writer,
@@ -1784,6 +1789,7 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             storage: None,
             object_identity: object_identity.to_owned(),
             compression_preset,
+            col_sketches,
         })
     }
 
@@ -1819,12 +1825,13 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
                 }
             })
             .collect::<Result<Vec<ArrowArrayRef>, _>>()?;
-        let batch = RecordBatch::try_new(Arc::clone(&storage), columns)?;
+        let storage_batch = RecordBatch::try_new(Arc::clone(&storage), columns)?;
         let array = self
             .session
             .arrow()
-            .from_arrow_record_batch(batch, &storage)?;
+            .from_arrow_record_batch(storage_batch, &storage)?;
         self.runtime.block_on(self.writer.push(array))?;
+        self.col_sketches.observe_batch(batch);
         Ok(())
     }
 
@@ -1858,8 +1865,10 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         tenant: DataTenantId,
         staged_member: Option<StagedMemberFacts>,
     ) -> Result<(WriteSummary, VortexSeal, W), VortexFormatError> {
+        let col_stats = self.col_sketches.encode_segment()?;
         let seal = VortexSeal::new(&self.schema, self.object_identity, tenant, staged_member)
-            .with_compression_preset(self.compression_preset);
+            .with_compression_preset(self.compression_preset)
+            .with_col_stats(col_stats);
         let summary = self
             .runtime
             .block_on(self.writer.finish_with_metadata(seal.segments()?))?;
@@ -2613,7 +2622,9 @@ pub(crate) mod tests {
         let segments = VortexSeal::new(&batch.schema(), FIXTURE_OBJECT.to_owned(), tenant, None)
             .segments()
             .expect("segments");
-        let [tenant_segment, schema_segment, identity_segment] = segments;
+        let [tenant_segment, schema_segment, identity_segment]: [_; 3] = segments
+            .try_into()
+            .expect("seal without col_stats has 3 segments");
         for (segments, tenant_refusal) in [
             (vec![schema_segment.clone(), identity_segment.clone()], true),
             (vec![tenant_segment.clone(), schema_segment.clone()], false),

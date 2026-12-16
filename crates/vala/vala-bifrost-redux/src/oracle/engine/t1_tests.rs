@@ -835,3 +835,100 @@ fn bypass_4w_writer_rejects_ineligible_and_flushes_on_pool_full() {
     assert_eq!(sink_fast.total_records, 8_500);
     assert_eq!(sink_fast.parts, sink_ref.parts);
 }
+
+fn sorted_4w_part_recs(sink: &VecSink, part: u32) -> Vec<[u64; 4]> {
+    let mut recs: Vec<[u64; 4]> = sink
+        .parts
+        .get(&part)
+        .into_iter()
+        .flatten()
+        .flat_map(|b| b.as_chunks::<4>().0)
+        .copied()
+        .collect();
+    recs.sort_unstable();
+    recs
+}
+
+fn mid_drain_4w_plans() -> (RecordDesc, T1Plan, T1Plan) {
+    let desc = RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)
+        .expect("4w");
+    let plan = T1Plan {
+        groups: 16_385,
+        width: 8,
+        pinned_partition_bits: Some(3),
+        ..T1Plan::default()
+    };
+    let hosted = T1BypassPolicy {
+        hosted: true,
+        ..T1BypassPolicy::default()
+    };
+    (
+        desc,
+        plan,
+        T1Plan {
+            policy: hosted,
+            ..plan
+        },
+    )
+}
+
+/// Verifies general-mode 4-word `T1` transitions mid-drain into `T1Bypass4Writer`,
+/// preserving all records identically and settling pool reservations to zero.
+#[test]
+fn bypass_4w_mid_drain_transition_preserves_records_and_settles_zero() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let mut res = TrackedReservation::new("t1_bypass_mid_drain", &pool);
+    let bytes = 256 << 10;
+    res.try_grow_to(bytes * 2).expect("admit");
+    let (desc, plan, ref_plan) = mid_drain_4w_plans();
+    let (mut s_fast, mut s_ref) = (vec![0_u64; bytes / 8], vec![0_u64; bytes / 8]);
+    let mut t1_fast = T1::try_open(&mut s_fast, &desc, plan).expect("fast");
+    let mut t1_ref = T1::try_open(&mut s_ref, &desc, ref_plan).expect("ref");
+    assert!(!t1_fast.is_bypass() && !t1_fast.is_bypass_4w_eligible());
+    let (mut sink_fast, mut sink_ref) = (VecSink::new(4), VecSink::new(4));
+    let mut target = Some(t1_fast.open_bypass_4w_or_general());
+    let mut batch = crate::oracle::engine::t1_batch::T1Bypass4Batch::new();
+    let mut transition_at = None;
+    for i in 0..10_000_u64 {
+        let (fp0, fp1) = (i.wrapping_mul(0x9e37_79b9_7f4a_7c15), i ^ 0x5555_aaaa);
+        let (cnt, rep) = ((i % 7) + 1, i | (1 << 32));
+        assert_eq!(
+            crate::oracle::engine::t1_batch::hash_fp2(fp0, fp1),
+            KeyHash::of(&[fp0, fp1])
+        );
+        match target.as_mut() {
+            Some(Ok(w)) => w
+                .stage(&mut batch, (fp0, fp1, cnt, rep), &mut sink_fast)
+                .expect("st"),
+            Some(Err(t1)) => {
+                t1.push(&[fp0, fp1, cnt, rep], &mut sink_fast)
+                    .expect("g push");
+                if t1.is_bypass_4w_eligible()
+                    && let Some(Err(t1_owned)) = target.take()
+                {
+                    transition_at = Some(i);
+                    target = Some(t1_owned.open_bypass_4w_or_general());
+                }
+            }
+            None => panic!("missing target"),
+        }
+        t1_ref
+            .push(&[fp0, fp1, cnt, rep], &mut sink_ref)
+            .expect("ref push");
+    }
+    if let Some(Ok(mut w)) = target.take() {
+        w.flush(&mut batch, &mut sink_fast).expect("flush staged");
+    }
+    assert!(matches!(transition_at, Some(idx) if idx > 0 && idx < 9_500) && !t1_ref.is_bypass());
+    t1_fast.finish(&mut sink_fast).expect("finish fast");
+    t1_ref.finish(&mut sink_ref).expect("finish ref");
+    assert_eq!(sink_fast.total_records, 10_000);
+    for p in 0..8_u32 {
+        assert_eq!(
+            sorted_4w_part_recs(&sink_fast, p),
+            sorted_4w_part_recs(&sink_ref, p)
+        );
+    }
+    drop((s_fast, s_ref, res));
+    assert_eq!(pool.reserved(), 0);
+}

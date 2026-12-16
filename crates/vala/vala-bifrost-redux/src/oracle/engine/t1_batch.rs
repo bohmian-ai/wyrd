@@ -86,15 +86,141 @@ pub(super) fn eq_t1_words(a: &[u64], b: &[u64]) -> bool {
     }
 }
 
+/// Computes the 2-word complete-image [`KeyHash`] for `(fp_lo, fp_hi)` inline.
+#[inline]
+pub(super) const fn hash_fp2(fp_lo: u64, fp_hi: u64) -> KeyHash {
+    const PHI64: u64 = 0x9e37_79b9_7f4a_7c15;
+    const IMAGE_FOLD_SHIFT: u32 = 29;
+    let mut h = ((PHI64 ^ 2) ^ fp_lo).wrapping_mul(PHI64);
+    h ^= h >> IMAGE_FOLD_SHIFT;
+    h = (h ^ fp_hi).wrapping_mul(PHI64);
+    h ^= h >> IMAGE_FOLD_SHIFT;
+    KeyHash::from_bits(h.wrapping_mul(PHI64))
+}
+
+/// Maximum number of 4-word bypass records staged per stack batch before
+/// amortizing pool reservation and metadata updates via [`T1PoolRef`].
+const BYPASS4_BATCH_CAP: usize = 32;
+
+/// Reusable stack-resident staging buffer for [`T1Bypass4Writer`], keeping the
+/// drain target enum compact while batching 4-word pool reservations.
+pub(crate) struct T1Bypass4Batch {
+    buf: [(u32, [u64; 4]); BYPASS4_BATCH_CAP],
+    len: usize,
+}
+
+impl T1Bypass4Batch {
+    /// Creates an empty stack-resident staging buffer for 4-word bypass writes.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            buf: [(0, [0; 4]); BYPASS4_BATCH_CAP],
+            len: 0,
+        }
+    }
+}
+
 /// Scoped bypass writer for compact 4-word (`key_words == 2`,
 /// `route_words == 2`, no validity word) records `[fp_lo, fp_hi, count, rep]`,
-/// amortizing bypass-mode and descriptor validation across one drain.
+/// amortizing bypass-mode, descriptor, partition-shift, and pool-reservation
+/// overhead across one drain.
 pub(crate) struct T1Bypass4Writer<'w, 'a> {
     pool: T1PoolRef<'w, 'a>,
+    pbits: u32,
 }
 
 impl T1Bypass4Writer<'_, '_> {
-    /// Appends `[fp_lo, fp_hi, count, rep_word]` directly into its routed
+    /// Flushes full pool blocks to `sink` and retries writing `entry` once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError`] if flushing fails or the
+    /// pool remains unable to accept `entry` after flushing.
+    #[cfg(test)]
+    #[cold]
+    #[inline(never)]
+    fn flush_and_retry(
+        &mut self,
+        entry: (u32, [u64; 4]),
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        self.pool.flush_pool(4, sink, None)?;
+        if self.pool.try_append_4w_batch(&[entry]) == 1 {
+            return Ok(());
+        }
+        Err(datafusion::error::DataFusionError::ResourcesExhausted(
+            "T1 block pool exhausted even after flush".to_owned(),
+        ))
+    }
+
+    /// Stages `(fp_lo, fp_hi, count, rep_word)` in `batch` and flushes to
+    /// `pool` whenever [`BYPASS4_BATCH_CAP`] entries accumulate.
+    ///
+    /// Callers using [`Self::stage`] must call [`Self::flush`] before dropping
+    /// the writer so trailing staged records are published.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError`] if flushing a full batch
+    /// fails or the pool remains unable to accept records after flushing.
+    #[inline]
+    pub(crate) fn stage(
+        &mut self,
+        batch: &mut T1Bypass4Batch,
+        (fp_lo, fp_hi, count, rep_word): (u64, u64, u64, u64),
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        let part = hash_fp2(fp_lo, fp_hi).partition(self.pbits);
+        batch.buf[batch.len] = (part, [fp_lo, fp_hi, count, rep_word]);
+        batch.len += 1;
+        if batch.len == BYPASS4_BATCH_CAP {
+            return self.flush(batch, sink);
+        }
+        Ok(())
+    }
+
+    /// Flushes all staged 4-word bypass records from `batch` into `T1`'s block
+    /// pool, grouping partition runs and flushing full pool blocks to `sink`
+    /// while publishing only initialized records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError`] if flushing fails or the
+    /// pool remains unable to accept a record after flushing.
+    #[inline(never)]
+    pub(crate) fn flush(
+        &mut self,
+        batch: &mut T1Bypass4Batch,
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        let n = batch.len;
+        if n == 0 {
+            return Ok(());
+        }
+        batch.len = 0;
+        if n > 1 {
+            batch.buf[..n].sort_unstable_by_key(|entry| entry.0);
+        }
+        let mut off = 0_usize;
+        let mut flushed_empty = false;
+        while off < n {
+            let wrote = self.pool.try_append_4w_batch(&batch.buf[off..n]);
+            off += wrote;
+            if off < n {
+                if wrote == 0 && flushed_empty {
+                    return Err(datafusion::error::DataFusionError::ResourcesExhausted(
+                        "T1 block pool exhausted even after flush".to_owned(),
+                    ));
+                }
+                self.pool.flush_pool(4, sink, None)?;
+                flushed_empty = wrote == 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends `[fp_lo, fp_hi, count, rep_word]` immediately into its routed
     /// partition slot, flushing and retrying once if the pool fills and
     /// publishing only after slot initialization completes.
     ///
@@ -102,6 +228,7 @@ impl T1Bypass4Writer<'_, '_> {
     ///
     /// Returns [`datafusion::error::DataFusionError`] if flushing fails or the
     /// pool remains unable to accept a single record after flushing.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn push(
         &mut self,
@@ -111,26 +238,12 @@ impl T1Bypass4Writer<'_, '_> {
         rep_word: u64,
         sink: &mut impl BlockSink,
     ) -> DataFusionResult<()> {
-        let part = KeyHash::of(&[fp_lo, fp_hi]).partition(u32::from(self.pool.geo.pbits));
-        let write_slot = |dst: &mut [u64]| {
-            if let [d0, d1, d2, d3] = dst {
-                *d0 = fp_lo;
-                *d1 = fp_hi;
-                *d2 = count;
-                *d3 = rep_word;
-            }
-            Ok(())
-        };
-        if self.pool.try_append_with(4, part, write_slot)? {
+        let part = hash_fp2(fp_lo, fp_hi).partition(self.pbits);
+        let entry = (part, [fp_lo, fp_hi, count, rep_word]);
+        if self.pool.try_append_4w_batch(&[entry]) == 1 {
             return Ok(());
         }
-        self.pool.flush_pool(4, sink, None)?;
-        if self.pool.try_append_with(4, part, write_slot)? {
-            return Ok(());
-        }
-        Err(datafusion::error::DataFusionError::ResourcesExhausted(
-            "T1 block pool exhausted even after flush".to_owned(),
-        ))
+        self.flush_and_retry(entry, sink)
     }
 }
 
@@ -154,8 +267,10 @@ impl<'a> T1<'a> {
         &mut self,
     ) -> Result<T1Bypass4Writer<'_, 'a>, &mut Self> {
         if self.is_bypass_4w_eligible() {
+            let pbits = u32::from(self.geo.pbits);
             Ok(T1Bypass4Writer {
                 pool: self.pool_ref(),
+                pbits,
             })
         } else {
             Err(self)

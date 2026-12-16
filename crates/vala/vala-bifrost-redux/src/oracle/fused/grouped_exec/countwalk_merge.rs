@@ -1901,8 +1901,6 @@ mod fl_cw_tests {
     #[test]
     fn test_b2_countwalk_preserves_filter_slice_and_oversized_domain() {
         use crate::oracle::engine::countwalk::PERCODE_CODE_DOMAIN;
-        use crate::oracle::engine::t1::{T1, T1Plan};
-        use crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage;
         use datafusion::physical_plan::metrics::Count;
         use vortex::array::IntoArray as _;
         use vortex::array::arrays::{DictArray, FilterArray, PrimitiveArray, SliceArray, VarBinViewArray};
@@ -1950,36 +1948,7 @@ mod fl_cw_tests {
             CancellationToken::new(),
         );
         let (mut t1_buf, mut cw_buf) = (vec![0_u64; shared.t1_words], vec![0_u64; shared.cw_words]);
-        let mut w = CountWalkWorkerState {
-            shared: &shared,
-            t1: T1::try_open(&mut t1_buf, &shared.layout.desc, T1Plan::default()).expect("t1"),
-            cw: crate::oracle::engine::countwalk::CountWalk::try_open(
-                &mut cw_buf,
-                shared.layout.cw_plan.clone(),
-            )
-            .expect("cw"),
-            store: crate::oracle::engine::block_store::BlockStore::new(
-                COUNTWALK_PARTS,
-                shared.layout.desc.words,
-                FusedReservation::new("b", &pool),
-            )
-            .expect("bs"),
-            lane: PreparedLaneStorage::try_new(Some(FusedReservation::new("l", &pool))).expect("ln"),
-            ctx: spec.vortex_source.vortex_session().create_execution_ctx(),
-            derived_res: FusedReservation::new("d", &pool),
-            derived_caches: super::DerivedDictCodeCache::new(&pool),
-            seen_dicts: HashMap::new(),
-            code_counter: LocalCodeCounter::new(),
-            decline_counts: crate::oracle::engine::countwalk::CountWalkDeclineCounts::default(),
-            local_parts: Vec::new(),
-            null_group: NullGroupState::with_pool("n", &pool),
-            scan_counts: WorkerScanCounts::default(),
-            segments_scanned: 0,
-            input_rows: 0,
-            fc_scratch: None,
-            live_scratch: Vec::new(),
-            chunk_scratch: super::CountWalkChunkScratch::new(&pool),
-        };
+        let mut w = super::tests::open_cw_test_worker(&shared, &mut t1_buf, &mut cw_buf, &pool);
         assert!(w.try_consume_dict_span(&big_v, big_c, &[Validity::AllValid]).expect("ok"));
         w.flush_pending_counter().expect("flush");
         assert_eq!(work_diag.full_string_fallback_rows.value(), 0);
@@ -2492,5 +2461,19 @@ mod fl_cw_tests {
         let _ = w.fl_counter_res.sync_exact(0);
         drop((st, w.lane, w.fl_counter_res, w.dict_cache, shared));
         assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn fp128_key_hashes_distinct_fingerprints_distinctly() {
+        use std::hash::BuildHasher as _;
+        let builder = std::hash::BuildHasherDefault::<super::IdentityFpHasher>::default();
+        let h1 = builder.hash_one(super::Fp128Key([0x1111_2222_3333_4444, 0xAAAA]));
+        let h2 = builder.hash_one(super::Fp128Key([0x5555_6666_7777_8888, 0xBBBB]));
+        let h3 = builder.hash_one(super::Fp128Key([0x9999_AAAA_BBBB_CCCC, 0xCCCC]));
+        assert_eq!(h1, 0x1111_2222_3333_4444);
+        assert_eq!(h2, 0x5555_6666_7777_8888);
+        assert_eq!(h3, 0x9999_AAAA_BBBB_CCCC);
+        assert_ne!(h1, h2);
+        assert_ne!(h2, h3);
     }
 }

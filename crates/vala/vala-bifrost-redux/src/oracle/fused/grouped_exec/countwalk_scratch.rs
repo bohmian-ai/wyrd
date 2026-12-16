@@ -16,6 +16,8 @@ struct DerivedBucketSlot {
     max_off: u32,
     max_len_bytes: u32,
     max_cap: u32,
+    rep_code: u32,
+    bytes_resolved: bool,
     next_in_chain: u32,
 }
 
@@ -166,6 +168,13 @@ impl CountWalkBucketTable {
         Ok(())
     }
 
+    /// Clears bucket and arena lengths while retaining backing allocations.
+    fn clear_buckets_only(&mut self) {
+        self.fp_map.clear();
+        self.buckets.clear();
+        self.bucket_bytes.clear();
+    }
+
     /// Updates exact `MIN` representative inside `buckets[idx]`.
     fn update_bucket_min(
         &mut self,
@@ -259,13 +268,16 @@ struct DerivedAggregateArgs<'a> {
     min_orig: &'a [u8],
     max_code: u32,
     max_orig: &'a [u8],
+    rep_code: u32,
 }
 
 /// Reusable carried aggregate collapsing contiguous equal derived host images
 /// before inserting or folding into [`CountWalkBucketTable`].
 struct CarriedDerivedAggregate {
     active: bool,
+    bytes_resolved: bool,
     fp: [u64; 2],
+    rep_code: u32,
     derived_bytes: Vec<u8>,
     count: u64,
     sum_len: u64,
@@ -282,7 +294,9 @@ impl CarriedDerivedAggregate {
     fn new() -> Self {
         Self {
             active: false,
+            bytes_resolved: false,
             fp: [0, 0],
+            rep_code: 0,
             derived_bytes: Vec::new(),
             count: 0,
             sum_len: 0,
@@ -303,9 +317,20 @@ impl CarriedDerivedAggregate {
             .saturating_add(self.max_orig.capacity())
     }
 
+    /// Accumulates weighted count and length extrema for the current carried group.
+    #[inline]
+    fn bump_len(&mut self, count: u64, code_len: u64) {
+        self.count = self.count.saturating_add(count);
+        self.sum_len = self.sum_len.saturating_add(code_len.saturating_mul(count));
+        self.min_len = self.min_len.min(code_len);
+        self.max_len = self.max_len.max(code_len);
+    }
+
     /// Marks the carried aggregate inactive while retaining backing capacity.
     fn clear(&mut self) {
         self.active = false;
+        self.bytes_resolved = false;
+        self.rep_code = 0;
         self.derived_bytes.clear();
         self.min_orig.clear();
         self.max_orig.clear();
@@ -314,9 +339,40 @@ impl CarriedDerivedAggregate {
     /// Releases all retained byte buffers.
     fn release(&mut self) {
         self.active = false;
+        self.bytes_resolved = false;
+        self.rep_code = 0;
         self.derived_bytes = Vec::new();
         self.min_orig = Vec::new();
         self.max_orig = Vec::new();
+    }
+}
+
+/// Borrowed dictionary resolution context for lazy derived-byte collision
+/// confirmation and unsorted `MIN`/`MAX` representative resolution.
+struct BorrowedDerivedCtx<'a> {
+    dict_slice: &'a DictValuesSlice,
+    fc_scratch: &'a mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    pattern: Option<crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern>,
+    check_tail_newline: bool,
+}
+
+/// Extracts derived key bytes from `orig` according to `pattern` and `check_tail_newline`.
+#[inline]
+fn extract_borrowed_derived(
+    orig: &[u8],
+    pattern: Option<crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern>,
+    check_tail_newline: bool,
+) -> &[u8] {
+    match pattern {
+        Some(p) => {
+            crate::oracle::vortex_engine::dict_eval::extract_prefix_delim_bytes(
+                orig,
+                p,
+                check_tail_newline,
+            )
+            .0
+        }
+        None => orig,
     }
 }
 
@@ -357,6 +413,7 @@ pub(super) struct CountWalkChunkScratch {
     spans: Vec<Option<(usize, usize)>>,
     keep: Vec<bool>,
     tmp_buf: Vec<u8>,
+    prefix_buf: Vec<u8>,
     carried: CarriedDerivedAggregate,
 }
 
@@ -369,6 +426,7 @@ impl CountWalkChunkScratch {
             spans: Vec::new(),
             keep: Vec::new(),
             tmp_buf: Vec::new(),
+            prefix_buf: Vec::new(),
             carried: CarriedDerivedAggregate::new(),
         }
     }
@@ -390,6 +448,7 @@ impl CountWalkChunkScratch {
             )
             .saturating_add(self.keep.capacity().saturating_mul(size_of::<bool>()))
             .saturating_add(self.tmp_buf.capacity())
+            .saturating_add(self.prefix_buf.capacity())
             .saturating_add(self.carried.backing_bytes())
     }
 
@@ -400,17 +459,33 @@ impl CountWalkChunkScratch {
             .saturating_add(self.arena_backing_bytes())
     }
 
+    /// Returns `true` when [`Self::table`] holds no folded buckets.
+    fn table_is_empty(&self) -> bool {
+        self.table.buckets.is_empty()
+    }
+
+    /// Returns `true` when [`Self::table`] has reached the bounded per-flush bucket or byte limit.
+    fn table_should_flush(&self) -> bool {
+        self.table.buckets.len() >= COUNTWALK_SPARSE_FLUSH_CODES
+            || self.table.backing_bytes() >= (4 << 20)
+    }
+
+    /// Copies `src` into [`Self::prefix_buf`] under `table.group_res` governance.
+    fn store_prev_prefix(&mut self, src: &[u8]) -> DataFusionResult<()> {
+        let arena_bytes = self
+            .arena_backing_bytes()
+            .saturating_sub(self.prefix_buf.capacity());
+        copy_carried_bytes(&mut self.prefix_buf, src, &mut self.table, arena_bytes)?;
+        self.table.ensure_reserved_bytes(self.backing_bytes())
+    }
+
     /// Grows `table.group_res` in power-of-two batches to cover `needed_bytes`.
     fn ensure_reserved_bytes(&mut self, needed_bytes: usize) -> DataFusionResult<()> {
         self.table.ensure_reserved_bytes(needed_bytes)
     }
 
-    /// Pre-admits initial bucket-table capacity for a zero-copy borrowed chunk.
-    fn prepare_for_borrowed_chunk(&mut self, live_len: usize) -> DataFusionResult<()> {
-        self.table.fp_map.clear();
-        self.table.buckets.clear();
-        self.table.bucket_bytes.clear();
-        self.carried.clear();
+    /// Pre-admits bucket-table capacity for `live_len` without clearing active state.
+    fn ensure_borrowed_table_capacity(&mut self, live_len: usize) -> DataFusionResult<()> {
         let est_buckets = live_len.min(1_024);
         let need_buckets = est_buckets.saturating_sub(self.table.buckets.capacity());
         let need_map = est_buckets.saturating_sub(self.table.fp_map.capacity());
@@ -434,6 +509,14 @@ impl CountWalkChunkScratch {
             }
         }
         Ok(())
+    }
+
+    /// Pre-admits initial bucket-table capacity for a zero-copy borrowed chunk.
+    fn prepare_for_borrowed_chunk(&mut self, live_len: usize) -> DataFusionResult<()> {
+        self.table.clear_buckets_only();
+        self.carried.clear();
+        self.prefix_buf.clear();
+        self.ensure_borrowed_table_capacity(live_len)
     }
 
     /// Pre-admits initial per-chunk capacity before evaluating live codes.
@@ -474,13 +557,12 @@ impl CountWalkChunkScratch {
 
     /// Clears bucket and arena lengths while retaining backing allocations.
     fn clear_for_next_chunk(&mut self) {
-        self.table.fp_map.clear();
-        self.table.buckets.clear();
-        self.table.bucket_bytes.clear();
+        self.table.clear_buckets_only();
         self.arena.clear();
         self.spans.clear();
         self.keep.clear();
         self.tmp_buf.clear();
+        self.prefix_buf.clear();
         self.carried.clear();
     }
 
@@ -493,12 +575,83 @@ impl CountWalkChunkScratch {
         self.spans = Vec::new();
         self.keep = Vec::new();
         self.tmp_buf = Vec::new();
+        self.prefix_buf = Vec::new();
         self.carried.release();
         let _ = self.table.group_res.sync_exact(0);
     }
 
+    /// Starts an unresolved lazy [`CarriedDerivedAggregate`] from a cache hit.
+    fn start_lazy_carried(&mut self, fp: [u64; 2], code: u32, count: u64, code_len: u64) {
+        self.carried.active = true;
+        self.carried.bytes_resolved = false;
+        self.carried.fp = fp;
+        self.carried.rep_code = code;
+        self.carried.derived_bytes.clear();
+        self.carried.min_orig.clear();
+        self.carried.max_orig.clear();
+        self.carried.count = count;
+        self.carried.sum_len = code_len.saturating_mul(count);
+        self.carried.min_len = code_len;
+        self.carried.max_len = code_len;
+        self.carried.min_code = code;
+        self.carried.max_code = code;
+    }
+
+    /// Materializes `derived_bytes` and unsorted extrema on [`Self::carried`] from `rep_code`.
+    fn materialize_carried_from_rep(
+        &mut self,
+        (lay, is_sorted, has_derived): (&EngineCountWalkLayout, bool, bool),
+        ctx: &mut BorrowedDerivedCtx<'_>,
+    ) -> DataFusionResult<()> {
+        if self.carried.bytes_resolved {
+            return Ok(());
+        }
+        let rep_code = self.carried.rep_code;
+        with_dict_code_opt_bytes(ctx.dict_slice, rep_code, ctx.fc_scratch, |opt| {
+            let Some(orig) = opt else {
+                return Err(DataFusionError::Internal(
+                    "cached valid code resolved to NULL during materialization".to_owned(),
+                ));
+            };
+            let derived = extract_borrowed_derived(orig, ctx.pattern, ctx.check_tail_newline);
+            let arena_bytes = self.arena_backing_bytes();
+            copy_carried_bytes(
+                &mut self.carried.derived_bytes,
+                derived,
+                &mut self.table,
+                arena_bytes,
+            )?;
+            if !is_sorted && has_derived && lay.has_min_same_col {
+                let arena_bytes = self.arena_backing_bytes();
+                copy_carried_bytes(&mut self.carried.min_orig, orig, &mut self.table, arena_bytes)?;
+            }
+            if !is_sorted && has_derived && lay.max_code_slot.is_some() {
+                let arena_bytes = self.arena_backing_bytes();
+                copy_carried_bytes(&mut self.carried.max_orig, orig, &mut self.table, arena_bytes)?;
+            }
+            self.carried.bytes_resolved = true;
+            Ok(())
+        })
+    }
+
+    /// Fuses one same-key entry directly into the currently active carried
+    /// aggregate when prefix matching already confirmed byte identity.
+    #[inline]
+    fn fold_into_carried_matched(
+        &mut self,
+        shape: (&EngineCountWalkLayout, bool, bool),
+        code: u32,
+        count: u64,
+        code_len: u64,
+        orig: &[u8],
+    ) -> DataFusionResult<()> {
+        self.carried.bump_len(count, code_len);
+        self.update_carried_extrema(shape, code, orig)
+    }
+
     /// Updates carried MIN/MAX extrema when another contiguous code shares the
     /// same derived key image.
+    #[inline]
     fn update_carried_extrema(
         &mut self,
         (lay, is_sorted, has_derived): (&EngineCountWalkLayout, bool, bool),
@@ -526,6 +679,46 @@ impl CountWalkChunkScratch {
         Ok(())
     }
 
+    /// Folds `(code, count, code_len)` from a cache hit without reading original
+    /// dictionary bytes unless exact collision confirmation or representative
+    /// MIN/MAX comparison with another code is needed.
+    fn fold_or_carry_cached(
+        &mut self,
+        shape: (&EngineCountWalkLayout, bool, bool),
+        (code, count, code_len): (u32, u64, u64),
+        fp: [u64; 2],
+        ctx: &mut BorrowedDerivedCtx<'_>,
+    ) -> DataFusionResult<()> {
+        if self.carried.active && self.carried.fp == fp {
+            if self.carried.rep_code == code {
+                self.carried.bump_len(count, code_len);
+                return Ok(());
+            }
+            self.materialize_carried_from_rep(shape, ctx)?;
+            let matched = with_dict_code_opt_bytes(ctx.dict_slice, code, ctx.fc_scratch, |opt| {
+                let Some(orig) = opt else {
+                    return Err(DataFusionError::Internal(
+                        "cached valid code resolved to NULL".to_owned(),
+                    ));
+                };
+                let derived = extract_borrowed_derived(orig, ctx.pattern, ctx.check_tail_newline);
+                if self.carried.derived_bytes.as_slice() == derived {
+                    self.carried.bump_len(count, code_len);
+                    self.update_carried_extrema(shape, code, orig)?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            })?;
+            if matched {
+                return Ok(());
+            }
+        }
+        self.flush_carried_derived_with_ctx(shape, Some(ctx))?;
+        self.start_lazy_carried(fp, code, count, code_len);
+        Ok(())
+    }
+
     /// Folds `(code, count, code_len)` into the carried contiguous aggregate if
     /// `fp` and exact `derived_bytes` match, flushing the previous aggregate to
     /// [`Self::table`] first when they differ.
@@ -534,28 +727,48 @@ impl CountWalkChunkScratch {
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if buffer or bucket
     /// reservation admission fails.
+    #[cfg(test)]
     fn fold_or_carry_derived(
+        &mut self,
+        shape: (&EngineCountWalkLayout, bool, bool),
+        row_info: (u32, u64, u64),
+        fp: [u64; 2],
+        orig: &[u8],
+        derived_bytes: &[u8],
+    ) -> DataFusionResult<()> {
+        self.fold_or_carry_derived_with_ctx(shape, row_info, fp, orig, derived_bytes, None)
+    }
+
+    /// Folds `(code, count, code_len)` with already-resolved `orig`/`derived_bytes`,
+    /// lazily materializing any existing unresolved [`Self::carried`] / [`Self::table`]
+    /// entries via `ctx` only on multi-code collision or unsorted MIN/MAX resolution.
+    fn fold_or_carry_derived_with_ctx(
         &mut self,
         shape: (&EngineCountWalkLayout, bool, bool),
         (code, count, code_len): (u32, u64, u64),
         fp: [u64; 2],
         orig: &[u8],
         derived_bytes: &[u8],
+        mut ctx: Option<&mut BorrowedDerivedCtx<'_>>,
     ) -> DataFusionResult<()> {
-        if self.carried.active
-            && self.carried.fp == fp
-            && self.carried.derived_bytes.as_slice() == derived_bytes
-        {
-            self.carried.count = self.carried.count.saturating_add(count);
-            self.carried.sum_len = self
-                .carried
-                .sum_len
-                .saturating_add(code_len.saturating_mul(count));
-            self.carried.min_len = self.carried.min_len.min(code_len);
-            self.carried.max_len = self.carried.max_len.max(code_len);
-            return self.update_carried_extrema(shape, code, orig);
+        if self.carried.active && self.carried.fp == fp {
+            if !self.carried.bytes_resolved {
+                if self.carried.rep_code == code {
+                    self.carried.bump_len(count, code_len);
+                    return Ok(());
+                }
+                let c = ctx.as_deref_mut().ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "missing context for lazy carried materialization".to_owned(),
+                    )
+                })?;
+                self.materialize_carried_from_rep(shape, c)?;
+            }
+            if self.carried.derived_bytes.as_slice() == derived_bytes {
+                return self.fold_into_carried_matched(shape, code, count, code_len, orig);
+            }
         }
-        self.flush_carried_derived(shape)?;
+        self.flush_carried_derived_with_ctx(shape, ctx)?;
         let (lay, is_sorted, has_derived) = shape;
         let arena_bytes = self.arena_backing_bytes();
         copy_carried_bytes(
@@ -573,6 +786,8 @@ impl CountWalkChunkScratch {
             copy_carried_bytes(&mut self.carried.max_orig, orig, &mut self.table, arena_bytes)?;
         }
         self.carried.fp = fp;
+        self.carried.rep_code = code;
+        self.carried.bytes_resolved = true;
         self.carried.count = count;
         self.carried.sum_len = code_len.saturating_mul(count);
         self.carried.min_len = code_len;
@@ -589,16 +804,70 @@ impl CountWalkChunkScratch {
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if bucket or arena
     /// reservation admission fails.
+    #[cfg(test)]
     fn flush_carried_derived(
         &mut self,
         shape: (&EngineCountWalkLayout, bool, bool),
+    ) -> DataFusionResult<()> {
+        self.flush_carried_derived_with_ctx(shape, None)
+    }
+
+    /// Flushes any active [`CarriedDerivedAggregate`] into [`Self::table`],
+    /// preserving lazy byte deferral until a fingerprint collision or second
+    /// distinct code requires resolving original dictionary bytes.
+    fn flush_carried_derived_with_ctx(
+        &mut self,
+        shape: (&EngineCountWalkLayout, bool, bool),
+        mut ctx: Option<&mut BorrowedDerivedCtx<'_>>,
     ) -> DataFusionResult<()> {
         if !self.carried.active {
             return Ok(());
         }
         self.carried.active = false;
-        let (_, _, has_derived) = shape;
+        let existing_head = self.table.fp_map.get(&Fp128Key(self.carried.fp)).copied();
+        if existing_head.is_none() && !self.carried.bytes_resolved {
+            let arena_bytes = self.arena_backing_bytes();
+            return insert_lazy_derived_bucket(
+                &mut self.table,
+                arena_bytes,
+                self.carried.fp,
+                self.carried.rep_code,
+                (
+                    self.carried.count,
+                    self.carried.sum_len,
+                    self.carried.min_len,
+                    self.carried.max_len,
+                ),
+            );
+        }
+        if let Some(head_idx) = existing_head
+            && !self.carried.bytes_resolved
+            && try_merge_lazy_carried_same_rep(&mut self.table, head_idx, &self.carried)
+        {
+            return Ok(());
+        }
+        if !self.carried.bytes_resolved {
+            let c = ctx.as_deref_mut().ok_or_else(|| {
+                DataFusionError::Internal(
+                    "missing context for lazy carried materialization".to_owned(),
+                )
+            })?;
+            self.materialize_carried_from_rep(shape, c)?;
+        }
         let arena_bytes = self.arena_backing_bytes();
+        if let Some(head_idx) = existing_head
+            && merge_resolved_carried_into_chain(
+                &mut self.table,
+                arena_bytes,
+                head_idx,
+                shape,
+                &self.carried,
+                ctx,
+            )?
+        {
+            return Ok(());
+        }
+        let (_, _, has_derived) = shape;
         let min_orig = if has_derived {
             self.carried.min_orig.as_slice()
         } else {
@@ -609,7 +878,7 @@ impl CountWalkChunkScratch {
         } else {
             self.carried.derived_bytes.as_slice()
         };
-        fold_derived_aggregate_with_fp(
+        insert_new_derived_bucket(
             &mut self.table,
             arena_bytes,
             shape,
@@ -624,87 +893,187 @@ impl CountWalkChunkScratch {
                 min_orig,
                 max_code: self.carried.max_code,
                 max_orig,
+                rep_code: self.carried.rep_code,
             },
+            existing_head.unwrap_or(u32::MAX),
         )
     }
 }
 
-/// Evaluates simple single-column emptiness/nullability predicates directly on
-/// `entry` bytes without building Arrow arrays, returning `None` if `pred`
-/// uses an unsupported operator.
-fn eval_inline_str_pred_value(
-    pred: &Arc<dyn PhysicalExpr>,
-    col_name: &str,
-    entry: Option<&[u8]>,
-) -> Option<bool> {
+/// Compiled fast-path classification for single-column emptiness/nullability predicates.
+#[derive(Clone, Copy)]
+enum InlineStrPredFast {
+    Null,
+    NotNull,
+    Empty,
+    NonEmpty,
+}
+
+impl InlineStrPredFast {
+    /// Evaluates the compiled predicate directly on `entry` bytes.
+    #[inline]
+    fn eval(self, entry: Option<&[u8]>) -> bool {
+        match self {
+            Self::Null => entry.is_none(),
+            Self::NotNull => entry.is_some(),
+            Self::Empty => entry.is_some_and(<[u8]>::is_empty),
+            Self::NonEmpty => entry.is_some_and(|b| !b.is_empty()),
+        }
+    }
+}
+
+/// Returns `true` when `expr` references `Column(col_name)`.
+fn is_named_col_expr(expr: &Arc<dyn PhysicalExpr>, col_name: &str) -> bool {
+    (expr.as_ref() as &dyn std::any::Any)
+        .downcast_ref::<datafusion::physical_expr::expressions::Column>()
+        .is_some_and(|c| c.name() == col_name)
+}
+
+/// Returns `true` when `expr` is a non-null empty string/binary literal.
+fn is_empty_str_lit(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    let Some(lit) = (expr.as_ref() as &dyn std::any::Any)
+        .downcast_ref::<datafusion::physical_expr::expressions::Literal>()
+    else {
+        return false;
+    };
+    match lit.value() {
+        datafusion::scalar::ScalarValue::Utf8(Some(s))
+        | datafusion::scalar::ScalarValue::LargeUtf8(Some(s))
+        | datafusion::scalar::ScalarValue::Utf8View(Some(s)) => s.is_empty(),
+        datafusion::scalar::ScalarValue::Binary(Some(b))
+        | datafusion::scalar::ScalarValue::LargeBinary(Some(b))
+        | datafusion::scalar::ScalarValue::BinaryView(Some(b)) => b.is_empty(),
+        _ => false,
+    }
+}
+
+/// Classifies simple single-column predicates once before hot code loops to
+/// avoid repeated `Any::downcast_ref` tree walks per dictionary code.
+fn classify_inline_str_pred(pred: &Arc<dyn PhysicalExpr>, col_name: &str) -> Option<InlineStrPredFast> {
     use std::any::Any;
 
     use datafusion::logical_expr::Operator;
-    use datafusion::physical_expr::expressions::{
-        BinaryExpr, Column, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
-    };
-
-    let is_named_col = |expr: &Arc<dyn PhysicalExpr>| -> bool {
-        (expr.as_ref() as &dyn Any)
-            .downcast_ref::<Column>()
-            .is_some_and(|c| c.name() == col_name)
-    };
-    let is_empty_lit = |expr: &Arc<dyn PhysicalExpr>| -> bool {
-        let Some(lit) = (expr.as_ref() as &dyn Any).downcast_ref::<Literal>() else {
-            return false;
-        };
-        match lit.value() {
-            datafusion::scalar::ScalarValue::Utf8(Some(s))
-            | datafusion::scalar::ScalarValue::LargeUtf8(Some(s))
-            | datafusion::scalar::ScalarValue::Utf8View(Some(s)) => s.is_empty(),
-            datafusion::scalar::ScalarValue::Binary(Some(b))
-            | datafusion::scalar::ScalarValue::LargeBinary(Some(b))
-            | datafusion::scalar::ScalarValue::BinaryView(Some(b)) => b.is_empty(),
-            _ => false,
-        }
-    };
+    use datafusion::physical_expr::expressions::{BinaryExpr, IsNotNullExpr, IsNullExpr};
 
     if let Some(is_null) = (pred.as_ref() as &dyn Any).downcast_ref::<IsNullExpr>()
-        && is_named_col(is_null.arg())
+        && is_named_col_expr(is_null.arg(), col_name)
     {
-        return Some(entry.is_none());
+        return Some(InlineStrPredFast::Null);
     }
     if let Some(is_not_null) = (pred.as_ref() as &dyn Any).downcast_ref::<IsNotNullExpr>()
-        && is_named_col(is_not_null.arg())
+        && is_named_col_expr(is_not_null.arg(), col_name)
     {
-        return Some(entry.is_some());
+        return Some(InlineStrPredFast::NotNull);
+    }
+    if let Some(bin) = (pred.as_ref() as &dyn Any).downcast_ref::<BinaryExpr>() {
+        let matches_empty = (is_named_col_expr(bin.left(), col_name) && is_empty_str_lit(bin.right()))
+            || (is_named_col_expr(bin.right(), col_name) && is_empty_str_lit(bin.left()));
+        if matches_empty {
+            return match bin.op() {
+                Operator::Eq => Some(InlineStrPredFast::Empty),
+                Operator::NotEq => Some(InlineStrPredFast::NonEmpty),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// Three-valued SQL boolean returned by [`eval_inline_str_pred_sql_value`].
+#[derive(Clone, Copy)]
+enum InlineSqlBool {
+    True,
+    False,
+    Unknown,
+}
+
+impl InlineSqlBool {
+    const fn from_bool(v: bool) -> Self {
+        if v { Self::True } else { Self::False }
+    }
+}
+
+/// Evaluates simple single-column emptiness/nullability predicates under SQL
+/// three-valued logic, returning `None` if `pred` uses an unsupported operator.
+fn eval_inline_str_pred_sql_value(
+    pred: &Arc<dyn PhysicalExpr>,
+    col_name: &str,
+    entry: Option<&[u8]>,
+) -> Option<InlineSqlBool> {
+    use std::any::Any;
+
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{BinaryExpr, IsNotNullExpr, IsNullExpr, NotExpr};
+
+    if let Some(is_null) = (pred.as_ref() as &dyn Any).downcast_ref::<IsNullExpr>()
+        && is_named_col_expr(is_null.arg(), col_name)
+    {
+        return Some(InlineSqlBool::from_bool(entry.is_none()));
+    }
+    if let Some(is_not_null) = (pred.as_ref() as &dyn Any).downcast_ref::<IsNotNullExpr>()
+        && is_named_col_expr(is_not_null.arg(), col_name)
+    {
+        return Some(InlineSqlBool::from_bool(entry.is_some()));
     }
     if let Some(not) = (pred.as_ref() as &dyn Any).downcast_ref::<NotExpr>() {
-        return eval_inline_str_pred_value(not.arg(), col_name, entry).map(|v| !v);
+        return eval_inline_str_pred_sql_value(not.arg(), col_name, entry).map(|v| match v {
+            InlineSqlBool::True => InlineSqlBool::False,
+            InlineSqlBool::False => InlineSqlBool::True,
+            InlineSqlBool::Unknown => InlineSqlBool::Unknown,
+        });
     }
     if let Some(bin) = (pred.as_ref() as &dyn Any).downcast_ref::<BinaryExpr>() {
         match bin.op() {
             Operator::And => {
-                let l = eval_inline_str_pred_value(bin.left(), col_name, entry)?;
-                let r = eval_inline_str_pred_value(bin.right(), col_name, entry)?;
-                return Some(l && r);
+                let l = eval_inline_str_pred_sql_value(bin.left(), col_name, entry)?;
+                let r = eval_inline_str_pred_sql_value(bin.right(), col_name, entry)?;
+                return Some(match (l, r) {
+                    (InlineSqlBool::False, _) | (_, InlineSqlBool::False) => InlineSqlBool::False,
+                    (InlineSqlBool::True, InlineSqlBool::True) => InlineSqlBool::True,
+                    _ => InlineSqlBool::Unknown,
+                });
             }
             Operator::Or => {
-                let l = eval_inline_str_pred_value(bin.left(), col_name, entry)?;
-                let r = eval_inline_str_pred_value(bin.right(), col_name, entry)?;
-                return Some(l || r);
+                let l = eval_inline_str_pred_sql_value(bin.left(), col_name, entry)?;
+                let r = eval_inline_str_pred_sql_value(bin.right(), col_name, entry)?;
+                return Some(match (l, r) {
+                    (InlineSqlBool::True, _) | (_, InlineSqlBool::True) => InlineSqlBool::True,
+                    (InlineSqlBool::False, InlineSqlBool::False) => InlineSqlBool::False,
+                    _ => InlineSqlBool::Unknown,
+                });
             }
             Operator::Eq
-                if (is_named_col(bin.left()) && is_empty_lit(bin.right()))
-                    || (is_named_col(bin.right()) && is_empty_lit(bin.left())) =>
+                if (is_named_col_expr(bin.left(), col_name) && is_empty_str_lit(bin.right()))
+                    || (is_named_col_expr(bin.right(), col_name) && is_empty_str_lit(bin.left())) =>
             {
-                return Some(entry.is_some_and(<[u8]>::is_empty));
+                return Some(entry.map_or(InlineSqlBool::Unknown, |b| {
+                    InlineSqlBool::from_bool(b.is_empty())
+                }));
             }
             Operator::NotEq
-                if (is_named_col(bin.left()) && is_empty_lit(bin.right()))
-                    || (is_named_col(bin.right()) && is_empty_lit(bin.left())) =>
+                if (is_named_col_expr(bin.left(), col_name) && is_empty_str_lit(bin.right()))
+                    || (is_named_col_expr(bin.right(), col_name) && is_empty_str_lit(bin.left())) =>
             {
-                return Some(entry.is_some_and(|b| !b.is_empty()));
+                return Some(entry.map_or(InlineSqlBool::Unknown, |b| {
+                    InlineSqlBool::from_bool(!b.is_empty())
+                }));
             }
             _ => {}
         }
     }
     None
+}
+
+/// Evaluates simple single-column emptiness/nullability predicates directly on
+/// `entry` bytes without building Arrow arrays, collapsing SQL `NULL` to
+/// `false` per `WHERE` semantics and returning `None` if unsupported.
+fn eval_inline_str_pred_value(
+    pred: &Arc<dyn PhysicalExpr>,
+    col_name: &str,
+    entry: Option<&[u8]>,
+) -> Option<bool> {
+    eval_inline_str_pred_sql_value(pred, col_name, entry)
+        .map(|sql| matches!(sql, InlineSqlBool::True))
 }
 
 /// Folds one surviving `(code, count, code_len)` with borrowed `orig` and
@@ -771,6 +1140,7 @@ fn fold_derived_bucket_with_fp(
             min_orig: orig,
             max_code: code,
             max_orig: orig,
+            rep_code: code,
         },
     )
 }
@@ -788,33 +1158,35 @@ fn fold_derived_aggregate_with_fp(
         let mut cur = head_idx;
         loop {
             let b = table.buckets[cur as usize];
-            let lo = b.key_off as usize;
-            let hi = lo + b.key_len as usize;
-            if &table.bucket_bytes[lo..hi] == agg.derived_bytes {
-                let slot = &mut table.buckets[cur as usize];
-                slot.count = slot.count.saturating_add(agg.count);
-                slot.sum_len = slot.sum_len.saturating_add(agg.sum_len);
-                slot.min_len = slot.min_len.min(agg.min_len);
-                slot.max_len = slot.max_len.max(agg.max_len);
-                if lay.has_min_same_col {
-                    table.update_bucket_min(
-                        cur as usize,
-                        (is_sorted, has_derived),
-                        agg.min_code,
-                        agg.min_orig,
-                        arena_bytes,
-                    )?;
+            if b.bytes_resolved {
+                let lo = b.key_off as usize;
+                let hi = lo + b.key_len as usize;
+                if &table.bucket_bytes[lo..hi] == agg.derived_bytes {
+                    let slot = &mut table.buckets[cur as usize];
+                    slot.count = slot.count.saturating_add(agg.count);
+                    slot.sum_len = slot.sum_len.saturating_add(agg.sum_len);
+                    slot.min_len = slot.min_len.min(agg.min_len);
+                    slot.max_len = slot.max_len.max(agg.max_len);
+                    if lay.has_min_same_col {
+                        table.update_bucket_min(
+                            cur as usize,
+                            (is_sorted, has_derived),
+                            agg.min_code,
+                            agg.min_orig,
+                            arena_bytes,
+                        )?;
+                    }
+                    if lay.max_code_slot.is_some() {
+                        table.update_bucket_max(
+                            cur as usize,
+                            (is_sorted, has_derived),
+                            agg.max_code,
+                            agg.max_orig,
+                            arena_bytes,
+                        )?;
+                    }
+                    return Ok(());
                 }
-                if lay.max_code_slot.is_some() {
-                    table.update_bucket_max(
-                        cur as usize,
-                        (is_sorted, has_derived),
-                        agg.max_code,
-                        agg.max_orig,
-                        arena_bytes,
-                    )?;
-                }
-                return Ok(());
             }
             if b.next_in_chain == u32::MAX {
                 break;
@@ -829,6 +1201,185 @@ fn fold_derived_aggregate_with_fp(
         agg,
         existing_head.unwrap_or(u32::MAX),
     )
+}
+
+/// Inserts an unresolved lazy [`DerivedBucketSlot`] into `table` when `fp` has
+/// not been seen in `table` yet, avoiding `bucket_bytes` copies for singletons.
+fn insert_lazy_derived_bucket(
+    table: &mut CountWalkBucketTable,
+    arena_bytes: usize,
+    fp: [u64; 2],
+    rep_code: u32,
+    (count, sum_len, min_len, max_len): (u64, u64, u64, u64),
+) -> DataFusionResult<()> {
+    table.reserve_new_bucket_slot(arena_bytes)?;
+    let new_idx = u32::try_from(table.buckets.len()).map_err(|_| {
+        DataFusionError::Execution("CountWalk bucket index exceeds u32".to_owned())
+    })?;
+    table.buckets.push(DerivedBucketSlot {
+        fp,
+        key_off: 0,
+        key_len: 0,
+        count,
+        sum_len,
+        min_len,
+        max_len,
+        min_code: rep_code,
+        max_code: rep_code,
+        min_off: 0,
+        min_len_bytes: 0,
+        min_cap: 0,
+        max_off: 0,
+        max_len_bytes: 0,
+        max_cap: 0,
+        rep_code,
+        bytes_resolved: false,
+        next_in_chain: u32::MAX,
+    });
+    table.fp_map.insert(Fp128Key(fp), new_idx);
+    Ok(())
+}
+
+/// Merges an unresolved lazy [`CarriedDerivedAggregate`] into an existing bucket
+/// sharing the exact same `rep_code` without revisiting original bytes.
+fn try_merge_lazy_carried_same_rep(
+    table: &mut CountWalkBucketTable,
+    head_idx: u32,
+    carried: &CarriedDerivedAggregate,
+) -> bool {
+    let mut cur = head_idx;
+    loop {
+        let b = table.buckets[cur as usize];
+        if b.rep_code == carried.rep_code {
+            let slot = &mut table.buckets[cur as usize];
+            slot.count = slot.count.saturating_add(carried.count);
+            slot.sum_len = slot.sum_len.saturating_add(carried.sum_len);
+            slot.min_len = slot.min_len.min(carried.min_len);
+            slot.max_len = slot.max_len.max(carried.max_len);
+            return true;
+        }
+        if b.next_in_chain == u32::MAX {
+            return false;
+        }
+        cur = b.next_in_chain;
+    }
+}
+
+/// Materializes `derived_bytes` and unsorted extrema for lazy bucket `idx` from
+/// its `rep_code` when a second code with matching `fp` arrives.
+fn materialize_bucket_from_rep(
+    table: &mut CountWalkBucketTable,
+    arena_bytes: usize,
+    idx: usize,
+    (lay, is_sorted, has_derived): (&EngineCountWalkLayout, bool, bool),
+    ctx: &mut BorrowedDerivedCtx<'_>,
+) -> DataFusionResult<()> {
+    if table.buckets[idx].bytes_resolved {
+        return Ok(());
+    }
+    let rep_code = table.buckets[idx].rep_code;
+    with_dict_code_opt_bytes(ctx.dict_slice, rep_code, ctx.fc_scratch, |opt| {
+        let Some(orig) = opt else {
+            return Err(DataFusionError::Internal(
+                "lazy bucket rep_code resolved to NULL".to_owned(),
+            ));
+        };
+        let derived = extract_borrowed_derived(orig, ctx.pattern, ctx.check_tail_newline);
+        let (key_off, key_len) = table.push_bucket_bytes(derived, arena_bytes)?;
+        let (min_off, min_len_bytes) = if !is_sorted && has_derived && lay.has_min_same_col {
+            table.push_bucket_bytes(orig, arena_bytes)?
+        } else {
+            (0, 0)
+        };
+        let (max_off, max_len_bytes) = if !is_sorted && has_derived && lay.max_code_slot.is_some() {
+            table.push_bucket_bytes(orig, arena_bytes)?
+        } else {
+            (0, 0)
+        };
+        let slot = &mut table.buckets[idx];
+        slot.key_off = key_off;
+        slot.key_len = key_len;
+        slot.min_off = min_off;
+        slot.min_len_bytes = min_len_bytes;
+        slot.min_cap = min_len_bytes;
+        slot.max_off = max_off;
+        slot.max_len_bytes = max_len_bytes;
+        slot.max_cap = max_len_bytes;
+        slot.bytes_resolved = true;
+        Ok(())
+    })
+}
+
+/// Walks a fingerprint collision chain in `table`, lazily materializing any
+/// unresolved bucket along the chain and merging `carried` on exact `derived_bytes` match.
+fn merge_resolved_carried_into_chain(
+    table: &mut CountWalkBucketTable,
+    arena_bytes: usize,
+    head_idx: u32,
+    (lay, is_sorted, has_derived): (&EngineCountWalkLayout, bool, bool),
+    carried: &CarriedDerivedAggregate,
+    mut ctx: Option<&mut BorrowedDerivedCtx<'_>>,
+) -> DataFusionResult<bool> {
+    let mut cur = head_idx;
+    loop {
+        if !table.buckets[cur as usize].bytes_resolved {
+            let c = ctx.as_deref_mut().ok_or_else(|| {
+                DataFusionError::Internal(
+                    "missing context for lazy bucket materialization".to_owned(),
+                )
+            })?;
+            materialize_bucket_from_rep(
+                table,
+                arena_bytes,
+                cur as usize,
+                (lay, is_sorted, has_derived),
+                c,
+            )?;
+        }
+        let b = table.buckets[cur as usize];
+        let lo = b.key_off as usize;
+        let hi = lo + b.key_len as usize;
+        if &table.bucket_bytes[lo..hi] == carried.derived_bytes.as_slice() {
+            let slot = &mut table.buckets[cur as usize];
+            slot.count = slot.count.saturating_add(carried.count);
+            slot.sum_len = slot.sum_len.saturating_add(carried.sum_len);
+            slot.min_len = slot.min_len.min(carried.min_len);
+            slot.max_len = slot.max_len.max(carried.max_len);
+            if lay.has_min_same_col {
+                let min_orig = if has_derived {
+                    carried.min_orig.as_slice()
+                } else {
+                    carried.derived_bytes.as_slice()
+                };
+                table.update_bucket_min(
+                    cur as usize,
+                    (is_sorted, has_derived),
+                    carried.min_code,
+                    min_orig,
+                    arena_bytes,
+                )?;
+            }
+            if lay.max_code_slot.is_some() {
+                let max_orig = if has_derived {
+                    carried.max_orig.as_slice()
+                } else {
+                    carried.derived_bytes.as_slice()
+                };
+                table.update_bucket_max(
+                    cur as usize,
+                    (is_sorted, has_derived),
+                    carried.max_code,
+                    max_orig,
+                    arena_bytes,
+                )?;
+            }
+            return Ok(true);
+        }
+        if b.next_in_chain == u32::MAX {
+            return Ok(false);
+        }
+        cur = b.next_in_chain;
+    }
 }
 
 /// Inserts a new [`DerivedBucketSlot`] into `table`.
@@ -872,6 +1423,8 @@ fn insert_new_derived_bucket(
         max_off,
         max_len_bytes,
         max_cap: max_len_bytes,
+        rep_code: agg.rep_code,
+        bytes_resolved: true,
         next_in_chain,
     });
     table.fp_map.insert(Fp128Key(agg.fp), new_idx);
@@ -948,13 +1501,9 @@ fn write_derived_bucket_record(
     t1.push(slice, store)
 }
 
-/// Flushes all folded bucket slots from `scratch` into `T1` and clears
-/// `scratch` while retaining backing allocations.
-///
-/// # Errors
-///
-/// Propagates cancellation or `T1` spill errors.
-fn flush_derived_buckets(
+/// Flushes all folded bucket slots from `scratch.table` into `T1` while
+/// leaving any active carried derived run intact.
+fn flush_derived_buckets_keep_carried(
     lay: &EngineCountWalkLayout,
     part_id: u32,
     scratch: &mut CountWalkChunkScratch,
@@ -979,6 +1528,27 @@ fn flush_derived_buckets(
             (t1, store),
         )?;
     }
+    scratch.table.clear_buckets_only();
+    Ok(())
+}
+
+/// Flushes all folded bucket slots from `scratch` into `T1` and clears
+/// `scratch` while retaining backing allocations.
+///
+/// # Errors
+///
+/// Propagates cancellation or `T1` spill errors.
+fn flush_derived_buckets(
+    lay: &EngineCountWalkLayout,
+    part_id: u32,
+    scratch: &mut CountWalkChunkScratch,
+    (t1, store): (
+        &mut crate::oracle::engine::t1::T1<'_>,
+        &mut impl crate::oracle::engine::t1::BlockSink,
+    ),
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<()> {
+    flush_derived_buckets_keep_carried(lay, part_id, scratch, (t1, store), cancel)?;
     scratch.clear_for_next_chunk();
     Ok(())
 }
@@ -1019,37 +1589,168 @@ impl LocalFrontLightFpFold {
     }
 }
 
-/// Maximum dictionary entry count eligible for per-code derived fingerprint
-/// caching (`524,288 * 32B = 16 MiB` upper bound, subject to pool admission).
-const MAX_CACHED_DERIVED_DICT_CODES: usize = 524_288;
+/// Hard 16 MiB memory ceiling governing [`DerivedDictCodeCache`].
+const MAX_DERIVED_DICT_CACHE_BYTES: usize = 16 << 20;
 
-/// Cached per-dictionary-code derived slice offsets, length, and 128-bit
-/// fingerprint stored across `flush_borrowed_live_code_chunk` flushes.
+/// Maximum page-directory footprint (`2 MiB`, up to `131K` pages / `67M` codes).
+const MAX_SPARSE_DIR_BYTES: usize = 2 << 20;
+
+/// Page shift (`512` entries per 16 KiB page) for [`PagedSparseDictTable`].
+const SPARSE_PAGE_SHIFT: usize = 9;
+const SPARSE_PAGE_LEN: usize = 1 << SPARSE_PAGE_SHIFT;
+const SPARSE_PAGE_MASK: usize = SPARSE_PAGE_LEN - 1;
+const SPARSE_PAGE_BYTES: usize = SPARSE_PAGE_LEN * size_of::<DerivedCodeCacheEntry>();
+
+/// Cached per-touched-code derived metadata (`32` bytes) stored sparsely across
+/// chunks and batches without revisiting original dictionary bytes on hits.
 #[derive(Clone, Copy)]
 struct DerivedCodeCacheEntry {
     fp: [u64; 2],
-    code_len: u64,
-    derived_start: u32,
-    derived_end: u32,
-    state: u8,
+    orig_len_u32: u32,
+    rep_code: u32,
+    predicate_pass: u8,
 }
 
 impl DerivedCodeCacheEntry {
-    const UNSET: Self = Self {
+    const EMPTY: Self = Self {
         fp: [0, 0],
-        code_len: 0,
-        derived_start: 0,
-        derived_end: 0,
-        state: 0,
+        orig_len_u32: 0,
+        rep_code: 0,
+        predicate_pass: 0,
     };
     const STATE_NULL: u8 = 1;
     const STATE_FILTERED: u8 = 2;
     const STATE_VALID: u8 = 3;
 }
 
-/// Estimates live hashbrown table + payload byte capacity for `HashMap<K, V, S>`.
-pub(super) fn hash_map_cap_bytes<K, V, S>(map: &HashMap<K, V, S>) -> usize {
-    let cap = map.capacity();
+/// Sparse page-table per dictionary allocating `16 KiB` pages lazily only for
+/// touched `512`-code ranges, avoiding per-code hashing and rehashing.
+struct PagedSparseDictTable {
+    pages: Vec<Option<Box<[DerivedCodeCacheEntry]>>>,
+    allocated_pages: usize,
+    frozen: bool,
+}
+
+impl PagedSparseDictTable {
+    /// Looks up `code` in `O(1)` via two direct page-table loads.
+    #[inline]
+    fn get(&self, code: u32) -> Option<DerivedCodeCacheEntry> {
+        let idx = code as usize;
+        let page = self.pages.get(idx >> SPARSE_PAGE_SHIFT)?.as_deref()?;
+        let slot = page[idx & SPARSE_PAGE_MASK];
+        (slot.predicate_pass != 0).then_some(slot)
+    }
+
+    /// Fast-path write into an already-allocated page; returns `false` only when
+    /// a new `16 KiB` page needs cold allocation.
+    #[inline]
+    fn try_insert_hot(&mut self, entry: DerivedCodeCacheEntry) -> bool {
+        let idx = entry.rep_code as usize;
+        let Some(slot_ref) = self.pages.get_mut(idx >> SPARSE_PAGE_SHIFT) else {
+            return true;
+        };
+        if let Some(page) = slot_ref.as_deref_mut() {
+            page[idx & SPARSE_PAGE_MASK] = entry;
+            return true;
+        }
+        self.frozen
+    }
+
+    /// Cold page allocation and insertion governed by `budget`.
+    #[cold]
+    #[inline(never)]
+    fn insert_alloc_page(
+        &mut self,
+        entry: DerivedCodeCacheEntry,
+        budget: &mut DerivedCacheBudget,
+        inactive: &mut HashMap<DictCacheKey, Self>,
+    ) {
+        if self.frozen {
+            return;
+        }
+        let page_idx = (entry.rep_code as usize) >> SPARSE_PAGE_SHIFT;
+        if page_idx >= self.pages.len() {
+            return;
+        }
+        if budget.current_bytes().saturating_add(SPARSE_PAGE_BYTES) > MAX_DERIVED_DICT_CACHE_BYTES
+            && !inactive.is_empty()
+        {
+            evict_inactive_dicts(inactive, budget);
+        }
+        let next_total = budget.current_bytes().saturating_add(SPARSE_PAGE_BYTES);
+        if next_total > MAX_DERIVED_DICT_CACHE_BYTES || budget.res.try_grow_to(next_total).is_err()
+        {
+            budget.sync();
+            self.frozen = true;
+            return;
+        }
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(SPARSE_PAGE_LEN).is_err() {
+            budget.sync();
+            self.frozen = true;
+            return;
+        }
+        buf.resize(SPARSE_PAGE_LEN, DerivedCodeCacheEntry::EMPTY);
+        buf[entry.rep_code as usize & SPARSE_PAGE_MASK] = entry;
+        self.pages[page_idx] = Some(buf.into_boxed_slice());
+        self.allocated_pages = self.allocated_pages.saturating_add(1);
+        budget.slots_bytes = budget.slots_bytes.saturating_add(SPARSE_PAGE_BYTES);
+        budget.sync();
+    }
+
+    fn byte_sizes(&self) -> (usize, usize) {
+        let dir = self
+            .pages
+            .capacity()
+            .saturating_mul(size_of::<Option<Box<[DerivedCodeCacheEntry]>>>());
+        (dir, self.allocated_pages.saturating_mul(SPARSE_PAGE_BYTES))
+    }
+}
+
+/// Shared memory-pool accounting for [`DerivedDictCodeCache`] under the 16 MiB cap.
+struct DerivedCacheBudget {
+    dir_bytes: usize,
+    slots_bytes: usize,
+    map_bytes: usize,
+    res: FusedReservation,
+}
+
+impl DerivedCacheBudget {
+    fn current_bytes(&self) -> usize {
+        self.dir_bytes
+            .saturating_add(self.slots_bytes)
+            .saturating_add(self.map_bytes)
+    }
+
+    fn sync(&mut self) {
+        let _ = self.res.sync_exact(self.current_bytes());
+    }
+}
+
+/// Dictionary cache key including `VarBinView` validity and backing-buffer identity.
+type DictCacheKey = (u8, usize, usize, usize);
+
+/// Drops inactive cached dictionaries to reclaim budget for the active dictionary.
+fn evict_inactive_dicts(
+    inactive: &mut HashMap<DictCacheKey, PagedSparseDictTable>,
+    budget: &mut DerivedCacheBudget,
+) {
+    let (mut freed_dir, mut freed_slots) = (0_usize, 0_usize);
+    for t in inactive.values() {
+        let (d, s) = t.byte_sizes();
+        freed_dir = freed_dir.saturating_add(d);
+        freed_slots = freed_slots.saturating_add(s);
+    }
+    inactive.clear();
+    inactive.shrink_to_fit();
+    budget.dir_bytes = budget.dir_bytes.saturating_sub(freed_dir);
+    budget.slots_bytes = budget.slots_bytes.saturating_sub(freed_slots);
+    budget.map_bytes = hash_map_cap_bytes(inactive);
+    budget.sync();
+}
+
+/// Estimates hashbrown table + payload byte capacity for a `(K, V)` table of capacity `cap`.
+fn hash_map_bytes_for<K, V>(cap: usize) -> usize {
     if cap == 0 {
         return 0;
     }
@@ -1057,127 +1758,335 @@ pub(super) fn hash_map_cap_bytes<K, V, S>(map: &HashMap<K, V, S>) -> usize {
     buckets.saturating_mul(size_of::<(K, V)>().saturating_add(1))
 }
 
-/// Reservation-backed per-dictionary derived metadata cache reusing `[u64; 2]`
-/// fingerprints and extracted prefix slices across flushes for the dictionary's
-/// lifetime while retaining byte-level collision verification.
+/// Estimates live hashbrown table + payload byte capacity for `HashMap<K, V, S>`.
+pub(super) fn hash_map_cap_bytes<K, V, S>(map: &HashMap<K, V, S>) -> usize {
+    hash_map_bytes_for::<K, V>(map.capacity())
+}
+
+/// Active dictionary cache handle hoisted once per chunk to eliminate
+/// per-code `HashMap` lookups on the dictionary identity key.
+struct ActiveDictCacheHandle<'a> {
+    table: &'a mut PagedSparseDictTable,
+    budget: &'a mut DerivedCacheBudget,
+    inactive: &'a mut HashMap<DictCacheKey, PagedSparseDictTable>,
+}
+
+/// Reservation-backed sparse per-dictionary derived metadata cache governed under
+/// a hard 16 MiB ceiling, retaining bounded streaming fallback when exhausted.
 struct DerivedDictCodeCache {
-    dicts: HashMap<(u8, usize, usize), Vec<DerivedCodeCacheEntry>>,
-    vec_bytes: usize,
-    map_bytes: usize,
-    res: FusedReservation,
+    active: Option<(DictCacheKey, PagedSparseDictTable)>,
+    dicts: HashMap<DictCacheKey, PagedSparseDictTable>,
+    budget: DerivedCacheBudget,
 }
 
 impl DerivedDictCodeCache {
     fn new(pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>) -> Self {
         Self {
+            active: None,
             dicts: HashMap::new(),
-            vec_bytes: 0,
-            map_bytes: 0,
-            res: FusedReservation::new("cw_derived_dict_cache", pool),
+            budget: DerivedCacheBudget {
+                dir_bytes: 0,
+                slots_bytes: 0,
+                map_bytes: 0,
+                res: FusedReservation::new("cw_derived_dict_cache", pool),
+            },
         }
     }
 
-    fn current_bytes(&self) -> usize {
-        self.vec_bytes.saturating_add(self.map_bytes)
+    fn stash_active(&mut self) {
+        let Some((old_key, old_table)) = self.active.take() else {
+            return;
+        };
+        if self.dicts.len() >= self.dicts.capacity() {
+            let est_map_bytes = hash_map_bytes_for::<DictCacheKey, PagedSparseDictTable>(
+                self.dicts.capacity().saturating_add(1),
+            );
+            let est_total = self
+                .budget
+                .dir_bytes
+                .saturating_add(self.budget.slots_bytes)
+                .saturating_add(est_map_bytes);
+            if est_total > MAX_DERIVED_DICT_CACHE_BYTES
+                || self.budget.res.try_grow_to(est_total).is_err()
+                || self.dicts.try_reserve(1).is_err()
+            {
+                let (d, s) = old_table.byte_sizes();
+                self.budget.dir_bytes = self.budget.dir_bytes.saturating_sub(d);
+                self.budget.slots_bytes = self.budget.slots_bytes.saturating_sub(s);
+                self.budget.sync();
+                return;
+            }
+            self.budget.map_bytes = hash_map_cap_bytes(&self.dicts);
+            self.budget.sync();
+        }
+        self.dicts.insert(old_key, old_table);
     }
 
-    fn ensure_dict(
+    /// Activates `id_key` once per chunk with zero `HashMap` hashing on the
+    /// steady-state active dictionary.
+    fn activate_dict(
         &mut self,
-        id_key: (u8, usize, usize),
+        id_key: DictCacheKey,
         dict_len: usize,
-    ) -> Option<&mut Vec<DerivedCodeCacheEntry>> {
-        if dict_len == 0 || dict_len > MAX_CACHED_DERIVED_DICT_CODES {
+    ) -> Option<ActiveDictCacheHandle<'_>> {
+        if dict_len == 0 {
             return None;
         }
-        if !self.dicts.contains_key(&id_key) {
-            let need_vec = dict_len.checked_mul(size_of::<DerivedCodeCacheEntry>())?;
-            let est_total = self.current_bytes().checked_add(need_vec)?.saturating_add(
-                size_of::<((u8, usize, usize), Vec<DerivedCodeCacheEntry>)>() * 2,
-            );
-            if est_total > (16 << 20) || self.res.try_grow_to(est_total).is_err() {
-                let _ = self.res.sync_exact(self.current_bytes());
-                return None;
+        let is_active = self.active.as_ref().is_some_and(|(k, _)| *k == id_key);
+        if !is_active {
+            self.stash_active();
+            if let Some(existing) = self.dicts.remove(&id_key) {
+                self.active = Some((id_key, existing));
+            } else {
+                let num_pages = dict_len.div_ceil(SPARSE_PAGE_LEN);
+                let dir_bytes = num_pages
+                    .saturating_mul(size_of::<Option<Box<[DerivedCodeCacheEntry]>>>());
+                if dir_bytes > MAX_SPARSE_DIR_BYTES {
+                    return None;
+                }
+                if self.budget.current_bytes().saturating_add(dir_bytes)
+                    > MAX_DERIVED_DICT_CACHE_BYTES
+                    && !self.dicts.is_empty()
+                {
+                    evict_inactive_dicts(&mut self.dicts, &mut self.budget);
+                }
+                let est_total = self.budget.current_bytes().saturating_add(dir_bytes);
+                if est_total > MAX_DERIVED_DICT_CACHE_BYTES
+                    || self.budget.res.try_grow_to(est_total).is_err()
+                {
+                    self.budget.sync();
+                    return None;
+                }
+                let mut pages = Vec::new();
+                if pages.try_reserve_exact(num_pages).is_err() {
+                    self.budget.sync();
+                    return None;
+                }
+                pages.resize_with(num_pages, || None);
+                let actual_dir = pages
+                    .capacity()
+                    .saturating_mul(size_of::<Option<Box<[DerivedCodeCacheEntry]>>>());
+                self.budget.dir_bytes = self.budget.dir_bytes.saturating_add(actual_dir);
+                self.budget.sync();
+                self.active = Some((
+                    id_key,
+                    PagedSparseDictTable {
+                        pages,
+                        allocated_pages: 0,
+                        frozen: false,
+                    },
+                ));
             }
-            if self.dicts.try_reserve(1).is_err() {
-                let _ = self.res.sync_exact(self.current_bytes());
-                return None;
-            }
-            let new_map_bytes = hash_map_cap_bytes(&self.dicts);
-            let mut entries = Vec::new();
-            if entries.try_reserve_exact(dict_len).is_err() {
-                self.map_bytes = new_map_bytes;
-                let _ = self.res.sync_exact(self.current_bytes());
-                return None;
-            }
-            entries.resize(dict_len, DerivedCodeCacheEntry::UNSET);
-            let actual_vec = entries
-                .capacity()
-                .saturating_mul(size_of::<DerivedCodeCacheEntry>());
-            let next_total = self
-                .vec_bytes
-                .saturating_add(actual_vec)
-                .saturating_add(new_map_bytes);
-            if next_total > (16 << 20) || self.res.try_grow_to(next_total).is_err() {
-                self.map_bytes = new_map_bytes;
-                let _ = self.res.sync_exact(self.current_bytes());
-                return None;
-            }
-            self.vec_bytes = self.vec_bytes.saturating_add(actual_vec);
-            self.map_bytes = new_map_bytes;
-            self.dicts.insert(id_key, entries);
         }
-        self.dicts.get_mut(&id_key)
+        let active_table = &mut self.active.as_mut()?.1;
+        Some(ActiveDictCacheHandle {
+            table: active_table,
+            budget: &mut self.budget,
+            inactive: &mut self.dicts,
+        })
+    }
+
+    #[cfg(test)]
+    fn get(&self, id_key: DictCacheKey, code: u32) -> Option<DerivedCodeCacheEntry> {
+        if let Some((k, t)) = &self.active
+            && *k == id_key
+        {
+            return t.get(code);
+        }
+        self.dicts.get(&id_key).and_then(|t| t.get(code))
+    }
+
+    #[cfg(test)]
+    fn insert(&mut self, id_key: DictCacheKey, entry: DerivedCodeCacheEntry) {
+        if let Some((k, t)) = &mut self.active
+            && *k == id_key
+            && !t.try_insert_hot(entry)
+        {
+            t.insert_alloc_page(entry, &mut self.budget, &mut self.dicts);
+        }
     }
 
     fn clear(&mut self) {
+        self.active = None;
         self.dicts.clear();
         self.dicts.shrink_to_fit();
-        self.vec_bytes = 0;
-        self.map_bytes = 0;
-        let _ = self.res.sync_exact(0);
+        self.budget.dir_bytes = 0;
+        self.budget.slots_bytes = 0;
+        self.budget.map_bytes = 0;
+        self.budget.sync();
     }
 }
 
-/// Attempts to fold `(code, count)` using a cached derived entry without
-/// re-evaluating predicate, prefix extraction, or `fp128_bytes`. Returns
-/// `Ok(true)` if handled via cache (`STATE_NULL`, `STATE_FILTERED`, or
-/// `STATE_VALID`), or `Ok(false)` on cache miss.
-fn try_fold_cached_derived_code(
-    cache_slot: Option<&DerivedCodeCacheEntry>,
-    dict_slice: &DictValuesSlice,
-    fc_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+/// Inserts `entry` into active `table`, falling back to cold page allocation only once per 512 codes.
+#[inline]
+fn cache_insert_active(active: &mut Option<ActiveDictCacheHandle<'_>>, entry: DerivedCodeCacheEntry) {
+    let Some(handle) = active.as_mut() else {
+        return;
+    };
+    if !handle.table.try_insert_hot(entry) {
+        handle
+            .table
+            .insert_alloc_page(entry, handle.budget, handle.inactive);
+    }
+}
+
+/// Arguments for [`fold_borrowed_miss_code`].
+struct BorrowedMissArgs<'a> {
+    dict_slice: &'a DictValuesSlice,
+    has_newline: bool,
+    col_name: &'a str,
+    pred: Option<&'a Arc<dyn PhysicalExpr>>,
+    fast_pred: Option<InlineStrPredFast>,
+    shape: (&'a EngineCountWalkLayout, bool, bool),
+    code: u32,
+    count: u64,
+    opt_orig: Option<&'a [u8]>,
+    fc_scratch: &'a mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    prev_prefix_fp: &'a mut Option<[u64; 2]>,
+    source_nulls: &'a mut u64,
+}
+
+/// Populates `active_cache` for a valid cache-miss entry when caching is enabled.
+#[inline]
+fn cache_miss_valid(
+    active_cache: &mut Option<ActiveDictCacheHandle<'_>>,
+    fp: [u64; 2],
+    code: u32,
+    code_len: u64,
+) {
+    if active_cache.is_some()
+        && let Ok(orig_len_u32) = u32::try_from(code_len)
+    {
+        cache_insert_active(
+            active_cache,
+            DerivedCodeCacheEntry {
+                fp,
+                orig_len_u32,
+                rep_code: code,
+                predicate_pass: DerivedCodeCacheEntry::STATE_VALID,
+            },
+        );
+    }
+}
+
+/// Evaluates one cache-miss dictionary code on borrowed bytes, fusing consecutive
+/// prefix-matched rows directly into the active carried run and populating the
+/// sparse cache only when `active_cache` is enabled (`flushes_done > 0`).
+#[inline]
+fn fold_borrowed_miss_code(
     chunk_scratch: &mut CountWalkChunkScratch,
+    active_cache: &mut Option<ActiveDictCacheHandle<'_>>,
+    args: BorrowedMissArgs<'_>,
+) -> DataFusionResult<()> {
+    use crate::oracle::engine::key::fp128_bytes;
+    use crate::oracle::vortex_engine::dict_eval::compact::matches_prev_prefix;
+    use crate::oracle::vortex_engine::dict_eval::extract_prefix_delim_bytes;
+
+    let (lay, _, _) = args.shape;
+    let pred_pass = if let Some(fp) = args.fast_pred {
+        fp.eval(args.opt_orig)
+    } else if let Some(p) = args.pred {
+        eval_inline_str_pred_value(p, args.col_name, args.opt_orig).unwrap_or(false)
+    } else {
+        true
+    };
+    if !pred_pass {
+        *args.prev_prefix_fp = None;
+        cache_insert_active(
+            active_cache,
+            DerivedCodeCacheEntry {
+                rep_code: args.code,
+                predicate_pass: DerivedCodeCacheEntry::STATE_FILTERED,
+                ..DerivedCodeCacheEntry::EMPTY
+            },
+        );
+        return Ok(());
+    }
+    let Some(orig) = args.opt_orig else {
+        *args.prev_prefix_fp = None;
+        *args.source_nulls = args.source_nulls.saturating_add(args.count);
+        cache_insert_active(
+            active_cache,
+            DerivedCodeCacheEntry {
+                rep_code: args.code,
+                predicate_pass: DerivedCodeCacheEntry::STATE_NULL,
+                ..DerivedCodeCacheEntry::EMPTY
+            },
+        );
+        return Ok(());
+    };
+    let code_len = measure_fallback_row_len(orig, lay)?;
+    let (derived, fp) = if let Some(p) = lay.native_prefix_pattern {
+        if let Some(prev_fp) = *args.prev_prefix_fp
+            && chunk_scratch.carried.active
+            && chunk_scratch.carried.bytes_resolved
+            && chunk_scratch.carried.fp == prev_fp
+            && matches_prev_prefix(orig, &chunk_scratch.prefix_buf, args.has_newline)
+        {
+            cache_miss_valid(active_cache, prev_fp, args.code, code_len);
+            return chunk_scratch.fold_into_carried_matched(
+                args.shape,
+                args.code,
+                args.count,
+                code_len,
+                orig,
+            );
+        }
+        let (d, matched) = extract_prefix_delim_bytes(orig, p, args.has_newline);
+        let fp = fp128_bytes(d);
+        if let Some((_, sp)) = matched
+            && sp < 512
+        {
+            chunk_scratch.store_prev_prefix(&orig[..=sp])?;
+            *args.prev_prefix_fp = Some(fp);
+        } else {
+            *args.prev_prefix_fp = None;
+        }
+        (d, fp)
+    } else {
+        *args.prev_prefix_fp = None;
+        (orig, fp128_bytes(orig))
+    };
+    cache_miss_valid(active_cache, fp, args.code, code_len);
+    let mut ctx = BorrowedDerivedCtx {
+        dict_slice: args.dict_slice,
+        fc_scratch: args.fc_scratch,
+        pattern: lay.native_prefix_pattern,
+        check_tail_newline: args.has_newline,
+    };
+    chunk_scratch.fold_or_carry_derived_with_ctx(
+        args.shape,
+        (args.code, args.count, code_len),
+        fp,
+        orig,
+        derived,
+        Some(&mut ctx),
+    )
+}
+
+/// Folds `(code, count)` using a cached sparse derived entry without reading
+/// original dictionary bytes unless exact collision confirmation or unsorted
+/// representative MIN/MAX comparison with a different code requires them.
+fn try_fold_cached_derived_code(
+    slot: DerivedCodeCacheEntry,
+    chunk_scratch: &mut CountWalkChunkScratch,
+    ctx: &mut BorrowedDerivedCtx<'_>,
     shape: (&EngineCountWalkLayout, bool, bool),
     (code, count): (u32, u64),
     source_nulls: &mut u64,
-) -> DataFusionResult<bool> {
-    let Some(slot) = cache_slot else {
-        return Ok(false);
-    };
-    match slot.state {
+) -> DataFusionResult<()> {
+    match slot.predicate_pass {
         DerivedCodeCacheEntry::STATE_NULL => {
             *source_nulls = source_nulls.saturating_add(count);
-            Ok(true)
+            Ok(())
         }
-        DerivedCodeCacheEntry::STATE_FILTERED => Ok(true),
-        DerivedCodeCacheEntry::STATE_VALID => {
-            let (cached_fp, cached_len) = (slot.fp, slot.code_len);
-            let (d_start, d_end) = (slot.derived_start as usize, slot.derived_end as usize);
-            with_dict_code_opt_bytes(dict_slice, code, fc_scratch, |opt| {
-                let Some(orig) = opt else {
-                    return Ok(());
-                };
-                chunk_scratch.fold_or_carry_derived(
-                    shape,
-                    (code, count, cached_len),
-                    cached_fp,
-                    orig,
-                    &orig[d_start..d_end],
-                )
-            })?;
-            Ok(true)
-        }
-        _ => Ok(false),
+        DerivedCodeCacheEntry::STATE_VALID => chunk_scratch.fold_or_carry_cached(
+            shape,
+            (code, count, u64::from(slot.orig_len_u32)),
+            slot.fp,
+            ctx,
+        ),
+        _ => Ok(()),
     }
 }
 
@@ -1190,16 +2099,17 @@ enum LocalCodeDrainKind {
 }
 
 /// Pre-admits and reserves the reusable [`COUNTWALK_SPARSE_FLUSH_CODES`] live-code
-/// buffer through `derived_res` before allocating.
+/// buffer through `derived_res` before allocating, preserving `miss_buf_bytes`.
 fn ensure_live_scratch_reserved(
     live_scratch: &mut Vec<(u32, u64)>,
     counter: &LocalCodeCounter,
+    miss_buf_bytes: usize,
     derived_res: &mut FusedReservation,
 ) -> DataFusionResult<()> {
     if live_scratch.capacity() >= COUNTWALK_SPARSE_FLUSH_CODES {
         return Ok(());
     }
-    let counter_bytes = counter.counter_backing_bytes();
+    let counter_bytes = counter.counter_backing_bytes().saturating_add(miss_buf_bytes);
     let cap_bytes = COUNTWALK_SPARSE_FLUSH_CODES.saturating_mul(size_of::<(u32, u64)>());
     derived_res.try_grow_to(counter_bytes.saturating_add(cap_bytes))?;
     live_scratch.clear();
@@ -1526,22 +2436,62 @@ impl RepCompareScratch {
     }
 }
 
-#[cfg(test)]
-mod fp128_key_tests {
-    use std::hash::BuildHasher as _;
+/// Computes validity + backing-buffer identity for `VarBinView` dictionaries so
+/// views sharing a `views` pointer with distinct validity or backing buffers
+/// never alias in [`DerivedDictCodeCache`].
+fn varbin_view_extra_id(unwrapped: &vortex::array::ArrayRef) -> usize {
+    use vortex::array::arrays::VarBinView;
+    use vortex::array::validity::Validity;
 
-    use super::*;
+    let Some(vbv) = unwrapped.as_opt::<VarBinView>() else {
+        return 0;
+    };
+    let val_tag = match unwrapped.validity() {
+        Ok(Validity::NonNullable) => 1_usize,
+        Ok(Validity::AllValid) => 2_usize,
+        Ok(Validity::AllInvalid) => 3_usize,
+        Ok(Validity::Array(arr)) => arr.addr() ^ arr.len().rotate_left(7),
+        Err(_) => 0_usize,
+    };
+    let bufs = vbv.data_buffers();
+    val_tag.rotate_left(17) ^ (bufs.as_ptr() as usize) ^ bufs.len().rotate_left(9)
+}
 
-    #[test]
-    fn fp128_key_hashes_distinct_fingerprints_distinctly() {
-        let builder = std::hash::BuildHasherDefault::<IdentityFpHasher>::default();
-        let h1 = builder.hash_one(Fp128Key([0x1111_2222_3333_4444, 0xAAAA]));
-        let h2 = builder.hash_one(Fp128Key([0x5555_6666_7777_8888, 0xBBBB]));
-        let h3 = builder.hash_one(Fp128Key([0x9999_AAAA_BBBB_CCCC, 0xCCCC]));
-        assert_eq!(h1, 0x1111_2222_3333_4444);
-        assert_eq!(h2, 0x5555_6666_7777_8888);
-        assert_eq!(h3, 0x9999_AAAA_BBBB_CCCC);
-        assert_ne!(h1, h2);
-        assert_ne!(h2, h3);
+/// Resolves raw dictionary bytes for `code` into `scratch_buf` when needed
+/// (e.g. front-coded dictionaries), pre-admitting growth on `res` when `Some`.
+fn resolve_dict_code_opt_bytes_opt<'a>(
+    dict_slice: &'a DictValuesSlice,
+    code: u32,
+    scratch_buf: &'a mut Vec<u8>,
+    fc_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    res: Option<&mut FusedReservation>,
+) -> DataFusionResult<Option<&'a [u8]>> {
+    if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = dict_slice {
+        let sc = fc_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
+        let has_val =
+            fp_entry.with_resolved_entry_bytes(code, sc, |opt| -> DataFusionResult<bool> {
+                let Some(bytes) = opt else {
+                    return Ok(false);
+                };
+                if bytes.len() > scratch_buf.capacity() {
+                    let next_cap = bytes
+                        .len()
+                        .max(scratch_buf.capacity().saturating_mul(2))
+                        .max(256);
+                    if let Some(r) = res {
+                        r.try_grow(next_cap - scratch_buf.capacity())?;
+                    }
+                    scratch_buf.clear();
+                    scratch_buf.try_reserve_exact(next_cap).map_err(|e| {
+                        DataFusionError::ResourcesExhausted(format!("miss_buf alloc failed: {e}"))
+                    })?;
+                } else {
+                    scratch_buf.clear();
+                }
+                scratch_buf.extend_from_slice(bytes);
+                Ok(true)
+            })??;
+        return Ok(has_val.then_some(scratch_buf.as_slice()));
     }
+    dict_slice.get_opt_bytes(code)
 }

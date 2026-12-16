@@ -267,9 +267,13 @@ const MAX_UNCOSTED_RETENTION_BOUND: usize = 65_536;
 /// columns when column statistics do not provide a byte size.
 pub(crate) const DEFAULT_VARLEN_AVG_WIDTH: usize = 32;
 
-/// Minimum estimated rows required before admitting a 3+ column computed mixed
-/// key (`FixedPlusStr` size <= 128 bits, e.g. Q18) onto two-pass execution.
-const MIN_COMPUTED_MIXED_TWO_PASS_ROWS: usize = 16_384;
+/// Minimum estimated rows required before a cheap rider-free `FixedPlusStr`
+/// computed/3+ col mixed grouping can consider two-pass even with high NDV.
+const MIN_CHEAP_FIXED_PLUS_STR_TWO_PASS_ROWS: usize = 4_096;
+
+/// Minimum singleton row-elimination percentage required before a cheap
+/// rider-free `FixedPlusStr` mixed grouping can take two-pass execution.
+const MIN_CHEAP_FIXED_PLUS_STR_ELIM_PCT: usize = 85;
 
 /// Per-column statistics and schema width inputs for two-pass profitability
 /// costing.
@@ -341,27 +345,49 @@ pub(crate) struct TwoPassCostInput<'a> {
     pub(crate) rider_work_weight: u128,
 }
 
-impl TwoPassCostInput<'_> {
-    /// Returns `true` when this shape has 3+ group columns including at least
-    /// one computed expression, at least one raw 64-bit high-cardinality key
-    /// suitable for Pass 1, and sufficient estimated rows (`>= 16,384` or
-    /// uncosted).
-    fn allows_computed_mixed_shape(&self) -> bool {
-        self.columns.len() >= 3
-            && self.columns.iter().any(|c| c.is_computed)
-            && self
-                .columns
-                .iter()
-                .any(|c| !c.is_computed && is_64bit_high_cardinality_fixed_type(&c.data_type))
-            && self
-                .estimated_rows
-                .is_none_or(|r| r >= MIN_COMPUTED_MIXED_TWO_PASS_ROWS)
-    }
+/// Shape classification and surviving composite record-width metrics for
+/// comparing single-pass vs two-pass grouped Top-K execution.
+struct ShapeProfile {
+    varlen_count: usize,
+    is_cheap_fixed_plus_str: bool,
+    has_computed: bool,
+    composite_words: u128,
+}
 
-    /// Checks global shape and retention eligibility for two-pass grouped
-    /// Top-K, returning the count of variable-length grouping columns when the
-    /// shape can potentially beat single-pass aggregation.
-    fn eligible_varlen_count(&self) -> Option<usize> {
+/// Per-candidate costing inputs passed to [`TwoPassCostInput::score_with_ndv`].
+struct CandidateCostCtx<'a> {
+    col: &'a TwoPassColumnCostInput,
+    profile: &'a ShapeProfile,
+    is_varlen: bool,
+    scalar_pass1_weight: u128,
+    other_cols_weight: u128,
+    total_width_cost: u128,
+}
+
+/// Estimates Pass-1 admission-table + 2-bit prefilter state size in bytes
+/// for `est_admitted_keys` scalar keys.
+fn estimate_admit_state_bytes(
+    col: &TwoPassColumnCostInput,
+    is_varlen: bool,
+    est_admitted_keys: usize,
+) -> usize {
+    let per_admitted_key = if is_varlen {
+        size_of::<HashedStringKey>() + col.avg_byte_width + 8
+    } else {
+        size_of::<u64>() + 8
+    };
+    est_admitted_keys
+        .saturating_mul(per_admitted_key)
+        .saturating_add(estimate_flat_tag_table_bytes(est_admitted_keys))
+        .saturating_add(estimate_prefilter_bytes(est_admitted_keys))
+}
+
+impl TwoPassCostInput<'_> {
+    /// Classifies group-key layout shape, `FixedPlusStr` eligibility, and
+    /// surviving composite record width in 64-bit words, returning `None` when
+    /// single-pass execution is unconditionally preferred or retention cannot
+    /// eliminate rows.
+    fn shape_profile(&self) -> Option<ShapeProfile> {
         if self.columns.len() < 2 {
             return None;
         }
@@ -369,15 +395,25 @@ impl TwoPassCostInput<'_> {
         let mut varlen_count = 0usize;
         let mut fixed_bits = 0usize;
         let mut all_non_varlen_fit_fixed = true;
+        let mut has_computed = false;
+        let mut key_words = 0_u128;
+
         for col in self.columns {
+            has_computed |= col.is_computed;
             if is_varlen_key_type(&col.data_type) {
                 varlen_count += 1;
+                // 128-bit fingerprint + representative/length/arena payload.
+                key_words = key_words
+                    .saturating_add(2)
+                    .saturating_add(u128::from(col.avg_byte_width.div_ceil(16) as u64));
             } else if let Some(bits) = fixed_key_bit_width(&col.data_type) {
                 // Account for 1 null-validity bit per fixed column matching
                 // `FixedKeySchema` packing budget.
                 fixed_bits = fixed_bits.saturating_add(bits + 1);
+                key_words = key_words.saturating_add(if bits > 64 { 2 } else { 1 });
             } else {
                 all_non_varlen_fit_fixed = false;
+                key_words = key_words.saturating_add(2);
             }
         }
 
@@ -387,17 +423,15 @@ impl TwoPassCostInput<'_> {
             return None;
         }
 
-        // Single variable-length key + fixed-width key(s) fitting in `FixedPlusStr`
-        // without riders (<= 128 bits, e.g., Q14, Q16): single-pass
-        // `VortexAggregateExec` handles empty strings and dictionaries in one pass
-        // without a second scan and avoids unbounded Pass-1 64-bit key accumulation
-        // on high-cardinality scans.
-        if varlen_count == 1
+        let is_cheap_fixed_plus_str = varlen_count == 1
             && all_non_varlen_fit_fixed
             && fixed_bits <= 128
-            && self.rider_col_count == 0
-            && !self.allows_computed_mixed_shape()
-        {
+            && self.rider_col_count == 0;
+
+        // 2-column raw `FixedPlusStr` without riders or computed columns (e.g.,
+        // Q14, Q16) runs in the compact `U64` single-pass lane; two scans + an
+        // admission set do not pay off even under high NDV.
+        if is_cheap_fixed_plus_str && self.columns.len() == 2 && !has_computed {
             return None;
         }
 
@@ -415,7 +449,39 @@ impl TwoPassCostInput<'_> {
             return None;
         }
 
-        Some(varlen_count)
+        // Count word + rider accumulator words + optional flags word.
+        let rider_words = (self.rider_col_count as u128)
+            .saturating_mul(2)
+            .saturating_add(u128::from(self.rider_col_count > 0));
+        let composite_words = key_words.saturating_add(1).saturating_add(rider_words);
+
+        Some(ShapeProfile {
+            varlen_count,
+            is_cheap_fixed_plus_str,
+            has_computed,
+            composite_words,
+        })
+    }
+
+    /// Estimates single-pass scan + decode work weight per row when routing
+    /// through `FixedPlusStr` (dictionary-fingerprint single-pass path).
+    fn fixed_plus_str_scan_weight(&self) -> u128 {
+        self.columns
+            .iter()
+            .map(|col| {
+                if is_varlen_key_type(&col.data_type) {
+                    let base = u128::from((col.avg_byte_width / 2) as u64).saturating_add(20);
+                    if col.is_computed {
+                        base.saturating_add(16)
+                    } else {
+                        base
+                    }
+                } else {
+                    column_work_weight(col)
+                }
+            })
+            .sum::<u128>()
+            .saturating_add(self.rider_work_weight)
     }
 
     /// Returns `true` when Pass-1 working state for candidate `col` fits within
@@ -423,11 +489,6 @@ impl TwoPassCostInput<'_> {
     fn fits_memory_budget(&self, col: &TwoPassColumnCostInput, is_varlen: bool) -> bool {
         let Some(budget) = self.memory_budget_bytes else {
             return true;
-        };
-        let per_admitted_key = if is_varlen {
-            size_of::<HashedStringKey>() + col.avg_byte_width + 8
-        } else {
-            size_of::<u64>() + 8
         };
         let est_repeated_keys = match (self.estimated_rows, col.distinct_count) {
             (Some(est_rows), Some(ndv)) => {
@@ -447,53 +508,115 @@ impl TwoPassCostInput<'_> {
             .distinct_count
             .map_or(self.retention_bound, |ndv| ndv.min(self.retention_bound));
         let est_admitted_keys = est_repeated_keys.saturating_add(retained_singletons);
-        let min_state_bytes = est_admitted_keys
-            .saturating_mul(per_admitted_key)
-            .saturating_add(estimate_flat_tag_table_bytes(est_admitted_keys))
-            .saturating_add(estimate_prefilter_bytes(est_admitted_keys));
+        let min_state_bytes = estimate_admit_state_bytes(col, is_varlen, est_admitted_keys);
         min_state_bytes.saturating_mul(2) <= budget
     }
 
     /// Estimates the normalized per-row milli-cost when both `est_rows` and
-    /// `ndv` are known, returning `None` when two-pass does not strictly beat
-    /// single-pass aggregation.
+    /// `ndv` are known, returning `None` when two-pass total cost (Pass-1 scan
+    /// and aggregation, admission-table build and memory footprint, Pass-2 scan
+    /// and membership probes, and surviving composite record width) does not
+    /// strictly beat single-pass execution.
     fn score_with_ndv(
         &self,
+        ctx: &CandidateCostCtx<'_>,
         est_rows: usize,
-        non_null_rows: usize,
+        null_rows: usize,
         ndv: usize,
-        scalar_pass1_weight: u128,
-        other_cols_weight: u128,
-        total_width_cost: u128,
     ) -> Option<u128> {
+        let non_null_rows = est_rows.saturating_sub(null_rows);
         // If every distinct key fits in `retention_bound`, zero rows can be
         // eliminated.
         if ndv <= self.retention_bound {
             return None;
         }
-        // Estimate upper-bound singleton rows: if average multiplicity is high
-        // (`non_null_rows >= 2 * ndv`), nearly all keys repeat at least twice
-        // and are admitted in Pass 1.
         let max_singletons = if non_null_rows <= ndv {
             non_null_rows
         } else {
-            // Under uniform/moderate repeat distribution, keys that appear once
-            // are bounded by `2*ndv - non_null_rows` when
-            // `non_null_rows < 2*ndv`, falling to ~0 at >= 2*ndv.
             ndv.saturating_mul(2).saturating_sub(non_null_rows)
         };
         let est_eliminated = max_singletons.saturating_sub(self.retention_bound);
+        if est_eliminated == 0 {
+            return None;
+        }
+        // Cheap rider-free `FixedPlusStr` shapes require both sufficient row
+        // volume and strong singleton elimination before paying two-pass setup.
+        if ctx.profile.is_cheap_fixed_plus_str
+            && (est_rows < MIN_CHEAP_FIXED_PLUS_STR_TWO_PASS_ROWS
+                || est_eliminated.saturating_mul(100)
+                    < est_rows.saturating_mul(MIN_CHEAP_FIXED_PLUS_STR_ELIM_PCT))
+        {
+            return None;
+        }
+
         let est_surviving = est_rows.saturating_sub(est_eliminated);
+        let est_repeated_keys = ndv.saturating_sub(max_singletons);
+        let est_admitted_keys = est_repeated_keys
+            .saturating_add(self.retention_bound.min(max_singletons))
+            .saturating_add(usize::from(null_rows > 0));
+        let admit_state_bytes =
+            estimate_admit_state_bytes(ctx.col, ctx.is_varlen, est_admitted_keys);
 
         let rows_u = est_rows as u128;
         let surv_u = est_surviving as u128;
+        let admit_u = est_admitted_keys as u128;
         let filter_overhead: u128 = if self.has_filter { 4 } else { 0 };
-        let one_pass_cost = rows_u.saturating_mul(total_width_cost + filter_overhead);
-        // Pass 1 reads scalar + filter; Pass 2 reads scalar + filter +
-        // survivor-only composite columns.
-        let two_pass_cost = rows_u
-            .saturating_mul(scalar_pass1_weight.saturating_mul(2) + filter_overhead * 2)
-            .saturating_add(surv_u.saturating_mul(other_cols_weight));
+
+        let (one_pass_scan_eval, one_pass_agg) = if ctx.profile.is_cheap_fixed_plus_str {
+            let agg_scale = if ctx.profile.has_computed || self.columns.len() >= 3 {
+                4
+            } else {
+                3
+            };
+            (
+                self.fixed_plus_str_scan_weight(),
+                ctx.profile.composite_words.saturating_mul(agg_scale),
+            )
+        } else {
+            (
+                ctx.total_width_cost,
+                ctx.profile.composite_words.saturating_mul(6),
+            )
+        };
+        let one_pass_cost =
+            rows_u.saturating_mul(one_pass_scan_eval + one_pass_agg + filter_overhead);
+
+        let pass1_agg_weight: u128 = if ctx.is_varlen { 28 } else { 12 };
+        let pass1_cost =
+            rows_u.saturating_mul(ctx.scalar_pass1_weight + pass1_agg_weight + filter_overhead);
+
+        let admit_build_per_key: u128 = if ctx.is_varlen {
+            32_u128.saturating_add(ctx.col.avg_byte_width as u128)
+        } else {
+            18
+        };
+        let admit_cost = admit_u
+            .saturating_mul(admit_build_per_key)
+            .saturating_add((admit_state_bytes as u128) / 128);
+
+        let prefilter_probe_weight: u128 = 3;
+        let exact_probe_weight: u128 = if admit_state_bytes > 4 * 1024 * 1024 {
+            14
+        } else {
+            6
+        };
+        let fp_probes = rows_u.saturating_sub(surv_u) / 50;
+        let pass2_scan_probe_cost = rows_u
+            .saturating_mul(ctx.scalar_pass1_weight + filter_overhead + prefilter_probe_weight)
+            .saturating_add(
+                surv_u
+                    .saturating_add(fp_probes)
+                    .saturating_mul(exact_probe_weight),
+            );
+
+        let composite_record_cost = ctx.profile.composite_words.saturating_mul(6);
+        let pass2_composite_cost =
+            surv_u.saturating_mul(ctx.other_cols_weight + composite_record_cost);
+
+        let two_pass_cost = pass1_cost
+            .saturating_add(admit_cost)
+            .saturating_add(pass2_scan_probe_cost)
+            .saturating_add(pass2_composite_cost);
         if two_pass_cost >= one_pass_cost {
             return None;
         }
@@ -508,7 +631,7 @@ impl TwoPassCostInput<'_> {
     fn evaluate_candidate(
         &self,
         pos: usize,
-        varlen_count: usize,
+        profile: &ShapeProfile,
         total_width_cost: u128,
     ) -> Option<u128> {
         let col = self.columns.get(pos)?;
@@ -516,9 +639,9 @@ impl TwoPassCostInput<'_> {
             return None;
         }
         let is_varlen = is_varlen_key_type(&col.data_type);
-        let other_varlen = varlen_count.saturating_sub(usize::from(is_varlen));
-        let allow_64_fixed_pass1 = is_64bit_high_cardinality_fixed_type(&col.data_type)
-            && (self.rider_col_count > 0 || self.allows_computed_mixed_shape());
+        let other_varlen = profile.varlen_count.saturating_sub(usize::from(is_varlen));
+        let allow_64_fixed_pass1 =
+            is_64bit_high_cardinality_fixed_type(&col.data_type) && self.rider_col_count > 0;
         if other_varlen == 0 && !allow_64_fixed_pass1 {
             return None;
         }
@@ -544,17 +667,17 @@ impl TwoPassCostInput<'_> {
             if null_rows.saturating_mul(2) >= est_rows {
                 return None;
             }
-            let non_null_rows = est_rows.saturating_sub(null_rows);
 
             if let Some(ndv) = col.distinct_count {
-                return self.score_with_ndv(
-                    est_rows,
-                    non_null_rows,
-                    ndv,
+                let ctx = CandidateCostCtx {
+                    col,
+                    profile,
+                    is_varlen,
                     scalar_pass1_weight,
                     other_cols_weight,
                     total_width_cost,
-                );
+                };
+                return self.score_with_ndv(&ctx, est_rows, null_rows, ndv);
             }
 
             // When row count is known but NDV is absent, require `retention_bound`
@@ -565,10 +688,16 @@ impl TwoPassCostInput<'_> {
             }
         }
 
-        // Fallback when NDV statistics are absent: require avoided composite
-        // work to be at least as large as the extra Pass-1 scalar scan cost,
-        // scoring on the same per-row milli-cost scale with a preference for
-        // high-cardinality fixed-width scalar keys (prepared-tile Pass 1).
+        // Cheap rider-free `FixedPlusStr` shapes MUST NOT enter two-pass
+        // speculatively when selectivity (`estimated_rows` + `distinct_count`)
+        // is unknown.
+        if profile.is_cheap_fixed_plus_str {
+            return None;
+        }
+
+        // Fallback when NDV statistics are absent on expensive multi-varlen or
+        // rider-carrying shapes: require avoided composite work to be at least
+        // as large as the extra Pass-1 scalar scan cost.
         if other_cols_weight < scalar_pass1_weight {
             return None;
         }
@@ -611,8 +740,8 @@ impl TwoPassCostInput<'_> {
 pub(crate) fn select_profitable_scalar_key_with_cost(
     input: &TwoPassCostInput<'_>,
 ) -> Result<usize, TwoPassDeclineReason> {
-    let varlen_count = input
-        .eligible_varlen_count()
+    let profile = input
+        .shape_profile()
         .ok_or(TwoPassDeclineReason::UnprofitableShape)?;
 
     let total_width_cost: u128 = input
@@ -624,14 +753,14 @@ pub(crate) fn select_profitable_scalar_key_with_cost(
 
     if let Some(pos) = input.pinned_scalar_pos {
         return input
-            .evaluate_candidate(pos, varlen_count, total_width_cost)
+            .evaluate_candidate(pos, &profile, total_width_cost)
             .map(|_| pos)
             .ok_or(TwoPassDeclineReason::UnprofitableShape);
     }
 
     let mut best: Option<(usize, u128)> = None;
     for pos in 0..input.columns.len() {
-        if let Some(cost) = input.evaluate_candidate(pos, varlen_count, total_width_cost)
+        if let Some(cost) = input.evaluate_candidate(pos, &profile, total_width_cost)
             && best.is_none_or(|(_, best_cost)| cost < best_cost)
         {
             best = Some((pos, cost));
@@ -2214,9 +2343,13 @@ mod tests {
         assert_eq!(pool.reserved(), 0);
     }
 
+    /// Verifies that cheap rider-free computed mixed grouping (Q18-like)
+    /// declines when selectivity is unknown or low-elimination, admits only
+    /// under credible high-elimination NDV, and preserves Q32-style shapes
+    /// carrying deferred scalar riders.
     #[test]
-    fn admission_admits_q18_computed_mixed_when_large_and_declines_when_small() {
-        let q18_cols = [
+    fn admission_computed_mixed_requires_high_elimination_evidence_and_preserves_q32() {
+        let mut q18_cols = [
             TwoPassColumnCostInput {
                 data_type: DataType::Int64,
                 distinct_count: None,
@@ -2233,6 +2366,48 @@ mod tests {
             },
             TwoPassColumnCostInput::from_data_type(DataType::Utf8),
         ];
+        // Unknown NDV (large or uncosted) -> declines speculative two-pass.
+        assert_eq!(
+            select_profitable_scalar_key_with_cost(&test_cost_input(
+                &q18_cols,
+                None,
+                10,
+                Some(100_000_000),
+                None,
+            )),
+            Err(TwoPassDeclineReason::UnprofitableShape)
+        );
+        assert_eq!(
+            select_profitable_scalar_key_with_cost(&test_cost_input(
+                &q18_cols, None, 10, None, None
+            )),
+            Err(TwoPassDeclineReason::UnprofitableShape)
+        );
+        // Low-elimination NDV (Q18 ~17.6M/100M and ~60k/100k) -> declines.
+        q18_cols[0].distinct_count = Some(17_630_000);
+        assert_eq!(
+            select_profitable_scalar_key_with_cost(&test_cost_input(
+                &q18_cols,
+                None,
+                10,
+                Some(100_000_000),
+                None,
+            )),
+            Err(TwoPassDeclineReason::UnprofitableShape)
+        );
+        q18_cols[0].distinct_count = Some(60_000);
+        assert_eq!(
+            select_profitable_scalar_key_with_cost(&test_cost_input(
+                &q18_cols,
+                None,
+                10,
+                Some(100_000),
+                None,
+            )),
+            Err(TwoPassDeclineReason::UnprofitableShape)
+        );
+        // High-elimination NDV (~90% singletons) -> admits two-pass.
+        q18_cols[0].distinct_count = Some(95_000);
         assert_eq!(
             select_profitable_scalar_key_with_cost(&test_cost_input(
                 &q18_cols,
@@ -2243,18 +2418,59 @@ mod tests {
             )),
             Ok(0)
         );
+    }
+
+    /// Verifies Q32-style shapes with deferred scalar riders remain admitted
+    /// when NDV is high or uncosted and decline only when NDV shows poor
+    /// elimination.
+    #[test]
+    fn admission_preserves_q32_rider_shapes_and_declines_low_ndv() {
+        let q32_uncosted = [
+            TwoPassColumnCostInput::from_data_type(DataType::Int64),
+            TwoPassColumnCostInput::from_data_type(DataType::Int32),
+        ];
         assert_eq!(
-            select_profitable_scalar_key_with_cost(&test_cost_input(
-                &q18_cols,
-                None,
-                10,
-                Some(338),
-                None,
-            )),
-            Err(TwoPassDeclineReason::UnprofitableShape)
+            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
+                columns: &q32_uncosted,
+                pinned_scalar_pos: None,
+                retention_bound: 10,
+                estimated_rows: None,
+                has_filter: false,
+                memory_budget_bytes: None,
+                rider_col_count: 2,
+                rider_work_weight: 20,
+            }),
+            Ok(0)
         );
+
+        let mut q32_costed = q32_uncosted.clone();
+        q32_costed[0].distinct_count = Some(95_000);
         assert_eq!(
-            select_profitable_scalar_key(&[DataType::Int64, DataType::Utf8], None),
+            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
+                columns: &q32_costed,
+                pinned_scalar_pos: None,
+                retention_bound: 10,
+                estimated_rows: Some(100_000),
+                has_filter: false,
+                memory_budget_bytes: None,
+                rider_col_count: 2,
+                rider_work_weight: 20,
+            }),
+            Ok(0)
+        );
+
+        q32_costed[0].distinct_count = Some(1_000);
+        assert_eq!(
+            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
+                columns: &q32_costed,
+                pinned_scalar_pos: None,
+                retention_bound: 10,
+                estimated_rows: Some(100_000),
+                has_filter: false,
+                memory_budget_bytes: None,
+                rider_col_count: 2,
+                rider_work_weight: 20,
+            }),
             Err(TwoPassDeclineReason::UnprofitableShape)
         );
     }

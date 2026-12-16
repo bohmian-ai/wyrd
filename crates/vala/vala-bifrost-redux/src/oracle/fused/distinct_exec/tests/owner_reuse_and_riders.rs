@@ -1236,6 +1236,74 @@ pub(super) async fn run_skewed_group_resplit_below_fifty_percent() {
     assert_eq!(pool.reserved(), 0);
 }
 
+/// Verifies genuine unfiltered `top_q16` skew exceeding owner-grant capacity
+/// pre-commits `Route::Pair`, while filtered high-row scans allow `Route::Group`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sd04_top_q16_skew_precommits_pair_while_filtered_allows_group() {
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("grp", DataType::Utf8, true),
+        Field::new("uid", DataType::Int64, false),
+    ]));
+    for f in 0..4_i64 {
+        let g = StringArray::from_iter((0..24_000_i64).map(|i| {
+            if i < 18_000 {
+                None
+            } else {
+                Some(format!("g-{:04}", i % 2_000))
+            }
+        }));
+        let u = Int64Array::from_iter_values((0..24_000_i64).map(|i| f * 30_000 + i));
+        let rb =
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(g), Arc::new(u)]).expect("rb");
+        write_vortex_file(&store, &session, &format!("topq16/p-{f}.vortex"), &rb).await;
+    }
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let ctx = make_sql_ctx(store, &session, &schema, "topq16", Arc::clone(&pool), 4);
+    let q_unfiltered =
+        "SELECT grp, COUNT(DISTINCT uid) AS u FROM t GROUP BY grp ORDER BY u DESC LIMIT 10";
+    let p_unfiltered = fuse_vortex_plans(
+        ctx.sql(q_unfiltered)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan"),
+    );
+    let e_unfiltered = find_distinct_exec(&p_unfiltered).expect("exec");
+    let _ = collect(p_unfiltered, ctx.task_ctx())
+        .await
+        .expect("collect unfiltered");
+    assert_eq!(
+        as_distinct_exec(&e_unfiltered)
+            .distinct_metrics()
+            .group_routed,
+        0
+    );
+    let q_filtered = "SELECT grp, COUNT(DISTINCT uid) AS u FROM t WHERE grp IS NOT NULL GROUP BY grp ORDER BY u DESC LIMIT 10";
+    let p_filtered = fuse_vortex_plans(
+        ctx.sql(q_filtered)
+            .await
+            .expect("sql2")
+            .create_physical_plan()
+            .await
+            .expect("plan2"),
+    );
+    let e_filtered = find_distinct_exec(&p_filtered).expect("exec2");
+    let _ = collect(p_filtered, ctx.task_ctx())
+        .await
+        .expect("collect filtered");
+    assert_eq!(
+        as_distinct_exec(&e_filtered)
+            .distinct_metrics()
+            .group_routed,
+        1
+    );
+    assert_eq!(pool.reserved(), 0);
+}
+
 /// Builds a 2-file fixture with adjacent identical `(gi, gs, uid)` runs and
 /// mixed numeric riders (including leading/all-NULL groups).
 async fn build_q09_mixed_riders_fixture(
@@ -1456,5 +1524,567 @@ pub(super) async fn run_cross_dict_equal_strings_and_skewed_groups() {
         let got = collect_q11_or_text_rows(collect(fused, ctx.task_ctx()).await.expect("fused"));
         assert_eq!(got, exp);
     }
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Builds a Q09-style spec (`SUM`, `COUNT(*)`, `COUNT(col)`, `AVG`, `COUNT(DISTINCT)`).
+fn build_q09_sep_spec() -> super::super::spec::FusedDistinctSpec {
+    use super::super::spec::{DistinctColSpec, DistinctValKind, FusedDistinctSpec, RiderColSpec};
+    use crate::oracle::fused::merge::RiderKind;
+    use crate::oracle::fused::spec::AggregateOutputMode;
+
+    FusedDistinctSpec {
+        group_cols: vec![(0, DataType::Int32)],
+        distincts: vec![DistinctColSpec {
+            col_idx: 1,
+            val_kind: DistinctValKind::I64,
+            data_type: DataType::Int64,
+        }],
+        riders: vec![
+            RiderColSpec {
+                col_idx: Some(2),
+                kind: RiderKind::Sum {
+                    input_type: DataType::Int32,
+                    output_type: DataType::Int64,
+                },
+            },
+            RiderColSpec {
+                col_idx: None,
+                kind: RiderKind::CountStar,
+            },
+            RiderColSpec {
+                col_idx: Some(2),
+                kind: RiderKind::Count {
+                    input_type: DataType::Int32,
+                },
+            },
+            RiderColSpec {
+                col_idx: Some(3),
+                kind: RiderKind::Avg {
+                    input_type: DataType::Int16,
+                },
+            },
+        ],
+        output_mode: AggregateOutputMode::Single,
+    }
+}
+
+/// Builds an Arrow batch matching [`build_q09_sep_spec`].
+fn build_sep_rider_batch(
+    g: Vec<Option<i32>>,
+    u: Vec<Option<i64>>,
+    s: Vec<Option<i32>>,
+    a: Vec<Option<i16>>,
+) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int32, true),
+        Field::new("u", DataType::Int64, true),
+        Field::new("s", DataType::Int32, true),
+        Field::new("a", DataType::Int16, true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(g)),
+            Arc::new(Int64Array::from(u)),
+            Arc::new(Int32Array::from(s)),
+            Arc::new(arrow::array::Int16Array::from(a)),
+        ],
+    )
+    .expect("sep rider rb")
+}
+
+type SepRiderEntry = (i64, Option<i64>, i64, i64, Option<u64>);
+
+/// Decodes separated-rider output columns into `(grp -> (dc, sum, cnt_all, cnt_s, avg_bits))`.
+fn decode_sep_rider_map(out: &RecordBatch) -> BTreeMap<Option<i32>, SepRiderEntry> {
+    let mut got = BTreeMap::new();
+    let g = out
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("g");
+    let dc = out
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("dc");
+    let sum = out
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("sum");
+    let ca = out
+        .column(3)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("ca");
+    let cs = out
+        .column(4)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("cs");
+    let avg = out
+        .column(5)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("avg");
+    for r in 0..out.num_rows() {
+        let key = (!g.is_null(r)).then(|| g.value(r));
+        let s_v = (!sum.is_null(r)).then(|| sum.value(r));
+        let a_v = (!avg.is_null(r)).then(|| avg.value(r).to_bits());
+        got.insert(key, (dc.value(r), s_v, ca.value(r), cs.value(r), a_v));
+    }
+    got
+}
+
+/// Verifies SD-02a separated group-local riders handle NULL distinct args,
+/// duplicate pairs, NULL groups, and multi-worker merging with 4-word pairs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sd02a_separated_group_local_riders_nulls_dups_and_merge() {
+    use super::super::ingest::EngineIngestWorker;
+    use super::super::merge::execute_engine_merge;
+    use super::super::plan::DistinctEngineLayout;
+
+    let spec = build_q09_sep_spec();
+    let layout = Arc::new(
+        DistinctEngineLayout::try_new_with_rider_mode(&spec, None, false, true)
+            .expect("layout")
+            .with_domain_hints(Some(16), Some((0, 16))),
+    );
+    assert!(layout.group_rider_plan.is_some());
+    assert!(layout.riders.is_empty());
+    assert_eq!(layout.fold.record.words(), 4);
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut w0 =
+        EngineIngestWorker::try_new(Arc::clone(&layout), 0, 16, 8, 2, &pool, cancel.clone())
+            .expect("w0");
+    let mut w1 =
+        EngineIngestWorker::try_new(Arc::clone(&layout), 1, 16, 8, 2, &pool, cancel.clone())
+            .expect("w1");
+    w0.consume_arrow_batch(&build_sep_rider_batch(
+        vec![Some(1), Some(1), Some(2), None],
+        vec![Some(10), None, None, Some(99)],
+        vec![Some(5), Some(7), Some(9), None],
+        vec![Some(20), None, Some(10), Some(30)],
+    ))
+    .expect("b0");
+    w1.consume_arrow_batch(&build_sep_rider_batch(
+        vec![Some(1), Some(1), Some(2), None],
+        vec![Some(10), Some(11), None, None],
+        vec![Some(3), None, Some(1), Some(4)],
+        vec![Some(40), Some(60), Some(20), Some(50)],
+    ))
+    .expect("b1");
+    let (out, out_res) = execute_engine_merge(
+        layout,
+        vec![w0.finish().expect("f0"), w1.finish().expect("f1")],
+        2,
+        Arc::clone(&pool),
+        cancel,
+        None,
+    )
+    .await
+    .expect("merge");
+    let got = decode_sep_rider_map(&out);
+    assert_eq!(
+        got.get(&Some(1)),
+        Some(&(2, Some(15), 4, 3, Some(40.0_f64.to_bits())))
+    );
+    assert_eq!(
+        got.get(&Some(2)),
+        Some(&(0, Some(10), 2, 2, Some(15.0_f64.to_bits())))
+    );
+    assert_eq!(
+        got.get(&None),
+        Some(&(1, Some(4), 2, 1, Some(40.0_f64.to_bits())))
+    );
+    drop((out, out_res));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Builds a 100k-span `InMemoryPartitionInput` for SD-02b dense conversion tests.
+fn build_large_domain_r1_input(
+    layout: &super::super::plan::DistinctEngineLayout,
+) -> crate::oracle::engine::owner::InMemoryPartitionInput {
+    let rw = layout.fold.record.words();
+    let desc = &layout.fold.record;
+    let mut input = crate::oracle::engine::owner::InMemoryPartitionInput::new(rw);
+    let mut blk = Vec::with_capacity(4_000 * rw);
+    for i in 0..4_000_i64 {
+        let mut rec = vec![0_u64; rw];
+        rec[0] = ((i * 25) % 100_000).cast_unsigned();
+        rec[1] = (i % 500).cast_unsigned();
+        rec[3] = 2;
+        rec[4] = 1;
+        rec[5] = 4.0_f64.to_bits();
+        rec[6] = 1;
+        rec[7] = 1;
+        rec[desc.sentinel()] = 1;
+        for s in 0..4 {
+            crate::oracle::engine::set_record_valid(desc, &mut rec, s);
+        }
+        blk.extend_from_slice(&rec);
+    }
+    input.push_block(0, blk);
+    input
+}
+
+/// Verifies SD-02b grant-aware dense conversion fires cleanly on a ~100k-span
+/// domain (> 4 MiB) when pool headroom permits, and backs off on tight pool.
+#[test]
+fn sd02b_large_domain_grant_aware_dense_conversion_fires_and_backs_off() {
+    use super::super::plan::DistinctEngineLayout;
+    use super::super::r1_convert::fold_and_convert_owner_r1;
+
+    let spec = build_q09_sep_spec();
+    let layout = Arc::new(
+        DistinctEngineLayout::try_new(&spec, None, false)
+            .expect("layout")
+            .with_domain_hints(Some(100_000), Some((0, 100_000))),
+    );
+    let input = build_large_domain_r1_input(&layout);
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    let generous: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let (store_hi, stats_hi) =
+        fold_and_convert_owner_r1(&layout, (2, 1), &input, &[0], (3, 8), &generous, &cancel)
+            .expect("generous 100k dense");
+    assert!(
+        stats_hi.dense_r1_converted,
+        "100k-span (>4 MiB) must fire dense under 64 MiB grant"
+    );
+    assert_eq!(stats_hi.records_folded, 4_000);
+    drop(store_hi);
+    assert_eq!(generous.reserved(), 0);
+
+    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let (store_lo, stats_lo) =
+        fold_and_convert_owner_r1(&layout, (2, 1), &input, &[0], (3, 8), &tight, &cancel)
+            .expect("tight 100k fallback");
+    assert!(
+        !stats_lo.dense_r1_converted,
+        "100k-span must decline dense under 4 MiB pool"
+    );
+    assert_eq!(stats_lo.records_folded, 4_000);
+    drop(store_lo);
+    assert_eq!(tight.reserved(), 0);
+}
+
+/// Verifies SD-04 retains `resplit_skewed_group_stores` recovery on runtime skew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sd04_unexpected_runtime_skew_triggers_resplit_recovery() {
+    use super::super::{
+        ingest::EngineIngestWorker, merge::execute_engine_merge_with_stats,
+        metrics::DistinctExecutionMetrics, plan::DistinctEngineLayout, spec::*,
+    };
+    use crate::oracle::fused::spec::AggregateOutputMode;
+
+    let spec = FusedDistinctSpec {
+        group_cols: vec![(0, DataType::Utf8)],
+        distincts: vec![DistinctColSpec {
+            col_idx: 1,
+            val_kind: DistinctValKind::I64,
+            data_type: DataType::Int64,
+        }],
+        riders: Vec::new(),
+        output_mode: AggregateOutputMode::Single,
+    };
+    let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, true).expect("layout"));
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("grp", DataType::Utf8, false),
+        Field::new("uid", DataType::Int64, false),
+    ]));
+    let mut workers = Vec::with_capacity(2);
+    for w_idx in 0..2_usize {
+        let g = StringArray::from_iter_values((0..12_000_usize).map(|i| {
+            if i < 7_000 {
+                "hot".to_owned()
+            } else {
+                format!("g-{:04}", i % 3_500)
+            }
+        }));
+        let u = Int64Array::from_iter_values(
+            (0..12_000_usize).map(|i| i64::try_from(w_idx * 100_000 + i).expect("i64")),
+        );
+        let rb =
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(g), Arc::new(u)]).expect("rb");
+        let mut w = EngineIngestWorker::try_new(
+            Arc::clone(&layout),
+            w_idx,
+            16,
+            12_000,
+            2,
+            &pool,
+            cancel.clone(),
+        )
+        .expect("worker");
+        w.consume_arrow_batch(&rb).expect("ingest");
+        workers.push(w.finish().expect("finish"));
+    }
+    let metrics = Arc::new(DistinctExecutionMetrics::default());
+    let (batch, out_res, _) = execute_engine_merge_with_stats(
+        layout,
+        workers,
+        4,
+        Arc::clone(&pool),
+        cancel,
+        Some(Arc::clone(&metrics)),
+        false,
+    )
+    .await
+    .expect("merge");
+    let snap = metrics.snapshot();
+    assert_eq!(
+        (snap.group_routed, snap.resplit_triggered, batch.num_rows()),
+        (1, 1, 3_501)
+    );
+    drop((batch, out_res));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Runs multi-worker separated group-rider ingestion + merge on `layout`.
+async fn run_sep_rider_batches(
+    layout: Arc<super::super::plan::DistinctEngineLayout>,
+    batches: &[RecordBatch],
+    pool: &Arc<dyn MemoryPool>,
+) -> BTreeMap<Option<i32>, SepRiderEntry> {
+    use super::super::{ingest::EngineIngestWorker, merge::execute_engine_merge};
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut workers = Vec::with_capacity(batches.len());
+    for (idx, rb) in batches.iter().enumerate() {
+        let mut w = EngineIngestWorker::try_new(
+            Arc::clone(&layout),
+            idx,
+            16,
+            u64::try_from(rb.num_rows()).expect("rows"),
+            batches.len(),
+            pool,
+            cancel.clone(),
+        )
+        .expect("worker");
+        w.consume_arrow_batch(rb).expect("ingest");
+        workers.push(w.finish().expect("finish"));
+    }
+    let (out, res) = execute_engine_merge(layout, workers, 2, Arc::clone(pool), cancel, None)
+        .await
+        .expect("merge");
+    let map = decode_sep_rider_map(&out);
+    drop((out, res));
+    map
+}
+
+/// Verifies SD-02a preserves rider-only groups (all distinct args NULL),
+/// including when every distinct arg across the entire input is NULL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sd02a_rider_only_all_null_distinct_groups_preserved() {
+    use super::super::plan::DistinctEngineLayout;
+
+    let layout = Arc::new(
+        DistinctEngineLayout::try_new_with_rider_mode(&build_q09_sep_spec(), None, false, true)
+            .expect("layout")
+            .with_domain_hints(Some(8), Some((0, 64))),
+    );
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    let mixed = build_sep_rider_batch(
+        vec![Some(10), Some(20), Some(20)],
+        vec![Some(100), None, None],
+        vec![Some(5), Some(3), None],
+        vec![Some(10), Some(20), Some(40)],
+    );
+    let got_mixed = run_sep_rider_batches(Arc::clone(&layout), &[mixed], &pool).await;
+    assert_eq!(
+        got_mixed.get(&Some(10)),
+        Some(&(1, Some(5), 1, 1, Some(10.0_f64.to_bits())))
+    );
+    assert_eq!(
+        got_mixed.get(&Some(20)),
+        Some(&(0, Some(3), 2, 1, Some(30.0_f64.to_bits())))
+    );
+
+    let all_null_dist = build_sep_rider_batch(
+        vec![Some(30), None],
+        vec![None, None],
+        vec![Some(7), None],
+        vec![Some(50), Some(12)],
+    );
+    let got_all_null = run_sep_rider_batches(layout, &[all_null_dist], &pool).await;
+    assert_eq!(
+        got_all_null.get(&Some(30)),
+        Some(&(0, Some(7), 1, 1, Some(50.0_f64.to_bits())))
+    );
+    assert_eq!(
+        got_all_null.get(&None),
+        Some(&(0, None, 1, 0, Some(12.0_f64.to_bits())))
+    );
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Verifies SD-02a `GroupRiderTable` spills from dense to hash on out-of-domain
+/// group keys and merges cleanly across spilled and unspilled workers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sd02a_separated_group_riders_spill_to_hash_and_merge() {
+    use super::super::{
+        ingest::EngineIngestWorker, merge::execute_engine_merge, plan::DistinctEngineLayout,
+    };
+
+    let layout = Arc::new(
+        DistinctEngineLayout::try_new_with_rider_mode(&build_q09_sep_spec(), None, false, true)
+            .expect("layout")
+            .with_domain_hints(Some(8), Some((0, 16))),
+    );
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let b0 = build_sep_rider_batch(
+        vec![Some(5), Some(999)],
+        vec![Some(1), Some(2)],
+        vec![Some(10), Some(20)],
+        vec![Some(4), Some(6)],
+    );
+    let b1 = build_sep_rider_batch(vec![Some(5)], vec![Some(3)], vec![Some(15)], vec![Some(8)]);
+    let mut w0 =
+        EngineIngestWorker::try_new(Arc::clone(&layout), 0, 8, 2, 2, &pool, cancel.clone())
+            .expect("w0");
+    let mut w1 =
+        EngineIngestWorker::try_new(Arc::clone(&layout), 1, 8, 1, 2, &pool, cancel.clone())
+            .expect("w1");
+    w0.consume_arrow_batch(&b0).expect("i0");
+    w1.consume_arrow_batch(&b1).expect("i1");
+    let r0 = w0.finish().expect("f0");
+    let r1 = w1.finish().expect("f1");
+    assert!(r0.group_riders.as_ref().expect("gr0").is_hash_storage());
+    assert!(!r1.group_riders.as_ref().expect("gr1").is_hash_storage());
+    let (out, res) = execute_engine_merge(layout, vec![r0, r1], 2, Arc::clone(&pool), cancel, None)
+        .await
+        .expect("merge");
+    let got = decode_sep_rider_map(&out);
+    assert_eq!(
+        got.get(&Some(5)),
+        Some(&(2, Some(25), 2, 2, Some(6.0_f64.to_bits())))
+    );
+    assert_eq!(
+        got.get(&Some(999)),
+        Some(&(1, Some(20), 1, 1, Some(6.0_f64.to_bits())))
+    );
+    drop((out, res));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Verifies `DomainMiss` cleanly downgrades R1 dense conversion to ordinary
+/// without dropping in-domain accumulators or leaking reservations.
+#[test]
+fn sd02b_r1_convert_domain_miss_downgrades_cleanly() {
+    use super::{build_r1_rider_pair_layout, decode_r2_rider_accs, encode_r1_rider_pair};
+
+    let layout = build_r1_rider_pair_layout(Some((0, 64)));
+    let mut input =
+        crate::oracle::engine::owner::InMemoryPartitionInput::new(layout.fold.record.words());
+    input.push_block(
+        0,
+        encode_r1_rider_pair(&layout, Some(5), Some(10), Some(3), Some(6)),
+    );
+    input.push_block(
+        1,
+        encode_r1_rider_pair(&layout, Some(5), Some(20), Some(7), Some(14)),
+    );
+    input.push_block(
+        1,
+        encode_r1_rider_pair(&layout, Some(500), Some(30), Some(9), Some(18)),
+    );
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (store, stats) = super::super::r1_convert::fold_and_convert_owner_r1(
+        &layout,
+        (2, 1),
+        &input,
+        &[0, 1],
+        (3, 8),
+        &pool,
+        &cancel,
+    )
+    .expect("domain miss downgrade");
+    assert!(stats.dense_r1_converted);
+    let store = store.expect("store");
+    let got = decode_r2_rider_accs(&layout, &store, 8);
+    assert_eq!(got.get(&Some(5)), Some(&(2, 10, 2, 20.0, 2)));
+    assert_eq!(got.get(&Some(500)), Some(&(1, 9, 1, 18.0, 1)));
+    drop(store);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Writes a 2-file Q09-shaped Vortex fixture spanning `[0, 100_000)` with NULL
+/// groups, NULL distinct args, and mixed riders.
+async fn write_100k_q09_sql_fixture(session: &VortexSession) -> (Arc<dyn ObjectStore>, SchemaRef) {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("reg", DataType::Int32, true),
+        Field::new("uid", DataType::Int64, true),
+        Field::new("adv", DataType::Int32, true),
+        Field::new("res_w", DataType::Int16, true),
+    ]));
+    for f in 0..2_i32 {
+        let rows = 4_096_i32;
+        let reg: Vec<Option<i32>> = (0..rows)
+            .map(|i| (i % 19 != 0).then_some((i * 25) % 100_000))
+            .collect();
+        let uid: Vec<Option<i64>> = (0..rows)
+            .map(|i| (i % 7 != 0).then_some(i64::from(f) * 500 + i64::from(i % 250)))
+            .collect();
+        let adv: Vec<Option<i32>> = (0..rows).map(|i| (i % 5 != 0).then_some(i % 11)).collect();
+        let res_w: Vec<Option<i16>> = (0..rows)
+            .map(|i| (i % 4 != 0).then_some(800 + i16::try_from(i % 9).expect("mod 9")))
+            .collect();
+        let rb = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(reg)),
+                Arc::new(Int64Array::from(uid)),
+                Arc::new(Int32Array::from(adv)),
+                Arc::new(arrow::array::Int16Array::from(res_w)),
+            ],
+        )
+        .expect("100k rb");
+        write_vortex_file(&store, session, &format!("q09_100k/p-{f}.vortex"), &rb).await;
+    }
+    (store, schema)
+}
+
+/// Verifies end-to-end SQL parity against DataFusion on a 100k-span Q09 query
+/// exercising separated group-local riders and grant-aware dense conversion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sd02_q09_100k_span_separated_riders_sql_parity() {
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let (store, schema) = write_100k_q09_sql_fixture(&session).await;
+    let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        64 << 20,
+    ))));
+    let ctx = make_sql_ctx(
+        store,
+        &session,
+        &schema,
+        "q09_100k",
+        Arc::clone(&pool) as Arc<dyn MemoryPool>,
+        4,
+    );
+    let sql = "SELECT reg, SUM(adv), COUNT(*) AS c, COUNT(adv), AVG(res_w), COUNT(DISTINCT uid) \
+               FROM t GROUP BY reg ORDER BY c DESC, reg ASC LIMIT 12";
+    let base = ctx
+        .sql(sql)
+        .await
+        .expect("sql")
+        .create_physical_plan()
+        .await
+        .expect("plan");
+    let fused = fuse_vortex_plans(Arc::clone(&base));
+    assert!(find_distinct_exec(&fused).is_some());
+    let exp = collect_q11_or_text_rows(collect(base, ctx.task_ctx()).await.expect("base"));
+    let got = collect_q11_or_text_rows(collect(fused, ctx.task_ctx()).await.expect("fused"));
+    assert_eq!(got, exp);
     assert_eq!(pool.reserved(), 0);
 }

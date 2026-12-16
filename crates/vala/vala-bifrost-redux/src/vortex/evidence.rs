@@ -22,13 +22,17 @@ use num_traits::ToPrimitive;
 use vortex::array::scalar::Scalar;
 use vortex::dtype::{FieldName, FieldPath};
 use vortex::expr::stats::{Precision, Stat};
-use vortex::file::Footer;
+use vortex::file::{Footer, VortexFile};
 use vortex::layout::layouts::chunked::Chunked;
 use vortex::layout::layouts::zoned::Zoned;
 use vortex::layout::{LayoutChildType, LayoutRef};
 
 use super::VortexFormatError;
 use super::bloom::{WyrdBloom, WyrdBloomV1};
+use super::col_stats::{
+    ColumnSketchSummary, KEY_COL_STATS, MergedColumnSketch, decode_column_stats,
+    merge_column_sketches,
+};
 use super::variant::{VariantBytes, WyrdVariant};
 
 /// Value of `stat` the footer records at `path`, if any, and whether it is
@@ -982,6 +986,213 @@ pub(crate) fn exact_vortex_statistics(
         total_byte_size: DfPrecision::Absent,
         column_statistics,
     })
+}
+
+/// Reads and decodes the `wyrd.col_stats.v1` per-column NDV and heavy-hitter
+/// distribution summary from `file`'s metadata segments, if present and valid.
+///
+/// Validates that every decoded entry's `total_rows` matches
+/// `file.footer().row_count()`, returning `None` on older files written without
+/// `KEY_COL_STATS`, when metadata was not loaded on open, or when validation
+/// fails.
+#[must_use]
+pub fn read_column_distribution_stats(file: &VortexFile) -> Option<Vec<ColumnSketchSummary>> {
+    let segment = file.metadata_segment(KEY_COL_STATS)?;
+    let expected_rows = file.footer().row_count();
+    let summaries = decode_column_stats(segment.as_slice())?;
+    summaries
+        .iter()
+        .all(|col| col.total_rows == expected_rows)
+        .then_some(summaries)
+}
+
+/// Decodes a file's sealed `KEY_SCHEMA` segment if present, returning `Err(())`
+/// when a `KEY_SCHEMA` segment exists but fails flatbuffer decoding.
+fn optional_sealed_schema(file: &VortexFile) -> Result<Option<Schema>, ()> {
+    let Some(segment) = file.metadata_segment(super::seal::KEY_SCHEMA) else {
+        return Ok(None);
+    };
+    arrow::ipc::convert::try_schema_from_flatbuffer_bytes(segment.as_slice())
+        .map(Some)
+        .map_err(|_| ())
+}
+
+/// Checks whether `summary` matches the reference schema field and Vortex dtype
+/// established by earlier non-empty files in [`merged_column_distribution_stats`].
+fn column_matches_reference(
+    summary: &ColumnSketchSummary,
+    sealed_schema: Option<&Schema>,
+    footer_dtype: &vortex::dtype::DType,
+    reference: &mut HashMap<String, (Option<Field>, Option<vortex::dtype::DType>)>,
+) -> bool {
+    let cur_field = match sealed_schema {
+        Some(schema) => match schema.field_with_name(&summary.name) {
+            Ok(field) => Some(field.clone()),
+            Err(_) => return false,
+        },
+        None => None,
+    };
+    let cur_dtype = footer_dtype
+        .as_struct_fields_opt()
+        .and_then(|fields| fields.field(&summary.name));
+
+    match reference.get(&summary.name) {
+        None => {
+            reference.insert(summary.name.clone(), (cur_field, cur_dtype));
+            true
+        }
+        Some((ref_field, ref_dtype)) => {
+            let schema_ok = matches!(
+                (ref_field, &cur_field),
+                (Some(a), Some(b)) if storage_field_matches_exact(a, b)
+            );
+            let dtype_ok = matches!((ref_dtype, &cur_dtype), (Some(a), Some(b)) if a == b);
+            schema_ok && dtype_ok
+        }
+    }
+}
+
+/// Reads and merges `wyrd.col_stats.v1` distribution summaries across `files`
+/// for every schema-compatible column present across all non-empty files.
+///
+/// Empty files (`row_count() == 0`) are skipped. Returns `None` if `files` is
+/// empty or any non-empty file lacks valid `KEY_COL_STATS` or carries a
+/// malformed `KEY_SCHEMA`. Columns whose `PARQUET:field_id` or type diverge
+/// across files are excluded from the merged map.
+#[must_use]
+pub fn merged_column_distribution_stats(
+    files: &[&VortexFile],
+) -> Option<HashMap<String, MergedColumnSketch>> {
+    if files.is_empty() {
+        return None;
+    }
+    let mut non_empty_files = 0_usize;
+    let mut per_column: HashMap<String, Vec<ColumnSketchSummary>> = HashMap::new();
+    let mut reference: HashMap<String, (Option<Field>, Option<vortex::dtype::DType>)> =
+        HashMap::new();
+    let mut incompatible: HashSet<String> = HashSet::new();
+
+    for file in files {
+        if file.footer().row_count() == 0 {
+            continue;
+        }
+        non_empty_files += 1;
+        let summaries = read_column_distribution_stats(file)?;
+        let sealed_schema = optional_sealed_schema(file).ok()?;
+        let footer_dtype = file.footer().dtype();
+        for summary in summaries {
+            if incompatible.contains(&summary.name) {
+                continue;
+            }
+            if !column_matches_reference(
+                &summary,
+                sealed_schema.as_ref(),
+                footer_dtype,
+                &mut reference,
+            ) {
+                incompatible.insert(summary.name.clone());
+                per_column.remove(&summary.name);
+                continue;
+            }
+            per_column
+                .entry(summary.name.clone())
+                .or_default()
+                .push(summary);
+        }
+    }
+    let mut merged = HashMap::new();
+    for (name, summaries) in per_column {
+        if summaries.len() == non_empty_files
+            && let Some(combined) = merge_column_sketches(&summaries)
+        {
+            merged.insert(name, combined);
+        }
+    }
+    Some(merged)
+}
+
+/// Populates `col_stats.distinct_count = DfPrecision::Inexact(ndv)` on `stats`
+/// when every non-empty file in `files` carries a schema-compatible field and
+/// valid `KEY_COL_STATS` for that column.
+pub fn populate_distinct_counts(
+    stats: &mut DfStatistics,
+    schema: &Schema,
+    files: &[(&VortexFile, &Schema)],
+) {
+    if files.is_empty() || stats.column_statistics.len() != schema.fields().len() {
+        return;
+    }
+    let decoded: Vec<(u64, &Schema, Option<Vec<ColumnSketchSummary>>)> = files
+        .iter()
+        .map(|(file, storage)| {
+            (
+                file.footer().row_count(),
+                *storage,
+                read_column_distribution_stats(file),
+            )
+        })
+        .collect();
+    for (field, col_stats) in schema.fields().iter().zip(&mut stats.column_statistics) {
+        if let Some(ndv) = merged_field_ndv(field, &decoded) {
+            col_stats.distinct_count = DfPrecision::Inexact(ndv);
+        }
+    }
+}
+
+/// Computes the merged `ndv` for `field` across `decoded` files, skipping empty
+/// files and returning `None` if any non-empty file fails schema matching or
+/// lacks `KEY_COL_STATS`.
+fn merged_field_ndv(
+    field: &Field,
+    decoded: &[(u64, &Schema, Option<Vec<ColumnSketchSummary>>)],
+) -> Option<usize> {
+    let mut col_sketches = Vec::new();
+    let mut all_empty = true;
+    for (rows, storage_schema, maybe_sketches) in decoded {
+        if *rows == 0 {
+            continue;
+        }
+        all_empty = false;
+        let sketches = maybe_sketches.as_ref()?;
+        let found = sketches.iter().find(|s| s.name == *field.name())?;
+        let storage_field = storage_schema.field_with_name(field.name()).ok()?;
+        if !storage_field_matches_exact(storage_field, field) {
+            return None;
+        }
+        col_sketches.push(found.clone());
+    }
+    if all_empty {
+        let every_empty_has_field = !decoded.is_empty()
+            && decoded.iter().all(|(_, storage_schema, maybe_sketches)| {
+                storage_schema
+                    .field_with_name(field.name())
+                    .is_ok_and(|sf| storage_field_matches_exact(sf, field))
+                    && maybe_sketches
+                        .as_ref()
+                        .is_some_and(|s| s.iter().any(|c| c.name == *field.name()))
+            });
+        return every_empty_has_field.then_some(0);
+    }
+    let merged = merge_column_sketches(&col_sketches)?;
+    Some(usize::try_from(merged.summary.ndv).unwrap_or(usize::MAX))
+}
+
+/// Aggregates verified `DataFusion` [`DfStatistics`] across already
+/// tenant-validated immutable Vortex `(VortexFile, storage_schema)` pairs for
+/// `schema`, including `DfPrecision::Inexact(ndv)` in `distinct_count` when
+/// `KEY_COL_STATS` (`wyrd.col_stats.v1`) is present on every file.
+#[must_use]
+pub fn exact_vortex_statistics_from_files(
+    schema: &Schema,
+    files: &[(&VortexFile, &Schema)],
+) -> Option<DfStatistics> {
+    let footers: Vec<(&Footer, &Schema)> = files
+        .iter()
+        .map(|(file, storage)| (file.footer(), *storage))
+        .collect();
+    let mut stats = exact_vortex_statistics(schema, &footers)?;
+    populate_distinct_counts(&mut stats, schema, files);
+    Some(stats)
 }
 
 /// One contiguous `Zoned` leaf span discovered during canonical layout
@@ -2095,5 +2306,127 @@ mod tests {
         .into_layout();
         assert_eq!(super::count_zoned_spans(&mixed_chunked), None);
         assert!(!super::visit_zoned_spans(&mixed_chunked, |_| true));
+    }
+
+    #[test]
+    fn col_stats_round_trip_populates_ndv_and_skew_in_evidence() {
+        use arrow::array::Int64Array;
+        use datafusion::common::stats::Precision as DfPrecision;
+
+        let schema = Arc::new(Schema::new(vec![
+            field_with_id("id", DataType::Int64, false, 1),
+            field_with_id("phrase", DataType::Utf8, true, 2),
+        ]));
+        let n = 50_000_i64;
+        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..n));
+        let phrases: ArrayRef = Arc::new(StringArray::from_iter_values((0..n).map(|i| {
+            if i < 42_500 {
+                String::new()
+            } else {
+                format!("q-{i}")
+            }
+        })));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![ids, phrases]).expect("batch");
+        let file = open(write_sealed(&batch, &[], DataTenantId::new_v7()));
+
+        let sketches = super::read_column_distribution_stats(&file).expect("col_stats present");
+        assert_eq!(sketches.len(), 2);
+        let id_err = (sketches[0].ndv as f64 - 50_000.0).abs() / 50_000.0;
+        assert!(id_err <= 0.05, "id ndv {} outside 5%", sketches[0].ndv);
+        assert!(sketches[0].top_q16 <= 16);
+        assert!((55_000..=56_000).contains(&sketches[1].top_q16));
+
+        let stats = super::exact_vortex_statistics_from_files(&schema, &[(&file, &schema)])
+            .expect("exact_vortex_statistics_from_files");
+        assert_eq!(
+            stats.column_statistics[0].distinct_count,
+            DfPrecision::Inexact(usize::try_from(sketches[0].ndv).expect("usize"))
+        );
+        assert_eq!(
+            stats.column_statistics[1].distinct_count,
+            DfPrecision::Inexact(usize::try_from(sketches[1].ndv).expect("usize"))
+        );
+    }
+
+    #[test]
+    fn missing_col_stats_segment_preserves_backward_compatibility() {
+        use arrow::array::Int64Array;
+        use datafusion::common::stats::Precision as DfPrecision;
+
+        let tenant = DataTenantId::new_v7();
+        let schema = Arc::new(Schema::new(vec![field_with_id(
+            "id",
+            DataType::Int64,
+            false,
+            1,
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![10, 20, 30])) as ArrayRef],
+        )
+        .expect("batch");
+        let legacy_segments = crate::vortex::VortexSeal::new(
+            &schema,
+            crate::vortex::tests::FIXTURE_OBJECT.to_owned(),
+            tenant,
+            None,
+        )
+        .segments()
+        .expect("legacy segments");
+        let file = open(crate::vortex::tests::write_with_segments(
+            &batch,
+            legacy_segments,
+        ));
+        let seal = crate::vortex::VortexSeal::read(&file, tenant).expect("legacy seal reads");
+        assert!(seal.col_stats_segment().is_none());
+        assert!(super::read_column_distribution_stats(&file).is_none());
+
+        let stats = super::exact_vortex_statistics_from_files(&schema, &[(&file, &schema)])
+            .expect("exact stats");
+        assert_eq!(stats.num_rows, DfPrecision::Exact(3));
+        assert_eq!(
+            stats.column_statistics[0].distinct_count,
+            DfPrecision::Absent
+        );
+    }
+
+    #[test]
+    fn multi_file_col_stats_merge_and_partial_legacy_fallback() {
+        use arrow::array::Int64Array;
+        use datafusion::common::stats::Precision as DfPrecision;
+
+        let tenant = DataTenantId::new_v7();
+        let schema = Arc::new(Schema::new(vec![
+            field_with_id("id", DataType::Int64, false, 1),
+            field_with_id("tag", DataType::Utf8, false, 2),
+        ]));
+        let make_file = |start: i64, count: i64| {
+            let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(start..(start + count)));
+            let cutoff = (count * 85) / 100;
+            let tags: ArrayRef = Arc::new(StringArray::from_iter_values((0..count).map(|i| {
+                if i < cutoff {
+                    String::new()
+                } else {
+                    format!("t-{start}-{i}")
+                }
+            })));
+            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![ids, tags]).expect("batch");
+            open(write_sealed(&batch, &[], tenant))
+        };
+        let f1 = make_file(0, 10_000);
+        let f2 = make_file(10_000, 10_000);
+
+        let merged = super::merged_column_distribution_stats(&[&f1, &f2]).expect("merged");
+        let id_merged = &merged["id"];
+        assert!((19_000..=21_000).contains(&id_merged.summary.ndv));
+        assert!((55_000..=56_000).contains(&merged["tag"].summary.top_q16));
+
+        let stats =
+            super::exact_vortex_statistics_from_files(&schema, &[(&f1, &schema), (&f2, &schema)])
+                .expect("merged stats");
+        assert!(matches!(
+            stats.column_statistics[0].distinct_count,
+            DfPrecision::Inexact(n) if (19_000..=21_000).contains(&n)
+        ));
     }
 }

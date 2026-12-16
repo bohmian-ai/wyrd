@@ -24,7 +24,11 @@ async fn engine_pass2_q18_layout_and_multi_string_fallback_contract() {
     let q18_sql = "SELECT user_id, extract(minute FROM to_timestamp_seconds(event_time)) AS m, \
                    phrase, COUNT(*) AS c FROM hits GROUP BY user_id, m, phrase \
                    ORDER BY c DESC, user_id ASC LIMIT 10";
-    let q18_plan = fuse_vortex_plans(plan_sql(&ctx, q18_sql).await);
+    let q18_plan = fuse_vortex_plans(attach_q18_test_scan_stats(
+        plan_sql(&ctx, q18_sql).await,
+        Some(19_800),
+        false,
+    ));
     let q18_exec = q18_plan
         .downcast_ref::<FusedTwoPassTopKExec>()
         .expect("Q18 plans as FusedTwoPassTopKExec");
@@ -81,7 +85,14 @@ async fn engine_pass2_q18_zero_string_fallback_and_parity_across_workers() {
         let sql = "SELECT user_id, extract(minute FROM to_timestamp_seconds(event_time)) AS m, \
                    phrase, COUNT(*) AS c FROM hits GROUP BY user_id, m, phrase \
                    ORDER BY c DESC, user_id ASC LIMIT 10";
-        let fused = assert_two_pass_sql_parity(&ctx, sql, true, false).await;
+        let fused = assert_two_pass_sql_parity_with_stats(
+            &ctx,
+            sql,
+            |p| attach_q18_test_scan_stats(p, Some(19_800), false),
+            true,
+            false,
+        )
+        .await;
         assert_eq!(
             plan_metric_sum(fused.as_ref(), FULL_STRING_FALLBACK_ROWS_METRIC),
             0,
@@ -110,7 +121,14 @@ async fn engine_pass2_desc_nulls_first_offset_and_bytes_ties() {
     let sql_desc = "SELECT user_id, extract(minute FROM to_timestamp_seconds(event_time)) AS m, \
                     phrase, COUNT(*) AS c FROM hits GROUP BY user_id, m, phrase \
                     ORDER BY c DESC, user_id DESC NULLS FIRST LIMIT 5 OFFSET 2";
-    let _ = assert_two_pass_sql_parity(&ctx, sql_desc, true, false).await;
+    let _ = assert_two_pass_sql_parity_with_stats(
+        &ctx,
+        sql_desc,
+        |p| attach_q18_test_scan_stats(p, Some(19_800), false),
+        true,
+        false,
+    )
+    .await;
 
     let mut reg = WorkerTextRegistry::new(0);
     let (rep_a, rep_z) = (
@@ -221,7 +239,14 @@ async fn engine_pass2_riders_all_null_and_mixed_values_parity() {
     let sql = "SELECT k, s, COUNT(*) AS c, COUNT(v_i32) AS c_i, SUM(v_i32) AS sum_i, \
                AVG(v_i32) AS avg_i, MIN(v_i32) AS min_i, MAX(v_f64) AS max_f \
                FROM tbl GROUP BY k, s ORDER BY c DESC, k ASC LIMIT 3";
-    let _ = assert_two_pass_sql_parity(&ctx, sql, true, false).await;
+    let _ = assert_two_pass_sql_parity_with_stats(
+        &ctx,
+        sql,
+        |p| attach_q18_test_scan_stats(p, Some(19_800), false),
+        true,
+        false,
+    )
+    .await;
 }
 
 /// Verifies `resolve_winning_bytes_verified` fails closed with `Internal` if a
@@ -311,7 +336,11 @@ async fn engine_pass2_nonnull_6_words_and_composite_equivalence() {
     let sql = "SELECT user_id, extract(minute FROM to_timestamp_seconds(event_time)) AS m, \
                phrase, COUNT(*) AS c FROM hits GROUP BY user_id, m, phrase \
                ORDER BY c DESC, user_id ASC LIMIT 10";
-    let exec = fuse_vortex_plans(plan_sql(&ctx, sql).await);
+    let exec = fuse_vortex_plans(attach_q18_test_scan_stats(
+        plan_sql(&ctx, sql).await,
+        Some(19_800),
+        false,
+    ));
     let tp = exec.downcast_ref::<FusedTwoPassTopKExec>().expect("tp");
     let layout = EnginePass2Layout::try_from_spec(&tp.spec).expect("l").expect("e");
     assert_eq!(layout.record_desc.words, 6);
@@ -391,7 +420,11 @@ async fn engine_pass2_projected_nullable_tail_separates_null_and_zero_at_16_part
     let sql = "SELECT user_id, extract(minute FROM to_timestamp_seconds(event_time)) AS m, \
                phrase, tag, COUNT(*) AS c FROM hits \
                GROUP BY user_id, m, phrase, tag ORDER BY c DESC, user_id ASC LIMIT 12";
-    let exec = fuse_vortex_plans(plan_sql(&ctx, sql).await);
+    let exec = fuse_vortex_plans(attach_q18_test_scan_stats(
+        plan_sql(&ctx, sql).await,
+        Some(19_800),
+        false,
+    ));
     let tp = find_two_pass_exec(&exec).unwrap_or_else(|| {
         panic!("expected FusedTwoPassTopKExec in:\n{}", displayable(exec.as_ref()).indent(true));
     });
@@ -705,5 +738,12 @@ async fn engine_pass2_mixed_nullable_zero_and_partial_tile_sql_parity() {
     let sql = "SELECT user_id, extract(minute FROM to_timestamp_seconds(event_time)) AS m, \
                phrase, COUNT(*) AS c FROM hits GROUP BY user_id, m, phrase \
                ORDER BY c DESC, user_id ASC NULLS LAST LIMIT 5";
-    let _ = assert_two_pass_sql_parity(&ctx, sql, true, false).await;
+    let _ = assert_two_pass_sql_parity_with_stats(
+        &ctx,
+        sql,
+        |p| attach_q18_test_scan_stats(p, Some(19_800), false),
+        true,
+        false,
+    )
+    .await;
 }

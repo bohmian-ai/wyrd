@@ -25,6 +25,7 @@ use vortex::buffer::ByteBuffer;
 use vortex::file::VortexFile;
 use wyrd_spec::DataTenantId;
 
+use super::col_stats::KEY_COL_STATS;
 use super::{VortexCompressionPreset, VortexFormatError};
 use crate::parquet::footer::schema_fingerprint;
 
@@ -88,6 +89,9 @@ pub struct VortexSeal {
     schema: SchemaRef,
     /// The exact IPC Schema message stored under [`KEY_SCHEMA`].
     schema_ipc: ByteBuffer,
+    /// Optional encoded `wyrd.col_stats.v1` per-column NDV and heavy-hitter
+    /// distribution summary stored under [`KEY_COL_STATS`].
+    col_stats: Option<ByteBuffer>,
 }
 
 impl VortexSeal {
@@ -118,6 +122,7 @@ impl VortexSeal {
             },
             schema: Arc::clone(schema),
             schema_ipc,
+            col_stats: None,
         }
     }
 
@@ -129,22 +134,41 @@ impl VortexSeal {
         self
     }
 
-    /// The three keyed segments a writer stores with the file.
+    /// Attaches encoded per-column distribution statistics (`wyrd.col_stats.v1`)
+    /// to this seal's metadata segments.
+    #[must_use]
+    pub fn with_col_stats(mut self, col_stats: ByteBuffer) -> Self {
+        self.col_stats = Some(col_stats);
+        self
+    }
+
+    /// Encoded per-column distribution statistics segment (`wyrd.col_stats.v1`),
+    /// if present on this seal.
+    #[must_use]
+    pub fn col_stats_segment(&self) -> Option<&ByteBuffer> {
+        self.col_stats.as_ref()
+    }
+
+    /// The keyed segments a writer stores with the file (`KEY_TENANT`,
+    /// `KEY_SCHEMA`, `KEY_IDENTITY`, and optional `KEY_COL_STATS`).
     ///
     /// # Errors
     ///
     /// Returns [`VortexFormatError::Seal`] when the identity cannot be encoded.
-    pub fn segments(&self) -> Result<[(&'static str, ByteBuffer); 3], VortexFormatError> {
+    pub fn segments(&self) -> Result<Vec<(&'static str, ByteBuffer)>, VortexFormatError> {
         let identity = serde_json::to_vec(&self.identity)
             .map_err(|error| VortexFormatError::Seal(error.to_string()))?;
-        Ok([
-            (
-                KEY_TENANT,
-                ByteBuffer::copy_from(self.identity.tenant.as_bytes()),
-            ),
-            (KEY_SCHEMA, self.schema_ipc.clone()),
-            (KEY_IDENTITY, ByteBuffer::from(identity)),
-        ])
+        let mut segments = Vec::with_capacity(3 + usize::from(self.col_stats.is_some()));
+        segments.push((
+            KEY_TENANT,
+            ByteBuffer::copy_from(self.identity.tenant.as_bytes()),
+        ));
+        segments.push((KEY_SCHEMA, self.schema_ipc.clone()));
+        segments.push((KEY_IDENTITY, ByteBuffer::from(identity)));
+        if let Some(col_stats) = &self.col_stats {
+            segments.push((KEY_COL_STATS, col_stats.clone()));
+        }
+        Ok(segments)
     }
 
     /// The identity document.
@@ -208,10 +232,12 @@ impl VortexSeal {
             .metadata_segment(KEY_SCHEMA)
             .ok_or_else(|| SealRefusal::Invalid("the schema segment is missing".to_owned()))?
             .clone();
+        let col_stats = file.metadata_segment(KEY_COL_STATS).cloned();
         Ok(Self {
             identity,
             schema: Arc::new(schema),
             schema_ipc,
+            col_stats,
         })
     }
 

@@ -1309,12 +1309,13 @@ impl PreparedDistinctScan {
         top_q16: u32,
         dense_domain: Option<(i64, u32)>,
     ) -> DataFusionResult<Arc<plan::DistinctEngineLayout>> {
-        build_routed_layout_for_spec(
+        build_routed_layout_with_pool(
             &self.spec,
             self.effective_top_k,
             self.target_partitions,
             (est_rows, est_groups, top_q16),
             dense_domain,
+            Some(&self.pool),
         )
     }
 
@@ -1347,7 +1348,12 @@ impl PreparedDistinctScan {
                 .execute_empty_merge(layout, Arc::clone(&substrate.exec_metrics))
                 .await;
         }
-        let _ = ingest::plan_t1_budget(&layout, est_groups, est_rows.max(1), 1, &self.pool)?;
+        let (t1_est_groups, t1_est_rows) = if self.spec.has_filter && est_rows > 16_384 {
+            ((est_groups / 8).max(16), (est_rows / 8).max(16_384))
+        } else {
+            (est_groups, est_rows.max(1))
+        };
+        let _ = ingest::plan_t1_budget(&layout, t1_est_groups, t1_est_rows, 1, &self.pool)?;
 
         let hash_only_cols = composite_front_coded_hash_only_col_ids(&self.spec);
         let _hash_only_guard = (!hash_only_cols.is_empty()).then(|| {
@@ -1381,8 +1387,8 @@ impl PreparedDistinctScan {
 
         let t1_budget = ingest::plan_t1_budget(
             &layout,
-            est_groups,
-            est_rows.max(1),
+            t1_est_groups,
+            t1_est_rows,
             self.worker_count,
             &self.pool,
         )?;
@@ -2104,8 +2110,9 @@ fn estimate_group_shape_for_spec(
         }
     };
     let top_q16 = if est_rows > 0 && group_cols.len() == 1 {
-        let col_stats = stats.column_statistics.get(group_cols[0].0);
-        if col_stats
+        let col_idx = group_cols[0].0;
+        let col_stats = stats.column_statistics.get(col_idx);
+        let stat_top_q16 = if col_stats
             .and_then(|c| c.distinct_count.get_value().copied())
             .is_some_and(|n| n <= 1)
         {
@@ -2119,15 +2126,100 @@ fn estimate_group_shape_for_spec(
             u32::try_from(scaled.clamp(1, 1 << 16)).unwrap_or(1 << 16)
         } else {
             0
-        }
+        };
+        let footer_top_q16 = crate::oracle::vortex_scan::session_column_top_q16(
+            spec.vortex_source.vortex_session(),
+            spec.raw_schema.field(col_idx).name(),
+        );
+        stat_top_q16.max(footer_top_q16)
     } else {
         0
     };
     (est_groups, top_q16, dense_domain)
 }
 
+/// Returns `true` when expected maximum single-group owner load is unbounded
+/// or exceeds `owner_safe_rows`, indicating `Route::Pair` should be chosen up front.
+fn group_skew_exceeds_owner_capacity(
+    spec: &FusedDistinctRidersSpec,
+    est_rows: u64,
+    top_q16: u32,
+    owner_safe_rows: u64,
+) -> bool {
+    if est_rows == 0 {
+        return true;
+    }
+    if top_q16 > 0 && !spec.has_filter {
+        let expected_top_rows = (u128::from(est_rows) * u128::from(top_q16)) >> 16;
+        if expected_top_rows > u128::from(owner_safe_rows) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when a grouped distinct query qualifies for separated
+/// group-local ordinary rider accumulation (`Single`/`Final`, single integer
+/// group column, low cardinality).
+fn is_separated_group_rider_eligible(
+    spec: &FusedDistinctRidersSpec,
+    est_groups: u64,
+    dense_domain: Option<(i64, u32)>,
+) -> bool {
+    if spec.distinct_spec.output_mode.is_partial()
+        || spec.distinct_spec.riders.is_empty()
+        || spec.distinct_spec.group_cols.len() != 1
+    {
+        return false;
+    }
+    let logical_dt = match &spec.distinct_spec.group_cols[0].1 {
+        DataType::Dictionary(_, val_dt) => val_dt.as_ref(),
+        other => other,
+    };
+    let single_int = matches!(
+        logical_dt,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Timestamp(_, _)
+    );
+    single_int
+        && (est_groups <= 131_072 || dense_domain.is_some_and(|(_, span)| span <= 131_072))
+}
+
+/// Derives the single-group hash-table row ceiling on one owner from its memory grant.
+fn owner_safe_single_group_rows(
+    pair_rec_bytes: u64,
+    owners: usize,
+    pool: Option<&Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+) -> u64 {
+    let grant_floor = crate::oracle::engine::region::GRANT_FLOOR_BYTES;
+    let owner_grant = match pool {
+        Some(pool) => match pool.memory_limit() {
+            datafusion::execution::memory_pool::MemoryLimit::Finite(limit) => {
+                let avail = limit.saturating_sub(pool.reserved());
+                let share = u64::try_from(avail / owners.max(1)).unwrap_or(u64::MAX);
+                share.min(grant_floor)
+            }
+            datafusion::execution::memory_pool::MemoryLimit::Infinite
+            | datafusion::execution::memory_pool::MemoryLimit::Unknown => grant_floor,
+        },
+        None => grant_floor,
+    };
+    let single_group_table_budget = owner_grant / 4;
+    (single_group_table_budget / pair_rec_bytes.max(16)).max(16_384)
+}
+
 /// Builds the [`plan::DistinctEngineLayout`] after deciding group-vs-pair
 /// routing from cardinality, descending count-rider Top-K exclusion, and skew.
+#[cfg(test)]
 fn build_routed_layout_for_spec(
     spec: &FusedDistinctRidersSpec,
     effective_top_k: Option<DistinctTopKSpec>,
@@ -2135,11 +2227,31 @@ fn build_routed_layout_for_spec(
     shape: (u64, u64, u32),
     dense_domain: Option<(i64, u32)>,
 ) -> DataFusionResult<Arc<plan::DistinctEngineLayout>> {
+    build_routed_layout_with_pool(
+        spec,
+        effective_top_k,
+        target_partitions,
+        shape,
+        dense_domain,
+        None,
+    )
+}
+
+fn build_routed_layout_with_pool(
+    spec: &FusedDistinctRidersSpec,
+    effective_top_k: Option<DistinctTopKSpec>,
+    target_partitions: usize,
+    shape: (u64, u64, u32),
+    dense_domain: Option<(i64, u32)>,
+    pool: Option<&Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+) -> DataFusionResult<Arc<plan::DistinctEngineLayout>> {
     let (est_rows, est_groups, top_q16) = shape;
-    let provisional = plan::DistinctEngineLayout::try_new(
+    let separate_group_riders = is_separated_group_rider_eligible(spec, est_groups, dense_domain);
+    let provisional = plan::DistinctEngineLayout::try_new_with_rider_mode(
         &spec.distinct_spec,
         effective_top_k,
         false,
+        separate_group_riders,
     )?;
     let pair_rec_bytes =
         u64::try_from(provisional.fold.record.bytes().max(8)).unwrap_or(u64::MAX);
@@ -2175,17 +2287,21 @@ fn build_routed_layout_for_spec(
             crate::oracle::engine::region::GroupKeyKind::SignedInt
                 | crate::oracle::engine::region::GroupKeyKind::UnsignedInt
         );
+    let owners = target_partitions.min(1_usize << route_bits).max(1);
     let owner_safe_single_group_rows =
-        ((1_u64 << 20) / pair_rec_bytes.max(16)).max(16_384);
-    let dense_group_capacity_unsafe = is_integer_or_dense_group
-        && (descending_distinct_count_topk
-            || (target_partitions > 1
-                && top_q16 == 0
-                && (est_rows == 0 || est_rows > owner_safe_single_group_rows)));
+        owner_safe_single_group_rows(pair_rec_bytes, owners, pool);
+    let group_capacity_unsafe = (is_integer_or_dense_group && descending_distinct_count_topk)
+        || (target_partitions > 1
+            && group_skew_exceeds_owner_capacity(
+                spec,
+                est_rows,
+                top_q16,
+                owner_safe_single_group_rows,
+            ));
     let group_routed = !spec.distinct_spec.output_mode.is_partial()
         && !spec.distinct_spec.is_global()
         && !descending_rider_count_topk
-        && !dense_group_capacity_unsafe
+        && !group_capacity_unsafe
         && should_route_by_group_skewed(
             est_groups,
             route_bits,
@@ -2194,15 +2310,20 @@ fn build_routed_layout_for_spec(
             top_q16,
         );
     let chosen = if group_routed {
-        plan::DistinctEngineLayout::try_new(
+        plan::DistinctEngineLayout::try_new_with_rider_mode(
             &spec.distinct_spec,
             effective_top_k,
             true,
+            separate_group_riders,
         )?
     } else {
         provisional
     };
-    Ok(Arc::new(chosen.with_domain_hints(Some(est_groups), dense_domain)))
+    Ok(Arc::new(
+        chosen
+            .with_domain_hints(Some(est_groups), dense_domain)
+            .with_est_rows((est_rows > 0).then_some(est_rows)),
+    ))
 }
 
 #[cfg(test)]

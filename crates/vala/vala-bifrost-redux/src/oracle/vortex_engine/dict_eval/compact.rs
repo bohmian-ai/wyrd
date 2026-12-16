@@ -1006,9 +1006,12 @@ pub fn extract_prefix_delim_bytes(
     pattern: PrefixDelimPattern,
     check_tail_newline: bool,
 ) -> (&[u8], Option<(usize, usize)>) {
-    let host_start = if bytes.starts_with(b"http://") {
+    if bytes.len() < 9 || &bytes[..4] != b"http" {
+        return (bytes, None);
+    }
+    let host_start = if bytes[4..7] == *b"://" {
         7
-    } else if bytes.starts_with(b"https://") {
+    } else if bytes[4..8] == *b"s://" {
         8
     } else {
         return (bytes, None);
@@ -1124,7 +1127,11 @@ pub fn eval_native_prefix_delim_varbinview(
 /// Returns `true` when `bytes` begins with `prev_prefix` and (when
 /// `check_tail_newline` is set) has no newline byte in the trailing path.
 #[inline]
-fn matches_prev_prefix(bytes: &[u8], prev_prefix: &[u8], check_tail_newline: bool) -> bool {
+pub(crate) fn matches_prev_prefix(
+    bytes: &[u8],
+    prev_prefix: &[u8],
+    check_tail_newline: bool,
+) -> bool {
     let prefix_len = prev_prefix.len();
     bytes.len() >= prefix_len
         && bytes[..prefix_len] == *prev_prefix

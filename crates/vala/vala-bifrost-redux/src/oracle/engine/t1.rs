@@ -1082,6 +1082,30 @@ impl T1PoolRef<'_, '_> {
         Ok(true)
     }
 
+    /// Appends `(part, [u64; 4])` records into `pool_words`, coalescing
+    /// same-partition runs and updating `buffered` once; returns written count.
+    #[inline]
+    pub(super) fn try_append_4w_batch(&mut self, batch: &[(u32, [u64; 4])]) -> usize {
+        let (hdr, brecs, mut idx) = (T1_HDR_BYTES / 8, self.geo.block_recs, 0);
+        while idx < batch.len() {
+            let part = batch[idx].0;
+            let Some((b, u, base)) = self.reserve_slot(part) else {
+                break;
+            };
+            let (u_us, room, mut run) = (u as usize, brecs - (u as usize), 0);
+            while run < room && idx + run < batch.len() && batch[idx + run].0 == part {
+                let off = base + (u_us + run) * 4;
+                self.pool_words[off..off + 4].copy_from_slice(&batch[idx + run].1);
+                run += 1;
+            }
+            self.meta_words[hdr + (part as usize)] =
+                T1::pack_head(b, u + u32::try_from(run).unwrap_or(u32::MAX));
+            idx += run;
+        }
+        *self.buffered += idx as u64;
+        idx
+    }
+
     /// Flushes every buffered partition chain to `sink`, unlinking each block
     /// as it succeeds so retry after failure preserves exact-once delivery and
     /// polling `cancel` at partition and block transitions.

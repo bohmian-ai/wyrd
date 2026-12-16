@@ -1990,3 +1990,505 @@ async fn q28_streaming_cancellation_aborts_and_releases_pool() {
     assert!(err.to_string().contains("query cancelled"));
     assert_eq!(pool.reserved(), 0);
 }
+
+fn make_q28_cw_worker_parts(
+    pool: &Arc<dyn MemoryPool>,
+    having: Option<crate::oracle::fused::dictionary::countwalk::DictHavingCountFloor>,
+) -> (Arc<super::CountWalkScanShared>, Vec<u64>, Vec<u64>) {
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::scalar::ScalarValue;
+    use vortex::VortexSessionDefault as _;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("referer", DataType::Utf8View, true)]));
+    let session = VortexSession::default();
+    let base = build_q28_fused_plan(&schema, Vec::new(), &session);
+    let mut spec = (*base.spec).clone();
+    let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("referer", 0)),
+        Operator::NotEq,
+        Arc::new(Literal::new(ScalarValue::Utf8(Some(String::new())))),
+    ));
+    let pushed = datafusion::datasource::physical_plan::FileSource::try_pushdown_filters(
+        spec.vortex_source.as_ref(),
+        vec![pred],
+        &datafusion::config::ConfigOptions::default(),
+    )
+    .expect("pushdown");
+    spec.vortex_source = Arc::new(
+        pushed.updated_node.expect("node").downcast_ref::<VortexSource>().expect("vx").clone(),
+    );
+    let spec = Arc::new(spec);
+    let cancel = CancellationToken::new();
+    let mut lay = super::EngineCountWalkLayout::try_new(&spec, having, cancel.clone()).expect("lay");
+    lay.native_prefix_pattern = Some(crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern {
+        strip_www: true,
+    });
+    let cw_words = crate::oracle::engine::countwalk::countwalk_storage_words(lay.desc.words).expect("cw");
+    let shared = Arc::new(super::CountWalkScanShared {
+        scheduler: Arc::new(crate::oracle::vortex_engine::morsel::MorselScheduler::new(
+            &spec.file_scan_config, 1,
+        )),
+        scan_pool: Arc::new(super::SharedFileScanPool::empty()),
+        parallel_row_range: false,
+        spec,
+        layout: Arc::new(lay),
+        object_store: Arc::new(InMemory::new()),
+        cancel: Some(cancel),
+        work_diag: None,
+        substrate: super::DictGroupSubstrateMetrics {
+            files_opened: datafusion::physical_plan::metrics::Count::new(),
+            scans_built: datafusion::physical_plan::metrics::Count::new(),
+            segments_scanned: datafusion::physical_plan::metrics::Count::new(),
+            bytes_read: datafusion::physical_plan::metrics::Count::new(),
+            input_rows: datafusion::physical_plan::metrics::Count::new(),
+        },
+        pool: Arc::clone(pool),
+        next_part_id: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+        worker_count: 1,
+        t1_words: 65_536,
+        cw_words,
+        worker_barrier: None,
+        active_workers: None,
+    });
+    let (t1_buf, cw_buf) = (vec![0_u64; shared.t1_words], vec![0_u64; shared.cw_words]);
+    (shared, t1_buf, cw_buf)
+}
+
+pub(super) fn open_cw_test_worker<'a>(
+    shared: &'a super::CountWalkScanShared,
+    t1_buf: &'a mut [u64],
+    cw_buf: &'a mut [u64],
+    pool: &Arc<dyn MemoryPool>,
+) -> super::CountWalkWorkerState<'a> {
+    use crate::oracle::engine::t1::{T1, T1Plan};
+    use crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage;
+    use vortex::array::VortexSessionExecute as _;
+    super::CountWalkWorkerState {
+        shared,
+        t1: T1::try_open(t1_buf, &shared.layout.desc, T1Plan::default()).expect("t1"),
+        cw: crate::oracle::engine::countwalk::CountWalk::try_open(
+            cw_buf,
+            shared.layout.cw_plan.clone(),
+        )
+        .expect("cw"),
+        store: crate::oracle::engine::block_store::BlockStore::new(
+            super::COUNTWALK_PARTS,
+            shared.layout.desc.words,
+            FusedReservation::new("b", pool),
+        )
+        .expect("bs"),
+        lane: PreparedLaneStorage::try_new(Some(FusedReservation::new("l", pool))).expect("ln"),
+        ctx: shared.spec.vortex_source.vortex_session().create_execution_ctx(),
+        derived_res: FusedReservation::new("d", pool),
+        derived_caches: super::DerivedDictCodeCache::new(pool),
+        seen_dicts: HashMap::new(),
+        code_counter: super::LocalCodeCounter::new(),
+        active_cw_dict_key: (u8::MAX, 0, 0, 0),
+        decline_counts: crate::oracle::engine::countwalk::CountWalkDeclineCounts::default(),
+        local_parts: Vec::new(),
+        null_group: super::NullGroupState::with_pool("n", pool),
+        scan_counts: super::WorkerScanCounts::default(),
+        segments_scanned: 0,
+        input_rows: 0,
+        fc_scratch: None,
+        live_scratch: Vec::new(),
+        chunk_scratch: super::CountWalkChunkScratch::new(pool),
+        active_borrowed: None,
+        miss_buf: Vec::new(),
+    }
+}
+
+fn open_q28_test_worker<'a>(
+    shared: &'a super::CountWalkScanShared,
+    t1_buf: &'a mut [u64],
+    cw_buf: &'a mut [u64],
+    pool: &Arc<dyn MemoryPool>,
+    id_key: super::DictCacheKey,
+    entry: super::RetainedCountWalkDict,
+) -> super::CountWalkWorkerState<'a> {
+    let mut w = open_cw_test_worker(shared, t1_buf, cw_buf, pool);
+    w.seen_dicts.insert(id_key, entry.clone());
+    w.local_parts.push((0, super::RetainedPartSource::Dict(entry.dict_slice)));
+    w.active_cw_dict_key = id_key;
+    w
+}
+
+fn merge_q28_worker_batches(
+    w: super::CountWalkWorkerState<'_>,
+    shared: &Arc<super::CountWalkScanShared>,
+    pool: &Arc<dyn MemoryPool>,
+) -> HashMap<String, (f64, i64, String)> {
+    let (mut t1, cw, mut store, local_parts, lane, null_group) =
+        (w.t1, w.cw, w.store, w.local_parts, w.lane, w.null_group);
+    cw.finish(&mut t1, &mut store).expect("cw_fin");
+    t1.finish(&mut store).expect("t1_fin");
+    let max_pid = local_parts.iter().map(|(id, _)| *id as usize + 1).max().unwrap_or(0);
+    let mut parts_by_id: Vec<Option<super::RetainedPartSource>> = (0..max_pid).map(|_| None).collect();
+    for (id, src) in local_parts {
+        parts_by_id[id as usize] = Some(src);
+    }
+    let merge_shared = Arc::new(super::CountWalkMergeShared {
+        stores: vec![store],
+        parts_by_id,
+        layout: Arc::clone(&shared.layout),
+        spec: Arc::clone(&shared.spec),
+        top_k: None,
+        global_floor: None,
+        next_part: std::sync::atomic::AtomicUsize::new(0),
+        cancel: CancellationToken::new(),
+        cancel_flag: crate::oracle::engine::topk::CancelFlag::new(CancellationToken::new()),
+        pool: Arc::clone(pool),
+        work_diag: None,
+    });
+    let out = super::run_countwalk_merge_worker(0, Arc::clone(&merge_shared)).expect("merge");
+    let map = collect_q28_result_map(&out.batches);
+    drop((out, merge_shared, lane, null_group));
+    map
+}
+
+#[test]
+fn q28_sparse_cache_hit_skips_original_bytes_and_reuses_entries() {
+    use crate::oracle::engine::key::fp128_bytes;
+    use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
+    use crate::storage::file_cache::DictFingerprintTable;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::VarBinViewArray;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let (shared, mut t1_buf, mut cw_buf) = make_q28_cw_worker_parts(&pool, None);
+    let raw = ["", "https://www.alpha.example/z", "https://beta.example/b", "https://gamma.example/c"];
+    let fps: Vec<[u64; 2]> = raw.iter().map(|s| fp128_bytes(s.as_bytes())).collect();
+    let enc: Vec<Vec<u8>> = raw.iter().map(|s| [&[0_u8][..], s.as_bytes()].concat()).collect();
+    let vals = VarBinViewArray::from_iter_bin(enc.iter().map(Vec::as_slice)).into_array();
+    let fp_entry = Arc::new(CachedFrontCodedFingerprintsEntry::new_for_test(
+        DictFingerprintTable { fingerprints: fps.into_boxed_slice(), validity: None },
+        vals,
+    ));
+    let dict_slice = DictValuesSlice::FrontCodedFingerprints(Arc::clone(&fp_entry));
+    let k = dict_slice.identity_key();
+    let id_key = (k.0, k.1, k.2, 0);
+    let mut entry = super::RetainedCountWalkDict {
+        _source: VarBinViewArray::from_iter_str(["x"]).into_array(),
+        dict_slice, dict_len: 4, is_sorted: false, has_newline: false, base_part_id: 0, flushes_done: 0,
+    };
+    let mut w = open_q28_test_worker(&shared, &mut t1_buf, &mut cw_buf, &pool, id_key, entry.clone());
+    let pred = shared.spec.vortex_source.predicate();
+    fp_entry.reset_resolve_block_calls();
+    w.flush_borrowed_live_code_chunk(id_key, &entry, &[(0, 1), (1, 1), (2, 1)], pred, true).expect("c0");
+    assert_eq!(fp_entry.resolve_block_calls(), 3);
+    assert!(w.derived_caches.get(id_key, 0).is_none(), "first pass must bypass sparse cache");
+    w.flush_active_borrowed().expect("flush0");
+    entry.flushes_done = 1;
+    fp_entry.reset_resolve_block_calls();
+    w.flush_borrowed_live_code_chunk(id_key, &entry, &[(0, 2), (1, 3), (2, 4)], pred, true).expect("c1");
+    assert_eq!(fp_entry.resolve_block_calls(), 3);
+    w.flush_active_borrowed().expect("flush1");
+    fp_entry.reset_resolve_block_calls();
+    w.flush_borrowed_live_code_chunk(id_key, &entry, &[(0, 1), (1, 2), (2, 5)], pred, true).expect("c2");
+    assert_eq!(fp_entry.resolve_block_calls(), 0, "cache hits must not revisit original dict bytes");
+    w.flush_active_borrowed().expect("flush2");
+    w.clear_segment_derived_state();
+    drop(w);
+    drop((shared, fp_entry));
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
+fn q28_sparse_cache_budget_ceiling_falls_back_to_streaming() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    let mut cache = super::DerivedDictCodeCache::new(&pool);
+    let id_key = (1_u8, 0x1234, 2_000_000, 0);
+    assert!(cache.activate_dict(id_key, 2_000_000).is_some());
+    for code in 0..550_000_u32 {
+        cache.insert(
+            id_key,
+            super::DerivedCodeCacheEntry {
+                fp: [u64::from(code), 1],
+                orig_len_u32: 32,
+                rep_code: code,
+                predicate_pass: super::DerivedCodeCacheEntry::STATE_VALID,
+            },
+        );
+        assert!(cache.budget.res.reserved() <= (16 << 20), "cache exceeded 16 MiB ceiling");
+    }
+    assert!(cache.get(id_key, 0).is_some(), "cached prefix entries remain hit-accessible");
+    assert!(cache.get(id_key, 540_000).is_none(), "post-ceiling codes fall back to streaming");
+    drop(cache);
+    assert_eq!(pool.reserved(), 0, "drop must release cache reservation without clear()");
+}
+
+#[test]
+fn q28_frozen_cache_streaming_preserves_exact_row_counts() {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::mask::Mask;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    let (shared, mut t1_buf, mut cw_buf) = make_q28_cw_worker_parts(&pool, None);
+    let vbv = VarBinViewArray::from_iter_str([
+        "https://www.alpha.example/z", "http://alpha.example/a", "https://beta.example/b",
+    ]);
+    let dict_slice = DictValuesSlice::VarBinView { values: vbv, validity: Mask::AllTrue(3) };
+    let k = dict_slice.identity_key();
+    let id_key = (k.0, k.1, k.2, 0);
+    let entry = super::RetainedCountWalkDict {
+        _source: VarBinViewArray::from_iter_str(["x"]).into_array(),
+        dict_slice, dict_len: 3, is_sorted: false, has_newline: false, base_part_id: 0, flushes_done: 1,
+    };
+    let mut w = open_q28_test_worker(&shared, &mut t1_buf, &mut cw_buf, &pool, id_key, entry.clone());
+    assert!(w.derived_caches.activate_dict(id_key, 2_000_000).is_some());
+    for code in 512..550_000_u32 {
+        w.derived_caches.insert(id_key, super::DerivedCodeCacheEntry {
+            fp: [u64::from(code), 1], orig_len_u32: 16, rep_code: code,
+            predicate_pass: super::DerivedCodeCacheEntry::STATE_VALID,
+        });
+    }
+    assert!(w.derived_caches.get(id_key, 0).is_none());
+    w.flush_borrowed_live_code_chunk(id_key, &entry, &[(0, 4), (1, 5)], None, true).expect("c1");
+    w.flush_borrowed_live_code_chunk(id_key, &entry, &[(1, 2), (2, 7)], None, true).expect("c2");
+    assert!(w.derived_caches.get(id_key, 0).is_none());
+    w.flush_active_borrowed().expect("flush");
+    let map = merge_q28_worker_batches(w, &shared, &pool);
+    assert_eq!(map.len(), 2);
+    let alpha = map.get("alpha.example").expect("alpha");
+    assert!((alpha.0 - (262.0 / 11.0)).abs() < 1e-9);
+    assert_eq!((alpha.1, alpha.2.as_str()), (11, "http://alpha.example/a"));
+    let beta = map.get("beta.example").expect("beta");
+    assert!((beta.0 - 22.0).abs() < 1e-9);
+    assert_eq!((beta.1, beta.2.as_str()), (7, "https://beta.example/b"));
+    drop(shared);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
+fn q28_cross_chunk_uninterrupted_run_and_unsorted_min() {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::mask::Mask;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let (shared, mut t1_buf, mut cw_buf) = make_q28_cw_worker_parts(&pool, None);
+    let vals: Vec<String> = (0..16_400_usize)
+        .map(|i| {
+            if i == 16_399 {
+                "http://alpha.example/a_min".to_owned()
+            } else if i >= 16_380 {
+                format!("https://www.alpha.example/z{i:05}")
+            } else {
+                format!("https://beta.example/p{i:05}")
+            }
+        })
+        .collect();
+    let vbv = VarBinViewArray::from_iter_str(vals.iter().map(String::as_str));
+    let dict_slice = DictValuesSlice::VarBinView { values: vbv, validity: Mask::AllTrue(16_400) };
+    let k = dict_slice.identity_key();
+    let id_key = (k.0, k.1, k.2, 0);
+    let entry = super::RetainedCountWalkDict {
+        _source: VarBinViewArray::from_iter_str(["x"]).into_array(),
+        dict_slice, dict_len: 16_400, is_sorted: false, has_newline: false,
+        base_part_id: 0, flushes_done: 0,
+    };
+    let mut w = open_q28_test_worker(&shared, &mut t1_buf, &mut cw_buf, &pool, id_key, entry.clone());
+    let c1: Vec<(u32, u64)> = (0..16_384_u32).map(|c| (c, 1)).collect();
+    let c2: Vec<(u32, u64)> = (16_384..16_400_u32).map(|c| (c, 1)).collect();
+    w.flush_borrowed_live_code_chunk(id_key, &entry, &c1, None, true).expect("c1");
+    assert!(w.chunk_scratch.carried.active, "run must stay carried across chunk boundary");
+    assert_eq!(w.store.total_records(), 0);
+    w.flush_borrowed_live_code_chunk(id_key, &entry, &c2, None, true).expect("c2");
+    assert_eq!(w.chunk_scratch.carried.count, 20);
+    assert_eq!(w.chunk_scratch.carried.min_code, 16_399);
+    w.flush_active_borrowed().expect("flush");
+    w.clear_segment_derived_state();
+    drop(w);
+    drop(shared);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
+fn q28_forced_fp128_collision_confirmation_keeps_buckets_separate() {
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::mask::Mask;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let (shared, _, _) = make_q28_cw_worker_parts(&pool, None);
+    let vbv = VarBinViewArray::from_iter_str([
+        "https://www.alpha.example/p0",
+        "https://beta.example/p1",
+        "http://alpha.example/a2",
+    ]);
+    let dict_slice = DictValuesSlice::VarBinView { values: vbv, validity: Mask::AllTrue(3) };
+    let mut scratch = super::CountWalkChunkScratch::new(&pool);
+    scratch.prepare_for_borrowed_chunk(3).expect("prep");
+    let mut fc_scratch = None;
+    let mut ctx = super::BorrowedDerivedCtx {
+        dict_slice: &dict_slice,
+        fc_scratch: &mut fc_scratch,
+        pattern: shared.layout.native_prefix_pattern,
+        check_tail_newline: false,
+    };
+    let forced_fp = [0xDEAD_BEEF_1234_5678, 0xCAFE_BABE_8765_4321];
+    let shape = (shared.layout.as_ref(), false, true);
+    scratch.fold_or_carry_cached(shape, (0, 3, 28), forced_fp, &mut ctx).expect("c0");
+    scratch.fold_or_carry_cached(shape, (1, 5, 23), forced_fp, &mut ctx).expect("c1");
+    scratch.fold_or_carry_cached(shape, (2, 7, 23), forced_fp, &mut ctx).expect("c2");
+    scratch.flush_carried_derived_with_ctx(shape, Some(&mut ctx)).expect("flush");
+    assert_eq!(scratch.table.buckets.len(), 2);
+    assert_eq!(scratch.table.buckets[0].count, 10);
+    assert_eq!(scratch.table.buckets[0].min_code, 2);
+    assert_eq!(scratch.table.buckets[1].count, 5);
+    assert_eq!(scratch.table.buckets[1].min_code, 1);
+    scratch.release_all();
+    drop(shared);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
+fn q28_multi_flush_unsorted_min_separate_parts_and_having_floor() {
+    use crate::oracle::fused::dictionary::countwalk::DictHavingCountFloor;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::mask::Mask;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let having = Some(DictHavingCountFloor { count_agg_idx: 1, min_count: 100_001 });
+    let (shared, mut t1_buf, mut cw_buf) = make_q28_cw_worker_parts(&pool, having);
+    let vals: Vec<String> = (0..16_502_usize)
+        .map(|i| match i {
+            0 => "https://www.shared.example/zzz".to_owned(),
+            16_400 => "http://shared.example/aaa".to_owned(),
+            16_401 => "https://below.example/x".to_owned(),
+            _ => format!("https://h{i:05}.example/p"),
+        })
+        .collect();
+    let vbv = VarBinViewArray::from_iter_str(vals.iter().map(String::as_str));
+    let dict_slice = DictValuesSlice::VarBinView { values: vbv, validity: Mask::AllTrue(16_502) };
+    let k = dict_slice.identity_key();
+    let id_key = (k.0, k.1, k.2, 0);
+    let entry = super::RetainedCountWalkDict {
+        _source: VarBinViewArray::from_iter_str(["x"]).into_array(),
+        dict_slice, dict_len: 16_502, is_sorted: false, has_newline: false,
+        base_part_id: 0, flushes_done: 0,
+    };
+    let mut w = open_q28_test_worker(&shared, &mut t1_buf, &mut cw_buf, &pool, id_key, entry.clone());
+    let c1: Vec<(u32, u64)> = (0..16_384_u32).map(|c| (c, if c == 0 { 60_000 } else { 1 })).collect();
+    let c2: Vec<(u32, u64)> = (16_384..16_502_u32)
+        .map(|c| (c, if c == 16_400 { 40_001 } else if c == 16_401 { 100_000 } else { 1 }))
+        .collect();
+    w.flush_borrowed_live_code_chunk(id_key, &entry, &c1, None, true).expect("c1");
+    w.flush_borrowed_live_code_chunk(id_key, &entry, &c2, None, true).expect("c2");
+    w.flush_active_borrowed().expect("flush");
+    w.clear_segment_derived_state();
+    assert!(w.seen_dicts.is_empty());
+    let mut part_ids: Vec<u32> = w.local_parts.iter().map(|(id, _)| *id).collect();
+    part_ids.sort_unstable();
+    part_ids.dedup();
+    assert!(part_ids.len() >= 2 && part_ids.len() == w.local_parts.len(), "distinct part_ids required");
+    let map = merge_q28_worker_batches(w, &shared, &pool);
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.get("shared.example").expect("shared").1, 100_001);
+    assert_eq!(map.get("shared.example").expect("shared").2, "http://shared.example/aaa");
+    drop(shared);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
+fn q28_inline_not_eq_empty_rejects_null_sql_three_valued() {
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, IsNullExpr, Literal, NotExpr};
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::scalar::ScalarValue;
+
+    let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("referer", 0));
+    let eq_empty: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::clone(&col), Operator::Eq, Arc::new(Literal::new(ScalarValue::Utf8(Some(String::new())))),
+    ));
+    let not_eq_empty: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(Arc::clone(&eq_empty)));
+    let neq_empty: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::clone(&col), Operator::NotEq, Arc::new(Literal::new(ScalarValue::Utf8(Some(String::new())))),
+    ));
+    let not_is_null: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(Arc::new(IsNullExpr::new(Arc::clone(&col)))));
+    let eq_or_null: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        eq_empty, Operator::Or, Arc::new(IsNullExpr::new(Arc::clone(&col))),
+    ));
+    let and_not_null: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        neq_empty, Operator::And, not_is_null.clone(),
+    ));
+    assert_eq!(super::eval_inline_str_pred_value(&not_eq_empty, "referer", None), Some(false));
+    assert_eq!(super::eval_inline_str_pred_value(&not_eq_empty, "referer", Some(b"")), Some(false));
+    assert_eq!(super::eval_inline_str_pred_value(&not_eq_empty, "referer", Some(b"https://a.example/x")), Some(true));
+    assert_eq!(super::eval_inline_str_pred_value(&not_is_null, "referer", None), Some(false));
+    assert_eq!(super::eval_inline_str_pred_value(&not_is_null, "referer", Some(b"")), Some(true));
+    assert_eq!(super::eval_inline_str_pred_value(&eq_or_null, "referer", None), Some(true));
+    assert_eq!(super::eval_inline_str_pred_value(&eq_or_null, "referer", Some(b"https://a.example/x")), Some(false));
+    assert_eq!(super::eval_inline_str_pred_value(&and_not_null, "referer", None), Some(false));
+    assert_eq!(super::eval_inline_str_pred_value(&and_not_null, "referer", Some(b"https://a.example/x")), Some(true));
+}
+
+#[test]
+fn q28_varbin_view_distinct_validity_does_not_alias_cache() {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let (shared, mut t1_buf, mut cw_buf) = make_q28_cw_worker_parts(&pool, None);
+    let base = VarBinViewArray::from_iter_str(["https://alpha.example/a", "https://beta.example/b"]);
+    let nullable_dt = base.dtype().as_nullable();
+    let v_all = VarBinViewArray::new_handle(
+        base.views_handle().clone(), base.data_buffers().to_vec().into(), nullable_dt.clone(), Validity::AllValid,
+    ).into_array();
+    let v_null0 = VarBinViewArray::new_handle(
+        base.views_handle().clone(), base.data_buffers().to_vec().into(), nullable_dt, Validity::from_iter([false, true]),
+    ).into_array();
+    let mut w = open_cw_test_worker(&shared, &mut t1_buf, &mut cw_buf, &pool);
+    let (k1, _) = w.retain_dict_entry(&v_all).expect("r1").expect("k1");
+    let (k2, _) = w.retain_dict_entry(&v_null0).expect("r2").expect("k2");
+    assert_ne!(k1, k2, "VarBinView views sharing buffer with distinct validity must not alias");
+    let c_all = PrimitiveArray::from_iter([0_u32]).into_array();
+    let c_null0 = PrimitiveArray::from_iter([0_u32, 1_u32]).into_array();
+    assert!(w.try_consume_local_code_countwalk(&v_all, c_all, &[]).expect("c1"));
+    w.flush_pending_counter().expect("f1");
+    assert!(w.try_consume_local_code_countwalk(&v_null0, c_null0, &[]).expect("c2"));
+    w.flush_pending_counter().expect("f2");
+    w.flush_active_borrowed().expect("flush");
+    w.clear_segment_derived_state();
+    let map = merge_q28_worker_batches(w, &shared, &pool);
+    assert_eq!(map.values().map(|v| v.1).sum::<i64>(), 2, "NULL code 0 in second array must not alias v_all");
+    assert_eq!(map.get("alpha.example").expect("alpha").1, 1);
+    assert_eq!(map.get("beta.example").expect("beta").1, 1);
+    drop(shared);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
+fn q28_prefix_run_fuses_sorted_and_unsorted_without_first_pass_cache() {
+    use vortex::array::{IntoArray as _, arrays::VarBinViewArray};
+    use vortex::mask::Mask;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let (shared, mut t1_buf, mut cw_buf) = make_q28_cw_worker_parts(&pool, None);
+    let unsorted = ["https://www.alpha.example/z", "http://alpha.example/a", "http://alpha.example/b"];
+    let sorted = ["http://alpha.example/a", "http://alpha.example/b", "https://www.alpha.example/z"];
+    for (is_sorted, urls, exp_min) in [(false, unsorted, 1_u32), (true, sorted, 0_u32)] {
+        let dict_slice = DictValuesSlice::VarBinView {
+            values: VarBinViewArray::from_iter_str(urls), validity: Mask::AllTrue(3),
+        };
+        let k = dict_slice.identity_key();
+        let id_key = (k.0, k.1, k.2, 0);
+        let entry = super::RetainedCountWalkDict {
+            _source: VarBinViewArray::from_iter_str(["x"]).into_array(),
+            dict_slice, dict_len: 3, is_sorted, has_newline: false, base_part_id: 0, flushes_done: 0,
+        };
+        let mut w = open_q28_test_worker(&shared, &mut t1_buf, &mut cw_buf, &pool, id_key, entry.clone());
+        let pred = shared.spec.vortex_source.predicate();
+        w.flush_borrowed_live_code_chunk(id_key, &entry, &[(0, 2), (1, 3), (2, 4)], pred, true).expect("c");
+        assert_eq!((w.chunk_scratch.carried.count, w.chunk_scratch.carried.min_code), (9, exp_min));
+        assert_eq!(w.derived_caches.budget.res.reserved(), 0, "first pass must allocate 0 cache bytes");
+        w.flush_active_borrowed().expect("flush");
+        let map = merge_q28_worker_batches(w, &shared, &pool);
+        assert_eq!((map.get("alpha.example").expect("a").1, map.get("alpha.example").expect("a").2.as_str()), (9, "http://alpha.example/a"));
+    }
+    drop(shared);
+    assert_eq!(pool.reserved(), 0);
+}

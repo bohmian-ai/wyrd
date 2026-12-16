@@ -1108,6 +1108,9 @@ impl OracleTableProvider {
             cache_writes,
             Some(scan_concurrency),
         );
+        if allow_exact {
+            attach_persisted_top_q16(source.as_ref(), &files, &planned);
+        }
         record_pre_pruned_metrics(source.as_ref(), pruned_stats, pruned_bloom);
         hot_file_scan_with_statistics(
             source,
@@ -1186,10 +1189,34 @@ fn exact_persisted_statistics(
         .filter_map(|entry| {
             entry
                 .as_ref()
-                .map(|cached| (cached.file().footer(), cached.storage_schema().as_ref()))
+                .map(|cached| (cached.file(), cached.storage_schema().as_ref()))
         })
         .collect();
-    crate::vortex::evidence::exact_vortex_statistics(required_schema, &validated)
+    crate::vortex::evidence::exact_vortex_statistics_from_files(required_schema, &validated)
+}
+
+/// Attaches merged `wyrd.col_stats.v1` heavy-hitter `top_q16` shares from
+/// validated cached footers onto `source`'s scan session.
+fn attach_persisted_top_q16(
+    source: &dyn FileSource,
+    files: &[HotFileSource],
+    planned: &PlannedFiles,
+) {
+    if files.len() != planned.footers.len() || !planned.footers.iter().all(Option::is_some) {
+        return;
+    }
+    let vfiles: Vec<&vortex::file::VortexFile> = planned
+        .footers
+        .iter()
+        .filter_map(|entry| entry.as_ref().map(|cached| cached.file()))
+        .collect();
+    if let Some(merged) = crate::vortex::evidence::merged_column_distribution_stats(&vfiles) {
+        let top_q16_map = merged
+            .into_iter()
+            .map(|(name, stats)| (name, stats.summary.top_q16))
+            .collect();
+        super::super::vortex_scan::set_source_column_top_q16(source, top_q16_map);
+    }
 }
 
 /// Records truthful pre-scan statistics and bloom pruning counts on `source`

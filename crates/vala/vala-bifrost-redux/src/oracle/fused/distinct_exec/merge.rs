@@ -14,18 +14,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::oracle::engine::RecordDesc;
 use crate::oracle::engine::block_store::BlockStore;
-use crate::oracle::engine::fold_record;
-use crate::oracle::engine::key::{KeyHash, MAX_ROUTE_BITS, SUB_SPLIT_BITS};
-use crate::oracle::engine::owner::{
-    OwnerFold, PartitionEntry, PartitionInput, fill_threshold, fold_one_round_with_recovery,
-    owner_share,
-};
 use crate::oracle::engine::region::{
-    OWNER_TABLE_CAP_DEFAULT, OwnedOutput, OwnerPlan, OwnerRegion, RegionLayout, ResultForm,
+    OWNER_HDR_BYTES, OWNER_TABLE_CAP_DEFAULT, OwnedOutput, OwnerPlan, OwnerRegion, RUN_DIR_OFF,
+    RegionLayout, ResultForm,
 };
 use crate::oracle::engine::t1::{BlockSink, PARTITION_MIN_BITS, partition_bits};
 use crate::oracle::engine::topk::{
     CANCEL_POLL_INTERVAL, CancelFlag, check_cancel, unpack_u32_pair,
+};
+use crate::oracle::engine::{
+    fold_record, record_null_seen, record_valid, set_record_null_seen, set_record_valid,
 };
 use crate::oracle::fused::memory::{FusedReservation, abort_and_drain_join_set};
 use crate::oracle::memory::TrackedReservation;
@@ -33,7 +31,13 @@ use crate::oracle::memory::TrackedReservation;
 use super::ingest::WorkerIngestResult;
 use super::metrics::DistinctExecutionMetrics;
 use super::output::{emit_acc_output_batch, emit_partial_output_batch, visit_owned_output_records};
-use super::plan::{DistinctEngineLayout, TextPart};
+use super::plan::{DistinctEngineLayout, GroupRiderTable, TextPart};
+
+use crate::oracle::engine::key::{KeyHash, MAX_ROUTE_BITS, SUB_SPLIT_BITS};
+use crate::oracle::engine::owner::{
+    OwnerFold, PartitionEntry, PartitionInput, fill_threshold, fold_one_round_with_recovery,
+    owner_share,
+};
 
 /// Maximum doubling retries when initial bounded region sizing underestimates
 /// distinct groups while memory-pool headroom remains available.
@@ -107,6 +111,8 @@ pub(crate) struct OwnerFoldStats {
     pub(crate) sub_retries: u64,
     pub(crate) region_growth_retries: u64,
     pub(crate) max_heap_len: usize,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) dense_r1_converted: bool,
 }
 
 /// Summary telemetry returned from [`execute_engine_merge`] to scan probes.
@@ -426,6 +432,7 @@ pub(crate) fn fold_two_round_with_retry(
                         sub_retries: total_sub_retries,
                         region_growth_retries: total_region_growth_retries,
                         max_heap_len,
+                        ..OwnerFoldStats::default()
                     },
                 ));
             }
@@ -485,19 +492,22 @@ pub(crate) async fn execute_engine_merge(
 /// Collected worker stores, text parts/reservations, and totals prepared for merge.
 struct CollectedWorkerInputs {
     stores: Vec<BlockStore>,
+    group_riders: Option<GroupRiderTable>,
     text_parts: Vec<Vec<TextPart>>,
     text_reservations: Vec<FusedReservation>,
     partial_arg_reps: HashMap<[u64; 2], u64>,
     total_records: usize,
 }
 
-/// Unpacks finished worker ingest outputs and records owner assignment metrics.
+/// Unpacks finished worker ingest outputs, merges separated group-local rider
+/// tables, and records owner assignment metrics.
 fn collect_worker_inputs(
     layout: &DistinctEngineLayout,
     workers: Vec<WorkerIngestResult>,
     metrics: Option<&DistinctExecutionMetrics>,
-) -> CollectedWorkerInputs {
+) -> DataFusionResult<CollectedWorkerInputs> {
     let mut stores = Vec::with_capacity(workers.len());
+    let mut merged_group_riders: Option<GroupRiderTable> = None;
     let mut text_parts: Vec<Vec<TextPart>> = Vec::with_capacity(workers.len());
     let mut text_reservations = Vec::with_capacity(workers.len());
     let mut partial_arg_reps: HashMap<[u64; 2], u64> = HashMap::new();
@@ -509,6 +519,12 @@ fn collect_worker_inputs(
         total_records = total_records.saturating_add(w.block_store.total_records());
         total_bytes = total_bytes.saturating_add(w.block_store.reserved_bytes());
         stores.push(w.block_store);
+        if let Some(w_gr) = w.group_riders {
+            match &mut merged_group_riders {
+                Some(acc) => acc.merge_from(w_gr)?,
+                None => merged_group_riders = Some(w_gr),
+            }
+        }
         text_parts.push(w.text_parts);
         text_reservations.push(w.text_res);
         if track_partial_reps {
@@ -520,13 +536,243 @@ fn collect_worker_inputs(
     if let Some(m) = metrics {
         m.record_owner_assignment(total_records, total_bytes);
     }
-    CollectedWorkerInputs {
+    Ok(CollectedWorkerInputs {
         stores,
+        group_riders: merged_group_riders,
         text_parts,
         text_reservations,
         partial_arg_reps,
         total_records,
+    })
+}
+
+type CombinedGroupEntries<'a> = Vec<(Option<&'a [u64]>, Option<&'a [u64]>)>;
+
+fn count_and_collect_owned_records<'a>(
+    outputs: &'a [OwnedOutput],
+    form: ResultForm,
+    rw: usize,
+    dst: Option<&mut Vec<&'a [u64]>>,
+) -> usize {
+    let mut total = 0_usize;
+    let mut out_vec = dst;
+    for out in outputs {
+        let words = out.words();
+        if words.is_empty() {
+            continue;
+        }
+        let (len, _) = unpack_u32_pair(words[0]);
+        if len == 0 {
+            continue;
+        }
+        match form {
+            ResultForm::CountTopK { .. } => {
+                let start = OWNER_HDR_BYTES / 8;
+                let end = start + (len as usize) * rw;
+                total = total.saturating_add(len as usize);
+                if let Some(v) = out_vec.as_deref_mut() {
+                    v.extend(words[start..end].chunks_exact(rw));
+                }
+            }
+            ResultForm::Runs => {
+                let (_, num_runs) = unpack_u32_pair(words[1]);
+                for r in 0..num_runs as usize {
+                    let (off_bytes, count) = unpack_u32_pair(words[RUN_DIR_OFF / 8 + r]);
+                    if count == 0 {
+                        continue;
+                    }
+                    let start = (off_bytes as usize) / 8;
+                    let end = start + (count as usize) * rw;
+                    total = total.saturating_add(count as usize);
+                    if let Some(v) = out_vec.as_deref_mut() {
+                        v.extend(words[start..end].chunks_exact(rw));
+                    }
+                }
+            }
+            #[cfg(test)]
+            ResultForm::KeyTopK { .. } => unreachable!("distinct_exec never uses KeyTopK"),
+        }
     }
+    total
+}
+
+/// Collects combined `(dist_acc_opt, rider_rec_opt)` entries preserving all
+/// DISTINCT groups and all rider-only groups (whose distinct args were all
+/// NULL), charging all temporary buffers against [`FusedReservation`] before allocating.
+fn build_combined_group_entries<'a>(
+    outputs: &'a [OwnedOutput],
+    form: ResultForm,
+    dist_rw: usize,
+    group_riders: &'a GroupRiderTable,
+    pool: &Arc<dyn MemoryPool>,
+    cancel: &CancellationToken,
+) -> DataFusionResult<(CombinedGroupEntries<'a>, FusedReservation)> {
+    let dist_count = count_and_collect_owned_records(outputs, form, dist_rw, None);
+    let gr_count = group_riders.occupied_count();
+    let max_entries = dist_count.saturating_add(gr_count);
+    let mut tmp_res = FusedReservation::new("DistinctCombinedMergeTmp", pool);
+    let dist_vec_bytes = dist_count.saturating_mul(std::mem::size_of::<&[u64]>());
+    let map_bytes = crate::oracle::engine::hashmap_backing_bytes::<(u64, u64), usize>(dist_count);
+    let entries_bytes = max_entries
+        .saturating_mul(std::mem::size_of::<(Option<&[u64]>, Option<&[u64]>)>())
+        .saturating_add(dist_count);
+    tmp_res.sync_exact(dist_vec_bytes + map_bytes + entries_bytes)?;
+
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(max_entries)
+        .map_err(|e| DataFusionError::ResourcesExhausted(format!("combined vec alloc: {e}")))?;
+    if dist_count == 0 {
+        for rider_rec in group_riders.iter_occupied() {
+            entries.push((None, Some(rider_rec)));
+        }
+        return Ok((entries, tmp_res));
+    }
+
+    let mut dist_records = Vec::new();
+    dist_records.try_reserve_exact(dist_count).map_err(|e| {
+        DataFusionError::ResourcesExhausted(format!("combined dist vec alloc: {e}"))
+    })?;
+    count_and_collect_owned_records(outputs, form, dist_rw, Some(&mut dist_records));
+
+    let mut dist_map = HashMap::new();
+    dist_map
+        .try_reserve(dist_count)
+        .map_err(|e| DataFusionError::ResourcesExhausted(format!("combined map alloc: {e}")))?;
+    for (idx, d) in dist_records.iter().enumerate() {
+        dist_map.insert((d[0], d[1] & 1), idx);
+    }
+    let mut matched = Vec::new();
+    matched
+        .try_reserve_exact(dist_count)
+        .map_err(|e| DataFusionError::ResourcesExhausted(format!("combined flags alloc: {e}")))?;
+    matched.resize(dist_count, false);
+    for (idx, rider_rec) in group_riders.iter_occupied().enumerate() {
+        if idx.is_multiple_of(CANCEL_POLL_INTERVAL) {
+            check_cancel(cancel)?;
+        }
+        if let Some(&d_idx) = dist_map.get(&(rider_rec[0], rider_rec[1])) {
+            matched[d_idx] = true;
+            entries.push((Some(dist_records[d_idx]), Some(rider_rec)));
+        } else {
+            entries.push((None, Some(rider_rec)));
+        }
+    }
+    for (idx, &d) in dist_records.iter().enumerate() {
+        if !matched[idx] {
+            entries.push((Some(d), None));
+        }
+    }
+    Ok((entries, tmp_res))
+}
+
+fn combine_separated_group_riders(
+    layout: &DistinctEngineLayout,
+    outputs: Vec<OwnedOutput>,
+    form: ResultForm,
+    group_riders: GroupRiderTable,
+    pool: &Arc<dyn MemoryPool>,
+    cancel: &CancellationToken,
+) -> DataFusionResult<(DistinctEngineLayout, Vec<OwnedOutput>, ResultForm)> {
+    let mut output_layout = DistinctEngineLayout::try_new(&layout.spec, layout.top_k, false)?;
+    output_layout.native_count_topk = None;
+    let dist_acc_desc = &layout.fold.accumulator;
+    let dist_distinct = layout
+        .fold
+        .distinct
+        .as_ref()
+        .ok_or_else(|| DataFusionError::Internal("missing distinct desc".to_owned()))?;
+    let (entries, tmp_res) = build_combined_group_entries(
+        &outputs,
+        form,
+        dist_acc_desc.words(),
+        &group_riders,
+        pool,
+        cancel,
+    )?;
+    let n = entries.len();
+    if n == 0 {
+        drop(entries);
+        drop(tmp_res);
+        drop(outputs);
+        drop(group_riders);
+        return Ok((output_layout, Vec::new(), ResultForm::Runs));
+    }
+
+    let out_acc_desc = &output_layout.fold.accumulator;
+    let out_rw = out_acc_desc.words();
+    let out_distinct = output_layout
+        .fold
+        .distinct
+        .as_ref()
+        .ok_or_else(|| DataFusionError::Internal("missing output distinct desc".to_owned()))?;
+    let rider_desc = group_riders.rider_desc();
+    let out_form = ResultForm::CountTopK {
+        k: n,
+        count_slot: 0,
+    };
+    let plan = output_layout.one_round_owner_plan(
+        out_acc_desc.clone(),
+        n,
+        Some(u64::try_from(n).unwrap_or(u64::MAX)),
+        0,
+        out_form,
+        1,
+    );
+    let bytes = plan.min_bytes()?;
+    let mut region = OwnerRegion::try_open(
+        TrackedReservation::new("DistinctCombinedAcc", pool),
+        bytes,
+        &plan,
+    )?;
+    let hdr_words = OWNER_HDR_BYTES / 8;
+    {
+        let result = region.split().result;
+        result[0] = u64::from(u32::try_from(n).unwrap_or(u32::MAX));
+        for (idx, &(dist_opt, rider_opt)) in entries.iter().enumerate() {
+            if idx.is_multiple_of(CANCEL_POLL_INTERVAL) {
+                check_cancel(cancel)?;
+            }
+            let dst = &mut result[hdr_words + idx * out_rw..hdr_words + (idx + 1) * out_rw];
+            dst.fill(0);
+            let (g_word, g_flag) = match (dist_opt, rider_opt) {
+                (Some(d), _) => (d[0], d[1]),
+                (None, Some(r)) => (r[0], r[1]),
+                (None, None) => continue,
+            };
+            dst[0] = g_word;
+            dst[1] = g_flag;
+            dst[out_acc_desc.slots[0].offset] = 1;
+            set_record_valid(out_acc_desc, dst, 0);
+            for (d_idx, &dist_c_slot) in dist_distinct.count_slots.iter().enumerate() {
+                let out_c_slot = out_distinct.count_slots[d_idx];
+                dst[out_acc_desc.slots[out_c_slot].offset] = dist_opt.map_or(0, |dist_acc| {
+                    dist_acc[dist_acc_desc.slots[dist_c_slot].offset]
+                });
+                set_record_valid(out_acc_desc, dst, out_c_slot);
+            }
+            if let Some(rider_rec) = rider_opt {
+                if record_null_seen(rider_desc, rider_rec) {
+                    set_record_null_seen(out_acc_desc, dst);
+                }
+                for (j, rider) in output_layout.riders.iter().enumerate() {
+                    if record_valid(rider_desc, rider_rec, j) {
+                        let s = &rider_desc.slots[j];
+                        let d = &out_acc_desc.slots[rider.acc_slot_idx];
+                        dst[d.offset..d.offset + d.words]
+                            .copy_from_slice(&rider_rec[s.offset..s.offset + s.words]);
+                        set_record_valid(out_acc_desc, dst, rider.acc_slot_idx);
+                    }
+                }
+            }
+        }
+    }
+    drop(entries);
+    drop(tmp_res);
+    drop(outputs);
+    drop(group_riders);
+    let combined = region.into_output(hdr_words + n * out_rw)?;
+    Ok((output_layout, vec![combined], out_form))
 }
 
 /// Builds test-only [`MergeProbeStats`] from completed final merge telemetry.
@@ -549,6 +795,80 @@ fn build_merge_probe_stats(
     }
 }
 
+fn build_merge_shape(
+    layout: &DistinctEngineLayout,
+    total_records: usize,
+    target_partitions: usize,
+    pbits: u8,
+) -> MergeShape {
+    let num_parts = 1_usize << pbits;
+    let total_rows = u64::try_from(total_records).unwrap_or(u64::MAX);
+    let est_groups = layout
+        .est_groups
+        .unwrap_or_else(|| (total_rows / 4).max(16))
+        .min(total_rows.max(1))
+        .max(1);
+    MergeShape {
+        pbits,
+        num_parts,
+        owners: target_partitions.min(num_parts).max(1),
+        est_groups,
+        total_rows,
+    }
+}
+
+fn emit_final_distinct_batch(
+    layout: &Arc<DistinctEngineLayout>,
+    outputs: Vec<OwnedOutput>,
+    form: ResultForm,
+    group_riders: Option<GroupRiderTable>,
+    text_parts: &[Vec<TextPart>],
+    pool: &Arc<dyn MemoryPool>,
+    cancel: &CancellationToken,
+) -> DataFusionResult<(RecordBatch, FusedReservation)> {
+    if let Some(gr) = group_riders {
+        let (out_layout, combined_outputs, combined_form) =
+            combine_separated_group_riders(layout, outputs, form, gr, pool, cancel)?;
+        emit_acc_output_batch(
+            &out_layout,
+            combined_outputs,
+            combined_form,
+            text_parts,
+            pool,
+            cancel,
+        )
+    } else {
+        emit_acc_output_batch(layout, outputs, form, text_parts, pool, cancel)
+    }
+}
+
+/// Emits an empty batch matching `layout.spec` (expanding separated group
+/// riders when `layout.group_rider_plan` is active).
+fn emit_empty_final_batch(
+    layout: &Arc<DistinctEngineLayout>,
+    text_parts: &[Vec<TextPart>],
+    pool: &Arc<dyn MemoryPool>,
+    cancel: &CancellationToken,
+) -> DataFusionResult<(RecordBatch, FusedReservation)> {
+    let out_layout = if layout.group_rider_plan.is_some() {
+        Arc::new(DistinctEngineLayout::try_new(
+            &layout.spec,
+            layout.top_k,
+            false,
+        )?)
+    } else {
+        Arc::clone(layout)
+    };
+    emit_acc_output_batch(
+        &out_layout,
+        Vec::new(),
+        out_layout.final_result_form(),
+        text_parts,
+        pool,
+        cancel,
+    )
+}
+
 /// Executes [`execute_engine_merge`] while optionally collecting test probe stats.
 pub(crate) async fn execute_engine_merge_with_stats(
     layout: Arc<DistinctEngineLayout>,
@@ -563,42 +883,41 @@ pub(crate) async fn execute_engine_merge_with_stats(
     let pbits = workers.first().map_or(PARTITION_MIN_BITS, |w| w.pbits);
     let CollectedWorkerInputs {
         stores,
+        group_riders,
         text_parts,
         text_reservations,
         partial_arg_reps,
         total_records,
-    } = collect_worker_inputs(&layout, workers, metrics.as_deref());
+    } = collect_worker_inputs(&layout, workers, metrics.as_deref())?;
 
     if total_records == 0 {
         drop(stores);
-        drop(text_reservations);
-        let (batch, out_res) = emit_acc_output_batch(
-            &layout,
-            Vec::new(),
-            layout.final_result_form(),
-            &text_parts,
-            &pool,
-            &cancel,
-        )?;
+        if !layout.spec.output_mode.is_partial()
+            && group_riders
+                .as_ref()
+                .is_some_and(|gr| gr.occupied_count() > 0)
+        {
+            let (batch, out_res) = emit_final_distinct_batch(
+                &layout,
+                Vec::new(),
+                ResultForm::Runs,
+                group_riders,
+                &text_parts,
+                &pool,
+                &cancel,
+            )?;
+            drop(text_reservations);
+            return Ok((batch, out_res, MergeProbeStats::default()));
+        }
+        drop((group_riders, text_reservations));
+        let (batch, out_res) = emit_empty_final_batch(&layout, &text_parts, &pool, &cancel)?;
         return Ok((batch, out_res, MergeProbeStats::default()));
     }
 
-    let num_parts = 1_usize << pbits;
-    let total_rows = u64::try_from(total_records).unwrap_or(u64::MAX);
-    let est_groups = layout
-        .est_groups
-        .unwrap_or_else(|| (total_rows / 4).max(16))
-        .min(total_rows.max(1))
-        .max(1);
-    let shape = MergeShape {
-        pbits,
-        num_parts,
-        owners: target_partitions.min(num_parts).max(1),
-        est_groups,
-        total_rows,
-    };
+    let shape = build_merge_shape(&layout, total_records, target_partitions, pbits);
 
     if layout.spec.output_mode.is_partial() {
+        drop(group_riders);
         let (outputs, _) = run_partial_dedup_owners(
             Arc::clone(&layout),
             Arc::new(stores),
@@ -620,11 +939,8 @@ pub(crate) async fn execute_engine_merge_with_stats(
         return Ok((batch, out_res, MergeProbeStats::default()));
     }
 
-    if !layout.spec.output_mode.is_partial()
-        && layout.group_words == 0
-        && layout.spec.distincts.len() == 1
-        && layout.riders.is_empty()
-    {
+    if layout.group_words == 0 && layout.spec.distincts.len() == 1 && layout.riders.is_empty() {
+        drop(group_riders);
         return run_global_single_distinct_scalar(
             &layout,
             stores,
@@ -647,8 +963,15 @@ pub(crate) async fn execute_engine_merge_with_stats(
     )
     .await?;
 
-    let (batch, out_res) =
-        emit_acc_output_batch(&layout, outputs, form, &text_parts, &pool, &cancel)?;
+    let (batch, out_res) = emit_final_distinct_batch(
+        &layout,
+        outputs,
+        form,
+        group_riders,
+        &text_parts,
+        &pool,
+        &cancel,
+    )?;
     drop(text_reservations);
     #[cfg(any(test, feature = "test-support"))]
     let probe_stats = build_merge_probe_stats(unique_non_null_pairs, agg_stats, batch.num_rows());

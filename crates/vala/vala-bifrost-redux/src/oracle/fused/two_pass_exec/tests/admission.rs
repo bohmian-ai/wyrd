@@ -1425,16 +1425,18 @@ async fn write_q18_test_files(
     files
 }
 
-/// Runs one SQL query on baseline vs fused plan and asserts exact parity plus 0 leak.
-async fn assert_two_pass_sql_parity(
+/// Runs one SQL query on baseline vs fused plan (optionally transforming baseline
+/// stats before fusion) and asserts exact parity plus 0 leak.
+async fn assert_two_pass_sql_parity_with_stats(
     ctx: &SessionContext,
     sql: &str,
+    stats_fn: impl FnOnce(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan>,
     expect_two_pass: bool,
     expect_outer_proj: bool,
 ) -> Arc<dyn ExecutionPlan> {
     let baseline = plan_sql(ctx, sql).await;
     let base_display = format!("{}", displayable(baseline.as_ref()).indent(true));
-    let fused = fuse_vortex_plans(Arc::clone(&baseline));
+    let fused = fuse_vortex_plans(stats_fn(Arc::clone(&baseline)));
     let display = format!("{}", displayable(fused.as_ref()).indent(true));
     assert_eq!(
         display.contains("FusedTwoPassTopKExec"),
@@ -1461,6 +1463,17 @@ async fn assert_two_pass_sql_parity(
     fused
 }
 
+/// Runs one SQL query on baseline vs fused plan and asserts exact parity plus 0 leak.
+async fn assert_two_pass_sql_parity(
+    ctx: &SessionContext,
+    sql: &str,
+    expect_two_pass: bool,
+    expect_outer_proj: bool,
+) -> Arc<dyn ExecutionPlan> {
+    assert_two_pass_sql_parity_with_stats(ctx, sql, |p| p, expect_two_pass, expect_outer_proj)
+        .await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn q18_computed_timestamp_two_pass_parity_ties_and_empty_strings() {
     let _diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
@@ -1481,13 +1494,37 @@ async fn q18_computed_timestamp_two_pass_parity_ties_and_empty_strings() {
     let q18_extract = "SELECT user_id, extract(minute FROM to_timestamp_seconds(event_time)) AS m, \
          phrase, COUNT(*) AS c FROM hits GROUP BY user_id, m, phrase \
          ORDER BY c DESC, user_id ASC LIMIT 10 OFFSET 2";
-    let f1 = assert_two_pass_sql_parity(&ctx, q18_extract, true, false).await;
+    // Unknown NDV declines two-pass and routes to single-pass FixedPlusStr.
+    let q18_declined = assert_two_pass_sql_parity(&ctx, q18_extract, false, false).await;
+    let declined_display = format!("{}", displayable(q18_declined.as_ref()).indent(true));
+    assert!(
+        declined_display.contains("VortexAggregateExec")
+            && declined_display.contains("layout=FixedPlusStr"),
+        "declined Q18 must route to single-pass FixedPlusStr:\n{declined_display}"
+    );
+
+    // High-elimination NDV admits computed timestamp two-pass with exact parity.
+    let f1 = assert_two_pass_sql_parity_with_stats(
+        &ctx,
+        q18_extract,
+        |p| attach_q18_test_scan_stats(p, Some(19_800), true),
+        true,
+        false,
+    )
+    .await;
     assert!(plan_metric_sum(f1.as_ref(), TWO_PASS_ELIMINATED_ROWS_METRIC) > 10_000);
 
     let q18_trunc = "SELECT user_id, date_trunc('minute', to_timestamp_seconds(event_time)) AS dt, \
          phrase, COUNT(*) AS c FROM hits GROUP BY user_id, dt, phrase \
          ORDER BY c DESC, user_id ASC LIMIT 10";
-    let _ = assert_two_pass_sql_parity(&ctx, q18_trunc, true, false).await;
+    let _ = assert_two_pass_sql_parity_with_stats(
+        &ctx,
+        q18_trunc,
+        |p| attach_q18_test_scan_stats(p, Some(19_800), true),
+        true,
+        false,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1508,7 +1545,14 @@ async fn q18_unbounded_int64_timestamp_declines_two_pass_safely() {
     let sql = "SELECT user_id, extract(minute FROM to_timestamp_seconds(event_time)) AS m, \
                phrase, COUNT(*) AS c FROM hits GROUP BY user_id, m, phrase \
                ORDER BY c DESC, user_id ASC LIMIT 10";
-    let _ = assert_two_pass_sql_parity(&ctx, sql, false, false).await;
+    let _ = assert_two_pass_sql_parity_with_stats(
+        &ctx,
+        sql,
+        |p| attach_q18_test_scan_stats(p, Some(19_800), false),
+        false,
+        false,
+    )
+    .await;
 }
 
 /// Builds a 2-file, 20,000-row ClickBench-typed `hits` fixture (`UserID: Int64`,
@@ -1589,13 +1633,13 @@ async fn build_clickbench_q18_ctx(
     (ctx, pool)
 }
 
-/// Attaches scan-level exact statistics on `DataSourceExec(FileScanConfig)`
-/// matching `OracleTableProvider::persisted_input` for ClickBench `hits`.
-fn attach_clickbench_q18_scan_stats(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
+/// Attaches scan-level statistics to `DataSourceExec(FileScanConfig)` nodes.
+fn attach_scan_stats_with_cols(
+    plan: Arc<dyn ExecutionPlan>,
+    stats: datafusion::common::stats::Statistics,
+) -> Arc<dyn ExecutionPlan> {
     use datafusion::common::tree_node::{Transformed, TreeNode as _};
     use datafusion::datasource::memory::DataSourceExec;
-    use datafusion::scalar::ScalarValue;
 
     plan.transform_up(|node| {
         let Some(dse) = node.downcast_ref::<DataSourceExec>() else {
@@ -1604,28 +1648,8 @@ fn attach_clickbench_q18_scan_stats(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn Exe
         let Some(fsc) = dse.data_source().downcast_ref::<FileScanConfig>() else {
             return Ok(Transformed::no(node));
         };
-        let stats = Statistics {
-            num_rows: Precision::Exact(20_000),
-            total_byte_size: Precision::Absent,
-            column_statistics: vec![
-                ColumnStatistics::new_unknown(),
-                ColumnStatistics {
-                    null_count: Precision::Exact(2),
-                    min_value: Precision::Exact(ScalarValue::Int64(Some(10))),
-                    max_value: Precision::Exact(ScalarValue::Int64(Some(1_020_000))),
-                    ..ColumnStatistics::new_unknown()
-                },
-                ColumnStatistics {
-                    null_count: Precision::Exact(2),
-                    min_value: Precision::Exact(ScalarValue::Int64(Some(1_372_636_800))),
-                    max_value: Precision::Exact(ScalarValue::Int64(Some(1_372_637_400))),
-                    ..ColumnStatistics::new_unknown()
-                },
-                ColumnStatistics::new_unknown(),
-            ],
-        };
         let next = FileScanConfigBuilder::from(fsc.clone())
-            .with_statistics(stats)
+            .with_statistics(stats.clone())
             .build();
         Ok(Transformed::yes(Arc::new(DataSourceExec::new(Arc::new(
             next,
@@ -1633,6 +1657,123 @@ fn attach_clickbench_q18_scan_stats(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn Exe
     })
     .expect("transform")
     .data
+}
+
+/// Attaches scan-level statistics for `q18_test_schema` (`user_id` at col 1,
+/// `event_time` at col 3).
+fn attach_q18_test_scan_stats(
+    plan: Arc<dyn ExecutionPlan>,
+    user_ndv: Option<usize>,
+    include_event_bounds: bool,
+) -> Arc<dyn ExecutionPlan> {
+    use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
+    use datafusion::scalar::ScalarValue;
+
+    let ev_stats = if include_event_bounds {
+        ColumnStatistics {
+            null_count: Precision::Exact(8),
+            min_value: Precision::Exact(ScalarValue::Int32(Some(-125))),
+            max_value: Precision::Exact(ScalarValue::Int32(Some(1_700_000_600))),
+            ..ColumnStatistics::new_unknown()
+        }
+    } else {
+        ColumnStatistics::new_unknown()
+    };
+    let stats = Statistics {
+        num_rows: Precision::Exact(20_000),
+        total_byte_size: Precision::Absent,
+        column_statistics: vec![
+            ColumnStatistics::new_unknown(),
+            ColumnStatistics {
+                null_count: Precision::Exact(8),
+                distinct_count: user_ndv.map_or(Precision::Absent, Precision::Exact),
+                ..ColumnStatistics::new_unknown()
+            },
+            ColumnStatistics::new_unknown(),
+            ev_stats,
+            ColumnStatistics::new_unknown(),
+            ColumnStatistics::new_unknown(),
+        ],
+    };
+    attach_scan_stats_with_cols(plan, stats)
+}
+
+/// Attaches scan-level exact statistics on `DataSourceExec(FileScanConfig)`
+/// matching `OracleTableProvider::persisted_input` for ClickBench `hits`.
+fn attach_clickbench_q18_scan_stats(
+    plan: Arc<dyn ExecutionPlan>,
+    user_ndv: Option<usize>,
+) -> Arc<dyn ExecutionPlan> {
+    use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
+    use datafusion::scalar::ScalarValue;
+
+    let stats = Statistics {
+        num_rows: Precision::Exact(20_000),
+        total_byte_size: Precision::Absent,
+        column_statistics: vec![
+            ColumnStatistics::new_unknown(),
+            ColumnStatistics {
+                null_count: Precision::Exact(2),
+                distinct_count: user_ndv.map_or(Precision::Absent, Precision::Exact),
+                min_value: Precision::Exact(ScalarValue::Int64(Some(10))),
+                max_value: Precision::Exact(ScalarValue::Int64(Some(1_020_000))),
+                ..ColumnStatistics::new_unknown()
+            },
+            ColumnStatistics {
+                null_count: Precision::Exact(2),
+                min_value: Precision::Exact(ScalarValue::Int64(Some(1_372_636_800))),
+                max_value: Precision::Exact(ScalarValue::Int64(Some(1_372_637_400))),
+                ..ColumnStatistics::new_unknown()
+            },
+            ColumnStatistics::new_unknown(),
+        ],
+    };
+    attach_scan_stats_with_cols(plan, stats)
+}
+
+/// Verifies ClickBench Q18 admission routing and SQL parity for `user_ndv`.
+async fn assert_clickbench_q18_route(
+    ctx: &SessionContext,
+    pool: &Arc<dyn MemoryPool>,
+    sql: &str,
+    user_ndv: Option<usize>,
+    expect_two_pass: bool,
+) {
+    let baseline = plan_sql(ctx, sql).await;
+    let fused = fuse_vortex_plans(attach_clickbench_q18_scan_stats(
+        Arc::clone(&baseline),
+        user_ndv,
+    ));
+    let display = format!("{}", displayable(fused.as_ref()).indent(true));
+    if expect_two_pass {
+        assert!(
+            display.contains("FusedTwoPassTopKExec"),
+            "high-elimination NDV Q18 must fuse into FusedTwoPassTopKExec:\n{display}"
+        );
+    } else {
+        assert!(
+            !display.contains("FusedTwoPassTopKExec")
+                && display.contains("VortexAggregateExec")
+                && display.contains("layout=FixedPlusStr"),
+            "unknown/low-elimination NDV Q18 must route to single-pass FixedPlusStr:\n{display}"
+        );
+    }
+    let expected = collect(baseline, make_pool_task_ctx(ctx, "cb_q18_base", pool))
+        .await
+        .expect("baseline");
+    let actual = collect(
+        Arc::clone(&fused),
+        make_pool_task_ctx(ctx, "cb_q18_fused", pool),
+    )
+    .await
+    .expect("fused");
+    assert_batches_pretty_eq(&actual, &expected, sql);
+    if expect_two_pass {
+        assert!(plan_metric_sum(fused.as_ref(), TWO_PASS_ELIMINATED_ROWS_METRIC) > 10_000);
+        assert!(plan_metric_sum(fused.as_ref(), TWO_PASS_ADMITTED_KEYS_METRIC) <= 32);
+    }
+    drop((expected, actual, fused));
+    assert_eq!(pool.reserved(), 0, "ClickBench Q18 must release all pool memory");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1643,27 +1784,12 @@ async fn clickbench_q18_scan_stats_admits_two_pass_with_exact_parity() {
     let (ctx, pool) = build_clickbench_q18_ctx(&fixture, tenant).await;
 
     let sql = r#"SELECT "UserID", extract(minute FROM to_timestamp_seconds("EventTime")) AS m, "SearchPhrase", COUNT(*) FROM hits GROUP BY "UserID", m, "SearchPhrase" ORDER BY COUNT(*) DESC LIMIT 10"#;
-    let baseline = plan_sql(&ctx, sql).await;
-    let fused = fuse_vortex_plans(attach_clickbench_q18_scan_stats(Arc::clone(&baseline)));
-    let display = format!("{}", displayable(fused.as_ref()).indent(true));
-    assert!(
-        display.contains("FusedTwoPassTopKExec"),
-        "ClickBench Q18 with exact EventTime scan bounds must fuse into FusedTwoPassTopKExec:\n{display}"
-    );
-    let expected = collect(baseline, make_pool_task_ctx(&ctx, "cb_q18_base", &pool))
-        .await
-        .expect("baseline");
-    let actual = collect(
-        Arc::clone(&fused),
-        make_pool_task_ctx(&ctx, "cb_q18_fused", &pool),
-    )
-    .await
-    .expect("fused");
-    assert_batches_pretty_eq(&actual, &expected, sql);
-    assert!(plan_metric_sum(fused.as_ref(), TWO_PASS_ELIMINATED_ROWS_METRIC) > 10_000);
-    assert!(plan_metric_sum(fused.as_ref(), TWO_PASS_ADMITTED_KEYS_METRIC) <= 32);
-    drop((expected, actual, fused));
-    assert_eq!(pool.reserved(), 0, "ClickBench Q18 must release all pool memory");
+    // Unknown NDV -> declines to single-pass FixedPlusStr.
+    assert_clickbench_q18_route(&ctx, &pool, sql, None, false).await;
+    // Low-elimination NDV (~17.5% NDV mirroring Q18) -> declines to FixedPlusStr.
+    assert_clickbench_q18_route(&ctx, &pool, sql, Some(3_500), false).await;
+    // High-elimination NDV (~98.8% singletons) -> admits two-pass with exact parity.
+    assert_clickbench_q18_route(&ctx, &pool, sql, Some(19_750), true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1720,7 +1846,18 @@ async fn q18_two_pass_cancellation_releases_all_memory() {
     let sql = "SELECT user_id, extract(minute FROM to_timestamp_seconds(event_time)) AS m, \
                phrase, COUNT(*) AS c FROM hits GROUP BY user_id, m, phrase \
                ORDER BY c DESC, user_id ASC LIMIT 10";
-    let fused = fuse_vortex_plans(plan_sql(&ctx, sql).await);
+    let fused = fuse_vortex_plans(attach_q18_test_scan_stats(
+        plan_sql(&ctx, sql).await,
+        Some(19_800),
+        true,
+    ));
+    assert!(
+        displayable(fused.as_ref())
+            .indent(true)
+            .to_string()
+            .contains("FusedTwoPassTopKExec"),
+        "high-NDV Q18 cancellation test must plan through FusedTwoPassTopKExec"
+    );
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
     let grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
     grant.cancellation.cancel();

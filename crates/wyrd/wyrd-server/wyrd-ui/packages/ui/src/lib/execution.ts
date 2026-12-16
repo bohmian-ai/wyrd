@@ -13,6 +13,8 @@ import { definitionGraph, type DefinitionGraph } from './verifier.js';
 interface Context {
   readonly executor: Executor;
   readonly signal?: AbortSignal;
+  /** A host that opens on the code review report: with no node selected, a judged pull request execution selects `report`. */
+  readonly report?: boolean;
 }
 
 /** One part of an execution: read, refused, or not available for a stated reason. */
@@ -211,7 +213,8 @@ async function readPublication(
  * the outputs or a step, completed details when asked for or the report is selected and the
  * execution has a result, the open finding's feedback, one publication, one page of one source slot's members, the
  * accepted inputs, one drift requirement's recorded context, or a pull
- * request execution's Repository Card name. The returned
+ * request execution's Repository Card name. A host context with `report`
+ * opens a judged pull request execution on its report instead. The returned
  * input carries the selection actually shown.
  */
 export async function loadExecution(input: ExecutionInput, context: Context): Promise<VerificationExecutionProps> {
@@ -222,7 +225,8 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
   const state = status.value as VerificationExecutionState;
   // A judged execution opens on its first failed requirement until the reader selects something, or nothing.
   const first = input.node === undefined ? state.result?.outcome.requirements.find((each) => each.outcome === 'failed') : undefined;
-  if (first) input = { ...input, node: `req:${first.id}` };
+  if (input.node === undefined && context.report && state.pull_request && state.result) input = { ...input, node: 'report' };
+  else if (first) input = { ...input, node: `req:${first.id}` };
   const [type, node] = (input.node ?? '').split(/:(.*)/s);
   const slot = type === 'input' ? state.group?.sources[node] : undefined;
   const pull = state.pull_request;

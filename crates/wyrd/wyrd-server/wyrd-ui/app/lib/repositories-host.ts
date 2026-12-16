@@ -65,6 +65,22 @@ export function pullHref(base: string, link: PullLink): string {
   return `${base}/repositories/${encodeURIComponent(link.repository)}/pulls/${link.number}${params.size ? `?${params}` : ''}`;
 }
 
+/** Whether two page cursors name the same page; absent is the first page. */
+export const sameCursor = (a?: readonly QueryParam[], b?: readonly QueryParam[]) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+/**
+ * The one read the latest review's member page needs while no review is
+ * pinned: exactly `first`, the history's newest generation, with the
+ * link's member cursor, through the pinned review's route. The browser link
+ * stays unpinned; only this read names the generation. None when a review is
+ * pinned, no latest is known, or `loaded` already is that page.
+ */
+export function latestReviewHref(base: string, { first, history: _history, ...link }: PullLink & { readonly first?: string }, loaded?: { readonly generation: string; readonly membersCursor?: readonly QueryParam[] }): string | undefined {
+  if (link.generation || !first) return undefined;
+  if (loaded?.generation === first && sameCursor(loaded.membersCursor, link.members)) return undefined;
+  return pullHref(base, { ...link, generation: first }).replace('?', '?index&');
+}
+
 /** A page cursor a URL holds under `name`: the JSON array of one row's cursor values, else undefined. */
 export function readCursor(params: URLSearchParams, name: string): QueryParam[] | undefined {
   try {

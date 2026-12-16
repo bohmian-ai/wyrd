@@ -241,12 +241,12 @@ export function ReviewSets({ input, result, actions = {}, onaction, link }: Revi
                 {(input.members || page.next) && (
                   <p className={cn('m-0', PAGER)}>
                     {input.members && (
-                      <IntentNav {...nav} intent={openReview(page.review.generation)}>
+                      <IntentNav {...nav} intent={openReview(input.generation)}>
                         First members
                       </IntentNav>
                     )}
                     {page.next && (
-                      <IntentNav {...nav} intent={openReview(page.review.generation, { members: page.next })}>
+                      <IntentNav {...nav} intent={openReview(input.generation, { members: page.next })}>
                         More members
                       </IntentNav>
                     )}
@@ -260,6 +260,7 @@ export function ReviewSets({ input, result, actions = {}, onaction, link }: Revi
           <ReviewReportDrawer
             key={preview.id}
             title={`${preview.verifier} · ${fmtShortId(preview.id)}`}
+            executionId={preview.id}
             execution={previewed.execution}
             report={previewed.report}
             onClose={() => setPreview(undefined)}

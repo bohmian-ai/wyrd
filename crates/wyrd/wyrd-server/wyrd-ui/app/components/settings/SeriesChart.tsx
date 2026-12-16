@@ -1,11 +1,13 @@
 import { useMemo } from 'react';
 import type { EChartsOption } from 'echarts';
 import { EChart } from '~/components/EChart';
-import { getChartPalette, useThemeMode } from '~/lib/chartTheme';
+import { SERIES_CSS_VARS, getChartPalette, resolveColorToken, useThemeMode } from '~/lib/chartTheme';
 
 /** One named series; a `null` value is a gap (no sample), never a zero. */
 export type Series = { label: string; values: readonly (number | null | undefined)[] };
 
+/** The series colours in brand order, as theme tokens: the legend paints them directly, so server and browser render the same markup. */
+const COLORS = [...SERIES_CSS_VARS, 'var(--warn)', 'var(--muted)'] as const;
 const DASHES = ['solid', 'dashed', 'dotted', [9, 3, 2, 3], [1, 3]] as const;
 const SYMBOLS = ['circle', 'rect', 'triangle', 'diamond', 'pin'] as const;
 /** Each dash as an SVG `stroke-dasharray`, in the order of `DASHES`. */
@@ -13,13 +15,13 @@ const DASH_ARRAYS = [undefined, '5 3', '1.5 2', '9 3 2 3', '1 3'] as const;
 /** Each marker drawn at (13, 5) in a 26×10 legend glyph, in the order of `SYMBOLS`. */
 const MARKS = ['M10.5 5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0', 'M10.5 2.5h5v5h-5z', 'M13 2l3 5.5h-6z', 'M13 1.5l3 3.5l-3 3.5l-3 -3.5z', 'M13 9l-2.5 -4a2.5 2.5 0 1 1 5 0z'] as const;
 
-/** A legend entry's glyph: a bar's swatch, or a line's own dash and marker, so no series is told apart by colour alone. */
+/** A legend entry's glyph: a bar's swatch, or a line's own dash and marker, so no series is told apart by colour alone. `color` is a theme token. */
 function LegendGlyph({ index, color, bars }: { index: number; color: string; bars: boolean }) {
   if (bars) return <span aria-hidden="true" className="inline-block h-2.5 w-2.5 rounded-[2px]" style={{ background: color }} />;
   return (
     <svg aria-hidden="true" width="26" height="10" viewBox="0 0 26 10">
-      <line x1="0" y1="5" x2="26" y2="5" stroke={color} strokeWidth="1.6" strokeDasharray={DASH_ARRAYS[index % DASH_ARRAYS.length]} />
-      <path d={MARKS[index % MARKS.length]} fill={color} />
+      <line x1="0" y1="5" x2="26" y2="5" style={{ stroke: color }} strokeWidth="1.6" strokeDasharray={DASH_ARRAYS[index % DASH_ARRAYS.length]} />
+      <path d={MARKS[index % MARKS.length]} style={{ fill: color }} />
     </svg>
   );
 }
@@ -66,7 +68,7 @@ export function SeriesChart({
   const themeMode = useThemeMode();
   const colors = useMemo(() => {
     const palette = getChartPalette(themeMode);
-    return [palette.declare, palette.observe, palette.series3, palette.series4, palette.series5, palette.warn, palette.muted];
+    return COLORS.map((token) => resolveColorToken(token, palette));
   }, [themeMode]);
   const option = useMemo<EChartsOption>(() => {
     const palette = getChartPalette(themeMode);
@@ -131,7 +133,7 @@ export function SeriesChart({
             onClick={() => onToggle(one.label)}
             className="inline-flex cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-[12px] text-[var(--text)] aria-[pressed=false]:text-[var(--muted)] aria-[pressed=false]:line-through"
           >
-            <LegendGlyph index={index} color={colors[index % colors.length]} bars={bars} />
+            <LegendGlyph index={index} color={COLORS[index % COLORS.length]} bars={bars} />
             {one.label}
           </button>
         ))}

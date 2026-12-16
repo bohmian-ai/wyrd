@@ -182,10 +182,16 @@ export default function TenantObserve() {
   const leaving = navigation.state === 'loading' && !navigation.location.pathname.startsWith(`/t/${encodeURIComponent(data.tenantKey)}/`);
   /** The shared record fetcher the shell also reads, so the viewer a log answer names reaches Recent in the render that delivers it. */
   const logFetcher = useFetcher<typeof spanLoader>({ key: SPAN_FETCHER });
-  /** This page's log reads: the first one's `seq`, and the latest one's `seq` and the viewer and log URL it asked for. */
-  const reads = useRef<{ first: number; seq: number; viewer: string; href: string } | undefined>(undefined);
-  /** The shared fetcher outlives this page; only an answer to a read this page asked counts. */
-  const answer = reads.current && (logFetcher.data?.seq ?? -1) >= reads.current.first ? logFetcher.data : undefined;
+  /** The list read this page's log reads were asked under, the first read's `seq` under it, and the latest one's `seq`, viewer and log URL. */
+  const reads = useRef<{ loaded: typeof data; first: number; seq: number; viewer: string; href: string } | undefined>(undefined);
+  /**
+   * The shared fetcher outlives this page, and a log read asked before the
+   * list was last read can settle after it. Only an answer to a read asked
+   * under the latest list read counts, so a late answer read as a previous
+   * viewer never names the viewer nor covers the record or refusal the newer
+   * list read brought.
+   */
+  const answer = reads.current?.loaded === data && (logFetcher.data?.seq ?? -1) >= reads.current.first ? logFetcher.data : undefined;
 
   /**
    * The viewer the newest answer, the list's or a log record's, was read as.
@@ -326,19 +332,19 @@ export default function TenantObserve() {
   const queryHref = (sql: string, params: readonly QueryParam[]) => openInQuery(base, { sql, params: [...params] }, here);
 
   // The open log record lives in the URL and is read alone over the list's frozen bounds; the list is not read again.
-  // A deep link's record came with the list; any other selection is read once, by viewer, bounds and log key.
+  // A deep link's record came with the list; any other selection is read once per list read, by viewer, bounds and log key.
   // Only a record read as the current viewer shows, so Back never redisplays a previous viewer's record.
   const logHref = selectedLog && data.range && `${base}/observe/span?${new URLSearchParams({ log: selectedLog, from: data.range.from, to: data.range.to })}`;
   const initialLog = selectedLog !== null && selectedLog === data.openLogKey && data.viewer === viewer ? data.record : undefined;
   const fetchedLog = answer && answer.viewer === viewer && answer.seq === reads.current?.seq && reads.current.href === logHref ? answer.record : undefined;
   const logRecord = initialLog ?? fetchedLog;
   useEffect(() => {
-    if (!logHref || logRecord || (reads.current?.viewer === viewer && reads.current.href === logHref)) return;
+    if (!logHref || logRecord || (reads.current?.loaded === data && reads.current.viewer === viewer && reads.current.href === logHref)) return;
     const seq = ++spanReads.seq;
     spanReads.active = { seq, trace: data };
-    reads.current = { first: reads.current?.first ?? seq, seq, viewer, href: logHref };
+    reads.current = { loaded: data, first: reads.current?.loaded === data ? reads.current.first : seq, seq, viewer, href: logHref };
     logFetcher.load(`${logHref}&seq=${seq}`);
-  }, [viewer, logHref, logRecord]);
+  }, [viewer, data, logHref, logRecord]);
 
   const openLog = (key: { time_unix_nano: string; wyrd_row_id: string }) => {
     const next = new URLSearchParams(searchParams);

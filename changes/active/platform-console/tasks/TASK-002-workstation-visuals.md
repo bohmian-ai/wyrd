@@ -676,6 +676,34 @@ Open, not accepted:
   the live sweep does not confirm it.
 - Maintainer review of the combined result and the visual differences.
 
+**Evidence · 2026-12-16 · TASK-002-R2 code fixes** ·
+
+- F01, late log answer. Observe's log reads are now scoped to the list read
+  they were asked under, as the trace page's span reads are: an answer to a
+  read asked before the list was last read neither names the viewer nor
+  replaces the record or refusal the newer list read brought, and it never
+  deduplicates a read under the newer list. Regression:
+  `tenant-observe.dom.test.tsx` "a previous viewer's late log answer never
+  replaces the record the list read as the new viewer brought" checks every
+  committed render after the list is read as the new viewer; it fails
+  without the fix (the first viewer's record shows in 3 renders).
+- `/t/dev/settings/usage`. The legend glyphs painted colours resolved from
+  the document's computed style, empty on the server. They now paint the
+  theme tokens (`var(--declare)` …); ECharts still gets resolved colours.
+  `SeriesChart.dom.test.tsx` hydrates the server markup for bars and lines
+  and fails without the fix with React's attribute mismatch.
+- `/t/dev/cards`. A row's "Updated" age is read against each render's clock;
+  with many rows, one usually crosses a minute between the server render and
+  hydration. React then regenerated the whole document client-side, which
+  also logged root.tsx's inline theme script ("Encountered a script tag").
+  Age `<time>`/text now carries `suppressHydrationWarning` (inventory, Card
+  header, Home's two ages). `CardInventory.dom.test.tsx` hydrates a row whose
+  age moves from "now" to "1m ago"; it fails without the fix with "Hydration
+  failed because the server rendered text didn't match the client".
+- `NODE_OPTIONS='--max-old-space-size=2048' CI=true mise run ui:check` PASS ·
+  48/48 files, 302/302 tests. `git diff --check` clean. No Rust, SDK,
+  migration or example edits. Live browser sweep not rerun.
+
 ## Planning handoff
 
 Revision 4, steps 1–9. Start with the valid direct Verifier and

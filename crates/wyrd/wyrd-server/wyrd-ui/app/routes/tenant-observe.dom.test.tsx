@@ -7,7 +7,9 @@
  * Clear leave alone, and a status line reports the rows actually loaded, zero
  * included, apart from any range total. Inside the tenant shell, a log read
  * that names a new viewer hides the previous viewer's list, record and Recent
- * until the list is read as them, and Back never redisplays their record. The
+ * until the list is read as them, and Back never redisplays their record; a
+ * log answer the previous viewer asked for that lands after the list is read
+ * as the new viewer never shows. The
  * Traces list's tools wrap rather than sit in a fixed-height bar.
  */
 import { Profiler, act } from 'react';
@@ -35,6 +37,8 @@ let lists: string[] = [];
 let records: string[] = [];
 /** Held page loads by tenant, released by the test. */
 let held: Record<string, Promise<void>> = {};
+/** A held `observe/span` read inside the shell, released by the test. */
+let heldRecord: Promise<void> | undefined;
 /** The principal every read answers as; another tab signing in changes it. */
 let session = { viewer: 'principal-1' };
 
@@ -43,6 +47,7 @@ beforeEach(() => {
   lists = [];
   records = [];
   held = {};
+  heldRecord = undefined;
   session = { viewer: 'principal-1' };
   vi.stubGlobal(
     'Request',
@@ -329,11 +334,13 @@ async function renderInShell(path: string) {
           { path: 'observe', Component: TenantObserve, loader: pageLoader, shouldRevalidate },
           {
             path: 'observe/span',
-            loader: ({ request }: LoaderFunctionArgs) => {
+            loader: async ({ request }: LoaderFunctionArgs) => {
               const url = new URL(request.url);
               records.push(`${url.pathname}${url.search}`);
               const key = url.searchParams.get('log')!;
-              return { viewer: session.viewer, traceId: null, spanId: null, seq: Number(url.searchParams.get('seq')), record: record(key, session.viewer) };
+              const viewer = session.viewer;
+              await heldRecord;
+              return { viewer, traceId: null, spanId: null, seq: Number(url.searchParams.get('seq')), record: record(key, viewer) };
             },
           },
         ],
@@ -403,6 +410,36 @@ test("a log read as a new viewer hides the previous viewer's list and Recent, an
   await settle();
   expect(logRows()).toHaveLength(2);
   expect(page.renders.slice(before + answered).flatMap((each) => each.recent)).not.toContain('private run');
+});
+
+test("a previous viewer's late log answer never replaces the record the list read as the new viewer brought", async () => {
+  const second = JSON.stringify({ time_unix_nano: '1765872001000000000', wyrd_row_id: 'r2' });
+  const page = await renderInShell('/t/a/observe?signal=logs');
+
+  // The first viewer selects a log whose read is held.
+  let release!: () => void;
+  heldRecord = new Promise((resolve) => (release = resolve));
+  await act(async () => logRows()[1].click());
+  await settle();
+  expect(records).toHaveLength(1);
+
+  // Another tab signs in as someone else; selecting the same row again reads the list, and its record, as them.
+  session.viewer = 'principal-2';
+  heldRecord = undefined;
+  await act(async () => logRows()[1].click());
+  await settle();
+  expect(lists).toHaveLength(2);
+  expect(shownRecord()).toContain(`record ${second}`);
+  const reread = page.renders.length;
+
+  // The first viewer's held answer lands late: no committed render shows it, and the newer list and record stay.
+  await act(async () => release());
+  await settle();
+  const after = page.renders.slice(reread);
+  expect(after.length).toBeGreaterThan(0);
+  expect(after.filter((each) => each.record.includes('as principal-1') || !each.record.includes(`record ${second}`))).toEqual([]);
+  expect(logRows()).toHaveLength(2);
+  expect(lists).toHaveLength(2);
 });
 
 test('the Traces list tools wrap onto further lines instead of overflowing a fixed-height bar', async () => {

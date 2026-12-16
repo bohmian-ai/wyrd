@@ -2,10 +2,12 @@
 /**
  * The inventory's rows: a click anywhere on a row opens its exact version,
  * a nested control keeps its own click, and each name link says which
- * version it opens.
+ * version it opens. A row's age read a minute on in the browser hydrates
+ * without a mismatch.
  */
 import { act } from 'react';
-import { createRoot, type Root } from 'react-dom/client';
+import { createRoot, hydrateRoot, type Root } from 'react-dom/client';
+import { renderToString } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeAll, expect, test, vi } from 'vitest';
 import type { CardInventoryProps } from 'wyrd-ai-ui/cards';
@@ -78,4 +80,25 @@ test('the Experiment-filtered inventory is headed Experiments, and choosing anot
   expect(onaction).toHaveBeenLastCalledWith({ name: 'cards.filter', input: { kind: 'Model' } });
   await render({ kind: 'Model' });
   expect(heading()).toBe('Cards');
+});
+
+test('a row whose age moves on a minute between the server render and hydration hydrates without a mismatch', async () => {
+  const registered = Date.parse('2026-12-01T10:00:00Z');
+  const page = (
+    <MemoryRouter>
+      <CardInventory {...PROPS} />
+    </MemoryRouter>
+  );
+  const now = vi.spyOn(Date, 'now').mockReturnValue(registered + 59_000);
+  const container = document.body.appendChild(document.createElement('div'));
+  container.innerHTML = renderToString(page);
+  expect(container.querySelector('time')?.textContent).toBe('now');
+
+  now.mockReturnValue(registered + 61_000);
+  const failures: unknown[] = [];
+  const logged = vi.spyOn(console, 'error').mockImplementation((...args) => void failures.push(args));
+  await act(async () => void mounted.push(hydrateRoot(container, page, { onRecoverableError: (error) => void failures.push(error) })));
+  expect(failures).toEqual([]);
+  logged.mockRestore();
+  now.mockRestore();
 });

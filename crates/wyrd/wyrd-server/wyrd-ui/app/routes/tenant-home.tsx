@@ -221,7 +221,7 @@ export default function TenantHome() {
           <span>{data.tenantKey}</span> / <strong className="font-semibold text-[var(--text)]">Overview</strong>
         </p>
         <div className="flex items-center gap-3">
-          <span className="font-mono text-[11.5px] text-[var(--muted)]">Checked {fmtAgo(parseInstant(data.checked))}</span>
+          <span className="font-mono text-[11.5px] text-[var(--muted)]" suppressHydrationWarning>Checked {fmtAgo(parseInstant(data.checked))}</span>
           <select
             aria-label="Range"
             value={data.last}
@@ -424,7 +424,7 @@ function Failures({ base, failures }: { base: string; failures: Awaited<HomeData
                 </span>
               </div>
             </div>
-            <span className="font-mono text-[11.5px] tabular-nums text-[var(--muted)]">{fmtAgo(parseInstant(String(row.recorded_at)))}</span>
+            <span className="font-mono text-[11.5px] tabular-nums text-[var(--muted)]" suppressHydrationWarning>{fmtAgo(parseInstant(String(row.recorded_at)))}</span>
           </Link>
           {older.length > 0 && (
             <p className="m-0 flex flex-wrap gap-2 px-4 pb-3 font-mono text-[11.5px] text-[var(--muted)]">

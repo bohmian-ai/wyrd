@@ -152,7 +152,8 @@ export function CardInventory({ input, result, actions = {}, onaction, link }: C
                         {fmtShortId(item.card_uid)} <Copy text={item.card_uid} label={`Copy uid ${item.card_uid}`} />
                       </td>
                       <td className={cn(TD, MUTED, 'text-right whitespace-nowrap')}>
-                        <time dateTime={item.updated_at} title={fmtInstant(at)}>
+                        {/* Age is against the clock of each render, so the browser may read a minute on from the server; it keeps the server's until it renders again. */}
+                        <time dateTime={item.updated_at} title={fmtInstant(at)} suppressHydrationWarning>
                           {fmtAgo(at)}
                         </time>
                       </td>

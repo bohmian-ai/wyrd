@@ -78,7 +78,8 @@ export function CardHeader({ input, result, actions = {}, onaction, primary, lin
               {registered && (
                 <span>
                   registered{' '}
-                  <time dateTime={registered} title={fmtInstant(parseInstant(registered))}>
+                  {/* Age is against the clock of each render; the browser keeps the server's until it renders again. */}
+                  <time dateTime={registered} title={fmtInstant(parseInstant(registered))} suppressHydrationWarning>
                     {fmtAgo(parseInstant(registered))}
                   </time>
                 </span>

@@ -318,8 +318,8 @@ impl Postings {
 
     /// Opens a block reader over the postings of the normalized `key`.
     ///
-    /// The reader's block buffer is admitted here, so decoding allocates
-    /// nothing.
+    /// When the key is present, its block buffer is admitted here so decoding
+    /// allocates nothing; an absent key reserves no block buffer.
     ///
     /// # Errors
     ///
@@ -335,7 +335,10 @@ impl Postings {
         let cursor = self
             .find(key.as_bytes())
             .map(|term| Cursor::new(self, term));
-        let block = Charged::with_capacity(BLOCK, work, ChargeKind::Scratch)?;
+        let block = cursor
+            .is_some()
+            .then(|| Charged::with_capacity(BLOCK, work, ChargeKind::Scratch))
+            .transpose()?;
         Ok(PostingReader {
             postings: self,
             work,
@@ -448,35 +451,37 @@ pub struct PostingReader<'p, 'w> {
     postings: &'p Postings,
     /// The operation's work context.
     work: &'w mut TextWork,
-    /// Position in the term's entries; `None` for an absent key.
+    /// Position in the term's entries; `None` for an absent, exhausted, or failed reader.
     cursor: Option<Cursor>,
-    /// Admitted block buffer.
-    block: Charged<u32>,
+    /// Admitted block buffer; `None` when absent, exhausted, or failed.
+    block: Option<Charged<u32>>,
 }
 
 impl PostingReader<'_, '_> {
     /// Returns the next block of ascending row ids, or `None` when done.
     ///
-    /// Any decode error is terminal: the reader clears its cursor and releases
-    /// its block scratch immediately, so subsequent calls return `Ok(None)`.
+    /// Both normal exhaustion (`Ok(None)`) and any decode error are terminal:
+    /// the reader clears its cursor and releases its block scratch immediately
+    /// without allocating, so subsequent calls return `Ok(None)`.
     ///
     /// # Errors
     ///
     /// Returns [`SearchError::Corrupt`] for an invalid stored row and
     /// interruptions observed at the posting check.
     pub fn next_block(&mut self) -> Result<Option<&[u32]>, SearchError> {
-        let Some(cursor) = self.cursor.as_mut() else {
+        let (Some(cursor), Some(block)) = (self.cursor.as_mut(), self.block.as_mut()) else {
             return Ok(None);
         };
-        match cursor.decode(self.postings, &mut self.block, self.work) {
-            Ok(Some(_)) => Ok(Some(&self.block)),
+        match cursor.decode(self.postings, block, self.work) {
+            Ok(Some(_)) => Ok(self.block.as_deref()),
             Ok(None) => {
                 self.cursor = None;
+                self.block = None;
                 Ok(None)
             }
             Err(error) => {
                 self.cursor = None;
-                self.block = Charged::new(self.work, ChargeKind::Scratch);
+                self.block = None;
                 Err(error)
             }
         }
@@ -550,5 +555,34 @@ mod tests {
         assert!(matches!(reader.next_block(), Ok(None)));
         assert_eq!(work.scratch_held_bytes(), 0);
         assert_eq!(work.held_bytes(), 0);
+    }
+
+    /// Absent dictionary keys reserve no block scratch, and normal exhaustion
+    /// releases block scratch immediately on `Ok(None)` before the reader drops.
+    #[test]
+    fn posting_reader_releases_block_on_absent_and_exhausted_key() {
+        let postings = dense_postings(3);
+        let mut work = TextWork::observed(1 << 20);
+
+        let mut absent = postings
+            .reader("missing", &mut work)
+            .expect("absent reader");
+        assert_eq!(absent.work.scratch_held_bytes(), 0);
+        assert_eq!(absent.work.held_bytes(), 0);
+        assert!(matches!(absent.next_block(), Ok(None)));
+        assert_eq!(absent.work.scratch_held_bytes(), 0);
+        assert_eq!(absent.work.held_bytes(), 0);
+        drop(absent);
+
+        let mut present = postings.reader("dense", &mut work).expect("present reader");
+        assert!(present.work.scratch_held_bytes() > 0);
+        assert_eq!(
+            present.next_block().expect("first block"),
+            Some(&[0, 1, 2][..])
+        );
+        assert!(matches!(present.next_block(), Ok(None)));
+        assert_eq!(present.work.scratch_held_bytes(), 0);
+        assert_eq!(present.work.held_bytes(), 0);
+        drop(present);
     }
 }

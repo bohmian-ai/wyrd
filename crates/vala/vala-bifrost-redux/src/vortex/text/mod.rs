@@ -50,6 +50,27 @@ pub(crate) use probe::{
 use column::TextColumn;
 use query::Query;
 
+/// Verifies the analyzer profile, checks work limits, resolves `before_compile`,
+/// compiles `predicate`, and enforces scorable-clause rules.
+///
+/// # Errors
+///
+/// Propagates profile, input, resource, and interruption failures from the
+/// shared query-preparation stages.
+fn prepare_with<T>(
+    predicate: Predicate<'_>,
+    scored: bool,
+    work: &mut TextWork,
+    before_compile: impl FnOnce() -> Result<T, SearchError>,
+) -> Result<(T, Query), SearchError> {
+    analyzer::verify_profile()?;
+    work.check()?;
+    let resolved = before_compile()?;
+    let query = Query::compile(&predicate, work)?;
+    query.require_scorable(scored)?;
+    Ok((resolved, query))
+}
+
 /// A validated, compiled lexical query awaiting attachment to a borrowed
 /// column of UTF-8 values.
 ///
@@ -78,10 +99,7 @@ impl PreparedText {
         scored: bool,
         work: &mut TextWork,
     ) -> Result<Self, SearchError> {
-        analyzer::verify_profile()?;
-        work.check()?;
-        let query = Query::compile(&predicate, work)?;
-        query.require_scorable(scored)?;
+        let ((), query) = prepare_with(predicate, scored, work, || Ok(()))?;
         Ok(Self { query })
     }
 
@@ -132,12 +150,9 @@ impl<'a> BatchText<'a> {
         predicate: Predicate<'_>,
         work: &mut TextWork,
     ) -> Result<Self, SearchError> {
-        let prepared = PreparedText::prepare(predicate, false, work)?;
-        let column = TextColumn::resolve(batch, field)?;
-        Ok(BatchText {
-            column,
-            query: prepared.query,
-        })
+        let (column, query) =
+            prepare_with(predicate, false, work, || TextColumn::resolve(batch, field))?;
+        Ok(Self { column, query })
     }
 
     /// Indexes every value of the bound field in supplied order,
@@ -191,7 +206,12 @@ impl<'a> BatchText<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FieldStats, Predicate, PreparedText, SearchError, TextWork};
+    use std::sync::Arc;
+
+    use arrow::array::{ArrayRef, Int64Array, StringArray};
+    use arrow::record_batch::RecordBatch;
+
+    use super::{BatchText, FieldStats, Predicate, PreparedText, SearchError, TextWork};
 
     /// `PreparedText::prepare` rejects negative-only scored queries before any
     /// column exists and releases reservations, while valid prepared queries
@@ -218,5 +238,26 @@ mod tests {
         assert!(answer.scores().expect("scores")[0].is_some());
         drop((answer, bound));
         assert_eq!(work.held_bytes(), 0);
+    }
+
+    /// `BatchText::bind` resolves and validates the Arrow column before
+    /// compiling the predicate, so missing or non-string fields fail with
+    /// `SearchError::Invalid` even under a zero-byte grant.
+    #[test]
+    fn batch_text_bind_rejects_missing_and_non_string_fields_before_compile() {
+        let count_col: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+        let text_col: ArrayRef = Arc::new(StringArray::from(vec!["needle", "other"]));
+        let batch = RecordBatch::try_from_iter([("count", count_col), ("detail", text_col)])
+            .expect("batch");
+
+        for field in ["missing", "count"] {
+            let mut work = TextWork::observed(0);
+            let outcome = BatchText::bind(&batch, field, Predicate::Token("needle"), &mut work);
+            assert!(
+                matches!(outcome, Err(SearchError::Invalid { .. })),
+                "field {field} got {outcome:?}"
+            );
+            assert_eq!(work.held_bytes(), 0);
+        }
     }
 }

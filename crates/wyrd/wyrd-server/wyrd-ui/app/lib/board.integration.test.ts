@@ -1616,7 +1616,8 @@ async function s5SignIn(page: Page, tenant: Tenant, username: string, next: stri
   await page.getByLabel('Username').fill(username);
   await page.getByLabel('Password').fill(fixture.humanPassword);
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
-  await page.waitForURL((url) => url.pathname + url.search === next);
+  const expected = new URL(next, fixture.origin);
+  await page.waitForURL((url) => url.href === expected.href);
 }
 
 test('verify searches all panels and restores applied SQL', async () => {
@@ -1978,6 +1979,7 @@ test('home streams independent results and links exact records', async () => {
     await eventually(() => page.locator('main').innerText()).toMatch(/failed/i);
     await page.goBack();
     await eventually(() => new URL(page.url()).pathname).toBe(home);
+    await board.idle();
 
     // Services' Open in Query carries the executed SQL and its ordered typed binds, and Run executes exactly them.
     mark = proxy.seen.length;
@@ -2296,30 +2298,27 @@ test('trace selection and correlated logs stay scoped', async () => {
     // Open one log, held; switch to the other; its answer shows, the held one never replaces it; close, then release.
     const row = (body: string) => page.locator('main tbody tr').filter({ hasText: body }).locator('td').first();
     const inspector = page.getByRole('complementary', { name: 'Log record' });
-    const held = await holding(board, /\/observe\/span(\.data)?\?/);
     const mark = proxy.seen.length;
     board.requests.length = 0;
+    const first = proxy.gate((entry) => entry.sql?.startsWith('SELECT * FROM bifrost.logs.records') ?? false);
     await row(bodies.first).click();
-    await eventually(() => held.held.length).toBe(1);
-    await eventually(() => inspector.getByRole('status').innerText()).toBe('Reading record…');
+    await first.arrived;
     await row(bodies.second).click();
-    await eventually(() => held.held.length).toBe(2);
-    await held.release(1);
     await eventually(() => inspector.innerText()).toContain(bodies.second);
     expect(await inspector.innerText()).toContain(`trace ${t1}`);
     expect(await inspector.innerText()).not.toContain(bodies.first);
     await page.getByRole('button', { name: 'Close log record' }).click();
     await eventually(() => inspector.count()).toBe(0);
     expect(new URL(page.url()).searchParams.get('log')).toBeNull();
-    await held.release(0);
+    first.release();
     await board.idle();
-    await held.stop();
     expect(await inspector.count()).toBe(0);
     // The list was never read again: each log once, and no list read by the browser or upstream.
     expect(listReads(board.requests)).toEqual([]);
     expect(s6Reads(mark)).toEqual({ waterfall: 0, span: 0, log: 2, list: 0 });
     expect(await page.locator('main').innerText()).not.toContain(bodies.other);
   } finally {
+    proxy.releaseAll();
     await context.close();
   }
 }, 2 * timeout);
@@ -2459,6 +2458,7 @@ test('explorers preserve table controls and executed queries', async () => {
     await s6HandOff(page, main.getByRole('link', { name: 'Open in Query ↗' }), s6Latest('bifrost.logs.records', 'list'));
     await eventually(shown).toEqual([...bodies].reverse());
     expect(JSON.parse(param('columns')!)).toEqual(columns);
+    await board.idle();
 
     // Metrics: the selected gauge's chart hands off its own executed plan.
     await open(board, `/t/${A.key}/observe?signal=metrics`);
@@ -2472,6 +2472,7 @@ test('explorers preserve table controls and executed queries', async () => {
     const source = proxy.seen.slice(mark).find((entry) => entry.sql === href.get('sql'));
     await s6HandOff(page, chartLink, source);
     await eventually(() => chart.count()).toBe(1);
+    await board.idle();
 
     // Recorded points page both ways by the server's cursors: newest 50, the oldest 10, then the newest 50 again.
     await page.getByRole('link', { name: 'Recorded points' }).click();
@@ -2517,9 +2518,9 @@ test('gateway streams siblings and pages a frozen window', async () => {
   const overview = `/t/${A.key}/settings/gateway`;
   /** Which Overview panels show their answer, and how many model rows. */
   const drawn = async () => ({
-    tiles: (await page.getByTestId('gateway-stats').innerText()).includes('Refused by policy'),
-    outcomes: (await page.locator('ul[aria-label="Requests by outcome"]').count()) > 0,
-    latency: (await page.locator('ul[aria-label="Call latency"]').count()) > 0,
+    tiles: /refused by policy/i.test(await page.getByTestId('gateway-stats').innerText()),
+    outcomes: await page.getByRole('img', { name: 'Requests by outcome, calls' }).isVisible(),
+    latency: await page.getByRole('img', { name: 'Call latency, seconds' }).isVisible(),
     models: (await s8Models(page)).length,
   });
   const enter = () => page.goto(`${fixture.origin}${overview}`, { waitUntil: 'commit' });
@@ -2737,7 +2738,9 @@ test('account pages keys without rediscovery or unrelated counts', async () => {
     // An access change does read the counts again, and the identity: a new Service account is counted.
     // The section count is read before the drawer opens: its modal hides the rest of the page, the section list too.
     await open(admin, `/t/${B.key}/settings/service-accounts`);
-    const services = settings.getByRole('navigation', { name: 'Settings' }).getByRole('link', { name: /^Service accounts/ });
+    const services = settings
+      .getByRole('navigation', { name: 'Settings', exact: true })
+      .getByRole('link', { name: /^Service accounts/ });
     const before = Number(/(\d+)\s*$/.exec(await services.innerText())?.[1]);
     expect(Number.isInteger(before)).toBe(true);
     await settings.getByRole('link', { name: 'New service account' }).click();

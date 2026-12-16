@@ -1,25 +1,29 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link, useLoaderData, useNavigate, useSearchParams } from 'react-router';
 import type { LoaderFunctionArgs } from 'react-router';
 import {
   NO_VERDICT,
   RangeSchema,
   columnLabel,
+  executionWhereProblem,
   inputProblem,
   loadPanel,
   validatePanel,
+  wyrdProblem,
   type ChartProps,
   type FacetRailProps,
+  type AbsoluteRange,
   type LoadContext,
+  type Problem,
   type RecordTableProps,
 } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
-import type { VerifyCharts, VerifyFacets } from '$lib/server/support';
+import { verifySupport, type VerifyCharts, type VerifyFacets } from '$lib/server/support';
 import { PRESETS, appliedRange, moved, population, readState, stateRange, writeState, zoomed, type ObserveState } from '$lib/observe-host';
 import { pullHref } from '$lib/repositories-host';
-import { VERIFY_FACETS, VERIFY_GROUPS, VERIFY_OPEN, verifyInputs } from '$lib/verify-host';
+import { VERIFY_FACETS, VERIFY_GROUPS, VERIFY_OPEN, verifyInputs, verifyRails, verifyWhereProblem } from '$lib/verify-host';
 import { boardRevalidation } from '~/lib/revalidate';
-import { mergedRail, useBoard } from '~/lib/board';
+import { failedRails, mergedRail, useBoard, useLiveHold, type Settled } from '~/lib/board';
 import { requireTenantSession } from '~/server/session';
 import { WyrdChart } from '~/components/CompactChart';
 import { LiveRecordTable } from '~/components/RecordTable';
@@ -60,25 +64,41 @@ export const shouldRevalidate = boardRevalidation('facets');
 
 /**
  * The Verify list as this tenant's browser session: one page of executions
- * under the URL's range, WHERE, grouping, order and cursor. Its inputs pass
- * their catalog schemas first; a malformed range or refused input issues no
+ * under the URL's range, WHERE, expression, grouping, order and cursor. The
+ * expression, range and inputs are checked first; a refused one issues no
  * read. The charts, facet counts and Verifier names count the population, so
  * the page reads them from `verify/support` only when the population changes
- * or Live refreshes: paging, sorting and grouping read this list alone.
+ * or Live refreshes: paging, sorting and grouping read this list alone. An
+ * initial document starts that support beside the list, over the same
+ * resolved window, and streams it as `support` without waiting for it.
  */
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
   const { session, url } = await requireTenantSession(tenantKey, request);
   const asked = readState(url.searchParams);
+  const refused = (problem: Problem, range?: AbsoluteRange, state: ObserveState = asked) => ({ tenantKey, state, range, problem, list: undefined, support: undefined });
+  const unparsed = verifyWhereProblem(url.searchParams);
+  if (unparsed) return refused(unparsed);
   const applied = RangeSchema.safeParse(appliedRange(asked));
-  if (!applied.success) return { tenantKey, state: asked, range: undefined, problem: inputProblem('Verify', applied.error.issues[0]), list: undefined };
+  if (!applied.success) return refused(inputProblem('Verify', applied.error.issues[0]));
   const range = stateRange(asked, applied.data);
   // The state names the window its relative range resolved to, which paging and sorting keep.
   const state = { ...asked, at: asked.from === undefined ? range.to : undefined };
-  const listed = validatePanel('RecordTable', verifyInputs(state).list);
-  if ('code' in listed) return { tenantKey, state, range, problem: listed, list: undefined };
+  const inputs = verifyInputs(state);
+  const listed = validatePanel('RecordTable', inputs.list);
+  if ('code' in listed) return refused(listed, range, state);
+  const rails = verifyRails(state);
+  if ('code' in rails) return refused(rails, range, state);
   const context: LoadContext = { executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)), range, signal: request.signal };
-  return { tenantKey, state, range, problem: undefined, list: (await loadPanel('RecordTable', listed.input, context)) as RecordTableProps };
+  // A browser document asks for HTML; the router's own data requests do not, and read support from the board.
+  const document = request.headers.get('Accept')?.includes('text/html') ?? false;
+  const support: Promise<Settled<VerifyFacets & { charts: VerifyCharts }>> | undefined = document
+    ? verifySupport(inputs.filter, rails, context).then(
+        (value) => ({ value }),
+        () => ({ problem: wyrdProblem('upstream', 'The section could not be read.') }),
+      )
+    : undefined;
+  return { tenantKey, state, range, problem: undefined, list: (await loadPanel('RecordTable', listed.input, context)) as RecordTableProps, support };
 }
 
 export default function TenantVerify() {
@@ -119,9 +139,10 @@ export default function TenantVerify() {
     support: () => supportHref(),
     facet: (column) => supportHref(column),
     facets: openedExtras,
-    live: current.live,
+    live: current.live && !data.problem,
     data,
     at: current.at,
+    seed: data.support,
   });
   const support = { value: board.support?.value, problem: board.support?.problem, pending: board.pending };
   const extras = { reads: board.facets };
@@ -156,8 +177,42 @@ export default function TenantVerify() {
     () => Object.assign({}, support.value?.labels, ...Object.values(extras.reads).map((read) => read.value?.labels)) as Record<string, string>,
     [support.value, extras.reads],
   );
+  const refs = useMemo(
+    () => Object.assign({}, support.value?.refs, ...Object.values(extras.reads).map((read) => read.value?.refs)) as VerifyFacets['refs'],
+    [support.value, extras.reads],
+  );
 
   const combinedRail = useMemo(() => mergedRail(openFacets, facetsRead), [facetsRead, openFacets.join(',')]);
+  const railFailures = failedRails(openFacets, facetsRead);
+  // The Verifiers the opened Verifier facet counts, each linking to its exact record when the lookup named it.
+  const verifierFacet = facetsRead.verifier_card_uid?.result;
+  const shownVerifiers = verifierFacet && 'data' in verifierFacet ? (verifierFacet.data.facets[0]?.values.rows.map((row) => String(row[0])) ?? []) : [];
+
+  // Live holds the list while its reader works with it, keyed by execution; another tenant, population or list choice shows its own.
+  const hold = useLiveHold(data.list, {
+    live: current.live && !data.problem,
+    scope: `${data.tenantKey}\n${writeState({ ...current, at: undefined, live: false })}`,
+    opened: false,
+    keys: (list) => {
+      if (list?.result.state !== 'populated') return [];
+      const rows = list.result.data.rows;
+      const at = rows.columns.findIndex((column) => column.name === 'execution_id');
+      return rows.rows.map((row) => String(row[at]));
+    },
+  });
+
+  // The WHERE draft: applied on submit when it parses, else refused inline with the URL and last results kept.
+  const [draft, setDraft] = useState(current.where_sql);
+  const [draftProblem, setDraftProblem] = useState<string>();
+  useEffect(() => {
+    setDraft(current.where_sql);
+    setDraftProblem(undefined);
+  }, [current.where_sql, data.tenantKey]);
+  const applyDraft = () => {
+    const problem = executionWhereProblem(draft);
+    if (problem) return setDraftProblem(problem);
+    go({ ...current, where_sql: draft.trim() });
+  };
 
   const totalExecutions = useMemo(() => {
     const statuses = support.value?.facets.status?.result;
@@ -170,7 +225,11 @@ export default function TenantVerify() {
     return Object.fromEntries(order.map((name, i) => [name, SERIES[i % SERIES.length]]));
   }, [support.value]);
   const charts = support.value?.charts;
-  const facetProblems = [support.problem, ...Object.values(extras.reads).map((read) => read.problem)].filter((p) => p !== undefined);
+  const facetProblems = [
+    support.problem,
+    ...Object.values(extras.reads).map((read) => read.problem),
+    ...railFailures.map(({ column, problem }) => ({ ...problem, title: `${columnLabel(column)}: ${problem.title}` })),
+  ].filter((p) => p !== undefined);
 
   const loaded = data.list?.result.state === 'populated' ? data.list.result.data.rows.rows.length : undefined;
   const tool = 'inline-flex h-[26px] items-center rounded-[2px] border-0 bg-[var(--surface-2)] px-2 text-[12.5px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-50';
@@ -206,6 +265,50 @@ export default function TenantVerify() {
         <h1 className="m-0 text-[17px] font-semibold tracking-[-0.02em]">Executions</h1>
         {totalExecutions !== undefined && <span className="font-mono text-[12px] text-[var(--muted)]">{totalExecutions.toLocaleString('en-US')} in range</span>}
       </div>
+
+      <form
+        role="search"
+        aria-label="Search executions"
+        onSubmit={(event) => {
+          event.preventDefault();
+          applyDraft();
+        }}
+        className="flex flex-wrap items-center gap-2 border-t border-[var(--border-soft)] px-4 py-1.5 font-mono text-[12px] text-[var(--muted)]"
+      >
+        <label htmlFor="verify-where" className="select-none text-[11px] uppercase tracking-[0.04em]">
+          WHERE
+        </label>
+        <input
+          id="verify-where"
+          name="where_sql"
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          aria-invalid={draftProblem !== undefined || undefined}
+          aria-describedby={draftProblem ? 'verify-where-error' : undefined}
+          placeholder="verdict = 'failed' AND subject_name LIKE 'support%'"
+          className="h-[26px] min-w-0 flex-1 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2 font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)]"
+        />
+        <button type="submit" className={tool}>
+          Apply
+        </button>
+        <button
+          type="button"
+          disabled={!current.where_sql && !draft}
+          onClick={() => {
+            setDraft('');
+            setDraftProblem(undefined);
+            if (current.where_sql) go({ ...current, where_sql: '' });
+          }}
+          className={tool}
+        >
+          Clear SQL
+        </button>
+        {draftProblem && (
+          <p id="verify-where-error" role="alert" className="m-0 basis-full text-[var(--danger-text)]">
+            {draftProblem}
+          </p>
+        )}
+      </form>
 
       <div className="flex min-h-[36px] items-center gap-2 border-y border-[var(--border-soft)] bg-[var(--surface-2)] px-4 py-1 text-[12px] text-[var(--muted)]">
         <Filter className="h-3 w-3 flex-none" aria-hidden="true" />
@@ -274,6 +377,28 @@ export default function TenantVerify() {
           <div className={cn('grid items-stretch', filtersOpen ? 'grid-cols-[184px_minmax(0,1fr)]' : 'grid-cols-1')}>
             <div className="min-w-0 border-r border-[var(--border-soft)] px-3 py-3" hidden={!filtersOpen}>
               {combinedRail && <LiveFacetRail rail={combinedRail} labels={labels} onFilter={toggleWhere} />}
+              {shownVerifiers.length > 0 && (
+                <ul className="m-0 mt-3 flex list-none flex-col gap-0.5 p-0 font-mono text-[11.5px]" aria-label="Verifier records">
+                  {shownVerifiers.map((uid) => {
+                    const ref = refs[uid];
+                    return (
+                      <li key={uid} className="truncate">
+                        {ref ? (
+                          <Link
+                            to={`${base}/cards/detail?${new URLSearchParams({ kind: 'Verifier', name: ref.name, version: ref.version, uid: ref.uid })}`}
+                            title={uid}
+                            className="text-[var(--declare)] no-underline hover:underline"
+                          >
+                            {labels[uid] ?? uid}
+                          </Link>
+                        ) : (
+                          <span className="text-[var(--muted)]">{uid}</span>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
               <ul className="m-0 mt-3 flex list-none flex-col gap-0.5 p-0" aria-label="More facets">
                 {extraVerifyFacets.map((col) => {
                   const isOpen = openFacets.includes(col);
@@ -325,9 +450,10 @@ export default function TenantVerify() {
                 </button>
               </div>
 
-              {data.list && (
+              {hold.shown && (
                 <LiveRecordTable
-                  table={data.list}
+                  table={hold.shown}
+                  hold={hold}
                   labels={labels}
                   dense
                   flush

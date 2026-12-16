@@ -10,7 +10,9 @@ import {
   loadLogTimeline,
   loadMetricNames,
   loadTraceOverview,
-  verifierLabels,
+  verifierLabel,
+  verifierRefs,
+  type CardRef,
   type ChartProps,
   type ExecutionChartsProps,
   type FacetRailInput,
@@ -43,24 +45,37 @@ function shownVerifiers(facets: readonly FacetRailProps[], charts?: ExecutionCha
   return [...verifiers, ...(charts?.verifierSeries.top ?? [])];
 }
 
-/** Verify's facets by column, each its own read under the same population, with the Verifiers they show named. */
-export type VerifyFacets = { readonly facets: Readonly<Record<string, FacetRailProps>>; readonly labels: Readonly<Record<string, string>> };
+/**
+ * Verify's facets by column, each its own read under the same population,
+ * with the Verifiers they show: `labels` names each, and `refs` holds each
+ * exact reference the lookup returned, so a Verifier links to its record.
+ * A UID with neither shows as itself and links nowhere.
+ */
+export type VerifyFacets = {
+  readonly facets: Readonly<Record<string, FacetRailProps>>;
+  readonly labels: Readonly<Record<string, string>>;
+  readonly refs: Readonly<Record<string, CardRef & { readonly uid: string }>>;
+};
+
+/** The population Verify's support counts: the typed WHERE clauses and the applied expression. */
+export type VerifyPopulation = { readonly where: readonly Filter[]; readonly where_sql?: string };
 
 /**
- * Verify's charts over the population `where` selects and the facets `rails`
- * count over the same population, every
- * read independent, with the Verifiers they show named by one UID lookup
- * after them. Without `charts`, only the facets: what opening one reads.
+ * Verify's charts over `population` and the facets `rails` count over the
+ * same population, every read independent, with the Verifiers they show
+ * named by one UID lookup after them. Without `charts`, only the facets:
+ * what opening one reads.
  */
-export async function verifySupport(where: readonly Filter[], rails: readonly FacetRailInput[], context: LoadContext): Promise<VerifyFacets & { readonly charts: VerifyCharts }>;
-export async function verifySupport(where: readonly Filter[], rails: readonly FacetRailInput[], context: LoadContext, charts: false): Promise<VerifyFacets>;
-export async function verifySupport(where: readonly Filter[], rails: readonly FacetRailInput[], context: LoadContext, charts = true): Promise<VerifyFacets & { readonly charts?: VerifyCharts }> {
-  const [counted, drawn] = await Promise.all([Promise.all(rails.map((rail) => loadFacetRail(rail, context))), charts ? loadExecutionCharts({ where }, context) : undefined]);
-  const labels = await verifierLabels(shownVerifiers(counted, drawn), context);
+export async function verifySupport(population: VerifyPopulation, rails: readonly FacetRailInput[], context: LoadContext): Promise<VerifyFacets & { readonly charts: VerifyCharts }>;
+export async function verifySupport(population: VerifyPopulation, rails: readonly FacetRailInput[], context: LoadContext, charts: false): Promise<VerifyFacets>;
+export async function verifySupport(population: VerifyPopulation, rails: readonly FacetRailInput[], context: LoadContext, charts = true): Promise<VerifyFacets & { readonly charts?: VerifyCharts }> {
+  const [counted, drawn] = await Promise.all([Promise.all(rails.map((rail) => loadFacetRail(rail, context))), charts ? loadExecutionCharts(population, context) : undefined]);
+  const refs = await verifierRefs(shownVerifiers(counted, drawn), context);
+  const labels = Object.fromEntries(Object.entries(refs).map(([uid, ref]) => [uid, verifierLabel(ref)]));
   const facets = Object.fromEntries(rails.map((rail, index) => [rail.facets[0], counted[index]]));
-  if (!drawn) return { facets, labels };
+  if (!drawn) return { facets, labels, refs };
   const verifierChart = ranked(drawn, labels);
-  return { facets, charts: { verdicts: drawn.verdicts, verifiers: verifierChart.chart, verifierSeries: verifierChart.order, bucket: drawn.bucket }, labels };
+  return { facets, charts: { verdicts: drawn.verdicts, verifiers: verifierChart.chart, verifierSeries: verifierChart.order, bucket: drawn.bucket }, labels, refs };
 }
 
 /** Verify's two charts as the page draws them: the Verifier series named, in the server's rank order. */

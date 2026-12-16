@@ -6,7 +6,7 @@
  * same exact selection.
  */
 import type { ActionIntent } from 'wyrd-ai-ui';
-import { SIGNALS, sortColumns, type ExecutionInput, type PullRequestRef } from 'wyrd-ai-ui/loaders';
+import { SIGNALS, executionWhereProblem, inputProblem, sortColumns, validatePanel, type ExecutionInput, type FacetRailInput, type Problem, type PullRequestRef } from 'wyrd-ai-ui/loaders';
 import { step, type HostStep, type ObserveState } from './observe-host';
 import { pullHref } from './repositories-host';
 
@@ -24,8 +24,10 @@ export function verifyFacets(names: readonly string[]): (typeof VERIFY_FACETS)[n
 
 /**
  * The shared loader inputs of the Verify dashboard, read from the same URL
- * state Observe keeps: each facet and the list filter by the typed WHERE
- * clauses only, so rows, counts and charts describe one population. `facets`
+ * state Observe keeps: each facet, the charts and the list filter by the
+ * typed WHERE clauses and the applied WHERE expression, so rows, counts and
+ * charts describe one population. The expression is passed as the URL holds
+ * it, so the catalog schemas check its raw length before anything trims it. `facets`
  * names the facets to count, one read each, so a refused facet stays its own.
  * The list reads one page of 50 after or before the URL's cursor.
  */
@@ -33,12 +35,13 @@ export function verifyInputs(state: ObserveState, facets: readonly string[] = VE
   const group = VERIFY_GROUPS.find((each) => each === state.group);
   const sort = state.sort && sortColumns('executions').includes(state.sort.column) ? state.sort : undefined;
   const columns = SIGNALS.executions.columns as readonly string[];
+  const filter = { where: state.where, ...(state.where_sql ? { where_sql: state.where_sql } : {}) };
   return {
-    where: state.where,
-    facets: verifyFacets(facets).map((facet) => ({ signal: 'executions', facets: [facet], where: state.where })),
+    filter,
+    facets: verifyFacets(facets).map((facet) => ({ signal: 'executions', facets: [facet], ...filter })),
     list: {
       signal: 'executions',
-      where: state.where,
+      ...filter,
       ...(group && !columns.includes(group) ? { columns: [...columns, group] } : {}),
       ...(group ? { groupBy: group } : {}),
       ...(sort ? { sort } : {}),
@@ -48,12 +51,25 @@ export function verifyInputs(state: ObserveState, facets: readonly string[] = VE
   };
 }
 
-/** The read-only WHERE text the applied clauses describe. */
-export function whereText(state: ObserveState): string {
-  const literal = (value: unknown) => (typeof value === 'string' ? `'${value.replaceAll("'", "''")}'` : String(value));
-  return state.where
-    .map((clause) => (clause.value === null ? `${clause.column} IS ${clause.not ? 'NOT ' : ''}NULL` : `${clause.column} ${clause.not ? '<>' : '='} ${literal(clause.value)}`))
-    .join(' AND ');
+/**
+ * The refusal of the URL's WHERE expression exactly as it arrived, before
+ * any state or filter could trim it, or `undefined` when it parses. Each
+ * Verify entry checks it before issuing any read.
+ */
+export function verifyWhereProblem(search: URLSearchParams): Problem | undefined {
+  const message = executionWhereProblem(search.get('where_sql') ?? undefined);
+  return message ? inputProblem('Verify', { path: ['where_sql'], message }) : undefined;
+}
+
+/** The facet inputs `verifyInputs` names, each passed through its catalog schema, or the first refusal. */
+export function verifyRails(state: ObserveState, facets?: readonly string[]): FacetRailInput[] | Problem {
+  const rails: FacetRailInput[] = [];
+  for (const facet of verifyInputs(state, facets).facets) {
+    const rail = validatePanel('FacetRail', facet);
+    if ('code' in rail) return rail;
+    rails.push(rail.input as FacetRailInput);
+  }
+  return rails;
 }
 
 /** Where a Verify intent leads: one exact execution's page, a pull request's review sets (a path under the tenant), or the step Observe's grammar gives the same intent. */

@@ -23,6 +23,7 @@ let lists: string[] = [];
 let clock = 0;
 
 beforeEach(() => {
+  seeds = {};
   reads = [];
   lists = [];
   clock = 0;
@@ -55,13 +56,18 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-/** The list loader: the tenant and window a list was read in; a relative window ends at `at`, else at the next instant. */
+/** The support answers an initial document's loader started, by window, which a test settles. */
+let seeds: Record<string, (settled: { value?: string; problem?: { code: string; title: string } }) => void> = {};
+
+/** The list loader: the tenant and window a list was read in; a relative window ends at `at`, else at the next instant. With `seed=1` the first read, the document, starts the window's support beside the list; later data reads never do. */
 function loader({ params, request }: LoaderFunctionArgs) {
   const url = new URL(request.url);
   lists.push(`${params.tenant}${url.search}`);
   const fixed = url.searchParams.get('w');
   const at = fixed ? undefined : (url.searchParams.get('at') ?? String(++clock));
-  return { tenant: params.tenant!, window: fixed ?? `last@${at}`, at, page: url.searchParams.get('page') };
+  const window = fixed ?? `last@${at}`;
+  const seed = url.searchParams.get('seed') === '1' && lists.length === 1 ? new Promise<{ value?: string }>((resolve) => (seeds[window] = resolve)) : undefined;
+  return { tenant: params.tenant!, window, at, page: url.searchParams.get('page'), seed };
 }
 
 function Board() {
@@ -76,6 +82,7 @@ function Board() {
     live: search.get('live') === '1',
     data,
     at: data.at,
+    seed: data.seed,
   });
   const shown = { support: board.support?.value ?? board.support?.problem?.code ?? null, facets: Object.fromEntries(Object.entries(board.facets).map(([c, f]) => [c, f.value ?? f.problem?.code])), pending: board.pending, page: data.page };
   return <output>{JSON.stringify(shown)}</output>;
@@ -266,4 +273,108 @@ test('a Live list holds its rows while read, counts distinct arrivals once, and 
   // Paused, nothing holds.
   render(['y'], { live: false, opened: true });
   expect(shown()).toMatchObject({ shown: ['y'], holding: false });
+});
+
+test('an initial document’s support answers its own window once, and later navigation keeps or rereads it', async () => {
+  const board = await mount('/t/acme/board?w=h1&seed=1');
+  // The started answer is in flight: nothing is read again on hydration.
+  expect(board.shown()).toMatchObject({ support: null, pending: true });
+  expect(urls()).toEqual([]);
+  await act(async () => seeds.h1({ value: 'seeded' }));
+  await settle();
+  expect(board.shown()).toMatchObject({ support: 'seeded', pending: false });
+  // Paging the same population keeps it; another window reads its own, and Back shows the first's answer again unread.
+  await board.go('/t/acme/board?w=h1&seed=1&page=2');
+  expect(urls()).toEqual([]);
+  await board.go('/t/acme/board?w=m5');
+  expect(urls()).toEqual(['/support/acme/m5']);
+  await board.go(-1);
+  expect(urls()).toEqual(['/support/acme/m5']);
+  expect(board.shown()).toMatchObject({ support: 'seeded', pending: false, page: '2' });
+});
+
+test('a superseded initial answer never lands, success or failure', async () => {
+  const board = await mount('/t/acme/board?w=h1&seed=1');
+  await board.go('/t/acme/board?w=m5');
+  await act(async () => seeds.h1({ value: 'late' }));
+  await settle();
+  expect(board.shown()).toMatchObject({ support: null, pending: true });
+  await answer('/support/acme/m5', 'five');
+  expect(board.shown()).toMatchObject({ support: 'five', pending: false });
+});
+
+function Reading({ rows, scope }: { rows: string[]; scope: string }) {
+  const hold = useLiveHold(rows, { live: true, scope, opened: false, keys: (each) => each });
+  return (
+    <>
+      <div data-region style={{ overflow: 'auto' }} {...hold.region}>
+        <a href="#row">row</a>
+        <output>{JSON.stringify({ shown: hold.shown, holding: hold.holding, fresh: hold.fresh })}</output>
+      </div>
+      <button onClick={hold.resume}>Resume</button>
+      <a href="#outside">outside</a>
+    </>
+  );
+}
+
+test('pointer, focus and scroll each hold until the last releases; arrivals count once; a scope change ends every hold', async () => {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  mounted.push(root);
+  const render = (rows: string[], scope = 'acme') => act(() => root.render(<Reading rows={rows} scope={scope} />));
+  const shown = () => JSON.parse(host.querySelector('output')!.textContent!);
+  const region = () => host.querySelector<HTMLElement>('[data-region]')!;
+  const outside = () => host.querySelector<HTMLElement>('a[href="#outside"]')!;
+  // The pointer arrives from and leaves to outside the page, as React derives enter and leave.
+  const pointer = (type: 'pointerover' | 'pointerout') => act(() => region().dispatchEvent(new PointerEvent(type, { bubbles: true, relatedTarget: null })));
+  const scroll = (top: number) =>
+    act(() => {
+      region().scrollTop = top;
+      region().dispatchEvent(new Event('scroll'));
+    });
+  render(['a', 'b']);
+
+  // Hover an unscrolled row, focus its link, then move the pointer away without blurring: focus still holds.
+  pointer('pointerover');
+  const link = host.querySelector<HTMLElement>('a[href="#row"]')!;
+  act(() => link.focus());
+  pointer('pointerout');
+  expect(document.activeElement).toBe(link);
+  render(['c', 'a', 'b']);
+  expect(shown()).toEqual({ shown: ['a', 'b'], holding: true, fresh: 1 });
+  render(['c', 'a', 'b']);
+  expect(shown()).toEqual({ shown: ['a', 'b'], holding: true, fresh: 1 });
+  render(['d', 'c', 'a']);
+  expect(shown()).toEqual({ shown: ['a', 'b'], holding: true, fresh: 2 });
+
+  // Focus leaving the region is the last release: the fresh rows show.
+  act(() => outside().focus());
+  expect(shown()).toEqual({ shown: ['d', 'c', 'a'], holding: false, fresh: 0 });
+
+  // Scroll alone holds; hovering in and out leaves it held until the list is scrolled back.
+  scroll(10);
+  render(['e', 'd', 'c']);
+  pointer('pointerover');
+  pointer('pointerout');
+  expect(shown()).toEqual({ shown: ['d', 'c', 'a'], holding: true, fresh: 1 });
+  scroll(0);
+  expect(shown()).toEqual({ shown: ['e', 'd', 'c'], holding: false, fresh: 0 });
+
+  // Resume adopts the newest rows at once and clears what was pending, though the reader is still there.
+  pointer('pointerover');
+  render(['f', 'e', 'd']);
+  expect(shown()).toMatchObject({ holding: true, fresh: 1 });
+  act(() => host.querySelector('button')!.click());
+  expect(shown()).toEqual({ shown: ['f', 'e', 'd'], holding: false, fresh: 0 });
+
+  // A scope change during overlapping holds shows its own rows, and its next refresh shows at once.
+  pointer('pointerover');
+  act(() => link.focus());
+  scroll(10);
+  render(['g', 'f', 'e']);
+  expect(shown()).toMatchObject({ shown: ['f', 'e', 'd'], holding: true });
+  render(['x'], 'acme-errors');
+  expect(shown()).toEqual({ shown: ['x'], holding: false, fresh: 0 });
+  render(['y', 'x'], 'acme-errors');
+  expect(shown()).toEqual({ shown: ['y', 'x'], holding: false, fresh: 0 });
 });

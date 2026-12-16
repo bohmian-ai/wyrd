@@ -1,25 +1,25 @@
 import type { LoaderFunctionArgs } from 'react-router';
-import { RangeSchema, inputProblem, loadPanel, resolveRange, type Problem, type RecordDetailProps } from 'wyrd-ai-ui/loaders';
+import { RangeSchema, inputProblem, loadPanel, type Problem, type RecordDetailProps } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
-import { appliedRange, readState } from '$lib/observe-host';
+import { appliedRange, logParam, readState, stateRange } from '$lib/observe-host';
 import { requireTenantSession } from '~/server/session';
 
-/** One span's record, read alone when the reader selects it in an open trace. Takes the Observe page's search params. */
+/**
+ * One record read alone: a log record by its `log` key, or a span by its
+ * `trace` and `span`, never both, over the range the search names.
+ */
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const { session, url } = await requireTenantSession(params.tenantKey ?? 'dev', request);
-  const traceId = url.searchParams.get('trace');
-  const spanId = url.searchParams.get('span');
-  if (!traceId || !spanId) throw new Response('trace and span are required', { status: 400 });
-  const applied = RangeSchema.safeParse(appliedRange(readState(url.searchParams)));
-  if (!applied.success) return { spanId, record: inputProblem('Observe', applied.error.issues[0]) as RecordDetailProps | Problem };
-  const record = (await loadPanel(
-    'RecordDetail',
-    { traceId, spanId },
-    {
-      executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)),
-      range: resolveRange(applied.data),
-      signal: request.signal,
-    }
-  )) as RecordDetailProps | Problem;
-  return { spanId, record };
+  const [log, traceId, spanId] = ['log', 'trace', 'span'].map((name) => url.searchParams.get(name));
+  const shape = log !== null && traceId === null && spanId === null ? { log: logParam(log) } : log === null && traceId && spanId ? { traceId, spanId } : undefined;
+  if (!shape) throw new Response('exactly one of log, or trace and span, is required', { status: 400 });
+  const asked = readState(url.searchParams);
+  const applied = RangeSchema.safeParse(appliedRange(asked));
+  if (!applied.success) return { record: inputProblem('Observe', applied.error.issues[0]) as RecordDetailProps | Problem };
+  const record = (await loadPanel('RecordDetail', shape, {
+    executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)),
+    range: stateRange(asked, applied.data),
+    signal: request.signal,
+  })) as RecordDetailProps | Problem;
+  return { record };
 }

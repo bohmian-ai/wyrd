@@ -1,0 +1,246 @@
+// @vitest-environment jsdom
+/**
+ * The Observe route in a memory router: Metrics belongs to one workspace,
+ * Logs facets start closed and a failed facet is named, a log record is read
+ * alone without the list, and trace and Query handoffs keep the exact list.
+ */
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { RouterProvider, createMemoryRouter, useLocation, type LoaderFunctionArgs } from 'react-router';
+import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest';
+import { readState } from '$lib/observe-host';
+
+vi.mock('~/server/session', () => ({ requireTenantSession: vi.fn() }));
+vi.mock('~/components/CompactChart', () => ({ WyrdChart: () => null }));
+const { default: TenantObserve, shouldRevalidate } = await import('./tenant-observe');
+
+beforeAll(() => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+});
+
+/** Every browser read, in order, and the reply it awaits. */
+let reads: { url: URL; signal?: AbortSignal; reply: (status: number, body: unknown) => void }[] = [];
+/** Every page loader run and every `observe/span` read, by URL. */
+let lists: string[] = [];
+let records: string[] = [];
+/** Held page loads by tenant, released by the test. */
+let held: Record<string, Promise<void>> = {};
+
+beforeEach(() => {
+  reads = [];
+  lists = [];
+  records = [];
+  held = {};
+  vi.stubGlobal(
+    'Request',
+    class {
+      readonly url: string;
+      readonly method: string;
+      readonly signal?: AbortSignal;
+      constructor(url: string | URL, init: { method?: string; signal?: AbortSignal } = {}) {
+        this.url = String(url);
+        this.method = init.method ?? 'GET';
+        this.signal = init.signal;
+      }
+    },
+  );
+  vi.stubGlobal('fetch', (url: string, init: { signal?: AbortSignal } = {}) => {
+    return new Promise<Response>((resolve, reject) => {
+      init.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+      reads.push({ url: new URL(url, 'http://ui'), signal: init.signal, reply: (status, body) => resolve(Response.json(body, { status })) });
+    });
+  });
+});
+
+const mounted: Root[] = [];
+afterEach(() => {
+  for (const root of mounted.splice(0)) act(() => root.unmount());
+  document.body.innerHTML = '';
+  vi.unstubAllGlobals();
+});
+
+const RANGE = { from: '2026-12-16T08:00:00.000Z', to: '2026-12-16T09:01:00.000Z' };
+const COLUMNS = ['time_unix_nano', 'severity_text', 'service_name', 'body_text', 'exception_type', 'trace_id', 'span_id', 'wyrd_row_id', 'severity_number'];
+const LOGS = {
+  input: { signal: 'logs', where: [] },
+  executed: { sql: 'SELECT * FROM bifrost.logs.records WHERE time_unix_nano >= $1 AND time_unix_nano < $2', params: [RANGE.from, RANGE.to] },
+  result: {
+    state: 'populated',
+    data: {
+      rows: {
+        columns: COLUMNS.map((name) => ({ name })),
+        rows: [
+          ['1765872000000000000', 'INFO', 'api', 'first', null, 't1', 's1', 'r1', 9],
+          ['1765872001000000000', 'WARN', 'api', 'second', null, 't2', 's2', 'r2', 13],
+        ],
+      },
+    },
+  },
+};
+const SPANS = {
+  input: { signal: 'spans', where: [] },
+  result: {
+    state: 'populated',
+    data: {
+      rows: {
+        columns: ['start_time_unix_nano', 'name', 'service_name', 'duration_nano', 'status_code', 'trace_id', 'span_id', 'parent_span_id'].map((name) => ({ name })),
+        rows: [['1765872000000000000', 'GET /', 'api', 5_000_000, 1, 't/1', 's1', null]],
+      },
+    },
+  },
+};
+const record = (key: string) => ({ input: { log: JSON.parse(key) }, result: { state: 'populated', data: { columns: [{ name: 'body' }], rows: [[`record ${key}`]] } } });
+
+/** The page loader's answer: the list for Logs, nothing for Metrics, and a deep-linked log's record. */
+async function pageLoader({ params, request }: LoaderFunctionArgs) {
+  const url = new URL(request.url);
+  lists.push(`${url.pathname}${url.search}`);
+  await held[params.tenantKey!];
+  const state = { ...readState(url.searchParams), at: undefined };
+  const log = url.searchParams.get('log');
+  return { tenantKey: params.tenantKey!, state, range: RANGE, problem: undefined, list: state.signal === 'logs' ? LOGS : state.signal === 'traces' ? SPANS : undefined, series: undefined, record: log ? record(log) : undefined, openLogKey: log };
+}
+
+function Where() {
+  const location = useLocation();
+  return <output data-testid="at">{`${location.pathname}${location.search}`}</output>;
+}
+
+async function render(path: string) {
+  const router = createMemoryRouter(
+    [
+      { path: '/t/:tenantKey/observe', Component: TenantObserve, loader: pageLoader, shouldRevalidate },
+      {
+        path: '/t/:tenantKey/observe/span',
+        loader: ({ request }: LoaderFunctionArgs) => {
+          const url = new URL(request.url);
+          records.push(`${url.pathname}${url.search}`);
+          return { record: record(url.searchParams.get('log')!) };
+        },
+      },
+      { path: '*', Component: Where },
+    ],
+    { initialEntries: [path] },
+  );
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  mounted.push(root);
+  await act(async () => root.render(<RouterProvider router={router} />));
+  await settle();
+  return { container, router };
+}
+
+async function settle() {
+  await act(async () => {
+    for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+const metricNames = (tenant: string) => reads.filter((read) => read.url.pathname === `/t/${tenant}/observe/metrics` && !read.url.searchParams.has('facet'));
+
+test('metrics isolates workspace and late replies', async () => {
+  const { container, router } = await render('/t/a/observe?signal=metrics');
+  expect(metricNames('a')).toHaveLength(1);
+  await act(async () => metricNames('a')[0].reply(200, { state: 'populated', data: { columns: [], rows: [['alpha.audit', 'gauge', '1', null, null]] } }));
+  expect(container.querySelector('ul[aria-label="Metric names"]')?.textContent).toContain('alpha.audit');
+
+  // B's page is held: the outgoing explorer hides at once and shows none of A's names meanwhile.
+  let release!: () => void;
+  held.b = new Promise((resolve) => (release = resolve));
+  await act(async () => void router.navigate('/t/b/observe?signal=metrics'));
+  expect(container.querySelector('[data-panel="metrics"]')).toBeNull();
+  await act(async () => release());
+  await settle();
+
+  // B reads its own names, and A's never appears in B.
+  expect(metricNames('b')).toHaveLength(1);
+  expect(container.textContent).not.toContain('alpha.audit');
+  await act(async () => metricNames('b')[0].reply(200, { state: 'populated', data: { columns: [], rows: [['beta.audit', 'gauge', '1', null, null]] } }));
+  expect(container.querySelector('ul[aria-label="Metric names"]')?.textContent).toContain('beta.audit');
+});
+
+test('a late names answer from the previous workspace never lands', async () => {
+  const { container, router } = await render('/t/a/observe?signal=metrics');
+  const late = metricNames('a')[0];
+  await act(async () => void router.navigate('/t/b/observe?signal=metrics'));
+  await settle();
+  expect(late.signal?.aborted).toBe(true);
+  await act(async () => late.reply(200, { state: 'populated', data: { columns: [], rows: [['alpha.audit', 'gauge', '1', null, null]] } }));
+  expect(container.textContent).not.toContain('alpha.audit');
+  // Back to A reads A's names again in its own explorer.
+  await act(async () => void router.navigate(-1));
+  await settle();
+  expect(metricNames('a')).toHaveLength(2);
+});
+
+test('Logs facets start closed and an explicit choice reads each facet alone', async () => {
+  const { container } = await render('/t/a/observe?signal=logs');
+  expect([...container.querySelectorAll('ul[aria-label="Facets"] button')].map((b) => b.getAttribute('aria-expanded'))).toEqual(['false', 'false', 'false', 'false']);
+  expect(reads.filter((read) => read.url.searchParams.has('facet'))).toEqual([]);
+
+  document.body.innerHTML = '';
+  reads = [];
+  await render('/t/a/observe?signal=logs&facets=severity_text,service_name');
+  expect(reads.filter((read) => read.url.searchParams.has('facet')).map((read) => read.url.searchParams.get('facet'))).toEqual(['severity_text', 'service_name']);
+});
+
+test('a failed facet is named while its successful sibling stays in the rail', async () => {
+  const { container } = await render('/t/a/observe?signal=logs&facets=severity_text,service_name');
+  const facet = (column: string) => reads.find((read) => read.url.searchParams.get('facet') === column)!;
+  await act(async () => {
+    facet('severity_text').reply(200, { input: { signal: 'logs', facets: ['severity_text'], where: [] }, result: { state: 'error', problem: { code: 'WYRD_BIFROST_500', title: 'Facet failed', detail: 'boom' } } });
+    facet('service_name').reply(200, {
+      input: { signal: 'logs', facets: ['service_name'], where: [] },
+      result: { state: 'populated', data: { facets: [{ column: 'service_name', values: { columns: [{ name: 'value' }, { name: 'count' }], rows: [['api', 2]] } }] } },
+    });
+  });
+  await settle();
+  const alerts = [...container.querySelectorAll('[role="alert"]')].map((alert) => alert.textContent);
+  expect(alerts.some((text) => text?.includes('Facet failed') && text.includes('boom'))).toBe(true);
+  expect(container.textContent).toContain('api');
+});
+
+test('selecting a log record reads only it, and closing reads nothing', async () => {
+  const { container } = await render('/t/a/observe?signal=logs');
+  expect(lists).toHaveLength(1);
+  await act(async () => container.querySelectorAll<HTMLTableRowElement>('tbody tr')[1].click());
+  await settle();
+  const key = JSON.stringify({ time_unix_nano: '1765872001000000000', wyrd_row_id: 'r2' });
+  expect(lists).toHaveLength(1);
+  expect(records.map((each) => Object.fromEntries(new URL(each, 'http://ui').searchParams))).toEqual([{ log: key, ...RANGE }]);
+  expect(container.querySelector('aside[aria-label="Log record"]')?.textContent).toContain(`record ${key}`);
+
+  await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Close log record"]')!.click());
+  await settle();
+  expect(container.querySelector('aside[aria-label="Log record"]')).toBeNull();
+  expect([lists.length, records.length]).toEqual([1, 1]);
+});
+
+test('a deep-linked log record comes with the list and reads nothing more', async () => {
+  const key = JSON.stringify({ time_unix_nano: '1765872000000000000', wyrd_row_id: 'r1' });
+  const { container } = await render(`/t/a/observe?signal=logs&log=${encodeURIComponent(key)}`);
+  expect(container.querySelector('aside[aria-label="Log record"]')?.textContent).toContain(`record ${key}`);
+  expect(records).toEqual([]);
+});
+
+test('Open in Query carries the list read and the exact list URL', async () => {
+  const { container } = await render('/t/a/observe?signal=logs&facets=service_name');
+  const link = [...container.querySelectorAll('a')].find((a) => a.textContent?.startsWith('Open in Query'))!;
+  const url = new URL(link.getAttribute('href')!, 'http://ui');
+  expect(url.pathname).toBe('/t/a/query');
+  expect(url.searchParams.get('sql')).toBe(LOGS.executed.sql);
+  expect(JSON.parse(url.searchParams.get('params')!)).toEqual(LOGS.executed.params);
+  expect(url.searchParams.get('back')).toBe('/t/a/observe?signal=logs&facets=service_name');
+});
+
+test('a Traces row opens the tenant trace path over fixed bounds, returning to the exact list', async () => {
+  const list = '/t/a/observe?mode=spans&last=6h&facets=name';
+  const { container } = await render(list);
+  await act(async () => container.querySelector<HTMLTableRowElement>('tbody tr')!.click());
+  await settle();
+  const url = new URL(container.querySelector('[data-testid="at"]')!.textContent!, 'http://ui');
+  expect(url.pathname).toBe('/t/a/observe/traces/t%2F1');
+  expect(Object.fromEntries(url.searchParams)).toEqual({ ...RANGE, back: list, span: 's1' });
+  // The list page no longer reads or shows a trace itself.
+  expect(lists).toHaveLength(1);
+});

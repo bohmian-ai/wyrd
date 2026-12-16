@@ -1,29 +1,26 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Form, Link, redirect, useActionData, useFetcher, useLoaderData, useNavigate, useSearchParams } from 'react-router';
+import { Form, Link, redirect, useActionData, useFetcher, useLoaderData, useLocation, useNavigate, useNavigation, useSearchParams } from 'react-router';
 import type { ActionFunctionArgs, LoaderFunctionArgs } from 'react-router';
 import {
   SIGNALS,
   RangeSchema,
-  cellText,
   columnLabel,
   inputProblem,
   loadMetric,
   loadPanel,
-  spanTree,
   validatePanel,
   KEY_COLUMNS,
   type FacetRailProps,
   type LoadContext,
   type Problem,
+  type QueryParam,
   type RecordDetailProps,
   type RecordTableProps,
-  type TraceWaterfallProps,
 } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
-import { fmtCount, fmtDuration, fmtNumber } from 'wyrd-ai-ui/format';
+import { fmtDuration, fmtNumber } from 'wyrd-ai-ui/format';
 import type { observeSupport } from '$lib/server/support';
 import {
-  DETAIL_PARAMS,
   FACETS,
   PRESETS,
   appliedRange,
@@ -31,10 +28,12 @@ import {
   groupColumns,
   listInputs,
   listSignal,
+  logParam,
   moved,
   population,
   readState,
   stateRange,
+  traceHref,
   writeState,
   zoomed,
   type ObserveState,
@@ -42,21 +41,21 @@ import {
 import { Search, Filter, RotateCcw, X } from 'lucide-react';
 import { requireTenantSession } from '~/server/session';
 import { WyrdChart } from '~/components/CompactChart';
-import { LiveTraceWaterfall } from '~/components/TraceWaterfall';
 import { LiveRecordDetail } from '~/components/RecordDetail';
-import { HoldNotice, LiveRecordTable, Pager, type PageAsk } from '~/components/RecordTable';
+import { LiveRecordTable, type PageAsk } from '~/components/RecordTable';
 import { LiveFacetRail } from '~/components/FacetRail';
 import { TimePicker } from '~/components/TimePicker';
 import { ObserveTop } from '~/components/observe/Console';
 import { MetricsExplorer } from '~/components/observe/MetricsExplorer';
-import { Badge, cn } from '~/components/ui/primitives';
+import { cn } from '~/components/ui/primitives';
 import { boardRevalidation } from '~/lib/revalidate';
+import { queryHref as openInQuery } from '~/lib/overview';
 import { mergedRail, useBoard, useLiveHold } from '~/lib/board';
 import type { loader as spanLoader } from './tenant-observe-span';
 import { useThemeMode } from '~/lib/chartTheme';
 
-/** Selecting a span or opening a facet reads only that; the list is not read again. */
-export const shouldRevalidate = boardRevalidation('span', 'facets');
+/** Selecting a log record or opening a facet reads only that; the list is not read again. A trace opens on its own page, so the obsolete `trace` and `span` params change nothing here. */
+export const shouldRevalidate = boardRevalidation('log', 'facets', 'trace', 'span');
 
 const DURATIONS = { p95: 'var(--observe)', p50: 'var(--declare)' } as const;
 const LEVELS = {
@@ -81,10 +80,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
       problem: inputProblem('Observe', applied.error.issues[0]),
       list: undefined,
       series: undefined,
-      waterfall: undefined,
       record: undefined,
-      openTraceId: null as string | null,
-      openSpanId: null as string | null,
       openLogKey: null as string | null,
     };
   }
@@ -107,10 +103,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
       problem: rail,
       list: undefined,
       series: undefined,
-      waterfall: undefined,
       record: undefined,
-      openTraceId: null as string | null,
-      openSpanId: null as string | null,
       openLogKey: null as string | null,
     };
   }
@@ -123,69 +116,26 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
       problem: listed,
       list: undefined,
       series: undefined,
-      waterfall: undefined,
       record: undefined,
-      openTraceId: null as string | null,
-      openSpanId: null as string | null,
       openLogKey: null as string | null,
     };
   }
 
-  const [traceId, spanId, logParam] = DETAIL_PARAMS.map((k) => url.searchParams.get(k));
+  // A trace opens on its own page; a list URL's trace or span names nothing here.
+  const log = signal === 'logs' ? url.searchParams.get('log') : null;
   const metrics = signal === 'metrics';
-
-  let parsedLog: unknown = undefined;
-  if (logParam) {
-    try {
-      parsedLog = JSON.parse(logParam);
-    } catch {
-      parsedLog = logParam;
-    }
-  }
 
   // Metrics reads the selected metric's series, and its recorded points only while their inspector is open;
   // its explorer reads the metric names itself, so choosing a calculation never reads them again. The
   // population's overview, timeline and facets are the board's own reads from `observe/support`.
-  const [list, waterfall, logRecord, series] = await Promise.all([
+  // A deep-linked log record is read alongside the list.
+  const [list, record, series] = await Promise.all([
     !metrics || listState.points ? (loadPanel('RecordTable', listed.input, context) as Promise<RecordTableProps>) : undefined,
-    traceId
-      ? (loadPanel('TraceWaterfall', { traceId, ...(spanId ? { spanId } : {}) }, context) as Promise<
-          TraceWaterfallProps | Problem
-        >)
-      : undefined,
-    logParam
-      ? (loadPanel('RecordDetail', { log: parsedLog }, context) as Promise<RecordDetailProps | Problem>)
-      : undefined,
+    log ? (loadPanel('RecordDetail', { log: logParam(log) }, context) as Promise<RecordDetailProps | Problem>) : undefined,
     inputs.series ? loadMetric(inputs.series, context) : undefined,
   ]);
 
-  let spanRecord: RecordDetailProps | Problem | undefined = logRecord;
-  let effectiveSpanId = spanId;
-  if (traceId && !logParam) {
-    if (!effectiveSpanId && waterfall && !('code' in waterfall) && waterfall.result.state === 'populated') {
-      const tree = spanTree(waterfall.result.data);
-      effectiveSpanId = tree[0]?.spanId ?? null;
-    }
-    if (effectiveSpanId) {
-      spanRecord = (await loadPanel('RecordDetail', { traceId, spanId: effectiveSpanId }, context)) as
-        | RecordDetailProps
-        | Problem;
-    }
-  }
-
-  return {
-    tenantKey,
-    state: listState,
-    range,
-    problem: undefined,
-    list,
-    series,
-    waterfall,
-    record: spanRecord,
-    openTraceId: traceId,
-    openSpanId: effectiveSpanId,
-    openLogKey: logParam,
-  };
+  return { tenantKey, state: listState, range, problem: undefined, list, series, record, openLogKey: log };
 }
 
 export async function action({ params, request }: ActionFunctionArgs) {
@@ -216,7 +166,11 @@ export default function TenantObserve() {
   const [logPanelWidth, setLogPanelWidth] = useState(440);
   const [listTools, setListTools] = useState<HTMLElement | null>(null);
   const [searchParams, setSearchParams] = useSearchParams();
-  const spanFetcher = useFetcher<typeof spanLoader>();
+  const location = useLocation();
+  const navigation = useNavigation();
+  /** A navigation to another workspace is under way, whose explorer this one must not stand in for. */
+  const leaving = navigation.state === 'loading' && !navigation.location.pathname.startsWith(`/t/${encodeURIComponent(data.tenantKey)}/`);
+  const logFetcher = useFetcher<typeof spanLoader>();
 
   const base = `/t/${encodeURIComponent(data.tenantKey)}`;
   const current = data.state;
@@ -224,9 +178,9 @@ export default function TenantObserve() {
   const label = { traces: 'Traces', logs: 'Logs', metrics: 'Metrics' }[current.signal];
   const metrics = current.signal === 'metrics';
   const boardFacets: readonly string[] = FACETS[listSignal(current)] ?? [];
-  // Opened facets live in the URL, which a toggle changes without rerunning the loader; Logs opens Level and Service by default.
+  // Opened facets live in the URL, which a toggle changes without rerunning the loader; every facet starts closed.
   const opened = searchParams.get('facets');
-  const activeFacets = metrics ? [] : (opened === null ? (isLogs ? ['severity_text', 'service_name'] : []) : opened.split(',')).filter((c) => boardFacets.includes(c));
+  const activeFacets = metrics || opened === null ? [] : opened.split(',').filter((c) => boardFacets.includes(c));
 
   // The population's support and each opened facet over the list's own tenant and window: read when they change, never for a page, sort or column.
   const counts = data.range && writeState({ ...population(current), from: data.range.from, to: data.range.to });
@@ -249,10 +203,16 @@ export default function TenantObserve() {
     () => mergedRail(activeFacets, Object.fromEntries(Object.entries(board.facets).map(([column, read]) => [column, read.value]))),
     [board.facets],
   );
-  const boardProblems = [support.problem, ...Object.values(board.facets).map((read) => read.problem)].filter((p) => p !== undefined);
+  // A facet that failed inside an answered read is named on its own; its siblings stay in the rail.
+  const failedFacets = activeFacets.flatMap((column) => {
+    const result = board.facets[column]?.value?.result;
+    return result?.state === 'error' || result?.state === 'denied' ? [{ ...result.problem, title: `${columnLabel(column)} · ${result.problem.title}` }] : [];
+  });
+  const boardProblems = [support.problem, ...Object.values(board.facets).map((read) => read.problem), ...failedFacets].filter((p) => p !== undefined);
 
   // Live holds the list on screen while its reader works with it; a new workspace, population or list choice shows its own.
-  const detailOpen = Boolean(data.openTraceId || data.openLogKey);
+  const selectedLog = isLogs ? searchParams.get('log') : null;
+  const detailOpen = Boolean(selectedLog);
   const hold = useLiveHold(data.list, {
     live: current.live,
     scope: `${data.tenantKey}\n${writeState({ ...current, at: undefined, live: false })}`,
@@ -326,38 +286,34 @@ export default function TenantObserve() {
       points: false,
     }).toString()}`;
 
-  /** A trace opens as its own page, carrying this list's search so its reads use the same range and Back returns here. */
-  const openTrace = (traceId: string, spanId?: string) => {
-    const next = withFacets(writeState(closed(current)));
-    if (spanId) next.set('span', spanId);
-    navigate(`${base}/observe/traces/${encodeURIComponent(traceId)}?${next.toString()}`);
-  };
+  /** The exact list URL a trace, Query or other handoff returns to. */
+  const here = `${location.pathname}${location.search}`;
+  /** A trace opens as its own page over this list's fixed bounds, and Back returns to this exact list. */
+  const openTrace = (traceId: string, spanId?: string) => data.range && navigate(traceHref(base, traceId, data.range, here, spanId));
+  const queryHref = (sql: string, params: readonly QueryParam[]) => openInQuery(base, { sql, params: [...params] }, here);
 
-  const openLog = (keyObj: { time_unix_nano: string; wyrd_row_id: string }) => {
-    const next = withFacets(writeState(current));
-    next.set('log', JSON.stringify(keyObj));
-    next.delete('trace');
-    next.delete('span');
-    navigate(`${base}/observe?${next.toString()}`);
-  };
+  // The open log record lives in the URL and is read alone over the list's frozen bounds; the list is not read again.
+  // A deep link's record came with the list; any other selection is read once, keyed by tenant, bounds and log key.
+  const logHref = selectedLog && data.range && `${base}/observe/span?${new URLSearchParams({ log: selectedLog, from: data.range.from, to: data.range.to })}`;
+  const initialLog = selectedLog !== null && selectedLog === data.openLogKey ? data.record : undefined;
+  const [requestedLog, setRequestedLog] = useState<string>();
+  useEffect(() => {
+    if (!logHref || initialLog || requestedLog === logHref) return;
+    setRequestedLog(logHref);
+    logFetcher.load(logHref);
+  }, [logHref, initialLog]);
+  const logRecord = initialLog ?? (requestedLog === logHref && logFetcher.state === 'idle' ? logFetcher.data?.record : undefined);
 
-  const closeDetail = () => {
-    navigate(`${base}/observe?${withFacets(writeState(closed(current)))}`);
-  };
-
-  // The selected span lives in the URL; its record is read alone, so no page loader re-runs.
-  const selectedSpanId = data.openTraceId ? (searchParams.get('span') ?? data.openSpanId ?? undefined) : undefined;
-  const selectSpan = (spanId: string) => {
+  const openLog = (key: { time_unix_nano: string; wyrd_row_id: string }) => {
     const next = new URLSearchParams(searchParams);
-    next.set('span', spanId);
-    setSearchParams(next, { replace: true, preventScrollReset: true });
-    spanFetcher.load(`${base}/observe/span?${next}`);
+    next.set('log', JSON.stringify(key));
+    setSearchParams(next, { preventScrollReset: true });
   };
-  const fetchedSpan = spanFetcher.data?.spanId === selectedSpanId ? spanFetcher.data?.record : undefined;
-  const spanRecord = fetchedSpan ?? (data.openSpanId === selectedSpanId ? data.record : undefined);
-  const spanPending = Boolean(selectedSpanId) && !spanRecord;
-  // While the selected span's record is read, the last one shown stays, dimmed.
-  const shownRecord = spanRecord ?? spanFetcher.data?.record ?? data.record;
+  const closeDetail = () => {
+    const next = new URLSearchParams(searchParams);
+    next.delete('log');
+    setSearchParams(next, { preventScrollReset: true });
+  };
 
   useEffect(() => {
     if (!detailOpen) return;
@@ -366,23 +322,10 @@ export default function TenantObserve() {
     return () => window.removeEventListener('keydown', onKeyDown);
   });
 
+  /** The open log record's actions: filter by its Service, or open its trace. */
   const handleDetailAction = (act: 'include' | 'exclude' | 'logs' | 'trace', val: string) => {
-    if (act === 'include') toggleWhere(isLogs ? 'service_name' : 'name', val, false);
-    else if (act === 'exclude') toggleWhere(isLogs ? 'service_name' : 'name', val, true);
-    else if (act === 'logs') {
-      navigate(
-        `${base}/observe?${writeState({
-          ...closed(current),
-          at: undefined,
-          signal: 'logs',
-          where: [{ column: 'span_id', value: val }],
-          where_sql: '',
-        }).toString()}`
-      );
-    } else if (act === 'trace') {
-      const next = writeState({ ...closed(current), at: undefined, signal: 'traces', where: [], where_sql: '' });
-      navigate(`${base}/observe/traces/${encodeURIComponent(val)}?${next.toString()}`);
-    }
+    if (act === 'include' || act === 'exclude') toggleWhere('service_name', val, act === 'exclude');
+    else if (act === 'trace') openTrace(val);
   };
 
   const startLogResize = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -416,27 +359,6 @@ export default function TenantObserve() {
       minutes,
     };
   }, [support.value, data.range]);
-
-  const traceSummary = useMemo(() => {
-    const wf = data.waterfall;
-    if (!wf || 'code' in wf || wf.result.state !== 'populated') return undefined;
-    const spans = spanTree(wf.result.data);
-    const root = spans.find((s) => s.depth === 0);
-    const startIdx = wf.result.data.columns.findIndex((c) => c.name === 'start_time_unix_nano');
-    const first = startIdx >= 0 ? wf.result.data.rows.map((r) => String(r[startIdx])).sort()[0] : undefined;
-    return {
-      root,
-      start: first === undefined ? undefined : cellText('start_time_unix_nano', first),
-      duration: Math.max(0, ...spans.map((s) => s.startMs + s.durationMs)),
-      spans: spans.length,
-      errors: spans.filter((s) => s.error).length,
-    };
-  }, [data.waterfall]);
-
-  const logTableData = isLogs && list?.result.state === 'populated' ? list.result.data.rows : undefined;
-  const logCols = logTableData?.columns ?? [];
-  const logRows = logTableData?.rows ?? [];
-  const logPage = isLogs && list?.result.state === 'populated' ? list.result.data.page : undefined;
 
   const renderFacetRail = () => (
     <div className="space-y-3">
@@ -592,7 +514,10 @@ export default function TenantObserve() {
             {data.problem.title}: {data.problem.detail}
           </div>
         ) : current.signal === 'metrics' && data.range ? (
-          <MetricsExplorer base={base} state={current} range={data.range} series={data.series} points={data.list} href={buildUrl} go={(next) => void go(next)} />
+          // One explorer per workspace: another tenant mounts its own, and the outgoing one hides as soon as that navigation starts.
+          leaving ? null : (
+            <MetricsExplorer key={data.tenantKey} base={base} state={current} range={data.range} series={data.series} points={data.list} href={buildUrl} go={(next) => void go(next)} queryHref={queryHref} />
+          )
         ) : isLogs ? (
           <>
             {/* Logs Severity Timeline */}
@@ -611,118 +536,21 @@ export default function TenantObserve() {
             <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
               <div className="w-full shrink-0 lg:w-[172px]">{renderFacetRail()}</div>
 
-              <div className="min-w-0 flex-1 overflow-hidden rounded-[2px] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--card-shadow)]">
-                <HoldNotice hold={hold} noun="records" />
-                {logRows.length > 0 ? (
-                  <div className="overflow-x-auto" {...hold.region}>
-                    <table className="w-full text-left">
-                      <thead>
-                        <tr className="border-b border-[var(--border)] bg-[var(--surface-2)]/50 font-mono text-[10.5px] uppercase tracking-[0.06em] text-[var(--muted)]">
-                          <th className="w-[144px] px-3 py-2 font-normal whitespace-nowrap">Time</th>
-                          <th className="w-[68px] px-2 py-2 font-normal whitespace-nowrap">Level</th>
-                          <th className="w-[112px] px-2 py-2 font-normal whitespace-nowrap">Service</th>
-                          <th className="px-3 py-2 font-normal">Message</th>
-                          <th className="w-[100px] px-3 py-2 font-normal text-right">Trace</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[var(--border-soft)]/70">
-                        {logRows.map((row, rIdx) => {
-                          const timeIdx = logCols.findIndex((c) => c.name === 'time_unix_nano');
-                          const rowIdIdx = logCols.findIndex((c) => c.name === 'wyrd_row_id');
-                          const sevTextIdx = logCols.findIndex((c) => c.name === 'severity_text');
-                          const sevNumIdx = logCols.findIndex((c) => c.name === 'severity_number');
-                          const svcIdx = logCols.findIndex((c) => c.name === 'service_name');
-                          const bodyIdx = logCols.findIndex((c) => c.name === 'body_text' || c.name === 'body');
-                          const excIdx = logCols.findIndex((c) => c.name === 'exception_type');
-                          const tIdx = logCols.findIndex((c) => c.name === 'trace_id');
-
-                          const keyObj =
-                            timeIdx >= 0 && rowIdIdx >= 0
-                              ? { time_unix_nano: String(row[timeIdx]), wyrd_row_id: String(row[rowIdIdx]) }
-                              : null;
-                          const serialized = keyObj ? JSON.stringify(keyObj) : '';
-
-                          const sevNum = sevNumIdx >= 0 ? Number(row[sevNumIdx] ?? 0) : 0;
-                          const sevText =
-                            (sevTextIdx >= 0 ? String(row[sevTextIdx] ?? '') : '').toUpperCase() ||
-                            (sevNum >= 17 ? 'ERROR' : sevNum >= 13 ? 'WARN' : sevNum >= 9 ? 'INFO' : 'DEBUG');
-                          const isErr = sevNum >= 17 || sevText.includes('ERR') || sevText.includes('FATAL');
-                          const isWarn = !isErr && (sevNum >= 13 || sevText.includes('WARN'));
-                          const isDebug = !isErr && !isWarn && ((sevNum > 0 && sevNum < 9) || sevText.includes('DEBUG'));
-
-                          const timeStr = timeIdx >= 0 ? cellText('time_unix_nano', row[timeIdx]) : '';
-                          const svcStr = svcIdx >= 0 ? String(row[svcIdx] ?? '') : '';
-                          const bodyStr = bodyIdx >= 0 ? String(row[bodyIdx] ?? '') : '';
-                          const excStr = excIdx >= 0 && row[excIdx] ? String(row[excIdx]) : '';
-                          const logTraceId = tIdx >= 0 && row[tIdx] ? String(row[tIdx]) : '';
-
-                          return (
-                            <tr
-                              key={serialized || rIdx}
-                              onClick={() => keyObj && openLog(keyObj)}
-                              className={cn(
-                                'cursor-pointer border-l-[3px] transition-colors',
-                                isErr
-                                  ? 'border-l-[var(--danger)] bg-[var(--danger-soft)]/35 hover:bg-[var(--danger-soft)]/60'
-                                  : isWarn
-                                    ? 'border-l-[var(--warn)] bg-[var(--warn-soft)]/25 hover:bg-[var(--warn-soft)]/50'
-                                    : isDebug
-                                      ? 'border-l-transparent opacity-70 hover:bg-[var(--surface-hover)] hover:opacity-100'
-                                      : 'border-l-[var(--declare)]/40 hover:bg-[var(--surface-hover)]',
-                                data.openLogKey === serialized && 'bg-[var(--declare-soft)] opacity-100'
-                              )}
-                            >
-                              <td className="px-3 py-2 font-mono text-[11.5px] tabular-nums text-[var(--muted)] whitespace-nowrap">
-                                {timeStr}
-                              </td>
-                              <td className="px-2 py-2 whitespace-nowrap">
-                                <Badge tone={isErr ? 'danger' : isWarn ? 'warn' : isDebug ? 'neutral' : 'declare'}>
-                                  {sevText}
-                                </Badge>
-                              </td>
-                              <td className="px-2 py-2 font-mono text-[11.5px] text-[var(--text)] whitespace-nowrap">
-                                {svcStr}
-                              </td>
-                              <td className="px-3 py-2">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className={cn('text-[13px]', isErr ? 'font-medium text-[var(--text)]' : 'text-[var(--text)]')}>
-                                    {bodyStr}
-                                  </span>
-                                  {excStr && (
-                                    <Badge tone="danger" className="text-[10.5px]">
-                                      {excStr}
-                                    </Badge>
-                                  )}
-                                </div>
-                              </td>
-                              <td className="px-3 py-2 text-right whitespace-nowrap">
-                                {logTraceId && (
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      handleDetailAction('trace', logTraceId);
-                                    }}
-                                    className="rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--declare)] hover:border-[var(--declare)] cursor-pointer"
-                                  >
-                                    {logTraceId.slice(0, 8)} →
-                                  </button>
-                                )}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                    {logPage && <Pager page={logPage} shown={`${fmtCount(logRows.length)} ${logRows.length === 1 ? 'record' : 'records'}`} onPage={onPage} />}
-                  </div>
-                ) : (
-                  <p className="px-4 py-8 text-center font-mono text-[12px] text-[var(--muted)]">
-                    No log records in this range.
-                  </p>
+              <div className="min-w-0 flex-1">
+                {list && (
+                  <LiveRecordTable
+                    table={list}
+                    hold={hold}
+                    onSort={(sort) => go({ ...closed(current), sort })}
+                    onPage={onPage}
+                    onColumns={(columns) => go({ ...closed(current), columns })}
+                    groupColumns={groupColumns(current)}
+                    onGroup={(group) => go({ ...closed(current), group })}
+                    queryHref={queryHref}
+                    onOpen={({ log }) => log && openLog(log)}
+                  />
                 )}
               </div>
-
             </div>
           </>
         ) : (
@@ -824,23 +652,7 @@ export default function TenantObserve() {
                 </span>
               )}
 
-              <label className="ml-auto inline-flex items-center gap-2 text-[var(--muted)]">
-                Group by
-                <select
-                  aria-label="Group by"
-                  value={current.group ?? ''}
-                  onChange={(e) => go({ ...closed(current), group: e.target.value || undefined })}
-                  className="h-7 w-auto rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2 font-mono text-[12px] text-[var(--text)] cursor-pointer"
-                >
-                  <option value="">none</option>
-                  {groupColumns(current).map((col) => (
-                    <option key={col} value={col}>
-                      {columnLabel(col)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <span ref={setListTools} className="inline-flex" />
+              <span ref={setListTools} className="ml-auto inline-flex" />
             </div>
 
             {/* Split: 1:1 FacetRail + 1:1 RecordTable */}
@@ -859,6 +671,9 @@ export default function TenantObserve() {
                   onSort={(sort) => go({ ...closed(current), sort })}
                   onPage={onPage}
                   onColumns={(columns) => go({ ...closed(current), columns })}
+                  groupColumns={groupColumns(current)}
+                  onGroup={(group) => go({ ...closed(current), group })}
+                  queryHref={queryHref}
                   onOpen={({ trace_id, span_id }) => {
                     if (trace_id) openTrace(trace_id, span_id);
                   }}
@@ -870,7 +685,7 @@ export default function TenantObserve() {
       </div>
 
       {/* Log record: fixed to the right edge, non-modal, no scrim. */}
-      {data.openLogKey && data.record && (
+      {selectedLog && (
         <aside
           aria-label="Log record"
           className="fixed top-0 right-0 bottom-0 z-30 flex max-w-full flex-col border-l border-[var(--border)] bg-[var(--surface)] shadow-[-8px_0_24px_rgba(0,0,0,0.18)]"
@@ -898,63 +713,21 @@ export default function TenantObserve() {
             </button>
           </header>
           <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
-            {'code' in data.record ? (
-              <p className="m-0 font-mono text-[12px] text-[var(--danger-text)]">{data.record.title}</p>
+            {!logRecord ? (
+              <p role="status" className="m-0 font-mono text-[12px] text-[var(--muted)]">
+                Reading record…
+              </p>
+            ) : 'code' in logRecord ? (
+              <p role="alert" className="m-0 font-mono text-[12px] text-[var(--danger-text)]">
+                {logRecord.title}
+              </p>
             ) : (
-              <LiveRecordDetail record={data.record} onFilterAction={handleDetailAction} />
+              <LiveRecordDetail record={logRecord} onFilterAction={handleDetailAction} />
             )}
           </div>
         </aside>
       )}
 
-      {/* Trace: one flat surface from the nav edge, in three bands (header, toolbar, split). */}
-      {data.openTraceId && (
-        <section
-          role="dialog"
-          aria-label="Trace"
-          className="fixed top-0 right-0 bottom-0 left-[var(--nav-w,0px)] z-40 flex flex-col bg-[var(--surface)]"
-        >
-          <header className="flex shrink-0 items-start justify-between gap-3 border-b border-[var(--border)] px-4 py-3">
-            <div className="min-w-0">
-              <p className="m-0 flex flex-wrap items-center gap-2 text-[15px] font-semibold text-[var(--text)]">
-                <strong>{traceSummary?.root?.name ?? 'Trace'}</strong>
-                {traceSummary && traceSummary.errors > 0 && <Badge tone="danger">error</Badge>}
-                {traceSummary?.root?.service && <Badge tone="declare">{traceSummary.root.service}</Badge>}
-              </p>
-              <p className="m-0 mt-1 font-mono text-[12px] text-[var(--muted)] [overflow-wrap:anywhere]">
-                trace {data.openTraceId}
-                {traceSummary && (
-                  <>
-                    {traceSummary.start ? ` · ${traceSummary.start}` : ''} · {fmtDuration(Math.round(traceSummary.duration))} ·{' '}
-                    {fmtCount(traceSummary.spans)} spans · {fmtCount(traceSummary.errors)}{' '}
-                    {traceSummary.errors === 1 ? 'error' : 'errors'}
-                  </>
-                )}
-              </p>
-            </div>
-            <button
-              type="button"
-              aria-label="Close trace"
-              onClick={closeDetail}
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[2px] border border-transparent bg-transparent text-[var(--muted)] hover:border-[var(--border)] hover:text-[var(--text)] cursor-pointer"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </header>
-          {data.waterfall && !('code' in data.waterfall) ? (
-            <LiveTraceWaterfall
-              waterfall={data.waterfall}
-              record={shownRecord && !('code' in shownRecord) && !('log' in shownRecord.input) ? shownRecord : undefined}
-              pending={spanPending}
-              selectedSpanId={selectedSpanId}
-              onSelectSpan={selectSpan}
-              onFilterAction={handleDetailAction}
-            />
-          ) : data.waterfall ? (
-            <p className="m-0 px-4 py-6 font-mono text-[12px] text-[var(--danger-text)]">{data.waterfall.title}</p>
-          ) : null}
-        </section>
-      )}
     </div>
   );
 }

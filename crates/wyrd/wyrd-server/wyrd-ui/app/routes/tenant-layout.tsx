@@ -44,7 +44,7 @@ import { writeInventory } from '$lib/cards-host';
 import { tabOf } from '$lib/gateway';
 import { requireTenantSession } from '~/server/session';
 import { WyrdLogo, cn } from '~/components/ui/primitives';
-import { SPAN_FETCHER, ShellFrame, type ShellContext } from '~/components/Shell';
+import { SPAN_FETCHER, ShellFrame, spanReads, type ShellContext } from '~/components/Shell';
 import { useThemeMode } from '~/lib/chartTheme';
 import type { BrowserSession } from '$lib/server/auth/browser-sessions';
 import { currentProfile } from '$lib/server/profile';
@@ -290,10 +290,12 @@ export default function TenantLayout() {
    * it (a held loader's data is the same object), so a held route, parent or
    * child, never takes back a viewer a newer read named, and no render shows
    * the previous viewer's Recent once a newer read named another. This shell
-   * keeps that viewer until its own read runs again.
+   * keeps that viewer until its own read runs again. A span answer counts
+   * only when it answers the trace page's active read, so one asked before
+   * the trace was read again never names a viewer.
    */
   const spanRead = useFetcher<typeof spanLoader>({ key: SPAN_FETCHER }).data;
-  const reads = [...matches.map((match) => match.data), spanRead];
+  const reads = [...matches.map((match) => match.data), spanRead?.seq === spanReads.active ? spanRead : undefined];
   const newestViewer = (fresh: unknown[], before: unknown[]) => fresh.findLast((each) => !before.includes(each) && text(field(each, 'viewer'))) as { viewer: string } | undefined;
   // The shell's own read, when it runs, is the newest: no held page read or kept span answer is newer.
   const [reported, setReported] = useState({ shell: principalId, reads, viewer: principalId });

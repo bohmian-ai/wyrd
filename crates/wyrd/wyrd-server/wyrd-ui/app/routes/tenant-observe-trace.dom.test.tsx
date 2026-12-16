@@ -116,7 +116,7 @@ async function mount(search: string, refused: string[] = []) {
   });
   const spanRead = vi.fn(async ({ request }: LoaderFunctionArgs) => {
     const asked = new URL(request.url).searchParams;
-    const read = { viewer: session.viewer, traceId: asked.get('trace')!, spanId: asked.get('span')!, record: spanOf(asked.get('span')!) };
+    const read = { viewer: session.viewer, traceId: asked.get('trace')!, spanId: asked.get('span')!, seq: Number(asked.get('seq')), record: spanOf(asked.get('span')!) };
     await heldSpan;
     return read;
   });
@@ -325,6 +325,55 @@ test("a span read still in flight never covers the trace's fresh refusal from a 
   await release();
   expect(inspector().textContent).toContain(REFUSED.title);
   expect(page.renders.slice(before).filter((each) => each.detail.includes(`span ${LOAD}`))).toEqual([]);
+});
+
+test("a span read still in flight never covers the trace's fresh refusal after another span is selected and the reader returns", async () => {
+  const trace = `/t/acme/observe/traces/${TRACE}?last=15m`;
+  const page = await mount(`last=15m&span=${ROOT}`);
+  const release = page.holdSpanReads();
+  await act(async () => page.router.navigate(`${trace}&span=${LOAD}`));
+  await act(async () => page.router.navigate(`${trace}&span=${ROOT}`));
+  page.refuse();
+  await click(observed()!);
+  await release();
+  expect(inspector().textContent).toContain(REFUSED.title);
+
+  // Select the tool span while its read is held, then return to the load span before it answers.
+  const before = page.renders.length;
+  page.holdSpanReads();
+  const select = (span: string) => {
+    const next = new URLSearchParams(page.router.state.location.search);
+    next.set('span', span);
+    return act(async () => page.router.navigate(`${page.router.state.location.pathname}?${next}`));
+  };
+  await select(TOOL);
+  await select(LOAD);
+  expect(inspector().textContent).toContain(REFUSED.title);
+  expect(page.renders.slice(before).filter((each) => each.detail.includes(`span ${LOAD}`))).toEqual([]);
+});
+
+test("a span read still in flight as the previous viewer never restores their Recent after a same-trace Thread link", async () => {
+  sessionStorage.setItem('wyrd-recent:principal-1:acme', JSON.stringify([{ key: 'verify/executions/E1', href: '/t/acme/verify/executions/E1', label: 'private run' }]));
+  const trace = `/t/acme/observe/traces/${TRACE}?last=15m`;
+  const page = await mount(`last=15m&span=${ROOT}`);
+  expect(recent()).toEqual(['desk.request', 'private run']);
+
+  // Select the load span as the first viewer while its read is held, and return to the root.
+  const release = page.holdSpanReads();
+  await act(async () => page.router.navigate(`${trace}&span=${LOAD}`));
+  await act(async () => page.router.navigate(`${trace}&span=${ROOT}`));
+
+  // Another tab signs in as someone else; the Thread link reads the trace again as them.
+  page.signInElsewhere('principal-2');
+  await click(observed()!);
+  expect(inspector().textContent).toContain(`span ${LOAD}`);
+  expect(recent()).toEqual(['desk.request']);
+
+  // The held read answers as the first viewer; no render lists their Recent.
+  const before = page.renders.length;
+  await release();
+  expect(page.renders.slice(before).flatMap((each) => each.recent)).not.toContain('private run');
+  expect(recent()).toEqual(['desk.request']);
 });
 
 test('a span read before a same-trace Thread link is read again when reselected after it', async () => {

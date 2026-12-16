@@ -45,6 +45,15 @@ export type ShellContext = {
 export const SPAN_FETCHER = 'observe-span';
 
 /**
+ * The span fetcher's reads, numbered by a counter that only grows: each read
+ * sends its number as `seq` and its answer echoes it. `active` is the read
+ * the trace page asked last for its current trace read; it is cleared when the
+ * trace is read again or the page closes, so the shell takes the viewer only
+ * from that read's answer, never from one asked before it.
+ */
+export const spanReads: { seq: number; active?: number } = { seq: 0 };
+
+/**
  * The location row's scope chip: the one Service a list is scoped to, as a
  * Service's links apply it, with the link that removes it. A long name
  * truncates inside a bounded chip; the chip's title and the remove link's

@@ -18,7 +18,7 @@ import { requireTenantSession } from '~/server/session';
 import { boardRevalidation } from '~/lib/revalidate';
 import { writeDetail } from '$lib/cards-host';
 import { LiveTraceWaterfall, type ThreadLinks } from '~/components/TraceWaterfall';
-import { OWN_FRAME, SPAN_FETCHER, ShellFrame } from '~/components/Shell';
+import { OWN_FRAME, SPAN_FETCHER, ShellFrame, spanReads } from '~/components/Shell';
 import type { loader as spanLoader } from './tenant-observe-span';
 
 /** This page supplies its own breadcrumb and status line. */
@@ -72,6 +72,22 @@ export default function TenantObserveTrace() {
   const observe = (next: ObserveState) => navigate(`${base}/observe?${writeState(moved(state, next))}`);
 
   /**
+   * The trace read this page's span reads were asked under, the first read's
+   * `seq` under it, and what the latest one asked for.
+   */
+  const asked = useRef<{ loaded: typeof data; first: number; key: string } | undefined>(undefined);
+  /**
+   * The shared span fetcher outlives this page, so it can still hold an
+   * answer from an earlier visit, or one asked before the trace was last read
+   * that settles after it. Only an answer to a read asked under the trace's
+   * latest read counts: that read, a refusal included, is never covered by an
+   * older record, and its viewer is never taken from one.
+   */
+  const answer = asked.current?.loaded === data && (spanFetcher.data?.seq ?? -1) >= asked.current.first ? spanFetcher.data : undefined;
+  /** A fresh trace read, or leaving the page, retires every span read asked before it, for the shell too. */
+  useEffect(() => () => void (spanReads.active = undefined), [data]);
+
+  /**
    * The viewer the newest answer, the trace's or a span's, was read as. After
    * another tab signs in as someone else, a span read names the new viewer
    * before this page's trace is read again; every record read as anyone else
@@ -80,10 +96,10 @@ export default function TenantObserveTrace() {
    * and read again as the new one. The shell reads the same span fetcher, so
    * its Recent follows the new viewer in the render the answer arrives in.
    */
-  const [latest, setLatest] = useState({ loaded: data, fetched: spanFetcher.data, viewer: data.viewer });
-  const answered = latest.loaded !== data || latest.fetched !== spanFetcher.data;
-  const viewer = answered ? (latest.fetched !== spanFetcher.data && spanFetcher.data ? spanFetcher.data.viewer : data.viewer) : latest.viewer;
-  if (answered) setLatest({ loaded: data, fetched: spanFetcher.data, viewer });
+  const [latest, setLatest] = useState({ loaded: data, fetched: answer, viewer: data.viewer });
+  const answered = latest.loaded !== data || latest.fetched !== answer;
+  const viewer = answered ? (latest.fetched !== answer && answer ? answer.viewer : data.viewer) : latest.viewer;
+  if (answered) setLatest({ loaded: data, fetched: answer, viewer });
   const stale = data.viewer !== viewer;
   const revalidator = useRevalidator();
   useEffect(() => {
@@ -115,21 +131,8 @@ export default function TenantObserveTrace() {
     next.set('span', spanId);
     setSearchParams(next, { replace: true, preventScrollReset: true });
   };
-  /** The trace read the span fetcher's latest read was asked under, and what it asked for. */
-  const asked = useRef<{ loaded: typeof data; key: string } | undefined>(undefined);
-  /**
-   * The shared span fetcher outlives this page, so it can still hold an
-   * answer from an earlier visit to this trace, or from before the trace was
-   * last read, or one asked before it that settles after it. Only a span read
-   * both asked and answered since the trace's latest read is shown: that
-   * read, a refusal included, is never covered by an older record.
-   */
-  const [baseline, setBaseline] = useState({ loaded: data, earlier: spanFetcher.data });
-  if (baseline.loaded !== data) setBaseline({ loaded: data, earlier: spanFetcher.data });
-  const earlier = baseline.loaded === data ? baseline.earlier : spanFetcher.data;
-  const visited = spanFetcher.data === earlier || asked.current?.loaded !== data ? undefined : spanFetcher.data;
-  /** A record answered during this visit for this trace as this viewer, so one read for another trace or viewer never shows here. */
-  const fetched = visited?.traceId === data.traceId && visited.viewer === viewer ? visited : undefined;
+  /** A record answered during this visit, for this trace read, as this viewer, so one read for another trace or viewer never shows here. */
+  const fetched = answer?.viewer === viewer ? answer : undefined;
   const loaded = data.viewer === viewer ? data.record : undefined;
   const spanRecord = (fetched?.spanId === selectedSpanId ? fetched?.record : undefined) ?? (data.spanId === selectedSpanId ? loaded : undefined);
   const spanPending = Boolean(selectedSpanId) && !spanRecord;
@@ -144,9 +147,12 @@ export default function TenantObserveTrace() {
   useEffect(() => {
     const key = `${viewer}/${data.traceId}/${selectedSpanId}`;
     if (!selectedSpanId || spanRecord || (asked.current?.loaded === data && asked.current.key === key)) return;
-    asked.current = { loaded: data, key };
+    const seq = ++spanReads.seq;
+    spanReads.active = seq;
+    asked.current = { loaded: data, first: asked.current?.loaded === data ? asked.current.first : seq, key };
     const read = writeState({ ...fixed, span: selectedSpanId });
     read.set('trace', data.traceId);
+    read.set('seq', String(seq));
     spanFetcher.load(`${base}/observe/span?${read}`);
   }, [viewer, data, selectedSpanId, spanRecord]);
 

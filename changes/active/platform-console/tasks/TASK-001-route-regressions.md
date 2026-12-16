@@ -182,6 +182,14 @@ approval.decide handlers above. Exercise the real renderer after each
 change. Repeat with normal paging after refactoring and after styling.
 Keep server policy, content transport and storage unchanged.
 
+**Evidence (selected publication preview, Wave 1B)** · `PublicationPreview`
+takes the route's `publication` and `text` as `loaded`, draws them at once
+and does not auto-read them again. Download links and per-file text reads
+are unchanged. `VerificationExecution` passes them for the named file or
+directory output. DOM proof: `app/components/verify/artifacts.dom.test.tsx`
+shows a loaded file's text and a loaded directory's files with downloads,
+with zero `/publication` reads and no Load button.
+
 ## 3. Open a PR report and return to latest · REQ-028, INV-002, AC-022
 
 **RED** · Planned `review opens explicit report and reuses history`.
@@ -655,6 +663,20 @@ modelsKey and the gateway/models fetcher for subsequent cursor changes.
 Remove the aggregate wait. Rerun with changed deployment and shared at
 link. Count redirect separately. Model paging reads only the model page,
 retains at and rejects late answers from other windows.
+
+**Evidence (Wave 1B, working tree on task-001)** · Loader awaits only the
+administration view; tiles, costs, outcomes, latency and the model page
+start together over one window and deployment and stream as separate settled
+promises. Overview draws each in its own Suspense/Await with pending,
+refused (403) and failed states. `modelsKey` and the `gateway/models` fetcher
+are unchanged. DOM proof: `app/routes/tenant-settings-gateway.dom.test.tsx`
+covers held costs with visible siblings, refused outcomes with failed latency
+and a held model page, a redirect with no panel read, Next reading one model
+page over the same window and keeping `at`, and Back reading nothing. Failure
+control: both cases fail against the previous aggregate `Promise.all`.
+`app/lib/gateway.test.ts`'s `visit` now awaits streamed fields, so statement
+counts stay pinned. Open: the board selector above (needs the worker-backed
+server) and rejecting late answers from other windows were not run here.
 
 ## 9. Manage personal keys and settings · REQ-032, AC-026
 

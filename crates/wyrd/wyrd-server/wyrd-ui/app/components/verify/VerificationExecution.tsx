@@ -480,7 +480,7 @@ export function VerificationExecution({ executionId, base, result, selection, de
         {named && data.publication && (data.publication.state !== 'populated' || data.publication.data.kind === 'json') ? (
           (refused(data.publication, 'Output') ?? <PayloadView value={data.publication.state === 'populated' && data.publication.data.kind === 'json' ? data.publication.data.value : null} />)
         ) : (
-          <PublicationPreview base={base} summary={each} open={named && !data.publication} />
+          <PublicationPreview base={base} summary={each} open={named && !data.publication} loaded={named && data.publication ? { publication: data.publication, ...(data.text && { text: data.text }) } : undefined} />
         )}
       </div>
     );

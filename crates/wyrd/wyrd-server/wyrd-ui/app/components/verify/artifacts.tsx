@@ -196,11 +196,15 @@ export function InputFileCard({ base, slot, file }: { base: string; slot: string
 /**
  * One publication, read on a click and never in bulk: a JSON publication as
  * its value, a file or directory as its files with their previews. `open`
- * reads at once, for a publication the link itself names.
+ * reads at once, for a publication the link itself names; `loaded` is that
+ * publication as the page already read it, drawn without reading it again.
+ * Downloads stay their own links either way.
  */
-export function PublicationPreview({ base, summary, open = false }: { base: string; summary: Pick<CardTypes.PublicationSummary, 'name' | 'kind' | 'producer'>; open?: boolean }) {
+export function PublicationPreview({ base, summary, open = false, loaded }: { base: string; summary: Pick<CardTypes.PublicationSummary, 'name' | 'kind' | 'producer'>; open?: boolean; loaded?: PublicationRead }) {
   const ref = refOf(summary);
-  const { data, loading, load } = useResource<PublicationRead>(`${base}/publication?${publicationQuery(ref)}`, { keep: (read) => read.publication.state === 'populated' && read.text?.state !== 'error' && read.text?.state !== 'denied', auto: open });
+  const resource = useResource<PublicationRead>(`${base}/publication?${publicationQuery(ref)}`, { keep: (read) => read.publication.state === 'populated' && read.text?.state !== 'error' && read.text?.state !== 'denied', auto: open && !loaded });
+  const { loading, load } = resource;
+  const data = resource.data ?? loaded;
   const part = data?.publication;
   const body = part?.state === 'populated' ? part.data : undefined;
   return (

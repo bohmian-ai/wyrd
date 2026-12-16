@@ -117,7 +117,9 @@ async function visit(search: string, overrides: Record<string, unknown> = {}, no
   const layoutCalls = calls.splice(0);
   vi.useFakeTimers({ now, toFake: ['Date'] });
   try {
-    const data = (await loader(args(`${PAGE}${search}`))) as Record<string, unknown>;
+    const loaded = (await loader(args(`${PAGE}${search}`))) as Record<string, unknown>;
+    // Overview streams each panel and the model page; a full render waits for every one.
+    const data = Object.fromEntries(await Promise.all(Object.entries(loaded).map(async ([key, value]) => [key, await value])));
     return { data, calls, layoutCalls, reads: batches.flat() as Query[] };
   } catch (cause) {
     if (!(cause instanceof Response) || cause.status !== 303) throw cause;

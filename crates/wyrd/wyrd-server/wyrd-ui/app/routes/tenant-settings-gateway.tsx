@@ -28,7 +28,7 @@ import { safeProblem, type WyrdProblem } from '$lib/server/problem';
 import { BODY, CONTROL } from '~/components/repositories/parts';
 import { Controls } from '~/components/settings/gateway/Controls';
 import { Deployments } from '~/components/settings/gateway/Deployments';
-import { Overview } from '~/components/settings/gateway/Overview';
+import { Overview, modelsKey } from '~/components/settings/gateway/Overview';
 import { Pricing } from '~/components/settings/gateway/Pricing';
 import { PageHeader, Tabs } from '~/components/ui/primitives';
 import { exceptParams } from '~/lib/revalidate';
@@ -90,7 +90,8 @@ const panel = <T,>(reading: Promise<Read<T>>): Promise<Read<T>> => reading.catch
 /**
  * One tab's reads as this session, issued together. Each tab reads one
  * bounded administration view. Overview adds its four range panels and one
- * page of its model table, all over the one window the URL's `at` froze;
+ * page of its model table, all over the one window the URL's `at` froze,
+ * each streamed as its own settled promise once the view answers;
  * without one this resolves it from the clock and redirects to it with the
  * model cursor dropped, so a range, deployment or refresh link resolves a new
  * window for every panel and the table alike. Paging the table keeps `at`
@@ -118,17 +119,24 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     }
     // The deployment filter is a bound parameter; a name no deployment has matches no call.
     const deployment = url.searchParams.get('deployment') || null;
+    // Every read starts now, over the one window and deployment; only the administration view gates the page.
     const panels = loadPanels(executor(), range, window, deployment, request.signal);
-    // ponytail: every read settles before the page renders. Stream the panels with <Await> if that cost shows.
-    const [overview, page, tiles, costs, outcomes, latency] = await Promise.all([
-      settle(read<CardTypes.GatewayOverviewView>(session, '/admin/gateway/views/overview')),
-      modelsPage(session, window, url, request.signal),
-      panel(panels.tiles),
-      panel(panels.costs),
-      panel(panels.outcomes),
-      panel(panels.latency),
-    ]);
-    return { ...shown, tab: 'overview' as const, range, deployment, view: overview, models: page.models, modelsKey: page.key, tiles, costs, outcomes, latency };
+    const models = modelsPage(session, window, url, request.signal).then((page) => page.models);
+    const overview = await settle(read<CardTypes.GatewayOverviewView>(session, '/admin/gateway/views/overview'));
+    // Each panel and the model page stream as their own settled promise, so a slow or refused one holds no sibling.
+    return {
+      ...shown,
+      tab: 'overview' as const,
+      range,
+      deployment,
+      view: overview,
+      modelsKey: modelsKey(url.searchParams),
+      models,
+      tiles: panel(panels.tiles),
+      costs: panel(panels.costs),
+      outcomes: panel(panels.outcomes),
+      latency: panel(panels.latency),
+    };
   }
   if (tab === 'deployments') return { ...shown, tab: 'deployments' as const, view: await view<CardTypes.GatewayDeploymentsView>(session, tab, url, ['after']) };
   if (tab === 'controls') {

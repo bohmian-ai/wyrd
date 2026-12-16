@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Link, useFetcher, useLocation, useNavigate } from 'react-router';
-import { DEFAULT_RANGE, RANGES, fmtClock, fmtCompact, fmtDay, fmtInt, fmtMoney, fmtPct, fmtSeconds, fmtWhen, type ModelKey, type RangeKey } from '$lib/gateway';
+import { Suspense, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Await, Link, useFetcher, useLocation, useNavigate } from 'react-router';
+import { DEFAULT_RANGE, RANGES, fmtClock, fmtCompact, fmtDay, fmtInt, fmtMoney, fmtPct, fmtSeconds, fmtWhen, type Counts, type ModelKey, type RangeKey, type Read } from '$lib/gateway';
 import { Seg } from '~/components/observe/Console';
 import { CONTROL, DataTable, LINK, MONO, NUM, TD } from '~/components/repositories/parts';
 import { FOOT, STATS } from '~/components/settings/parts';
@@ -23,10 +23,10 @@ const compact = (value: number) => fmtCompact(value);
 const UNKNOWN = 'text-[var(--warn-text)]';
 
 /** One Overview read that was refused or failed: no figure is shown rather than a wrong one. */
-function Failed({ problem, what, testid }: { problem: { code: string; status?: number } | null; what: string; testid: string }) {
+function Failed({ problem, what, testid, className }: { problem: { code: string; status?: number } | null; what: string; testid: string; className?: string }) {
   const denied = problem?.status === 403;
   return (
-    <div className="col-span-full" data-testid={testid}>
+    <div className={cn('col-span-full', className)} data-testid={testid}>
       <Notice
         tone={denied ? 'warn' : 'danger'}
         title={denied ? "You can't read Gateway calls in this workspace" : `${what} unavailable`}
@@ -38,11 +38,63 @@ function Failed({ problem, what, testid }: { problem: { code: string; status?: n
 }
 
 /**
+ * One Overview panel's read, streamed or already resolved: pending while it is
+ * read, its refusal or failure on its own, else `children` with its value.
+ * A promise that rejects outright is a failure too, never a blank panel.
+ */
+function Panel<T>({ read, what, testid, className, children }: { read: Promise<Read<T>> | Read<T>; what: string; testid: string; className?: string; children: (value: T) => ReactNode }) {
+  const failed = (problem: Read<T>['problem']) => <Failed problem={problem} what={what} testid={`${testid}-problem`} className={className} />;
+  return (
+    <Suspense
+      fallback={
+        <div className={cn('col-span-full text-sm text-[var(--muted)]', className)} aria-busy="true" data-testid={`${testid}-pending`}>
+          Reading…
+        </div>
+      }
+    >
+      <Await resolve={read} errorElement={failed(null)}>
+        {(settled: Read<T>) => (settled.value === null ? failed(settled.problem) : children(settled.value))}
+      </Await>
+    </Suspense>
+  );
+}
+
+/** Once both settle, the page's known cost in each currency and its unpriced calls; nothing while either is read or failed. */
+function CostNote({ data, to }: { data: Data; to: (path: string, params?: Record<string, string>) => string }) {
+  // One promise per load: a new one each render would suspend again forever.
+  const both = useMemo(() => Promise.all([data.tiles, data.costs]), [data.tiles, data.costs]);
+  return (
+    <Suspense fallback={null}>
+      <Await resolve={both}>
+        {([tiles, costs]) =>
+          tiles.value &&
+          costs.value && (
+            <span>
+              Known cost: {costs.value.map((c) => `${fmtMoney(c.amount, c.currency)} ${c.currency}`).join(' · ') || 'none'}. Currencies are not combined.
+              {tiles.value.unpriced > 0 && (
+                <>
+                  {' '}
+                  {fmtInt(tiles.value.unpriced)} calls have no usable price; see{' '}
+                  <Link className={LINK} to={to('gateway', { tab: 'pricing' })}>
+                    Pricing
+                  </Link>
+                  .
+                </>
+              )}
+            </span>
+          )
+        }
+      </Await>
+    </Suspense>
+  );
+}
+
+/**
  * Gateway → Overview: traffic, failures and latency over a range, then usage
  * and known cost per deployment and model. Token kinds stay in their own
  * columns and costs in their own currency; unpriced calls are counted, and
- * their cost is unknown rather than zero. Each panel is its own read and
- * fails on its own. Previous and Next models change only the URL's cursor:
+ * their cost is unknown rather than zero. Each panel is its own streamed read
+ * and is pending, refused or failed on its own. Previous and Next models change only the URL's cursor:
  * the page's loader stays, and the table reads that one page from the
  * `gateway/models` route, showing the last page dimmed until it settles.
  * Call recording health is the answering server's own,
@@ -68,28 +120,6 @@ export function Overview({ data, here, to }: { data: Data; here: (change: Record
   const paged = appended?.on === data.view ? appended : { names: listed ? [...listed.deployments] : [], next: listed?.next ?? null };
   const range = data.range as RangeKey;
   const xFormat = range === '24h' ? fmtClock : fmtDay;
-  const { outcomes, latency } = data;
-  const outcomeSeries = useMemo(
-    () =>
-      outcomes.value
-        ? [
-            { label: 'Succeeded', values: outcomes.value.succeeded },
-            { label: 'Failed', values: outcomes.value.failed },
-            { label: 'Refused by policy', values: outcomes.value.refused },
-          ]
-        : [],
-    [outcomes],
-  );
-  const latencySeries = useMemo(
-    () =>
-      latency.value
-        ? [
-            { label: 'p50', values: latency.value.p50 },
-            { label: 'p95', values: latency.value.p95 },
-          ]
-        : [],
-    [latency],
-  );
   if (!listed) return <Refusal problem={'problem' in data.view ? data.view.problem : null} action="Manage the LLM Gateway" />;
 
   /** Gateway call spans in Observe over this range. */
@@ -103,9 +133,6 @@ export function Overview({ data, here, to }: { data: Data; here: (change: Record
   const fresh = (change: Record<string, string | null>) => here({ ...change, at: null, after: null, before: null });
   /** The model-table page after or before `model`, over the window this page shows, which stays in the URL. */
   const page = (side: 'after' | 'before', model: ModelKey) => here({ after: null, before: null, [side]: JSON.stringify(model) });
-  const tiles = data.tiles.value;
-  const costs = data.costs.value;
-  const models = table.value;
   const r = listed.recording;
   const names = data.deployment && !paged.names.includes(data.deployment) ? [...paged.names, data.deployment] : paged.names;
 
@@ -134,131 +161,142 @@ export function Overview({ data, here, to }: { data: Data; here: (change: Record
       </div>
 
       <div className={STATS} data-testid="gateway-stats">
-        {tiles ? (
-          <>
-            <MetricCard label="Requests" value={fmtCompact(tiles.requests)} />
-            <MetricCard label={`Failed · ${fmtInt(tiles.failed)}`} value={fmtPct(tiles.failed / Math.max(1, tiles.requests))} tone={tiles.failed > 0 ? 'danger' : undefined} />
-            <MetricCard label="Refused by policy" value={fmtCompact(tiles.refused)} />
-          </>
-        ) : (
-          <Failed problem={data.tiles.problem} what="Call counts are" testid="overview-problem" />
-        )}
-        {costs ? (
-          costs.map((c) => <MetricCard key={c.currency} label={`Known cost, ${c.currency}`} value={fmtMoney(c.amount, c.currency)} />)
-        ) : (
-          <Failed problem={data.costs.problem} what="Known cost is" testid="costs-problem" />
-        )}
-        {tiles && (
-          <div data-testid="unpriced">
-            <MetricCard label="Unpriced calls · cost unknown" value={fmtCompact(tiles.unpriced)} tone={tiles.unpriced > 0 ? 'warn' : undefined} />
-          </div>
-        )}
+        <Panel read={data.tiles} what="Call counts are" testid="overview">
+          {(tiles) => (
+            <>
+              <MetricCard label="Requests" value={fmtCompact(tiles.requests)} />
+              <MetricCard label={`Failed · ${fmtInt(tiles.failed)}`} value={fmtPct(tiles.failed / Math.max(1, tiles.requests))} tone={tiles.failed > 0 ? 'danger' : undefined} />
+              <MetricCard label="Refused by policy" value={fmtCompact(tiles.refused)} />
+            </>
+          )}
+        </Panel>
+        <Panel read={data.costs} what="Known cost is" testid="costs">
+          {(costs) => costs.map((c) => <MetricCard key={c.currency} label={`Known cost, ${c.currency}`} value={fmtMoney(c.amount, c.currency)} />)}
+        </Panel>
+        <Suspense fallback={null}>
+          <Await resolve={data.tiles}>
+            {(tiles: Read<Counts>) =>
+              tiles.value && (
+                <div data-testid="unpriced">
+                  <MetricCard label="Unpriced calls · cost unknown" value={fmtCompact(tiles.value.unpriced)} tone={tiles.value.unpriced > 0 ? 'warn' : undefined} />
+                </div>
+              )
+            }
+          </Await>
+        </Suspense>
       </div>
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Section title="Requests by outcome" description={`per ${RANGES[range].per}`}>
           <div data-testid="outcomes">
-            {outcomes.value ? (
-              <SeriesChart label="Requests by outcome" x={outcomes.value.x} series={outcomeSeries} xFormat={xFormat} yFormat={compact} unit="calls" />
-            ) : (
-              <Failed problem={outcomes.problem} what="Requests are" testid="outcomes-problem" />
-            )}
+            <Panel read={data.outcomes} what="Requests are" testid="outcomes">
+              {(outcomes) => (
+                <SeriesChart
+                  label="Requests by outcome"
+                  x={outcomes.x}
+                  series={[
+                    { label: 'Succeeded', values: outcomes.succeeded },
+                    { label: 'Failed', values: outcomes.failed },
+                    { label: 'Refused by policy', values: outcomes.refused },
+                  ]}
+                  xFormat={xFormat}
+                  yFormat={compact}
+                  unit="calls"
+                />
+              )}
+            </Panel>
           </div>
         </Section>
         <Section title="Latency" description="call start to completion">
           <div data-testid="latency">
-            {latency.value ? (
-              <SeriesChart label="Call latency" x={latency.value.x} series={latencySeries} xFormat={xFormat} yFormat={seconds} unit="seconds" />
-            ) : (
-              <Failed problem={latency.problem} what="Latency is" testid="latency-problem" />
-            )}
+            <Panel read={data.latency} what="Latency is" testid="latency">
+              {(latency) => (
+                <SeriesChart
+                  label="Call latency"
+                  x={latency.x}
+                  series={[
+                    { label: 'p50', values: latency.p50 },
+                    { label: 'p95', values: latency.p95 },
+                  ]}
+                  xFormat={xFormat}
+                  yFormat={seconds}
+                  unit="seconds"
+                />
+              )}
+            </Panel>
           </div>
         </Section>
       </div>
 
       <Section padded={false} title="By deployment and model" description={RANGES[range].label}>
-        {models ? (
-          <div aria-busy={settled ? undefined : true} className={settled ? undefined : 'opacity-60'} data-testid="models">
-            {(models.tokens || models.costs) && (
-              <div className="p-4">
-                <Failed problem={models.tokens ?? models.costs} what={models.tokens ? 'Token totals are' : 'Model costs are'} testid="enrichment-problem" />
-              </div>
-            )}
-            <DataTable
-              label="Usage by deployment and model"
-              className="min-w-[1100px]"
-              columns={['Deployment', 'Model', 'Requests', 'Failed', 'Refused', 'p95', 'Input tokens', 'Output tokens', 'Cached input', 'Known cost', 'Unpriced', '']}
-              right={['Requests', 'Failed', 'Refused', 'p95', 'Input tokens', 'Output tokens', 'Cached input', 'Known cost', 'Unpriced']}
-            >
-              {models.rows.map((u) => (
-                <tr key={`${u.deployment}\u0000${u.model}`} data-model={u.model}>
-                  <td className={cn(TD, 'whitespace-nowrap')}>
-                    <Link className={LINK} to={to('gateway', { tab: 'deployments', d: u.deployment })}>
-                      {u.deployment}
-                    </Link>
-                  </td>
-                  <td className={cn(TD, MONO, 'whitespace-nowrap')}>{u.model}</td>
-                  <td className={NUM}>{fmtInt(u.requests)}</td>
-                  <td className={NUM}>{fmtInt(u.failed)}</td>
-                  <td className={NUM}>{fmtInt(u.refused)}</td>
-                  <td className={NUM} data-testid="p95">
-                    {fmtSeconds(u.p95)}
-                  </td>
-                  {TOKENS.map((dimension) => {
-                    const tokens = u.tokens?.[dimension];
-                    return (
-                      <td key={dimension} className={NUM} title={tokens}>
-                        {u.tokens === null ? 'Unavailable' : fmtCompact(tokens === undefined ? null : Number(tokens))}
-                      </td>
-                    );
-                  })}
-                  <td className={NUM} data-testid="cost">
-                    {!u.costs ? (
-                      <span className={UNKNOWN}>Unavailable</span>
-                    ) : (
-                      <>
-                        {u.costs.map((c) => (
-                          <span key={c.currency} className="block">
-                            {fmtMoney(c.amount, c.currency)}
-                          </span>
-                        ))}
-                        {!u.costs.length ? <span className={UNKNOWN}>Unknown</span> : u.unpriced > 0 && <span className="block text-[var(--muted)]">+ unknown</span>}
-                      </>
-                    )}
-                  </td>
-                  <td className={NUM}>{u.unpriced ? fmtInt(u.unpriced) : '—'}</td>
-                  <td className={cn(TD, 'whitespace-nowrap')}>
-                    <Link className={LINK} to={calls}>
-                      Calls
-                    </Link>
-                  </td>
-                </tr>
-              ))}
-              {!models.rows.length && (
-                <tr>
-                  <td colSpan={12} className={cn(TD, 'text-[var(--muted)]')}>
-                    No calls in this range.
-                  </td>
-                </tr>
+        <Panel read={table} what="Models are" testid="models" className="p-4">
+          {(models) => (
+            <div aria-busy={settled ? undefined : true} className={settled ? undefined : 'opacity-60'} data-testid="models">
+              {(models.tokens || models.costs) && (
+                <div className="p-4">
+                  <Failed problem={models.tokens ?? models.costs} what={models.tokens ? 'Token totals are' : 'Model costs are'} testid="enrichment-problem" />
+                </div>
               )}
-            </DataTable>
-            {((tiles && costs) || models.previous || models.next) && (
-              <div className={FOOT}>
-                {tiles && costs && (
-                  <span>
-                    Known cost: {costs.map((c) => `${fmtMoney(c.amount, c.currency)} ${c.currency}`).join(' · ') || 'none'}. Currencies are not combined.
-                    {tiles.unpriced > 0 && (
-                      <>
-                        {' '}
-                        {fmtInt(tiles.unpriced)} calls have no usable price; see{' '}
-                        <Link className={LINK} to={to('gateway', { tab: 'pricing' })}>
-                          Pricing
-                        </Link>
-                        .
-                      </>
-                    )}
-                  </span>
+              <DataTable
+                label="Usage by deployment and model"
+                className="min-w-[1100px]"
+                columns={['Deployment', 'Model', 'Requests', 'Failed', 'Refused', 'p95', 'Input tokens', 'Output tokens', 'Cached input', 'Known cost', 'Unpriced', '']}
+                right={['Requests', 'Failed', 'Refused', 'p95', 'Input tokens', 'Output tokens', 'Cached input', 'Known cost', 'Unpriced']}
+              >
+                {models.rows.map((u) => (
+                  <tr key={`${u.deployment}\u0000${u.model}`} data-model={u.model}>
+                    <td className={cn(TD, 'whitespace-nowrap')}>
+                      <Link className={LINK} to={to('gateway', { tab: 'deployments', d: u.deployment })}>
+                        {u.deployment}
+                      </Link>
+                    </td>
+                    <td className={cn(TD, MONO, 'whitespace-nowrap')}>{u.model}</td>
+                    <td className={NUM}>{fmtInt(u.requests)}</td>
+                    <td className={NUM}>{fmtInt(u.failed)}</td>
+                    <td className={NUM}>{fmtInt(u.refused)}</td>
+                    <td className={NUM} data-testid="p95">
+                      {fmtSeconds(u.p95)}
+                    </td>
+                    {TOKENS.map((dimension) => {
+                      const tokens = u.tokens?.[dimension];
+                      return (
+                        <td key={dimension} className={NUM} title={tokens}>
+                          {u.tokens === null ? 'Unavailable' : fmtCompact(tokens === undefined ? null : Number(tokens))}
+                        </td>
+                      );
+                    })}
+                    <td className={NUM} data-testid="cost">
+                      {!u.costs ? (
+                        <span className={UNKNOWN}>Unavailable</span>
+                      ) : (
+                        <>
+                          {u.costs.map((c) => (
+                            <span key={c.currency} className="block">
+                              {fmtMoney(c.amount, c.currency)}
+                            </span>
+                          ))}
+                          {!u.costs.length ? <span className={UNKNOWN}>Unknown</span> : u.unpriced > 0 && <span className="block text-[var(--muted)]">+ unknown</span>}
+                        </>
+                      )}
+                    </td>
+                    <td className={NUM}>{u.unpriced ? fmtInt(u.unpriced) : '—'}</td>
+                    <td className={cn(TD, 'whitespace-nowrap')}>
+                      <Link className={LINK} to={calls}>
+                        Calls
+                      </Link>
+                    </td>
+                  </tr>
+                ))}
+                {!models.rows.length && (
+                  <tr>
+                    <td colSpan={12} className={cn(TD, 'text-[var(--muted)]')}>
+                      No calls in this range.
+                    </td>
+                  </tr>
                 )}
+              </DataTable>
+              <div className={FOOT}>
+                <CostNote data={data} to={to} />
                 {(models.previous || models.next) && (
                   <span className="ml-auto flex gap-2">
                     {models.previous && (
@@ -274,13 +312,9 @@ export function Overview({ data, here, to }: { data: Data; here: (change: Record
                   </span>
                 )}
               </div>
-            )}
-          </div>
-        ) : (
-          <div className="p-4">
-            <Failed problem={table.problem} what="Models are" testid="models-problem" />
-          </div>
-        )}
+            </div>
+          )}
+        </Panel>
       </Section>
 
       <Section title="Call recording" description="This server only, counted in its memory; other servers keep their own" data-testid="recording">

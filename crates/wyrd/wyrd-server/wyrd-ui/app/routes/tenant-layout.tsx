@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Form, Link, Outlet, useLoaderData, useLocation, useMatches, useNavigate, useNavigation } from 'react-router';
+import { Form, Link, Outlet, useFetcher, useLoaderData, useLocation, useMatches, useNavigate, useNavigation } from 'react-router';
 import type { LoaderFunctionArgs, ShouldRevalidateFunctionArgs } from 'react-router';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as Popover from '@radix-ui/react-popover';
@@ -44,10 +44,11 @@ import { writeInventory } from '$lib/cards-host';
 import { tabOf } from '$lib/gateway';
 import { requireTenantSession } from '~/server/session';
 import { WyrdLogo, cn } from '~/components/ui/primitives';
-import { ShellFrame, type ShellContext } from '~/components/Shell';
+import { SPAN_FETCHER, ShellFrame, type ShellContext } from '~/components/Shell';
 import { useThemeMode } from '~/lib/chartTheme';
 import type { BrowserSession } from '$lib/server/auth/browser-sessions';
 import { currentProfile } from '$lib/server/profile';
+import type { loader as spanLoader } from './tenant-observe-span';
 
 /**
  * The shell shows the tenant and who is signed in, which change only with
@@ -282,28 +283,34 @@ export default function TenantLayout() {
    * The viewer Recent is kept for. The shell's own read settles with the
    * tenant, so after another tab signs in as someone else, the pages' own
    * authenticated reads name the new viewer first: every page loader under
-   * the tenant reports its session's principal as `viewer`, and a read a page
-   * makes in the browser reports its answer's through `viewerSeen`. The
-   * newest report wins: a loader's counts once its data is new (a held
-   * loader's is the same object), so a held page never takes back a viewer a
-   * later read named. This shell keeps that viewer until its own read runs
-   * again.
+   * the tenant reports its session's principal as `viewer`, a trace page's
+   * span read reports it through the shared span fetcher, and any other read
+   * a page makes in the browser reports its answer's through `viewerSeen`.
+   * The newest report wins: a read counts in the render that first delivers
+   * it (a held loader's data is the same object), so a held route, parent or
+   * child, never takes back a viewer a newer read named, and no render shows
+   * the previous viewer's Recent once a newer read named another. This shell
+   * keeps that viewer until its own read runs again.
    */
-  const childData = matches.findLast((match) => text(field(match.data, 'viewer')))?.data;
-  const childViewer = text(field(childData, 'viewer'));
-  const [reported, setReported] = useState({ shell: principalId, child: childData, viewer: childViewer ?? principalId });
+  const spanRead = useFetcher<typeof spanLoader>({ key: SPAN_FETCHER }).data;
+  const reads = [...matches.map((match) => match.data), spanRead];
+  const newestViewer = (fresh: unknown[], before: unknown[]) => fresh.findLast((each) => !before.includes(each) && text(field(each, 'viewer'))) as { viewer: string } | undefined;
+  // The shell's own read, when it runs, is the newest: no held page read or kept span answer is newer.
+  const [reported, setReported] = useState({ shell: principalId, reads, viewer: principalId });
   let settled = reported;
-  if (reported.shell !== principalId) settled = { shell: principalId, child: childData, viewer: childViewer ?? principalId };
-  else if (reported.child !== childData) settled = { ...reported, child: childData, viewer: childViewer ?? reported.viewer };
+  if (reported.shell !== principalId) settled = { shell: principalId, reads, viewer: principalId };
+  else if (reads.length !== reported.reads.length || reads.some((each, at) => each !== reported.reads[at])) settled = { ...reported, reads, viewer: newestViewer(reads, reported.reads)?.viewer ?? reported.viewer };
   if (settled !== reported) setReported(settled);
   const viewer = settled.viewer;
-  const shell = useMemo<ShellContext>(
+  /** Stable for the shell's life: a report made once is never made again because the viewer changed, so it is never re-scoped to the newer viewer. */
+  const reports = useMemo<Omit<ShellContext, 'viewer'>>(
     () => ({
       runOpened: (run) => setOpenedRun(run && { scope: scopeAt.current, ...run }),
       viewerSeen: (seen) => setReported((at) => (at.viewer === seen ? at : { ...at, viewer: seen })),
     }),
     []
   );
+  const shell = useMemo<ShellContext>(() => ({ viewer, ...reports }), [viewer, reports]);
   const scope = recentScope(viewer, tenant.key);
   scopeAt.current = scope;
   if (openedRun && openedRun.scope !== scope) setOpenedRun(null);

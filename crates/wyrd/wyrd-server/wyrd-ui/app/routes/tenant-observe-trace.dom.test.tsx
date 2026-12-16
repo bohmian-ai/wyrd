@@ -8,7 +8,7 @@
  * until the trace is read as them, and the status line names the keyboard
  * shortcuts. The page renders inside the tenant shell, as it does in the app.
  */
-import { act } from 'react';
+import { Profiler, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { RouterProvider, createMemoryRouter, type LoaderFunctionArgs } from 'react-router';
 import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest';
@@ -135,7 +135,16 @@ async function mount(search: string, refused: string[] = []) {
   );
   const root = createRoot(document.body.appendChild(document.createElement('div')));
   mounted.push(root);
-  await act(async () => root.render(<RouterProvider router={router} />));
+  /** What every committed render showed: whether the trace's inspector was drawn, and what Recent listed. */
+  const renders: { inspector: boolean; recent: (string | null)[] }[] = [];
+  const commit = () => renders.push({ inspector: Boolean(document.querySelector('[aria-label="Inspector"]')), recent: recent() });
+  await act(async () =>
+    root.render(
+      <Profiler id="shell" onRender={commit}>
+        <RouterProvider router={router} />
+      </Profiler>,
+    ),
+  );
   /** Another tab signs out and back in as `principal`; this page is not read again. */
   const signInElsewhere = (principal: string) => void (session.viewer = principal);
   /** Hold trace reads until the returned release is called. */
@@ -144,7 +153,7 @@ async function mount(search: string, refused: string[] = []) {
     held = new Promise<void>((resolve) => (release = resolve));
     return () => act(async () => release());
   };
-  return { router, traceRead, spanRead, signInElsewhere, holdTraceReads };
+  return { router, traceRead, spanRead, signInElsewhere, holdTraceReads, renders };
 }
 
 /** The labels the shell's Recent lists. */
@@ -224,6 +233,22 @@ test("a span read as a new viewer hides the previous viewer's trace and Recent u
   expect(inspector().textContent).toContain(`span ${TOOL}`);
   expect(recent()).toEqual(['desk.request']);
   expect([kept('principal-1'), kept('principal-2')]).toEqual([['desk.request'], ['desk.request']]);
+});
+
+test("no render shows the previous viewer's Recent once a span read names the new viewer", async () => {
+  const page = await mount(`last=15m&span=${ROOT}`);
+  expect(recent()).toEqual(['desk.request']);
+  const before = page.renders.length;
+
+  // The span read answers as the new viewer; the page hides the first viewer's trace in the render that delivers it.
+  page.signInElsewhere('principal-2');
+  page.holdTraceReads();
+  await act(async () => page.router.navigate(`/t/acme/observe/traces/${TRACE}?last=15m&span=${TOOL}`));
+  const after = page.renders.slice(before);
+  const answered = after.findIndex((each) => !each.inspector);
+  expect(answered).toBeGreaterThanOrEqual(0);
+  // That render, and every one after it, lists nothing of the first viewer's.
+  expect(after.slice(answered).flatMap((each) => each.recent)).toEqual([]);
 });
 
 test('Thread follows Attributes and links over the fixed window the trace was read in', async () => {

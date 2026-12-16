@@ -143,17 +143,20 @@ function Harness({
   initial,
   executor,
   experiment = EXP,
+  viewer = 'principal-1',
   onRunOpened,
 }: {
   initial: string;
   executor: ReturnType<typeof recorder>['executor'];
   experiment?: ExperimentCard;
+  viewer?: string;
   onRunOpened?: ExperimentWorkspaceProps['onRunOpened'];
 }) {
   const [state, setState] = useState<ExperimentUrlState>(readExperimentState(new URLSearchParams(initial)));
   return (
     <ExperimentWorkspace
       experiment={experiment}
+      viewer={viewer}
       state={state}
       executor={executor}
       href={(patch) => writeExperimentState(nextExperimentState(state, patch)) || '?'}
@@ -371,6 +374,25 @@ test('another Experiment version starts clean: its selection, Runs and reads are
   await click(q(container, 'tr[data-run="r2"] .st'));
   await settle();
   expect(runIds(server.sent('run'))).toEqual(['r2']);
+});
+
+test("another viewer starts clean: the previous viewer's listing is gone in the first render as them", async () => {
+  let holding = false;
+  const server = recorder(() => holding);
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  mounted.push(root);
+  const show = (viewer: string) => act(async () => root.render(<Harness initial="" executor={server.executor} viewer={viewer} />));
+  await show('principal-1');
+  await settle();
+  expect(tableRows(container)).toEqual(FIRST_PAGE);
+
+  // The host names a new viewer; their own read has not answered yet.
+  holding = true;
+  await show('principal-2');
+  expect(tableRows(container)).toEqual([]);
+  // The listing is read again, as them.
+  expect(server.sent('runs')).toHaveLength(2);
 });
 
 test('status, order and pages are server reads; the search box narrows only the Runs on this page', async () => {

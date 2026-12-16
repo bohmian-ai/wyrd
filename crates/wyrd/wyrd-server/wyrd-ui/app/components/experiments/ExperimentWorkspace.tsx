@@ -30,6 +30,8 @@ import './experiments.css';
 
 export interface ExperimentWorkspaceProps extends Navigation {
   readonly experiment: ExperimentCard;
+  /** The principal the host's reads now answer as. */
+  readonly viewer?: string;
   readonly state: ExperimentUrlState;
   readonly executor: ExperimentExecutor;
   readonly artifactHref: ArtifactHref;
@@ -43,12 +45,13 @@ const RECORDS: readonly ExperimentTab[] = ['overview', 'hardware', 'lineage'];
 type Page = TrackingPage<CardTypes.RunSummary>;
 
 /**
- * Each Experiment version gets its own workspace: its caches, selection,
- * refusals and in-flight reads never carry over to another, and an answer
- * still pending for the previous one is aborted and discarded.
+ * Each Experiment version, as each viewer, gets its own workspace: its
+ * caches, listing, selection, refusals and in-flight reads never carry over
+ * to another version or viewer, and an answer still pending for the previous
+ * one is aborted and discarded.
  */
 export function ExperimentWorkspace(props: ExperimentWorkspaceProps) {
-  return <Workspace key={props.experiment.uid} {...props} />;
+  return <Workspace key={JSON.stringify([props.experiment.uid, props.viewer])} {...props} />;
 }
 
 function Workspace(props: ExperimentWorkspaceProps) {

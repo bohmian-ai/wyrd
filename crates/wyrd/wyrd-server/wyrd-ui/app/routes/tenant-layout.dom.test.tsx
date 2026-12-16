@@ -266,11 +266,11 @@ function ExperimentRun() {
     if (!run || run === 'refused' || pendingRunsFor.has(readAs)) return setLoaded(null);
     shell.viewerSeen(readAs);
     setLoaded(run);
-  }, [shell, run, search.toString()]);
+  }, [shell.viewerSeen, run, search.toString()]);
   useEffect(() => {
     shell.runOpened(loaded ? { run: loaded, label: `Run ${loaded}` } : null);
     return () => shell.runOpened(null);
-  }, [shell, loaded]);
+  }, [shell.runOpened, loaded]);
   return null;
 }
 
@@ -509,6 +509,21 @@ test('choosing a pinned review reconciles the viewer while the pull request hist
   expect(tab.recent()).toEqual([]);
   expect(tab.renders.slice(before + 1).flatMap((each) => each.recent)).toEqual([]);
   expect(sessionStorage.getItem('wyrd-recent:principal-2:acme')).toBeNull();
+});
+
+test('paging the pull request history under a held pinned review reconciles the viewer', async () => {
+  const pinned = '/t/acme/repositories/wyrd-example-py/pulls/214?host=github.com&repository_id=77&set=g1';
+  const tab = await mount(`/t/acme/verify/executions/${EXECUTION}`);
+  await tab.go(pinned);
+  expect(tab.recent()).toEqual(['wyrd-example-py #214', 'policy-check · 01JFE4XY…96BD7']);
+  const before = tab.renders.length;
+
+  // Paging the history reads only the history, as the new viewer; the pinned review read as the first viewer is held.
+  tab.signInElsewhere('principal-2');
+  await tab.go(`${pinned}&history=${encodeURIComponent(JSON.stringify([{ name: 'after', value: 'c1' }]))}`);
+  expect(tab.recent()).toEqual(['wyrd-example-py #214']);
+  expect(tab.renders.slice(before + 1).flatMap((each) => each.recent)).not.toContain('policy-check · 01JFE4XY…96BD7');
+  expect(JSON.parse(sessionStorage.getItem('wyrd-recent:principal-2:acme')!).map((each: { label: string }) => each.label)).toEqual(['wyrd-example-py #214']);
 });
 
 test("a Run first read as a new viewer under the held Card page never enters the previous viewer's Recent", async () => {

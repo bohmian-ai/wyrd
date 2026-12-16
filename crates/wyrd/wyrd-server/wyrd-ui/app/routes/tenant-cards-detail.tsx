@@ -388,7 +388,8 @@ export default function TenantCardsDetail() {
   const [actions, setActions] = useState<Record<string, ActionState>>({});
   /** The tenant shell, when this page renders inside it: it keeps the Run this page loaded in Recent, under the viewer the workspace's reads answered as. */
   const shell = useOutletContext<ShellContext | undefined>();
-  const expExecutor = useMemo(() => experimentExecutor(data.tenantKey, shell?.viewerSeen), [data.tenantKey, shell]);
+  const viewerSeen = shell?.viewerSeen;
+  const expExecutor = useMemo(() => experimentExecutor(data.tenantKey, viewerSeen), [data.tenantKey, viewerSeen]);
   const { cardRef, state, header } = data;
   const card = header?.result.state === 'populated' ? header.result.data.card : undefined;
   /** The exact Card shown, by the UID its records and executions carry. */
@@ -519,9 +520,9 @@ export default function TenantCardsDetail() {
     const expHref = (patch: Parameters<typeof nextExperimentState>[1]) => `${here.pathname}${writeExperimentState(nextExperimentState(expState, patch), search)}`;
     body = (
       <ExperimentWorkspace
-        // A Run read as one viewer is never shown, or reported to Recent, as another.
-        key={data.viewer}
         experiment={{ kind: 'Experiment', name: cardRef.name, version: cardRef.version, uid }}
+        // The shell's viewer is the newest any read named, the workspace's own included: a Run or listing read as one viewer is never shown, or reported to Recent, as another.
+        viewer={shell?.viewer ?? data.viewer}
         state={expState}
         executor={expExecutor}
         href={expHref}

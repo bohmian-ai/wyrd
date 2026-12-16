@@ -25,6 +25,8 @@ export type Crumb = { readonly label: string; readonly to?: string; readonly tit
 
 /** What the tenant shell offers the page it frames, through the outlet context. */
 export type ShellContext = {
+  /** The viewer the shell's Recent is kept for: the principal the newest authenticated read answered as. */
+  readonly viewer: string;
   /** An Experiment page reports the Run it loaded, by id and name, so Recent admits only a Run that opened; null when none has. */
   runOpened(run: { readonly run: string; readonly label: string } | null): void;
   /**
@@ -34,6 +36,13 @@ export type ShellContext = {
    */
   viewerSeen(viewer: string): void;
 };
+
+/**
+ * The fetcher key of a trace page's span record read. The shell reads the
+ * same fetcher, so the viewer a span answer names reaches Recent in the
+ * render that delivers it.
+ */
+export const SPAN_FETCHER = 'observe-span';
 
 /**
  * The location row's scope chip: the one Service a list is scoped to, as a

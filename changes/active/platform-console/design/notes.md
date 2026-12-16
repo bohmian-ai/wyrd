@@ -166,3 +166,48 @@ What changes for a user: Govern opens on the Workspace overview; every product h
 Left to implementation: component boundaries inside the host, how the rail and sidebar share route state, resize and dock persistence, and the graph layout routine.
 
 Finalized by the maintainer on 2026-12-15. This makes the design ready for specification. It does not approve implementation, a production change, new storage or the brand/DESIGN.md revision, which the spec must carry.
+
+## Combined spike visual comparison
+
+Captured 2026-12-16 on ad503329d from `mise run dev:full`, tenant `dev`,
+900px height, 100% zoom, after fonts (DM Sans 400/500/600, Caprasimo,
+JetBrains Mono) and data settled. Each 1440 dark signed-in capture pairs
+with its approved render in `refactor/`; the login pair uses the approved
+companion. Every other capture is derived from `refactor/workstation.css`
+and the companion. Root type is DM Sans 16px, mono JetBrains Mono 11px
+throughout.
+
+| Capture | Route, data | Reference | Body type | Rail / footer px | Overflow | Differences · disposition |
+|---|---|---|---|---|---|---|
+| `login-light-1440.png` (light, 1440) | `/t/dev/login`, signed out | `login.html` companion, derived | DM Sans 13px/17.55px | — / — | false | Warning notice, existing Show button and "Signing in…" pending text (no spinner) kept for the existing identity contract · accept |
+| `login-dark-1440.png` (dark, 1440) | `/t/dev/login`, signed out | `login.html` companion (paired) | DM Sans 13px/17.55px | — / — | false | Warning notice, existing Show button and "Signing in…" pending text (no spinner) kept for the existing identity contract · accept |
+| `login-light-1280.png` (light, 1280) | `/t/dev/login`, signed out | `login.html` companion, derived | DM Sans 13px/17.55px | — / — | false | Warning notice, existing Show button and "Signing in…" pending text (no spinner) kept for the existing identity contract · accept |
+| `login-dark-1280.png` (dark, 1280) | `/t/dev/login`, signed out | `login.html` companion, derived | DM Sans 13px/17.55px | — / — | false | Warning notice, existing Show button and "Signing in…" pending text (no spinner) kept for the existing identity contract · accept |
+| `verify-light-1440.png` (light, 1440) | `/t/dev/verify?at=<now>`, seeded executions | derived: study CSS + login companion | DM Sans 13px/17.55px | 44 / 24 | false | Rail 44 vs study 52px column (44px links) · maintainer review |
+| `verify-dark-1440.png` (dark, 1440) | `/t/dev/verify?at=<now>`, seeded executions | `refactor/verify.png` (paired) | DM Sans 13px/17.55px | 44 / 24 | false | Rail 44 vs study 52px column (44px links) · maintainer review |
+| `verify-light-1280.png` (light, 1280) | `/t/dev/verify?at=<now>`, seeded executions | derived: study CSS + login companion | DM Sans 13px/17.55px | 44 / 24 | false | Rail 44 vs study 52px column (44px links) · maintainer review |
+| `verify-dark-1280.png` (dark, 1280) | `/t/dev/verify?at=<now>`, seeded executions | derived: study CSS + login companion | DM Sans 13px/17.55px | 44 / 24 | false | Rail 44 vs study 52px column (44px links) · maintainer review |
+| `execution-light-1440.png` (light, 1440) | `/t/dev/verify/executions/<id>`, `follows-policy` | derived: study CSS + login companion | DM Sans 13px/17.55px | 44 / 24 | false | Rail 44 vs study 52px column (44px links) · maintainer review |
+| `execution-dark-1440.png` (dark, 1440) | `/t/dev/verify/executions/<id>`, `follows-policy` | `refactor/execution.png` (paired) | DM Sans 13px/17.55px | 44 / 24 | false | Rail 44 vs study 52px column (44px links) · maintainer review |
+| `execution-light-1280.png` (light, 1280) | `/t/dev/verify/executions/<id>`, `follows-policy` | derived: study CSS + login companion | DM Sans 13px/17.55px | 44 / 24 | false | Rail 44 vs study 52px column (44px links) · maintainer review |
+| `execution-dark-1280.png` (dark, 1280) | `/t/dev/verify/executions/<id>`, `follows-policy` | derived: study CSS + login companion | DM Sans 13px/17.55px | 44 / 24 | false | Rail 44 vs study 52px column (44px links) · maintainer review |
+| `traces-light-1440.png` (light, 1440) | `/t/dev/observe?at=<now>`, seeded traces | derived: study CSS + login companion | DM Sans 13px/17.55px | 44 / 24 | false | Rail 44 vs study 52px column (44px links) · maintainer review |
+| `traces-dark-1440.png` (dark, 1440) | `/t/dev/observe?at=<now>`, seeded traces | `refactor/traces.png` (paired) | DM Sans 13px/17.55px | 44 / 24 | false | Rail 44 vs study 52px column (44px links) · maintainer review |
+| `traces-light-1280.png` (light, 1280) | `/t/dev/observe?at=<now>`, seeded traces | derived: study CSS + login companion | DM Sans 13px/17.55px | 44 / 24 | false | Rail 44 vs study 52px column (44px links) · maintainer review |
+| `traces-dark-1280.png` (dark, 1280) | `/t/dev/observe?at=<now>`, seeded traces | derived: study CSS + login companion | DM Sans 13px/17.55px | 44 / 24 | false | Rail 44 vs study 52px column (44px links); F02 toolbar clear at 1280 (`f02ToolbarClear=true`) · maintainer review |
+| `trace-light-1440.png` (light, 1440) | `/t/dev/observe/traces/<trace>?from&to&back`, `POST /ask` | derived: study CSS + login companion | DM Sans 13px/17.55px | 44 / 49 | false | Rail 44 vs study 52px column (44px links); footer 49 vs study 24px status line · maintainer review |
+| `trace-dark-1440.png` (dark, 1440) | `/t/dev/observe/traces/<trace>?from&to&back`, `POST /ask` | `refactor/trace.png` (paired) | DM Sans 13px/17.55px | 44 / 49 | false | Rail 44 vs study 52px column (44px links); footer 49 vs study 24px status line · maintainer review |
+| `trace-light-1280.png` (light, 1280) | `/t/dev/observe/traces/<trace>?from&to&back`, `POST /ask` | derived: study CSS + login companion | DM Sans 13px/17.55px | 44 / 49 | false | Rail 44 vs study 52px column (44px links); footer 49 vs study 24px status line · maintainer review |
+| `trace-dark-1280.png` (dark, 1280) | `/t/dev/observe/traces/<trace>?from&to&back`, `POST /ask` | derived: study CSS + login companion | DM Sans 13px/17.55px | 44 / 49 | false | Rail 44 vs study 52px column (44px links); footer 49 vs study 24px status line · maintainer review |
+| `tracegraph-light-1440.png` (light, 1440) | same trace, Graph view | derived: study CSS + login companion | DM Sans 13px/17.55px | 44 / 49 | false | Rail 44 vs study 52px column (44px links); footer 49 vs study 24px status line · maintainer review |
+| `tracegraph-dark-1440.png` (dark, 1440) | same trace, Graph view | `refactor/tracegraph.png` (paired) | DM Sans 13px/17.55px | 44 / 49 | false | Rail 44 vs study 52px column (44px links); footer 49 vs study 24px status line · maintainer review |
+| `tracegraph-light-1280.png` (light, 1280) | same trace, Graph view | derived: study CSS + login companion | DM Sans 13px/17.55px | 44 / 49 | false | Rail 44 vs study 52px column (44px links); footer 49 vs study 24px status line · maintainer review |
+| `tracegraph-dark-1280.png` (dark, 1280) | same trace, Graph view | derived: study CSS + login companion | DM Sans 13px/17.55px | 44 / 49 | false | Rail 44 vs study 52px column (44px links); footer 49 vs study 24px status line · maintainer review |
+
+Reach check, kept separate: Verify at 390×844 has no horizontal overflow (rail 0, footer 24).
+
+Measured geometry differences for review: the probe reports a 44px rail
+where the study grid draws a 52px column with 44px links, and trace and
+graph pages report a 49px footer against the study's 24px status line.
+Neither is decided; both go to the maintainer review of the combined
+host with the browser errors and Service-scope gap recorded in TASK-002.

@@ -164,6 +164,24 @@ Fix only failing presentation in tenant-layout. Preserve the existing
 tenant-settings-account action and browserSessions.switch. Rerun this
 selector and the Home/Account document control after integration.
 
+**Evidence · 2026-12-16, ad503329d · combined milestone** · The selector
+`^only Account switches live workspaces$` passes inside the combined
+`mise run test:board:ui` run (29/29), including one selected session
+lookup and zero unscoped enumerations on Home. Rust Postgres controls:
+
+```sh
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cargo nextest run --locked -p wyrd-server --test integration -E "test(=pg_browser_sessions::browser_session_authority_is_tenant_bound_and_revocable)"'
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cargo nextest run --locked -p wyrd-server --test integration -E "test(=pg_analytics::dashboard_pins_cost_constant_statements_whatever_the_panel_count)"'
+```
+
+| Test | Result |
+|---|---|
+| `pg_browser_sessions::browser_session_authority_is_tenant_bound_and_revocable` | PASS (2.500s) |
+| `pg_analytics::dashboard_pins_cost_constant_statements_whatever_the_panel_count` | PASS (2.774s) |
+
+The first is the only check that advances the database expiry clock;
+browser revocation is not claimed as exercising it.
+
 ## 2. Return to a recent record · REQ-005, INV-003, AC-003
 
 **RED** · In the same file add `recent follows viewer tenant and record`.
@@ -506,6 +524,63 @@ include it. Require the inner Experiment test and actual tab assertions.
 mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && WYRD_UI_INTEGRATION=1 cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-capture -E "test(=pg_experiment_ui_e2e::experiment_ui_journey)"'
 ```
 
+**Evidence · 2026-12-16, ad503329d · combined milestone sweep** ·
+`mise run dev:full`, signed-in Chromium on tenant `dev`, 32 tenant URLs.
+Every row: resolved URL copied into a fresh tab matched (`match=true`,
+same h1), Back in the original returned (`backOk=true`). Ops are
+browser document/data requests; Rows is the loaded row count (0 =
+explicit empty or a single-record page). `<now>`, `<t>`, `<id>` stand
+for the generated range and record values.
+
+| Page | Start | Resolved | Fresh tab | Back | doc/data ops | Rows | h1 |
+|---|---|---|---|---|---|---|---|
+| Home | `/t/dev` | `/t/dev` | match | ok | 1/0 | 3 | 3 failed verifications in the last 6h |
+| Observe Traces | `/t/dev/observe` | `/t/dev/observe?at=<now>` | match | ok | 1/2 | 37 | Observe · Traces |
+| Observe Logs | `/t/dev/observe?view=logs` | `/t/dev/observe?view=logs&at=<now>` | match | ok | 1/2 | 37 | Observe · Traces |
+| Observe Metrics | `/t/dev/observe?view=metrics` | `/t/dev/observe?view=metrics&at=<now>` | match | ok | 1/2 | 37 | Observe · Traces |
+| Observe legacy ?trace= (no dialog) (dialogCount=0) | `/t/dev/observe?trace=00000000000000000000000000000001` | `/t/dev/observe?trace=00000000000000000000000000000001&at=<now>` | match | ok | 1/2 | 37 | Observe · Traces |
+| Observe Overview | `/t/dev/observe/overview` | `/t/dev/observe/overview` | match | ok | 1/20 | 3 | Observe |
+| Observe Dashboards | `/t/dev/observe/dashboards` | `/t/dev/observe/dashboards` | match | ok | 1/0 | 1 | Dashboards |
+| Observe Trace Detail | `/t/dev/observe/traces/<trace>?from=<t>&to=<t>&back=<list>&span=<id>` | `/t/dev/observe/traces/<trace>?from=<t>&to=<t>&back=<list>&span=<id>` | match | ok | 1/0 | 0 | POST /ask |
+| Browser RUM | `/t/dev/rum` | `/t/dev/rum?from=<t>&to=<t>` | match | ok | 2/0 | 0 | Browser |
+| Verify | `/t/dev/verify` | `/t/dev/verify?at=<now>` | match | ok | 1/1 | 41 | Executions |
+| Verify Execution | `/t/dev/verify/executions/<id>` | `/t/dev/verify/executions/<id>` | match | ok | 1/0 | 0 | follows-policy |
+| Bifrost Query | `/t/dev/query` | `/t/dev/query` | match | ok | 1/0 | 0 | Query |
+| Cards Inventory | `/t/dev/cards` | `/t/dev/cards` | match | ok | 1/0 | 43 | Cards |
+| Cards Verifiers | `/t/dev/cards?kind=Verifier` | `/t/dev/cards?kind=Verifier` | match | ok | 1/0 | 10 | Cards |
+| Cards Services | `/t/dev/cards?kind=Service` | `/t/dev/cards?kind=Service` | match | ok | 1/0 | 2 | Cards |
+| Cards Experiments | `/t/dev/cards?kind=Experiment` | `/t/dev/cards?kind=Experiment` | match | ok | 1/0 | 1 | Experiments |
+| Repositories | `/t/dev/repositories` | `/t/dev/repositories` | match | ok | 1/0 | 1 | Repositories |
+| Settings Index -> People redirect | `/t/dev/settings` | `/t/dev/settings/people` | match | ok | 2/0 | 1 | YOU |
+| Settings Account | `/t/dev/settings/account` | `/t/dev/settings/account` | match | ok | 1/0 | 0 | YOU |
+| Settings People | `/t/dev/settings/people` | `/t/dev/settings/people` | match | ok | 1/0 | 1 | YOU |
+| Settings Roles | `/t/dev/settings/roles` | `/t/dev/settings/roles` | match | ok | 1/0 | 9 | YOU |
+| Settings Service Accounts | `/t/dev/settings/service-accounts` | `/t/dev/settings/service-accounts` | match | ok | 1/0 | 0 | YOU |
+| Settings Sign-in | `/t/dev/settings/sign-in` | `/t/dev/settings/sign-in` | match | ok | 1/0 | 0 | YOU |
+| Settings Integrations | `/t/dev/settings/integrations` | `/t/dev/settings/integrations` | match | ok | 1/0 | 0 | YOU |
+| Settings GitHub Integration | `/t/dev/settings/integrations/github` | `/t/dev/settings/integrations/github` | match | ok | 1/0 | 1 | YOU |
+| Settings Secrets | `/t/dev/settings/secrets` | `/t/dev/settings/secrets` | match | ok | 1/0 | 1 | YOU |
+| Settings Gateway Overview | `/t/dev/settings/gateway?tab=overview` | `/t/dev/settings/gateway?tab=overview&at=<now>` | match | ok | 2/0 | 2 | YOU |
+| Settings Gateway Deployments | `/t/dev/settings/gateway?tab=deployments` | `/t/dev/settings/gateway?tab=deployments` | match | ok | 1/0 | 1 | YOU |
+| Settings Gateway Controls | `/t/dev/settings/gateway?tab=controls` | `/t/dev/settings/gateway?tab=controls` | match | ok | 1/0 | 2 | YOU |
+| Settings Gateway Pricing | `/t/dev/settings/gateway?tab=pricing` | `/t/dev/settings/gateway?tab=pricing` | match | ok | 1/0 | 1 | YOU |
+| Settings Usage | `/t/dev/settings/usage` | `/t/dev/settings/usage` | match | ok | 1/0 | 7 | YOU |
+| Settings Expiration | `/t/dev/settings/expiration` | `/t/dev/settings/expiration` | match | ok | 1/0 | 5 | YOU |
+
+- Legacy `?trace=` on the Observe list opens no dialog (`dialogCount=0`).
+- `/t/dev/settings` redirects to `/t/dev/settings/people` (2 documents).
+- The sweep's h1 probe reads the Settings sidebar heading (`YOU`) and,
+  on Logs and Metrics, the page title `Observe · Traces`; for those rows
+  the URL and row count are the selected-state evidence, not the h1.
+- Signed-out login, API key, signup, reset and contact verification are
+  covered by `mise run test:identity:ui` (3/3 PASS). Experiment Run and
+  Artifact tabs by `pg_experiment_ui_e2e::experiment_ui_journey`
+  (4/4 scenarios PASS), command above.
+- Not covered by this sweep: an exact dashboard with a changed brush
+  selection, RUM application selection, Query SQL/binds/back link,
+  Cards exact detail tab, and the Repository/pull pages beyond the
+  index. Those remain open inputs for this checklist.
+
 Integration acceptance. Follow [the merge and read protocol](../spike-checks.md)
 and [TASK-001](TASK-001-route-regressions.md) step 11. Preserve both
 branches' tests. Run the repeat controls and `mise run dev:full`. Exercise
@@ -557,6 +632,49 @@ status as a glyph and a word, unboxed`. Status words are now the
 table's lowercase `ok`/`error`/`unset`. `NODE_OPTIONS=--max-old-space-size=2048
 CI=true mise run ui:check` passed (typecheck, 47 files, 298 tests);
 `git diff --check` clean. No Rust, SDK, migration or example edits.
+
+**Evidence · 2026-12-16, ad503329d · combined milestone** ·
+
+| Lane | Result |
+|---|---|
+| `mise run ui:check` (after F01–F06) | PASS · 47/47 files, 298/298 tests |
+| `mise run codegen:check` | PASS |
+| `mise run test:board:ui` | PASS · 29/29 |
+| `dev:full` worker journey, `app/lib/spike.integration.test.ts` | PASS · 4/4 (41.1s) |
+| `mise run test:identity:ui` | PASS · 3/3 |
+| `pg_experiment_ui_e2e::experiment_ui_journey` | PASS · 4/4 scenarios |
+| `pg_browser_sessions::browser_session_authority_is_tenant_bound_and_revocable` | PASS (2.500s) |
+| `pg_analytics::dashboard_pins_cost_constant_statements_whatever_the_panel_count` | PASS (2.774s) |
+
+Reads. `board.integration.test.ts` pins Verify and Observe facet and
+paging statement counts at 1 and 50 rows, 0 reads on Graph/Tree/
+Waterfall mode switches, 1 span read on selection, and 1 selected
+session lookup with 0 unscoped enumerations on Home. The worker
+journey covers structural logical and physical EXPLAIN with
+directional time bounds and mutation rejection. PostgreSQL
+StatementCapture passed for `pg_analytics`. The Oracle sealed-cut and
+the separate 10/500-span server-internal SQLx trace counts were not
+re-extracted beyond the proxy/browser counts above; this milestone
+has zero Rust, SQL or Bifrost query edits.
+
+Visuals. All 24 captures saved at 900px height; the per-pair table is
+in [design notes](../design/notes.md#combined-spike-visual-comparison).
+Every capture computes `"DM Sans"` 13px/17.55px body and no horizontal
+overflow; Verify at 390×844 also has no overflow (rail 0, footer 24).
+F02: `traces-dark-1280` measures the Traces toolbar clear
+(`f02ToolbarClear=true`), closing the live 1280 gap noted above.
+
+Open, not accepted:
+- Browser errors. The sweep logged hydration mismatches on
+  `/t/dev/cards` (a script tag rendered inside a React component, then
+  "Hydration failed", 3×) and an attribute mismatch on
+  `/t/dev/settings/usage` (3×). "No browser errors" is not met.
+- Service scope. On Verify with `where=service_name=support-desk` the
+  table showed 40 rows without the Service column, but the sweep
+  recorded `chipRemoved=false` and `serviceColRestored=false`: removing
+  the facet chip was not observed live. The board journey covers it;
+  the live sweep does not confirm it.
+- Maintainer review of the combined result and the visual differences.
 
 ## Planning handoff
 

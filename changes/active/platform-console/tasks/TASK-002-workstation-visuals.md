@@ -433,6 +433,29 @@ return path and signed-out redirect. No tenant navigation before sign-in.
 mise run test:identity:ui
 ```
 
+**Evidence · 2026-12-16, base a89ebcc8c** · Companion approval is in
+[design notes](../design/notes.md), labelled derived. `mise run
+test:identity:ui` passed 3/3 before and after the edit
+(`production_ui_bff_journey`, `onboarding_ui_journey`,
+`usage_ui_journey`). `tsc --noEmit` and `vitest run` (292) pass.
+Loader, action, forms, field names, hidden values, pending controls
+and the problem notice are unchanged; only `TenantLogin` composition and
+a `.wyrd-sign-in` block in `app.css` changed. The page no longer uses
+the shared `Entry` card: no border, surface or shadow, one mark with
+the wordmark hidden from assistive tech so `img "Wyrd"` stays the only
+brand name. The 5xx rule moved inline unchanged. Production build at
+1440×900 against a stub backend, light and dark: methods, focused
+password, SSO only, pending, `?reset=done` and a rejected password
+rendered with no page error (the one console 401 is the rejected
+sign-in). Tab order, unchanged: username, password, Show password,
+Sign in, SSO, Google, GitHub, then the three links. The links stay in
+a navigation named "Other sign-in". There is no tenant navigation.
+Remaining differences from the mock: the rejection keeps the existing
+warn `Notice` rather than a danger edge and does not mark fields
+invalid; the password reveal is the existing Show button, not an eye
+icon; pending shows "Signing in…" without a spinner; provider marks
+are the real `Mark` glyphs.
+
 ## 9. Review the combined running host · REQ-034, AC-016, AC-028
 
 ### Preserve existing tenant URLs · FIND-TASK-002-4

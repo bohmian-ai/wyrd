@@ -18,6 +18,14 @@ in Account. Defer a searchable sidebar switch and its read budget to the
 wider refactor. No engine work
 is part of this milestone.
 
+Approved by the maintainer on 2026-12-16: the [tenant sign-in
+companion](login.html). It is a derived reference, not an original: the
+study's type, planes, rules, radii and control states applied to the
+current tenant-login fields, methods and wording, in light and dark. It
+draws method selection, password, SSO, pending, recovery and error states
+without navigation or a raised panel, and governs tenant login composition
+for this milestone.
+
 ## Problem
 
 A maintainer heard that Wyrd offers the breadth of a platform but does not look like one. Dense controls, repeated headings and competing identifiers make it hard to see the current scope, the selected object and the cause of a failure. Each product also has to work for a team that uses only that product. The maintainer wants a visual and layout refactor across the tenant UI, with concrete proof on technical screens, and a shell that presents Wyrd as an enterprise platform of connected verticals.

@@ -295,7 +295,9 @@ export default function TenantLayout() {
    * the trace was read again never names a viewer.
    */
   const spanRead = useFetcher<typeof spanLoader>({ key: SPAN_FETCHER }).data;
-  const reads = [...matches.map((match) => match.data), spanRead?.seq === spanReads.active ? spanRead : undefined];
+  const active = spanReads.active;
+  const answersActive = active && spanRead?.seq === active.seq && matches.some((match) => match.data === active.trace);
+  const reads = [...matches.map((match) => match.data), answersActive ? spanRead : undefined];
   const newestViewer = (fresh: unknown[], before: unknown[]) => fresh.findLast((each) => !before.includes(each) && text(field(each, 'viewer'))) as { viewer: string } | undefined;
   // The shell's own read, when it runs, is the newest: no held page read or kept span answer is newer.
   const [reported, setReported] = useState({ shell: principalId, reads, viewer: principalId });

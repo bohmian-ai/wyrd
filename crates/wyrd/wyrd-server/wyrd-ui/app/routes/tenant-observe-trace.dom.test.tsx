@@ -407,3 +407,29 @@ test('the status line names the trace keyboard shortcuts', async () => {
   await mount('last=15m');
   expect(document.body.textContent).toContain('3 spans · ↑↓ move · ←→ fold · Enter select');
 });
+
+test("a span read as the previous viewer that settles with the trace's fresh read never lists their Recent", async () => {
+  sessionStorage.setItem('wyrd-recent:principal-1:acme', JSON.stringify([{ key: 'verify/executions/E1', href: '/t/acme/verify/executions/E1', label: 'private run' }]));
+  const trace = `/t/acme/observe/traces/${TRACE}?last=15m`;
+  const page = await mount(`last=15m&span=${ROOT}`);
+  expect(recent()).toEqual(['desk.request', 'private run']);
+
+  // Select the load span as the first viewer while its read is held.
+  const release = page.holdSpanReads();
+  await act(async () => page.router.navigate(`${trace}&span=${LOAD}`));
+  await act(async () => page.router.navigate(`${trace}&span=${ROOT}`));
+
+  // Another tab signs in as someone else; the Thread link reads the trace again as them, and the held read answers in the same batch.
+  page.signInElsewhere('principal-2');
+  const before = page.renders.length;
+  await act(async () => {
+    observed()!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+    await release();
+  });
+  expect(page.traceRead).toHaveBeenCalledTimes(2);
+  // Every render that shows the load span, read with the trace as the new viewer, lists only their Recent.
+  const fresh = page.renders.slice(before).filter((each) => each.detail.includes('›load_context'));
+  expect(fresh.length).toBeGreaterThan(0);
+  expect(fresh.flatMap((each) => each.recent)).not.toContain('private run');
+  expect(recent()).toEqual(['desk.request']);
+});

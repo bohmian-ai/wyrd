@@ -84,8 +84,6 @@ export default function TenantObserveTrace() {
    * older record, and its viewer is never taken from one.
    */
   const answer = asked.current?.loaded === data && (spanFetcher.data?.seq ?? -1) >= asked.current.first ? spanFetcher.data : undefined;
-  /** A fresh trace read, or leaving the page, retires every span read asked before it, for the shell too. */
-  useEffect(() => () => void (spanReads.active = undefined), [data]);
 
   /**
    * The viewer the newest answer, the trace's or a span's, was read as. After
@@ -148,7 +146,7 @@ export default function TenantObserveTrace() {
     const key = `${viewer}/${data.traceId}/${selectedSpanId}`;
     if (!selectedSpanId || spanRecord || (asked.current?.loaded === data && asked.current.key === key)) return;
     const seq = ++spanReads.seq;
-    spanReads.active = seq;
+    spanReads.active = { seq, trace: data };
     asked.current = { loaded: data, first: asked.current?.loaded === data ? asked.current.first : seq, key };
     const read = writeState({ ...fixed, span: selectedSpanId });
     read.set('trace', data.traceId);

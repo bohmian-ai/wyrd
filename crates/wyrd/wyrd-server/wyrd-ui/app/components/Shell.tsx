@@ -47,11 +47,12 @@ export const SPAN_FETCHER = 'observe-span';
 /**
  * The span fetcher's reads, numbered by a counter that only grows: each read
  * sends its number as `seq` and its answer echoes it. `active` is the read
- * the trace page asked last for its current trace read; it is cleared when the
- * trace is read again or the page closes, so the shell takes the viewer only
- * from that read's answer, never from one asked before it.
+ * the trace page asked last, with the trace read it was asked under. The shell
+ * takes the viewer only from that read's answer, and only while that trace
+ * read is still a route's data in the same render, so an answer asked before
+ * the trace was read again, or after the page closed, never names a viewer.
  */
-export const spanReads: { seq: number; active?: number } = { seq: 0 };
+export const spanReads: { seq: number; active?: { seq: number; trace: unknown } } = { seq: 0 };
 
 /**
  * The location row's scope chip: the one Service a list is scoped to, as a

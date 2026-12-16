@@ -1,0 +1,7 @@
+# A1 cancellation follow-up
+
+**CONFIRMED · EVIDENCE_GAP** for TASK-002, revision 3, REQ-016 (spec.md:514–522) and REQ-018 (spec.md:598–600). The subject, spec and A1 checksums match task-review-invariant.md. This is a deferred source review.
+
+REQ-016 explicitly calls for cancellation inside large inputs through the agent component, release and no partial successful output. In tasks/acceptance/a1.rs:77–82,184–185 the fixture projects a single span with two one-character messages, each with a single part. Lines 230–236 arm cancellation after the first part and check only the terminal error and zero held bytes. Even if the hook fires exactly when named, an encoder could process all remaining parts of an arbitrarily long history, poll only at the end, discard its result and release every charge. These assertions would pass. They also lack evidence of actual progress at injection.
+
+Use a large single projected history under a grant shown to encode it fully without interruption. Observe the real part-processing loop through exit. Request cancellation after demonstrated work while parts remain, require positive progress strictly below the uninterrupted total at exit, typed cancellation, no partial successful result and release to the initial balance. At candidate review demonstrate that postponing observation until history completion fails this comparison. No elapsed-time or numeric polling limit is implied for A1.

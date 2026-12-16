@@ -1,0 +1,7 @@
+# E1 case 5 · independent source validation
+
+**CONFIRMED · EVIDENCE_GAP.** Revision 3 REQ-016 (spec.md:491–496,514–517) requires matching row coordinates. TASK-001 case 5 explicitly requires correct coordinates on both growing multi-block reads. The reviewed e1.rs SHA-256 remains `62297b44e8b25c9e1e21d4d9e6f838f5050701828fd1e86a109de43f74f10db6`. The working tree hashes still match the behavior report.
+
+At tasks/acceptance/e1.rs:261–267 every row in each 8,193- and 32,769-row input matches `dense`. Lines 271–283 inspect only the first ID of each block, total length and block count. For example, a block expected to contain [1024, 1025, 1026, 1027] could return [1024, 1025, 1025, 1027]. All tested values, including the next block’s expected start and allocation count, can remain unchanged while row 1026 disappears. The small exact/indexed comparisons at lines 19–44 never consume these large results. Lines 231–244 cancel dense evaluation and check no completed coordinates.
+
+Keep the nonempty-block assertion, both sizes, positive allocation control, final count, multiple blocks and zero-allocation checks. Inside the measured loop compare each ID converted to usize with the running row ordinal and advance the ordinal once per ID. This needs no collection. Once executable, show that duplicating a noninitial ID while retaining block length and first ID fails that assertion. The entry point remains deferred. This finding concerns proof only.

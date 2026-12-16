@@ -89,31 +89,32 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const range = resolveRange({ last }, now);
   const selections = { range };
 
+  // Each section settles on its own problem: a read that rejects, such as one aborted by a disconnect, never escapes as an unhandled rejection.
   const charts = api<AnalyticsHome>(session, 'GET', '/analytics/home', undefined, signal).then(async (home): Promise<Charts> => {
     if ('problem' in home) return { selected: home };
     if (!home.dashboard) return { selected: home, execution: await api<DashboardExecution>(session, 'POST', '/analytics/dashboards/execute', { definition: HOME_STARTERS, selections }, signal) };
     // A saved empty layout stays empty: there is nothing to run, and the starters never stand in for it.
     if (!dashboardOf(home.dashboard)?.panels.length) return { selected: home };
     return { selected: home, execution: await api<DashboardExecution>(session, 'POST', `/analytics/dashboards/${id(home.dashboard.summary.id)}/execute`, { selections }, signal) };
-  });
-  const failures = (
-    loadPanel('RecordTable', { signal: 'executions', where: [{ column: 'verdict', value: 'failed' }], columns: FAILURE_COLUMNS, limit: HOME_FAILURES }, { ...context, range }) as Promise<RecordTableProps>
-  ).then(async (table) => {
+  }).catch((cause): Charts => ({ selected: { problem: safeProblem(cause) } }));
+  const failuresInput: RecordTableProps['input'] = { signal: 'executions', where: [{ column: 'verdict', value: 'failed' }], columns: FAILURE_COLUMNS, limit: HOME_FAILURES };
+  const failures = (loadPanel('RecordTable', failuresInput, { ...context, range }) as Promise<RecordTableProps>).then(async (table) => {
     if (table.result.state !== 'populated') return { table, labels: {} as Record<string, string> };
     const { columns, rows } = table.result.data.rows;
     const at = columns.findIndex((c) => c.name === 'verifier_card_uid');
     return { table, labels: await verifierLabels(rows.slice(0, HOME_FAILURES).map((r) => r[at]), context) };
-  });
+  }).catch((cause) => ({ table: { input: failuresInput, result: failed(safeProblem(cause)) } as RecordTableProps, labels: {} as Record<string, string> }));
   const services = readServices(context, range).then(async (summary) => ({
     summary,
     trends:
       summary.state === 'populated'
         ? await readTrends(context, range, { interval: bucketFor(range), width: bucketWidth(range) }, summary.data.map((each) => each.service_name))
         : null,
-  }));
+  })).catch((cause) => ({ summary: failed(safeProblem(cause)), trends: null }));
   const inventory = context.executor
     .run([{ op: 'cards.inventory' }], signal)
-    .then(([read]): Loaded<CardTypes.CardInventoryResponse> => (read.ok ? { state: 'populated', data: read.value } : failed(read.problem)));
+    .then(([read]): Loaded<CardTypes.CardInventoryResponse> => (read.ok ? { state: 'populated', data: read.value } : failed(read.problem)))
+    .catch((cause): Loaded<CardTypes.CardInventoryResponse> => failed(safeProblem(cause)));
 
   return { tenantKey, range, last, checked: new Date(now).toISOString(), charts, failures, services, inventory };
 }
@@ -454,9 +455,11 @@ function Services({
   const head = (
     <header className={HEAD}>
       <h2 className={H2}>Observed services</h2>
-      <Link to={queryHref(base, summary.query, base)} className={TOOL}>
-        Open in Query →
-      </Link>
+      {'query' in summary && (
+        <Link to={queryHref(base, summary.query, base)} className={TOOL}>
+          Open in Query →
+        </Link>
+      )}
     </header>
   );
   if (summary.state === 'denied' || summary.state === 'error')

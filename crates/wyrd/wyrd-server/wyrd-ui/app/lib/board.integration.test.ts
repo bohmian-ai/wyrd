@@ -154,15 +154,27 @@ beforeAll(async () => {
     env: { ...process.env, HOST: '127.0.0.1', PORT: String(port), ORIGIN: fixture.origin, WYRD_SERVER_URL: upstream },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
+  let listening = false;
+  let stopping = false;
+  child.once('exit', (code, signal) => {
+    // An exit after startup that this suite did not ask for takes every later journey with it; name it where it happened.
+    if (listening && !stopping) console.error(`the BFF (pid ${child.pid}) exited unexpectedly after startup: code ${code}, signal ${signal}`);
+  });
   bff = {
     url: await new Promise<string>((resolve, reject) => {
       child.stdout.on('data', (chunk: Buffer) => {
         process.stdout.write(chunk);
-        if (/listening on/i.test(chunk.toString())) resolve(`http://127.0.0.1:${port}`);
+        if (/listening on/i.test(chunk.toString())) {
+          listening = true;
+          resolve(`http://127.0.0.1:${port}`);
+        }
       });
       child.once('exit', (code) => reject(new Error(`the BFF exited with ${code} before listening`)));
     }),
-    stop: () => child.kill(),
+    stop: () => {
+      stopping = true;
+      child.kill();
+    },
   };
   chrome = await chromium.launch({ args: [`--host-rules=MAP ${new URL(fixture.origin).host} ${new URL(bff.url).host}`] });
 }, timeout);
@@ -1762,7 +1774,7 @@ async function s5ScopedViewer() {
     // The viewer, by a fresh password sign-in in the same tab.
     await s5SignIn(page, B, username, at);
     await board.idle();
-    expect(await page.locator('body').innerText()).toContain(username);
+    await page.getByRole('button', { name: `Signed in as ${username}`, exact: true }).waitFor({ state: 'visible' });
     // Before counting anything the page shows, the viewer's own direct query sees the three Prompt executions only.
     const visible = await s5Rows(context, B, 'SELECT execution_id, recorded_at, subject_kind FROM bifrost.verification.execution_inputs WHERE subject_kind IN ($1, $2)', ['Prompt', 'Repository']);
     expect(sorted(visible.map((row) => String(row.execution_id))), 'the scoped viewer query differs: identify the fixture or server boundary').toEqual(sorted(prompts.map((row) => String(row.execution_id))));
@@ -1997,6 +2009,7 @@ test('home streams independent results and links exact records', async () => {
     expect([ran.sql, ran.params]).toEqual([source.sql, source.params]);
     await page.goBack();
     await eventually(() => new URL(page.url()).pathname).toBe(home);
+    await board.idle();
   } finally {
     proxy.releaseAll();
     await clock?.browser?.close();

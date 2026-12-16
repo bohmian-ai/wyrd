@@ -12,6 +12,12 @@ const recorded: { executor: WireRequest[]; api: { method: string; path: string; 
 let services: unknown[][] = [];
 /** The `/v1` answers by `METHOD path`; any other call answers an empty success. */
 let answers: Record<string, () => Response> = {};
+/** When set, every read stays pending until its signal aborts, then rejects as `fetch` does. */
+let held = false;
+
+/** A read that never answers and rejects with the signal's AbortError once `signal` aborts. */
+const pending = (signal?: AbortSignal) =>
+  new Promise<never>((_, fail) => signal?.addEventListener('abort', () => fail(signal.reason), { once: true }));
 
 /** A completed query in the server's envelope: `columns` named, every row positional. */
 const result = (columns: string[], rows: unknown[][]) => ({
@@ -22,7 +28,8 @@ const result = (columns: string[], rows: unknown[][]) => ({
 
 vi.mock('wyrd-ai-ui/node', () => ({
   nodeExecutor: () => ({
-    async run(requests: readonly WireRequest[]) {
+    async run(requests: readonly WireRequest[], signal?: AbortSignal) {
+      if (held) return pending(signal);
       return requests.map((request) => {
         recorded.executor.push(request);
         if (request.op === 'cards.inventory') return { ok: true, value: { counts: [], recent: [] } };
@@ -38,7 +45,8 @@ vi.mock('wyrd-ai-ui/node', () => ({
 const session = {
   tenantKey: 'acme',
   client: () => ({}),
-  async api(method: string, path: string, body?: unknown) {
+  async api(method: string, path: string, body?: unknown, signal?: AbortSignal) {
+    if (held) return pending(signal);
     recorded.api.push({ method, path, body });
     const answer = answers[`${method} ${path}`];
     if (answer) return answer();
@@ -62,6 +70,7 @@ beforeEach(() => {
   recorded.executor = [];
   recorded.api = [];
   answers = {};
+  held = false;
 });
 
 afterEach(() => {
@@ -99,6 +108,29 @@ test('home skips trends only for empty services', async () => {
   expect(trends).toHaveLength(1);
   expect(trends[0].sql).toContain('service_name IN ($4, $5)');
   expect(trends[0].params?.slice(3)).toEqual(['checkout', 'search']);
+});
+
+test('a disconnect during Home reads settles every section on its own problem', async () => {
+  held = true;
+  const unhandled: unknown[] = [];
+  const track = (reason: unknown) => unhandled.push(reason);
+  process.on('unhandledRejection', track);
+  try {
+    const disconnect = new AbortController();
+    const request = new Request('http://ui.test/t/acme?last=15m', { signal: disconnect.signal });
+    const data = await loader({ params: { tenantKey: 'acme' }, request, context: {} } as unknown as LoaderFunctionArgs);
+    disconnect.abort();
+    const [charts, failures, services, inventory] = await Promise.all([data.charts, data.failures, data.services, data.inventory]);
+    await new Promise((settled) => setTimeout(settled, 0));
+
+    expect(charts.selected).toMatchObject({ problem: expect.objectContaining({ code: expect.any(String) }) });
+    expect(failures.table.result.state).toBe('error');
+    expect(services).toMatchObject({ summary: { state: 'error' }, trends: null });
+    expect(inventory.state).toBe('error');
+    expect(unhandled).toEqual([]);
+  } finally {
+    process.off('unhandledRejection', track);
+  }
 });
 
 /** Post Home's chart form with `fields`; answers what the action returned and its status. */

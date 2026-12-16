@@ -26,18 +26,18 @@ function recording() {
 
 const queries = (sent: readonly WireRequest[]) => sent.filter((each): each is Extract<WireRequest, { op: 'bifrost.query' }> => each.op === 'bifrost.query');
 
-/** The bound condition a plan must carry on its outer executions relation, before any grouping, order or limit. */
+/**
+ * A plan carries the bound condition in the WHERE of its outer executions
+ * relation, before any GROUP BY, ORDER BY or LIMIT, with both literals bound
+ * in order and never written into the SQL.
+ */
 function expectCondition(plan: { sql: string; params: readonly QueryParam[] }) {
-  const at = plan.params.indexOf('pending');
-  expect(at, plan.sql).toBeGreaterThanOrEqual(0);
-  expect(plan.params.slice(at, at + 2)).toEqual(['pending', "O'Brien%"]);
-  const condition = `((status = $${at + 1} OR verdict IS NULL) AND subject_name LIKE $${at + 2})`;
-  const where = plan.sql.lastIndexOf(') AS executions WHERE ');
-  const found = plan.sql.indexOf(condition, where);
-  expect(where, plan.sql).toBeGreaterThan(0);
-  expect(found, plan.sql).toBeGreaterThan(where);
-  const tail = plan.sql.slice(found);
-  for (const later of ['GROUP BY', 'ORDER BY', 'LIMIT']) if (plan.sql.slice(where).includes(later)) expect(tail).toContain(later);
+  const first = plan.params.indexOf('pending') + 1;
+  expect(plan.params[first]).toBe("O'Brien%");
+  const condition = `((status = $${first} OR verdict IS NULL) AND subject_name LIKE $${first + 1})`;
+  const outerWhere = plan.sql.split(') AS executions WHERE ').at(-1)!;
+  const beforeGrouping = outerWhere.split(/ GROUP BY | ORDER BY | LIMIT /)[0];
+  expect(beforeGrouping).toContain(condition);
   expect(plan.sql).not.toContain('Brien');
 }
 

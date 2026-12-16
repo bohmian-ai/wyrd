@@ -170,6 +170,8 @@ interface Strand {
   readonly product: string;
   readonly label?: string;
   readonly href?: string;
+  /** A span of this same trace: following it selects the span in place, as a row does. */
+  readonly span?: string;
 }
 
 const PRODUCTS = { Declared: 'Cards', Observed: 'Observe', Called: 'Gateway', Judged: 'Verify', Retained: 'Bifrost' } as const;
@@ -196,7 +198,15 @@ function threadOf(at: (name: string) => unknown, links: ThreadLinks): Strand[] |
     if (!hex(traceId, 32) || !hex(spanId, 16) || (traceId === at('trace_id') && spanId === at('span_id'))) return [];
     const service = parseObject(attributes)['service.name'];
     const named = filled(service) ? service : undefined;
-    return [{ role: 'Observed', product: PRODUCTS.Observed, label: `${named ? `${named} · ` : ''}span ${spanId}`, href: links.span(traceId, spanId, named) }];
+    return [
+      {
+        role: 'Observed',
+        product: PRODUCTS.Observed,
+        label: `${named ? `${named} · ` : ''}span ${spanId}`,
+        href: links.span(traceId, spanId, named),
+        ...(traceId === at('trace_id') ? { span: spanId } : {}),
+      },
+    ];
   });
   if (!declared && observed.length === 0) return undefined;
   return [declared ?? missing('Declared'), ...(observed.length ? observed : [missing('Observed')]), missing('Called'), missing('Judged'), missing('Retained')];
@@ -211,7 +221,7 @@ const GLYPH: Record<Strand['role'], string> = {
 };
 
 /** The cross-product relationship list: a recorded relationship links to its exact record; a missing one does not. */
-function Thread({ strands }: { strands: readonly Strand[] }) {
+function Thread({ strands, onSelectSpan }: { strands: readonly Strand[]; onSelectSpan?: (spanId: string) => void }) {
   const line = 'grid h-[30px] grid-cols-[16px_62px_minmax(0,1fr)_auto] items-center gap-2 rounded-[2px] px-1.5 text-[12.5px]';
   return (
     <section aria-label="Wyrd lineage" className="flex flex-col gap-1">
@@ -234,7 +244,16 @@ function Thread({ strands }: { strands: readonly Strand[] }) {
           return (
             <li key={`${strand.role}:${index}`} data-role={strand.role} data-missing={strand.href ? undefined : ''}>
               {strand.href ? (
-                <Link to={strand.href} className={cn(line, 'no-underline hover:bg-[var(--surface-hover)]')}>
+                <Link
+                  to={strand.href}
+                  onClick={(event) => {
+                    // A plain click on a span of this trace selects it through the host; a modified click still opens the link.
+                    if (!strand.span || !onSelectSpan || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                    event.preventDefault();
+                    onSelectSpan(strand.span);
+                  }}
+                  className={cn(line, 'no-underline hover:bg-[var(--surface-hover)]')}
+                >
                   {body}
                 </Link>
               ) : (
@@ -592,9 +611,10 @@ export function LiveRecordDetail({ record, ancestors = [], onSelectSpan, onFilte
                 {output.length > 0 ? <Messages blocks={output} /> : <pre className={LINES}>{outputValue}</pre>}
               </Section>
             )}
-            {thread && <Thread strands={thread} />}
             <h4 className={H4}>Attributes</h4>
             <AttributeList entries={rest} tree />
+            {/* The Thread ends the record: it leads out of this span to the records it relates to. */}
+            {thread && <Thread strands={thread} onSelectSpan={onSelectSpan} />}
           </>
         )}
 

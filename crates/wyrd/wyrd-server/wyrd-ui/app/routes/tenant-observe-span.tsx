@@ -11,7 +11,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const spanId = url.searchParams.get('span');
   if (!traceId || !spanId) throw new Response('trace and span are required', { status: 400 });
   const applied = RangeSchema.safeParse(appliedRange(readState(url.searchParams)));
-  if (!applied.success) return { spanId, record: inputProblem('Observe', applied.error.issues[0]) as RecordDetailProps | Problem };
+  if (!applied.success) return { traceId, spanId, record: inputProblem('Observe', applied.error.issues[0]) as RecordDetailProps | Problem };
   const record = (await loadPanel(
     'RecordDetail',
     { traceId, spanId },
@@ -21,5 +21,5 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
       signal: request.signal,
     }
   )) as RecordDetailProps | Problem;
-  return { spanId, record };
+  return { traceId, spanId, record };
 }

@@ -3,9 +3,10 @@
  * a right pane. The loader makes the two reads the Observe page's trace dialog
  * made (`TraceWaterfall`, then `RecordDetail` for `?span=`) over the range the
  * Observe list was read with, which the link carries. Selecting a span reads
- * only its record, through the same `observe/span` resource route.
+ * only its record, through the same `observe/span` resource route, over the
+ * window the trace was read in.
  */
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useFetcher, useLoaderData, useNavigate, useSearchParams } from 'react-router';
 import type { LoaderFunctionArgs } from 'react-router';
 import { RangeSchema, cellText, inputProblem, loadPanel, spanTree, type LoadContext, type Problem, type RecordDetailProps, type TraceWaterfallProps } from 'wyrd-ai-ui/loaders';
@@ -31,10 +32,13 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const { session, url } = await requireTenantSession(tenantKey, request);
   const asked = closed(readState(url.searchParams));
   const applied = RangeSchema.safeParse(appliedRange(asked));
-  if (!applied.success) return { tenantKey, traceId, spanId: null, problem: inputProblem('Observe', applied.error.issues[0]) as Problem, waterfall: undefined, record: undefined };
+  const viewer = session.principalId;
+  if (!applied.success) return { tenantKey, viewer, traceId, spanId: null, problem: inputProblem('Observe', applied.error.issues[0]) as Problem, waterfall: undefined, record: undefined, bounds: undefined };
+  /** The fixed bounds this trace was read over; a relative range resolves once, here. */
+  const bounds = stateRange(asked, applied.data);
   const context: LoadContext = {
     executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)),
-    range: stateRange(asked, applied.data),
+    range: bounds,
     signal: request.signal,
   };
   const spanId = url.searchParams.get('span');
@@ -42,7 +46,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     loadPanel('TraceWaterfall', { traceId, ...(spanId ? { spanId } : {}) }, context) as Promise<TraceWaterfallProps | Problem>,
     spanId ? (loadPanel('RecordDetail', { traceId, spanId }, context) as Promise<RecordDetailProps | Problem>) : undefined,
   ]);
-  return { tenantKey, traceId, spanId, problem: undefined, waterfall, record };
+  return { tenantKey, viewer, traceId, spanId, problem: undefined, waterfall, record, bounds };
 }
 
 const rootOf = (waterfall: TraceWaterfallProps | Problem | undefined) =>
@@ -81,21 +85,35 @@ export default function TenantObserveTrace() {
     };
   }, [waterfall, spans]);
 
-  // The selected span lives in the URL; its record is read alone, so the trace is not read again.
+  /** This trace's state over the fixed window it was read in, so a destination reads the same bounds whenever it is followed. */
+  const fixed: ObserveState = data.bounds ? { ...state, from: data.bounds.from, to: data.bounds.to, at: undefined } : state;
+
+  // The selected span lives in the URL; selecting one only changes the URL, and its record is read alone, so the trace is not read again.
   const selectedSpanId = searchParams.get('span') ?? undefined;
   const selectSpan = (spanId: string) => {
     const next = new URLSearchParams(searchParams);
     next.set('span', spanId);
     setSearchParams(next, { replace: true, preventScrollReset: true });
-    const read = new URLSearchParams(next);
-    read.set('trace', data.traceId);
-    spanFetcher.load(`${base}/observe/span?${read}`);
   };
-  const fetchedSpan = spanFetcher.data?.spanId === selectedSpanId ? spanFetcher.data?.record : undefined;
-  const spanRecord = fetchedSpan ?? (data.spanId === selectedSpanId ? data.record : undefined);
+  /** A record answered for this trace, so one read for another trace never shows here. */
+  const fetched = spanFetcher.data?.traceId === data.traceId ? spanFetcher.data : undefined;
+  const spanRecord = (fetched?.spanId === selectedSpanId ? fetched?.record : undefined) ?? (data.spanId === selectedSpanId ? data.record : undefined);
   const spanPending = Boolean(selectedSpanId) && !spanRecord;
   // While the selected span's record is read, the last one shown stays, dimmed.
-  const shownRecord = selectedSpanId ? (spanRecord ?? spanFetcher.data?.record ?? data.record) : undefined;
+  const shownRecord = selectedSpanId ? (spanRecord ?? fetched?.record ?? data.record) : undefined;
+  /**
+   * Whatever changed the span (a row, a same-trace Thread link, Back), a span
+   * whose record this page has not read is read once, by trace and span.
+   */
+  const asked = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const key = `${data.traceId}/${selectedSpanId}`;
+    if (!selectedSpanId || spanRecord || asked.current === key) return;
+    asked.current = key;
+    const read = writeState({ ...fixed, span: selectedSpanId });
+    read.set('trace', data.traceId);
+    spanFetcher.load(`${base}/observe/span?${read}`);
+  }, [data.traceId, selectedSpanId, spanRecord]);
 
   const onFilterAction = (act: 'include' | 'exclude' | 'logs' | 'trace', val: string) => {
     if (act === 'include' || act === 'exclude') observe({ ...state, signal: 'traces', where: [...state.where, { column: 'name', value: val, ...(act === 'exclude' ? { not: true } : {}) }] });
@@ -103,11 +121,11 @@ export default function TenantObserveTrace() {
     else navigate(`${base}/observe/traces/${encodeURIComponent(val)}?${writeState({ ...state, at: undefined, signal: 'traces', where: [], where_sql: '' })}`);
   };
 
-  /** A Thread relationship opens its exact Card, or its span over this page's range scoped to the Service it names. */
+  /** A Thread relationship opens its exact Card, or its span over the fixed window this trace was read in, scoped to the Service it names. */
   const links: ThreadLinks = {
     card: (ref) => `${base}/cards/detail${writeDetail(ref)}`,
     span: (traceId, spanId, service) =>
-      `${base}/observe/traces/${encodeURIComponent(traceId)}?${writeState({ ...state, signal: 'traces', where: service ? [{ column: 'service_name', value: service }] : [], where_sql: '', span: spanId })}`,
+      `${base}/observe/traces/${encodeURIComponent(traceId)}?${writeState({ ...fixed, signal: 'traces', where: service ? [{ column: 'service_name', value: service }] : [], where_sql: '', span: spanId })}`,
   };
 
   const rootName = summary?.root?.name ?? fmtShortId(data.traceId);
@@ -140,7 +158,7 @@ export default function TenantObserveTrace() {
   return (
     <ShellFrame
       crumbs={[{ label: 'Observe', to: back }, { label: 'Traces', to: back }, { label: rootName, title: data.traceId }]}
-      status={spans.length ? `${fmtCount(spans.length)} spans${selectedName ? ` · ${selectedName}` : ''}` : undefined}
+      status={spans.length ? `${fmtCount(spans.length)} spans${selectedName ? ` · ${selectedName}` : ''} · ↑↓ move · ←→ fold · Enter select` : undefined}
       scroll={false}
     >
       <div className="flex flex-none flex-wrap items-baseline gap-x-3.5 gap-y-1 px-4 pt-3.5 pb-3">

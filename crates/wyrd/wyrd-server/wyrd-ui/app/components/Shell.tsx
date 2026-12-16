@@ -9,16 +9,48 @@
  * breadcrumb. A page that supplies its own breadcrumb, actions or status
  * exports `handle = { frame: true }` and renders its own `ShellFrame`, so all
  * of it renders on the server with the page.
+ *
+ * On a narrow screen the location row wraps: the page's controls move below
+ * the breadcrumb and wrap among themselves, so none is clipped or covered.
  */
 import type { ReactNode } from 'react';
 import { Link } from 'react-router';
-import { ChevronRight } from 'lucide-react';
+import { ChevronRight, Waypoints, X } from 'lucide-react';
 import { cn } from '~/components/ui/primitives';
 
 /** The route handle a page exports when it draws its own frame. */
 export const OWN_FRAME = { frame: true } as const;
 
 export type Crumb = { readonly label: string; readonly to?: string; readonly title?: string };
+
+/** What the tenant shell offers the page it frames, through the outlet context. */
+export type ShellContext = {
+  /** An Experiment page reports the Run it loaded, by id and name, so Recent admits only a Run that opened; null when none has. */
+  runOpened(run: { readonly run: string; readonly label: string } | null): void;
+};
+
+/**
+ * The location row's scope chip: the one Service a list is scoped to, as a
+ * Service's links apply it, with the link that removes it. A long name
+ * truncates inside a bounded chip; the chip's title and the remove link's
+ * label carry it whole.
+ */
+export function ScopeChip({ service, remove }: { service: string; remove: string }) {
+  return (
+    <span
+      data-scope="service"
+      title={`Service ${service}`}
+      className="inline-flex h-6 min-w-0 max-w-[min(240px,100%)] items-center gap-1.5 rounded-[2px] bg-[var(--declare-soft)] px-1.5 text-[12px] text-[var(--declare)]"
+    >
+      <Waypoints className="h-3 w-3 flex-none" aria-hidden="true" />
+      <span className="flex-none">service</span>
+      <b className="min-w-0 truncate font-medium text-[var(--text)]">{service}</b>
+      <Link to={remove} aria-label={`Remove Service scope ${service}`} className="inline-flex flex-none text-[var(--muted)] no-underline hover:text-[var(--text)]">
+        <X className="h-3 w-3" aria-hidden="true" />
+      </Link>
+    </span>
+  );
+}
 
 export function ShellFrame({
   crumbs,
@@ -38,8 +70,8 @@ export function ShellFrame({
 }) {
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col">
-      <div className="flex h-10 min-w-0 flex-none items-center gap-2 border-b border-[var(--border-soft)] bg-[var(--surface)] pr-3 pl-4 text-[13px]">
-        <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1.5 text-[var(--muted)]">
+      <div className="flex min-h-10 min-w-0 flex-none flex-wrap items-center gap-x-2 gap-y-1 border-b border-[var(--border-soft)] bg-[var(--surface)] py-[3px] pr-3 pl-4 text-[13px]">
+        <nav aria-label="Breadcrumb" className="flex min-w-0 max-w-full items-center gap-1.5 text-[var(--muted)]">
           {crumbs.map((crumb, at) => {
             const last = at === crumbs.length - 1;
             return (
@@ -61,7 +93,11 @@ export function ShellFrame({
           })}
         </nav>
         <span className="min-w-0 flex-1" />
-        {tools && <div className="flex flex-none items-center gap-2">{tools}</div>}
+        {tools && (
+          <div data-tools className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+            {tools}
+          </div>
+        )}
       </div>
       <div className={cn('min-h-0 min-w-0 flex-1 bg-[var(--surface)]', scroll ? 'overflow-auto' : 'flex flex-col overflow-hidden')}>{children}</div>
       <div

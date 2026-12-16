@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 /**
  * The trace workstation: the inspector follows the host's selection and keeps
- * its dock, the waterfall reads one fixed 0–100ms trace, and the graph draws
- * every loaded span with its recorded parent links.
+ * its dock and fits the live workspace, the waterfall reads one fixed 0–100ms
+ * trace, and the graph draws every loaded span with its recorded parent
+ * links, a self-parent included.
  */
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -29,6 +30,7 @@ afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount());
   document.body.innerHTML = '';
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 const TRACE = '7f3a9c21e4b0d18e7f3a9c21e4b0d18e';
@@ -289,15 +291,156 @@ test('waterfall f', () => {
   expect(button(view.container, 'Reset zoom')).toBeNull();
 });
 
+const tooltip = (container: ParentNode) => $(container, '[role="tooltip"]');
+const leave = (target: Element) => act(() => void target.dispatchEvent(new MouseEvent('pointerout', { bubbles: true, relatedTarget: document.body })));
+
 // Hovering a clipped bar shows its exact recorded start, end and duration; leaving clears it.
 test('waterfall g', () => {
   const view = mount({ waterfall: WATERFALL, onSelectSpan: vi.fn() });
   zoomTo(view.container, 25, 75);
-  const extent = $(row(view.container, 'agent')!, '[data-extent]')!;
+  const drawn = bar(view.container, 'agent')!;
+  pointer(drawn, 'pointerover');
+  expect(tooltip(view.container)!.textContent).toBe('support-agent · start 10ms · end 90ms · 80ms');
+  leave(drawn);
+  expect(tooltip(view.container)).toBeNull();
+});
+
+// The tooltip belongs to the drawn bar: the empty timeline beside it shows none, and times keep their nanoseconds.
+test('waterfall tooltip binds to bars at nanosecond precision', () => {
+  const precise = trace([
+    ['p', null, 'root', 'a', 0, 100],
+    ['n', 'p', 'precise', 'a', 10.000123, 0.000456],
+  ]);
+  const view = mount({ waterfall: precise, onSelectSpan: vi.fn() });
+  const extent = $(row(view.container, 'n')!, '[data-extent]')!;
   pointer(extent, 'pointerover');
-  expect($(view.container, '[role="tooltip"]')!.textContent).toBe('support-agent · start 10ms · end 90ms · 80ms');
-  act(() => void extent.dispatchEvent(new MouseEvent('pointerout', { bubbles: true, relatedTarget: document.body })));
-  expect($(view.container, '[role="tooltip"]')).toBeNull();
+  expect(tooltip(view.container)).toBeNull();
+  leave(extent);
+  pointer(bar(view.container, 'n')!, 'pointerover');
+  expect(tooltip(view.container)!.textContent).toBe('precise · start 10.000123ms · end 10.000579ms · 0.000456ms');
+});
+
+// A span with duration that only touches the brushed interval's edge is outside it; a minimum-width bar near the right edge grows leftward, inside the plot.
+test('waterfall brush excludes edge-touching spans and keeps minimum bars in the plot', () => {
+  const view = mount({ waterfall: WATERFALL, onSelectSpan: vi.fn(), selectFirst: false });
+  click(button(view.container, 'Expand all'));
+  zoomTo(view.container, 25, 60);
+  const group = $(view.container, '[role="treeitem"][data-group]')!;
+  const segments = all(group, '[data-segment]');
+  // c1 ends at 25ms and c5 starts at 60ms: each only touches an edge.
+  expect(segments.map((each) => each.dataset.segment)).toEqual(['c2', 'c3', 'c4']);
+  const nearRight = segments[2];
+  expect(nearRight.style.left).toBe('');
+  expect(parseFloat(nearRight.style.right)).toBeCloseTo((100 * 5) / 35, 3);
+  expect(nearRight.style.minWidth).toBe('2px');
+  const nearLeft = segments[0];
+  expect(parseFloat(nearLeft.style.left)).toBeCloseTo((100 * 5) / 35, 3);
+  expect(nearLeft.style.right).toBe('');
+});
+
+// Enter on a folded run expands it and moves focus to its first member, as ArrowRight does; nothing is selected.
+test('waterfall Enter on a folded run focuses its first member', () => {
+  const onSelectSpan = vi.fn();
+  const view = mount({ waterfall: WATERFALL, onSelectSpan, selectFirst: false });
+  click(button(view.container, 'Expand all'));
+  const group = $(view.container, '[role="treeitem"][data-group]')!;
+  act(() => group.focus());
+  press(group, 'Enter');
+  expect((document.activeElement as HTMLElement | null)?.dataset.span).toBe('c1');
+  expect($(view.container, '[role="treeitem"][data-group]')).toBeNull();
+  expect(onSelectSpan).not.toHaveBeenCalled();
+});
+
+// Orphans group only under one recorded parent; a run whose Service changes from its parent names it; nothing selected paints no run selected.
+test('waterfall runs respect recorded parents, name changed Services and are never selected by default', () => {
+  const view = mount({
+    waterfall: trace([
+      ['a', null, 'desk.request', 'desk', 0, 100],
+      ...[1, 2, 3, 4, 5].map((i): Spec => [`t${i}`, 'a', 'tool.call', 'tools', i * 10, 5]),
+      ...[1, 2, 3, 4, 5, 6].map((i): Spec => [`o${i}`, i <= 3 ? 'gone-1' : 'gone-2', 'retry', 'desk', 60 + i, 1]),
+    ]),
+    onSelectSpan: vi.fn(),
+    selectFirst: false,
+  });
+  const groups = all(view.container, '[role="treeitem"][data-group]');
+  expect(groups.map((each) => each.dataset.members)).toEqual(['t1 t2 t3 t4 t5']);
+  expect(shownSpans(view.container).filter((id) => id!.startsWith('o'))).toEqual(['o1', 'o2', 'o3', 'o4', 'o5', 'o6']);
+  expect($(groups[0], '[data-service]')?.textContent).toBe('tools');
+  expect(groups[0].className).not.toContain('bg-[var(--declare-soft)]');
+  expect(all(view.container, '.font-semibold')).toEqual([]);
+});
+
+// A search that matches only a Service, the parent's inherited one included, marks that Service on the row in Waterfall and Tree.
+test('waterfall and tree highlight Service-only matches', () => {
+  const view = mount({ waterfall: WATERFALL, onSelectSpan: vi.fn() });
+  type(filter(view.container), 'gateway');
+  for (const mode of ['waterfall', 'tree']) {
+    click(button(view.container, mode));
+    const route = row(view.container, 'r1')!;
+    expect(route.dataset.match).toBe('');
+    expect($(route, '[data-service] mark')?.textContent).toBe('gateway');
+    expect($(row(view.container, 'gw')!, 'mark')?.textContent).toBe('gateway');
+    expect($(row(view.container, 'load')!, 'mark')).toBeNull();
+  }
+});
+
+// Selecting a nested span in the graph after Collapse all reveals its path in Waterfall and Tree and keeps every other fold.
+test('graph selection reveals its path in collapsed views', () => {
+  const onSelectSpan = vi.fn();
+  const props: Props = { waterfall: trace(GRAPH), onSelectSpan, selectFirst: false };
+  const view = mount(props);
+  click(button(view.container, 'Collapse all'));
+  expect(shownSpans(view.container)).toEqual(['1']);
+  click(button(view.container, 'graph'));
+  click(all(view.container, '.react-flow__node button[data-span]').find((each) => each.dataset.span === '10')!);
+  expect(onSelectSpan).toHaveBeenLastCalledWith('10');
+  view.render({ ...props, selectedSpanId: '10' });
+  for (const mode of ['waterfall', 'tree']) {
+    click(button(view.container, mode));
+    expect(row(view.container, '10')!.getAttribute('aria-selected')).toBe('true');
+    expect(row(view.container, '1')!.getAttribute('aria-expanded')).toBe('true');
+    expect(row(view.container, '2')!.getAttribute('aria-expanded')).toBe('false');
+    expect(shownSpans(view.container)).not.toContain('8');
+  }
+});
+
+/** A ResizeObserver whose callbacks a test calls when it changes the measured size. */
+function resizable() {
+  const callbacks: (() => void)[] = [];
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      constructor(callback: () => void) {
+        callbacks.push(callback);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  return () => act(() => callbacks.forEach((callback) => callback()));
+}
+
+// At 390px the inspector docks below; docked right it never takes more than half the band, and a narrowed band clamps it.
+test('trace inspector fits the live workspace', () => {
+  const resized = resizable();
+  const measured = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(rect(390, 700));
+  const view = mount({ waterfall: WATERFALL, onSelectSpan: vi.fn(), selectFirst: false, detail: <p>Trace facts</p> });
+  const inspector = () => $(view.container, '[aria-label="Inspector"]')!;
+  const separator = () => $(view.container, '[role="separator"]')!;
+  expect(separator().getAttribute('aria-orientation')).toBe('horizontal');
+  expect(parseInt(inspector().style.height)).toBeLessThanOrEqual(700 - 240);
+  click(button(view.container, 'Dock inspector right'));
+  expect(parseInt(inspector().style.width)).toBe(195);
+
+  measured.mockReturnValue(rect(1200, 700));
+  resized();
+  expect(parseInt(inspector().style.width)).toBe(384);
+  measured.mockReturnValue(rect(500, 700));
+  resized();
+  expect(parseInt(inspector().style.width)).toBe(260);
+  press(separator(), 'ArrowLeft');
+  expect(parseInt(inspector().style.width)).toBe(260);
 });
 
 // Five repeated sibling calls fold into one row with five segments; four stay apart; never across parents.
@@ -348,12 +491,15 @@ const GRAPH: readonly Spec[] = [
   ['10', '3', 'cache.read', 'tools', 16, 1],
 ];
 const ORPHANS: readonly Spec[] = GRAPH.map(([id, parent, ...rest]): Spec => [id, id === '8' ? '99' : id === '9' ? '10' : id === '10' ? '9' : parent, ...rest]);
+/** Span 10 recorded as its own parent. */
+const SELF: readonly Spec[] = GRAPH.map(([id, parent, ...rest]): Spec => [id, id === '10' ? '10' : parent, ...rest]);
 
 test('graph preserves every real span and selection', () => {
   const onSelectSpan = vi.fn();
   for (const [spans, edges] of [
     [GRAPH, ['1->2', '1->3', '1->4', '1->5', '1->6', '1->7', '2->8', '2->9', '3->10']],
     [ORPHANS, ['1->2', '1->3', '1->4', '1->5', '1->6', '1->7', '10->9', '9->10']],
+    [SELF, ['1->2', '1->3', '1->4', '1->5', '1->6', '1->7', '2->8', '2->9', '10->10']],
   ] as const) {
     onSelectSpan.mockClear();
     document.body.innerHTML = '';
@@ -364,6 +510,8 @@ test('graph preserves every real span and selection', () => {
     expect(nodes().map((each) => each.dataset.span).sort()).toEqual(spans.map((s) => s[0]).sort());
     expect(all(view.container, '[data-testid^="rf__edge-"]').map((each) => each.dataset.testid!.slice('rf__edge-'.length)).sort()).toEqual([...edges].sort());
     expect($(view.container, '[data-testid="rf__node-99"]')).toBeNull();
+    // A self-parent is drawn as a loop over its node, not dropped.
+    if (spans === SELF) expect($(view.container, '[data-testid="rf__edge-10->10"] path')?.getAttribute('d')).toMatch(/^M .* C /);
     const nine = nodes().find((each) => each.dataset.span === '9')!;
     expect(nine.textContent).toContain('chat.completions');
     expect(nine.textContent).toContain('agent');

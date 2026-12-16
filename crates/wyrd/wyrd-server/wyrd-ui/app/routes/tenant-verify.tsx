@@ -23,13 +23,13 @@ import { boardRevalidation } from '~/lib/revalidate';
 import { mergedRail, useBoard } from '~/lib/board';
 import { requireTenantSession } from '~/server/session';
 import { WyrdChart } from '~/components/CompactChart';
-import { LiveRecordTable } from '~/components/RecordTable';
+import { LiveRecordTable, loadedRows } from '~/components/RecordTable';
 import { LiveFacetRail } from '~/components/FacetRail';
 import { TimePicker } from '~/components/TimePicker';
-import { Filter, RotateCcw, Waypoints, X } from 'lucide-react';
+import { Filter, RotateCcw } from 'lucide-react';
 import { cn } from '~/components/ui/primitives';
 import { useThemeMode } from '~/lib/chartTheme';
-import { OWN_FRAME, ShellFrame } from '~/components/Shell';
+import { OWN_FRAME, ScopeChip, ShellFrame } from '~/components/Shell';
 
 /** This page supplies its own breadcrumb, time control and status line. */
 export const handle = OWN_FRAME;
@@ -184,7 +184,9 @@ export default function TenantVerify() {
     return { ...list, input: { ...list.input, columns: shownColumns(list.input).filter((c) => c !== 'service_name') } };
   }, [data.list, scoped]);
 
-  const loaded = data.list?.result.state === 'populated' ? data.list.result.data.rows.rows.length : undefined;
+  const loaded = loadedRows(data.list);
+  /** The reader's own filters: the Service scope is removed by its chip alone, so the toolbar and Clear leave it. */
+  const filters = current.where.filter((w) => w !== scope);
   const tool = 'inline-flex h-[26px] items-center rounded-[2px] border-0 bg-[var(--surface-2)] px-2 text-[12.5px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-50';
 
   return (
@@ -197,15 +199,7 @@ export default function TenantVerify() {
       }
       tools={
         <>
-          {scope && unscoped && (
-            <span className="inline-flex h-6 items-center gap-1.5 rounded-[2px] bg-[var(--declare-soft)] px-1.5 text-[12px] text-[var(--declare)]" data-scope="service">
-              <Waypoints className="h-3 w-3" aria-hidden="true" />
-              service <b className="font-medium text-[var(--text)]">{String(scope.value)}</b>
-              <Link to={unscoped} aria-label={`Remove Service scope ${String(scope.value)}`} className="inline-flex text-[var(--muted)] no-underline hover:text-[var(--text)]">
-                <X className="h-3 w-3" aria-hidden="true" />
-              </Link>
-            </span>
-          )}
+          {scope && unscoped && <ScopeChip service={String(scope.value)} remove={unscoped} />}
           <span className="inline-flex gap-px">
             <button type="button" aria-label="Zoom out" disabled={!data.range} onClick={() => zoom(2)} className={cn(tool, 'w-[26px] justify-center')}>
               −
@@ -242,15 +236,15 @@ export default function TenantVerify() {
       <div className="flex min-h-[36px] items-center gap-2 border-b border-[var(--border-soft)] bg-[var(--surface-2)] px-4 py-1 text-[12px] text-[var(--muted)]">
         <Filter className="h-3 w-3 flex-none" aria-hidden="true" />
         <span className="text-[12px]">Filters</span>
-        {current.where.length === 0 ? (
+        {filters.length === 0 ? (
           <span className="font-mono text-[12px] text-[var(--muted)]">select facet values to filter</span>
         ) : (
           <>
             <span className="flex flex-1 flex-wrap gap-1.5">
-              {current.where.map((f, idx) => (
+              {filters.map((f, idx) => (
                 <Link
                   key={`${f.column}-${idx}`}
-                  to={href({ ...current, where: current.where.filter((_, i) => i !== idx) })}
+                  to={href({ ...current, where: current.where.filter((w) => w !== f) })}
                   aria-label={`Remove ${columnLabel(f.column)} filter ${String(f.value)}`}
                   className="inline-flex h-5 items-center gap-1 rounded-[2px] bg-[var(--surface-hover)] px-1.5 font-mono text-[11.5px] text-[var(--text)] no-underline hover:text-[var(--declare)]"
                 >
@@ -258,7 +252,7 @@ export default function TenantVerify() {
                 </Link>
               ))}
             </span>
-            <Link to={href({ ...current, where: [] })} className="ml-auto text-[12px] text-[var(--declare)] no-underline hover:underline">
+            <Link to={href({ ...current, where: scope ? [scope] : [] })} className="ml-auto text-[12px] text-[var(--declare)] no-underline hover:underline">
               Clear
             </Link>
           </>

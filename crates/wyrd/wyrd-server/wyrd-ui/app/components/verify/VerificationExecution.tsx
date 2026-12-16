@@ -276,7 +276,15 @@ export function VerificationExecution({ executionId, base, result, selection, de
     }
     const attempts = new Map([...byStep].map(([step, group]) => [step, attemptsOf(group, step)]));
     const durations = new Map<string, number>(steps.flatMap((step) => (Number.isFinite(step.duration_ms) ? [[`step:${step.id}`, step.duration_ms]] : [])));
-    const last = new Map((loaded?.status.result?.outcome.requirements ?? []).map((each) => [each.id, each]));
+    const judged = loaded?.status.result?.outcome.requirements ?? [];
+    const last = new Map(judged.map((each) => [each.id, each]));
+    /** Each requirement's own judgments, so a requirement's state reads only its own records. */
+    const judgedBy = new Map<string, (typeof judged)[number][]>();
+    for (const each of judged) {
+      const own = judgedBy.get(each.id);
+      if (own) own.push(each);
+      else judgedBy.set(each.id, [each]);
+    }
     /** Recorded state by node key. A step that recorded no invocation (a direct run records none) reads its completed record instead. */
     const states: Record<string, NodeState> | undefined = graph &&
       loaded && {
@@ -285,6 +293,8 @@ export function VerificationExecution({ executionId, base, result, selection, de
       };
     return {
       attempts,
+      byStep,
+      judgedBy,
       kinds: new Map(graph ? [...graph.steps, ...graph.steps.flatMap((step) => step.requirements), ...graph.requirements].map((each) => [each.key, each.kind]) : []),
       records: new Map(steps.map((step) => [step.id, step])),
       durations,
@@ -294,6 +304,17 @@ export function VerificationExecution({ executionId, base, result, selection, de
     };
   }, [result]);
   const attemptsAt = (step: string) => index.attempts.get(step) ?? [];
+  /**
+   * One requirement's recorded state without the definition's states: given
+   * only that requirement's judgments and invocations, so a row never scans
+   * every judgment and invocation of the execution.
+   */
+  const requirementMark = (id: string): NodeState => {
+    if (result.state !== 'populated') return { value: 'not judged' };
+    const status = result.data.status;
+    const own = status.result && { ...status.result, outcome: { ...status.result.outcome, requirements: index.judgedBy.get(id) ?? [] } };
+    return requirementState({ ...status, result: own }, index.byStep.get(id) ?? [], id);
+  };
 
   if (result.state === 'loading') return renderFrame('', <EmptyState state="loading" title={`Loading execution ${executionId}`} />);
   if (result.state === 'empty') return renderFrame('', null);
@@ -319,7 +340,8 @@ export function VerificationExecution({ executionId, base, result, selection, de
   /** Steps known without the definition: those that recorded an invocation, then those that reached an approval. */
   const reached = [...new Set([...ran, ...approvals.map((each) => each.step_id)])];
   /** Whether `step` of this unfinished execution waits for a decision. */
-  const awaiting = (step: string) => !final && approvals.some((each) => each.step_id === step && each.status === 'pending');
+  const pending = new Set(approvals.flatMap((each) => (each.status === 'pending' ? [each.step_id] : [])));
+  const awaiting = (step: string) => !final && pending.has(step);
   /** Inputs this unfinished execution started without and still waits for. */
   const missing = missingInputs(status);
   /** The inputs each task reports waiting for, by step or requirement ID. */
@@ -327,7 +349,8 @@ export function VerificationExecution({ executionId, base, result, selection, de
   /** Requirements judged in the result or by a settled invocation, each once, in recorded order; the only requirements known when the definition is unavailable. */
   const judgedIds = [...new Set([...judgedAll.map((each) => each.id), ...items.flatMap((each) => (each.state === 'requirement' ? [each.producer.step_id] : []))])];
   /** Waiting tasks known by no recorded invocation, approval or judgment; without the definition their kind is unknown. */
-  const waitingOnly = [...waits.keys()].filter((task) => !reached.includes(task) && !judgedIds.includes(task));
+  const known = new Set([...reached, ...judgedIds]);
+  const waitingOnly = [...waits.keys()].filter((task) => !known.has(task));
 
   const states = index.states;
   /** Every node in pipeline order: inputs, steps, then requirements. Prev and Next walk it. */
@@ -335,7 +358,8 @@ export function VerificationExecution({ executionId, base, result, selection, de
     ? [...graph.inputs, ...graph.steps, ...graph.steps.flatMap((step) => step.requirements), ...graph.requirements].map((each) => each.key)
     : [...reached.map((step) => `step:${step}`), ...judgedIds.map((each) => `req:${each}`), ...waitingOnly.map((task) => `task:${task}`)];
   /** Where the pipeline opens: the first failed node, else the first step, else the first requirement. The inspector is never empty. */
-  const failing = states ? order.find((key) => FAILED.includes(states[key]?.value ?? '')) : judgedAll.find((each) => each.outcome === 'failed') && `req:${judgedAll.find((each) => each.outcome === 'failed')?.id}`;
+  const firstFailed = states ? undefined : judgedAll.find((each) => each.outcome === 'failed');
+  const failing = states ? order.find((key) => FAILED.includes(states[key]?.value ?? '')) : firstFailed && `req:${firstFailed.id}`;
   const opening = failing ?? order.find((key) => key.startsWith('step:')) ?? order.find((key) => key.startsWith('req:')) ?? order[0];
   const node = selection.node?.includes(':') ? selection.node : (opening ?? '');
   const [type, id] = node.split(/:(.*)/s) as [keyof typeof WORDS | '', string];
@@ -871,7 +895,7 @@ export function VerificationExecution({ executionId, base, result, selection, de
     const [kindOf, name] = key.split(/:(.*)/s) as [keyof typeof WORDS, string];
     if (kindOf === 'step' && awaiting(name)) return { value: 'awaiting_approval' };
     if (states?.[key]) return states[key];
-    if (kindOf === 'req') return requirementState(status, items, name);
+    if (kindOf === 'req') return requirementMark(name);
     if (kindOf === 'task') return { value: 'awaiting_input' };
     const last = kindOf === 'step' ? attemptsAt(name).at(-1) : undefined;
     return last ? { value: recorded(last) } : undefined;
@@ -1102,7 +1126,7 @@ export function VerificationExecution({ executionId, base, result, selection, de
                     <div className="recorded" role="group" aria-label="Recorded without the definition">
                       <p className="hint">Recorded requirements and invocations stay selectable. Declared order and edges need the definition.</p>
                       {judgedIds.map((requirement) => {
-                        const mark = requirementState(status, items, requirement);
+                        const mark = requirementMark(requirement);
                         return (
                           <button key={requirement} type="button" className="tool" aria-pressed={node === `req:${requirement}`} onClick={() => select({ node: `req:${requirement}` })}>
                             <span className="label">Requirement</span> {requirement} <span className="muted">{mark.word ?? mark.value.replace('_', ' ')}</span>
@@ -1165,7 +1189,7 @@ export function VerificationExecution({ executionId, base, result, selection, de
                 </thead>
                 <tbody>
                   {requirementRows.map((each) => {
-                    const mark = states?.[each.key] ?? requirementState(status, items, each.id);
+                    const mark = states?.[each.key] ?? requirementMark(each.id);
                     const last = index.last.get(each.id);
                     return (
                       <tr key={each.key} data-requirement={each.id}>

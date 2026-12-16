@@ -17,11 +17,18 @@
     color: var(--text);
   }
 
-  body {
-    font: 13px/1.35 var(--font-sans);
+  /* The interface face from the document root, so every surface (portals and controls included) inherits it.
+     The root keeps the browser's 16px size: rem-based utilities keep their pixel geometry, and the body sets 13px text. */
+  html {
+    font-family: var(--font-sans);
+    line-height: 1.35;
     letter-spacing: -0.005em;
     font-variant-numeric: tabular-nums;
     -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    font-size: 13px;
   }
 
   /* Machine-shaped values (IDs, SQL, timestamps) set in JetBrains Mono keep its own spacing. */

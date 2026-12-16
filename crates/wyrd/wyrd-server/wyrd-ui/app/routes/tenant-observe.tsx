@@ -44,10 +44,10 @@ import { requireTenantSession } from '~/server/session';
 import { WyrdChart } from '~/components/CompactChart';
 import { LiveTraceWaterfall } from '~/components/TraceWaterfall';
 import { LiveRecordDetail } from '~/components/RecordDetail';
-import { HoldNotice, LiveRecordTable, Pager, type PageAsk } from '~/components/RecordTable';
+import { HoldNotice, LiveRecordTable, Pager, loadedRows, type PageAsk } from '~/components/RecordTable';
 import { LiveFacetRail } from '~/components/FacetRail';
 import { TimePicker } from '~/components/TimePicker';
-import { OWN_FRAME, ShellFrame } from '~/components/Shell';
+import { OWN_FRAME, ScopeChip, ShellFrame } from '~/components/Shell';
 import { MetricsExplorer } from '~/components/observe/MetricsExplorer';
 import { Badge, cn } from '~/components/ui/primitives';
 import { boardRevalidation } from '~/lib/revalidate';
@@ -464,6 +464,11 @@ export default function TenantObserve() {
     </div>
   );
 
+  /** A Service the list is scoped to, as a Service's Observe link applies it: one plain equality filter, removed by its chip alone. */
+  const scope = current.where.find((w) => w.column === 'service_name' && !w.not && typeof w.value === 'string');
+  const filters = current.where.filter((w) => w !== scope);
+  /** The rows the shown list returned, zero included, apart from the range's estimated totals. */
+  const loaded = current.signal === 'metrics' ? undefined : loadedRows(list);
   const tool = 'inline-flex h-[26px] items-center justify-center rounded-[2px] border-0 bg-[var(--surface-2)] px-2 text-[12.5px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-50';
   const signals = [
     ['traces', 'Traces'],
@@ -475,14 +480,22 @@ export default function TenantObserve() {
     <ShellFrame
       crumbs={[{ label: 'Observe', to: `${base}/observe/overview` }, { label }]}
       status={
-        totals ? (
+        loaded !== undefined || totals ? (
           <>
-            ≈{fmtNumber(totals.traces)} traces · <span className={totals.errorShare > 0 ? 'text-[var(--danger-text)]' : ''}>{fmtNumber(totals.errorShare)}% error</span> · p95 {fmtDuration(totals.p95)}
+            {loaded !== undefined && `${fmtCount(loaded)} ${listSignal(current)} loaded`}
+            {loaded !== undefined && totals && ' · '}
+            {totals && (
+              <>
+                ≈{fmtNumber(totals.traces)} traces in range · <span className={totals.errorShare > 0 ? 'text-[var(--danger-text)]' : ''}>{fmtNumber(totals.errorShare)}% error</span> · p95{' '}
+                {fmtDuration(totals.p95)}
+              </>
+            )}
           </>
         ) : undefined
       }
       tools={
         <>
+          {scope && <ScopeChip service={String(scope.value)} remove={buildUrl({ ...closed(current), where: filters })} />}
           <span className="inline-flex gap-px">
             <button type="button" aria-label="Zoom out" disabled={!data.range} onClick={() => zoom(2)} className={cn(tool, 'w-[26px]')}>
               −
@@ -515,13 +528,13 @@ export default function TenantObserve() {
           <label htmlFor="where_sql" className="select-none text-[11px] uppercase tracking-[0.04em]">
             WHERE
           </label>
-          {current.where.map((clause, idx) => (
+          {filters.map((clause, idx) => (
             <span key={`${clause.column}-${idx}`} className="inline-flex h-5 items-center gap-1 rounded-[2px] bg-[var(--surface-hover)] px-1.5 text-[11.5px] text-[var(--text)]">
               <code>
                 {clause.column} {clause.not ? '≠' : '='} {JSON.stringify(clause.value)}
               </code>
               <Link
-                to={buildUrl({ ...closed(current), where: current.where.filter((_, i) => i !== idx) })}
+                to={buildUrl({ ...closed(current), where: current.where.filter((w) => w !== clause) })}
                 aria-label={`Remove ${clause.column} filter`}
                 className="text-[var(--muted)] no-underline hover:text-[var(--text)]"
               >
@@ -536,8 +549,8 @@ export default function TenantObserve() {
             placeholder={isLogs ? "severity_number >= 13 AND body LIKE '%slow%'" : "service_name = 'support-desk'"}
             className="h-6 min-w-[200px] flex-1 border-0 bg-transparent font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)] focus:outline-none"
           />
-          {current.where.length > 0 && (
-            <Link to={buildUrl({ ...closed(current), where: [] })} className="font-sans text-[12px] text-[var(--declare)] no-underline hover:underline">
+          {filters.length > 0 && (
+            <Link to={buildUrl({ ...closed(current), where: scope ? [scope] : [] })} className="font-sans text-[12px] text-[var(--declare)] no-underline hover:underline">
               Clear
             </Link>
           )}

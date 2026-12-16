@@ -4,11 +4,19 @@
  * mark the page's product and destination, and Recent lists the records
  * this viewer opened in this tenant in this tab.
  */
-import { Profiler, act } from 'react';
+import { Profiler, act, useEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { Form, RouterProvider, createMemoryRouter, redirect } from 'react-router';
+import { Form, RouterProvider, createMemoryRouter, redirect, useOutletContext, useSearchParams } from 'react-router';
 import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest';
+import * as loaders from 'wyrd-ai-ui/loaders';
+import type { ShellContext } from '~/components/Shell';
 import TenantLayout from './tenant-layout';
+
+// Counted, so a test can require the shell not to rebuild a trace's span tree on renders that change nothing it reads.
+vi.mock('wyrd-ai-ui/loaders', async (original) => {
+  const real = await original<typeof import('wyrd-ai-ui/loaders')>();
+  return { ...real, spanTree: vi.fn(real.spanTree) };
+});
 
 beforeAll(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -84,6 +92,14 @@ const RECORDS = [
   {
     path: 'repositories/:name/pulls/:number',
     loader: ({ params }: { params: { name?: string; number?: string } }) => ({ name: params.name, number: Number(params.number), problem: undefined, reviews: {} }),
+    // As routes.ts mounts it: the pinned review is the index child, whose loader answers null or the pinned selection.
+    children: [
+      {
+        index: true,
+        loader: ({ request }: { request: Request }) => (new URL(request.url).searchParams.get('set') ? { generation: 'g1', membersCursor: undefined, selected: populated } : null),
+        Component: () => null,
+      },
+    ],
   },
   { path: 'observe/dashboards/:id', loader: () => ({ asset: { title: 'Failures by Prompt version' }, dashboard: {} }) },
 ];
@@ -103,14 +119,25 @@ async function settle() {
 async function mount(path: string, viewer = 'principal-1') {
   /** The Account action holds the logout until `submitLogout` lets it answer, as the server's response would. */
   let answerLogout = () => {};
+  /** Who the session cookie signs in as: every loader reads it, as each real loader reads the session. */
+  const session = { viewer };
+  const reading = (loader: (args: never) => object | null) => (args: never) => {
+    const data = loader(args);
+    return data && { ...data, viewer: session.viewer };
+  };
   const router = createMemoryRouter(
     [
       {
         path: '/t/:tenantKey',
         Component: TenantLayout,
-        loader: ({ params }) => ({ tenant: { key: params.tenantKey, name: TENANTS[params.tenantKey ?? ''] }, me: { name: 'Ada Lovelace', detail: null }, principalId: viewer }),
+        loader: ({ params }) => ({ tenant: { key: params.tenantKey, name: TENANTS[params.tenantKey ?? ''] }, me: { name: 'Ada Lovelace', detail: null }, principalId: session.viewer }),
         children: [
-          ...RECORDS.map(({ path, loader }) => ({ path, loader: loader as never, Component: () => null })),
+          ...RECORDS.map(({ path, loader, children }) => ({
+            path,
+            loader: reading(loader as never) as never,
+            Component: path === 'cards/detail' ? ExperimentRun : () => null,
+            ...(children ? { children: children.map((child) => ({ ...child, loader: child.loader as never })) } : {}),
+          })),
           {
             path: 'settings/account',
             action: async ({ params }) => {
@@ -168,7 +195,18 @@ async function mount(path: string, viewer = 'principal-1') {
     /** The Account page's Session form. */
     signOutThroughAccount: () => submitLogout(submitButton(container, 'End this session')),
     unmount: () => act(() => root.unmount()),
+    /** Another tab signs out and back in as `principal`; this tab's shell is not read again. */
+    signInElsewhere: (principal: string) => void (session.viewer = principal),
   };
+}
+
+/** The Experiment workspace's report: a Run named `Run <id>` loads unless its id is `refused`. */
+function ExperimentRun() {
+  const shell = useOutletContext<ShellContext>();
+  const [search] = useSearchParams();
+  const run = search.get('kind') === 'Experiment' ? search.get('run') : null;
+  useEffect(() => shell.runOpened(run && run !== 'refused' ? { run, label: `Run ${run}` } : null), [shell, run]);
+  return null;
 }
 
 /** The Account page's own Session form. */
@@ -238,7 +276,7 @@ test('exact Verifier stays current without an inventory filter', async () => {
 
 const EXECUTION = '01JFE4XY0000000000096BD7';
 /** Acme's five newest records after the visits below, newest first. */
-const ACME_RECENT = ['support-desk.request', 'churn-model@2', 'policy-check · 01JFE4XY…96BD7', 'wyrd-example-py #214', 'wyrd-example-py'];
+const ACME_RECENT = ['support-desk.request', 'churn-model@2', 'policy-check · 01JFE4XY…96BD7', 'wyrd-example-py #214', 'wyrd-example-py@3'];
 
 test('recent follows viewer tenant and record', async () => {
   // Six records opened in Acme, then an execution, a Card and a trace reopened at another node, tab and span.
@@ -249,7 +287,7 @@ test('recent follows viewer tenant and record', async () => {
     '/t/acme/cards/detail?kind=Model&name=churn-model&version=2&tab=files',
     `/t/acme/verify/executions/${EXECUTION}`,
     '/t/acme/observe/traces/trace-1',
-    '/t/acme/repositories/wyrd-example-py',
+    '/t/acme/repositories/wyrd-example-py?version=3',
     '/t/acme/repositories/wyrd-example-py/pulls/214?host=github.com&repository_id=77',
     `/t/acme/verify/executions/${EXECUTION}?node=draft`,
     '/t/acme/cards/detail?kind=Model&name=churn-model&version=2&tab=yaml',
@@ -311,4 +349,110 @@ test.each(['signOutThroughMenu', 'signOutThroughAccount'] as const)('either sign
   expect(tab.recent()).toEqual([]);
   // Other tab storage is untouched.
   expect(sessionStorage.getItem('wyrd-theme')).toBe('dark');
+});
+
+test('recent keeps the pull request record its parent route opened', async () => {
+  const tab = await mount('/t/acme');
+  await tab.go('/t/acme/repositories/wyrd-example-py/pulls/214?host=github.com&repository_id=77');
+  await tab.go('/t/acme/repositories/wyrd-example-py/pulls/215?host=github.com&repository_id=77&set=g1');
+  expect(tab.recent()).toEqual(['wyrd-example-py #215', 'wyrd-example-py #214']);
+  expect(tab.recentHrefs()[0]).toBe('/t/acme/repositories/wyrd-example-py/pulls/215?host=github.com&repository_id=77&set=g1');
+});
+
+test('recent follows the viewer the pages read as after another tab signs in', async () => {
+  const tab = await mount('/t/acme');
+  await tab.go(`/t/acme/verify/executions/${EXECUTION}`);
+  expect(tab.recent()).toEqual(['policy-check · 01JFE4XY…96BD7']);
+  const before = tab.renders.length;
+
+  // Another tab signs out and back in as someone else; this shell's own read stays settled, but each page reads as the new viewer.
+  tab.signInElsewhere('principal-2');
+  await tab.go('/t/acme/cards/detail?kind=Model&name=churn-model&version=2');
+  expect(tab.recent()).toEqual(['churn-model@2']);
+  await tab.go('/t/acme/settings/people');
+  expect(tab.recent()).toEqual(['churn-model@2']);
+  expect(tab.renders.slice(before + 1).flatMap((each) => each.recent)).not.toContain('policy-check · 01JFE4XY…96BD7');
+  expect(JSON.parse(sessionStorage.getItem('wyrd-recent:principal-1:acme')!).map((each: { label: string }) => each.label)).toEqual(['policy-check · 01JFE4XY…96BD7']);
+});
+
+test('recent tells Runs and Repository versions apart and admits only loaded Runs', async () => {
+  const tab = await mount('/t/acme');
+  for (const to of [
+    '/t/acme/cards/detail?kind=Experiment&name=churn&version=1',
+    '/t/acme/cards/detail?kind=Experiment&name=churn&version=1&run=r1&tab=metrics',
+    '/t/acme/cards/detail?kind=Experiment&name=churn&version=1&run=refused',
+    '/t/acme/repositories/wyrd-example-py?version=3',
+    '/t/acme/repositories/wyrd-example-py?version=4',
+    '/t/acme/repositories/github?version=1',
+  ]) {
+    await tab.go(to);
+  }
+  expect(tab.recent()).toEqual(['github@1', 'wyrd-example-py@4', 'wyrd-example-py@3', 'churn@1 · Run r1', 'churn@1']);
+});
+
+test('recent keeps only canonical record entries of this tenant', async () => {
+  const entry = (key: string, href: string, label = key) => ({ key, href, label });
+  sessionStorage.setItem(
+    'wyrd-recent:principal-1:acme',
+    JSON.stringify([
+      entry('', '/t/acme/verify/executions/E0', 'no key'),
+      entry('verify/executions/E1', '/t/acme/verify/executions/E1', 'kept'),
+      entry('verify/executions/E1', '/t/acme/verify/executions/E1?node=x', 'duplicate'),
+      entry('verify', '/t/acme/verify', 'not a record'),
+      entry('verify/executions/E2', '/t/acme/../beta/verify/executions/E2', 'escapes'),
+      entry('verify/executions/E3', '/t/acme/observe/traces/E3', 'other identity'),
+      entry('observe/traces/T1', '/t/acme/observe/traces/T1', ''),
+      entry('cards/detail?kind=Model&name=m&version=1', '/t/acme/cards/detail?kind=Model&name=m&version=1&tab=yaml', 'm@1'),
+    ]),
+  );
+  const tab = await mount('/t/acme');
+  expect(tab.recent()).toEqual(['kept', 'm@1']);
+});
+
+test('the shell builds a trace label once per loaded trace, not per keystroke', async () => {
+  const tab = await mount('/t/acme/observe/traces/trace-1');
+  expect(tab.recent()).toEqual(['support-desk.request']);
+  const built = vi.mocked(loaders.spanTree).mock.calls.length;
+  await act(async () => tab.container.querySelector<HTMLButtonElement>('button.mx-2')!.click());
+  const input = document.querySelector<HTMLInputElement>('input[placeholder^="Jump to"]')!;
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  for (const value of ['g', 'go', 'goq']) {
+    await act(async () => {
+      setter.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+  expect(vi.mocked(loaders.spanTree).mock.calls.length).toBe(built);
+});
+
+test('narrow navigation takes focus, dismisses in place and stays closed on Back', async () => {
+  const tab = await mount('/t/acme/verify');
+  const toggle = tab.container.querySelector<HTMLButtonElement>('button[aria-controls="tenant-nav"]')!;
+  const nav = tab.container.querySelector<HTMLElement>('#tenant-nav')!;
+  const open = async () => {
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(nav.contains(document.activeElement)).toBe(true);
+  };
+
+  await open();
+  await act(async () => nav.querySelector<HTMLButtonElement>('button[aria-label="Close navigation"]')!.click());
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  expect(document.activeElement).toBe(toggle);
+
+  await open();
+  await act(async () => tab.container.querySelector<HTMLElement>('[data-nav-backdrop]')!.click());
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  expect(document.activeElement).toBe(toggle);
+  expect(tab.container.querySelector('[data-nav-backdrop]')).toBeNull();
+
+  await open();
+  await act(async () => [...nav.querySelectorAll<HTMLAnchorElement>('a')].find((link) => link.textContent === 'Registry')!.click());
+  await settle();
+  expect(tab.router.state.location.pathname).toBe('/t/acme/cards');
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  await act(async () => tab.router.navigate(-1));
+  await settle();
+  expect(tab.router.state.location.pathname).toBe('/t/acme/verify');
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
 });

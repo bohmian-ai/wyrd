@@ -21,7 +21,7 @@ import type { Problem, TrackingPage } from 'wyrd-ai-ui/contract';
 import type { ExperimentRead } from 'wyrd-ai-ui/loaders';
 import { experimentPage, latestRequest, RunCache, runQuery, type ExperimentTab } from '~/lib/experiment-host';
 import { CompareView } from './CompareView';
-import { MetricCache } from './metrics';
+import { MetricCache, runName } from './metrics';
 import { RunsView } from './RunsView';
 import { RunView } from './RunView';
 import type { ArtifactHref, ExperimentCard, ExperimentExecutor, ExperimentUrlState, Navigation, ReadState, ViewProps } from './types';
@@ -33,6 +33,8 @@ export interface ExperimentWorkspaceProps extends Navigation {
   readonly state: ExperimentUrlState;
   readonly executor: ExperimentExecutor;
   readonly artifactHref: ArtifactHref;
+  /** Told the Run this page shows once it has loaded, by id and name, and null when none has; the host's Recent admits only a loaded Run. */
+  readonly onRunOpened?: (run: { readonly run: string; readonly label: string } | null) => void;
 }
 
 /** Run tabs that show what only a full Run record carries: registered Cards and hardware state. */
@@ -114,6 +116,14 @@ function Workspace(props: ExperimentWorkspaceProps) {
 
   const view: ViewProps = { href: props.href, go: props.go, experiment, state, executor, refresh };
   const problem = ids.map((id) => refused[id]).find(Boolean);
+
+  /** The shown Run, once read and not refused. */
+  const openedRun = shown === 'run' && state.run && !refused[state.run] ? cache.run(state.run) : undefined;
+  const openedLabel = openedRun ? runName(openedRun) : undefined;
+  const { onRunOpened } = props;
+  useEffect(() => {
+    onRunOpened?.(openedRun && openedLabel ? { run: openedRun.run_id, label: openedLabel } : null);
+  }, [onRunOpened, openedRun?.run_id, openedLabel]);
 
   let body;
   if (shown === 'table') {

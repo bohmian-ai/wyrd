@@ -46,6 +46,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const { session, url } = await requireTenantSession(params.tenantKey ?? '', request);
   const context = session.context().tenant;
   const tenant = { key: context.key, name: context.name };
+  const viewer = session.principalId;
   const search = url.searchParams;
   const asset = id(params.id ?? '');
   const variableText = Object.fromEntries([...search].filter(([name]) => name.startsWith('var.')).map(([name, value]) => [name.slice(4), value]));
@@ -62,7 +63,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   if ('problem' in loaded) return { tenant, problem: loaded.problem as ShownProblem };
   const dashboard = dashboardOf(loaded);
   if (!dashboard) return missing;
-  return { tenant, asset: loaded, dashboard, execution, ran: ranWith(search) };
+  return { tenant, viewer, asset: loaded, dashboard, execution, ran: ranWith(search) };
 }
 
 /** One required form field, trimmed. */

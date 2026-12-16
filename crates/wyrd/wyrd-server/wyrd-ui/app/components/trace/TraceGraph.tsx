@@ -2,13 +2,13 @@
  * A trace's recorded parent links on `@xyflow/react`, laid out by dagre: one
  * node per loaded span, keyed by its real span ID, and one edge per parent
  * link whose endpoints were both loaded, drawn parent → child whatever the
- * layout. A missing parent leaves its span disconnected; a parent cycle is
- * drawn as recorded. The graph is read-only; activating a node selects its
+ * layout. A missing parent leaves its span disconnected; a parent cycle,
+ * a span recorded as its own parent included, is drawn as recorded. The graph is read-only; activating a node selects its
  * span through the host's callback, so selection lives outside this view.
  */
 import { createContext, useContext, useMemo } from 'react';
 import dagre from '@dagrejs/dagre';
-import { Handle, MarkerType, Position, ReactFlow, type Edge, type Node, type NodeProps } from '@xyflow/react';
+import { BaseEdge, Handle, MarkerType, Position, ReactFlow, type Edge, type EdgeProps, type Node, type NodeProps } from '@xyflow/react';
 import '@xyflow/react/dist/base.css';
 import { fmtDuration } from 'wyrd-ai-ui/format';
 import type { WaterfallSpan } from 'wyrd-ai-ui/loaders';
@@ -62,6 +62,13 @@ function SpanNode({ data }: NodeProps) {
 }
 const nodeTypes = { span: SpanNode };
 
+/** A span recorded as its own parent: a loop over its node, from its right handle back to its left. */
+function SelfEdge({ id, sourceX, sourceY, targetX, targetY, markerEnd, style }: EdgeProps) {
+  const lift = H + 12;
+  return <BaseEdge id={id} path={`M ${sourceX} ${sourceY} C ${sourceX + 36} ${sourceY - lift}, ${targetX - 36} ${targetY - lift}, ${targetX} ${targetY}`} markerEnd={markerEnd} style={style} />;
+}
+const edgeTypes = { self: SelfEdge };
+
 /** Every loaded span's ID once, and each recorded parent link between two loaded spans once, as `parent->child`. */
 export function traceTopology(spans: readonly WaterfallSpan[]): { ids: string[]; edges: { id: string; source: string; target: string }[] } {
   const ids = [...new Set(spans.map((s) => s.spanId))];
@@ -69,7 +76,7 @@ export function traceTopology(spans: readonly WaterfallSpan[]): { ids: string[];
   const edges = new Map<string, { id: string; source: string; target: string }>();
   for (const span of spans) {
     const parent = span.parentId;
-    if (parent === null || parent === span.spanId || !known.has(parent)) continue;
+    if (parent === null || !known.has(parent)) continue;
     const id = `${parent}->${span.spanId}`;
     edges.set(id, { id, source: parent, target: span.spanId });
   }
@@ -103,7 +110,7 @@ export function TraceGraph({
     return {
       nodes,
       edges: edges.map(
-        (edge): Edge => ({ ...edge, markerEnd: { type: MarkerType.ArrowClosed, width: 14, height: 14, color: 'var(--muted)' }, style: { stroke: 'var(--muted)' } })
+        (edge): Edge => ({ ...edge, ...(edge.source === edge.target ? { type: 'self' } : {}), markerEnd: { type: MarkerType.ArrowClosed, width: 14, height: 14, color: 'var(--muted)' }, style: { stroke: 'var(--muted)' } })
       ),
     };
   }, [spans]);
@@ -116,6 +123,7 @@ export function TraceGraph({
           nodes={nodes}
           edges={edges}
           nodeTypes={nodeTypes}
+          edgeTypes={edgeTypes}
           fitView
           minZoom={0.2}
           nodesDraggable={false}

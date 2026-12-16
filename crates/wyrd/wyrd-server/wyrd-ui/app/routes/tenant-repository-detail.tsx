@@ -46,7 +46,8 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     ...(url.searchParams.has('chooser') ? { chooser: { ...(url.searchParams.get('chooser') ? { cursor: url.searchParams.get('chooser') } : {}) } } : {}),
   };
   const policy = (await loadPanel('RepositoryPolicy', input, { executor, signal: request.signal })) as RepositoryPolicyProps | Problem;
-  if ('code' in policy || policy.result.state !== 'populated') return { tenantKey, name, back, policy, activity: undefined, labels: undefined };
+  const viewer = session.principalId;
+  if ('code' in policy || policy.result.state !== 'populated') return { tenantKey, viewer, name, back, policy, activity: undefined, labels: undefined };
   const activity = (await loadPanel(
     'RecordTable',
     { signal: 'executions', where: activityWhere(name), columns: ['recorded_at', 'pull_request', 'head', 'verifier_card_uid', 'policy', 'status', 'verdict'], limit: ACTIVITY_ROWS },
@@ -59,7 +60,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     (listed?.rows ?? []).map((row) => row[verifier]),
     { executor, signal: request.signal },
   );
-  return { tenantKey, name, back, policy, activity, labels };
+  return { tenantKey, viewer, name, back, policy, activity, labels };
 }
 
 export const meta = ({ params }: { params: { name?: string } }) => [{ title: `${params.name ?? 'Repository'} · Repositories · Wyrd` }];

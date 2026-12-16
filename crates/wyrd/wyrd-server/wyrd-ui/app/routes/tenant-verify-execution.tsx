@@ -44,14 +44,15 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const executor = nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body));
   const page = Object.fromEntries(['invocations', 'publications'].flatMap((name) => (url.searchParams.get(name) ? [[name, url.searchParams.get(name)]] : [])));
   const loaded = await loadPanel('VerificationExecution', { executionId, node: 'outputs', ...(url.searchParams.get('details') === '0' ? {} : { details: true }), ...page }, { executor, signal: request.signal });
-  if ('code' in loaded) return { tenantKey, executionId, problem: loaded as Problem, result: undefined };
+  const viewer = session.principalId;
+  if ('code' in loaded) return { tenantKey, viewer, executionId, problem: loaded as Problem, result: undefined };
   let result = (loaded as VerificationExecutionProps).result;
   if (result.state === 'populated' && !result.data.invocations) {
     const [read] = await executor.run([{ op: 'verification.list_invocations', execution_id: executionId, limit: EXECUTION_PAGE }], request.signal);
     if (read.ok) result = { ...result, data: { ...result.data, invocations: { state: 'populated', data: read.value } } };
     else if (read.problem.code !== NOT_QUEUED) result = { ...result, data: { ...result.data, invocations: failed(read.problem) } };
   }
-  return { tenantKey, executionId, problem: undefined, result };
+  return { tenantKey, viewer, executionId, problem: undefined, result };
 }
 
 /** A selection change reads nothing again; a page cursor, an explicit refresh and a write do. */

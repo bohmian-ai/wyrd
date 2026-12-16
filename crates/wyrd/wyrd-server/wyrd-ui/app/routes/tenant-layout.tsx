@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Form, Link, Outlet, useLoaderData, useLocation, useMatches, useNavigate, useNavigation } from 'react-router';
 import type { LoaderFunctionArgs, ShouldRevalidateFunctionArgs } from 'react-router';
 import * as Dialog from '@radix-ui/react-dialog';
@@ -44,7 +44,7 @@ import { writeInventory } from '$lib/cards-host';
 import { tabOf } from '$lib/gateway';
 import { requireTenantSession } from '~/server/session';
 import { WyrdLogo, cn } from '~/components/ui/primitives';
-import { ShellFrame } from '~/components/Shell';
+import { ShellFrame, type ShellContext } from '~/components/Shell';
 import { useThemeMode } from '~/lib/chartTheme';
 import type { BrowserSession } from '$lib/server/auth/browser-sessions';
 import { currentProfile } from '$lib/server/profile';
@@ -92,6 +92,8 @@ type Destination = { label: string; to: string; icon: LucideIcon; current: (at: 
 type Product = { id: ProductId; label: string; icon: LucideIcon; to: string; owns: (at: Place) => boolean; groups: { heading?: string; items: Destination[] }[] };
 /** One Recent entry: the record's identity under the tenant, the last full href it was open at, and its loaded name. */
 type Recent = { key: string; href: string; label: string };
+/** A Run the Experiment workspace reported loaded, by its id, with its name. */
+type OpenedRun = { run: string; label: string };
 
 const under = (path: string, prefix: string) => path === prefix || path.startsWith(`${prefix}/`);
 const REGISTRY_KINDS = ['Service', 'Experiment', 'Verifier'];
@@ -109,47 +111,67 @@ const text = (value: unknown) => (typeof value === 'string' && value ? value : u
 const opened = (value: unknown) => field(value, 'state') === 'populated';
 
 /**
+ * The identity of the record a URL under the tenant names: the path plus
+ * the query fields that name the record, never a tab, selection, filter or
+ * cursor. Null for a URL that names no record. Recent keys entries by it and
+ * checks every kept href against it, so it is the one definition of which
+ * URLs are records.
+ */
+function recordKey(path: string, search: URLSearchParams): string | null {
+  const only = (names: string[]) => {
+    const values = names.map((name) => search.get(name));
+    return values.every(Boolean) ? `${path}?${new URLSearchParams(names.map((name, at) => [name, values[at]!]))}` : null;
+  };
+  if (path === 'cards/detail') {
+    // An Experiment's Run is its own record; any other Card ignores `run`.
+    return search.get('kind') === 'Experiment' && search.get('run') ? only(['kind', 'name', 'version', 'run']) : only(['kind', 'name', 'version']);
+  }
+  if (/^(verify\/executions|observe\/traces|observe\/dashboards)\/[^/]+$/.test(path)) return path;
+  if (/^repositories\/[^/]+\/pulls\/\d+$/.test(path)) return only(['repository_id']);
+  // Each exact Repository version is its own record; `repositories/github/…` is the GitHub install page, not a Repository.
+  if (/^repositories\/[^/]+$/.test(path)) return only(['version']);
+  return null;
+}
+
+/**
  * The record a page under the tenant opened, from the data its loader
- * returned: its identity (the path plus the query fields that name the
- * record, never a tab, selection, filter or cursor) and a name a person
+ * returned (and, for an Experiment's Run, which the workspace reads in the
+ * browser, the Run it reported loaded): its identity and a name a person
  * recognizes. Null for a page that is not a record page or whose record did
  * not open, so a refused or missing record never enters Recent.
  */
-function recordOf(path: string, search: URLSearchParams, data: unknown): { key: string; label: string; icon: LucideIcon } | null {
+function recordOf(path: string, search: URLSearchParams, data: unknown, run: OpenedRun | null): { key: string; label: string } | null {
+  const key = recordKey(path, search);
+  if (!key) return null;
   if (path === 'cards/detail') {
-    const [kind, name, version] = ['kind', 'name', 'version'].map((key) => text(field(data, 'cardRef', key)));
+    const [kind, name, version] = ['kind', 'name', 'version'].map((each) => text(field(data, 'cardRef', each)));
     if (!kind || !name || !version || field(data, 'problem') || !opened(field(data, 'header', 'result'))) return null;
-    return { key: `${path}?${new URLSearchParams({ kind, name, version })}`, label: `${name}@${version}`, icon: Layers };
+    const asked = kind === 'Experiment' ? search.get('run') : null;
+    if (!asked) return { key, label: `${name}@${version}` };
+    return run?.run === asked ? { key, label: `${name}@${version} · ${run.label}` } : null;
   }
   if (field(data, 'problem')) return null;
-  if (/^verify\/executions\/[^/]+$/.test(path)) {
+  if (path.startsWith('verify/')) {
     const id = text(field(data, 'executionId'));
     if (!id || !opened(field(data, 'result'))) return null;
     const verifier = text(field(data, 'result', 'data', 'definition', 'data', 'ref', 'name'));
-    return { key: path, label: verifier ? `${verifier} · ${fmtShortId(id)}` : fmtShortId(id), icon: ListChecks };
+    return { key, label: verifier ? `${verifier} · ${fmtShortId(id)}` : fmtShortId(id) };
   }
-  if (/^observe\/traces\/[^/]+$/.test(path)) {
+  if (path.startsWith('observe/traces/')) {
     const id = text(field(data, 'traceId'));
     const waterfall = field(data, 'waterfall', 'result');
     if (!id || !opened(waterfall)) return null;
-    return { key: path, label: spanTree(field(waterfall, 'data') as SpanRows)[0]?.name || fmtShortId(id), icon: Waypoints };
+    return { key, label: spanTree(field(waterfall, 'data') as SpanRows)[0]?.name || fmtShortId(id) };
   }
-  if (/^observe\/dashboards\/[^/]+$/.test(path)) {
+  if (path.startsWith('observe/dashboards/')) {
     const title = text(field(data, 'asset', 'title'));
-    return title && field(data, 'dashboard') ? { key: path, label: title, icon: LayoutDashboard } : null;
+    return title && field(data, 'dashboard') ? { key, label: title } : null;
   }
-  if (/^repositories\/[^/]+\/pulls\/\d+$/.test(path)) {
-    const name = text(field(data, 'name'));
-    const repository = search.get('repository_id');
-    if (!name || !repository || !field(data, 'reviews')) return null;
-    return { key: `${path}?${new URLSearchParams({ repository_id: repository })}`, label: `${name} #${String(field(data, 'number'))}`, icon: GitPullRequest };
-  }
-  if (/^repositories\/[^/]+$/.test(path) && path !== 'repositories/github') {
-    const name = text(field(data, 'name'));
-    const policy = field(data, 'policy');
-    return name && !field(policy, 'code') && opened(field(policy, 'result')) ? { key: path, label: name, icon: GitBranch } : null;
-  }
-  return null;
+  const name = text(field(data, 'name'));
+  if (!name) return null;
+  if (path.includes('/pulls/')) return field(data, 'reviews') ? { key, label: `${name} #${String(field(data, 'number'))}` } : null;
+  const policy = field(data, 'policy');
+  return !field(policy, 'code') && opened(field(policy, 'result')) ? { key, label: `${name}@${search.get('version')}` } : null;
 }
 
 const RECENT_ICONS: [RegExp, LucideIcon][] = [
@@ -161,14 +183,28 @@ const RECENT_ICONS: [RegExp, LucideIcon][] = [
   [/^repositories/, GitBranch],
 ];
 
-/** This scope's kept entries; storage that is unavailable or holds anything malformed reads as no entries, never another scope's. */
+/**
+ * Whether a kept entry is a record of this tenant: a nonempty label, and an
+ * href that is already the canonical form of a URL under `base` (nothing a
+ * resolver would normalize, so no `..` leaves the tenant) whose record
+ * identity is the entry's key.
+ */
+function validRecent(each: unknown, base: string): each is Recent {
+  const [key, href, label] = ['key', 'href', 'label'].map((name) => text(field(each, name)));
+  if (!key || !href || !label || !href.startsWith(`${base}/`)) return false;
+  const origin = 'http://tenant.invalid';
+  const url = new URL(href, origin);
+  if (url.origin !== origin || url.hash || `${url.pathname}${url.search}` !== href || !url.pathname.startsWith(`${base}/`)) return false;
+  return recordKey(url.pathname.slice(base.length + 1), url.searchParams) === key;
+}
+
+/** This scope's kept entries, one per record; storage that is unavailable or holds anything malformed reads as no entries, never another scope's. */
 function readRecents(scope: string, base: string): Recent[] {
   try {
     const kept: unknown = JSON.parse(sessionStorage.getItem(scope) ?? '[]');
     if (!Array.isArray(kept)) return [];
-    return kept
-      .filter((each): each is Recent => ['key', 'href', 'label'].every((name) => typeof field(each, name) === 'string') && (each as Recent).href.startsWith(`${base}/`))
-      .slice(0, RECENT_LIMIT);
+    const seen = new Set<string>();
+    return kept.filter((each): each is Recent => validRecent(each, base) && !seen.has(each.key) && Boolean(seen.add(each.key))).slice(0, RECENT_LIMIT);
   } catch {
     return [];
   }
@@ -195,16 +231,24 @@ export default function TenantLayout() {
   const [cmdQuery, setCmdQuery] = useState('');
   /** Entries are shown only while their scope is the current one, so a switch never renders the previous viewer's or tenant's. */
   const [recents, setRecents] = useState<{ scope: string; entries: Recent[] }>({ scope: '', entries: [] });
-  /** The narrow navigation is open on the location it was opened at; following a link closes it. */
-  const [navOpenAt, setNavOpenAt] = useState<string | null>(null);
+  /** The narrow navigation: open until dismissed or until any navigation, Back included. */
+  const [navOpen, setNavOpen] = useState(false);
+  const [navAt, setNavAt] = useState(location.key);
+  if (navAt !== location.key) {
+    setNavAt(location.key);
+    if (navOpen) setNavOpen(false);
+  }
   const navToggle = useRef<HTMLButtonElement>(null);
+  const navPanel = useRef<HTMLDivElement>(null);
+  /** The Run an Experiment page reported loaded; Recent admits a Run only then. */
+  const [openedRun, setOpenedRun] = useState<OpenedRun | null>(null);
+  const shell = useMemo<ShellContext>(() => ({ runOpened: setOpenedRun }), []);
 
   const base = `/t/${encodeURIComponent(tenant.key)}`;
   /** The path under the tenant, without a leading slash. */
   const path = location.pathname.slice(base.length).replace(/^\//, '');
   const search = new URLSearchParams(location.search);
   const kind = search.get('kind');
-  const navOpen = navOpenAt === location.key;
 
   const toggleTheme = () => {
     const next = themeMode === 'dark' ? 'light' : 'dark';
@@ -229,9 +273,25 @@ export default function TenantLayout() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const scope = recentScope(principalId, tenant.key);
-  const leaf = matches[matches.length - 1];
-  const record = leaf ? recordOf(path, search, leaf.data) : null;
+  /**
+   * The viewer Recent is kept for. The shell's own read settles with the
+   * tenant, so after another tab signs in as someone else, the pages' own
+   * authenticated reads name the new viewer first; once one does, this
+   * shell keeps that viewer until its own read runs again.
+   */
+  const childViewer = matches.map((match) => text(field(match.data, 'viewer'))).findLast(Boolean);
+  const [reported, setReported] = useState({ shell: principalId, viewer: principalId });
+  if (reported.shell !== principalId || (childViewer && childViewer !== reported.viewer)) setReported({ shell: principalId, viewer: childViewer ?? principalId });
+  const viewer = childViewer ?? (reported.shell === principalId ? reported.viewer : principalId);
+  const scope = recentScope(viewer, tenant.key);
+  /** The record is the deepest match whose data opened one: a pull request's record is its page's, not its pinned review's index child. */
+  const record = useMemo(() => {
+    for (const match of [...matches].reverse()) {
+      const found = recordOf(path, new URLSearchParams(location.search), match.data, openedRun);
+      if (found) return found;
+    }
+    return null;
+  }, [matches, path, location.search, openedRun]);
   const href = location.pathname + location.search;
   /** Either sign-out form (the identity menu's or Account's Session) posting intent=logout to this tenant's Account. */
   const signingOut =
@@ -265,12 +325,17 @@ export default function TenantLayout() {
   }, [scope, base, href, record?.key, record?.label, signingOut]);
   const shownRecents = recents.scope === scope ? recents.entries : [];
 
+  /** Opening the narrow navigation moves focus into it; closing it, however, returns focus to its toggle. */
+  const navWasOpen = useRef(false);
+  useEffect(() => {
+    if (navOpen) navPanel.current?.querySelector<HTMLElement>('a[href], button')?.focus();
+    else if (navWasOpen.current) navToggle.current?.focus();
+    navWasOpen.current = navOpen;
+  }, [navOpen]);
   useEffect(() => {
     if (!navOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      setNavOpenAt(null);
-      navToggle.current?.focus();
+      if (e.key === 'Escape') setNavOpen(false);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -455,8 +520,11 @@ export default function TenantLayout() {
   return (
     // --side-w is the sidebar width the status line extends under; the narrow layout folds the sidebar away.
     <div className="flex h-dvh overflow-hidden bg-[var(--bg)] text-[var(--text)] [--side-w:212px] max-md:[--side-w:0px]">
+      {/* Narrow screens: the open navigation covers the page; a press beside it dismisses it. */}
+      {navOpen && <div aria-hidden="true" data-nav-backdrop onClick={() => setNavOpen(false)} className="fixed inset-0 z-30 bg-black/40 md:hidden" />}
       <div
         id="tenant-nav"
+        ref={navPanel}
         className={cn('h-full flex-none md:flex', navOpen ? 'flex max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:border-r max-md:border-[var(--border)]' : 'hidden')}
       >
         {/* Product rail */}
@@ -522,9 +590,17 @@ export default function TenantLayout() {
         {/* Product sidebar; on wide screens it stops above the status line, which runs beneath it. */}
         <div className="flex h-full w-[212px] flex-none flex-col border-r border-[var(--border-soft)] bg-[var(--nav-surface)] md:h-[calc(100%-24px)]">
           <div className="flex h-10 flex-none items-center gap-2 border-b border-[var(--border-soft)] pr-2.5 pl-3 text-[13px] font-semibold">
-            <span className="truncate" title={tenant.key}>
+            <span className="min-w-0 flex-1 truncate" title={tenant.key}>
               {tenant.name}
             </span>
+            <button
+              type="button"
+              aria-label="Close navigation"
+              onClick={() => setNavOpen(false)}
+              className="grid h-7 w-7 flex-none place-items-center rounded-[2px] border-0 bg-transparent text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)] cursor-pointer md:hidden"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
           </div>
           <button
             type="button"
@@ -593,7 +669,7 @@ export default function TenantLayout() {
             aria-expanded={navOpen}
             aria-controls="tenant-nav"
             aria-label="Navigation"
-            onClick={() => setNavOpenAt(navOpen ? null : location.key)}
+            onClick={() => setNavOpen(!navOpen)}
             className="grid h-7 w-7 flex-none place-items-center rounded-[2px] border-0 bg-transparent text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)] cursor-pointer"
           >
             <Menu className="h-4 w-4" aria-hidden="true" />
@@ -604,10 +680,10 @@ export default function TenantLayout() {
         </div>
         <main id="main" className="min-h-0 min-w-0 flex-1 bg-[var(--surface)]">
           {ownFrame ? (
-            <Outlet />
+            <Outlet context={shell} />
           ) : (
             <ShellFrame crumbs={[{ label: current.label, to: current.to }, ...(destination && current.id !== 'home' ? [{ label: destination.label }] : [])]}>
-              <Outlet />
+              <Outlet context={shell} />
             </ShellFrame>
           )}
         </main>

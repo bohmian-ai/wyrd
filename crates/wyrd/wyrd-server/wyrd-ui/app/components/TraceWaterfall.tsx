@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
 import { spanTree, type RecordDetailProps, type TraceWaterfallProps, type WaterfallSpan } from 'wyrd-ai-ui/loaders';
 import { fmtDuration } from 'wyrd-ai-ui/format';
 import { PanelBottom, PanelRight, Search } from 'lucide-react';
@@ -47,8 +47,8 @@ const LINE = 'absolute bg-[var(--border)]';
 const VIEWS = ['waterfall', 'tree', 'graph'] as const;
 
 const axisText = (ms: number) => (ms > 0 && ms < 1000 ? `${Math.round(ms)}ms` : `${Number((ms / 1000).toFixed(2))}s`);
-/** A recorded time as stored, to the microsecond; never rounded to the visible window. */
-const exactMs = (ms: number) => `${Number(ms.toFixed(3))}ms`;
+/** A recorded time as stored, to the nanosecond; never rounded to the visible window. */
+const exactMs = (ms: number) => `${Number(ms.toFixed(6))}ms`;
 const clamp = (value: number, low: number, high: number) => Math.min(Math.max(value, low), Math.max(low, high));
 
 /**
@@ -138,9 +138,12 @@ export function LiveTraceWaterfall({
   const [errorsOnly, setErrorsOnly] = useState(false);
   const [spanQuery, setSpanQuery] = useState('');
   const [viewMode, setViewMode] = useState<(typeof VIEWS)[number]>('waterfall');
-  const [dock, setDock] = useState<'right' | 'below'>('right');
-  /** The inspector's width when docked right and height when docked below, in CSS px. */
+  /** The reader's dock; until they choose, the inspector docks below when the two panes cannot sit side by side. */
+  const [dockChoice, setDock] = useState<'right' | 'below'>();
+  /** The inspector's requested width when docked right and height when docked below, in CSS px; shown clamped to the split's live size. */
   const [paneSize, setPaneSize] = useState({ width: 384, height: 320 });
+  /** The split band's live size; absent until measured, or where layout reports none. */
+  const [room, setRoom] = useState<{ width: number; height: number }>();
   /** The waterfall's visible interval, in ms from the trace start; absent shows the whole trace. */
   const [zoom, setZoom] = useState<{ from: number; to: number } | undefined>(undefined);
   const [brush, setBrush] = useState<{ from: number; to: number } | undefined>(undefined);
@@ -190,6 +193,12 @@ export function LiveTraceWaterfall({
     }
     return { selectedAncestors: set, ancestorHops: hops };
   }, [byId, activeSpanId]);
+  /** A newly selected span, from any view, opens its path; every other fold stays as the reader left it. */
+  const [revealed, setRevealed] = useState(activeSpanId);
+  if (revealed !== activeSpanId) {
+    setRevealed(activeSpanId);
+    if (opened && [...selectedAncestors].some((id) => !opened.has(id))) setOpened(new Set([...opened, ...selectedAncestors]));
+  }
 
   const query = spanQuery.trim().toLowerCase();
   const { matches, matchAncestors } = useMemo(() => {
@@ -215,7 +224,8 @@ export function LiveTraceWaterfall({
       const list = kids.get(key) ?? [];
       for (let i = 0; i < list.length; ) {
         let end = i + 1;
-        while (end < list.length && list[end].name === list[i].name && list[end].service === list[i].service) end++;
+        // Roots share one list, so orphans group only under the same recorded parent.
+        while (end < list.length && list[end].name === list[i].name && list[end].service === list[i].service && list[end].parentId === list[i].parentId) end++;
         const run = list.slice(i, end);
         i = end;
         if (run.length >= GROUP_MIN && !runOpen(run)) {
@@ -263,13 +273,19 @@ export function LiveTraceWaterfall({
     return [...marks, to];
   }, [from, to, span]);
   const pct = (ms: number) => (span > 0 ? ((ms - from) / span) * 100 : 0);
-  /** A span's bar within the visible interval, or undefined when it lies outside. */
+  /** A span's bar within the visible interval, or undefined when it lies outside; a span with duration that only touches an edge lies outside. */
   const clip = (s: Span) => {
     const end = s.startMs + s.durationMs;
-    if (end < from || s.startMs > to) return undefined;
+    if (s.durationMs > 0 ? end <= from || s.startMs >= to : end < from || s.startMs > to) return undefined;
     const left = pct(Math.max(s.startMs, from));
     return { left, right: pct(Math.min(end, to)) };
   };
+  /** A clipped bar's position; its 2px minimum grows away from the nearer edge, so it never leaves the plot. */
+  const place = (at: { left: number; right: number }) => ({
+    ...(at.left > 50 ? { right: `${100 - at.right}%` } : { left: `${at.left}%` }),
+    width: `${at.right - at.left}%`,
+    minWidth: 2,
+  });
 
   // The crosshair follows the pointer through refs, so a move never re-renders the rows.
   const moveCrosshair = (event: PointerEvent) => {
@@ -309,15 +325,31 @@ export function LiveTraceWaterfall({
     if (high - low > total / 1000) setZoom({ from: low, to: high });
   };
 
-  /* The inspector's size on the axis it is docked along, clamped so both panes keep their minimum. */
+  /* The split's live size: measured on mount and whenever it changes, so a narrow window never hands the inspector the whole band. */
+  const populated = waterfall.result.state === 'populated';
+  useLayoutEffect(() => {
+    const element = split.current;
+    if (!element) return;
+    const measure = () => {
+      const { width, height } = element.getBoundingClientRect();
+      setRoom((now) => (width > 0 && height > 0 ? (now?.width === width && now.height === height ? now : { width, height }) : undefined));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [populated]);
+  const dock = dockChoice ?? (room && room.width < MIN_PANE * 2 ? 'below' : 'right');
+
+  /* The inspector's size on the axis it is docked along, clamped to the live band so the span pane keeps its minimum, or half the band when it is narrower. */
   const axis = dock === 'right' ? 'width' : 'height';
-  const size = paneSize[axis];
-  const resize = (next: number) => {
-    const rect = split.current?.getBoundingClientRect();
-    const room = rect ? rect[axis] : 0;
-    const max = room > 0 ? room - MIN_PANE : Infinity;
-    setPaneSize((now) => ({ ...now, [axis]: Math.round(clamp(next, MIN_PANE, max)) }));
+  const fit = (next: number) => {
+    const length = room?.[axis];
+    return Math.round(length ? clamp(next, Math.min(MIN_PANE, length / 2), length - MIN_PANE) : Math.max(next, MIN_PANE));
   };
+  const size = fit(paneSize[axis]);
+  const resize = (next: number) => setPaneSize((now) => ({ ...now, [axis]: fit(next) }));
   const startSplitDrag = (event: PointerEvent<HTMLDivElement>) => {
     const rect = split.current?.getBoundingClientRect();
     if (!rect) return;
@@ -350,6 +382,11 @@ export function LiveTraceWaterfall({
     focusNext.current = key;
     setFocusKey(key);
   };
+  /** Expand a folded run and move focus to its first member, which takes the run's place. */
+  const expandGroup = (members: readonly Span[]) => {
+    toggleGroup(members[0].spanId);
+    moveFocus(members[0].spanId);
+  };
   const rowKey = (event: KeyboardEvent, index: number) => {
     const current = rows[index];
     const next = rows[index + 1];
@@ -359,17 +396,15 @@ export function LiveTraceWaterfall({
       ArrowDown: () => moveFocus(next?.key),
       ArrowUp: () => moveFocus(rows[index - 1]?.key),
       ArrowRight: () => {
-        if (current.kind === 'group') {
-          toggleGroup(current.members[0].spanId);
-          moveFocus(current.members[0].spanId);
-        } else if (childCount(current.span) > 0 && !isOpen(current.span)) toggle(current.span);
+        if (current.kind === 'group') expandGroup(current.members);
+        else if (childCount(current.span) > 0 && !isOpen(current.span)) toggle(current.span);
         else if (enters) moveFocus(next.key);
       },
       ArrowLeft: () => {
         if (current.kind === 'span' && enters && manuallyOpen(current.span)) toggle(current.span);
         else moveFocus(parent());
       },
-      Enter: () => (current.kind === 'span' ? onSelectSpan(current.span.spanId) : toggleGroup(current.members[0].spanId)),
+      Enter: () => (current.kind === 'span' ? onSelectSpan(current.span.spanId) : expandGroup(current.members)),
     };
     if (!act[event.key]) return;
     event.preventDefault();
@@ -464,16 +499,18 @@ export function LiveTraceWaterfall({
       'border-l-2 cursor-pointer outline-none focus-visible:bg-[var(--surface-hover)] focus-visible:shadow-[inset_0_0_0_1px_var(--declare)]',
       selected ? 'border-l-[var(--declare)] bg-[var(--declare-soft)]' : 'border-l-transparent hover:bg-[var(--surface-hover)]'
     );
+  /** A row's name, and its Service where it changes or where only the Service matched the search, marked where it matches. */
   const nameOf = (item: Row, selected: boolean) => {
     const s = item.kind === 'span' ? item.span : item.members[0];
+    const serviceMatched = matches.has(s.spanId) && !s.name.toLowerCase().includes(query);
     return (
       <>
         <span title={s.name} className={cn('min-w-0 truncate', s.error && 'text-[var(--danger-text)]', selected && 'font-semibold')}>
           <Marked text={s.name} query={query} />
         </span>
-        {item.kind === 'span' && named(s) && (
-          <span data-service className="ml-1.5 min-w-0 flex-none truncate font-sans text-[11px] text-[var(--muted)]" title={s.service ?? undefined}>
-            {s.service}
+        {s.service && (named(s) || serviceMatched) && (
+          <span data-service className="ml-1.5 min-w-0 flex-none truncate font-sans text-[11px] text-[var(--muted)]" title={s.service}>
+            <Marked text={s.service} query={query} />
           </span>
         )}
       </>
@@ -483,13 +520,15 @@ export function LiveTraceWaterfall({
   const barOf = (s: Span, color: string, parent: boolean) => {
     const at = clip(s);
     if (!at) return null;
-    const style = { left: `${at.left}%`, width: `${at.right - at.left}%`, minWidth: 2 };
+    const style = place(at);
+    /** The tooltip follows the drawn bar, never the empty timeline around it. */
+    const hover = { onPointerEnter: () => setHovered(s.spanId), onPointerLeave: () => setHovered(undefined) };
     const inward = at.right > 88;
     return (
       <>
         {parent ? (
           /* An open parent: end-capped |———| */
-          <span data-bar className="absolute top-1/2 flex h-[10px] -translate-y-1/2 items-center" style={style}>
+          <span data-bar {...hover} className="absolute top-1/2 flex h-[10px] -translate-y-1/2 items-center" style={style}>
             <i className="h-full w-[2px] flex-none" style={{ background: color }} />
             <i className="h-[3px] flex-1" style={{ background: color }} />
             <i className="h-full w-[2px] flex-none" style={{ background: color }} />
@@ -497,6 +536,7 @@ export function LiveTraceWaterfall({
         ) : (
           <span
             data-bar
+            {...hover}
             className="absolute top-1/2 -translate-y-1/2 rounded-[1px]"
             style={{ ...style, height: childCount(s) === 0 ? 12 : 9, background: color }}
           />
@@ -616,19 +656,14 @@ export function LiveTraceWaterfall({
       <ol role="tree" aria-label="Spans" className="m-0 list-none p-0">
         {rows.map((item, index) => {
           const s = item.kind === 'span' ? item.span : undefined;
-          const selected = s?.spanId === activeSpanId;
+          const selected = s !== undefined && s.spanId === activeSpanId;
           return (
             <li key={item.key} {...rowProps(item, index)} className={cn(GRID, rowTone(selected))} style={{ gridTemplateColumns: COLUMNS, height: ROW }}>
               <span className="flex h-full min-w-0 items-center whitespace-nowrap">
                 {lead(item, index, ROW / 2)}
                 {nameOf(item, selected)}
               </span>
-              <span
-                data-extent
-                className="relative z-[2] h-full"
-                onPointerEnter={s ? () => setHovered(s.spanId) : undefined}
-                onPointerLeave={s ? () => setHovered(undefined) : undefined}
-              >
+              <span data-extent className="relative z-[2] h-full">
                 {s
                   ? barOf(s, s.error ? 'var(--danger)' : serviceColor(s.service), childCount(s) > 0 && isOpen(s))
                   : item.kind === 'group' &&
@@ -638,9 +673,9 @@ export function LiveTraceWaterfall({
                         at && (
                           <span
                             key={m.spanId}
-                            data-segment
+                            data-segment={m.spanId}
                             className="absolute top-1/2 h-[12px] -translate-y-1/2 rounded-[1px]"
-                            style={{ left: `${at.left}%`, width: `${at.right - at.left}%`, minWidth: 2, background: isErring(m) ? 'var(--danger)' : serviceColor(m.service) }}
+                            style={{ ...place(at), background: isErring(m) ? 'var(--danger)' : serviceColor(m.service) }}
                           />
                         )
                       );
@@ -761,7 +796,7 @@ export function LiveTraceWaterfall({
           type="button"
           aria-label={dock === 'right' ? 'Dock inspector below' : 'Dock inspector right'}
           title={dock === 'right' ? 'Dock inspector below' : 'Dock inspector right'}
-          onClick={() => setDock((d) => (d === 'right' ? 'below' : 'right'))}
+          onClick={() => setDock(dock === 'right' ? 'below' : 'right')}
           className={cn(TOOL, 'inline-flex w-[26px] items-center justify-center border-transparent bg-transparent p-0 text-[var(--muted)] hover:text-[var(--text)]')}
         >
           {dock === 'right' ? <PanelBottom className="h-3.5 w-3.5" /> : <PanelRight className="h-3.5 w-3.5" />}
@@ -799,7 +834,7 @@ export function LiveTraceWaterfall({
         <section
           aria-label="Inspector"
           className={cn('min-h-0 min-w-0 flex-none overflow-y-auto bg-[var(--nav-surface)] transition-opacity', pending && 'opacity-60')}
-          style={dock === 'right' ? { width: paneSize.width } : { height: paneSize.height }}
+          style={dock === 'right' ? { width: size } : { height: size }}
           aria-busy={pending || undefined}
         >
           {detail !== undefined ? (

@@ -713,9 +713,65 @@ const predicateOf = (line: PlanLine) => {
 };
 const isAggregate = ({ text }: PlanLine) => /^Aggregate(?:Exec)?:/.test(text);
 const isJoin = ({ text }: PlanLine) => /^(?:\w+ )*Join:|^\w*JoinExec:/.test(text);
-const TIME_BOUNDS = ['recorded_at', 'occurred_at', 'ended_at'] as const;
-/** Whether a predicate compares `column` with a bound, as opposed to merely naming it. */
-const compares = (predicate: string, column: string) => new RegExp(`\\b${column}(?:@\\d+)?\\s*(?:>=|<=|>|<)|(?:>=|<=|>|<)\\s*[\\w.]*\\b${column}\\b`).test(predicate);
+/** Each windowed table's time column; the logical plan qualifies it by table, the physical plan names it with an `@index`. */
+const TIME_BOUNDS = [
+  { table: 'execution_inputs', column: 'recorded_at' },
+  { table: 'execution_events', column: 'occurred_at' },
+  { table: 'results', column: 'ended_at' },
+] as const;
+/** The window every plan applies: inputs on both sides, events and results from its start. */
+const REQUIRED_BOUNDS = ['execution_inputs.recorded_at lower', 'execution_inputs.recorded_at upper', 'execution_events.occurred_at lower', 'results.ended_at lower'];
+/**
+ * The sides on which a predicate bounds `column`, in either operand order and with or without an `@index` suffix:
+ * lower for `column >= x`, `column > x`, `x <= column` or `x < column`; upper for their mirror images. `<>` bounds neither.
+ */
+const sidesOf = (predicate: string, column: string) => {
+  const name = `\\b${column.replace('.', '\\.')}(?:@\\d+)?\\b`;
+  return {
+    lower: new RegExp(`${name}\\s*>|<(?!>)=?\\s*[\\w.]*${name}`).test(predicate),
+    upper: new RegExp(`${name}\\s*<(?!>)|(?<!<)>=?\\s*[\\w.]*${name}`).test(predicate),
+  };
+};
+/** Every `table.column side` time bound some filter or scan predicate in a plan applies. */
+const boundsIn = (lines: PlanLine[], type: 'logical_plan' | 'physical_plan') =>
+  TIME_BOUNDS.flatMap(({ table, column }) => {
+    const name = type === 'logical_plan' ? `${table}.${column}` : column;
+    return (['lower', 'upper'] as const).filter((side) => lines.some((line) => sidesOf(predicateOf(line), name)[side])).map((side) => `${table}.${column} ${side}`);
+  });
+/** The required time bounds a plan does not apply; empty when the whole window is bounded. */
+const missingBounds = (lines: PlanLine[], type: 'logical_plan' | 'physical_plan') => REQUIRED_BOUNDS.filter((bound) => !boundsIn(lines, type).includes(bound));
+/** Scans whose pushed predicate has no lower time bound, so read from the start of history. */
+const unboundedScans = (lines: PlanLine[]) => lines.filter((line) => isScan(line) && !TIME_BOUNDS.some(({ column }) => sidesOf(predicateOf(line), column).lower)).length;
+/** The input window's lower bound as both plans print it, for stripping from a live plan. */
+const INPUT_LOWER_BOUND = /[\w.]*\brecorded_at(?:@\d+)?\s*>=?\s*(?:TimestampMicrosecond\(\d+, (?:None|Some\("[^"]*"\))\)|\d+)/g;
+/** A plan with every input lower bound replaced by `TRUE`, as if the query dropped `recorded_at >= from`. */
+const withoutInputLowerBound = (lines: PlanLine[]) => lines.map((line) => ({ ...line, text: line.text.replace(INPUT_LOWER_BOUND, 'TRUE') }));
+
+test('the time-bound check needs both input bounds and each lower bound, in either operand order', () => {
+  const plan = (...texts: string[]) => texts.map((text, depth) => ({ depth, text }));
+  const logical = (inputs: string) =>
+    plan(
+      `Filter: ${inputs}`,
+      'TableScan: bifrost.verification.execution_events projection=[occurred_at], partial_filters=[bifrost.verification.execution_events.occurred_at >= TimestampMicrosecond(1, None)]',
+      'Filter: TimestampMicrosecond(1, None) <= bifrost.verification.results.ended_at',
+    );
+  const physical = (inputs: string) =>
+    plan(`DataSourceExec: file_groups={1 group}, file_type=vortex, predicate: ${inputs}`, 'FilterExec: occurred_at@6 > 1', 'DataSourceExec: file_groups={1 group}, predicate: 1 < ended_at@3');
+  const both = 'bifrost.verification.execution_inputs.recorded_at >= TimestampMicrosecond(1, None) AND TimestampMicrosecond(2, None) > bifrost.verification.execution_inputs.recorded_at';
+  expect(missingBounds(logical(both), 'logical_plan')).toEqual([]);
+  expect(missingBounds(physical('1 <= recorded_at@5 AND recorded_at@5 <= 2'), 'physical_plan')).toEqual([]);
+  expect(missingBounds(logical('bifrost.verification.execution_inputs.recorded_at < TimestampMicrosecond(2, None)'), 'logical_plan')).toEqual(['execution_inputs.recorded_at lower']);
+  expect(missingBounds(physical('recorded_at@5 < 2'), 'physical_plan')).toEqual(['execution_inputs.recorded_at lower']);
+  expect(missingBounds(physical('2 > recorded_at@5 AND recorded_at@5 <> 1'), 'physical_plan')).toEqual(['execution_inputs.recorded_at lower']);
+  expect(missingBounds(physical('recorded_at@5 >= 1'), 'physical_plan')).toEqual(['execution_inputs.recorded_at upper']);
+  expect(missingBounds(withoutInputLowerBound(logical(both)), 'logical_plan')).toEqual(['execution_inputs.recorded_at lower']);
+  expect(missingBounds(plan('FilterExec: recorded_at@5 >= 1 AND recorded_at@5 < 2 AND occurred_at@6 < 3 AND 4 >= ended_at@3'), 'physical_plan')).toEqual([
+    'execution_events.occurred_at lower',
+    'results.ended_at lower',
+  ]);
+  expect(unboundedScans(physical('recorded_at@5 < 2'))).toBe(1);
+  expect(unboundedScans(physical('recorded_at@5 >= 1 AND recorded_at@5 < 2'))).toBe(0);
+});
 /** Line `at`'s ancestors in an indented top-down plan tree. */
 const ancestorsOf = (lines: PlanLine[], at: number) => {
   const found: PlanLine[] = [];
@@ -941,21 +997,22 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
       for (const type of ['logical_plan', 'physical_plan'] as const) {
         const [lines, wideLines] = [planLines(narrow, type), planLines(wide, type)];
         expect(lines.length, `${label} ${type}: EXPLAIN returned this plan`).toBeGreaterThan(0);
-        const bounded = (each: PlanLine[]) => TIME_BOUNDS.filter((bound) => each.some((line) => compares(predicateOf(line), bound)));
-        const unboundedScans = (each: PlanLine[]) => each.filter((line) => isScan(line) && !TIME_BOUNDS.some((bound) => compares(predicateOf(line), bound))).length;
         const expressionAt = lines.flatMap((line, at) => (predicateOf(line).includes(execution) && /execution_id/.test(predicateOf(line)) ? [at] : []));
         const checkpoint = lines.filter((line) => (isJoin(line) || /^Filter(?:Exec)?:/.test(line.text)) && /result_id/.test(line.text));
         const summary = [
-          `bounds: ${lines.filter((line) => TIME_BOUNDS.some((bound) => compares(predicateOf(line), bound))).map((line) => line.text).join(' | ')}`,
+          `bounds: ${boundsIn(lines, type).join(', ')}; unfiltered ${boundsIn(wideLines, type).join(', ')}`,
           `expression: ${expressionAt.map((at) => lines[at].text).join(' | ')}`,
           `aggregates: ${lines.filter(isAggregate).map((line) => line.text).join(' | ')}`,
           `checkpoint: ${checkpoint.map((line) => line.text).join(' | ')}`,
           `unbounded scans: ${unboundedScans(lines)} filtered, ${unboundedScans(wideLines)} unfiltered`,
         ].join('\n');
         const why = (claim: string) => `${label} ${type}: ${claim}\n${summary}`;
-        expect(bounded(lines), why('every time window is a filter or scan comparison')).toEqual([...TIME_BOUNDS]);
-        expect(bounded(lines), why('bounds at least the unfiltered plan does')).toEqual(expect.arrayContaining(bounded(wideLines)));
+        expect(missingBounds(lines, type), why('both input bounds and each event and result lower bound are filter or scan comparisons')).toEqual([]);
+        expect(boundsIn(lines, type), why('bounds at least the unfiltered plan does')).toEqual(expect.arrayContaining(boundsIn(wideLines, type)));
         expect(unboundedScans(lines), why('no full-history scan beyond the unfiltered plan')).toBeLessThanOrEqual(unboundedScans(wideLines));
+        const stripped = withoutInputLowerBound(lines);
+        expect(missingBounds(stripped, type), why('this plan without only its input lower bound is rejected')).toEqual(['execution_inputs.recorded_at lower']);
+        expect(unboundedScans(stripped), why('this plan without only its input lower bound reads input history')).toBeGreaterThan(unboundedScans(lines));
         expect(expressionAt.length, why('the expression is applied at a filter or scan')).toBeGreaterThan(0);
         for (const at of expressionAt) expect(descendantsOf(lines, at).filter(isAggregate), why('the expression is never applied above aggregation')).toEqual([]);
         if (lines.some(isAggregate)) expect(expressionAt.some((at) => ancestorsOf(lines, at).some(isAggregate)), why('the expression is pushed below aggregation')).toBe(true);

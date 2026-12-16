@@ -3,8 +3,8 @@
 use datafusion::error::Result as DataFusionResult;
 
 use super::fold_record;
-use super::key::route_and_full;
-use super::t1::{BlockSink, T1};
+use super::key::{KeyHash, route_and_full};
+use super::t1::{BlockSink, T1, T1PoolRef};
 
 /// Copies `src.len()` 64-bit words into `dst` via direct register moves for
 /// widths `1..=8`, avoiding dynamic `copy_words`/`memcpy` calls on hot paths.
@@ -86,7 +86,81 @@ pub(super) fn eq_t1_words(a: &[u64], b: &[u64]) -> bool {
     }
 }
 
-impl T1<'_> {
+/// Scoped bypass writer for compact 4-word (`key_words == 2`,
+/// `route_words == 2`, no validity word) records `[fp_lo, fp_hi, count, rep]`,
+/// amortizing bypass-mode and descriptor validation across one drain.
+pub(crate) struct T1Bypass4Writer<'w, 'a> {
+    pool: T1PoolRef<'w, 'a>,
+}
+
+impl T1Bypass4Writer<'_, '_> {
+    /// Appends `[fp_lo, fp_hi, count, rep_word]` directly into its routed
+    /// partition slot, flushing and retrying once if the pool fills and
+    /// publishing only after slot initialization completes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError`] if flushing fails or the
+    /// pool remains unable to accept a single record after flushing.
+    #[inline]
+    pub(crate) fn push(
+        &mut self,
+        fp_lo: u64,
+        fp_hi: u64,
+        count: u64,
+        rep_word: u64,
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        let part = KeyHash::of(&[fp_lo, fp_hi]).partition(u32::from(self.pool.geo.pbits));
+        let write_slot = |dst: &mut [u64]| {
+            if let [d0, d1, d2, d3] = dst {
+                *d0 = fp_lo;
+                *d1 = fp_hi;
+                *d2 = count;
+                *d3 = rep_word;
+            }
+            Ok(())
+        };
+        if self.pool.try_append_with(4, part, write_slot)? {
+            return Ok(());
+        }
+        self.pool.flush_pool(4, sink, None)?;
+        if self.pool.try_append_with(4, part, write_slot)? {
+            return Ok(());
+        }
+        Err(datafusion::error::DataFusionError::ResourcesExhausted(
+            "T1 block pool exhausted even after flush".to_owned(),
+        ))
+    }
+}
+
+impl<'a> T1<'a> {
+    /// Returns `true` when `self` is in bypass mode with compact 4-word
+    /// (`key_words == 2`, `route_words == 2`, no validity word) records.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_bypass_4w_eligible(&self) -> bool {
+        self.is_bypass()
+            && self.desc.words == 4
+            && self.desc.key_words == 2
+            && self.desc.route_words == 2
+            && self.desc.validity.is_none()
+    }
+
+    /// Opens a [`T1Bypass4Writer`] once if eligible, or returns `Err(self)` so
+    /// callers validate eligibility once per drain without re-checking.
+    #[inline]
+    pub(crate) fn open_bypass_4w_or_general(
+        &mut self,
+    ) -> Result<T1Bypass4Writer<'_, 'a>, &mut Self> {
+        if self.is_bypass_4w_eligible() {
+            Ok(T1Bypass4Writer {
+                pool: self.pool_ref(),
+            })
+        } else {
+            Err(self)
+        }
+    }
     /// Pushes a fixed 3-word (`key_words == 2`) record directly into `T1`.
     ///
     /// # Errors

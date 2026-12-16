@@ -23,6 +23,7 @@ use crate::storage::file_cache::{
 };
 
 use super::{FusedDistinctRidersExec, ParallelScanProbe};
+use crate::oracle::engine::owner::PartitionInput as _;
 
 /// Writes one Arrow [`RecordBatch`] as a Vortex file into `store` at `path`.
 async fn write_vortex_batch_to_store(
@@ -1810,4 +1811,550 @@ async fn q09_direct_carried_and_mixed_riders_parity() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn distinct_work_diagnostics_counters_emitted() {
     owner_reuse_and_riders::run_distinct_work_diagnostics_counters().await;
+}
+
+/// Builds a grouped integer distinct layout with `SUM`, `COUNT(*)`, and `AVG` riders.
+fn build_r1_rider_pair_layout(dense_domain: Option<(i64, u32)>) -> Arc<DistinctEngineLayout> {
+    let spec = FusedDistinctSpec {
+        group_cols: vec![(0, DataType::Int32)],
+        distincts: vec![DistinctColSpec {
+            col_idx: 1,
+            val_kind: DistinctValKind::I64,
+            data_type: DataType::Int64,
+        }],
+        riders: vec![
+            RiderColSpec {
+                col_idx: Some(2),
+                kind: RiderKind::Sum {
+                    input_type: DataType::Int32,
+                    output_type: DataType::Int64,
+                },
+            },
+            RiderColSpec {
+                col_idx: None,
+                kind: RiderKind::CountStar,
+            },
+            RiderColSpec {
+                col_idx: Some(3),
+                kind: RiderKind::Avg {
+                    input_type: DataType::Int16,
+                },
+            },
+        ],
+        output_mode: AggregateOutputMode::Single,
+    };
+    Arc::new(
+        DistinctEngineLayout::try_new(&spec, None, false)
+            .expect("layout")
+            .with_domain_hints(Some(32), dense_domain),
+    )
+}
+
+/// Encodes one Round-1 pair record matching [`build_r1_rider_pair_layout`].
+fn encode_r1_rider_pair(
+    layout: &DistinctEngineLayout,
+    grp: Option<i32>,
+    uid: Option<i64>,
+    sum_val: Option<i64>,
+    avg_val: Option<i16>,
+) -> Vec<u64> {
+    let desc = &layout.fold.record;
+    let mut rec = vec![0_u64; desc.words()];
+    rec[0] = grp.map_or(0, |v| i64::from(v).cast_unsigned());
+    rec[1] = uid.map_or(0, i64::cast_unsigned);
+    rec[2] = u64::from(grp.is_none()) | (u64::from(uid.is_none()) << 1);
+    let mut null_seen = false;
+    if let Some(sv) = sum_val {
+        rec[3] = sv.cast_unsigned();
+        crate::oracle::engine::set_record_valid(desc, &mut rec, 0);
+    } else {
+        null_seen = true;
+    }
+    rec[4] = 1;
+    crate::oracle::engine::set_record_valid(desc, &mut rec, 1);
+    if let Some(av) = avg_val {
+        rec[5] = f64::from(av).to_bits();
+        rec[6] = 1;
+        crate::oracle::engine::set_record_valid(desc, &mut rec, 2);
+    } else {
+        null_seen = true;
+    }
+    rec[desc.sentinel()] = 1;
+    if null_seen {
+        crate::oracle::engine::set_record_null_seen(desc, &mut rec);
+    }
+    rec
+}
+
+/// Decodes and merges Stage-2 accumulators from an `r2_store` produced by
+/// `fold_and_convert_owner_r1` using [`build_r1_rider_pair_layout`].
+fn decode_r2_rider_accs(
+    layout: &DistinctEngineLayout,
+    store: &crate::oracle::engine::block_store::BlockStore,
+    parts: usize,
+) -> HashMap<Option<i64>, (i64, i64, i64, f64, u64)> {
+    let acc_desc = &layout.fold.accumulator;
+    let rw = acc_desc.words();
+    let mut out: HashMap<Option<i64>, (i64, i64, i64, f64, u64)> = HashMap::new();
+    for p in 0..parts {
+        let p_u32 = u32::try_from(p).unwrap_or(0);
+        let _ = store.visit_partition(p_u32, &mut |block| {
+            for acc in block.chunks_exact(rw) {
+                let key = if (acc[1] & 1) != 0 {
+                    None
+                } else {
+                    Some(i64::from_ne_bytes(acc[0].to_ne_bytes()))
+                };
+                let dc = i64::from_ne_bytes(acc[3].to_ne_bytes());
+                let sum_v = if crate::oracle::engine::record_valid(acc_desc, acc, 2) {
+                    i64::from_ne_bytes(acc[4].to_ne_bytes())
+                } else {
+                    0
+                };
+                let cnt_star = i64::from_ne_bytes(acc[5].to_ne_bytes());
+                let (avg_s, avg_c) = if crate::oracle::engine::record_valid(acc_desc, acc, 4) {
+                    (f64::from_bits(acc[6]), acc[7])
+                } else {
+                    (0.0, 0)
+                };
+                let e = out.entry(key).or_insert((0, 0, 0, 0.0, 0));
+                e.0 += dc;
+                e.1 += sum_v;
+                e.2 += cnt_star;
+                e.3 += avg_s;
+                e.4 += avg_c;
+            }
+            Ok(std::ops::ControlFlow::Continue(()))
+        });
+    }
+    out
+}
+
+#[test]
+fn r1_convert_duplicate_identities_and_null_uid_with_riders() {
+    let layout = build_r1_rider_pair_layout(Some((0, 16)));
+    let mut input =
+        crate::oracle::engine::owner::InMemoryPartitionInput::new(layout.fold.record.words());
+    let mut push = |part: u32, g: Option<i32>, u: Option<i64>, s: Option<i64>, a: Option<i16>| {
+        input.push_block(part, encode_r1_rider_pair(&layout, g, u, s, a));
+    };
+    push(0, Some(5), Some(100), Some(10), Some(20));
+    push(0, Some(5), None, Some(7), Some(10));
+    push(0, Some(6), None, Some(9), Some(12));
+    push(0, Some(5), Some(100), Some(15), Some(40));
+    push(0, Some(5), None, Some(3), None);
+    push(1, None, Some(200), Some(4), Some(8));
+    push(1, None, None, Some(6), Some(12));
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (store, _) = super::r1_convert::fold_and_convert_owner_r1(
+        &layout,
+        (2, 1),
+        &input,
+        &[0, 1],
+        (3, 8),
+        &pool,
+        &cancel,
+    )
+    .expect("fold");
+    let store = store.expect("store");
+    let got = decode_r2_rider_accs(&layout, &store, 8);
+    assert_eq!(got.get(&Some(5)), Some(&(1, 35, 4, 70.0, 3)));
+    assert_eq!(got.get(&Some(6)), Some(&(0, 9, 1, 12.0, 1)));
+    assert_eq!(got.get(&None), Some(&(1, 10, 2, 20.0, 2)));
+    drop(store);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
+fn r1_convert_out_of_domain_replay_discards_tentative_state() {
+    let layout = build_r1_rider_pair_layout(Some((0, 8)));
+    let mut input =
+        crate::oracle::engine::owner::InMemoryPartitionInput::new(layout.fold.record.words());
+    let mut push = |part: u32, g: Option<i32>, u: Option<i64>, s: Option<i64>, a: Option<i16>| {
+        input.push_block(part, encode_r1_rider_pair(&layout, g, u, s, a));
+    };
+    push(0, Some(1), Some(10), Some(5), Some(10));
+    push(1, Some(1), Some(20), Some(100), Some(20));
+    push(1, Some(2), Some(30), Some(50), Some(30));
+    push(1, Some(99), Some(40), Some(7), Some(14));
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (store, _) = super::r1_convert::fold_and_convert_owner_r1(
+        &layout,
+        (2, 1),
+        &input,
+        &[0, 1],
+        (3, 8),
+        &pool,
+        &cancel,
+    )
+    .expect("replay");
+    let store = store.expect("store");
+    let got = decode_r2_rider_accs(&layout, &store, 8);
+    assert_eq!(got.get(&Some(1)), Some(&(2, 105, 2, 30.0, 2)));
+    assert_eq!(got.get(&Some(2)), Some(&(1, 50, 1, 30.0, 1)));
+    assert_eq!(got.get(&Some(99)), Some(&(1, 7, 1, 14.0, 1)));
+    drop(store);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
+fn r1_convert_forced_subdivision_no_double_count() {
+    struct CapEst<'a>(
+        &'a crate::oracle::engine::owner::InMemoryPartitionInput,
+        usize,
+    );
+    impl crate::oracle::engine::owner::PartitionInput for CapEst<'_> {
+        fn estimated_records(&self, _: u32) -> usize {
+            self.1
+        }
+        fn visit_partition(
+            &self,
+            p: u32,
+            v: &mut dyn FnMut(&[u64]) -> datafusion::error::Result<std::ops::ControlFlow<()>>,
+        ) -> datafusion::error::Result<()> {
+            self.0.visit_partition(p, v)
+        }
+    }
+    let layout = build_r1_rider_pair_layout(Some((0, 16)));
+    let mut raw =
+        crate::oracle::engine::owner::InMemoryPartitionInput::new(layout.fold.record.words());
+    let mut block = Vec::new();
+    for i in 0..32_000_i64 {
+        let grp = if i % 25 == 0 {
+            None
+        } else {
+            Some((i % 8) as i32)
+        };
+        let uid = if i % 17 == 0 { None } else { Some(i % 29_500) };
+        block.extend_from_slice(&encode_r1_rider_pair(&layout, grp, uid, Some(2), Some(4)));
+    }
+    raw.push_block(0, block);
+    let input = CapEst(&raw, 4_000);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 << 20));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (store, stats) = super::r1_convert::fold_and_convert_owner_r1(
+        &layout,
+        (2, 1),
+        &input,
+        &[0],
+        (3, 8),
+        &pool,
+        &cancel,
+    )
+    .expect("subdivided");
+    assert!(stats.sub_retries > 0, "expected forced 8-way subdivision");
+    let store = store.expect("store");
+    let got = decode_r2_rider_accs(&layout, &store, 8);
+    let total_cnt_star: i64 = got.values().map(|v| v.2).sum();
+    let total_sum: i64 = got.values().map(|v| v.1).sum();
+    assert_eq!((total_cnt_star, total_sum), (32_000, 64_000));
+    drop(store);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
+fn r1_convert_sparse_domain_declines_dense_cleanly() {
+    let layout = build_r1_rider_pair_layout(Some((0, 1_000_000)));
+    let mut input =
+        crate::oracle::engine::owner::InMemoryPartitionInput::new(layout.fold.record.words());
+    input.push_block(
+        0,
+        encode_r1_rider_pair(&layout, Some(0), Some(1), Some(3), Some(6)),
+    );
+    input.push_block(
+        0,
+        encode_r1_rider_pair(&layout, Some(999_999), Some(1), Some(5), Some(10)),
+    );
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (store, _) = super::r1_convert::fold_and_convert_owner_r1(
+        &layout,
+        (2, 1),
+        &input,
+        &[0],
+        (3, 8),
+        &pool,
+        &cancel,
+    )
+    .expect("sparse");
+    let store = store.expect("store");
+    let got = decode_r2_rider_accs(&layout, &store, 8);
+    assert_eq!(got.get(&Some(0)), Some(&(1, 3, 1, 6.0, 1)));
+    assert_eq!(got.get(&Some(999_999)), Some(&(1, 5, 1, 10.0, 1)));
+    drop(store);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
+fn b2_joint_direct_reservation_and_adaptive_ratio_sizing() {
+    use crate::oracle::engine::distinct::{joint_direct_pair_fit, select_direct_acc_cap};
+    use crate::oracle::engine::owner::{OwnerFold, PartitionEntry};
+    use crate::oracle::engine::region::{GroupKeyKind, OwnerPlan, OwnerRegion, ResultForm};
+    use crate::oracle::memory::TrackedReservation;
+
+    assert_eq!(joint_direct_pair_fit(512, 4, 4, 0, 0), Some(64));
+    assert_eq!(select_direct_acc_cap(64, 50, 64, 0, 0), 64);
+    assert_eq!(select_direct_acc_cap(128, 100, 128, 10, 100), 32);
+
+    let spec = FusedDistinctSpec {
+        group_cols: vec![(0, DataType::Utf8)],
+        distincts: vec![DistinctColSpec {
+            col_idx: 1,
+            val_kind: DistinctValKind::I64,
+            data_type: DataType::Int64,
+        }],
+        riders: Vec::new(),
+        output_mode: AggregateOutputMode::Single,
+    };
+    let layout = DistinctEngineLayout::try_new(&spec, None, true).expect("layout");
+    let plan = OwnerPlan {
+        fold: layout.fold.clone(),
+        group_key: GroupKeyKind::Bytes,
+        groups: 64,
+        rows: Some(128),
+        pbits: 2,
+        result: ResultForm::Runs,
+        dense: None,
+        owners: 1,
+        table_cap_override: None,
+        key_cmp: None,
+    };
+    let rw = plan.fold.record.words();
+    let mut input = crate::oracle::engine::owner::InMemoryPartitionInput::new(rw);
+    for part in 0..2_u32 {
+        let mut blk = Vec::new();
+        for i in 0..40_u64 {
+            let mut rec = vec![0_u64; rw];
+            rec[0] = (i % 4) + 1;
+            rec[1] = 1;
+            rec[2] = i;
+            rec[4] = 1;
+            rec[5] = 1;
+            blk.extend_from_slice(&rec);
+        }
+        input.push_block(part, blk);
+    }
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let reg =
+        OwnerRegion::try_open(TrackedReservation::new("b2", &pool), 256 << 10, &plan).expect("reg");
+    let sched = [
+        PartitionEntry {
+            partition: 0,
+            input: &input,
+        },
+        PartitionEntry {
+            partition: 1,
+            input: &input,
+        },
+    ];
+    let mut fold = OwnerFold::try_open_group_colocated(
+        plan,
+        reg,
+        &sched,
+        None,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .expect("fold");
+    fold.fold_scheduled().expect("scheduled");
+    assert!(!fold.round2_flushed());
+    let out = fold.finish().expect("finish");
+    drop(out);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
+fn b3_carried_runs_across_tile_boundaries_and_null_riders() {
+    let layout = build_r1_rider_pair_layout(None);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let mut worker = EngineIngestWorker::try_new(
+        Arc::clone(&layout),
+        0,
+        16,
+        3_000,
+        1,
+        &pool,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .expect("worker");
+
+    let n = 3_000_usize;
+    let grp: Vec<Option<i32>> = (0..n)
+        .map(|i| {
+            if i < 1_500 {
+                Some(7)
+            } else if i < 2_500 {
+                Some(8)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let uid: Vec<Option<i64>> = (0..n)
+        .map(|i| if i < 2_200 { Some(42) } else { None })
+        .collect();
+    let sum_col: Vec<Option<i32>> = (0..n).map(|i| (i % 3 != 0).then_some(2)).collect();
+    let avg_col: Vec<Option<i16>> = (0..n).map(|i| (i % 5 != 0).then_some(10)).collect();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int32, true),
+        Field::new("u", DataType::Int64, true),
+        Field::new("s", DataType::Int32, true),
+        Field::new("a", DataType::Int16, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(arrow::array::Int32Array::from(grp)),
+            Arc::new(Int64Array::from(uid)),
+            Arc::new(arrow::array::Int32Array::from(sum_col)),
+            Arc::new(arrow::array::Int16Array::from(avg_col)),
+        ],
+    )
+    .expect("batch");
+    worker.consume_arrow_batch(&batch).expect("ingest");
+    let res = worker.finish().expect("finish");
+    assert_eq!(res.input_rows, 3_000);
+    assert_eq!(res.emitted_pairs, 4);
+    let (mut tot_sum, mut tot_cnt, mut tot_avg_s, mut tot_avg_c) = (0_i64, 0_u64, 0.0_f64, 0_u64);
+    let rw = layout.fold.record.words();
+    for p in 0..(1_usize << res.pbits) {
+        let _ = res
+            .block_store
+            .visit_partition(u32::try_from(p).unwrap_or(0), &mut |blk| {
+                for r in blk.chunks_exact(rw) {
+                    tot_sum += i64::from_ne_bytes(r[3].to_ne_bytes());
+                    tot_cnt += r[4];
+                    tot_avg_s += f64::from_bits(r[5]);
+                    tot_avg_c += r[6];
+                }
+                Ok(std::ops::ControlFlow::Continue(()))
+            });
+    }
+    assert_eq!(
+        (tot_sum, tot_cnt, tot_avg_s, tot_avg_c),
+        (4_000, 3_000, 24_000.0, 2_400)
+    );
+    drop(res);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Verifies cross-dictionary equal strings and skewed groups match SQL baseline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_dictionary_equal_strings_and_skewed_groups_parity() {
+    owner_reuse_and_riders::run_cross_dict_equal_strings_and_skewed_groups().await;
+}
+
+#[test]
+fn r1_convert_declines_separate_tentative_above_4mib_combined_ceiling() {
+    // span=32_000, acc_rw=9 -> dense_bytes ~2.43 MiB (< 4 MiB singly, > 4 MiB combined).
+    let layout = build_r1_rider_pair_layout(Some((0, 32_000)));
+    let mut input =
+        crate::oracle::engine::owner::InMemoryPartitionInput::new(layout.fold.record.words());
+    input.push_block(
+        0,
+        encode_r1_rider_pair(&layout, Some(5), Some(10), Some(3), Some(6)),
+    );
+    input.push_block(
+        1,
+        encode_r1_rider_pair(&layout, Some(5), Some(10), Some(7), Some(14)),
+    );
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (store, _) = super::r1_convert::fold_and_convert_owner_r1(
+        &layout,
+        (2, 1),
+        &input,
+        &[0, 1],
+        (3, 8),
+        &pool,
+        &cancel,
+    )
+    .expect("combined ceiling decline falls back cleanly");
+    let store = store.expect("store");
+    let got = decode_r2_rider_accs(&layout, &store, 8);
+    assert_eq!(got.get(&Some(5)), Some(&(2, 10, 2, 20.0, 2)));
+    drop(store);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
+fn b2_failed_joint_admission_retains_ordinary_pair_capacity() {
+    use crate::oracle::engine::owner::{OwnerFold, PartitionEntry};
+    use crate::oracle::engine::region::{
+        GroupKeyKind, OwnerPlan, OwnerRegion, RUN_OFF, ResultForm,
+    };
+    use crate::oracle::memory::TrackedReservation;
+
+    let spec = FusedDistinctSpec {
+        group_cols: vec![(0, DataType::Utf8)],
+        distincts: vec![DistinctColSpec {
+            col_idx: 1,
+            val_kind: DistinctValKind::I64,
+            data_type: DataType::Int64,
+        }],
+        riders: Vec::new(),
+        output_mode: AggregateOutputMode::Single,
+    };
+    let layout = DistinctEngineLayout::try_new(&spec, None, true).expect("layout");
+    let plan = OwnerPlan {
+        fold: layout.fold.clone(),
+        group_key: GroupKeyKind::Bytes,
+        groups: 64,
+        rows: Some(128),
+        pbits: 2,
+        result: ResultForm::Runs,
+        dense: None,
+        owners: 1,
+        table_cap_override: None,
+        key_cmp: None,
+    };
+    let rw = plan.fold.record.words();
+    let mut input = crate::oracle::engine::owner::InMemoryPartitionInput::new(rw);
+    let mut blk = Vec::new();
+    // 50 unique pairs fits ord_fit=64 (full_at=56), but fails joint_fit=32 (full_at=28).
+    for i in 0..50_u64 {
+        let mut rec = vec![0_u64; rw];
+        rec[0] = (i % 5) + 1;
+        rec[1] = 1;
+        rec[2] = i;
+        rec[4] = 1;
+        rec[5] = 1;
+        blk.extend_from_slice(&rec);
+    }
+    input.push_block(0, blk);
+    // table_bytes ~3072 B -> ord_fit=64 (rw=6 -> 48B*64=3072B).
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let reg = OwnerRegion::try_open(
+        TrackedReservation::new("b2_no_joint", &pool),
+        RUN_OFF + 8_192 + 12_288,
+        &plan,
+    )
+    .expect("reg");
+    let sched = [PartitionEntry {
+        partition: 0,
+        input: &input,
+    }];
+    let mut fold = OwnerFold::try_open_group_colocated(
+        plan,
+        reg,
+        &sched,
+        None,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .expect("fold");
+    fold.disable_joint_direct();
+    let subs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let subs_c = Arc::clone(&subs);
+    fold.set_sub_observer(move |_, _, depth, _| {
+        if depth > 0 {
+            subs_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    fold.fold_scheduled().expect("scheduled");
+    assert_eq!(subs.load(std::sync::atomic::Ordering::Relaxed), 0);
+    drop(fold.finish().expect("finish"));
+    assert_eq!(pool.reserved(), 0);
 }

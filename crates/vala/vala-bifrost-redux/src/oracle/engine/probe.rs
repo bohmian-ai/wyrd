@@ -4,6 +4,7 @@
 use std::ops::ControlFlow;
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
 
 use super::distinct::{
     acc_key_eq, acc_key_hashes, fold_pair_into_distinct_accumulator,
@@ -22,6 +23,12 @@ use super::{DistinctDesc, FoldDesc, RecordDesc, copy_words, fold_record};
 /// Cancellation check cadence inside table probing loops.
 const CANCEL_POLL_INTERVAL: usize = 1024;
 
+/// Lookahead ring depth (in eligible records) for software-pipelined table probing.
+const PROBE_RING_LEN: usize = 16;
+
+/// Bitmask for indexing into the power-of-two [`PROBE_RING_LEN`] ring buffer.
+const PROBE_RING_MASK: usize = PROBE_RING_LEN - 1;
+
 /// Maximum entries per open-addressed hash table fill (~87.5%, matching `owner.rs`).
 #[inline]
 #[must_use]
@@ -39,6 +46,7 @@ fn keys_equal<const KW: usize>(a: &[u64], b: &[u64]) -> bool {
         2 => a[0] == b[0] && a[1] == b[1],
         3 => a[0] == b[0] && a[1] == b[1] && a[2] == b[2],
         4 => a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3],
+        5 => a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] && a[4] == b[4],
         _ => a[..KW] == b[..KW],
     }
 }
@@ -70,8 +78,33 @@ fn hash_fixed<const KW: usize>(words: &[u64]) -> KeyHash {
             s.push(words[3]);
             s.finish()
         }
+        5 => {
+            let mut s = KeyHashStream::new(5);
+            s.push(words[0]);
+            s.push(words[1]);
+            s.push(words[2]);
+            s.push(words[3]);
+            s.push(words[4]);
+            s.finish()
+        }
         _ => KeyHash::of(&words[..KW]),
     }
+}
+
+/// Immutable per-block probing geometry hoisted out of [`TableProbe`] loops.
+#[derive(Clone, Copy)]
+struct ProbeLoopParams {
+    rw: usize,
+    cap: usize,
+    cap_bits: u32,
+    mask: usize,
+    sentinel: usize,
+    route_words: usize,
+    pbits: u32,
+    depth: u32,
+    sub: u64,
+    used_bits: u32,
+    full_at: usize,
 }
 
 /// Reusable linear-probing table visitor folding blocks from [`super::owner::PartitionInput`]
@@ -127,9 +160,9 @@ impl TableProbe<'_> {
             (3, 5) => self.visit_block_spec::<3, 5, false>(block),
             (3, 6) => self.visit_block_spec::<3, 6, false>(block),
             (4, 5) => self.visit_block_spec::<4, 5, false>(block),
-            (4, 6) => self.visit_block_spec::<4, 6, false>(block),
+            (4, 6) => self.visit_block_spec_pipelined::<4, 6, false>(block),
             (5, 6) => self.visit_block_spec::<5, 6, false>(block),
-            (5, 7) => self.visit_block_spec::<5, 7, false>(block),
+            (5, 7) => self.visit_block_spec_pipelined::<5, 7, false>(block),
             (5, 8) => self.visit_block_spec::<5, 8, false>(block),
             (1, _) => self.visit_block_spec::<1, 0, false>(block),
             (2, _) => self.visit_block_spec::<2, 0, false>(block),
@@ -140,71 +173,188 @@ impl TableProbe<'_> {
         }
     }
 
-    /// Width-specialized probe loop for `KW in 1..=4` and optional constant
+    /// Captures immutable table geometry for one block pass.
+    #[inline]
+    fn loop_params<const RW: usize>(&self) -> ProbeLoopParams {
+        ProbeLoopParams {
+            rw: if RW > 0 { RW } else { self.desc.words() },
+            cap: self.cap,
+            cap_bits: self.cap.trailing_zeros(),
+            mask: self.cap - 1,
+            sentinel: self.desc.sentinel(),
+            route_words: self.desc.route_words,
+            pbits: u32::from(self.pbits),
+            depth: u32::from(self.depth),
+            sub: self.sub,
+            used_bits: self.used_bits,
+            full_at: self.full_at,
+        }
+    }
+
+    /// Checks cancellation cadence, filters `rec` by subdivision when
+    /// `params.depth > 0`, and returns its home slot on match.
+    #[inline]
+    fn prepare_slot<const KW: usize>(
+        &mut self,
+        rec: &[u64],
+        params: ProbeLoopParams,
+    ) -> DataFusionResult<Option<usize>> {
+        if self.processed.is_multiple_of(CANCEL_POLL_INTERVAL) {
+            self.cancel.check_hot(self.processed)?;
+        }
+        self.processed += 1;
+
+        let full_hash = if params.depth == 0 {
+            hash_fixed::<KW>(rec)
+        } else if params.route_words >= KW {
+            let h = hash_fixed::<KW>(rec);
+            if h.sub(params.pbits, params.depth) != params.sub {
+                return Ok(None);
+            }
+            h
+        } else {
+            let rh = KeyHash::of(&rec[..params.route_words]);
+            if rh.sub(params.pbits, params.depth) != params.sub {
+                return Ok(None);
+            }
+            hash_fixed::<KW>(rec)
+        };
+        Ok(Some(full_hash.home(params.cap_bits, params.used_bits)))
+    }
+
+    /// Probes `self.table` starting at `home_slot` and inserts or folds `rec`,
+    /// returning `ControlFlow::Break(())` on reaching `params.full_at`.
+    #[inline]
+    fn probe_one_slot<const KW: usize, const RW: usize, const PURE_DEDUP: bool>(
+        &mut self,
+        rec: &[u64],
+        home_slot: usize,
+        params: ProbeLoopParams,
+    ) -> DataFusionResult<ControlFlow<()>> {
+        let rw = if RW > 0 { RW } else { params.rw };
+        let mut slot = home_slot;
+        for _ in 0..params.cap {
+            if self.ops.is_multiple_of(CANCEL_POLL_INTERVAL) {
+                self.cancel.check_hot(self.ops)?;
+            }
+            self.ops += 1;
+            let off = slot * rw;
+            if self.table[off + params.sentinel] == 0 {
+                if self.table_len >= params.full_at {
+                    self.filled = true;
+                    return Ok(ControlFlow::Break(()));
+                }
+                copy_words(&mut self.table[off..off + rw], rec);
+                self.table_len += 1;
+                self.observed_n += 1;
+                break;
+            }
+            if keys_equal::<KW>(&self.table[off..off + KW], rec) {
+                if !PURE_DEDUP || rec[params.sentinel] != 1 {
+                    fold_record(self.desc, &mut self.table[off..off + rw], rec)?;
+                }
+                self.observed_n += 1;
+                break;
+            }
+            slot = (slot + 1) & params.mask;
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// Software-pipelined fixed-width probe loop using a stack-resident
+    /// 16-entry `(rec_off, home_slot)` prefetch ring in strict input order.
+    fn visit_block_spec_pipelined<const KW: usize, const RW: usize, const PURE_DEDUP: bool>(
+        &mut self,
+        block: &[u64],
+    ) -> DataFusionResult<ControlFlow<()>> {
+        let params = self.loop_params::<RW>();
+        let rw = params.rw;
+        let n_recs = block.len() / rw;
+        let mut ring = [(0_usize, 0_usize); PROBE_RING_LEN];
+        let mut head = 0_usize;
+        let mut tail = 0_usize;
+        let mut next_idx = 0_usize;
+
+        while (tail - head) < PROBE_RING_LEN && next_idx < n_recs {
+            let rec_off = next_idx * rw;
+            next_idx += 1;
+            if let Some(home_slot) =
+                self.prepare_slot::<KW>(&block[rec_off..rec_off + rw], params)?
+            {
+                prefetch_slice_element(self.table, home_slot * rw);
+                ring[tail & PROBE_RING_MASK] = (rec_off, home_slot);
+                tail += 1;
+            }
+        }
+
+        while next_idx < n_recs {
+            let mut next_entry = None;
+            while next_idx < n_recs {
+                let rec_off = next_idx * rw;
+                next_idx += 1;
+                if let Some(home_slot) =
+                    self.prepare_slot::<KW>(&block[rec_off..rec_off + rw], params)?
+                {
+                    prefetch_slice_element(self.table, home_slot * rw);
+                    next_entry = Some((rec_off, home_slot));
+                    break;
+                }
+            }
+            let Some(entry) = next_entry else {
+                break;
+            };
+            if head < tail {
+                let (old_off, old_slot) = ring[head & PROBE_RING_MASK];
+                head += 1;
+                if self
+                    .probe_one_slot::<KW, RW, PURE_DEDUP>(
+                        &block[old_off..old_off + rw],
+                        old_slot,
+                        params,
+                    )?
+                    .is_break()
+                {
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+            ring[tail & PROBE_RING_MASK] = entry;
+            tail += 1;
+        }
+
+        while head < tail {
+            let (old_off, old_slot) = ring[head & PROBE_RING_MASK];
+            head += 1;
+            if self
+                .probe_one_slot::<KW, RW, PURE_DEDUP>(
+                    &block[old_off..old_off + rw],
+                    old_slot,
+                    params,
+                )?
+                .is_break()
+            {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// Width-specialized probe loop for `KW in 1..=5` and optional constant
     /// record width `RW` (`0` uses runtime `self.desc.words()`).
     fn visit_block_spec<const KW: usize, const RW: usize, const PURE_DEDUP: bool>(
         &mut self,
         block: &[u64],
     ) -> DataFusionResult<ControlFlow<()>> {
-        let rw = if RW > 0 { RW } else { self.desc.words() };
-        let cap = self.cap;
-        let cap_bits = cap.trailing_zeros();
-        let mask = cap - 1;
-        let sentinel = self.desc.sentinel();
-        let route_words = self.desc.route_words;
-        let pbits = u32::from(self.pbits);
-        let depth = u32::from(self.depth);
-        let sub = self.sub;
-        let used_bits = self.used_bits;
-        let full_at = self.full_at;
-
+        let params = self.loop_params::<RW>();
+        let rw = params.rw;
         for rec in block.chunks_exact(rw) {
-            if self.processed.is_multiple_of(CANCEL_POLL_INTERVAL) {
-                self.cancel.check_hot(self.processed)?;
-            }
-            self.processed += 1;
-
-            let full_hash = if depth == 0 {
-                hash_fixed::<KW>(rec)
-            } else if route_words >= KW {
-                let h = hash_fixed::<KW>(rec);
-                if h.sub(pbits, depth) != sub {
-                    continue;
-                }
-                h
-            } else {
-                let rh = KeyHash::of(&rec[..route_words]);
-                if rh.sub(pbits, depth) != sub {
-                    continue;
-                }
-                hash_fixed::<KW>(rec)
+            let Some(slot) = self.prepare_slot::<KW>(rec, params)? else {
+                continue;
             };
-
-            let mut slot = full_hash.home(cap_bits, used_bits);
-            for _ in 0..cap {
-                if self.ops.is_multiple_of(CANCEL_POLL_INTERVAL) {
-                    self.cancel.check_hot(self.ops)?;
-                }
-                self.ops += 1;
-                let off = slot * rw;
-                if self.table[off + sentinel] == 0 {
-                    if self.table_len >= full_at {
-                        self.filled = true;
-                        return Ok(ControlFlow::Break(()));
-                    }
-                    copy_words(&mut self.table[off..off + rw], rec);
-                    self.table_len += 1;
-                    self.observed_n += 1;
-                    break;
-                }
-                if keys_equal::<KW>(&self.table[off..off + KW], rec) {
-                    if !PURE_DEDUP || rec[sentinel] != 1 {
-                        fold_record(self.desc, &mut self.table[off..off + rw], rec)?;
-                    }
-                    self.observed_n += 1;
-                    break;
-                }
-                slot = (slot + 1) & mask;
+            if self
+                .probe_one_slot::<KW, RW, PURE_DEDUP>(rec, slot, params)?
+                .is_break()
+            {
+                return Ok(ControlFlow::Break(()));
             }
         }
         Ok(ControlFlow::Continue(()))
@@ -470,4 +620,187 @@ pub(super) fn reduce_src_into_result(
     sink.header.write_to(sink.result);
     *sink.cancel_ops = poll.ops();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::oracle::engine::SlotKind;
+
+    fn make_q18_test_desc(kw: usize) -> RecordDesc {
+        RecordDesc::try_new(
+            kw,
+            kw,
+            &[SlotKind::Count, SlotKind::MinCode],
+            Some(0),
+            false,
+        )
+        .expect("record desc")
+    }
+
+    fn make_block_records(kw: usize, rw: usize, rows: &[(Vec<u64>, u64, u64)]) -> Vec<u64> {
+        let mut out = Vec::with_capacity(rows.len() * rw);
+        for (keys, count, min_code) in rows {
+            assert_eq!(keys.len(), kw);
+            out.extend_from_slice(keys);
+            out.push(*count);
+            out.push(*min_code);
+        }
+        out
+    }
+
+    fn collect_table_map(table: &[u64], desc: &RecordDesc) -> BTreeMap<Vec<u64>, (u64, u64)> {
+        let rw = desc.words();
+        let kw = desc.key_words;
+        let sentinel = desc.sentinel();
+        let mut map = BTreeMap::new();
+        for slot in table.chunks_exact(rw) {
+            if slot[sentinel] != 0 {
+                let prev = map.insert(slot[..kw].to_vec(), (slot[sentinel], slot[sentinel + 1]));
+                assert!(prev.is_none(), "duplicate key in table");
+            }
+        }
+        map
+    }
+
+    fn assert_pipelined_matches_scalar(
+        desc: &RecordDesc,
+        cap: usize,
+        full_at: usize,
+        route: (u8, u8, u64, u32),
+        block: &[u64],
+    ) {
+        let (pbits, depth, sub, used_bits) = route;
+        let rw = desc.words();
+        let cancel = CancelFlag::new(CancellationToken::new());
+        let mut t_pipe = vec![0_u64; cap * rw];
+        let mut p_pipe = TableProbe {
+            table: &mut t_pipe,
+            desc,
+            cancel: &cancel,
+            cap,
+            full_at,
+            used_bits,
+            pbits,
+            depth,
+            sub,
+            pure_dedup: false,
+            table_len: 0,
+            observed_n: 0,
+            filled: false,
+            processed: 0,
+            ops: 0,
+        };
+        let cf_pipe = p_pipe.visit_block(block).expect("pipelined probe");
+
+        let mut t_scal = vec![0_u64; cap * rw];
+        let mut p_scal = TableProbe {
+            table: &mut t_scal,
+            desc,
+            cancel: &cancel,
+            cap,
+            full_at,
+            used_bits,
+            pbits,
+            depth,
+            sub,
+            pure_dedup: false,
+            table_len: 0,
+            observed_n: 0,
+            filled: false,
+            processed: 0,
+            ops: 0,
+        };
+        let cf_scal = match desc.key_words {
+            4 => p_scal
+                .visit_block_spec::<4, 6, false>(block)
+                .expect("scalar 4"),
+            5 => p_scal
+                .visit_block_spec::<5, 7, false>(block)
+                .expect("scalar 5"),
+            _ => unreachable!("unexpected test kw"),
+        };
+
+        assert_eq!(cf_pipe.is_break(), cf_scal.is_break());
+        assert_eq!(p_pipe.filled, p_scal.filled);
+        assert_eq!(p_pipe.table_len, p_scal.table_len);
+        assert_eq!(p_pipe.observed_n, p_scal.observed_n);
+        assert_eq!(p_pipe.ops, p_scal.ops);
+        assert_eq!(
+            collect_table_map(&t_pipe, desc),
+            collect_table_map(&t_scal, desc)
+        );
+        assert_eq!(t_pipe, t_scal);
+    }
+
+    #[test]
+    fn pipelined_probe_matches_scalar_with_collisions_and_folding() {
+        for kw in [4_usize, 5] {
+            let desc = make_q18_test_desc(kw);
+            let rw = desc.words();
+            let mut rows = Vec::new();
+            for i in 0_u64..80 {
+                let k = i % 24;
+                let mut key = vec![k, k.wrapping_mul(3), k.wrapping_add(7), k ^ 0x55];
+                if kw == 5 {
+                    key.push(k & 1);
+                }
+                rows.push((key, (i % 3) + 1, 500 - i));
+            }
+            let block = make_block_records(kw, rw, &rows);
+            assert_pipelined_matches_scalar(&desc, 32, fill_threshold(32), (2, 0, 0, 2), &block);
+        }
+    }
+
+    #[test]
+    fn pipelined_probe_matches_scalar_across_subdivision_and_ring_boundaries() {
+        for kw in [4_usize, 5] {
+            let desc = make_q18_test_desc(kw);
+            let rw = desc.words();
+            let mut rows = Vec::new();
+            for i in 0_u64..64 {
+                let mut key = vec![i % 20, i * 11, i + 3, 9];
+                if kw == 5 {
+                    key.push(i % 2);
+                }
+                rows.push((key, 1, 1_000 - i));
+            }
+            let block = make_block_records(kw, rw, &rows);
+            for len in [0_usize, 1, 15, 16, 17, 33, 64] {
+                let slice = &block[..len * rw];
+                for sub in [0_u64, 1, 5] {
+                    assert_pipelined_matches_scalar(
+                        &desc,
+                        32,
+                        fill_threshold(32),
+                        (2, 1, sub, 5),
+                        slice,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pipelined_probe_matches_scalar_on_forced_table_exhaustion() {
+        for kw in [4_usize, 5] {
+            let desc = make_q18_test_desc(kw);
+            let rw = desc.words();
+            let mut rows = Vec::new();
+            for i in 0_u64..48 {
+                let mut key = vec![i + 100, i * 17, i ^ 0xAA, 1];
+                if kw == 5 {
+                    key.push(0);
+                }
+                rows.push((key, 1, i + 10));
+            }
+            let block = make_block_records(kw, rw, &rows);
+            assert_pipelined_matches_scalar(&desc, 16, 12, (2, 0, 0, 2), &block);
+            assert_pipelined_matches_scalar(&desc, 32, 20, (2, 0, 0, 2), &block);
+        }
+    }
 }

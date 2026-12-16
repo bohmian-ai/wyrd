@@ -416,3 +416,294 @@ async fn engine_pass2_projected_nullable_tail_separates_null_and_zero_at_16_part
     drop((eng_batch, eng_res, comp_batch, comp_res));
     assert_eq!(pool.reserved(), 0);
 }
+
+/// Builds a mixed-admission nullable `i64` admit set containing `0`, `42`, and
+/// optionally `NULL`.
+fn build_mixed_i64_admit_set(admit_null: bool, pool: &Arc<dyn MemoryPool>) -> CompactAdmitSet {
+    let set = FlatU64AdmitSet::try_from_keys(
+        vec![0_u64, 42_u64],
+        admit_null,
+        10,
+        FusedReservation::new("test_a1_admit", pool),
+        None,
+    )
+    .expect("build admit set");
+    CompactAdmitSet::I64(set)
+}
+
+/// Return values from [`run_direct_i64_scalar_probe`].
+struct DirectProbeTestResult {
+    arrow_arr: Option<arrow::array::ArrayRef>,
+    populated: bool,
+    rows: Vec<u32>,
+    vals: Vec<Option<i64>>,
+}
+
+/// Probes `field_arr[base_off..base_off + base_len]` directly into `DecodedFixedCol::I64`.
+fn run_direct_i64_scalar_probe(
+    field_arr: &vortex::array::ArrayRef,
+    base_off: usize,
+    base_len: usize,
+    ancestor: &vortex::array::validity::Validity,
+    admit_set: &CompactAdmitSet,
+    pool: &Arc<dyn MemoryPool>,
+) -> DataFusionResult<DirectProbeTestResult> {
+    let vx_session = vortex::session::VortexSession::empty();
+    let mut vx_ctx = vx_session.create_execution_ctx();
+    let mut aux_res = FusedReservation::new("test_a1_aux", pool);
+    let mut scratch = ScalarTileScratch::default();
+    let mut admitted_rows = Vec::new();
+    let mut fixed = DecodedFixedCol::I64 { vals: Vec::new() };
+    let mut pctx = Pass2ScalarProbeCtx {
+        admission: admit_set,
+        aux_reservation: &mut aux_res,
+        scratch: &mut scratch,
+        admitted_rows: &mut admitted_rows,
+        admitted_fixed: Some(&mut fixed),
+        extra_fixed_bytes: 0,
+        ctx: &mut vx_ctx,
+        cancel: None,
+    };
+    let _ = pre_admit_aux_buffers(&mut pctx, (2, 0), base_len, true)?;
+    let (arrow_arr, populated) =
+        probe_vortex_scalar_column(field_arr, base_off, base_len, ancestor, &mut pctx)?;
+    let DecodedFixedCol::I64 { vals } = fixed else {
+        unreachable!("expected I64 DecodedFixedCol");
+    };
+    let peak_ok = aux_res.reserved() >= vals.capacity().saturating_mul(size_of::<Option<i64>>());
+    assert!(peak_ok, "aux_reservation must cover DecodedFixedCol capacity");
+    drop(scratch);
+    drop(aux_res);
+    Ok(DirectProbeTestResult {
+        arrow_arr,
+        populated,
+        rows: admitted_rows,
+        vals,
+    })
+}
+
+/// Verifies Pass-2 prepared scalar probing populates `DecodedFixedCol::I64`
+/// directly across nonzero span offsets, partial tiles, `0`, and `NULL`s.
+#[test]
+fn pass2_prepared_probe_direct_i64_partial_tiles_nulls_zero_and_offset() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let total = 1_200_usize;
+    let raw: Vec<Option<i64>> = (0..total)
+        .map(|i| match i % 5 {
+            0 => Some(0),
+            1 => None,
+            2 => Some(42),
+            3 => Some(-7),
+            _ => Some(99),
+        })
+        .collect();
+    let arr = PrimitiveArray::from_option_iter(raw.iter().copied()).into_array();
+    let (base_off, base_len) = (17_usize, 1_100_usize);
+    for admit_null in [false, true] {
+        let admit = build_mixed_i64_admit_set(admit_null, &pool);
+        let res = run_direct_i64_scalar_probe(
+            &arr,
+            base_off,
+            base_len,
+            &vortex::array::validity::Validity::NonNullable,
+            &admit,
+            &pool,
+        )
+        .expect("probe ok");
+        assert!(res.arrow_arr.is_none());
+        assert!(res.populated, "prepared primitive span must populate DecodedFixedCol");
+        let expected: Vec<(u32, Option<i64>)> = raw[base_off..base_off + base_len]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| {
+                let ok = match v {
+                    None => admit_null,
+                    Some(x) => x == 0 || x == 42,
+                };
+                ok.then_some((u32::try_from(i).expect("u32"), v))
+            })
+            .collect();
+        let actual: Vec<(u32, Option<i64>)> = res.rows.into_iter().zip(res.vals).collect();
+        assert_eq!(actual, expected);
+    }
+}
+
+/// Verifies `DecodedFixedCol::U64` direct population on partial tiles with
+/// nonzero span offset and mixed admission.
+#[test]
+fn pass2_prepared_probe_direct_u64_partial_tile_and_offset() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let set = FlatU64AdmitSet::try_from_keys(
+        vec![0_u64, 77_u64],
+        false,
+        8,
+        FusedReservation::new("test_u64_admit", &pool),
+        None,
+    )
+    .expect("admit");
+    let admit = CompactAdmitSet::U64(set);
+    let raw: Vec<u64> = (0..1_100_usize)
+        .map(|i| match i % 3 {
+            0 => 0,
+            1 => 77,
+            _ => 555,
+        })
+        .collect();
+    let arr = PrimitiveArray::from_iter(raw.iter().copied()).into_array();
+    let vx_session = vortex::session::VortexSession::empty();
+    let mut vx_ctx = vx_session.create_execution_ctx();
+    let mut aux_res = FusedReservation::new("test_u64_aux", &pool);
+    let mut scratch = ScalarTileScratch::default();
+    let (mut rows, mut fixed) = (Vec::new(), DecodedFixedCol::U64 { vals: Vec::new() });
+    let mut pctx = Pass2ScalarProbeCtx {
+        admission: &admit,
+        aux_reservation: &mut aux_res,
+        scratch: &mut scratch,
+        admitted_rows: &mut rows,
+        admitted_fixed: Some(&mut fixed),
+        extra_fixed_bytes: 0,
+        ctx: &mut vx_ctx,
+        cancel: None,
+    };
+    let _ = pre_admit_aux_buffers(&mut pctx, (1, 0), 1_050, true).expect("pre_admit");
+    let (arrow_opt, populated) =
+        probe_vortex_scalar_column(&arr, 23, 1_050, &vortex::array::validity::Validity::AllValid, &mut pctx)
+            .expect("probe");
+    assert!(arrow_opt.is_none() && populated);
+    let DecodedFixedCol::U64 { vals } = fixed else {
+        unreachable!("expected U64");
+    };
+    assert_eq!(vals.len(), rows.len());
+    for (idx, val) in rows.iter().zip(vals.iter()) {
+        assert_eq!(*val, Some(raw[23 + *idx as usize]));
+    }
+}
+
+/// Verifies mixed chunked spans (Prepared + RunEnd) and unsupported-encoding
+/// fallback clear `DecodedFixedCol` cleanly and preserve exact admitted rows.
+#[test]
+fn pass2_prepared_probe_mixed_chunked_and_fallback_clear_fixed_col() {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{BoolArray, ChunkedArray, RunEnd};
+    use vortex::array::validity::Validity;
+    use vortex::dtype::DType;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let admit = build_mixed_i64_admit_set(true, &pool);
+    let vx_session = vortex::session::VortexSession::empty();
+    let mut vx_ctx = vx_session.create_execution_ctx();
+    let prim_chunk = PrimitiveArray::from_option_iter([Some(0_i64), Some(1), None, Some(42)]).into_array();
+    let ends = PrimitiveArray::from_iter([2_u32, 4]).into_array();
+    let ree_vals = PrimitiveArray::from_option_iter([Some(42_i64), None]).into_array();
+    let ree_chunk = RunEnd::try_new_offset_length(ends, ree_vals, 0, 4, &mut vx_ctx).expect("ree").into_array();
+    let chunked = ChunkedArray::try_new(vec![prim_chunk.clone(), ree_chunk], DType::Primitive(vortex::dtype::PType::I64, true.into()))
+        .expect("chunked")
+        .into_array();
+    let res = run_direct_i64_scalar_probe(&chunked, 0, 8, &Validity::AllValid, &admit, &pool).expect("probe");
+    assert!(res.arrow_arr.is_none() && !res.populated && res.vals.is_empty());
+    assert_eq!(res.rows, vec![0, 2, 3, 4, 5, 6, 7]);
+
+    let bool_span = BoolArray::from_iter([true, false]).into_array();
+    let mut aux_res = FusedReservation::new("test_fallback_aux", &pool);
+    let (mut scratch, mut rows, mut fixed) = (
+        ScalarTileScratch::default(),
+        Vec::new(),
+        DecodedFixedCol::I64 { vals: Vec::new() },
+    );
+    let mut pctx = Pass2ScalarProbeCtx {
+        admission: &admit,
+        aux_reservation: &mut aux_res,
+        scratch: &mut scratch,
+        admitted_rows: &mut rows,
+        admitted_fixed: Some(&mut fixed),
+        extra_fixed_bytes: 0,
+        ctx: &mut vx_ctx,
+        cancel: None,
+    };
+    let spans = vec![(prim_chunk, 0, 4, 0), (bool_span.clone(), 0, 2, 4)];
+    let (native_ok, populated) =
+        try_probe_vortex_prim_spans(&spans, 6, &Validity::NonNullable, true, &mut pctx)
+            .expect("fallback");
+    assert!(
+        !native_ok
+            && !populated
+            && pctx.admitted_rows.is_empty()
+            && pctx
+                .admitted_fixed
+                .as_deref()
+                .is_some_and(|c| c.len() == 0)
+    );
+
+    pctx.admitted_rows.push(99);
+    if let Some(DecodedFixedCol::I64 { vals }) = pctx.admitted_fixed.as_deref_mut() {
+        vals.push(Some(99));
+    }
+    let (outer_arrow, outer_pop) =
+        probe_vortex_scalar_column(&bool_span, 0, 2, &Validity::NonNullable, &mut pctx)
+            .expect("outer arrow fallback");
+    assert!(outer_arrow.is_some() && !outer_pop && rows.is_empty() && fixed.len() == 0);
+}
+
+/// Verifies `ensure_admitted_vals_cap` fails with `ResourcesExhausted` before
+/// allocating when `aux_reservation` refuses capacity growth.
+#[test]
+fn pass2_prepared_probe_charges_aux_reservation_before_fixed_col_growth() {
+    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+    let mut res = FusedReservation::new("tight_fixed_vals", &tight);
+    let mut vals: Vec<Option<i64>> = Vec::new();
+    let err = ensure_admitted_vals_cap(&mut vals, &mut res, 1_024)
+        .expect_err("tight pool must reject growth before alloc");
+    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+    assert_eq!(vals.capacity(), 0);
+}
+
+/// Verifies end-to-end Engine Pass 2 with nullable `user_id` containing `0` and
+/// `NULL`, mixed admission, and partial tiles matches composite fallback parity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn engine_pass2_mixed_nullable_zero_and_partial_tile_sql_parity() {
+    let fixture = ParityFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), false),
+        Field::new("user_id", DataType::Int64, true),
+        Field::new("event_time", DataType::Int32, false),
+        Field::new("phrase", DataType::Utf8, false),
+    ]));
+    let total = 2_111_usize;
+    let (mut uids, mut etimes, mut phrases) =
+        (Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(total));
+    for i in 0..total {
+        let (uid, m, p) = match i {
+            0..400 => (Some(0_i64), 0, "p0"),
+            400..750 => (None, 60, "p1"),
+            750..1_050 => (Some(42_i64), 120, "p0"),
+            1_050..1_300 => (Some(0_i64), 120, "p1"),
+            1_300..1_500 => (Some(7_i64), 0, "p1"),
+            _ => (
+                Some(100 + i64::try_from(i).expect("i")),
+                i32::try_from((i % 3) * 60).expect("m"),
+                "r",
+            ),
+        };
+        uids.push(uid);
+        etimes.push(m);
+        phrases.push(p.to_owned());
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(TimestampMicrosecondArray::from(vec![1_i64; total]).with_timezone("UTC")),
+            Arc::new(Int64Array::from(uids)),
+            Arc::new(Int32Array::from(etimes)),
+            Arc::new(StringArray::from(phrases)),
+        ],
+    ).expect("batch");
+    let file = fixture.write_vortex_batch(tenant, "q18_partial_null_zero.vortex", &batch).await;
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
+    MultiFileTable { schema, warehouse: Arc::clone(&fixture.warehouse), tenant, files: vec![file], max_partitions: Some(2) }
+        .register(&ctx, "hits");
+    let sql = "SELECT user_id, extract(minute FROM to_timestamp_seconds(event_time)) AS m, \
+               phrase, COUNT(*) AS c FROM hits GROUP BY user_id, m, phrase \
+               ORDER BY c DESC, user_id ASC NULLS LAST LIMIT 5";
+    let _ = assert_two_pass_sql_parity(&ctx, sql, true, false).await;
+}

@@ -102,49 +102,20 @@ pub(crate) trait PartitionInput {
 
 /// Simple deterministic [`PartitionInput`] backed by contiguous `u64` blocks.
 #[cfg(test)]
-pub(crate) struct InMemoryPartitionInput {
-    parts: std::collections::BTreeMap<u32, Vec<Vec<u64>>>,
-    rec_words: usize,
-}
+pub(crate) use super::distinct::InMemoryPartitionInput;
 
-#[cfg(test)]
-impl InMemoryPartitionInput {
-    /// Creates an empty [`InMemoryPartitionInput`] for records of `rec_words` words.
-    pub(crate) fn new(rec_words: usize) -> Self {
-        Self {
-            parts: std::collections::BTreeMap::new(),
-            rec_words,
+/// Validates that every scheduled partition index fits `1 << pbits.min(11)`.
+fn validate_schedule_parts(pbits: u8, schedule: &[PartitionEntry<'_>]) -> DataFusionResult<()> {
+    let max_parts = 1_usize << pbits.min(11);
+    for entry in schedule {
+        if usize::try_from(entry.partition).is_ok_and(|p| p >= max_parts) {
+            return Err(DataFusionError::Plan(format!(
+                "partition {} out of range for pbits {pbits}",
+                entry.partition
+            )));
         }
     }
-
-    /// Appends one block of records to `partition`.
-    pub(crate) fn push_block(&mut self, partition: u32, block: Vec<u64>) {
-        self.parts.entry(partition).or_default().push(block);
-    }
-}
-
-#[cfg(test)]
-impl PartitionInput for InMemoryPartitionInput {
-    fn estimated_records(&self, partition: u32) -> usize {
-        self.parts.get(&partition).map_or(0, |blocks| {
-            blocks.iter().map(|b| b.len() / self.rec_words).sum()
-        })
-    }
-
-    fn visit_partition(
-        &self,
-        partition: u32,
-        visitor: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
-    ) -> DataFusionResult<()> {
-        if let Some(blocks) = self.parts.get(&partition) {
-            for block in blocks {
-                if matches!(visitor(block)?, ControlFlow::Break(())) {
-                    break;
-                }
-            }
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Computes `floor_pow2(x.max(1))`.
@@ -240,6 +211,24 @@ enum Round1Target {
     Round2T1,
 }
 
+/// Group-colocation and joint pair/accumulator table admission mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColocationMode {
+    /// Pair-routed or separate Round-1/Round-2 tables.
+    Separate,
+    /// Group-colocated with joint pair + direct accumulator table budgeting.
+    DirectJoint,
+    /// Group-colocated after joint admission declined, preserving full pair capacity.
+    DirectOrdinary,
+}
+
+impl ColocationMode {
+    #[inline]
+    const fn is_colocated(self) -> bool {
+        !matches!(self, Self::Separate)
+    }
+}
+
 /// Mutable execution state for [`OwnerFold`], separated from immutable
 /// [`OwnerPlan`] so prepared descriptors are borrowed without cloning and
 /// Round-1 replay schedules stay bound to caller-owned storage.
@@ -248,7 +237,7 @@ struct OwnerExec<'a> {
     cancel: CancelFlag,
     header: OwnerHeader,
     dense: Option<DenseAreaMeta>,
-    group_colocated: bool,
+    colocation: ColocationMode,
     round2_t1: Option<T1State>,
     round2_pbits: u8,
     round2_flushed: bool,
@@ -260,6 +249,7 @@ struct OwnerExec<'a> {
     key_tie_cmp: KeyTieCmp,
     cancel_ops: usize,
     table_dirty_words: usize,
+    direct_obs: (usize, usize),
     last_failure: Option<OwnerFailureKind>,
     #[cfg(test)]
     sort_trip_polls: Option<usize>,
@@ -323,15 +313,7 @@ impl<'a> OwnerFold<'a> {
         round2_spill: Option<&'a mut dyn Round2Spill>,
         cancel: CancellationToken,
     ) -> DataFusionResult<Self> {
-        let max_parts = 1_usize << plan.pbits.min(11);
-        for entry in schedule {
-            if usize::try_from(entry.partition).is_ok_and(|p| p >= max_parts) {
-                return Err(DataFusionError::Plan(format!(
-                    "partition {} out of range for pbits {}",
-                    entry.partition, plan.pbits
-                )));
-            }
-        }
+        validate_schedule_parts(plan.pbits, schedule)?;
         Self::try_open_with(plan, region, schedule, round2_spill, false, false, cancel)
     }
 
@@ -362,15 +344,7 @@ impl<'a> OwnerFold<'a> {
                 "try_open_group_colocated requires group-colocated route_words".to_owned(),
             ));
         }
-        let max_parts = 1_usize << plan.pbits.min(11);
-        for entry in schedule {
-            if usize::try_from(entry.partition).is_ok_and(|p| p >= max_parts) {
-                return Err(DataFusionError::Plan(format!(
-                    "partition {} out of range for pbits {}",
-                    entry.partition, plan.pbits
-                )));
-            }
-        }
+        validate_schedule_parts(plan.pbits, schedule)?;
         Self::try_open_with(plan, region, schedule, round2_spill, false, true, cancel)
     }
 
@@ -447,7 +421,11 @@ impl<'a> OwnerFold<'a> {
                 cancel: CancelFlag::new(cancel),
                 header,
                 dense,
-                group_colocated,
+                colocation: if group_colocated {
+                    ColocationMode::DirectJoint
+                } else {
+                    ColocationMode::Separate
+                },
                 round2_t1,
                 round2_pbits,
                 round2_flushed: false,
@@ -459,6 +437,7 @@ impl<'a> OwnerFold<'a> {
                 key_tie_cmp,
                 cancel_ops: 0,
                 table_dirty_words,
+                direct_obs: (0, 0),
                 last_failure: None,
                 #[cfg(test)]
                 sort_trip_polls: None,
@@ -468,6 +447,13 @@ impl<'a> OwnerFold<'a> {
                 sub_observer: None,
             },
         })
+    }
+
+    /// Clears joint pair/accumulator table sizing when joint region admission failed.
+    pub(crate) fn disable_joint_direct(&mut self) {
+        if self.exec.colocation == ColocationMode::DirectJoint {
+            self.exec.colocation = ColocationMode::DirectOrdinary;
+        }
     }
 
     /// Installs a test observer invoked at each subdivision `(est, groups, depth, reread)`.
@@ -802,9 +788,10 @@ impl OwnerExec<'_> {
         self.header.thr = 0;
         self.header.key_lo = i64::MAX;
         self.header.key_hi = i64::MIN;
+        self.direct_obs = (0, 0);
 
         let hot_bytes = self.region.layout().round2_hot_bytes();
-        let r2_state = if self.group_colocated {
+        let r2_state = if self.colocation.is_colocated() {
             let slices = self.region.split_active_round1(0);
             self.header.write_to(slices.result);
             if !slices.marker.is_empty() {
@@ -856,9 +843,19 @@ impl OwnerExec<'_> {
         if let Some(obs) = self.sub_observer.as_mut() {
             obs(state.est, state.groups, state.depth, state.reread);
         }
-        let rec_bytes = desc.bytes();
         let table_bytes = self.region.layout().table_bytes();
-        let fit = floor_pow2(table_bytes.saturating_sub(TABLE_HDR_BYTES) / rec_bytes.max(1));
+        let direct_joint = self.colocation == ColocationMode::DirectJoint
+            && self.dense.is_none()
+            && self.round2_t1.is_none()
+            && matches!(target, Round1Target::Round2T1);
+        let fit = super::distinct::round1_table_fit(
+            direct_joint,
+            table_bytes,
+            desc.words(),
+            plan.fold.accumulator.words(),
+            self.direct_obs.0,
+            self.direct_obs.1,
+        );
         let cap = match table_cap_for(state.groups, fit) {
             Ok(c) => c,
             Err(e) => {
@@ -868,7 +865,7 @@ impl OwnerExec<'_> {
         };
 
         let full_at = fill_threshold(cap);
-        let (filled, observed_n) =
+        let (filled, observed_n, table_len) =
             self.fill_table_from_input(plan.pbits, state, cap, full_at, desc, input)?;
 
         if filled {
@@ -901,10 +898,10 @@ impl OwnerExec<'_> {
                 Ok(DenseOutcome::Ok)
             }
             Round1Target::Round2T1 => {
-                if self.group_colocated
+                if self.colocation.is_colocated()
                     && self.dense.is_none()
                     && self.round2_t1.is_none()
-                    && self.try_reduce_round1_direct(plan, cap, desc)?
+                    && self.try_reduce_round1_direct(plan, cap, table_len, desc)?
                 {
                     return Ok(DenseOutcome::Ok);
                 }
@@ -927,7 +924,7 @@ impl OwnerExec<'_> {
         full_at: usize,
         desc: &RecordDesc,
         input: &dyn PartitionInput,
-    ) -> DataFusionResult<(bool, usize)> {
+    ) -> DataFusionResult<(bool, usize, usize)> {
         let used_bits = state.used_bits(pbits);
         let rw = desc.words();
         let need_words = cap * rw;
@@ -960,7 +957,7 @@ impl OwnerExec<'_> {
             ops: 0,
         };
         input.visit_partition(state.partition, &mut |block| probe.visit_block(block))?;
-        Ok((probe.filled, probe.observed_n))
+        Ok((probe.filled, probe.observed_n, probe.table_len))
     }
 
     /// Dense identity-fold subdivision loop for Round 1 (`[ri + 1, arg]`).
@@ -1282,6 +1279,7 @@ impl OwnerExec<'_> {
         &mut self,
         plan: &OwnerPlan,
         cap: usize,
+        occupied_pairs: usize,
         pair_desc: &RecordDesc,
     ) -> DataFusionResult<bool> {
         let distinct = plan
@@ -1289,56 +1287,72 @@ impl OwnerExec<'_> {
             .distinct
             .as_ref()
             .ok_or_else(|| DataFusionError::Plan("missing distinct descriptor".to_owned()))?;
-        let acc_desc = &plan.fold.accumulator;
-        let pair_rw = pair_desc.words();
-        let acc_rw = acc_desc.words();
-        let pair_words_used = cap * pair_rw;
+        let (acc_desc, pair_rw) = (&plan.fold.accumulator, pair_desc.words());
+        let (acc_rw, pair_words_used) = (acc_desc.words(), cap * pair_rw);
         let table_words = self.region.layout().table_bytes() / 8;
-        let slack_words = table_words.saturating_sub(pair_words_used);
-        let slack_acc_cap = floor_pow2(slack_words / acc_rw.max(1));
-        if slack_acc_cap < 2 {
-            return Ok(false);
-        }
-        let acc_cap = cap.min(slack_acc_cap);
-        let acc_words_need = acc_cap * acc_rw;
-        let total_need = pair_words_used + acc_words_need;
-        let dirty_start = pair_words_used;
-        let dirty_end = total_need.min(self.table_dirty_words);
-        self.table_dirty_words = self.table_dirty_words.max(total_need);
-
-        let slices = self.region.split_active_round1(total_need);
-        let (src_table, rest) = slices.table.split_at_mut(pair_words_used);
-        let acc_table = &mut rest[..acc_words_need];
-        if dirty_end > dirty_start {
-            acc_table[..dirty_end - dirty_start].fill(0);
-        }
-        let ok = fold_pairs_direct_to_acc(
-            &plan.fold,
-            distinct,
-            src_table,
+        let slack_acc_cap = floor_pow2(table_words.saturating_sub(pair_words_used) / acc_rw.max(1));
+        let max_acc_cap = cap.min(slack_acc_cap);
+        let mut acc_cap = super::distinct::select_direct_acc_cap(
             cap,
-            acc_table,
-            acc_cap,
-            &self.cancel,
-        )?;
-        if !ok {
+            occupied_pairs,
+            slack_acc_cap,
+            self.direct_obs.0,
+            self.direct_obs.1,
+        );
+        if acc_cap < 2 {
             return Ok(false);
         }
-        self.header.records += u64::try_from(cap).unwrap_or(0);
-        reduce_src_into_result(
-            plan,
-            acc_desc,
-            &self.cancel,
-            &self.key_tie_cmp,
-            &mut ResultSink {
-                header: &mut self.header,
-                last_failure: &mut self.last_failure,
-                cancel_ops: &mut self.cancel_ops,
-                result: slices.result,
-            },
-            acc_table,
-        )?;
-        Ok(true)
+        let groups_before = self.header.groups;
+        loop {
+            let acc_words_need = acc_cap * acc_rw;
+            let total_need = pair_words_used + acc_words_need;
+            let dirty_end = total_need.min(self.table_dirty_words);
+            self.table_dirty_words = self.table_dirty_words.max(total_need);
+            let slices = self.region.split_active_round1(total_need);
+            let (src_table, rest) = slices.table.split_at_mut(pair_words_used);
+            let acc_table = &mut rest[..acc_words_need];
+            if dirty_end > pair_words_used {
+                acc_table[..dirty_end - pair_words_used].fill(0);
+            }
+            if fold_pairs_direct_to_acc(
+                &plan.fold,
+                distinct,
+                src_table,
+                cap,
+                acc_table,
+                acc_cap,
+                &self.cancel,
+            )? {
+                self.header.records += u64::try_from(cap).unwrap_or(0);
+                let mut sink = ResultSink {
+                    header: &mut self.header,
+                    last_failure: &mut self.last_failure,
+                    cancel_ops: &mut self.cancel_ops,
+                    result: slices.result,
+                };
+                reduce_src_into_result(
+                    plan,
+                    acc_desc,
+                    &self.cancel,
+                    &self.key_tie_cmp,
+                    &mut sink,
+                    acc_table,
+                )?;
+                let obs_g =
+                    usize::try_from(self.header.groups.saturating_sub(groups_before)).unwrap_or(0);
+                super::distinct::accumulate_direct_obs(
+                    &mut self.direct_obs.0,
+                    &mut self.direct_obs.1,
+                    obs_g,
+                    occupied_pairs,
+                );
+                return Ok(true);
+            }
+            if acc_cap >= max_acc_cap {
+                return Ok(false);
+            }
+            acc_cap = max_acc_cap;
+        }
     }
 
     /// Reduces a contiguous slice of live/vacant records (`records[..slots * rw]`)
@@ -1355,40 +1369,24 @@ impl OwnerExec<'_> {
         use_round2_slice: bool,
         slots: usize,
     ) -> DataFusionResult<()> {
-        let rw = desc.words();
-        if use_round2_slice {
-            let slices = self.region.split();
-            let src = &slices.round2[..slots * rw];
-            reduce_src_into_result(
-                plan,
-                desc,
-                &self.cancel,
-                &self.key_tie_cmp,
-                &mut ResultSink {
-                    header: &mut self.header,
-                    last_failure: &mut self.last_failure,
-                    cancel_ops: &mut self.cancel_ops,
-                    result: slices.result,
-                },
-                src,
-            )
+        let len = slots * desc.words();
+        let slices = if use_round2_slice {
+            self.region.split()
         } else {
-            let slices = self.region.split_active_round1(slots * rw);
-            let src = &slices.table[..slots * rw];
-            reduce_src_into_result(
-                plan,
-                desc,
-                &self.cancel,
-                &self.key_tie_cmp,
-                &mut ResultSink {
-                    header: &mut self.header,
-                    last_failure: &mut self.last_failure,
-                    cancel_ops: &mut self.cancel_ops,
-                    result: slices.result,
-                },
-                src,
-            )
-        }
+            self.region.split_active_round1(len)
+        };
+        let src = if use_round2_slice {
+            &slices.round2[..len]
+        } else {
+            &slices.table[..len]
+        };
+        let mut sink = ResultSink {
+            header: &mut self.header,
+            last_failure: &mut self.last_failure,
+            cancel_ops: &mut self.cancel_ops,
+            result: slices.result,
+        };
+        reduce_src_into_result(plan, desc, &self.cancel, &self.key_tie_cmp, &mut sink, src)
     }
 
     /// Reduces a folded table (`table[..cap * rw]`) into `slices.result`.
@@ -1420,7 +1418,7 @@ impl OwnerExec<'_> {
         let acc_desc = &plan.fold.accumulator;
         let acc_words = acc_desc.words();
 
-        if self.group_colocated
+        if self.colocation.is_colocated()
             && let Some(dense_meta) = self.dense.take()
         {
             let slices = self.region.split_active_round1(0);
@@ -1453,7 +1451,7 @@ impl OwnerExec<'_> {
             self.finish_dense_round2(dense_meta, acc_desc, acc_words)?;
         }
 
-        if self.group_colocated && self.round2_t1.is_none() {
+        if self.colocation.is_colocated() && self.round2_t1.is_none() {
             return Ok(());
         }
 

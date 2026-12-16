@@ -649,6 +649,7 @@ fn assert_prepared_i64_prefilter_run_collapse(
             admit_null: false,
             scratch: &mut scratch,
             admitted_rows: &mut admitted_rows,
+            admitted_vals: None,
             ctx: &mut vx_ctx,
             cancel: None,
         },

@@ -528,3 +528,239 @@ pub(crate) fn fold_pair_into_distinct_accumulator(
     }
     Ok(())
 }
+
+/// Returns `true` when `plan` is eligible for joint Round-1 pair + direct
+/// accumulator budgeting inside `slices.table`.
+#[inline]
+#[must_use]
+pub(crate) fn is_joint_direct_eligible(plan: &super::region::OwnerPlan) -> bool {
+    plan.is_two_round()
+        && plan.dense.is_none()
+        && plan
+            .fold
+            .distinct
+            .as_ref()
+            .is_some_and(|d| d.group_words > 0 && plan.fold.record.route_words <= d.group_words)
+}
+
+/// Computes target accumulator slot capacity for `pair_cap` from prior
+/// `(obs_groups, obs_pairs)` observations (equal to `pair_cap` initially).
+#[inline]
+#[must_use]
+pub(crate) fn direct_desired_acc_cap(
+    pair_cap: usize,
+    obs_groups: usize,
+    obs_pairs: usize,
+) -> usize {
+    let min_cap = pair_cap.max(2);
+    if obs_pairs == 0 {
+        return min_cap;
+    }
+    let scaled = pair_cap
+        .saturating_mul(obs_groups)
+        .saturating_mul(2)
+        .div_ceil(obs_pairs)
+        .max(2);
+    scaled
+        .checked_next_power_of_two()
+        .unwrap_or(min_cap)
+        .clamp(2, min_cap)
+}
+
+/// Computes the largest power-of-two Round-1 pair table capacity that fits
+/// alongside its desired direct accumulator table inside `table_words`.
+#[inline]
+#[must_use]
+pub(crate) fn joint_direct_pair_fit(
+    table_words: usize,
+    pair_rw: usize,
+    acc_rw: usize,
+    obs_groups: usize,
+    obs_pairs: usize,
+) -> Option<usize> {
+    let max_slots = table_words / pair_rw.max(1);
+    if max_slots < 2 {
+        return None;
+    }
+    let mut cap = 1_usize << (usize::BITS - 1 - max_slots.leading_zeros());
+    while cap >= 2 {
+        let acc_cap = direct_desired_acc_cap(cap, obs_groups, obs_pairs);
+        let need = cap
+            .saturating_mul(pair_rw)
+            .saturating_add(acc_cap.saturating_mul(acc_rw));
+        if need <= table_words {
+            return Some(cap);
+        }
+        cap /= 2;
+    }
+    None
+}
+
+/// Selects direct accumulator slot capacity (`>= 2`, power of two) from
+/// observed `(obs_groups, obs_pairs)` with 2x headroom, or equal to `pair_cap`
+/// before the first observation, bounded by `slack_acc_cap`.
+#[inline]
+#[must_use]
+pub(crate) fn select_direct_acc_cap(
+    pair_cap: usize,
+    occupied_pairs: usize,
+    slack_acc_cap: usize,
+    obs_groups: usize,
+    obs_pairs: usize,
+) -> usize {
+    if slack_acc_cap < 2 {
+        return 0;
+    }
+    let max_cap = pair_cap.min(slack_acc_cap).max(2);
+    if obs_pairs == 0 {
+        return max_cap;
+    }
+    let base = occupied_pairs.max(1);
+    let scaled = base
+        .saturating_mul(obs_groups)
+        .saturating_mul(2)
+        .div_ceil(obs_pairs)
+        .max(2);
+    scaled
+        .checked_next_power_of_two()
+        .unwrap_or(max_cap)
+        .clamp(2, max_cap)
+}
+
+/// Computes a two-round region byte budget covering both the Round-1 pair table
+/// and an equal-capacity accumulator table when `max_part_records` warrants it.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if validating `plan` fails.
+pub(crate) fn joint_direct_region_bytes(
+    plan: &super::region::OwnerPlan,
+    max_part_records: usize,
+    base_target_bytes: usize,
+) -> DataFusionResult<usize> {
+    if !is_joint_direct_eligible(plan) || max_part_records == 0 {
+        return Ok(base_target_bytes);
+    }
+    let pair_bytes = plan.fold.record.bytes().max(1);
+    let acc_bytes = plan.fold.accumulator.bytes().max(1);
+    let cap_limit = plan.table_cap_override.unwrap_or(16 << 20);
+    let target_slots = max_part_records
+        .saturating_mul(2)
+        .max(64)
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX);
+    let joint_table_need = super::region::TABLE_HDR_BYTES
+        .saturating_add(target_slots.saturating_mul(pair_bytes.saturating_add(acc_bytes)))
+        .min(cap_limit);
+    let base_layout = super::region::RegionLayout::try_new(base_target_bytes, plan)?;
+    if base_layout.table_bytes() >= joint_table_need {
+        return Ok(base_target_bytes);
+    }
+    let mut candidate = base_target_bytes.saturating_add(joint_table_need.saturating_mul(2));
+    for _ in 0..16 {
+        if let Ok(layout) = super::region::RegionLayout::try_new(candidate, plan)
+            && layout.table_bytes() >= joint_table_need
+        {
+            return Ok(candidate);
+        }
+        let next = candidate.saturating_mul(2);
+        if next == candidate {
+            break;
+        }
+        candidate = next;
+    }
+    Ok(base_target_bytes)
+}
+
+/// Computes the Round-1 pair table capacity fit inside `table_bytes`, sizing
+/// jointly with the direct accumulator table when `direct_joint` is active.
+#[inline]
+#[must_use]
+pub(crate) fn round1_table_fit(
+    direct_joint: bool,
+    table_bytes: usize,
+    pair_rw: usize,
+    acc_rw: usize,
+    obs_groups: usize,
+    obs_pairs: usize,
+) -> usize {
+    let rec_bytes = pair_rw.saturating_mul(8).max(1);
+    let max_slots = table_bytes.saturating_sub(super::region::TABLE_HDR_BYTES) / rec_bytes;
+    let ord_fit = if max_slots <= 1 {
+        1
+    } else {
+        1_usize << (usize::BITS - 1 - max_slots.leading_zeros())
+    };
+    if direct_joint {
+        joint_direct_pair_fit(table_bytes / 8, pair_rw, acc_rw, obs_groups, obs_pairs)
+            .unwrap_or(ord_fit)
+    } else {
+        ord_fit
+    }
+}
+
+/// Accumulates observed `(groups, pairs)` counts with overflow-safe halving.
+#[inline]
+pub(crate) fn accumulate_direct_obs(
+    obs_groups: &mut usize,
+    obs_pairs: &mut usize,
+    groups: usize,
+    pairs: usize,
+) {
+    if pairs == 0 {
+        return;
+    }
+    if *obs_pairs > (usize::MAX / 4) {
+        *obs_pairs /= 2;
+        *obs_groups /= 2;
+    }
+    *obs_pairs += pairs;
+    *obs_groups += groups;
+}
+
+/// Simple deterministic [`super::owner::PartitionInput`] backed by contiguous `u64` blocks.
+#[cfg(test)]
+pub(crate) struct InMemoryPartitionInput {
+    parts: std::collections::BTreeMap<u32, Vec<Vec<u64>>>,
+    rec_words: usize,
+}
+
+#[cfg(test)]
+impl InMemoryPartitionInput {
+    /// Creates an empty [`InMemoryPartitionInput`] for records of `rec_words` words.
+    pub(crate) fn new(rec_words: usize) -> Self {
+        Self {
+            parts: std::collections::BTreeMap::new(),
+            rec_words,
+        }
+    }
+
+    /// Appends one block of records to `partition`.
+    pub(crate) fn push_block(&mut self, partition: u32, block: Vec<u64>) {
+        self.parts.entry(partition).or_default().push(block);
+    }
+}
+
+#[cfg(test)]
+impl super::owner::PartitionInput for InMemoryPartitionInput {
+    fn estimated_records(&self, partition: u32) -> usize {
+        self.parts.get(&partition).map_or(0, |blocks| {
+            blocks.iter().map(|b| b.len() / self.rec_words).sum()
+        })
+    }
+
+    fn visit_partition(
+        &self,
+        partition: u32,
+        visitor: &mut dyn FnMut(&[u64]) -> DataFusionResult<std::ops::ControlFlow<()>>,
+    ) -> DataFusionResult<()> {
+        if let Some(blocks) = self.parts.get(&partition) {
+            for block in blocks {
+                if matches!(visitor(block)?, std::ops::ControlFlow::Break(())) {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}

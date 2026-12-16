@@ -470,20 +470,6 @@ struct WorkerDictCacheEntry {
     _keep_alive: VortexArrayRef,
 }
 
-/// Decoded values for one fixed scalar or computed group column across the
-/// surviving rows of a span/batch.
-enum DecodedFixedCol {
-    I64 {
-        vals: Vec<Option<i64>>,
-    },
-    U64 {
-        vals: Vec<Option<u64>>,
-    },
-    Bool {
-        vals: Vec<Option<bool>>,
-    },
-}
-
 /// Decoded single string/binary key values for surviving rows of a span/batch.
 struct DecodedStrCol {
     fps: Vec<[u64; 2]>,
@@ -779,83 +765,13 @@ fn fill_str_col_from_arrow(
     w.sync_text_res()
 }
 
-/// Evaluates a native timestamp computed column or general Arrow expression into
-/// typed `DecodedFixedCol` storage over `surviving` rows.
-fn fill_fixed_col_from_arrow(
-    arr: &dyn Array,
-    row_indices: Option<&[u32]>,
-    ancestor_mask: Option<&Mask>,
-    native_kernel: Option<TwoPassComputedKernel>,
-    dst: &mut DecodedFixedCol,
-) -> DataFusionResult<()> {
-    let n = row_indices.map_or_else(|| arr.len(), <[u32]>::len);
-    match dst {
-        DecodedFixedCol::I64 { vals } => {
-            vals.clear();
-            vals.reserve(n);
-            for i in 0..n {
-                let row = row_indices.map_or(i, |rows| rows[i] as usize);
-                if ancestor_mask.is_some_and(|m| !m.value(row)) {
-                    vals.push(None);
-                    continue;
-                }
-                let raw = extract_rider_i64(arr, row)?;
-                let v = match (raw, native_kernel) {
-                    (None, _) => None,
-                    (Some(s), Some(TwoPassComputedKernel::TimestampSecondsPart { unit_sec, modulus })) => {
-                        Some(s.div_euclid(unit_sec).rem_euclid(modulus))
-                    }
-                    (Some(s), Some(TwoPassComputedKernel::TimestampSecondsTrunc { step_sec })) => {
-                        Some(s.div_euclid(step_sec).saturating_mul(step_sec))
-                    }
-                    (Some(s), None) => Some(s),
-                };
-                vals.push(v);
-            }
-        }
-        DecodedFixedCol::U64 { vals } => {
-            vals.clear();
-            vals.reserve(n);
-            for i in 0..n {
-                let row = row_indices.map_or(i, |rows| rows[i] as usize);
-                if ancestor_mask.is_some_and(|m| !m.value(row)) {
-                    vals.push(None);
-                    continue;
-                }
-                vals.push(extract_rider_u64(arr, row)?);
-            }
-        }
-        DecodedFixedCol::Bool { vals } => {
-            vals.clear();
-            vals.reserve(n);
-            for i in 0..n {
-                let row = row_indices.map_or(i, |rows| rows[i] as usize);
-                if ancestor_mask.is_some_and(|m| !m.value(row)) {
-                    vals.push(None);
-                    continue;
-                }
-                let v = match extract_borrowed_val(arr, row)? {
-                    BorrowedKeyVal::Null => None,
-                    BorrowedKeyVal::Bool(b) => Some(b),
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "expected Boolean for fixed engine column, got {other:?}"
-                        )));
-                    }
-                };
-                vals.push(v);
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Decodes all Vortex fixed/computed group columns for surviving rows in `span`.
 fn decode_engine_vortex_fixed_cols(
     struct_arr: &StructArray,
     span: std::ops::Range<usize>,
     take_indices: Option<&VortexArrayRef>,
     scalar_arrow: Option<&ArrayRef>,
+    populated_scalar_slot: Option<usize>,
     ancestor_mask: Option<&Mask>,
     w: &mut EnginePass2WorkerState<'_>,
 ) -> DataFusionResult<(Option<usize>, Option<ArrayRef>)> {
@@ -866,6 +782,9 @@ fn decode_engine_vortex_fixed_cols(
     let mut cached_scalar_scan: Option<(usize, ArrayRef)> = None;
 
     for slot_i in 0..w.cfg.layout.fixed_col_positions.len() {
+        if populated_scalar_slot == Some(slot_i) {
+            continue;
+        }
         let orig_pos = w.cfg.layout.fixed_col_positions[slot_i];
         let scan_col = w.cfg.layout.cols_by_orig_pos[orig_pos].scan_col;
         let comp = w.cfg.spec.group_computed_col(orig_pos);
@@ -925,6 +844,7 @@ fn decode_engine_vortex_fixed_cols(
             anc_for_col,
             eval_kernel,
             &mut w.fixed_cols[slot_i],
+            &mut w.aux_reservation,
         )?;
         if reuse_candidate && cached_scalar_scan.is_none() && (!use_take || scalar_arrow.is_some())
         {
@@ -1279,6 +1199,67 @@ fn push_surviving_rows_to_t1(
     Ok(())
 }
 
+/// Probes the scalar column of `struct_arr` over `base_off..base_off + base_len`,
+/// returning `(scalar_arrow, populated_scalar_slot, surviving)`.
+fn probe_engine_pass2_vortex_scalar(
+    struct_arr: &StructArray,
+    base_off: usize,
+    base_len: usize,
+    base_ancestor: &Validity,
+    scalar_scan_col: usize,
+    cancel: Option<&CancellationToken>,
+    w: &mut EnginePass2WorkerState<'_>,
+) -> DataFusionResult<(Option<ArrayRef>, Option<usize>, usize)> {
+    w.admitted_rows.clear();
+    let scalar_orig_pos = w.cfg.spec.scalar_group_pos;
+    let scalar_fixed_slot = w
+        .cfg
+        .spec
+        .group_computed_col(scalar_orig_pos)
+        .is_none()
+        .then(|| {
+            w.cfg
+                .layout
+                .fixed_col_positions
+                .iter()
+                .position(|&p| p == scalar_orig_pos)
+        })
+        .flatten();
+    if let Some(slot) = scalar_fixed_slot {
+        w.fixed_cols[slot].clear();
+    }
+    let extra_fixed_bytes: usize = w
+        .fixed_cols
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| Some(idx) != scalar_fixed_slot)
+        .map(|(_, col)| col.capacity_bytes())
+        .sum();
+    let admitted_fixed = scalar_fixed_slot.map(|slot| &mut w.fixed_cols[slot]);
+    let mut probe_ctx = Pass2ScalarProbeCtx {
+        admission: w.cfg.admission.as_ref(),
+        aux_reservation: &mut w.aux_reservation,
+        scratch: &mut w.scratch,
+        admitted_rows: &mut w.admitted_rows,
+        admitted_fixed,
+        extra_fixed_bytes,
+        ctx: &mut w.vx_ctx,
+        cancel,
+    };
+    let counts = (w.cfg.spec.group_scan_cols.len(), w.cfg.layout.rider_slots.len());
+    let _base_aux = pre_admit_aux_buffers(&mut probe_ctx, counts, base_len, true)?;
+    let (scalar_arrow, scalar_populated) = probe_vortex_scalar_column(
+        struct_arr.unmasked_field(scalar_scan_col),
+        base_off,
+        base_len,
+        base_ancestor,
+        &mut probe_ctx,
+    )?;
+    let surviving = w.admitted_rows.len();
+    let populated_slot = scalar_populated.then_some(scalar_fixed_slot).flatten();
+    Ok((scalar_arrow, populated_slot, surviving))
+}
+
 /// Consumes one Vortex struct leaf span in Engine Pass 2: probes ONLY the Pass-1
 /// scalar column BEFORE decoding composite columns, applies Vortex `take` on
 /// mixed spans, and ingests surviving rows into `t1` -> `block_store`.
@@ -1292,8 +1273,7 @@ fn consume_engine_pass2_vortex_span(
     block_store: &mut BlockStore,
 ) -> DataFusionResult<()> {
     check_cancelled(cancel)?;
-    let base_off = base_span.start;
-    let base_len = base_span.len();
+    let (base_off, base_len) = (base_span.start, base_span.len());
     let struct_arr = leaf
         .execute::<StructArray>(&mut w.vx_ctx)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -1306,30 +1286,15 @@ fn consume_engine_pass2_vortex_span(
     } else {
         slice_validity(&struct_val, base_off, base_len)?
     };
-
-    w.admitted_rows.clear();
-    let mut probe_ctx = Pass2ScalarProbeCtx {
-        admission: w.cfg.admission.as_ref(),
-        aux_reservation: &mut w.aux_reservation,
-        scratch: &mut w.scratch,
-        admitted_rows: &mut w.admitted_rows,
-        ctx: &mut w.vx_ctx,
-        cancel,
-    };
-    let counts = (
-        w.cfg.spec.group_scan_cols.len(),
-        w.cfg.layout.rider_slots.len(),
-    );
-    let base_aux = pre_admit_aux_buffers(&mut probe_ctx, counts, base_len, true)?;
-    let scalar_arrow = probe_vortex_scalar_column(
-        struct_arr.unmasked_field(scalar_scan_col),
+    let (scalar_arrow, populated_scalar_slot, surviving) = probe_engine_pass2_vortex_scalar(
+        &struct_arr,
         base_off,
         base_len,
         &base_ancestor,
-        &mut probe_ctx,
+        scalar_scan_col,
+        cancel,
+        w,
     )?;
-
-    let surviving = w.admitted_rows.len();
     let rejected = base_len.saturating_sub(surviving);
     if let Some(d) = &w.cfg.diag
         && rejected > 0
@@ -1343,16 +1308,16 @@ fn consume_engine_pass2_vortex_span(
         d.pass2_decoded_composite_rows.add(surviving);
     }
 
-    let use_take = surviving < base_len;
-    let take_bytes = if use_take {
-        surviving.saturating_mul(size_of::<u32>())
-    } else {
-        0
-    };
+    let need_take = surviving < base_len
+        && (populated_scalar_slot.is_none()
+            || w.cfg.layout.fixed_col_positions.len() > 1
+            || w.cfg.layout.str_col_pos.is_some()
+            || !w.cfg.layout.rider_slots.is_empty());
+    let take_bytes = if need_take { surviving.saturating_mul(size_of::<u32>()) } else { 0 };
     if take_bytes > 0 {
-        w.aux_reservation.sync(base_aux.saturating_add(take_bytes))?;
+        w.aux_reservation.try_grow(take_bytes)?;
     }
-    let take_indices = use_take
+    let take_indices = need_take
         .then(|| PrimitiveArray::from_iter(w.admitted_rows.iter().copied()).into_array());
 
     let ancestor_mask = match &base_ancestor {
@@ -1369,6 +1334,7 @@ fn consume_engine_pass2_vortex_span(
         base_span.clone(),
         take_indices.as_ref(),
         scalar_arrow.as_ref(),
+        populated_scalar_slot,
         ancestor_mask.as_ref(),
         w,
     )?;
@@ -1387,6 +1353,12 @@ fn consume_engine_pass2_vortex_span(
         reused_group,
         w,
     )?;
+    drop(take_indices);
+    if take_bytes > 0 {
+        let _ = w
+            .aux_reservation
+            .sync(w.aux_reservation.reserved().saturating_sub(take_bytes));
+    }
     push_surviving_rows_to_t1(
         w,
         surviving,
@@ -1412,11 +1384,18 @@ fn consume_engine_pass2_arrow_batch(
         return Ok(());
     }
     w.admitted_rows.clear();
+    let extra_fixed_bytes: usize = w
+        .fixed_cols
+        .iter()
+        .map(DecodedFixedCol::capacity_bytes)
+        .sum();
     let mut probe_ctx = Pass2ScalarProbeCtx {
         admission: w.cfg.admission.as_ref(),
         aux_reservation: &mut w.aux_reservation,
         scratch: &mut w.scratch,
         admitted_rows: &mut w.admitted_rows,
+        admitted_fixed: None,
+        extra_fixed_bytes,
         ctx: &mut w.vx_ctx,
         cancel,
     };
@@ -1449,7 +1428,14 @@ fn consume_engine_pass2_arrow_batch(
             let taken = arrow::compute::take(col.as_ref(), &take_idx, None)
                 .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
             let eval = eval_computed_group_arrow(c, &taken)?;
-            fill_fixed_col_from_arrow(eval.as_ref(), None, None, None, &mut w.fixed_cols[slot_i])?;
+            fill_fixed_col_from_arrow(
+                eval.as_ref(),
+                None,
+                None,
+                None,
+                &mut w.fixed_cols[slot_i],
+                &mut w.aux_reservation,
+            )?;
         } else {
             fill_fixed_col_from_arrow(
                 col.as_ref(),
@@ -1457,6 +1443,7 @@ fn consume_engine_pass2_arrow_batch(
                 None,
                 None,
                 &mut w.fixed_cols[slot_i],
+                &mut w.aux_reservation,
             )?;
         }
     }

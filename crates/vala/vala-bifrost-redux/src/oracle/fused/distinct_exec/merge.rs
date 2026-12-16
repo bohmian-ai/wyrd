@@ -266,22 +266,38 @@ fn fold_one_round_batches(
 }
 
 /// Computes the initial two-round region byte budget via
-/// [`OwnerPlan::execution_bytes`], adjusting `plan.groups` down to `16` when
+/// [`OwnerPlan::execution_bytes`] and whether joint direct pair+accumulator
+/// table capacity was admitted, adjusting `plan.groups` down to `16` when
 /// needed to fit tight per-owner pool shares.
 fn initial_two_round_region_bytes(
     plan: &mut OwnerPlan,
     input: &impl PartitionInput,
     parts: &[u32],
     pool: &Arc<dyn MemoryPool>,
-) -> DataFusionResult<usize> {
+) -> DataFusionResult<(usize, bool)> {
     let pair_bytes = plan.fold.record.bytes().max(1);
     let (assigned_records, max_part_records) = measure_partition_input(input, parts);
-    let target_bytes = plan.execution_bytes(
+    let base_target_bytes = plan.execution_bytes(
         assigned_records.saturating_mul(pair_bytes),
         max_part_records.saturating_mul(pair_bytes),
     )?;
     let avail = pool_available_bytes(pool);
     let share = avail / plan.owners.max(1);
+    let (target_bytes, joint_admitted) =
+        if crate::oracle::engine::distinct::is_joint_direct_eligible(plan) {
+            let joint = crate::oracle::engine::distinct::joint_direct_region_bytes(
+                plan,
+                max_part_records,
+                base_target_bytes,
+            )?;
+            if joint <= share {
+                (joint, true)
+            } else {
+                (base_target_bytes, false)
+            }
+        } else {
+            (base_target_bytes, false)
+        };
     while plan.groups > 16 && plan.min_bytes()? > share {
         plan.groups = (plan.groups / 2).max(16);
     }
@@ -291,7 +307,10 @@ fn initial_two_round_region_bytes(
             "insufficient memory pool headroom ({avail} B) for owner region min ({min_bytes} B)"
         )));
     }
-    Ok(target_bytes.min(share.max(min_bytes)).max(min_bytes))
+    Ok((
+        target_bytes.min(share.max(min_bytes)).max(min_bytes),
+        joint_admitted,
+    ))
 }
 
 /// Returns the next enlarged region byte size when growing from `region_bytes`
@@ -348,7 +367,9 @@ pub(crate) fn fold_two_round_with_retry(
     pool: &Arc<dyn MemoryPool>,
     cancel: &CancellationToken,
 ) -> DataFusionResult<(OwnedOutput, OwnerFoldStats)> {
-    let mut region_bytes = initial_two_round_region_bytes(&mut plan, input, parts, pool)?;
+    let (mut region_bytes, mut joint_admitted) =
+        initial_two_round_region_bytes(&mut plan, input, parts, pool)?;
+    let admitted_joint_bytes = region_bytes;
     let mut floor_bytes = 0_usize;
     let mut attempt = 0_usize;
     let mut total_insert_failures = 0_u64;
@@ -376,6 +397,10 @@ pub(crate) fn fold_two_round_with_retry(
         let mut spill = BlockStore::new(r2_parts, acc_words, spill_res)?;
         let mut fold =
             open_owner_fold_two_round(plan.clone(), region, &schedule, &mut spill, cancel.clone())?;
+        if !joint_admitted || region_bytes < admitted_joint_bytes {
+            joint_admitted = false;
+            fold.disable_joint_direct();
+        }
         #[cfg(test)]
         let (obs_fail, obs_sub) = attach_fold_sub_observer(&mut fold);
         let fold_res = match fold.fold_scheduled() {

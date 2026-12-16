@@ -279,60 +279,14 @@ impl LocalCodeCounter {
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if `derived_res` refuses
-    /// dense buffer growth.
+    /// buffer growth.
     fn reset_for_dict(
         &mut self,
         id_key: (u8, usize, usize),
         dict_len: usize,
         derived_res: &mut FusedReservation,
     ) -> DataFusionResult<()> {
-        use crate::oracle::engine::countwalk::PERCODE_CODE_DOMAIN;
-
-        self.id_key = id_key;
-        self.dict_len = dict_len;
-        self.is_dense = dict_len <= PERCODE_CODE_DOMAIN;
-        let cur_sparse = crate::oracle::fused::grouped_exec::hash_map_cap_bytes(&self.sparse_counts);
-        if self.is_dense && self.dense_counts.len() < dict_len {
-            let need_total = dict_len
-                .saturating_mul(size_of::<u64>())
-                .saturating_add(cur_sparse);
-            derived_res.try_grow_to(need_total)?;
-            self.dense_counts
-                .try_reserve_exact(dict_len - self.dense_counts.len())
-                .map_err(|e| {
-                    DataFusionError::ResourcesExhausted(format!(
-                        "dense code counter alloc failed: {e}"
-                    ))
-                })?;
-            self.dense_counts.resize(dict_len, 0);
-            let actual = self
-                .dense_counts
-                .capacity()
-                .saturating_mul(size_of::<u64>())
-                .saturating_add(cur_sparse);
-            derived_res.sync_exact(actual)?;
-        } else if !self.is_dense && self.sparse_counts.capacity() == 0 {
-            let est_buckets = COUNTWALK_SPARSE_FLUSH_CODES
-                .saturating_mul(8)
-                .div_ceil(7)
-                .next_power_of_two()
-                .max(8);
-            let est_sparse = est_buckets.saturating_mul(size_of::<(u32, u64)>().saturating_add(1));
-            let cur_dense = self.dense_counts.capacity().saturating_mul(size_of::<u64>());
-            derived_res.try_grow_to(cur_dense.saturating_add(est_sparse))?;
-            self.sparse_counts
-                .try_reserve(COUNTWALK_SPARSE_FLUSH_CODES)
-                .map_err(|e| {
-                    DataFusionError::ResourcesExhausted(format!(
-                        "sparse code counter alloc failed: {e}"
-                    ))
-                })?;
-            let actual = cur_dense.saturating_add(
-                crate::oracle::fused::grouped_exec::hash_map_cap_bytes(&self.sparse_counts),
-            );
-            derived_res.sync_exact(actual)?;
-        }
-        Ok(())
+        self.reset_for_dict_with_live(id_key, dict_len, 0, derived_res)
     }
 
     /// Counts valid codes in one decoded tile (`codes`, `validity`) with
@@ -585,35 +539,13 @@ impl LocalCodeCounter {
 
     /// Drains all accumulated `(code, count)` pairs into `out` in ascending code
     /// order and resets counts while retaining allocated backing buffers.
+    #[cfg(test)]
     fn drain_into(&mut self, out: &mut Vec<(u32, u64)>) {
         out.clear();
-        if self.is_dense {
-            out.reserve(self.touched.len());
-            if self.touched.len().saturating_mul(3) >= self.dict_len {
-                let limit = self.dict_len.min(self.dense_counts.len());
-                let counts = &mut self.dense_counts[..limit];
-                for (code, slot) in counts.iter_mut().enumerate() {
-                    let cnt = *slot;
-                    if cnt > 0 {
-                        *slot = 0;
-                        if let Ok(code_u32) = u32::try_from(code) {
-                            out.push((code_u32, cnt));
-                        }
-                    }
-                }
-                self.touched.clear();
-                return;
-            }
-            for &code in &self.touched {
-                let cnt = self.dense_counts[code as usize];
-                self.dense_counts[code as usize] = 0;
-                if cnt > 0 {
-                    out.push((code, cnt));
-                }
-            }
-            self.touched.clear();
-        } else {
-            out.extend(self.sparse_counts.drain());
+        let mut cursor = self.begin_drain();
+        let mut chunk = Vec::new();
+        while self.next_live_chunk(&mut cursor, &mut chunk).unwrap_or(false) {
+            out.extend_from_slice(&chunk);
         }
         out.sort_unstable_by_key(|&(code, _)| code);
     }
@@ -734,8 +666,7 @@ impl CountWalkWorkerState<'_> {
         self.seen_dicts.clear();
         self.derived_caches.clear();
         self.code_counter = LocalCodeCounter::new();
-        self.live_scratch.clear();
-        self.live_scratch.shrink_to_fit();
+        self.live_scratch = Vec::new();
         self.chunk_scratch.release_all();
         let _ = self.derived_res.sync_exact(0);
     }
@@ -1051,8 +982,16 @@ impl CountWalkWorkerState<'_> {
             if !self.code_counter.is_empty() {
                 self.flush_pending_counter()?;
             }
-            self.code_counter
-                .reset_for_dict(id_key, entry.dict_len, &mut self.derived_res)?;
+            let live_bytes = self
+                .live_scratch
+                .capacity()
+                .saturating_mul(size_of::<(u32, u64)>());
+            self.code_counter.reset_for_dict_with_live(
+                id_key,
+                entry.dict_len,
+                live_bytes,
+                &mut self.derived_res,
+            )?;
         }
         let (span_len, mut local_u32, mut off) = (prep.len(), [0_u32; TILE_ROWS], 0_usize);
         while off < span_len {
@@ -1089,8 +1028,8 @@ impl CountWalkWorkerState<'_> {
     }
 
     /// Evaluates derived keys and lengths once per distinct live code in
-    /// `self.code_counter`, combining equal derived values using both fingerprint
-    /// words and exact byte equality, and pushing compact records into `T1`.
+    /// `self.code_counter` by streaming bounded [`COUNTWALK_SPARSE_FLUSH_CODES`]
+    /// chunks directly into `T1` without materializing the full dictionary.
     ///
     /// # Errors
     ///
@@ -1101,17 +1040,33 @@ impl CountWalkWorkerState<'_> {
             return Ok(());
         }
         let id_key = self.code_counter.id_key;
-        let mut live = std::mem::take(&mut self.live_scratch);
-        self.code_counter.drain_into(&mut live);
         let Some(mut entry) = self.seen_dicts.get(&id_key).cloned() else {
             return Err(DataFusionError::Internal(
                 "missing retained dictionary for active local code counter".to_owned(),
             ));
         };
+        let mut live = std::mem::take(&mut self.live_scratch);
+        let res = self.stream_pending_counter_chunks(id_key, &mut entry, &mut live);
+        live.clear();
+        self.live_scratch = live;
+        res
+    }
+
+    /// Streams bounded [`COUNTWALK_SPARSE_FLUSH_CODES`] chunks from
+    /// `self.code_counter` through `live` and consumes each chunk immediately.
+    fn stream_pending_counter_chunks(
+        &mut self,
+        id_key: (u8, usize, usize),
+        entry: &mut RetainedCountWalkDict,
+        live: &mut Vec<(u32, u64)>,
+    ) -> DataFusionResult<()> {
+        ensure_live_scratch_reserved(live, &self.code_counter, &mut self.derived_res)?;
         let distinct_per_flush = !entry.is_sorted
             && self.shared.layout.has_min_same_col
             && self.shared.spec.key_expr.is_some();
-        for chunk in live.chunks(COUNTWALK_SPARSE_FLUSH_CODES) {
+        let mut cursor = self.code_counter.begin_drain();
+        while self.code_counter.next_live_chunk(&mut cursor, live)? {
+            check_cw_cancel(self.shared.cancel.as_ref())?;
             let flush_part_id = if distinct_per_flush && entry.flushes_done > 0 {
                 self.register_part(RetainedPartSource::Dict(entry.dict_slice.clone()))?
             } else {
@@ -1121,10 +1076,8 @@ impl CountWalkWorkerState<'_> {
             if let Some(slot) = self.seen_dicts.get_mut(&id_key) {
                 slot.flushes_done = entry.flushes_done;
             }
-            self.flush_live_code_chunk(&entry, flush_part_id, chunk)?;
+            self.flush_live_code_chunk(entry, flush_part_id, live)?;
         }
-        live.clear();
-        self.live_scratch = live;
         Ok(())
     }
 
@@ -1337,7 +1290,6 @@ impl CountWalkWorkerState<'_> {
         let col_name = spec.source_field.name();
         self.chunk_scratch
             .prepare_for_borrowed_chunk(live_chunk.len())?;
-        let arena_bytes = self.chunk_scratch.arena_backing_bytes();
         let mut dict_cache = self
             .derived_caches
             .ensure_dict(self.code_counter.id_key, entry.dict_len);
@@ -1347,7 +1299,7 @@ impl CountWalkWorkerState<'_> {
                 check_cw_cancel(self.shared.cancel.as_ref())?;
             }
             let fc_scratch = &mut self.fc_scratch;
-            let table = &mut self.chunk_scratch.table;
+            let chunk_scratch = &mut self.chunk_scratch;
             let mut cache_slot = dict_cache
                 .as_deref_mut()
                 .and_then(|c| c.get_mut(code as usize));
@@ -1355,7 +1307,7 @@ impl CountWalkWorkerState<'_> {
                 cache_slot.as_deref(),
                 &entry.dict_slice,
                 fc_scratch,
-                (table, arena_bytes),
+                chunk_scratch,
                 (lay, entry.is_sorted, has_derived),
                 (code, count),
                 &mut source_nulls,
@@ -1399,9 +1351,7 @@ impl CountWalkWorkerState<'_> {
                         state: DerivedCodeCacheEntry::STATE_VALID,
                     };
                 }
-                fold_derived_bucket_with_fp(
-                    table,
-                    arena_bytes,
+                chunk_scratch.fold_or_carry_derived(
                     (lay, entry.is_sorted, has_derived),
                     (code, count, code_len),
                     fp,
@@ -1410,6 +1360,8 @@ impl CountWalkWorkerState<'_> {
                 )
             })?;
         }
+        self.chunk_scratch
+            .flush_carried_derived((lay, entry.is_sorted, has_derived))?;
         if source_nulls > 0 {
             self.consume_source_nulls(source_nulls)?;
         }

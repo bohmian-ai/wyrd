@@ -247,6 +247,104 @@ impl CountWalkBucketTable {
     }
 }
 
+/// Weighted aggregate payload folded into [`CountWalkBucketTable`].
+struct DerivedAggregateArgs<'a> {
+    fp: [u64; 2],
+    derived_bytes: &'a [u8],
+    count: u64,
+    sum_len: u64,
+    min_len: u64,
+    max_len: u64,
+    min_code: u32,
+    min_orig: &'a [u8],
+    max_code: u32,
+    max_orig: &'a [u8],
+}
+
+/// Reusable carried aggregate collapsing contiguous equal derived host images
+/// before inserting or folding into [`CountWalkBucketTable`].
+struct CarriedDerivedAggregate {
+    active: bool,
+    fp: [u64; 2],
+    derived_bytes: Vec<u8>,
+    count: u64,
+    sum_len: u64,
+    min_len: u64,
+    max_len: u64,
+    min_code: u32,
+    max_code: u32,
+    min_orig: Vec<u8>,
+    max_orig: Vec<u8>,
+}
+
+impl CarriedDerivedAggregate {
+    /// Creates an empty [`CarriedDerivedAggregate`].
+    fn new() -> Self {
+        Self {
+            active: false,
+            fp: [0, 0],
+            derived_bytes: Vec::new(),
+            count: 0,
+            sum_len: 0,
+            min_len: 0,
+            max_len: 0,
+            min_code: 0,
+            max_code: 0,
+            min_orig: Vec::new(),
+            max_orig: Vec::new(),
+        }
+    }
+
+    /// Computes retained heap backing bytes across carried byte buffers.
+    fn backing_bytes(&self) -> usize {
+        self.derived_bytes
+            .capacity()
+            .saturating_add(self.min_orig.capacity())
+            .saturating_add(self.max_orig.capacity())
+    }
+
+    /// Marks the carried aggregate inactive while retaining backing capacity.
+    fn clear(&mut self) {
+        self.active = false;
+        self.derived_bytes.clear();
+        self.min_orig.clear();
+        self.max_orig.clear();
+    }
+
+    /// Releases all retained byte buffers.
+    fn release(&mut self) {
+        self.active = false;
+        self.derived_bytes = Vec::new();
+        self.min_orig = Vec::new();
+        self.max_orig = Vec::new();
+    }
+}
+
+/// Copies `src` into `dst`, admitting capacity growth under `table.group_res`
+/// before allocating.
+fn copy_carried_bytes(
+    dst: &mut Vec<u8>,
+    src: &[u8],
+    table: &mut CountWalkBucketTable,
+    other_arena_bytes: usize,
+) -> DataFusionResult<()> {
+    if src.len() > dst.capacity() {
+        let next_cap = src.len().max(dst.capacity().saturating_mul(2)).max(256);
+        let delta = next_cap.saturating_sub(dst.capacity());
+        let needed = table
+            .backing_bytes()
+            .saturating_add(other_arena_bytes)
+            .saturating_add(delta);
+        table.ensure_reserved_bytes(needed)?;
+        dst.clear();
+        dst.reserve_exact(next_cap);
+    } else {
+        dst.clear();
+    }
+    dst.extend_from_slice(src);
+    Ok(())
+}
+
 /// Reusable worker-local scratch buffers and arena-backed derived-key fold
 /// state across [`CountWalkWorkerState::flush_live_code_chunk`] calls.
 ///
@@ -259,6 +357,7 @@ pub(super) struct CountWalkChunkScratch {
     spans: Vec<Option<(usize, usize)>>,
     keep: Vec<bool>,
     tmp_buf: Vec<u8>,
+    carried: CarriedDerivedAggregate,
 }
 
 impl CountWalkChunkScratch {
@@ -270,6 +369,7 @@ impl CountWalkChunkScratch {
             spans: Vec::new(),
             keep: Vec::new(),
             tmp_buf: Vec::new(),
+            carried: CarriedDerivedAggregate::new(),
         }
     }
 
@@ -279,7 +379,7 @@ impl CountWalkChunkScratch {
         self.table.group_res.reserved()
     }
 
-    /// Computes allocated backing bytes for arena/span/tmp buffers outside [`Self::table`].
+    /// Computes allocated backing bytes for arena/span/tmp/carried buffers outside [`Self::table`].
     fn arena_backing_bytes(&self) -> usize {
         self.arena
             .capacity()
@@ -290,6 +390,7 @@ impl CountWalkChunkScratch {
             )
             .saturating_add(self.keep.capacity().saturating_mul(size_of::<bool>()))
             .saturating_add(self.tmp_buf.capacity())
+            .saturating_add(self.carried.backing_bytes())
     }
 
     /// Computes total allocated backing bytes across all retained containers.
@@ -309,6 +410,7 @@ impl CountWalkChunkScratch {
         self.table.fp_map.clear();
         self.table.buckets.clear();
         self.table.bucket_bytes.clear();
+        self.carried.clear();
         let est_buckets = live_len.min(1_024);
         let need_buckets = est_buckets.saturating_sub(self.table.buckets.capacity());
         let need_map = est_buckets.saturating_sub(self.table.fp_map.capacity());
@@ -379,6 +481,7 @@ impl CountWalkChunkScratch {
         self.spans.clear();
         self.keep.clear();
         self.tmp_buf.clear();
+        self.carried.clear();
     }
 
     /// Releases all backing buffers and returns reserved pool bytes to zero.
@@ -390,7 +493,139 @@ impl CountWalkChunkScratch {
         self.spans = Vec::new();
         self.keep = Vec::new();
         self.tmp_buf = Vec::new();
+        self.carried.release();
         let _ = self.table.group_res.sync_exact(0);
+    }
+
+    /// Updates carried MIN/MAX extrema when another contiguous code shares the
+    /// same derived key image.
+    fn update_carried_extrema(
+        &mut self,
+        (lay, is_sorted, has_derived): (&EngineCountWalkLayout, bool, bool),
+        code: u32,
+        orig: &[u8],
+    ) -> DataFusionResult<()> {
+        if lay.has_min_same_col {
+            if is_sorted {
+                self.carried.min_code = self.carried.min_code.min(code);
+            } else if has_derived && orig < self.carried.min_orig.as_slice() {
+                self.carried.min_code = code;
+                let arena_bytes = self.arena_backing_bytes();
+                copy_carried_bytes(&mut self.carried.min_orig, orig, &mut self.table, arena_bytes)?;
+            }
+        }
+        if lay.max_code_slot.is_some() {
+            if is_sorted {
+                self.carried.max_code = self.carried.max_code.max(code);
+            } else if has_derived && orig > self.carried.max_orig.as_slice() {
+                self.carried.max_code = code;
+                let arena_bytes = self.arena_backing_bytes();
+                copy_carried_bytes(&mut self.carried.max_orig, orig, &mut self.table, arena_bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Folds `(code, count, code_len)` into the carried contiguous aggregate if
+    /// `fp` and exact `derived_bytes` match, flushing the previous aggregate to
+    /// [`Self::table`] first when they differ.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if buffer or bucket
+    /// reservation admission fails.
+    fn fold_or_carry_derived(
+        &mut self,
+        shape: (&EngineCountWalkLayout, bool, bool),
+        (code, count, code_len): (u32, u64, u64),
+        fp: [u64; 2],
+        orig: &[u8],
+        derived_bytes: &[u8],
+    ) -> DataFusionResult<()> {
+        if self.carried.active
+            && self.carried.fp == fp
+            && self.carried.derived_bytes.as_slice() == derived_bytes
+        {
+            self.carried.count = self.carried.count.saturating_add(count);
+            self.carried.sum_len = self
+                .carried
+                .sum_len
+                .saturating_add(code_len.saturating_mul(count));
+            self.carried.min_len = self.carried.min_len.min(code_len);
+            self.carried.max_len = self.carried.max_len.max(code_len);
+            return self.update_carried_extrema(shape, code, orig);
+        }
+        self.flush_carried_derived(shape)?;
+        let (lay, is_sorted, has_derived) = shape;
+        let arena_bytes = self.arena_backing_bytes();
+        copy_carried_bytes(
+            &mut self.carried.derived_bytes,
+            derived_bytes,
+            &mut self.table,
+            arena_bytes,
+        )?;
+        if !is_sorted && has_derived && lay.has_min_same_col {
+            let arena_bytes = self.arena_backing_bytes();
+            copy_carried_bytes(&mut self.carried.min_orig, orig, &mut self.table, arena_bytes)?;
+        }
+        if !is_sorted && has_derived && lay.max_code_slot.is_some() {
+            let arena_bytes = self.arena_backing_bytes();
+            copy_carried_bytes(&mut self.carried.max_orig, orig, &mut self.table, arena_bytes)?;
+        }
+        self.carried.fp = fp;
+        self.carried.count = count;
+        self.carried.sum_len = code_len.saturating_mul(count);
+        self.carried.min_len = code_len;
+        self.carried.max_len = code_len;
+        self.carried.min_code = code;
+        self.carried.max_code = code;
+        self.carried.active = true;
+        Ok(())
+    }
+
+    /// Flushes any active [`CarriedDerivedAggregate`] into [`Self::table`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if bucket or arena
+    /// reservation admission fails.
+    fn flush_carried_derived(
+        &mut self,
+        shape: (&EngineCountWalkLayout, bool, bool),
+    ) -> DataFusionResult<()> {
+        if !self.carried.active {
+            return Ok(());
+        }
+        self.carried.active = false;
+        let (_, _, has_derived) = shape;
+        let arena_bytes = self.arena_backing_bytes();
+        let min_orig = if has_derived {
+            self.carried.min_orig.as_slice()
+        } else {
+            self.carried.derived_bytes.as_slice()
+        };
+        let max_orig = if has_derived {
+            self.carried.max_orig.as_slice()
+        } else {
+            self.carried.derived_bytes.as_slice()
+        };
+        fold_derived_aggregate_with_fp(
+            &mut self.table,
+            arena_bytes,
+            shape,
+            DerivedAggregateArgs {
+                fp: self.carried.fp,
+                derived_bytes: self.carried.derived_bytes.as_slice(),
+                count: self.carried.count,
+                sum_len: self.carried.sum_len,
+                min_len: self.carried.min_len,
+                max_len: self.carried.max_len,
+                min_code: self.carried.min_code,
+                min_orig,
+                max_code: self.carried.max_code,
+                max_orig,
+            },
+        )
     }
 }
 
@@ -515,32 +750,58 @@ const fn shape_pair(
 fn fold_derived_bucket_with_fp(
     table: &mut CountWalkBucketTable,
     arena_bytes: usize,
-    (lay, is_sorted, has_derived): (&EngineCountWalkLayout, bool, bool),
+    shape: (&EngineCountWalkLayout, bool, bool),
     (code, count, code_len): (u32, u64, u64),
     fp: [u64; 2],
     orig: &[u8],
     derived_bytes: &[u8],
 ) -> DataFusionResult<()> {
-    let weighted_len = code_len.saturating_mul(count);
-    let existing_head = table.fp_map.get(&Fp128Key(fp)).copied();
+    fold_derived_aggregate_with_fp(
+        table,
+        arena_bytes,
+        shape,
+        DerivedAggregateArgs {
+            fp,
+            derived_bytes,
+            count,
+            sum_len: code_len.saturating_mul(count),
+            min_len: code_len,
+            max_len: code_len,
+            min_code: code,
+            min_orig: orig,
+            max_code: code,
+            max_orig: orig,
+        },
+    )
+}
+
+/// Folds one pre-aggregated [`DerivedAggregateArgs`] into `table`, checking
+/// exact `derived_bytes` equality on fingerprint match.
+fn fold_derived_aggregate_with_fp(
+    table: &mut CountWalkBucketTable,
+    arena_bytes: usize,
+    (lay, is_sorted, has_derived): (&EngineCountWalkLayout, bool, bool),
+    agg: DerivedAggregateArgs<'_>,
+) -> DataFusionResult<()> {
+    let existing_head = table.fp_map.get(&Fp128Key(agg.fp)).copied();
     if let Some(head_idx) = existing_head {
         let mut cur = head_idx;
         loop {
             let b = table.buckets[cur as usize];
             let lo = b.key_off as usize;
             let hi = lo + b.key_len as usize;
-            if &table.bucket_bytes[lo..hi] == derived_bytes {
+            if &table.bucket_bytes[lo..hi] == agg.derived_bytes {
                 let slot = &mut table.buckets[cur as usize];
-                slot.count = slot.count.saturating_add(count);
-                slot.sum_len = slot.sum_len.saturating_add(weighted_len);
-                slot.min_len = slot.min_len.min(code_len);
-                slot.max_len = slot.max_len.max(code_len);
+                slot.count = slot.count.saturating_add(agg.count);
+                slot.sum_len = slot.sum_len.saturating_add(agg.sum_len);
+                slot.min_len = slot.min_len.min(agg.min_len);
+                slot.max_len = slot.max_len.max(agg.max_len);
                 if lay.has_min_same_col {
                     table.update_bucket_min(
                         cur as usize,
                         (is_sorted, has_derived),
-                        code,
-                        orig,
+                        agg.min_code,
+                        agg.min_orig,
                         arena_bytes,
                     )?;
                 }
@@ -548,8 +809,8 @@ fn fold_derived_bucket_with_fp(
                     table.update_bucket_max(
                         cur as usize,
                         (is_sorted, has_derived),
-                        code,
-                        orig,
+                        agg.max_code,
+                        agg.max_orig,
                         arena_bytes,
                     )?;
                 }
@@ -565,9 +826,8 @@ fn fold_derived_bucket_with_fp(
         table,
         arena_bytes,
         (lay, is_sorted, has_derived),
-        (code, count, code_len),
-        (fp, existing_head.unwrap_or(u32::MAX)),
-        (orig, derived_bytes),
+        agg,
+        existing_head.unwrap_or(u32::MAX),
     )
 }
 
@@ -576,21 +836,20 @@ fn insert_new_derived_bucket(
     table: &mut CountWalkBucketTable,
     arena_bytes: usize,
     (lay, is_sorted, has_derived): (&EngineCountWalkLayout, bool, bool),
-    (code, count, code_len): (u32, u64, u64),
-    (fp, next_in_chain): ([u64; 2], u32),
-    (orig, derived_bytes): (&[u8], &[u8]),
+    agg: DerivedAggregateArgs<'_>,
+    next_in_chain: u32,
 ) -> DataFusionResult<()> {
     table.reserve_new_bucket_slot(arena_bytes)?;
-    let (key_off, key_len) = table.push_bucket_bytes(derived_bytes, arena_bytes)?;
+    let (key_off, key_len) = table.push_bucket_bytes(agg.derived_bytes, arena_bytes)?;
     let track_min = has_derived && lay.has_min_same_col && !is_sorted;
     let track_max = has_derived && lay.max_code_slot.is_some() && !is_sorted;
     let (min_off, min_len_bytes) = if track_min {
-        table.push_bucket_bytes(orig, arena_bytes)?
+        table.push_bucket_bytes(agg.min_orig, arena_bytes)?
     } else {
         (0, 0)
     };
     let (max_off, max_len_bytes) = if track_max {
-        table.push_bucket_bytes(orig, arena_bytes)?
+        table.push_bucket_bytes(agg.max_orig, arena_bytes)?
     } else {
         (0, 0)
     };
@@ -598,15 +857,15 @@ fn insert_new_derived_bucket(
         DataFusionError::Execution("CountWalk bucket index exceeds u32".to_owned())
     })?;
     table.buckets.push(DerivedBucketSlot {
-        fp,
+        fp: agg.fp,
         key_off,
         key_len,
-        count,
-        sum_len: code_len.saturating_mul(count),
-        min_len: code_len,
-        max_len: code_len,
-        min_code: code,
-        max_code: code,
+        count: agg.count,
+        sum_len: agg.sum_len,
+        min_len: agg.min_len,
+        max_len: agg.max_len,
+        min_code: agg.min_code,
+        max_code: agg.max_code,
         min_off,
         min_len_bytes,
         min_cap: min_len_bytes,
@@ -615,7 +874,7 @@ fn insert_new_derived_bucket(
         max_cap: max_len_bytes,
         next_in_chain,
     });
-    table.fp_map.insert(Fp128Key(fp), new_idx);
+    table.fp_map.insert(Fp128Key(agg.fp), new_idx);
     Ok(())
 }
 
@@ -887,7 +1146,7 @@ fn try_fold_cached_derived_code(
     cache_slot: Option<&DerivedCodeCacheEntry>,
     dict_slice: &DictValuesSlice,
     fc_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
-    (table, arena_bytes): (&mut CountWalkBucketTable, usize),
+    chunk_scratch: &mut CountWalkChunkScratch,
     shape: (&EngineCountWalkLayout, bool, bool),
     (code, count): (u32, u64),
     source_nulls: &mut u64,
@@ -908,9 +1167,7 @@ fn try_fold_cached_derived_code(
                 let Some(orig) = opt else {
                     return Ok(());
                 };
-                fold_derived_bucket_with_fp(
-                    table,
-                    arena_bytes,
+                chunk_scratch.fold_or_carry_derived(
                     shape,
                     (code, count, cached_len),
                     cached_fp,
@@ -921,6 +1178,351 @@ fn try_fold_cached_derived_code(
             Ok(true)
         }
         _ => Ok(false),
+    }
+}
+
+/// Cursor state for streaming live `(code, count)` entries out of
+/// [`LocalCodeCounter`] in bounded [`COUNTWALK_SPARSE_FLUSH_CODES`] chunks.
+enum LocalCodeDrainKind {
+    DenseSeq { idx: usize, limit: usize },
+    DenseTouched { idx: usize },
+    SparseMap,
+}
+
+/// Pre-admits and reserves the reusable [`COUNTWALK_SPARSE_FLUSH_CODES`] live-code
+/// buffer through `derived_res` before allocating.
+fn ensure_live_scratch_reserved(
+    live_scratch: &mut Vec<(u32, u64)>,
+    counter: &LocalCodeCounter,
+    derived_res: &mut FusedReservation,
+) -> DataFusionResult<()> {
+    if live_scratch.capacity() >= COUNTWALK_SPARSE_FLUSH_CODES {
+        return Ok(());
+    }
+    let counter_bytes = counter.counter_backing_bytes();
+    let cap_bytes = COUNTWALK_SPARSE_FLUSH_CODES.saturating_mul(size_of::<(u32, u64)>());
+    derived_res.try_grow_to(counter_bytes.saturating_add(cap_bytes))?;
+    live_scratch.clear();
+    live_scratch
+        .try_reserve_exact(COUNTWALK_SPARSE_FLUSH_CODES)
+        .map_err(|e| {
+            DataFusionError::ResourcesExhausted(format!("live code scratch alloc failed: {e}"))
+        })?;
+    let actual = counter_bytes.saturating_add(
+        live_scratch
+            .capacity()
+            .saturating_mul(size_of::<(u32, u64)>()),
+    );
+    derived_res.sync_exact(actual)
+}
+
+impl LocalCodeCounter {
+    /// Returns the currently reserved counter backing bytes (`dense_counts`, `touched`, and `sparse_counts`).
+    fn counter_backing_bytes(&self) -> usize {
+        self.dense_counts
+            .capacity()
+            .saturating_mul(size_of::<u64>())
+            .saturating_add(self.touched.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(crate::oracle::fused::grouped_exec::hash_map_cap_bytes(
+                &self.sparse_counts,
+            ))
+    }
+
+    /// Prepares the counter for `(id_key, dict_len)` when the active dictionary
+    /// changes, charging `dense_counts`, `touched`, and `sparse_counts` while
+    /// preserving any existing `live_bytes` reservation.
+    fn reset_for_dict_with_live(
+        &mut self,
+        id_key: (u8, usize, usize),
+        dict_len: usize,
+        live_bytes: usize,
+        derived_res: &mut FusedReservation,
+    ) -> DataFusionResult<()> {
+        use crate::oracle::engine::countwalk::PERCODE_CODE_DOMAIN;
+
+        self.id_key = id_key;
+        self.dict_len = dict_len;
+        self.is_dense = dict_len <= PERCODE_CODE_DOMAIN;
+        let cur_sparse = crate::oracle::fused::grouped_exec::hash_map_cap_bytes(&self.sparse_counts);
+        if self.is_dense && (self.dense_counts.len() < dict_len || self.touched.capacity() < dict_len)
+        {
+            let need_dense = self
+                .dense_counts
+                .capacity()
+                .max(dict_len)
+                .saturating_mul(size_of::<u64>());
+            let need_touched = self
+                .touched
+                .capacity()
+                .max(dict_len)
+                .saturating_mul(size_of::<u32>());
+            let need_total = need_dense
+                .saturating_add(need_touched)
+                .saturating_add(cur_sparse)
+                .saturating_add(live_bytes);
+            derived_res.try_grow_to(need_total)?;
+            if self.dense_counts.len() < dict_len {
+                self.dense_counts
+                    .try_reserve_exact(dict_len - self.dense_counts.len())
+                    .map_err(|e| {
+                        DataFusionError::ResourcesExhausted(format!(
+                            "dense code counter alloc failed: {e}"
+                        ))
+                    })?;
+                self.dense_counts.resize(dict_len, 0);
+            }
+            if self.touched.capacity() < dict_len {
+                self.touched
+                    .try_reserve_exact(dict_len - self.touched.len())
+                    .map_err(|e| {
+                        DataFusionError::ResourcesExhausted(format!(
+                            "dense touched counter alloc failed: {e}"
+                        ))
+                    })?;
+            }
+            let actual = self.counter_backing_bytes().saturating_add(live_bytes);
+            derived_res.sync_exact(actual)?;
+        } else if !self.is_dense && self.sparse_counts.capacity() == 0 {
+            let est_buckets = COUNTWALK_SPARSE_FLUSH_CODES
+                .saturating_mul(8)
+                .div_ceil(7)
+                .next_power_of_two()
+                .max(8);
+            let est_sparse = est_buckets.saturating_mul(size_of::<(u32, u64)>().saturating_add(1));
+            let cur_dense_touched = self
+                .dense_counts
+                .capacity()
+                .saturating_mul(size_of::<u64>())
+                .saturating_add(self.touched.capacity().saturating_mul(size_of::<u32>()));
+            derived_res.try_grow_to(
+                cur_dense_touched
+                    .saturating_add(est_sparse)
+                    .saturating_add(live_bytes),
+            )?;
+            self.sparse_counts
+                .try_reserve(COUNTWALK_SPARSE_FLUSH_CODES)
+                .map_err(|e| {
+                    DataFusionError::ResourcesExhausted(format!(
+                        "sparse code counter alloc failed: {e}"
+                    ))
+                })?;
+            let actual = self.counter_backing_bytes().saturating_add(live_bytes);
+            derived_res.sync_exact(actual)?;
+        }
+        Ok(())
+    }
+
+    /// Initializes a bounded streaming drain cursor over live entries.
+    fn begin_drain(&self) -> LocalCodeDrainKind {
+        if self.is_dense {
+            if self.touched.len().saturating_mul(3) >= self.dict_len {
+                LocalCodeDrainKind::DenseSeq {
+                    idx: 0,
+                    limit: self.dict_len.min(self.dense_counts.len()),
+                }
+            } else {
+                LocalCodeDrainKind::DenseTouched { idx: 0 }
+            }
+        } else {
+            LocalCodeDrainKind::SparseMap
+        }
+    }
+
+    /// Fills `out` with up to [`COUNTWALK_SPARSE_FLUSH_CODES`] live `(code, count)`
+    /// pairs and clears their counter slots, returning `Ok(false)` when exhausted.
+    fn next_live_chunk(
+        &mut self,
+        cursor: &mut LocalCodeDrainKind,
+        out: &mut Vec<(u32, u64)>,
+    ) -> DataFusionResult<bool> {
+        out.clear();
+        match cursor {
+            LocalCodeDrainKind::DenseSeq { idx, limit } => {
+                while *idx < *limit {
+                    let code = *idx;
+                    *idx += 1;
+                    let cnt = self.dense_counts[code];
+                    if cnt == 0 {
+                        continue;
+                    }
+                    self.dense_counts[code] = 0;
+                    let code_u32 = u32::try_from(code).map_err(|_| {
+                        DataFusionError::Internal("code index exceeds u32".to_owned())
+                    })?;
+                    out.push((code_u32, cnt));
+                    if out.len() == COUNTWALK_SPARSE_FLUSH_CODES {
+                        return Ok(true);
+                    }
+                }
+                self.touched.clear();
+                Ok(!out.is_empty())
+            }
+            LocalCodeDrainKind::DenseTouched { idx } => {
+                while *idx < self.touched.len() {
+                    let code = self.touched[*idx];
+                    *idx += 1;
+                    let cnt = self.dense_counts[code as usize];
+                    self.dense_counts[code as usize] = 0;
+                    if cnt == 0 {
+                        continue;
+                    }
+                    out.push((code, cnt));
+                    if out.len() == COUNTWALK_SPARSE_FLUSH_CODES {
+                        out.sort_unstable_by_key(|&(c, _)| c);
+                        return Ok(true);
+                    }
+                }
+                self.touched.clear();
+                out.sort_unstable_by_key(|&(c, _)| c);
+                Ok(!out.is_empty())
+            }
+            LocalCodeDrainKind::SparseMap => {
+                if self.sparse_counts.is_empty() {
+                    return Ok(false);
+                }
+                if self.sparse_counts.len() <= COUNTWALK_SPARSE_FLUSH_CODES {
+                    out.extend(self.sparse_counts.drain().filter(|&(_, cnt)| cnt > 0));
+                } else {
+                    self.sparse_counts.retain(|&code, &mut cnt| {
+                        if out.len() < COUNTWALK_SPARSE_FLUSH_CODES {
+                            if cnt > 0 {
+                                out.push((code, cnt));
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                out.sort_unstable_by_key(|&(c, _)| c);
+                Ok(!out.is_empty())
+            }
+        }
+    }
+}
+
+/// Borrow resolution state for [`RepCompareScratch`], separating borrowed
+/// slices from scratch-copied front-coded entries without extending mutable
+/// borrows across sibling slots.
+enum RepResolvedSlot<'p> {
+    None,
+    Borrowed(&'p [u8]),
+    Scratch,
+}
+
+/// Resolves raw bytes for `rep` from `parts`, reusing `fc_scratch` and charging
+/// any `scratch` capacity growth to `res`.
+fn resolve_rep_slot<'p>(
+    rep: crate::oracle::engine::key::CodeRepresentative,
+    parts: &'p [Option<RetainedPartSource>],
+    fc_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    scratch: &mut Vec<u8>,
+    res: &mut FusedReservation,
+) -> DataFusionResult<RepResolvedSlot<'p>> {
+    let (part_id, code) = (rep.part() as usize, rep.code());
+    let Some(Some(src)) = parts.get(part_id) else {
+        let msg = format!("missing retained part source {part_id} for code {code}");
+        return Err(DataFusionError::Internal(msg));
+    };
+    let mut admit = |extra: usize| res.try_grow(extra);
+    #[cfg(test)]
+    let resolved = src.resolve_bytes_into(code, scratch, fc_scratch, None, &mut admit)?;
+    #[cfg(not(test))]
+    let resolved = src.resolve_bytes_into(code, scratch, fc_scratch, &mut admit)?;
+    Ok(match resolved {
+        Some(ResolvedPartBytes::Borrowed(bytes)) => RepResolvedSlot::Borrowed(bytes),
+        Some(ResolvedPartBytes::Scratch) => RepResolvedSlot::Scratch,
+        None => RepResolvedSlot::None,
+    })
+}
+
+/// Reusable two-slot decode scratch and reservation for comparing and
+/// rendering [`CodeRepresentative`] payloads across [`CountWalk`] merges.
+///
+/// Field declaration order drops byte buffers and front-coded decode
+/// scratches before releasing the governing [`FusedReservation`].
+struct RepCompareScratch {
+    buf_a: Vec<u8>,
+    buf_b: Vec<u8>,
+    fc_a: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    fc_b: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    res: FusedReservation,
+}
+
+impl RepCompareScratch {
+    /// Creates an empty [`RepCompareScratch`] charged to `pool`.
+    fn new(
+        label: impl Into<String>,
+        pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    ) -> Self {
+        Self {
+            buf_a: Vec::new(),
+            buf_b: Vec::new(),
+            fc_a: None,
+            fc_b: None,
+            res: FusedReservation::new(label, pool),
+        }
+    }
+
+    /// Resolves and compares actual payload bytes of two [`CodeRepresentative`]s,
+    /// reusing both decode buffers and front-coded scratches across calls.
+    ///
+    /// # Errors
+    ///
+    /// Propagates dictionary representative resolution or reservation errors.
+    fn compare_rep_bytes(
+        &mut self,
+        a: crate::oracle::engine::key::CodeRepresentative,
+        b: crate::oracle::engine::key::CodeRepresentative,
+        parts: &[Option<RetainedPartSource>],
+    ) -> DataFusionResult<std::cmp::Ordering> {
+        let Self {
+            buf_a,
+            buf_b,
+            fc_a,
+            fc_b,
+            res,
+        } = self;
+        let sa = resolve_rep_slot(a, parts, fc_a, buf_a, res)?;
+        let sb = resolve_rep_slot(b, parts, fc_b, buf_b, res)?;
+        res.sync_exact(buf_a.capacity().saturating_add(buf_b.capacity()))?;
+        let ab = match sa {
+            RepResolvedSlot::None => &[],
+            RepResolvedSlot::Borrowed(s) => s,
+            RepResolvedSlot::Scratch => buf_a.as_slice(),
+        };
+        let bb = match sb {
+            RepResolvedSlot::None => &[],
+            RepResolvedSlot::Borrowed(s) => s,
+            RepResolvedSlot::Scratch => buf_b.as_slice(),
+        };
+        Ok(ab.cmp(bb))
+    }
+
+    /// Resolves raw bytes for `rep` into slot `a`, reusing `fc_a` and `buf_a`.
+    ///
+    /// # Errors
+    ///
+    /// Returns internal errors on missing part, decode failure, or reservation refusal.
+    fn resolve_a<'a>(
+        &'a mut self,
+        rep: crate::oracle::engine::key::CodeRepresentative,
+        parts: &'a [Option<RetainedPartSource>],
+    ) -> DataFusionResult<Option<&'a [u8]>> {
+        let Self {
+            buf_a,
+            buf_b,
+            fc_a,
+            res,
+            ..
+        } = self;
+        let slot = resolve_rep_slot(rep, parts, fc_a, buf_a, res)?;
+        res.sync_exact(buf_a.capacity().saturating_add(buf_b.capacity()))?;
+        Ok(match slot {
+            RepResolvedSlot::None => None,
+            RepResolvedSlot::Borrowed(s) => Some(s),
+            RepResolvedSlot::Scratch => Some(buf_a.as_slice()),
+        })
     }
 }
 

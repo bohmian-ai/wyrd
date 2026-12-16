@@ -10,8 +10,10 @@ use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
 use tokio_util::sync::CancellationToken;
 
 use crate::oracle::engine::block_store::BlockStore;
+use crate::oracle::engine::dense::is_dense_identity_eligible;
 use crate::oracle::engine::distinct::{
-    fold_pair_into_distinct_accumulator, init_distinct_accumulator_in_place,
+    copy_accumulator_key_words, fold_pair_into_distinct_accumulator,
+    init_distinct_accumulator_in_place,
 };
 use crate::oracle::engine::key::{KeyHash, KeyHashStream, MAX_ROUTE_BITS, SUB_SPLIT_BITS};
 use crate::oracle::engine::owner::{DENSE_SPAN_MAX, PartitionInput, fill_threshold};
@@ -21,7 +23,10 @@ use crate::oracle::engine::t1::{
     t1_request_bytes,
 };
 use crate::oracle::engine::topk::{CANCEL_POLL_INTERVAL, CancelFlag};
-use crate::oracle::engine::{RecordDesc, copy_words, fold_record};
+use crate::oracle::engine::{
+    DistinctDesc, FoldDesc, MINCODE_NONE, RecordDesc, SlotKind, copy_words, fold_record,
+    fold_slot_between, record_null_seen, record_valid, set_record_null_seen, set_record_valid,
+};
 use crate::oracle::fused::memory::FusedReservation;
 use crate::oracle::memory::TrackedReservation;
 
@@ -86,6 +91,135 @@ impl R1SubState {
     }
 }
 
+/// Precomputed dense-identity domain specification for Round-1 fused probing.
+#[derive(Clone, Copy)]
+struct DenseDomainSpec {
+    lo: i64,
+    span: u32,
+    slots_len: usize,
+    acc_rw: usize,
+    total_bytes: usize,
+    has_group_flags: bool,
+    flags_word: Option<usize>,
+    null_arg_bit: Option<u32>,
+}
+
+impl DenseDomainSpec {
+    fn from_layout(layout: &DistinctEngineLayout) -> Option<Self> {
+        let (lo, span) = layout.dense_domain?;
+        if layout.group_key_kind != GroupKeyKind::SignedInt
+            || layout.group_words != 1
+            || span == 0
+            || u64::from(span) > DENSE_SPAN_MAX
+        {
+            return None;
+        }
+        let distinct = layout.fold.distinct.as_ref()?;
+        if !is_dense_identity_eligible(&layout.fold.record, &layout.fold.accumulator, distinct) {
+            return None;
+        }
+        let slot_span = span.checked_add(u32::from(layout.has_group_flags))?;
+        let slots_len = usize::try_from(slot_span).ok()?;
+        let acc_rw = layout.fold.accumulator.words();
+        let slot_bytes = slots_len.checked_mul(4)?;
+        let total_bytes = slots_len
+            .checked_mul(acc_rw)?
+            .checked_mul(8)?
+            .checked_add(slot_bytes)?;
+        if total_bytes > (4 << 20) {
+            return None;
+        }
+        Some(Self {
+            lo,
+            span,
+            slots_len,
+            acc_rw,
+            total_bytes,
+            has_group_flags: layout.has_group_flags,
+            flags_word: distinct.flags_word,
+            null_arg_bit: distinct.null_argument_bit,
+        })
+    }
+}
+
+/// Reusable tentative dense accumulator workspace backed by a [`FusedReservation`].
+struct OwnedTentativeDense {
+    slots: Vec<u32>,
+    accs: Vec<u64>,
+    res: FusedReservation,
+}
+
+impl OwnedTentativeDense {
+    fn try_open(
+        spec: DenseDomainSpec,
+        label: &'static str,
+        owners: usize,
+        existing_dense_bytes: usize,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> DataFusionResult<Option<Self>> {
+        if existing_dense_bytes.saturating_add(spec.total_bytes) > (4 << 20) {
+            return Ok(None);
+        }
+        let avail = pool_available_bytes(pool);
+        if avail / owners.max(1) < spec.total_bytes.saturating_add(64 << 10) {
+            return Ok(None);
+        }
+        let mut res = FusedReservation::new(label, pool);
+        if res.sync_exact(spec.total_bytes).is_err() {
+            return Ok(None);
+        }
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(spec.slots_len).map_err(|e| {
+            DataFusionError::ResourcesExhausted(format!("R1 dense tent slots alloc failed: {e}"))
+        })?;
+        slots.resize(spec.slots_len, 0);
+        let mut accs = Vec::new();
+        accs.try_reserve_exact(spec.slots_len * spec.acc_rw)
+            .map_err(|e| {
+                DataFusionError::ResourcesExhausted(format!("R1 dense tent accs alloc failed: {e}"))
+            })?;
+        let actual_bytes = slots
+            .capacity()
+            .saturating_mul(4)
+            .saturating_add(accs.capacity().saturating_mul(8));
+        if existing_dense_bytes.saturating_add(actual_bytes) > (4 << 20) {
+            return Ok(None);
+        }
+        if actual_bytes > res.reserved() && res.sync_exact(actual_bytes).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(Self { slots, accs, res }))
+    }
+
+    fn reset(&mut self) {
+        if !self.accs.is_empty() {
+            self.slots.fill(0);
+            self.accs.clear();
+        }
+    }
+
+    fn into_dense_sink(
+        self,
+        layout: Arc<DistinctEngineLayout>,
+        spec: DenseDomainSpec,
+        r2_target: (u8, usize),
+        owners: usize,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> R2DenseSink {
+        R2DenseSink {
+            layout,
+            lo: spec.lo,
+            span: spec.span,
+            r2_target,
+            owners,
+            pool: Arc::clone(pool),
+            res: self.res,
+            slots: self.slots,
+            accs: self.accs,
+        }
+    }
+}
+
 /// Mutable state threaded through recursive Round-1 pair deduplication and
 /// direct Stage-2 sink conversion.
 struct R1OwnerCtx<'a, P: PartitionInput> {
@@ -95,7 +229,12 @@ struct R1OwnerCtx<'a, P: PartitionInput> {
     owners: usize,
     r2_target: (u8, usize),
     fit: usize,
+    ident_fit: usize,
+    dense_spec: Option<DenseDomainSpec>,
+    dense_ident_disabled: bool,
     table: &'a mut Vec<u64>,
+    table_dirty_words: usize,
+    tentative: Option<OwnedTentativeDense>,
     r2_headroom: &'a mut Option<FusedReservation>,
     sink: &'a mut Option<R2StageSink>,
     stats: &'a mut OwnerFoldStats,
@@ -403,13 +542,14 @@ fn probe_r1_pair_sub<P: PartitionInput>(
     let pair_desc = &ctx.layout.fold.record;
     let rw = pair_desc.words();
     let need_words = cap * rw;
-    let dirty_prefix = need_words.min(ctx.table.len());
+    let dirty_prefix = need_words.min(ctx.table_dirty_words.min(ctx.table.len()));
     if dirty_prefix > 0 {
         ctx.table[..dirty_prefix].fill(0);
     }
     if ctx.table.len() < need_words {
         ctx.table.resize(need_words, 0);
     }
+    ctx.table_dirty_words = ctx.table_dirty_words.max(need_words);
     let pure_dedup =
         pair_desc.riding_slots() == 0 && pair_desc.validity.is_none() && pair_desc.slots.len() <= 1;
     let used_bits = u32::from(ctx.pbits) + u32::from(sub.depth) * SUB_SPLIT_BITS;
@@ -435,9 +575,441 @@ fn probe_r1_pair_sub<P: PartitionInput>(
     Ok((probe.filled, probe.table_len, probe.observed_n))
 }
 
-/// Deduplicates one partition (retrying on underestimate and subdividing 8-way
-/// when full) and pushes completed slots directly from `ctx.table` into `ctx.sink`.
-fn fold_r1_pair_sub<P: PartitionInput>(
+/// Borrowed target for tentative dense group accumulators during a single
+/// sub-partition probe.
+enum TentativeDenseTarget<'a> {
+    Owned {
+        slots: &'a mut [u32],
+        accs: &'a mut Vec<u64>,
+    },
+    TableTail {
+        slots_words: &'a mut [u64],
+        accs: &'a mut [u64],
+        groups: usize,
+    },
+}
+
+impl TentativeDenseTarget<'_> {
+    #[inline]
+    fn read_slot(&self, ri: usize) -> u32 {
+        match self {
+            Self::Owned { slots, .. } => slots[ri],
+            Self::TableTail { slots_words, .. } => T1::read_u32(slots_words, 0, ri),
+        }
+    }
+
+    fn note_pair(
+        &mut self,
+        ri: usize,
+        pair: &[u64],
+        fold: &FoldDesc,
+        distinct: &DistinctDesc,
+        is_new_pair: bool,
+    ) -> DataFusionResult<()> {
+        let acc_desc = &fold.accumulator;
+        let pair_desc = &fold.record;
+        let acc_rw = acc_desc.words();
+        let mut slot_1based = self.read_slot(ri);
+        if slot_1based == 0 {
+            let acc_dst = match self {
+                Self::Owned { slots, accs } => {
+                    let next_g = accs.len() / acc_rw + 1;
+                    let start = accs.len();
+                    accs.resize(start + acc_rw, 0);
+                    let s_u32 = u32::try_from(next_g).unwrap_or(u32::MAX);
+                    slots[ri] = s_u32;
+                    slot_1based = s_u32;
+                    &mut accs[start..start + acc_rw]
+                }
+                Self::TableTail {
+                    slots_words,
+                    accs,
+                    groups,
+                } => {
+                    let start = *groups * acc_rw;
+                    *groups += 1;
+                    let s_u32 = u32::try_from(*groups).unwrap_or(u32::MAX);
+                    T1::write_u32(slots_words, 0, ri, s_u32);
+                    slot_1based = s_u32;
+                    let dst = &mut accs[start..start + acc_rw];
+                    dst.fill(0);
+                    dst
+                }
+            };
+            copy_accumulator_key_words(
+                pair,
+                acc_desc,
+                distinct,
+                &mut acc_dst[..acc_desc.key_words],
+            );
+            if acc_desc.validity.is_none() {
+                for slot in &*acc_desc.slots {
+                    if slot.kind == SlotKind::MinCode {
+                        acc_dst[slot.offset] = MINCODE_NONE;
+                    }
+                }
+            }
+            acc_dst[acc_desc.sentinel()] = 1;
+            set_record_valid(acc_desc, acc_dst, 0);
+        }
+
+        let off = (slot_1based as usize - 1) * acc_rw;
+        let acc_dst = match self {
+            Self::Owned { accs, .. } => &mut accs[off..off + acc_rw],
+            Self::TableTail { accs, .. } => &mut accs[off..off + acc_rw],
+        };
+        if is_new_pair {
+            let count_slot = distinct.count_slots[0];
+            let c_off = acc_desc.slots[count_slot].offset;
+            acc_dst[c_off] = acc_dst[c_off].wrapping_add(1);
+            set_record_valid(acc_desc, acc_dst, count_slot);
+        }
+        if pair_desc.riding_slots() > 0 {
+            if record_null_seen(pair_desc, pair) {
+                set_record_null_seen(acc_desc, acc_dst);
+            }
+            let has_validity = pair_desc.validity.is_some();
+            for j in 0..pair_desc.riding_slots() {
+                if has_validity && !record_valid(pair_desc, pair, j) {
+                    continue;
+                }
+                fold_slot_between(acc_desc, acc_dst, 2 + j, pair_desc, pair, j)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fused Round-1 compact 2-word identity probe `[ri + 1, arg]` writing
+/// observed group accumulators directly into [`TentativeDenseTarget`].
+struct R1DenseIdentProbe<'a> {
+    ident_table: &'a mut [u64],
+    tent: TentativeDenseTarget<'a>,
+    fold: &'a FoldDesc,
+    distinct: &'a DistinctDesc,
+    spec: DenseDomainSpec,
+    cancel: &'a CancelFlag,
+    cap: usize,
+    full_at: usize,
+    used_bits: u32,
+    pbits: u32,
+    depth: u32,
+    sub: u64,
+    table_len: usize,
+    observed_n: usize,
+    filled: bool,
+    domain_miss: bool,
+    processed: usize,
+    ops: usize,
+}
+
+impl R1DenseIdentProbe<'_> {
+    fn visit_block(&mut self, block: &[u64]) -> DataFusionResult<ControlFlow<()>> {
+        match self.fold.record.key_words {
+            2 => self.visit_block_spec::<2>(block),
+            3 => self.visit_block_spec::<3>(block),
+            _ => self.visit_block_spec::<0>(block),
+        }
+    }
+
+    fn visit_block_spec<const KW: usize>(
+        &mut self,
+        block: &[u64],
+    ) -> DataFusionResult<ControlFlow<()>> {
+        let pair_rw = self.fold.record.words();
+        let kw = self.fold.record.key_words;
+        let cap = self.cap;
+        let cap_bits = cap.trailing_zeros();
+        let mask = cap - 1;
+        let full_at = self.full_at;
+
+        for rec in block.chunks_exact(pair_rw) {
+            if self.processed.is_multiple_of(CANCEL_POLL_INTERVAL) {
+                self.cancel.check_hot(self.processed)?;
+            }
+            self.processed += 1;
+
+            let full_hash = if KW == 0 {
+                KeyHash::of(&rec[..kw])
+            } else {
+                hash_fixed::<KW>(rec)
+            };
+            if self.depth > 0 && full_hash.sub(self.pbits, self.depth) != self.sub {
+                continue;
+            }
+            let Some(ri) = R2DenseSink::resolve_slot_index_for(
+                self.distinct,
+                self.spec.has_group_flags,
+                self.spec.lo,
+                self.spec.span,
+                rec,
+            ) else {
+                self.domain_miss = true;
+                return Ok(ControlFlow::Break(()));
+            };
+            let flagged = match (self.spec.flags_word, self.spec.null_arg_bit) {
+                (Some(fw), Some(bit)) => ((rec[fw] >> bit) & 1) != 0,
+                _ => false,
+            };
+            if flagged {
+                self.observed_n += 1;
+                self.tent
+                    .note_pair(ri, rec, self.fold, self.distinct, false)?;
+                continue;
+            }
+            let id = (ri as u64) + 1;
+            let mut slot = full_hash.home(cap_bits, self.used_bits);
+            for _ in 0..cap {
+                if self.ops.is_multiple_of(CANCEL_POLL_INTERVAL) {
+                    self.cancel.check_hot(self.ops)?;
+                }
+                self.ops += 1;
+                let off = slot * 2;
+                if self.ident_table[off] == 0 {
+                    if self.table_len >= full_at {
+                        self.filled = true;
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    self.ident_table[off] = id;
+                    self.ident_table[off + 1] = rec[1];
+                    self.table_len += 1;
+                    self.observed_n += 1;
+                    self.tent
+                        .note_pair(ri, rec, self.fold, self.distinct, true)?;
+                    break;
+                }
+                if self.ident_table[off] == id && self.ident_table[off + 1] == rec[1] {
+                    self.observed_n += 1;
+                    self.tent
+                        .note_pair(ri, rec, self.fold, self.distinct, false)?;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+}
+
+/// Outcome of probing one sub-partition in fused dense-identity mode.
+enum DenseIdentProbeOutcome {
+    /// Sub-partition completed without overflow or out-of-domain keys.
+    Committed { table_len: usize, observed_n: usize },
+    /// Identity hash table saturated; tentative state was discarded cleanly.
+    TableFull { observed_n: usize },
+    /// Key fell outside `[lo, lo + span)`; tentative state was discarded cleanly.
+    DomainMiss,
+    /// Tentative workspace could not be reserved; caller should use ordinary path.
+    Declined,
+}
+
+/// Selects and prepares either `ctx.table` tail or an [`OwnedTentativeDense`]
+/// workspace for one sub-partition dense-identity probe.
+fn prepare_dense_ident_workspace<P: PartitionInput>(
+    ctx: &mut R1OwnerCtx<'_, P>,
+    ident_words: usize,
+    tail_need: usize,
+    spec: DenseDomainSpec,
+) -> DataFusionResult<Option<(bool, Option<OwnedTentativeDense>)>> {
+    let existing_dense_bytes = match ctx.sink.as_ref() {
+        Some(R2StageSink::Dense(dense)) => dense.res.reserved(),
+        _ => 0,
+    };
+    let use_table_tail =
+        matches!(ctx.sink, Some(R2StageSink::Dense(_))) && tail_need <= ctx.table.capacity();
+    let owned_tent = if use_table_tail {
+        None
+    } else if let Some(mut t) = ctx.tentative.take() {
+        if existing_dense_bytes.saturating_add(t.res.reserved()) > (4 << 20) {
+            return Ok(None);
+        }
+        t.reset();
+        Some(t)
+    } else {
+        let label = if ctx.sink.is_none() {
+            "DistinctR2Dense"
+        } else {
+            "DistinctR2DenseTentative"
+        };
+        let Some(t) =
+            OwnedTentativeDense::try_open(spec, label, ctx.owners, existing_dense_bytes, ctx.pool)?
+        else {
+            return Ok(None);
+        };
+        Some(t)
+    };
+    let need_table_words = if use_table_tail {
+        tail_need
+    } else {
+        ident_words
+    };
+    let dirty_ident = ident_words.min(ctx.table_dirty_words.min(ctx.table.len()));
+    if dirty_ident > 0 {
+        ctx.table[..dirty_ident].fill(0);
+    }
+    if ctx.table.len() < need_table_words {
+        ctx.table.resize(need_table_words, 0);
+    }
+    ctx.table_dirty_words = ctx.table_dirty_words.max(need_table_words);
+    Ok(Some((use_table_tail, owned_tent)))
+}
+
+/// Commits tentative dense accumulators from a completed sub-partition into
+/// `ctx.sink` without walking the identity hash table.
+fn commit_dense_ident_result<P: PartitionInput>(
+    ctx: &mut R1OwnerCtx<'_, P>,
+    spec: DenseDomainSpec,
+    acc_slice_range: Option<(usize, usize)>,
+    owned_tent: Option<OwnedTentativeDense>,
+) -> DataFusionResult<()> {
+    if let Some((acc_start, acc_end)) = acc_slice_range {
+        if acc_end > acc_start {
+            let Some(R2StageSink::Dense(dense)) = ctx.sink.as_mut() else {
+                return Err(DataFusionError::Internal(
+                    "table-tail dense probe missing R2DenseSink".to_owned(),
+                ));
+            };
+            dense.merge_tentative_accs(&ctx.table[acc_start..acc_end], ctx.cancel)?;
+        }
+        return Ok(());
+    }
+    let Some(mut t) = owned_tent else {
+        return Ok(());
+    };
+    if t.accs.is_empty() {
+        t.reset();
+        ctx.tentative = Some(t);
+        return Ok(());
+    }
+    match ctx.sink.as_mut() {
+        None => {
+            drop(ctx.r2_headroom.take());
+            let dense = t.into_dense_sink(
+                Arc::clone(ctx.layout),
+                spec,
+                ctx.r2_target,
+                ctx.owners,
+                ctx.pool,
+            );
+            *ctx.sink = Some(R2StageSink::Dense(dense));
+        }
+        Some(R2StageSink::Dense(dense)) => {
+            dense.merge_tentative_accs(&t.accs, ctx.cancel)?;
+            t.reset();
+            ctx.tentative = Some(t);
+        }
+        Some(R2StageSink::Ordinary(_)) => {
+            return Err(DataFusionError::Internal(
+                "owned tentative dense unexpectedly paired with ordinary sink".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Runs one fused compact-identity + tentative dense-accumulator probe over `sub`
+/// and commits observed accumulators to `ctx.sink` only on full completion.
+fn try_probe_r1_dense_ident_sub<P: PartitionInput>(
+    ctx: &mut R1OwnerCtx<'_, P>,
+    sub: R1SubState,
+    cap: usize,
+    spec: DenseDomainSpec,
+) -> DataFusionResult<DenseIdentProbeOutcome> {
+    let ident_words = cap * 2;
+    let slot_words = spec.slots_len.div_ceil(2);
+    let tail_need = ident_words + slot_words + spec.slots_len * spec.acc_rw;
+    let Some((use_table_tail, mut owned_tent)) =
+        prepare_dense_ident_workspace(ctx, ident_words, tail_need, spec)?
+    else {
+        return Ok(DenseIdentProbeOutcome::Declined);
+    };
+
+    let (ident_table, tent_target) = if use_table_tail {
+        let (ident_table, rest) = ctx.table[..tail_need].split_at_mut(ident_words);
+        let (slots_words, accs) = rest.split_at_mut(slot_words);
+        slots_words.fill(0);
+        (
+            ident_table,
+            TentativeDenseTarget::TableTail {
+                slots_words,
+                accs,
+                groups: 0,
+            },
+        )
+    } else {
+        let t = owned_tent.as_mut().expect("owned tentative dense");
+        (
+            &mut ctx.table[..ident_words],
+            TentativeDenseTarget::Owned {
+                slots: &mut t.slots,
+                accs: &mut t.accs,
+            },
+        )
+    };
+
+    let (table_len, observed_n, tail_range) = {
+        let distinct = ctx.layout.fold.distinct.as_ref().expect("distinct desc");
+        let used_bits = u32::from(ctx.pbits) + u32::from(sub.depth) * SUB_SPLIT_BITS;
+        let mut probe = R1DenseIdentProbe {
+            ident_table,
+            tent: tent_target,
+            fold: &ctx.layout.fold,
+            distinct,
+            spec,
+            cancel: ctx.cancel,
+            cap,
+            full_at: fill_threshold(cap),
+            used_bits,
+            pbits: u32::from(ctx.pbits),
+            depth: u32::from(sub.depth),
+            sub: sub.sub,
+            table_len: 0,
+            observed_n: 0,
+            filled: false,
+            domain_miss: false,
+            processed: 0,
+            ops: 0,
+        };
+        let visit_res = ctx
+            .input
+            .visit_partition(sub.partition, &mut |block| probe.visit_block(block));
+        if let Err(e) = visit_res {
+            if let Some(mut t) = owned_tent {
+                t.reset();
+                ctx.tentative = Some(t);
+            }
+            return Err(e);
+        }
+        if probe.domain_miss {
+            drop(owned_tent);
+            return Ok(DenseIdentProbeOutcome::DomainMiss);
+        }
+        if probe.filled {
+            let observed_n = probe.observed_n;
+            if let Some(mut t) = owned_tent {
+                t.reset();
+                ctx.tentative = Some(t);
+            }
+            return Ok(DenseIdentProbeOutcome::TableFull { observed_n });
+        }
+        let tail_range = match probe.tent {
+            TentativeDenseTarget::TableTail { groups, .. } => {
+                let start = ident_words + slot_words;
+                Some((start, start + groups * spec.acc_rw))
+            }
+            TentativeDenseTarget::Owned { .. } => None,
+        };
+        (probe.table_len, probe.observed_n, tail_range)
+    };
+    commit_dense_ident_result(ctx, spec, tail_range, owned_tent)?;
+    Ok(DenseIdentProbeOutcome::Committed {
+        table_len,
+        observed_n,
+    })
+}
+
+/// Ordinary Round-1 pair-table deduplication + conversion for `sub`.
+fn fold_r1_pair_sub_ordinary<P: PartitionInput>(
     ctx: &mut R1OwnerCtx<'_, P>,
     sub: R1SubState,
 ) -> DataFusionResult<()> {
@@ -471,7 +1043,7 @@ fn fold_r1_pair_sub<P: PartitionInput>(
     if sub.should_reread() {
         let reread_cap = table_cap_for(sub.est, ctx.fit)?;
         if reread_cap > cap {
-            return fold_r1_pair_sub(ctx, sub.into_reread());
+            return fold_r1_pair_sub_ordinary(ctx, sub.into_reread());
         }
     }
     let next_bits = u32::from(ctx.pbits) + (u32::from(sub.depth) + 1) * SUB_SPLIT_BITS;
@@ -482,9 +1054,68 @@ fn fold_r1_pair_sub<P: PartitionInput>(
     }
     ctx.stats.sub_retries += 1;
     for branch in 0..8_u64 {
-        fold_r1_pair_sub(ctx, sub.child(branch, observed_n))?;
+        fold_r1_pair_sub_ordinary(ctx, sub.child(branch, observed_n))?;
     }
     Ok(())
+}
+
+/// Deduplicates one partition (using fused compact identity + dense accumulator
+/// when the integer domain fits, or ordinary pair probing + conversion otherwise)
+/// and commits completed group accumulators directly to `ctx.sink`.
+fn fold_r1_pair_sub<P: PartitionInput>(
+    ctx: &mut R1OwnerCtx<'_, P>,
+    sub: R1SubState,
+) -> DataFusionResult<()> {
+    ctx.cancel.check_boundary()?;
+    let Some(spec) = ctx.dense_spec else {
+        return fold_r1_pair_sub_ordinary(ctx, sub);
+    };
+    if ctx.dense_ident_disabled || matches!(ctx.sink, Some(R2StageSink::Ordinary(_))) {
+        return fold_r1_pair_sub_ordinary(ctx, sub);
+    }
+
+    let cap = table_cap_for(sub.groups, ctx.ident_fit)?;
+    match try_probe_r1_dense_ident_sub(ctx, sub, cap, spec)? {
+        DenseIdentProbeOutcome::Committed {
+            table_len,
+            observed_n,
+        } => {
+            ctx.stats.groups_folded += u64::try_from(table_len).unwrap_or(u64::MAX);
+            ctx.stats.records_folded += u64::try_from(observed_n).unwrap_or(u64::MAX);
+            Ok(())
+        }
+        DenseIdentProbeOutcome::Declined => fold_r1_pair_sub_ordinary(ctx, sub),
+        DenseIdentProbeOutcome::DomainMiss => {
+            ctx.dense_ident_disabled = true;
+            if matches!(ctx.sink, Some(R2StageSink::Dense(_)))
+                && let Some(R2StageSink::Dense(dense)) = ctx.sink.take()
+            {
+                let ord = dense.into_ordinary()?;
+                *ctx.sink = Some(R2StageSink::Ordinary(Box::new(ord)));
+            }
+            fold_r1_pair_sub_ordinary(ctx, sub)
+        }
+        DenseIdentProbeOutcome::TableFull { observed_n } => {
+            ctx.stats.insert_failures += 1;
+            if sub.should_reread() {
+                let reread_cap = table_cap_for(sub.est, ctx.ident_fit)?;
+                if reread_cap > cap {
+                    return fold_r1_pair_sub(ctx, sub.into_reread());
+                }
+            }
+            let next_bits = u32::from(ctx.pbits) + (u32::from(sub.depth) + 1) * SUB_SPLIT_BITS;
+            if next_bits > MAX_ROUTE_BITS {
+                return Err(DataFusionError::ResourcesExhausted(
+                    "R1 dense-ident owner exhausted 63-bit route depth".to_owned(),
+                ));
+            }
+            ctx.stats.sub_retries += 1;
+            for branch in 0..8_u64 {
+                fold_r1_pair_sub(ctx, sub.child(branch, observed_n))?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Executes Round-1 pair deduplication over `parts` directly into a reusable
@@ -527,6 +1158,8 @@ pub(crate) fn fold_and_convert_owner_r1(
     let (mut table, table_res, table_bytes) =
         alloc_r1_pair_table(rec_bytes, max_part, owners, pool)?;
     let fit = floor_pow2((table_bytes / 8) / rw.max(1));
+    let ident_fit = floor_pow2((table_bytes / 8) / 2);
+    let dense_spec = DenseDomainSpec::from_layout(layout);
     let cap_cap = if pbits >= 11 {
         usize::MAX
     } else {
@@ -549,7 +1182,12 @@ pub(crate) fn fold_and_convert_owner_r1(
             owners,
             r2_target,
             fit,
+            ident_fit,
+            dense_spec,
+            dense_ident_disabled: false,
             table: &mut table,
+            table_dirty_words: 0,
+            tentative: None,
             r2_headroom: &mut r2_headroom,
             sink: &mut sink,
             stats: &mut stats,
@@ -735,6 +1373,87 @@ impl R2DenseSink {
         usize::try_from(ri_u64).ok()
     }
 
+    #[inline]
+    fn resolve_acc_slot_index_for(
+        distinct: &DistinctDesc,
+        has_group_flags: bool,
+        lo: i64,
+        span: u32,
+        acc: &[u64],
+    ) -> Option<usize> {
+        if has_group_flags && distinct.flags_word.is_some() && (acc[distinct.group_words] & 1) != 0
+        {
+            return usize::try_from(span).ok();
+        }
+        let key_i64 = i64::from_ne_bytes(acc[0].to_ne_bytes());
+        let ri_u64 = key_i64.wrapping_sub(lo).cast_unsigned();
+        if ri_u64 >= u64::from(span) {
+            return None;
+        }
+        usize::try_from(ri_u64).ok()
+    }
+
+    fn merge_tentative_accs(
+        &mut self,
+        tent_accs: &[u64],
+        cancel: &CancelFlag,
+    ) -> DataFusionResult<()> {
+        let acc_desc = &self.layout.fold.accumulator;
+        let distinct = self.layout.fold.distinct.as_ref().expect("distinct desc");
+        let acc_rw = acc_desc.words();
+        let has_group_flags = self.layout.has_group_flags;
+        for (idx, tent_acc) in tent_accs.chunks_exact(acc_rw).enumerate() {
+            if idx.is_multiple_of(CANCEL_POLL_INTERVAL) {
+                cancel.check_hot(idx)?;
+            }
+            let ri = Self::resolve_acc_slot_index_for(
+                distinct,
+                has_group_flags,
+                self.lo,
+                self.span,
+                tent_acc,
+            )
+            .ok_or_else(|| {
+                DataFusionError::Internal("tentative dense accumulator out of domain".to_owned())
+            })?;
+            let s = self.slots[ri];
+            if s == 0 {
+                let next_idx = self.accs.len() / acc_rw;
+                self.accs.extend_from_slice(tent_acc);
+                self.slots[ri] = u32::try_from(next_idx + 1).unwrap_or(u32::MAX);
+            } else {
+                let off = (s as usize - 1) * acc_rw;
+                fold_record(acc_desc, &mut self.accs[off..off + acc_rw], tent_acc)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_to_ordinary(&mut self) -> DataFusionResult<R2AccumulatorSink> {
+        let acc_rw = self.layout.fold.accumulator.words();
+        let accs = core::mem::take(&mut self.accs);
+        let accs_bytes = accs.capacity().saturating_mul(size_of::<u64>());
+        self.slots.clear();
+        self.slots.shrink_to_fit();
+        self.res.sync_exact(accs_bytes)?;
+        let est = u64::try_from((accs.len() / acc_rw).max(16)).unwrap_or(16);
+        let mut ord = R2AccumulatorSink::try_open(
+            Arc::clone(&self.layout),
+            self.r2_target,
+            est,
+            self.owners,
+            &self.pool,
+        )?;
+        ord.push_raw_accs(&accs)?;
+        drop(accs);
+        self.res.sync_exact(0)?;
+        Ok(ord)
+    }
+
+    fn into_ordinary(mut self) -> DataFusionResult<R2AccumulatorSink> {
+        self.drain_to_ordinary()
+    }
+
     /// Consumes deduplicated pairs directly from `table[..cap * pair_rw]`, or
     /// falls back to [`R2AccumulatorSink`] replaying accumulated dense slots
     /// plus remaining `table` slots if an out-of-domain key appears.
@@ -795,22 +1514,7 @@ impl R2DenseSink {
             return Ok(None);
         };
 
-        let accs = core::mem::take(&mut self.accs);
-        let accs_bytes = accs.capacity().saturating_mul(size_of::<u64>());
-        self.slots.clear();
-        self.slots.shrink_to_fit();
-        self.res.sync_exact(accs_bytes)?;
-        let est = u64::try_from((accs.len() / acc_rw).max(16)).unwrap_or(16);
-        let mut ord = R2AccumulatorSink::try_open(
-            Arc::clone(&self.layout),
-            self.r2_target,
-            est,
-            self.owners,
-            &self.pool,
-        )?;
-        ord.push_raw_accs(&accs)?;
-        drop(accs);
-        self.res.sync_exact(0)?;
+        let mut ord = self.drain_to_ordinary()?;
         ord.push_dedup_table_from(table, cap, skip_slot, cancel)?;
         Ok(Some(ord))
     }

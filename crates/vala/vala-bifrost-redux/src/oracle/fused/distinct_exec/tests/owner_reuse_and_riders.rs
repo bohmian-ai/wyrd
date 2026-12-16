@@ -1355,3 +1355,106 @@ pub(super) async fn run_distinct_work_diagnostics_counters() {
     assert!(has("distinct_bounded_insert_failures") && has("distinct_subdivision_retries"));
     assert!(has("distinct_region_growth_retries"));
 }
+
+/// Verifies cross-dictionary equal string group keys with differing local
+/// dictionary codes across files and skewed groups match SQL parity.
+pub(super) async fn run_cross_dict_equal_strings_and_skewed_groups() {
+    use vortex::array::arrays::{
+        DictArray, PrimitiveArray, StructArray as VStruct, VarBinViewArray,
+    };
+    use vortex::array::validity::Validity;
+    use vortex::buffer::Buffer;
+    use vortex::dtype::FieldNames;
+
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("sp", DataType::Utf8, true),
+        Field::new("uid", DataType::Int64, true),
+        Field::new("v", DataType::Int32, true),
+    ]));
+    let dicts: [&[&str]; 2] = [
+        &["alpha", "beta", "gamma", ""],
+        &["gamma", "", "alpha", "delta"],
+    ];
+    for (f, words) in dicts.iter().enumerate() {
+        let codes: Vec<u32> = (0..2_048_usize)
+            .map(|i| {
+                if i % 5 < 3 {
+                    if f == 0 { 0 } else { 2 }
+                } else {
+                    u32::try_from((i + f) % words.len()).expect("u32")
+                }
+            })
+            .collect();
+        let sp_val = Validity::from_iter((0..2_048_usize).map(|i| i % 19 != 0));
+        let dict_arr = DictArray::try_new(
+            PrimitiveArray::new(Buffer::from_iter(codes), sp_val).into_array(),
+            VarBinViewArray::from_iter_str(words.iter().copied()).into_array(),
+        )
+        .expect("dict")
+        .into_array();
+        let uid_arr = PrimitiveArray::new(
+            Buffer::from_iter((0..2_048_usize).map(|i| i64::try_from(i % 90).expect("i64"))),
+            Validity::from_iter((0..2_048_usize).map(|i| i % 13 != 0)),
+        )
+        .into_array();
+        let val_arr = PrimitiveArray::new(
+            Buffer::from_iter((0..2_048_usize).map(|i| i32::try_from((i % 7) + 1).expect("i32"))),
+            Validity::from_iter((0..2_048_usize).map(|i| i % 4 != 0)),
+        )
+        .into_array();
+        let st = VStruct::try_new(
+            FieldNames::from(["sp", "uid", "v"]),
+            vec![dict_arr, uid_arr, val_arr],
+            2_048,
+            Validity::NonNullable,
+        )
+        .expect("struct")
+        .into_array();
+        let mut w = ObjectStoreWrite::new(
+            Arc::clone(&store),
+            &ObjectPath::from(format!("xdict/p-{f}.vortex")),
+        )
+        .await
+        .expect("w");
+        session
+            .write_options()
+            .write(&mut w, st.to_array_stream())
+            .await
+            .expect("write");
+        vortex::io::VortexWrite::shutdown(&mut w)
+            .await
+            .expect("shutdown");
+    }
+    let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        64 << 20,
+    ))));
+    let ctx = make_sql_ctx(
+        store,
+        &session,
+        &schema,
+        "xdict",
+        Arc::clone(&pool) as Arc<dyn MemoryPool>,
+        4,
+    );
+    for sql in [
+        "SELECT sp, COUNT(DISTINCT uid) AS u FROM t GROUP BY sp ORDER BY u DESC, sp ASC LIMIT 10",
+        "SELECT sp, SUM(v), COUNT(*), AVG(v), COUNT(DISTINCT uid) AS u FROM t GROUP BY sp ORDER BY sp ASC",
+    ] {
+        let base = ctx
+            .sql(sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = fuse_vortex_plans(Arc::clone(&base));
+        assert!(find_distinct_exec(&fused).is_some());
+        let exp = collect_q11_or_text_rows(collect(base, ctx.task_ctx()).await.expect("base"));
+        let got = collect_q11_or_text_rows(collect(fused, ctx.task_ctx()).await.expect("fused"));
+        assert_eq!(got, exp);
+    }
+    assert_eq!(pool.reserved(), 0);
+}

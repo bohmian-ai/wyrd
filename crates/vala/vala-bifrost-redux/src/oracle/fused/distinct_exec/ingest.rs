@@ -36,9 +36,10 @@ use crate::oracle::vortex_scan::prepared_lanes::{
 use crate::storage::file_cache::extract_retained_flat_dict_any;
 
 use super::extract::{
-    ExtractCtx, ResolvedNumSlice, ResolvedTileCol, ResolvedValidity, TileColView,
-    extract_resolved_distinct_arg, extract_resolved_group_value, extract_resolved_rider_value,
-    fold_resolved_rider_in_place,
+    ExtractCtx, ResolvedNumSlice, ResolvedTileCol, ResolvedTileCols, ResolvedValidity, TileColView,
+    TileViews, build_hoisted_riders, extract_resolved_distinct_arg, extract_resolved_group_value,
+    extract_resolved_rider_value, fold_hoisted_riders_row, fold_resolved_rider_in_place,
+    is_int_num_slice, read_int_slice_word, resolved_col_rows_equal,
 };
 use super::plan::{DistinctEngineLayout, TextPart, WorkerTextRegistry, distinct_dict_options};
 use super::spec::DistinctValKind;
@@ -122,6 +123,8 @@ struct TileIngestSink<'a> {
     scratch_rider_words: &'a mut [u64],
     scratch_valid_words: &'a mut [u64],
     scratch_args: &'a mut [[u64; 2]],
+    carried_pair: &'a mut [u64; 16],
+    carried_key: &'a mut Option<(u64, u64, u64)>,
     pub(super) input_rows: &'a mut usize,
     pub(super) qualifying_rows: &'a mut usize,
     pub(super) emitted_pairs: &'a mut usize,
@@ -188,6 +191,8 @@ pub(crate) struct EngineIngestWorker {
     scratch_rider_words: Vec<u64>,
     scratch_valid_words: Vec<u64>,
     scratch_args: Vec<[u64; 2]>,
+    carried_pair: [u64; 16],
+    carried_key: Option<(u64, u64, u64)>,
     input_rows: usize,
     qualifying_rows: usize,
     emitted_pairs: usize,
@@ -312,6 +317,8 @@ impl EngineIngestWorker {
             scratch_rider_words: scratch.rider_words,
             scratch_valid_words: scratch.valid_words,
             scratch_args: scratch.args,
+            carried_pair: [0_u64; 16],
+            carried_key: None,
             layout,
             worker_idx,
             pool: Arc::clone(pool),
@@ -436,6 +443,10 @@ impl EngineIngestWorker {
             return Err(DataFusionError::Internal("missing T1State".to_owned()));
         };
         let mut t1 = T1::resume(&mut self.t1_storage, &self.layout.fold.record, state)?;
+        if self.carried_key.take().is_some() {
+            let pair_rw = self.layout.fold.record.words();
+            t1.push(&self.carried_pair[..pair_rw], &mut self.block_store)?;
+        }
         let res = crate::oracle::fused::worker_span::run_in_worker_hot_loop_scope(|| {
             for code in 0..dict_len {
                 if code % TILE_ROWS == 0 && self.cancel.is_cancelled() {
@@ -532,6 +543,8 @@ impl EngineIngestWorker {
             scratch_rider_words: &mut self.scratch_rider_words,
             scratch_valid_words: &mut self.scratch_valid_words,
             scratch_args: &mut self.scratch_args,
+            carried_pair: &mut self.carried_pair,
+            carried_key: &mut self.carried_key,
             input_rows: &mut self.input_rows,
             qualifying_rows: &mut self.qualifying_rows,
             emitted_pairs: &mut self.emitted_pairs,
@@ -960,6 +973,8 @@ impl EngineIngestWorker {
             scratch_rider_words: &mut self.scratch_rider_words,
             scratch_valid_words: &mut self.scratch_valid_words,
             scratch_args: &mut self.scratch_args,
+            carried_pair: &mut self.carried_pair,
+            carried_key: &mut self.carried_key,
             input_rows: &mut self.input_rows,
             qualifying_rows: &mut self.qualifying_rows,
             emitted_pairs: &mut self.emitted_pairs,
@@ -1028,6 +1043,10 @@ impl EngineIngestWorker {
             .take()
             .ok_or_else(|| DataFusionError::Internal("missing T1State on finish".to_owned()))?;
         let mut t1 = T1::resume(&mut self.t1_storage, &self.layout.fold.record, state)?;
+        if self.carried_key.take().is_some() {
+            let pair_rw = self.layout.fold.record.words();
+            t1.push(&self.carried_pair[..pair_rw], &mut self.block_store)?;
+        }
         t1.flush_and_drain_with_cancel(&mut self.block_store, &self.cancel)?;
         let _ = self.t1_res.sync_exact(0);
         let emitted_pairs = self.block_store.total_records();
@@ -1376,32 +1395,6 @@ fn push_global_int_masked(
     Ok(true)
 }
 
-/// Borrowed view list supporting stack-resident tiles (`<= 8` columns) with
-/// zero heap allocation inside the hot loop.
-#[derive(Clone, Copy)]
-enum TileViews<'a, 'b> {
-    Slice(&'a [TileColView<'b>]),
-    Stack(&'a [Option<TileColView<'b>>]),
-}
-
-impl<'a, 'b> TileViews<'a, 'b> {
-    #[inline]
-    fn len(self) -> usize {
-        match self {
-            Self::Slice(s) => s.len(),
-            Self::Stack(s) => s.len(),
-        }
-    }
-
-    #[inline]
-    fn get(self, idx: usize) -> &'a TileColView<'b> {
-        match self {
-            Self::Slice(s) => &s[idx],
-            Self::Stack(s) => s[idx].as_ref().expect("populated tile column slot"),
-        }
-    }
-}
-
 /// Direct fixed-width tile loop for global single integer `COUNT(DISTINCT)` (no
 /// groups, no ordinary riders), bypassing scratch assembly and `emit_distinct_pairs`.
 ///
@@ -1462,97 +1455,6 @@ fn try_ingest_global_int_distinct_tile(
     *sink.qualifying_rows += tile_len;
     *sink.emitted_pairs += tile_len;
     Ok(true)
-}
-
-/// Stack-or-heap container for tile-resolved column views (`<= 8` columns stack-resident).
-struct ResolvedTileCols<'a> {
-    stack: [Option<ResolvedTileCol<'a>>; 8],
-    heap: Vec<ResolvedTileCol<'a>>,
-    is_stack: bool,
-}
-
-impl<'a> ResolvedTileCols<'a> {
-    fn resolve<'b>(views: TileViews<'a, 'b>, tile_len: usize) -> Self
-    where
-        'b: 'a,
-    {
-        let num_cols = views.len();
-        if num_cols <= 8 {
-            let mut stack: [Option<ResolvedTileCol<'a>>; 8] = [const { None }; 8];
-            for (idx, dst) in stack[..num_cols].iter_mut().enumerate() {
-                *dst = Some(ResolvedTileCol::resolve(views.get(idx), tile_len));
-            }
-            Self {
-                stack,
-                heap: Vec::new(),
-                is_stack: true,
-            }
-        } else {
-            Self {
-                stack: [const { None }; 8],
-                heap: (0..num_cols)
-                    .map(|idx| ResolvedTileCol::resolve(views.get(idx), tile_len))
-                    .collect(),
-                is_stack: false,
-            }
-        }
-    }
-
-    #[inline]
-    fn get(&self, idx: usize) -> &ResolvedTileCol<'a> {
-        if self.is_stack {
-            self.stack[idx].as_ref().expect("resolved slot")
-        } else {
-            &self.heap[idx]
-        }
-    }
-}
-
-/// Returns `true` when `col` is proven to carry identical group/distinct key
-/// materialization at `row` and `prev` within the same tile without hashing strings.
-#[inline]
-fn resolved_col_rows_equal(col: &ResolvedTileCol<'_>, a: usize, b: usize, allow_fp: bool) -> bool {
-    match col {
-        ResolvedTileCol::Numeric { values, validity } => {
-            let va = validity.is_valid(a);
-            let vb = validity.is_valid(b);
-            if va != vb {
-                return false;
-            }
-            if !va {
-                return true;
-            }
-            match *values {
-                ResolvedNumSlice::I8(s) => s[a] == s[b],
-                ResolvedNumSlice::I16(s) => s[a] == s[b],
-                ResolvedNumSlice::I32(s) => s[a] == s[b],
-                ResolvedNumSlice::I64(s) => s[a] == s[b],
-                ResolvedNumSlice::U8(s) => s[a] == s[b],
-                ResolvedNumSlice::U16(s) => s[a] == s[b],
-                ResolvedNumSlice::U32(s) => s[a] == s[b],
-                ResolvedNumSlice::PrimU64(s) | ResolvedNumSlice::ArrowU64(s) => s[a] == s[b],
-                ResolvedNumSlice::F32(s) => s[a].to_bits() == s[b].to_bits(),
-                ResolvedNumSlice::F64(s) => s[a].to_bits() == s[b].to_bits(),
-            }
-        }
-        ResolvedTileCol::DictCodes {
-            codes, validity, ..
-        } => {
-            let va = validity.is_valid(a);
-            let vb = validity.is_valid(b);
-            va == vb && (!va || codes[a] == codes[b])
-        }
-        ResolvedTileCol::DictFingerprints {
-            fingerprints,
-            validity,
-            ..
-        } if allow_fp => {
-            let va = validity.is_valid(a);
-            let vb = validity.is_valid(b);
-            va == vb && (!va || fingerprints[a] == fingerprints[b])
-        }
-        ResolvedTileCol::DictFingerprints { .. } | ResolvedTileCol::Fallback(_) => false,
-    }
 }
 
 /// Returns `true` when every grouping and distinct column in `resolved` matches
@@ -1813,50 +1715,50 @@ fn extract_tile_row_to_scratch(
     Ok((group_flags, rider_null_seen))
 }
 
-/// Reads an integer lane element as a canonical `u64` word (`i64::cast_unsigned`
-/// when `signed`, zero-extended `u64` otherwise).
-#[inline]
-fn read_int_slice_word(values: ResolvedNumSlice<'_>, row: usize, signed: bool) -> u64 {
-    if signed {
-        match values {
-            ResolvedNumSlice::I8(s) => i64::from(s[row]).cast_unsigned(),
-            ResolvedNumSlice::I16(s) => i64::from(s[row]).cast_unsigned(),
-            ResolvedNumSlice::I32(s) => i64::from(s[row]).cast_unsigned(),
-            ResolvedNumSlice::I64(s) => s[row].cast_unsigned(),
-            ResolvedNumSlice::U8(s) => u64::from(s[row]),
-            ResolvedNumSlice::U16(s) => u64::from(s[row]),
-            ResolvedNumSlice::U32(s) => u64::from(s[row]),
-            ResolvedNumSlice::PrimU64(s) | ResolvedNumSlice::ArrowU64(s) => s[row],
-            ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => 0,
-        }
-    } else {
-        match values {
-            ResolvedNumSlice::U8(s) => u64::from(s[row]),
-            ResolvedNumSlice::U16(s) => u64::from(s[row]),
-            ResolvedNumSlice::U32(s) => u64::from(s[row]),
-            ResolvedNumSlice::PrimU64(s) | ResolvedNumSlice::ArrowU64(s) => s[row],
-            ResolvedNumSlice::I8(s) => i64::from(s[row]).cast_unsigned(),
-            ResolvedNumSlice::I16(s) => i64::from(s[row]).cast_unsigned(),
-            ResolvedNumSlice::I32(s) => i64::from(s[row]).cast_unsigned(),
-            ResolvedNumSlice::I64(s) => s[row].cast_unsigned(),
-            ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => 0,
-        }
+/// Flushes any carried grouped-integer run in `sink` to `t1`.
+fn flush_carried_pair(sink: &mut TileIngestSink<'_>, t1: &mut T1<'_>) -> DataFusionResult<()> {
+    if sink.carried_key.take().is_some() {
+        let pair_rw = sink.layout.fold.record.words();
+        t1.push(&sink.carried_pair[..pair_rw], sink.block_store)?;
     }
+    Ok(())
 }
 
-/// Returns `true` if `values` is an integer slice compatible with `read_int_slice_word`.
+/// Reads canonical `(group, distinct, flags)` words for one integer-keyed tile row.
 #[inline]
-const fn is_int_num_slice(values: ResolvedNumSlice<'_>, signed: bool) -> bool {
-    match values {
-        ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => false,
-        ResolvedNumSlice::PrimU64(_) | ResolvedNumSlice::ArrowU64(_) if signed => false,
-        _ => true,
+fn read_grouped_int_keys(
+    group_lane: (ResolvedNumSlice<'_>, ResolvedValidity<'_>, bool),
+    distinct_lane: (ResolvedNumSlice<'_>, ResolvedValidity<'_>, bool),
+    row: usize,
+    all_valid: bool,
+) -> (u64, u64, u64) {
+    let (g_vals, g_val, g_signed) = group_lane;
+    let (d_vals, d_val, d_signed) = distinct_lane;
+    if all_valid {
+        return (
+            read_int_slice_word(g_vals, row, g_signed),
+            read_int_slice_word(d_vals, row, d_signed),
+            0,
+        );
     }
+    let gv = g_val.is_valid(row);
+    let dv = d_val.is_valid(row);
+    let g = if gv {
+        read_int_slice_word(g_vals, row, g_signed)
+    } else {
+        0
+    };
+    let d = if dv {
+        read_int_slice_word(d_vals, row, d_signed)
+    } else {
+        0
+    };
+    (g, d, u64::from(!gv) | (u64::from(!dv) << 1))
 }
 
 /// Direct fixed-width tile loop for single integer group + single integer
 /// `COUNT(DISTINCT)` (both rider-free and rider-bearing), bypassing generic
-/// `resolved_col_rows_equal` and `ExtractCtx` setup on all-valid numeric tiles.
+/// `resolved_col_rows_equal` and `ExtractCtx` setup on numeric tiles.
 fn try_ingest_grouped_int_distinct_tile(
     sink: &mut TileIngestSink<'_>,
     resolved: &ResolvedTileCols<'_>,
@@ -1867,46 +1769,68 @@ fn try_ingest_grouped_int_distinct_tile(
         || sink.layout.group_words != 1
         || sink.layout.spec.distincts.len() != 1
     {
+        flush_carried_pair(sink, t1)?;
         return Ok(false);
     }
     let g_signed = match sink.layout.group_cols[0] {
         super::plan::GroupColRep::SignedI64 { .. } => true,
         super::plan::GroupColRep::UnsignedU64 { .. } => false,
-        _ => return Ok(false),
+        _ => {
+            flush_carried_pair(sink, t1)?;
+            return Ok(false);
+        }
     };
     let d_signed = match sink.layout.spec.distincts[0].val_kind {
         DistinctValKind::I32 | DistinctValKind::I64 => true,
         DistinctValKind::U64 => false,
-        DistinctValKind::Bytes => return Ok(false),
+        DistinctValKind::Bytes => {
+            flush_carried_pair(sink, t1)?;
+            return Ok(false);
+        }
     };
     let pair_desc = &sink.layout.fold.record;
     let pair_rw = pair_desc.words();
     let Some(distinct) = sink.layout.fold.distinct.as_ref() else {
+        flush_carried_pair(sink, t1)?;
         return Ok(false);
     };
-    if pair_desc.key_words != 3 || distinct.flags_word != Some(2) || pair_rw > 16 {
+    if pair_desc.key_words != 3
+        || distinct.flags_word != Some(2)
+        || distinct.null_argument_bit != Some(1)
+        || pair_rw > 16
+    {
+        flush_carried_pair(sink, t1)?;
         return Ok(false);
     }
     let ResolvedTileCol::Numeric {
         values: g_vals,
-        validity: ResolvedValidity::AllValid,
+        validity: g_val,
     } = *resolved.get(sink.group_v_pos[0])
     else {
+        flush_carried_pair(sink, t1)?;
         return Ok(false);
     };
     let ResolvedTileCol::Numeric {
         values: d_vals,
-        validity: ResolvedValidity::AllValid,
+        validity: d_val,
     } = *resolved.get(sink.distinct_v_pos[0])
     else {
+        flush_carried_pair(sink, t1)?;
         return Ok(false);
     };
     if !is_int_num_slice(g_vals, g_signed) || !is_int_num_slice(d_vals, d_signed) {
+        flush_carried_pair(sink, t1)?;
         return Ok(false);
     }
 
     let num_riders = sink.layout.riders.len();
-    if num_riders == 0 && pair_rw == 4 && pair_desc.sentinel() == 3 {
+    if num_riders == 0
+        && pair_rw == 4
+        && pair_desc.sentinel() == 3
+        && matches!(g_val, ResolvedValidity::AllValid)
+        && matches!(d_val, ResolvedValidity::AllValid)
+    {
+        flush_carried_pair(sink, t1)?;
         let mut prev: Option<(u64, u64)> = None;
         for row in 0..tile_len {
             let g = read_int_slice_word(g_vals, row, g_signed);
@@ -1924,93 +1848,186 @@ fn try_ingest_grouped_int_distinct_tile(
     }
 
     if num_riders == 0 {
+        flush_carried_pair(sink, t1)?;
         return Ok(false);
     }
     ingest_grouped_int_with_riders(
         sink,
         resolved,
-        (g_vals, g_signed),
-        (d_vals, d_signed),
+        (g_vals, g_val, g_signed),
+        (d_vals, d_val, d_signed),
         tile_len,
         t1,
     )?;
     Ok(true)
 }
 
-/// Ingests a single-int group + single-int distinct tile with riders directly
-/// into `t1`, folding adjacent identical `(group, distinct)` pairs in place.
-fn ingest_grouped_int_with_riders(
+/// Hoisted single-validity-word rider ingestion for grouped integer distinct tiles,
+/// carrying active runs across tile boundaries.
+fn ingest_grouped_int_hoisted(
     sink: &mut TileIngestSink<'_>,
     resolved: &ResolvedTileCols<'_>,
-    group_lane: (ResolvedNumSlice<'_>, bool),
-    distinct_lane: (ResolvedNumSlice<'_>, bool),
+    group_lane: (ResolvedNumSlice<'_>, ResolvedValidity<'_>, bool),
+    distinct_lane: (ResolvedNumSlice<'_>, ResolvedValidity<'_>, bool),
     tile_len: usize,
     t1: &mut T1<'_>,
 ) -> DataFusionResult<()> {
-    let (g_vals, g_signed) = group_lane;
-    let (d_vals, d_signed) = distinct_lane;
     let pair_desc = &sink.layout.fold.record;
     let pair_rw = pair_desc.words();
     let num_riders = sink.layout.riders.len();
-    let all_count_star = sink
-        .layout
-        .riders
-        .iter()
-        .all(|r| matches!(r.kind, crate::oracle::fused::merge::RiderKind::CountStar));
     let v_off = pair_desc.validity.expect("validity when riders > 0");
     let sentinel = pair_desc.sentinel();
-    let mut carried = [0_u64; 16];
-    let mut prev: Option<(u64, u64)> = None;
-    let mut has_carried = false;
+    let all_valid = matches!(group_lane.1, ResolvedValidity::AllValid)
+        && matches!(distinct_lane.1, ResolvedValidity::AllValid);
+    let (hoisted, all_count_star) = build_hoisted_riders(
+        &sink.layout.riders,
+        sink.rider_v_pos,
+        |pos| resolved.get(pos),
+        pair_desc.key_words,
+    );
+    let byte_idx = pair_desc.slots.len().div_ceil(8);
+    let null_seen_mask = 1_u64 << ((byte_idx % 8) * 8);
+    let all_valid_mask = (1_u64 << num_riders) - 1;
+    let mut carried_valid = if sink.carried_key.is_some() {
+        sink.carried_pair[v_off] & !null_seen_mask
+    } else {
+        0
+    };
+    let mut carried_null_seen =
+        sink.carried_key.is_some() && (sink.carried_pair[v_off] & null_seen_mask) != 0;
+
     for row in 0..tile_len {
-        let g = read_int_slice_word(g_vals, row, g_signed);
-        let d = read_int_slice_word(d_vals, row, d_signed);
-        if prev == Some((g, d)) && has_carried {
-            fold_adjacent_riders_into_carried(
-                sink,
-                resolved,
-                row,
-                all_count_star,
-                &mut carried[..pair_rw],
-            )?;
+        let (g, d, flags) = read_grouped_int_keys(group_lane, distinct_lane, row, all_valid);
+        if *sink.carried_key == Some((g, d, flags)) {
+            if all_count_star {
+                for hr in hoisted[..num_riders].iter().flatten() {
+                    sink.carried_pair[hr.dst_off] = sink.carried_pair[hr.dst_off].wrapping_add(1);
+                }
+            } else {
+                fold_hoisted_riders_row(
+                    &hoisted[..num_riders],
+                    row,
+                    &mut sink.carried_pair[..pair_rw],
+                    &mut carried_valid,
+                    &mut carried_null_seen,
+                    true,
+                )?;
+            }
             continue;
         }
-        if has_carried {
-            t1.push(&carried[..pair_rw], sink.block_store)?;
+        if sink.carried_key.is_some() {
+            sink.carried_pair[v_off] =
+                carried_valid | if carried_null_seen { null_seen_mask } else { 0 };
+            t1.push(&sink.carried_pair[..pair_rw], sink.block_store)?;
         }
-        prev = Some((g, d));
-        carried[..pair_rw].fill(0);
-        carried[0] = g;
-        carried[1] = d;
-        carried[sentinel] = 1;
-        let mut rider_null_seen = false;
-        for (r_idx, rider) in sink.layout.riders.iter().enumerate() {
-            let dst_off = 3 + rider.rider_word_off;
-            let valid = match sink.rider_v_pos[r_idx] {
-                None => {
-                    carried[dst_off] = 1;
-                    true
-                }
-                Some(v_pos) => extract_resolved_rider_value(
-                    &rider.kind,
-                    resolved.get(v_pos),
+        sink.carried_pair[..pair_rw].fill(0);
+        sink.carried_pair[0] = g;
+        sink.carried_pair[1] = d;
+        sink.carried_pair[2] = flags;
+        sink.carried_pair[sentinel] = 1;
+        if all_count_star {
+            for hr in hoisted[..num_riders].iter().flatten() {
+                sink.carried_pair[hr.dst_off] = 1;
+            }
+            carried_valid = all_valid_mask;
+            carried_null_seen = false;
+        } else {
+            carried_valid = 0;
+            carried_null_seen = false;
+            fold_hoisted_riders_row(
+                &hoisted[..num_riders],
+                row,
+                &mut sink.carried_pair[..pair_rw],
+                &mut carried_valid,
+                &mut carried_null_seen,
+                false,
+            )?;
+        }
+        *sink.carried_key = Some((g, d, flags));
+    }
+    if sink.carried_key.is_some() {
+        sink.carried_pair[v_off] =
+            carried_valid | if carried_null_seen { null_seen_mask } else { 0 };
+    }
+    Ok(())
+}
+
+/// Ingests a single-int group + single-int distinct tile with riders directly
+/// into `t1`, folding adjacent identical `(group, distinct, flags)` pairs in place
+/// and carrying active runs across tile boundaries.
+fn ingest_grouped_int_with_riders(
+    sink: &mut TileIngestSink<'_>,
+    resolved: &ResolvedTileCols<'_>,
+    group_lane: (ResolvedNumSlice<'_>, ResolvedValidity<'_>, bool),
+    distinct_lane: (ResolvedNumSlice<'_>, ResolvedValidity<'_>, bool),
+    tile_len: usize,
+    t1: &mut T1<'_>,
+) -> DataFusionResult<()> {
+    let pair_desc = &sink.layout.fold.record;
+    let pair_rw = pair_desc.words();
+    let num_riders = sink.layout.riders.len();
+    let v_off = pair_desc.validity.expect("validity when riders > 0");
+    if pair_rw - v_off == 1 && num_riders <= 8 {
+        ingest_grouped_int_hoisted(sink, resolved, group_lane, distinct_lane, tile_len, t1)?;
+    } else {
+        let all_valid = matches!(group_lane.1, ResolvedValidity::AllValid)
+            && matches!(distinct_lane.1, ResolvedValidity::AllValid);
+        let sentinel = pair_desc.sentinel();
+        let all_count_star = sink
+            .layout
+            .riders
+            .iter()
+            .all(|r| matches!(r.kind, crate::oracle::fused::merge::RiderKind::CountStar));
+        let mut carried = *sink.carried_pair;
+        let mut prev = *sink.carried_key;
+        for row in 0..tile_len {
+            let (g, d, flags) = read_grouped_int_keys(group_lane, distinct_lane, row, all_valid);
+            if prev == Some((g, d, flags)) {
+                fold_adjacent_riders_into_carried(
+                    sink,
+                    resolved,
                     row,
-                    &mut carried[dst_off..dst_off + rider.word_len],
-                )?,
-            };
-            if valid {
-                carried[v_off + (rider.valid_bit / 64)] |= 1_u64 << (rider.valid_bit % 64);
-            } else {
-                rider_null_seen = true;
+                    all_count_star,
+                    &mut carried[..pair_rw],
+                )?;
+                continue;
+            }
+            if prev.is_some() {
+                t1.push(&carried[..pair_rw], sink.block_store)?;
+            }
+            prev = Some((g, d, flags));
+            carried[..pair_rw].fill(0);
+            carried[0] = g;
+            carried[1] = d;
+            carried[2] = flags;
+            carried[sentinel] = 1;
+            let mut rider_null_seen = false;
+            for (r_idx, rider) in sink.layout.riders.iter().enumerate() {
+                let dst_off = 3 + rider.rider_word_off;
+                let valid = match sink.rider_v_pos[r_idx] {
+                    None => {
+                        carried[dst_off] = 1;
+                        true
+                    }
+                    Some(v_pos) => extract_resolved_rider_value(
+                        &rider.kind,
+                        resolved.get(v_pos),
+                        row,
+                        &mut carried[dst_off..dst_off + rider.word_len],
+                    )?,
+                };
+                if valid {
+                    carried[v_off + (rider.valid_bit / 64)] |= 1_u64 << (rider.valid_bit % 64);
+                } else {
+                    rider_null_seen = true;
+                }
+            }
+            if rider_null_seen {
+                crate::oracle::engine::set_record_null_seen(pair_desc, &mut carried[..pair_rw]);
             }
         }
-        if rider_null_seen {
-            crate::oracle::engine::set_record_null_seen(pair_desc, &mut carried[..pair_rw]);
-        }
-        has_carried = true;
-    }
-    if has_carried {
-        t1.push(&carried[..pair_rw], sink.block_store)?;
+        *sink.carried_pair = carried;
+        *sink.carried_key = prev;
     }
     *sink.input_rows += tile_len;
     *sink.qualifying_rows += tile_len;

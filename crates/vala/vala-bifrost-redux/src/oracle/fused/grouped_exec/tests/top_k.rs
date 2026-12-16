@@ -421,11 +421,11 @@ async fn build_q28_vortex_fixture() -> (
 ///
 /// Panics if filter pushdown fails or the updated source is not a
 /// [`VortexSource`].
-fn build_q28_fused_exec(
+fn build_q28_fused_plan(
     schema: &SchemaRef,
     file_groups: Vec<FileGroup>,
     vx_session: &VortexSession,
-) -> Arc<dyn ExecutionPlan> {
+) -> FusedDictGroupExec {
     use datafusion::functions::regex::regexp_replace;
     use datafusion::logical_expr::Operator;
     use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
@@ -481,7 +481,7 @@ fn build_q28_fused_exec(
         Field::new("c", DataType::Int64, false),
         Field::new("mn", DataType::Utf8, true),
     ]));
-    Arc::new(FusedDictGroupExec::from_spec(FusedDictGroupSpec {
+    FusedDictGroupExec::from_spec(FusedDictGroupSpec {
         file_scan_config,
         vortex_source,
         source_scan_col: 0,
@@ -500,7 +500,15 @@ fn build_q28_fused_exec(
         output_mode: AggregateOutputMode::Single,
         output_schema: out_schema,
         has_filter: true,
-    }))
+    })
+}
+
+fn build_q28_fused_exec(
+    schema: &SchemaRef,
+    file_groups: Vec<FileGroup>,
+    vx_session: &VortexSession,
+) -> Arc<dyn ExecutionPlan> {
+    Arc::new(build_q28_fused_plan(schema, file_groups, vx_session))
 }
 
 /// Collects Q28 `(host -> (avg_len, count, min_referer))` rows from Arrow
@@ -1766,4 +1774,219 @@ fn plan_front_light_t1_budget_scales_partitions_for_large_inputs() {
     assert!(pbits >= 9, "expected pbits >= 9 for 100M rows, got {pbits}");
     assert_eq!(plan.pinned_partition_bits, Some(pbits));
     assert!(t1_words > 65_536);
+}
+
+/// Builds 2 multi-dict Vortex files (> 16,384 distinct codes in file 0 and a
+/// distinct dictionary in file 1) with NULL URLs, empty strings, repeated
+/// derived hosts, and unsorted raw referer strings.
+async fn build_q28_chunked_multi_dict_fixture() -> (
+    Arc<InMemory>,
+    Vec<FileGroup>,
+    Vec<RecordBatch>,
+    SchemaRef,
+    VortexSession,
+) {
+    use arrow::array::StringViewArray;
+    use vortex::VortexSessionDefault as _;
+
+    let store = Arc::new(InMemory::new());
+    let vx_session = VortexSession::default();
+    let schema = Arc::new(Schema::new(vec![Field::new("referer", DataType::Utf8View, true)]));
+    let mut batches = Vec::new();
+    let mut groups = Vec::new();
+
+    for file_idx in 0..2_usize {
+        let mut vals: Vec<Option<String>> = Vec::with_capacity(22_000);
+        for row in 0..22_000_usize {
+            let v = if row == 21_990 {
+                Some(format!("http://alpha.example/000_min_{file_idx}"))
+            } else {
+                match row % 12 {
+                    0 => None,
+                    1 => Some(String::new()),
+                    2..=5 => Some(format!("https://www.alpha.example/z{row:05}_{file_idx}")),
+                    6..=7 => Some(format!("http://alpha.example/a{row:05}_{file_idx}")),
+                    8..=9 => Some(format!("https://beta.test/p{row:05}_{file_idx}")),
+                    _ => Some(format!("http://host-{:05}.example/item/{row}", row + file_idx * 50_000)),
+                }
+            };
+            vals.push(v);
+        }
+        let arr = Arc::new(StringViewArray::from_iter(vals.iter().map(Option::as_deref)));
+        let rb = RecordBatch::try_new(Arc::clone(&schema), vec![arr]).expect("rb");
+        batches.push(rb.clone());
+        let vx_arr = vx_session.arrow().from_arrow_record_batch(rb, &schema).expect("vx");
+        let mut buf = Vec::new();
+        vx_session.write_options().write(&mut buf, vx_arr.to_array_stream()).await.expect("write");
+        let path = ObjectPath::from(format!("q28_chunked_{file_idx}.vortex"));
+        let len = buf.len() as u64;
+        store.put(&path, buf.into()).await.expect("put");
+        groups.push(FileGroup::new(vec![PartitionedFile::new(path.to_string(), len)]));
+    }
+    (store, groups, batches, schema, vx_session)
+}
+
+/// Verifies Q28 streaming across dictionary switches, `COUNTWALK_SPARSE_FLUSH_CODES`
+/// chunk boundaries, NULL URLs, repeated host names, and unsorted MIN parity.
+#[tokio::test]
+async fn q28_streaming_dict_switch_nulls_unsorted_min_and_chunk_boundaries() {
+    use datafusion::datasource::memory::MemTable;
+
+    let (store, file_groups, batches, schema, vx_session) =
+        build_q28_chunked_multi_dict_fixture().await;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .build_arc()
+        .expect("rt");
+    runtime.register_object_store(
+        ObjectStoreUrl::parse("memory://q28/").expect("url").as_ref(),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+    );
+    let ctx =
+        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(1), runtime);
+    let mem = MemTable::try_new(Arc::clone(&schema), vec![batches]).expect("mem");
+    ctx.register_table("hits", Arc::new(mem)).expect("reg");
+    let sql_batches = ctx
+        .sql(
+            "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
+                    AVG(LENGTH(referer)) AS l, COUNT(*) AS c, MIN(referer) AS mn \
+             FROM hits WHERE referer <> '' GROUP BY 1",
+        )
+        .await
+        .expect("sql")
+        .collect()
+        .await
+        .expect("collect sql");
+    let exec = build_q28_fused_exec(&schema, file_groups, &vx_session);
+    let fused_batches = collect(exec, ctx.task_ctx()).await.expect("collect fused");
+    let expected = collect_q28_result_map(&sql_batches);
+    let actual = collect_q28_result_map(&fused_batches);
+    assert_eq!(actual.len(), expected.len());
+    for (k, (el, ec, emn)) in &expected {
+        let (al, ac, amn) = actual.get(k).expect("key present");
+        assert_eq!(ac, ec, "count mismatch for {k}");
+        assert_eq!(amn, emn, "min mismatch for {k}");
+        assert!((al - el).abs() < 1e-9, "avg len mismatch for {k}");
+    }
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Builds 2 Vortex files where `"below.example"` has 100,000 rows and
+/// `"above.example"` has 100,001 rows with unsorted raw referers.
+async fn build_q28_having_boundary_fixture() -> (
+    Arc<InMemory>,
+    Vec<FileGroup>,
+    SchemaRef,
+    VortexSession,
+) {
+    use arrow::array::StringViewArray;
+    use vortex::VortexSessionDefault as _;
+
+    let store = Arc::new(InMemory::new());
+    let vx_session = VortexSession::default();
+    let schema = Arc::new(Schema::new(vec![Field::new("referer", DataType::Utf8View, true)]));
+    let mut groups = Vec::new();
+    let specs = [(50_000_usize, 50_000_usize), (50_000_usize, 50_001_usize)];
+    for (file_idx, (n_below, n_above)) in specs.into_iter().enumerate() {
+        let mut vals = Vec::with_capacity(n_below + n_above);
+        for i in 0..n_below {
+            let s = if i % 2 == 0 { "https://www.below.example/z" } else { "http://below.example/a" };
+            vals.push(Some(s));
+        }
+        for i in 0..n_above {
+            let s = if i == 0 {
+                "https://www.above.example/z"
+            } else if i == n_above - 1 {
+                "http://above.example/a"
+            } else {
+                "https://above.example/m"
+            };
+            vals.push(Some(s));
+        }
+        let arr = Arc::new(StringViewArray::from(vals));
+        let rb = RecordBatch::try_new(Arc::clone(&schema), vec![arr]).expect("rb");
+        let vx_arr = vx_session.arrow().from_arrow_record_batch(rb, &schema).expect("vx");
+        let mut buf = Vec::new();
+        vx_session.write_options().write(&mut buf, vx_arr.to_array_stream()).await.expect("write");
+        let path = ObjectPath::from(format!("q28_having_{file_idx}.vortex"));
+        let len = buf.len() as u64;
+        store.put(&path, buf.into()).await.expect("put");
+        groups.push(FileGroup::new(vec![PartitionedFile::new(path.to_string(), len)]));
+    }
+    (store, groups, schema, vx_session)
+}
+
+/// Verifies Q28 `HAVING COUNT(*) >= 100001` excludes 100,000 while keeping
+/// 100,001 with exact unsorted `MIN(referer)` and `AVG(LENGTH(referer))`.
+#[tokio::test]
+async fn q28_having_100000_versus_100001_boundary_with_unsorted_min() {
+    use crate::oracle::fused::dictionary::countwalk::DictHavingCountFloor;
+
+    let (store, file_groups, schema, vx_session) = build_q28_having_boundary_fixture().await;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .build_arc()
+        .expect("rt");
+    runtime.register_object_store(
+        ObjectStoreUrl::parse("memory://q28/").expect("url").as_ref(),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+    );
+    let ctx =
+        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), runtime);
+    let fused = build_q28_fused_plan(&schema, file_groups, &vx_session).with_having_count_floor(
+        Some(DictHavingCountFloor {
+            count_agg_idx: 1,
+            min_count: 100_001,
+        }),
+    );
+    let batches = collect(Arc::new(fused), ctx.task_ctx()).await.expect("collect");
+    let map = collect_q28_result_map(&batches);
+    assert_eq!(map.len(), 1);
+    let (avg_l, cnt, min_ref) = map.get("above.example").expect("above surviving");
+    assert_eq!(*cnt, 100_001);
+    assert_eq!(min_ref, "http://above.example/a");
+    let expected_sum = 2.0 * 27.0 + 2.0 * 22.0 + 99_997.0 * 23.0;
+    assert!((*avg_l - expected_sum / 100_001.0).abs() < 1e-9);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Verifies Q28 streaming aborts cleanly on cancellation and frees all memory.
+#[tokio::test]
+async fn q28_streaming_cancellation_aborts_and_releases_pool() {
+    let (store, file_groups, _batches, schema, vx_session) =
+        build_q28_chunked_multi_dict_fixture().await;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .build_arc()
+        .expect("rt");
+    runtime.register_object_store(
+        ObjectStoreUrl::parse("memory://q28/").expect("url").as_ref(),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+    );
+    let ctx =
+        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), runtime);
+    let cancel = CancellationToken::new();
+    let barrier = Arc::new(Barrier::new(3));
+    let exec = Arc::new(
+        build_q28_fused_plan(&schema, file_groups, &vx_session).with_test_hooks(
+            DictExecTestHooks {
+                worker_barrier: Some(Arc::clone(&barrier)),
+                cancel_override: Some(cancel.clone()),
+                ..DictExecTestHooks::default()
+            },
+        ),
+    );
+    let task_ctx = ctx.task_ctx();
+    let handle = tokio::spawn(async move { collect(exec, task_ctx).await });
+    barrier.wait().await;
+    cancel.cancel();
+    let err = handle
+        .await
+        .expect("join")
+        .expect_err("cancelled execution must return Err");
+    assert!(err.to_string().contains("query cancelled"));
+    assert_eq!(pool.reserved(), 0);
 }

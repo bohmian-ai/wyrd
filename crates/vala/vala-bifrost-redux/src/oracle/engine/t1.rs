@@ -11,6 +11,7 @@ use super::distinct::{
     init_distinct_accumulator_in_place,
 };
 use super::key::route_and_full;
+pub(crate) use super::t1_batch::T1Bypass4Writer;
 use super::topk::{CANCEL_POLL_INTERVAL, check_cancel};
 use super::{DistinctDesc, KeyHash, RecordDesc, fold_record};
 
@@ -954,8 +955,8 @@ impl<'a> T1View<'a> {
 /// Mutable disjoint view of [`T1`]'s pool chains and block pool used to
 /// flush or append records from `table_words` or `carry_words` without
 /// intermediate heap allocations.
-struct T1PoolRef<'a, 'b> {
-    geo: &'a T1Geometry,
+pub(super) struct T1PoolRef<'a, 'b> {
+    pub(super) geo: &'a T1Geometry,
     meta_words: &'a mut [u64],
     pool_words: &'a mut [u64],
     next_block: &'a mut u32,
@@ -1064,7 +1065,7 @@ impl T1PoolRef<'_, '_> {
     ///
     /// Returns [`DataFusionError`] if initializing the distinct accumulator
     /// fails.
-    fn try_append_with(
+    pub(super) fn try_append_with(
         &mut self,
         rw: usize,
         part: u32,
@@ -1089,7 +1090,7 @@ impl T1PoolRef<'_, '_> {
     ///
     /// Returns [`DataFusionError::Execution`] on cancellation or propagates any
     /// error returned by `sink.flush_block`.
-    fn flush_pool(
+    pub(super) fn flush_pool(
         &mut self,
         rw: usize,
         sink: &mut (impl BlockSink + ?Sized),
@@ -1518,7 +1519,7 @@ impl<'a> T1<'a> {
     /// Returns [`DataFusionError::Execution`] on cancellation or propagates any
     /// error returned by `sink.flush_block` immediately without losing or
     /// duplicating unlinked blocks.
-    fn flush_pool(
+    pub(super) fn flush_pool(
         &mut self,
         sink: &mut (impl BlockSink + ?Sized),
         cancel: Option<&CancellationToken>,
@@ -2069,7 +2070,7 @@ impl<'a> T1<'a> {
 
     /// Borrows a disjoint [`T1PoolRef`] over `self`'s block pool.
     #[inline]
-    fn pool_ref(&mut self) -> T1PoolRef<'_, 'a> {
+    pub(super) fn pool_ref(&mut self) -> T1PoolRef<'_, 'a> {
         T1PoolRef {
             geo: &self.geo,
             meta_words: self.meta_words,

@@ -769,3 +769,69 @@ fn observed_bypass_no_flush_drain_cancels_beyond_1024_slots() {
     drop(res);
     assert_eq!(pool.reserved(), 0);
 }
+
+/// Verifies [`T1::open_bypass_4w_or_general`] rejects non-bypass and non-4w shapes,
+/// routes identical partitions, and flushes/retries cleanly when the pool fills.
+#[test]
+fn bypass_4w_writer_rejects_ineligible_and_flushes_on_pool_full() {
+    let desc_4w = RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)
+        .expect("4w");
+    let desc_val = RecordDesc::try_new(1, 1, &[SlotKind::Count, SlotKind::MinCode], Some(0), true)
+        .expect("val");
+    let mut small = vec![0_u64; (256 << 10) / 8];
+    let held_plan = T1Plan {
+        pinned_partition_bits: Some(3),
+        policy: T1BypassPolicy {
+            held: true,
+            ..T1BypassPolicy::default()
+        },
+        ..T1Plan::default()
+    };
+    assert!(
+        T1::try_open(&mut small, &desc_4w, held_plan)
+            .expect("held")
+            .open_bypass_4w_or_general()
+            .is_err()
+    );
+    let bypass_plan = T1Plan {
+        pinned_partition_bits: Some(3),
+        policy: T1BypassPolicy {
+            declared_bypass: true,
+            ..T1BypassPolicy::default()
+        },
+        ..T1Plan::default()
+    };
+    assert!(
+        T1::try_open(&mut small, &desc_val, bypass_plan)
+            .expect("val")
+            .open_bypass_4w_or_general()
+            .is_err()
+    );
+
+    let mut ref_storage = vec![0_u64; (256 << 10) / 8];
+    let mut t1_fast = T1::try_open(&mut small, &desc_4w, bypass_plan).expect("fast");
+    let mut t1_ref = T1::try_open(&mut ref_storage, &desc_4w, bypass_plan).expect("ref");
+    let (mut sink_fast, mut sink_ref) = (VecSink::new(4), VecSink::new(4));
+    {
+        let mut writer = t1_fast.open_bypass_4w_or_general().ok().expect("eligible");
+        for i in 0..8_500_u64 {
+            let (fp0, fp1, cnt, rep) = (
+                i.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                i ^ 0x5555,
+                i + 1,
+                i | (1 << 32),
+            );
+            writer
+                .push(fp0, fp1, cnt, rep, &mut sink_fast)
+                .expect("fast push");
+            t1_ref
+                .push(&[fp0, fp1, cnt, rep], &mut sink_ref)
+                .expect("ref push");
+        }
+    }
+    assert!(t1_fast.flushes() > 0, "expected forced T1 pool flushes");
+    t1_fast.finish(&mut sink_fast).expect("finish fast");
+    t1_ref.finish(&mut sink_ref).expect("finish ref");
+    assert_eq!(sink_fast.total_records, 8_500);
+    assert_eq!(sink_fast.parts, sink_ref.parts);
+}

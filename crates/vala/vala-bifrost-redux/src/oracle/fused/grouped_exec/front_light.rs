@@ -197,6 +197,61 @@ fn dict_validity_from_slice(
     }
 }
 
+/// Target writer for draining [`LocalCodeCounter`] entries into `T1`.
+enum FlDrainTarget<'w, 'a> {
+    Bypass4(crate::oracle::engine::t1::T1Bypass4Writer<'w, 'a>),
+    General(&'w mut crate::oracle::engine::t1::T1<'a>),
+}
+
+impl FlDrainTarget<'_, '_> {
+    /// Emits one resolved `(fp, code, count)` entry into `T1` via the scoped
+    /// 4-word bypass writer or the retained 6/7-word and general fallback paths.
+    #[inline]
+    fn push_entry(
+        &mut self,
+        lay: &EngineCountLayout,
+        (is_compact_4w, is_compact_single, has_nonnull): (bool, bool, bool),
+        part_id: u32,
+        (fp, code, count): ([u64; 2], u32, u64),
+        store: &mut crate::oracle::engine::block_store::BlockStore,
+    ) -> DataFusionResult<()> {
+        use crate::oracle::engine::key::CodeRepresentative;
+
+        match self {
+            Self::Bypass4(writer) => {
+                let rep_word = CodeRepresentative::new(part_id, code).word();
+                writer.push(fp[0], fp[1], count, rep_word, store)
+            }
+            Self::General(t1) => {
+                if is_compact_4w {
+                    let rep_word = CodeRepresentative::new(part_id, code).word();
+                    t1.push(&[fp[0], fp[1], count, rep_word], store)
+                } else if is_compact_single {
+                    let rep_word = CodeRepresentative::new(part_id, code).word();
+                    if has_nonnull {
+                        let rec = [fp[0], fp[1], 0, count, rep_word, count, 0b111];
+                        t1.push(&rec, store)
+                    } else {
+                        let rec = [fp[0], fp[1], 0, count, rep_word, 0b11];
+                        t1.push(&rec, store)
+                    }
+                } else {
+                    let keys = [fp[0], fp[1], 0];
+                    let row_codes = [code];
+                    let rec = EngineRowWrite {
+                        part_id,
+                        keys: &keys[..lay.desc.key_words],
+                        null_bits: 0,
+                        codes: &row_codes,
+                        count,
+                    };
+                    push_engine_row_rec(lay, &rec, t1, store)
+                }
+            }
+        }
+    }
+}
+
 impl FrontLightWorkerState<'_> {
     /// Allocates one globally unique `part_id` and records `source`.
     ///
@@ -589,7 +644,7 @@ impl FrontLightWorkerState<'_> {
     /// compact stack records in place.
     fn drain_local_code_counter_to_fp_fold(&mut self) -> DataFusionResult<()> {
         use crate::oracle::engine::front_light::DictEntryValidity;
-        use crate::oracle::engine::key::{CodeRepresentative, fp128_bytes};
+        use crate::oracle::engine::key::fp128_bytes;
 
         if self.fl_code_counter.is_empty() {
             return Ok(());
@@ -634,6 +689,15 @@ impl FrontLightWorkerState<'_> {
             ..
         } = self;
 
+        let mut target = if is_compact_4w {
+            match t1.open_bypass_4w_or_general() {
+                Ok(writer) => FlDrainTarget::Bypass4(writer),
+                Err(general) => FlDrainTarget::General(general),
+            }
+        } else {
+            FlDrainTarget::General(t1)
+        };
+
         fl_code_counter.for_each_live_and_clear(fps_slice, cancel, |code, count| {
             let dict_valid = dict_mask
                 .is_none_or(|m| m.get(code as usize).copied().unwrap_or(false))
@@ -655,30 +719,13 @@ impl FrontLightWorkerState<'_> {
                 null_rows = null_rows.saturating_add(count);
                 return Ok(());
             };
-            if is_compact_4w {
-                let rep_word = CodeRepresentative::new(part_id, code).word();
-                t1.push(&[fp[0], fp[1], count, rep_word], store)
-            } else if is_compact_single {
-                let rep_word = CodeRepresentative::new(part_id, code).word();
-                if has_nonnull {
-                    let rec = [fp[0], fp[1], 0, count, rep_word, count, 0b111];
-                    t1.push(&rec, store)
-                } else {
-                    let rec = [fp[0], fp[1], 0, count, rep_word, 0b11];
-                    t1.push(&rec, store)
-                }
-            } else {
-                let keys = [fp[0], fp[1], 0];
-                let row_codes = [code];
-                let rec = EngineRowWrite {
-                    part_id,
-                    keys: &keys[..lay.desc.key_words],
-                    null_bits: 0,
-                    codes: &row_codes,
-                    count,
-                };
-                push_engine_row_rec(lay, &rec, t1, store)
-            }
+            target.push_entry(
+                lay,
+                (is_compact_4w, is_compact_single, has_nonnull),
+                part_id,
+                (fp, code, count),
+                store,
+            )
         })?;
         if null_rows > 0 {
             if self.shared.layout.desc.key_words == 2 {

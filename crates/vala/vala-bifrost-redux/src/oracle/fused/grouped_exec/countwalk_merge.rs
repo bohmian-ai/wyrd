@@ -165,7 +165,7 @@ impl NullGroupState {
         &mut self,
         other: &Self,
         parts: &[Option<RetainedPartSource>],
-        ctx: &mut vortex::array::ExecutionCtx,
+        cmp_scratch: &mut RepCompareScratch,
     ) -> DataFusionResult<()> {
         if other.count_star == 0 {
             return Ok(());
@@ -175,8 +175,8 @@ impl NullGroupState {
         self.len_sum = self.len_sum.saturating_add(other.len_sum);
         self.len_min = self.len_min.min(other.len_min);
         self.len_max = self.len_max.max(other.len_max);
-        self.min_rep = merge_opt_rep(self.min_rep, other.min_rep, parts, ctx, true)?;
-        self.max_rep = merge_opt_rep(self.max_rep, other.max_rep, parts, ctx, false)?;
+        self.min_rep = merge_opt_rep(self.min_rep, other.min_rep, parts, cmp_scratch, true)?;
+        self.max_rep = merge_opt_rep(self.max_rep, other.max_rep, parts, cmp_scratch, false)?;
         Ok(())
     }
 }
@@ -256,7 +256,7 @@ fn merge_opt_rep(
     cur: Option<crate::oracle::engine::key::CodeRepresentative>,
     cand: Option<crate::oracle::engine::key::CodeRepresentative>,
     parts: &[Option<RetainedPartSource>],
-    ctx: &mut vortex::array::ExecutionCtx,
+    cmp_scratch: &mut RepCompareScratch,
     is_min: bool,
 ) -> DataFusionResult<Option<crate::oracle::engine::key::CodeRepresentative>> {
     match (cur, cand) {
@@ -269,72 +269,13 @@ fn merge_opt_rep(
             } else {
                 std::cmp::Ordering::Less
             };
-            Ok(Some(if compare_rep_bytes(a, b, parts, ctx)? == want {
+            Ok(Some(if cmp_scratch.compare_rep_bytes(a, b, parts)? == want {
                 b
             } else {
                 a
             }))
         }
     }
-}
-
-/// Compares actual payload bytes of two [`CodeRepresentative`]s.
-///
-/// # Errors
-///
-/// Propagates dictionary representative resolution errors.
-fn compare_rep_bytes(
-    a: crate::oracle::engine::key::CodeRepresentative,
-    b: crate::oracle::engine::key::CodeRepresentative,
-    parts: &[Option<RetainedPartSource>],
-    ctx: &mut vortex::array::ExecutionCtx,
-) -> DataFusionResult<std::cmp::Ordering> {
-    let (mut sa, mut sb) = (Vec::new(), Vec::new());
-    let ab = resolve_rep_bytes_slice(a, parts, ctx, &mut sa)?;
-    let bb = resolve_rep_bytes_slice(b, parts, ctx, &mut sb)?;
-    Ok(ab.unwrap_or(&[]).cmp(bb.unwrap_or(&[])))
-}
-
-/// Resolves raw bytes for `rep` from `parts`, reusing `fc_scratch` across calls.
-///
-/// # Errors
-///
-/// Returns internal errors on missing part or decode failure.
-fn resolve_rep_bytes_with_scratch<'a>(
-    rep: crate::oracle::engine::key::CodeRepresentative,
-    parts: &'a [Option<RetainedPartSource>],
-    fc_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
-    scratch: &'a mut Vec<u8>,
-) -> DataFusionResult<Option<&'a [u8]>> {
-    let (part_id, code) = (rep.part() as usize, rep.code());
-    let Some(Some(src)) = parts.get(part_id) else {
-        let msg = format!("missing retained part source {part_id} for code {code}");
-        return Err(DataFusionError::Internal(msg));
-    };
-    #[cfg(test)]
-    let resolved = src.resolve_bytes_into(code, scratch, fc_scratch, None, &mut |_| Ok(()))?;
-    #[cfg(not(test))]
-    let resolved = src.resolve_bytes_into(code, scratch, fc_scratch, &mut |_| Ok(()))?;
-    Ok(match resolved {
-        Some(ResolvedPartBytes::Borrowed(bytes)) => Some(bytes),
-        Some(ResolvedPartBytes::Scratch) => Some(scratch.as_slice()),
-        None => None,
-    })
-}
-
-/// Resolves raw bytes for `rep` from `parts`.
-///
-/// # Errors
-///
-/// Returns internal errors on missing part or decode failure.
-fn resolve_rep_bytes_slice<'a>(
-    rep: crate::oracle::engine::key::CodeRepresentative,
-    parts: &'a [Option<RetainedPartSource>],
-    _ctx: &mut vortex::array::ExecutionCtx,
-    scratch: &'a mut Vec<u8>,
-) -> DataFusionResult<Option<&'a [u8]>> {
-    let mut fc_scratch = None;
-    resolve_rep_bytes_with_scratch(rep, parts, &mut fc_scratch, scratch)
 }
 
 /// Surviving candidate row produced by [`OwnerFold`] / [`reduce_parted_having`]
@@ -570,10 +511,8 @@ impl<T> MergeWorkerOut<T> {
 fn resolve_countwalk_row_bytes(
     row: &mut CountWalkCandidateRow,
     shared: &CountWalkMergeShared,
-    _exec_ctx: &mut vortex::array::ExecutionCtx,
-    scratch: &mut Vec<u8>,
+    cmp_scratch: &mut RepCompareScratch,
 ) -> DataFusionResult<()> {
-    let mut fc_scratch = None;
     if !row.is_null && row.resolved_key.is_none() {
         let Some(rep) = row.min_rep else {
             return Err(DataFusionError::Internal(
@@ -582,9 +521,7 @@ fn resolve_countwalk_row_bytes(
         };
         let key_bytes = if rep == crate::oracle::engine::key::CodeRepresentative::new(u32::MAX, 0) {
             shared.layout.null_source_bytes.clone()
-        } else if let Some(orig) =
-            resolve_rep_bytes_with_scratch(rep, &shared.parts_by_id, &mut fc_scratch, scratch)?
-        {
+        } else if let Some(orig) = cmp_scratch.resolve_a(rep, &shared.parts_by_id)? {
             if let Some(pattern) = shared.layout.native_prefix_pattern {
                 Some(
                     crate::oracle::vortex_engine::dict_eval::extract_prefix_delim_bytes(
@@ -625,7 +562,7 @@ fn resolve_countwalk_row_bytes(
             .aggs
             .iter()
             .any(|a| matches!(a, DictGroupAggKind::MinSameCol { .. }))
-        && let Some(orig) = resolve_rep_bytes_with_scratch(rep, &shared.parts_by_id, &mut fc_scratch, scratch)?
+        && let Some(orig) = cmp_scratch.resolve_a(rep, &shared.parts_by_id)?
     {
         row.resolved_min = Some(orig.to_vec());
     }
@@ -637,7 +574,7 @@ fn resolve_countwalk_row_bytes(
             .aggs
             .iter()
             .any(|a| matches!(a, DictGroupAggKind::MaxSameCol { .. }))
-        && let Some(orig) = resolve_rep_bytes_with_scratch(rep, &shared.parts_by_id, &mut fc_scratch, scratch)?
+        && let Some(orig) = cmp_scratch.resolve_a(rep, &shared.parts_by_id)?
     {
         row.resolved_max = Some(orig.to_vec());
     }
@@ -648,7 +585,7 @@ fn resolve_countwalk_row_bytes(
 fn build_countwalk_output_batch(
     rows: &mut [CountWalkCandidateRow],
     shared: &CountWalkMergeShared,
-    exec_ctx: &mut vortex::array::ExecutionCtx,
+    cmp_scratch: &mut RepCompareScratch,
     out_res: &mut FusedReservation,
 ) -> DataFusionResult<RecordBatch> {
     if rows.is_empty() {
@@ -656,10 +593,9 @@ fn build_countwalk_output_batch(
             &shared.spec.output_schema,
         )));
     }
-    let mut scratch = Vec::new();
     let mut key_payload = 0_usize;
     for r in rows.iter_mut() {
-        resolve_countwalk_row_bytes(r, shared, exec_ctx, &mut scratch)?;
+        resolve_countwalk_row_bytes(r, shared, cmp_scratch)?;
         if !r.is_null {
             key_payload =
                 key_payload.saturating_add(r.resolved_key.as_deref().map_or(0, <[u8]>::len));
@@ -839,7 +775,7 @@ where
 fn extract_parted_having_rows(
     run_words: &[u64],
     shared: &CountWalkMergeShared,
-    exec_ctx: &mut vortex::array::ExecutionCtx,
+    cmp_scratch: &mut RepCompareScratch,
     rows_res: &mut FusedReservation,
 ) -> DataFusionResult<Vec<CountWalkCandidateRow>> {
     use crate::oracle::engine::countwalk::{PartHavingEntry, reduce_parted_having_into};
@@ -880,7 +816,7 @@ fn extract_parted_having_rows(
         &mut entries,
         layout.parted_floor,
         &shared.cancel_flag,
-        |a, b| compare_rep_bytes(a, b, &shared.parts_by_id, exec_ctx),
+        |a, b| cmp_scratch.compare_rep_bytes(a, b, &shared.parts_by_id),
         Ok,
         |w| {
             try_reserve_vec(
@@ -920,14 +856,14 @@ fn extract_parted_having_rows(
 fn extract_fold_rows(
     run_words: &[u64],
     shared: &CountWalkMergeShared,
-    exec_ctx: &mut vortex::array::ExecutionCtx,
+    cmp_scratch: &mut RepCompareScratch,
 ) -> DataFusionResult<ReservedCandidates<CountWalkCandidateRow>> {
     use crate::oracle::engine::key::CodeRepresentative;
     use crate::oracle::engine::topk::CANCEL_POLL_INTERVAL;
 
     let mut rows_res = FusedReservation::new("FusedDictGroupExec[cw_rows]", &shared.pool);
     if shared.layout.use_parted_having {
-        let rows = extract_parted_having_rows(run_words, shared, exec_ctx, &mut rows_res)?;
+        let rows = extract_parted_having_rows(run_words, shared, cmp_scratch, &mut rows_res)?;
         return Ok(ReservedCandidates {
             rows,
             res: rows_res,
@@ -984,7 +920,7 @@ fn finish_countwalk_partition_rows(
     (worker_idx, part_idx): (usize, usize),
     mut rows: ReservedCandidates<CountWalkCandidateRow>,
     shared: &CountWalkMergeShared,
-    exec_ctx: &mut vortex::array::ExecutionCtx,
+    cmp_scratch: &mut RepCompareScratch,
     reusable_region: &mut Option<crate::oracle::engine::region::OwnerRegion>,
     out: &mut MergeWorkerOut<CountWalkCandidateRow>,
 ) -> DataFusionResult<()> {
@@ -1016,11 +952,11 @@ fn finish_countwalk_partition_rows(
             format!("FusedDictGroupExec[cw_batch:{worker_idx}:{part_idx}]"),
             &shared.pool,
         );
-        let batch = match build_countwalk_output_batch(&mut rows.rows, shared, exec_ctx, &mut res) {
+        let batch = match build_countwalk_output_batch(&mut rows.rows, shared, cmp_scratch, &mut res) {
             Ok(b) => b,
             Err(DataFusionError::ResourcesExhausted(_)) if reusable_region.is_some() => {
                 *reusable_region = None;
-                build_countwalk_output_batch(&mut rows.rows, shared, exec_ctx, &mut res)?
+                build_countwalk_output_batch(&mut rows.rows, shared, cmp_scratch, &mut res)?
             }
             Err(e) => return Err(e),
         };
@@ -1037,7 +973,7 @@ fn fold_countwalk_partition(
     (worker_idx, part_idx, est): (usize, usize, usize),
     combined: &CombinedBlockStores<'_>,
     shared: &CountWalkMergeShared,
-    exec_ctx: &mut vortex::array::ExecutionCtx,
+    cmp_scratch: &mut RepCompareScratch,
     reusable_region: &mut Option<crate::oracle::engine::region::OwnerRegion>,
     out: &mut MergeWorkerOut<CountWalkCandidateRow>,
 ) -> DataFusionResult<()> {
@@ -1090,7 +1026,7 @@ fn fold_countwalk_partition(
                 return Ok(());
             }
             let runs_end = (RUN_OFF + total_bytes) / 8;
-            let rows = extract_fold_rows(&words[RUN_OFF / 8..runs_end], shared, exec_ctx)?;
+            let rows = extract_fold_rows(&words[RUN_OFF / 8..runs_end], shared, cmp_scratch)?;
             pending_rows = Some(rows);
             Ok(())
         },
@@ -1100,7 +1036,7 @@ fn fold_countwalk_partition(
             (worker_idx, part_idx),
             rows,
             shared,
-            exec_ctx,
+            cmp_scratch,
             reusable_region,
             out,
         )?;
@@ -1116,11 +1052,10 @@ fn run_countwalk_merge_worker(
     use crate::oracle::engine::owner::PartitionInput as _;
 
     let combined = CombinedBlockStores { stores: &shared.stores };
-    let mut exec_ctx = shared
-        .spec
-        .vortex_source
-        .vortex_session()
-        .create_execution_ctx();
+    let mut cmp_scratch = RepCompareScratch::new(
+        format!("FusedDictGroupExec[cw_cmp:{worker_idx}]"),
+        &shared.pool,
+    );
     let mut reusable_region = None;
     let mut out = MergeWorkerOut::new("FusedDictGroupExec[cw_worker_cand]", &shared.pool);
     loop {
@@ -1138,7 +1073,7 @@ fn run_countwalk_merge_worker(
             (worker_idx, part_idx, est),
             &combined,
             &shared,
-            &mut exec_ctx,
+            &mut cmp_scratch,
             &mut reusable_region,
             &mut out,
         )?;
@@ -1169,12 +1104,7 @@ fn reduce_and_emit_countwalk_top_k(
     candidates
         .rows
         .sort_unstable_by_key(|r| std::cmp::Reverse(sort_val(r)));
-    let mut exec_ctx = shared
-        .spec
-        .vortex_source
-        .vortex_session()
-        .create_execution_ctx();
-    let mut scratch = Vec::new();
+    let mut cmp_scratch = RepCompareScratch::new("FusedDictGroupExec[cw_topk_cmp]", pool);
     let mut out_res = FusedReservation::new("FusedDictGroupExec[cw_topk_out]", pool);
 
     if candidates.rows.len() > tk.limit {
@@ -1186,7 +1116,7 @@ fn reduce_and_emit_countwalk_top_k(
             && let Some(tie_order) = tk.key_tie_break
         {
             for r in &mut candidates.rows[tie_start..tie_end] {
-                resolve_countwalk_row_bytes(r, shared, &mut exec_ctx, &mut scratch)?;
+                resolve_countwalk_row_bytes(r, shared, &mut cmp_scratch)?;
             }
             candidates.rows[tie_start..tie_end].sort_by(|a, b| cmp_cw_key_tie(a, b, tie_order));
         }
@@ -1195,7 +1125,7 @@ fn reduce_and_emit_countwalk_top_k(
 
     if let Some(tie_order) = tk.key_tie_break {
         for r in &mut candidates.rows {
-            resolve_countwalk_row_bytes(r, shared, &mut exec_ctx, &mut scratch)?;
+            resolve_countwalk_row_bytes(r, shared, &mut cmp_scratch)?;
         }
         candidates.rows.sort_by(|a, b| {
             sort_val(b)
@@ -1204,7 +1134,7 @@ fn reduce_and_emit_countwalk_top_k(
         });
     }
     let batch =
-        build_countwalk_output_batch(&mut candidates.rows, shared, &mut exec_ctx, &mut out_res)?;
+        build_countwalk_output_batch(&mut candidates.rows, shared, &mut cmp_scratch, &mut out_res)?;
     drop(candidates);
     Ok(RetainedBatches::single(batch, out_res))
 }
@@ -1279,16 +1209,12 @@ fn finalize_countwalk_outputs(
                     .candidates
                     .push(null_row, "countwalk null candidate")?;
             } else {
-                let mut exec_ctx = ctx
-                    .spec
-                    .vortex_source
-                    .vortex_session()
-                    .create_execution_ctx();
+                let mut cmp_scratch = RepCompareScratch::new("FusedDictGroupExec[cw_null_cmp]", pool);
                 let mut res = FusedReservation::new("FusedDictGroupExec[cw_null]", pool);
                 let batch = build_countwalk_output_batch(
                     &mut [null_row],
                     merge_shared,
-                    &mut exec_ctx,
+                    &mut cmp_scratch,
                     &mut res,
                 )?;
                 merged.batches.push(batch);
@@ -1435,7 +1361,7 @@ async fn execute_countwalk_group(
         ));
     }
     let (stores, all_parts, merged_null) =
-        join_countwalk_scan_workers(scan_join, &scan_cancel, worker_count, &ctx.spec).await?;
+        join_countwalk_scan_workers(scan_join, &scan_cancel, worker_count, pool).await?;
     drop(shared_scan);
 
     let total_parts = usize::try_from(next_part_id.load(Ordering::Relaxed)).unwrap_or(0);
@@ -1485,7 +1411,7 @@ async fn join_countwalk_scan_workers(
     mut scan_join: JoinSet<DataFusionResult<CountWalkWorkerOutput>>,
     exec_cancel: &CancellationToken,
     worker_count: usize,
-    spec: &FusedDictGroupSpec,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> DataFusionResult<(
     Vec<crate::oracle::engine::block_store::BlockStore>,
     Vec<(u32, RetainedPartSource)>,
@@ -1538,7 +1464,7 @@ async fn join_countwalk_scan_workers(
     }
     let mut parts_by_id: Vec<Option<RetainedPartSource>> = (0..max_id).map(|_| None).collect();
     let mut merged_null = NullGroupState::default();
-    let mut exec_ctx = spec.vortex_source.vortex_session().create_execution_ctx();
+    let mut cmp_scratch = RepCompareScratch::new("FusedDictGroupExec[cw_join_null_cmp]", pool);
     for ng in &null_groups {
         if ng.count_star > 0 && (ng.min_rep.is_some() || ng.max_rep.is_some()) {
             for (pid, src) in &all_parts {
@@ -1555,7 +1481,7 @@ async fn join_countwalk_scan_workers(
         }
     }
     for ng in &null_groups {
-        merged_null.merge_from(ng, &parts_by_id, &mut exec_ctx)?;
+        merged_null.merge_from(ng, &parts_by_id, &mut cmp_scratch)?;
     }
     Ok((stores, all_parts, merged_null))
 }
@@ -1763,25 +1689,24 @@ mod fl_cw_tests {
         let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128));
         let tight_parted =
             make_cw_shared(Arc::clone(&tight_pool), CancellationToken::new(), having);
-        let mut exec_ctx = tight_parted
-            .spec
-            .vortex_source
-            .vortex_session()
-            .create_execution_ctx();
+        let mut cmp_scratch = RepCompareScratch::new("test_cmp", &tight_pool);
         let rw = tight_parted.layout.desc.words;
         let run_words = vec![1_u64; rw * 16];
-        let err = extract_fold_rows(&run_words, &tight_parted, &mut exec_ctx)
+        let err = extract_fold_rows(&run_words, &tight_parted, &mut cmp_scratch)
             .err()
             .expect("tight pool must refuse parted having entries");
         assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        drop(cmp_scratch);
         assert_eq!(tight_pool.reserved(), 0);
 
         let tight_plain = make_cw_shared(Arc::clone(&tight_pool), CancellationToken::new(), None);
+        let mut cmp_scratch = RepCompareScratch::new("test_cmp_plain", &tight_pool);
         let plain_words = vec![1_u64; tight_plain.layout.desc.words * 16];
-        let err = extract_fold_rows(&plain_words, &tight_plain, &mut exec_ctx)
+        let err = extract_fold_rows(&plain_words, &tight_plain, &mut cmp_scratch)
             .err()
             .expect("tight pool must refuse plain fold rows");
         assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        drop(cmp_scratch);
         assert_eq!(tight_pool.reserved(), 0);
     }
 
@@ -1791,13 +1716,9 @@ mod fl_cw_tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
         let shared = make_cw_shared(Arc::clone(&pool), cancel.clone(), None);
-        let mut exec_ctx = shared
-            .spec
-            .vortex_source
-            .vortex_session()
-            .create_execution_ctx();
+        let mut cmp_scratch = RepCompareScratch::new("test_cmp_cancel", &pool);
         let run_words = vec![1_u64; shared.layout.desc.words * (CANCEL_POLL_INTERVAL + 8)];
-        let err = extract_fold_rows(&run_words, &shared, &mut exec_ctx)
+        let err = extract_fold_rows(&run_words, &shared, &mut cmp_scratch)
             .err()
             .expect("cancelled extract_fold_rows must return error");
         assert!(err.to_string().contains("query cancelled"));
@@ -2420,6 +2341,156 @@ mod fl_cw_tests {
         assert_eq!(scratch.table.buckets[0].count, 5);
         assert_eq!(scratch.table.buckets[0].min_code, 1);
         scratch.release_all();
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn test_countwalk_carried_derived_unsorted_min_and_exact_bytes() {
+        use crate::oracle::engine::key::fp128_bytes;
+        use crate::oracle::fused::dictionary::countwalk::LengthMetric;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+        let mut spec = (*test_dict_group_spec()).clone();
+        spec.aggs = vec![
+            DictGroupAggKind::AvgLengthSameCol { metric: LengthMetric::CharLength },
+            DictGroupAggKind::CountStar,
+            DictGroupAggKind::MinSameCol { data_type: DataType::Utf8 },
+        ];
+        let spec = Arc::new(spec);
+        let lay = EngineCountWalkLayout::try_new(&spec, None, CancellationToken::new()).expect("lay");
+        let mut scratch = super::CountWalkChunkScratch::new(&pool);
+        scratch.prepare_for_borrowed_chunk(4).expect("prep");
+
+        let shape = (&lay, false, true);
+        let fp_alpha = fp128_bytes(b"alpha.example");
+        let fp_beta = fp128_bytes(b"beta.example");
+        scratch.fold_or_carry_derived(shape, (0, 3, 28), fp_alpha, b"https://www.alpha.example/z1", b"alpha.example").expect("c0");
+        scratch.fold_or_carry_derived(shape, (1, 5, 22), fp_alpha, b"http://alpha.example/a", b"alpha.example").expect("c1");
+        assert!(scratch.table.buckets.is_empty(), "contiguous equal derived images stay carried");
+        scratch.fold_or_carry_derived(shape, (2, 2, 20), fp_beta, b"http://beta.example/x", b"beta.example").expect("c2");
+        assert_eq!(scratch.table.buckets.len(), 1);
+        scratch.fold_or_carry_derived(shape, (3, 4, 23), fp_alpha, b"http://alpha.example/b", b"alpha.example").expect("c3");
+        scratch.flush_carried_derived(shape).expect("flush");
+
+        assert_eq!(scratch.table.buckets.len(), 2);
+        let b0 = &scratch.table.buckets[0];
+        assert_eq!(b0.count, 12);
+        assert_eq!(b0.sum_len, 3 * 28 + 5 * 22 + 4 * 23);
+        assert_eq!(b0.min_code, 1);
+        scratch.release_all();
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn test_rep_compare_scratch_reuses_decode_buffers_and_reserves() {
+        use crate::oracle::engine::key::{CodeRepresentative, fp128_bytes};
+        use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
+        use crate::storage::file_cache::DictFingerprintTable;
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::VarBinViewArray;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+        let keys = ["https://www.alpha.example/zzz", "http://alpha.example/aaa", "https://beta.example/m"];
+        let fps: Vec<[u64; 2]> = keys.iter().map(|s| fp128_bytes(s.as_bytes())).collect();
+        let encoded: Vec<Vec<u8>> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, s)| if i == 0 { s.as_bytes().to_vec() } else { [&[0_u8][..], s.as_bytes()].concat() })
+            .collect();
+        let vals = VarBinViewArray::from_iter_bin(encoded.iter().map(Vec::as_slice)).into_array();
+        let fp_entry = Arc::new(CachedFrontCodedFingerprintsEntry::new_for_test(
+            DictFingerprintTable { fingerprints: fps.into_boxed_slice(), validity: None },
+            vals,
+        ));
+        let parts = vec![Some(RetainedPartSource::Dict(DictValuesSlice::FrontCodedFingerprints(
+            Arc::clone(&fp_entry),
+        )))];
+        let mut cmp = super::RepCompareScratch::new("test_cmp_reuse", &pool);
+        assert_eq!(cmp.compare_rep_bytes(CodeRepresentative::new(0, 0), CodeRepresentative::new(0, 1), &parts).expect("cmp1"), std::cmp::Ordering::Greater);
+        assert!(cmp.fc_a.is_some() && cmp.fc_b.is_some());
+        let cap_after_first = cmp.buf_a.capacity() + cmp.buf_b.capacity();
+        assert_eq!(cmp.res.reserved(), cap_after_first);
+        assert_eq!(cmp.compare_rep_bytes(CodeRepresentative::new(0, 1), CodeRepresentative::new(0, 2), &parts).expect("cmp2"), std::cmp::Ordering::Less);
+        assert_eq!(cmp.buf_a.capacity() + cmp.buf_b.capacity(), cap_after_first);
+        drop(cmp);
+        drop(parts);
+        drop(fp_entry);
+        assert_eq!(pool.reserved(), 0);
+
+        let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16));
+        let mut tiny_cmp = super::RepCompareScratch::new("tiny", &tiny_pool);
+        let vals_ok = VarBinViewArray::from_iter_bin(encoded.iter().map(Vec::as_slice)).into_array();
+        let fp_ok = Arc::new(CachedFrontCodedFingerprintsEntry::new_for_test(
+            DictFingerprintTable { fingerprints: vec![[1, 2]; 3].into_boxed_slice(), validity: None },
+            vals_ok,
+        ));
+        let p_tiny = vec![Some(RetainedPartSource::Dict(DictValuesSlice::FrontCodedFingerprints(fp_ok)))];
+        let err = tiny_cmp.compare_rep_bytes(CodeRepresentative::new(0, 0), CodeRepresentative::new(0, 1), &p_tiny).expect_err("oom");
+        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        drop(tiny_cmp);
+        assert_eq!(tiny_pool.reserved(), 0);
+    }
+
+    #[test]
+    fn test_fl_scoped_bypass_4w_forces_t1_flush_and_preserves_records() {
+        use crate::oracle::engine::t1::{T1, T1BypassPolicy, T1Plan};
+        use crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage;
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+        use vortex::array::validity::Validity;
+
+        let dict: Vec<String> = (0..8_192).map(|i| format!("https://ex.test/p/{i}")).collect();
+        let vals = VarBinViewArray::from_iter_str(dict.iter().map(String::as_str)).into_array();
+        let spec = test_dict_group_spec();
+        let lay = Arc::new(
+            EngineCountLayout::try_new_with_config(&spec, &spec.file_scan_config, None, None, None)
+                .expect("lay"),
+        );
+        assert_eq!(lay.desc.words, 4);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let t1_plan = T1Plan {
+            pinned_partition_bits: Some(FRONT_LIGHT_PBITS),
+            policy: T1BypassPolicy { declared_bypass: true, ..T1BypassPolicy::default() },
+            ..T1Plan::default()
+        };
+        let shared = Arc::new(FrontLightScanShared {
+            scheduler: Arc::new(MorselScheduler::new(&spec.file_scan_config, 1)),
+            scan_pool: Arc::new(SharedFileScanPool::empty()), parallel_row_range: false,
+            vortex_source: Arc::clone(&spec.vortex_source), file_scan_config: spec.file_scan_config.clone(),
+            key_scan_cols: vec![0], key_fields: vec![Arc::clone(&spec.source_field)],
+            layout: Arc::clone(&lay), object_store: Arc::new(object_store::memory::InMemory::new()),
+            cancel: None, work_diag: None, substrate: None, pool: Arc::clone(&pool),
+            next_part_id: Arc::new(std::sync::atomic::AtomicU32::new(0)), allow_fp_only: false,
+            t1_plan, pbits: FRONT_LIGHT_PBITS, t1_words: 8_192, front_words: 1_024,
+            slab_depot: crate::oracle::engine::block_store::SlabDepot::new(),
+            worker_barrier: None, active_workers: None,
+        });
+        let (mut t1_buf, mut fl_buf) = (vec![0_u64; 16_384], vec![0_u64; 1_024]);
+        let mut w = FrontLightWorkerState {
+            shared: &shared,
+            t1: T1::try_open(&mut t1_buf, &lay.desc, t1_plan).expect("t1"),
+            front: crate::oracle::engine::front_light::FrontLight::try_open(&mut fl_buf, lay.front_plan.clone()).expect("fl"),
+            store: crate::oracle::engine::block_store::BlockStore::new(FRONT_LIGHT_PARTS, lay.desc.words, FusedReservation::new("b", &pool)).expect("bs"),
+            lane: PreparedLaneStorage::try_new(Some(FusedReservation::new("l", &pool))).expect("ln"),
+            ctx: spec.vortex_source.vortex_session().create_execution_ctx(),
+            dict_cache: HashMap::new(), tuple_part_cache: HashMap::new(), local_parts: Vec::new(),
+            fl_code_counter: LocalCodeCounter::new(), fl_counter_res: FusedReservation::new("c", &pool),
+            local_fp_fold: LocalFrontLightFpFold::new(), active_front_id_key: None, fc_scratch: None,
+            scan_counts: WorkerScanCounts::default(), segments_scanned: 0, input_rows: 0, null_rows: 0,
+            multi_u32_scratch: vec![[0_u32; 1_024]], multi_mask_scratch: vec![[false; 1_024]],
+        };
+        assert!(w.t1.is_bypass_4w_eligible());
+        let codes: Vec<u32> = (0..8_192_u32).collect();
+        let ca = PrimitiveArray::from_iter(codes).into_array();
+        assert!(w.try_consume_single_dict_leaf(&vals, ca, &[Validity::AllValid]).expect("consume"));
+        w.flush_local_code_counter().expect("flush");
+        assert!(w.t1.flushes() > 0, "expected forced T1 pool flush during 4w drain");
+        let mut st = w.store;
+        w.t1.finish(&mut st).expect("fin");
+        assert_eq!(st.total_records(), 8_192);
+        w.local_fp_fold.release();
+        let _ = w.fl_counter_res.sync_exact(0);
+        drop((st, w.lane, w.fl_counter_res, w.dict_cache, shared));
         assert_eq!(pool.reserved(), 0);
     }
 }

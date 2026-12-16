@@ -1870,3 +1870,245 @@ pub(super) fn fold_resolved_rider_in_place(
         )),
     }
 }
+
+/// Pre-resolved per-tile rider layout entry hoisted outside the row loop.
+#[derive(Clone, Copy)]
+pub(super) struct HoistedRider<'a> {
+    pub(super) kind: &'a RiderKind,
+    pub(super) slot_kind: SlotKind,
+    pub(super) col: Option<&'a ResolvedTileCol<'a>>,
+    pub(super) dst_off: usize,
+    pub(super) word_len: usize,
+    pub(super) v_bit_mask: u64,
+}
+
+/// Resolves up to 8 riders once per tile outside the inner row loop.
+#[inline]
+pub(super) fn build_hoisted_riders<'a>(
+    riders: &'a [RiderPlan],
+    rider_v_pos: &[Option<usize>],
+    col_at: impl Fn(usize) -> &'a ResolvedTileCol<'a>,
+    key_words: usize,
+) -> ([Option<HoistedRider<'a>>; 8], bool) {
+    let mut out: [Option<HoistedRider<'a>>; 8] = [None; 8];
+    let mut all_count_star = true;
+    for (idx, rider) in riders.iter().enumerate() {
+        if !matches!(rider.kind, RiderKind::CountStar) {
+            all_count_star = false;
+        }
+        out[idx] = Some(HoistedRider {
+            kind: &rider.kind,
+            slot_kind: rider.slot_kind,
+            col: rider_v_pos[idx].map(&col_at),
+            dst_off: key_words + rider.rider_word_off,
+            word_len: rider.word_len,
+            v_bit_mask: 1_u64 << rider.valid_bit,
+        });
+    }
+    (out, all_count_star)
+}
+
+/// Folds one row of hoisted riders into `carried`, preserving sum, AVG
+/// denominator, and validity across initial and continuation rows.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on lane/type mismatch or floating-point overflow.
+#[inline]
+pub(super) fn fold_hoisted_riders_row(
+    hoisted: &[Option<HoistedRider<'_>>],
+    row: usize,
+    carried: &mut [u64],
+    carried_valid: &mut u64,
+    carried_null_seen: &mut bool,
+    is_continuation: bool,
+) -> DataFusionResult<()> {
+    for hr in hoisted.iter().flatten() {
+        if matches!(hr.kind, RiderKind::CountStar) {
+            carried[hr.dst_off] = if is_continuation {
+                carried[hr.dst_off].wrapping_add(1)
+            } else {
+                1
+            };
+            *carried_valid |= hr.v_bit_mask;
+            continue;
+        }
+        let d_valid = is_continuation && (*carried_valid & hr.v_bit_mask) != 0;
+        if fold_resolved_rider_in_place(
+            hr.kind,
+            hr.slot_kind,
+            hr.col,
+            row,
+            &mut carried[hr.dst_off..hr.dst_off + hr.word_len],
+            d_valid,
+        )? {
+            *carried_valid |= hr.v_bit_mask;
+        } else {
+            *carried_null_seen = true;
+        }
+    }
+    Ok(())
+}
+
+/// Borrowed view list supporting stack-resident tiles (`<= 8` columns) with
+/// zero heap allocation inside the hot loop.
+#[derive(Clone, Copy)]
+pub(super) enum TileViews<'a, 'b> {
+    Slice(&'a [TileColView<'b>]),
+    Stack(&'a [Option<TileColView<'b>>]),
+}
+
+impl<'a, 'b> TileViews<'a, 'b> {
+    #[inline]
+    pub(super) fn len(self) -> usize {
+        match self {
+            Self::Slice(s) => s.len(),
+            Self::Stack(s) => s.len(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(self, idx: usize) -> &'a TileColView<'b> {
+        match self {
+            Self::Slice(s) => &s[idx],
+            Self::Stack(s) => s[idx].as_ref().expect("populated tile column slot"),
+        }
+    }
+}
+
+/// Stack-or-heap container for tile-resolved column views (`<= 8` columns stack-resident).
+pub(super) struct ResolvedTileCols<'a> {
+    stack: [Option<ResolvedTileCol<'a>>; 8],
+    heap: Vec<ResolvedTileCol<'a>>,
+    is_stack: bool,
+}
+
+impl<'a> ResolvedTileCols<'a> {
+    pub(super) fn resolve<'b>(views: TileViews<'a, 'b>, tile_len: usize) -> Self
+    where
+        'b: 'a,
+    {
+        let num_cols = views.len();
+        if num_cols <= 8 {
+            let mut stack: [Option<ResolvedTileCol<'a>>; 8] = [const { None }; 8];
+            for (idx, dst) in stack[..num_cols].iter_mut().enumerate() {
+                *dst = Some(ResolvedTileCol::resolve(views.get(idx), tile_len));
+            }
+            Self {
+                stack,
+                heap: Vec::new(),
+                is_stack: true,
+            }
+        } else {
+            Self {
+                stack: [const { None }; 8],
+                heap: (0..num_cols)
+                    .map(|idx| ResolvedTileCol::resolve(views.get(idx), tile_len))
+                    .collect(),
+                is_stack: false,
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, idx: usize) -> &ResolvedTileCol<'a> {
+        if self.is_stack {
+            self.stack[idx].as_ref().expect("resolved slot")
+        } else {
+            &self.heap[idx]
+        }
+    }
+}
+
+/// Returns `true` when `col` is proven to carry identical group/distinct key
+/// materialization at `row` and `prev` within the same tile without hashing strings.
+#[inline]
+pub(super) fn resolved_col_rows_equal(
+    col: &ResolvedTileCol<'_>,
+    a: usize,
+    b: usize,
+    allow_fp: bool,
+) -> bool {
+    match col {
+        ResolvedTileCol::Numeric { values, validity } => {
+            let va = validity.is_valid(a);
+            let vb = validity.is_valid(b);
+            if va != vb {
+                return false;
+            }
+            if !va {
+                return true;
+            }
+            match *values {
+                ResolvedNumSlice::I8(s) => s[a] == s[b],
+                ResolvedNumSlice::I16(s) => s[a] == s[b],
+                ResolvedNumSlice::I32(s) => s[a] == s[b],
+                ResolvedNumSlice::I64(s) => s[a] == s[b],
+                ResolvedNumSlice::U8(s) => s[a] == s[b],
+                ResolvedNumSlice::U16(s) => s[a] == s[b],
+                ResolvedNumSlice::U32(s) => s[a] == s[b],
+                ResolvedNumSlice::PrimU64(s) | ResolvedNumSlice::ArrowU64(s) => s[a] == s[b],
+                ResolvedNumSlice::F32(s) => s[a].to_bits() == s[b].to_bits(),
+                ResolvedNumSlice::F64(s) => s[a].to_bits() == s[b].to_bits(),
+            }
+        }
+        ResolvedTileCol::DictCodes {
+            codes, validity, ..
+        } => {
+            let va = validity.is_valid(a);
+            let vb = validity.is_valid(b);
+            va == vb && (!va || codes[a] == codes[b])
+        }
+        ResolvedTileCol::DictFingerprints {
+            fingerprints,
+            validity,
+            ..
+        } if allow_fp => {
+            let va = validity.is_valid(a);
+            let vb = validity.is_valid(b);
+            va == vb && (!va || fingerprints[a] == fingerprints[b])
+        }
+        ResolvedTileCol::DictFingerprints { .. } | ResolvedTileCol::Fallback(_) => false,
+    }
+}
+
+/// Reads an integer lane element as a canonical `u64` word (`i64::cast_unsigned`
+/// when `signed`, zero-extended `u64` otherwise).
+#[inline]
+pub(super) fn read_int_slice_word(values: ResolvedNumSlice<'_>, row: usize, signed: bool) -> u64 {
+    if signed {
+        match values {
+            ResolvedNumSlice::I8(s) => i64::from(s[row]).cast_unsigned(),
+            ResolvedNumSlice::I16(s) => i64::from(s[row]).cast_unsigned(),
+            ResolvedNumSlice::I32(s) => i64::from(s[row]).cast_unsigned(),
+            ResolvedNumSlice::I64(s) => s[row].cast_unsigned(),
+            ResolvedNumSlice::U8(s) => u64::from(s[row]),
+            ResolvedNumSlice::U16(s) => u64::from(s[row]),
+            ResolvedNumSlice::U32(s) => u64::from(s[row]),
+            ResolvedNumSlice::PrimU64(s) | ResolvedNumSlice::ArrowU64(s) => s[row],
+            ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => 0,
+        }
+    } else {
+        match values {
+            ResolvedNumSlice::U8(s) => u64::from(s[row]),
+            ResolvedNumSlice::U16(s) => u64::from(s[row]),
+            ResolvedNumSlice::U32(s) => u64::from(s[row]),
+            ResolvedNumSlice::PrimU64(s) | ResolvedNumSlice::ArrowU64(s) => s[row],
+            ResolvedNumSlice::I8(s) => i64::from(s[row]).cast_unsigned(),
+            ResolvedNumSlice::I16(s) => i64::from(s[row]).cast_unsigned(),
+            ResolvedNumSlice::I32(s) => i64::from(s[row]).cast_unsigned(),
+            ResolvedNumSlice::I64(s) => s[row].cast_unsigned(),
+            ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => 0,
+        }
+    }
+}
+
+/// Returns `true` if `values` is an integer slice compatible with `read_int_slice_word`.
+#[inline]
+pub(super) const fn is_int_num_slice(values: ResolvedNumSlice<'_>, signed: bool) -> bool {
+    match values {
+        ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => false,
+        ResolvedNumSlice::PrimU64(_) | ResolvedNumSlice::ArrowU64(_) if signed => false,
+        _ => true,
+    }
+}

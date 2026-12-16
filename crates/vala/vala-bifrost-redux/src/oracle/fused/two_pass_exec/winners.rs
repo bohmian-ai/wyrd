@@ -1106,6 +1106,8 @@ impl Pass2BatchCtx<'_> {
             aux_reservation: self.aux_reservation,
             scratch: self.scratch,
             admitted_rows: self.admitted_rows,
+            admitted_fixed: None,
+            extra_fixed_bytes: 0,
             ctx: self.ctx,
             cancel: self.cancel,
         }
@@ -1272,8 +1274,12 @@ fn pre_admit_aux_buffers(
         .saturating_add(num_riders.saturating_mul(
             size_of::<Option<Pass2RiderCol>>().saturating_add(size_of::<Option<&dyn Array>>()),
         ));
+    let fixed_bytes = pctx
+        .admitted_fixed_capacity_bytes()
+        .saturating_add(pctx.extra_fixed_bytes);
     let peak = tile_scratch_bytes
         .saturating_add(admitted_bytes)
+        .saturating_add(fixed_bytes)
         .saturating_add(aux_vecs_bytes);
     pctx.aux_reservation.sync(peak)?;
     if admitted_growing {
@@ -1282,6 +1288,7 @@ fn pre_admit_aux_buffers(
     }
     let settled = tile_scratch_bytes
         .saturating_add(pctx.admitted_rows.capacity().saturating_mul(size_of::<u32>()))
+        .saturating_add(fixed_bytes)
         .saturating_add(aux_vecs_bytes);
     if admitted_growing {
         pctx.aux_reservation.sync_exact(settled)?;
@@ -1768,7 +1775,7 @@ fn consume_pass2_vortex_span(
 
     bctx.admitted_rows.clear();
     let base_aux = pre_admit_pass2_aux(bctx, base_len, true)?;
-    let scalar_arrow = {
+    let (scalar_arrow, _) = {
         let mut pctx = bctx.probe_ctx();
         probe_vortex_scalar_column(
             struct_arr.unmasked_field(scalar_scan_col),

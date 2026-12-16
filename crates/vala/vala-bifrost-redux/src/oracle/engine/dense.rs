@@ -50,6 +50,29 @@ const fn unpack_u32(w: u64) -> (u32, u32) {
     )
 }
 
+/// Returns `true` when `pair_desc`, `acc_desc`, and `distinct` support compact
+/// 2-word `[ri + 1, arg]` identity probing with dense rider folding.
+#[must_use]
+pub(crate) fn is_dense_identity_eligible(
+    pair_desc: &super::RecordDesc,
+    acc_desc: &super::RecordDesc,
+    distinct: &super::DistinctDesc,
+) -> bool {
+    let compatible_riders = pair_desc
+        .slots
+        .iter()
+        .take(pair_desc.riding_slots())
+        .all(|s| s.kind.is_dense_rider_compatible());
+    let plain_identity =
+        distinct.flags_word.is_none() && pair_desc.key_words == 2 && acc_desc.key_words == 1;
+    let nullable_identity = distinct.flags_word == Some(2)
+        && pair_desc.key_words == 3
+        && acc_desc.key_words == 2
+        && distinct.group_words == 1
+        && distinct.argument_words == 1;
+    distinct.tags == 1 && (plain_identity || nullable_identity) && compatible_riders
+}
+
 /// Safe-Rust view of the dense round-1 area inside `slices.dense`.
 pub(crate) struct DenseAreaMeta {
     pub(crate) lo: i64,
@@ -108,20 +131,7 @@ impl DenseAreaMeta {
         // accumulators use observed-only initialization.
         dense[..idx_words].fill(0);
 
-        let compatible_riders = pair_desc
-            .slots
-            .iter()
-            .take(pair_desc.riding_slots())
-            .all(|s| s.kind.is_dense_rider_compatible());
-        let plain_identity =
-            distinct.flags_word.is_none() && pair_desc.key_words == 2 && acc_desc.key_words == 1;
-        let nullable_identity = distinct.flags_word == Some(2)
-            && pair_desc.key_words == 3
-            && acc_desc.key_words == 2
-            && distinct.group_words == 1
-            && distinct.argument_words == 1;
-        let identity_eligible =
-            distinct.tags == 1 && (plain_identity || nullable_identity) && compatible_riders;
+        let identity_eligible = is_dense_identity_eligible(pair_desc, acc_desc, distinct);
 
         dense[DENSE_W_SHAPE] = pack_u32(
             u32::try_from(dp.rider_entries).unwrap_or(0),

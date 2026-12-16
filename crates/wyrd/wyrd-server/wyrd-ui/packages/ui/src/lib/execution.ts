@@ -246,7 +246,8 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
     defined.then(async (definition) => {
       if (state.result && type !== 'step' && !input.invocations && definition.state === 'populated') return undefined;
       const read = await one({ op: 'verification.list_invocations', execution_id: id, limit: EXECUTION_PAGE, ...(input.invocations ? { cursor: input.invocations } : {}) });
-      return absent(read) ? undefined : part<CardTypes.InvocationPage>(read);
+      // An attempted read of a direct run's progress is empty, never unread, so no view offers to read it again.
+      return absent(read) ? ({ state: 'empty', reason: 'This execution ran directly and records no invocation progress.' } as const) : part<CardTypes.InvocationPage>(read);
     }),
     type === 'outputs' || type === 'step'
       ? one({ op: 'verification.list_publications', execution_id: id, limit: EXECUTION_PAGE, ...(input.publications ? { cursor: input.publications } : {}) }).then(

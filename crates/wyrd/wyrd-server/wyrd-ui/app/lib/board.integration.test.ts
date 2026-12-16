@@ -1533,11 +1533,21 @@ test('board support streams once and preserves facet errors', async () => {
     // At Verify's defaults the document costs the list, Status, Verdict and the two charts: five analytical reads.
     expect(queriesSince(mark).sort()).toEqual(five);
 
-    // In the browser the streamed support is the board's first answer: hydration reads it again nowhere.
+    // In the browser the streamed support is the board's first answer: the page hydrates while the charts are still
+    // held upstream, and neither hydration nor their late arrival reads support again.
+    await board.idle();
+    const held = [proxy.gate(s4Chart), proxy.gate(s4Chart)];
     mark = proxy.seen.length;
     requests.length = 0;
-    await open(board, at);
+    await page.goto(`${fixture.origin}${at}`, { waitUntil: 'commit' });
+    await Promise.all(held.map((each) => each.arrived));
+    await page.waitForFunction(() => '__reactRouterDataRouter' in globalThis);
+    await eventually(() => page.locator('main').innerText()).toContain('alpha-prompt');
+    expect(await page.locator('main').innerText()).toContain('Reading timelines…');
+    expect(requests.filter((path) => path.includes('/verify/support'))).toEqual([]);
+    proxy.releaseAll();
     await eventually(() => page.locator('main').innerText()).toContain('70 in range');
+    await board.idle();
     expect(requests.filter((path) => path.includes('/verify/support'))).toEqual([]);
     expect(queriesSince(mark).sort()).toEqual(five);
     // Paging the same population reads the list alone.
@@ -1616,8 +1626,24 @@ const s5Instant = (value: unknown) => {
   return Number.isNaN(at) ? String(value) : String(at);
 };
 
-/** The Verify list's shown executions as comparable instants, in order. */
-const s5Shown = async (page: Page) => (await executionTimes(page)).map(s5Instant);
+/**
+ * The Verify list's shown executions by ID, in order: the route's rows, which
+ * the table shows by recorded time alone. While the table shows other times
+ * than the route read, the answer names that, so `eventually` waits for both.
+ */
+const s5Shown = async (page: Page) => {
+  const read = await page.evaluate(() => {
+    type Rows = { columns: { name: string }[]; rows: unknown[][] };
+    const router = (globalThis as unknown as { __reactRouterDataRouter?: { state: { loaderData: Record<string, { list?: { result: { state: string; data?: { rows: Rows } } } }> } } }).__reactRouterDataRouter;
+    const result = router?.state.loaderData['routes/tenant-verify']?.list?.result;
+    if (result?.state !== 'populated' || !result.data) return [];
+    const { columns, rows } = result.data.rows;
+    const [id, at] = ['execution_id', 'recorded_at'].map((name) => columns.findIndex((column) => column.name === name));
+    return rows.map((row) => [String(row[id]), String(row[at])]);
+  });
+  const shown = (await executionTimes(page)).map(s5Instant);
+  return JSON.stringify(read.map(([, at]) => s5Instant(at))) === JSON.stringify(shown) ? read.map(([id]) => id) : [`the table shows ${shown.length} rows the route did not read`];
+};
 
 /** The two chart headlines of the Verify timelines: each chart's total executions. */
 const s5Headlines = (page: Page) => page.getByRole('region', { name: 'Timelines' }).locator('span[class*="text-[15px]"]').allInnerTexts();
@@ -1649,8 +1675,8 @@ test('verify searches all panels and restores applied SQL', async () => {
     expect(verifiers).toHaveLength(1);
     expect(new Set(seeded.map((row) => String(row.execution_id))).size).toBe(70);
     const known = String(seeded[0].execution_id);
-    // Recorded instants, as the list shows them to the millisecond: executions seeded in one burst may share one.
-    const expected = seeded.filter((row) => row.execution_id !== known).map((row) => s5Instant(row.recorded_at));
+    // Executions seeded in one burst may share a recorded instant, so each is compared by its ID.
+    const expected = seeded.filter((row) => row.execution_id !== known).map((row) => String(row.execution_id));
     expect(expected).toHaveLength(69);
 
     // The exact Verifier facet and the expression together: 69 rows, 50 then 19, and every panel counts the same 69.
@@ -1723,10 +1749,10 @@ test('verify searches all panels and restores applied SQL', async () => {
     );
     const pending = members.find((row) => row.head_sha === fixture.pullHeads[1]);
     expect(pending, JSON.stringify(members)).toBeTruthy();
-    const ofVerifier = members.filter((row) => row.verifier_card_uid === pending!.verifier_card_uid).map((row) => s5Instant(row.recorded_at));
+    const ofVerifier = members.filter((row) => row.verifier_card_uid === pending!.verifier_card_uid).map((row) => String(row.execution_id));
     await open(board, verify(B, `?${facet(String(pending!.verifier_card_uid))}${window}`));
     await where.fill('verdict IS NULL');
-    await step(board, apply, () => eventually(() => s5Shown(page)).toContain(s5Instant(pending!.recorded_at)));
+    await step(board, apply, () => eventually(() => s5Shown(page)).toContain(String(pending!.execution_id)));
     // The cancelled first generation may match too; nothing outside that Verifier's members does.
     for (const shown of await s5Shown(page)) expect(ofVerifier).toContain(shown);
   } finally {
@@ -1760,17 +1786,16 @@ async function s5ScopedViewer() {
     expect(prompts).toHaveLength(3);
     expect(all.filter((row) => row.subject_kind === 'Repository')).toHaveLength(2);
     await open(board, at);
-    await eventually(() => s5Shown(page).then(sorted)).toEqual(sorted(all.map((row) => s5Instant(row.recorded_at))));
+    await eventually(() => s5Shown(page).then(sorted)).toEqual(sorted(all.map((row) => String(row.execution_id))));
     await eventually(() => s5Headlines(page)).toEqual(['5', '5']);
     expect(await facetCounts(page)).toEqual(expect.arrayContaining(['beta-prompt 3', 'policy 2']));
 
-    // A full-reader support read is held across the identity change.
-    const support = await holding(board, /\/verify\/support\?/);
+    // A full reader's support read has been answered upstream, and that answer is held across the identity change.
+    const late = proxy.gate((entry) => entry.path.startsWith('/v1/query') && kind(entry) === 'facet:service_name');
     const more = new URL(`${fixture.origin}${at}`);
     more.searchParams.set('facets', 'verifier_card_uid,subject_name,service_name');
     await route(page, more.pathname + more.search);
-    await eventually(() => support.held.length).toBe(1);
-    await support.stop();
+    expect((await late.arrived).status).toBe(200);
 
     // The viewer, by a fresh password sign-in in the same tab.
     await s5SignIn(page, B, username, at);
@@ -1779,7 +1804,7 @@ async function s5ScopedViewer() {
     // Before counting anything the page shows, the viewer's own direct query sees the three Prompt executions only.
     const visible = await s5Rows(context, B, 'SELECT execution_id, recorded_at, subject_kind FROM bifrost.verification.execution_inputs WHERE subject_kind IN ($1, $2)', ['Prompt', 'Repository']);
     expect(sorted(visible.map((row) => String(row.execution_id))), 'the scoped viewer query differs: identify the fixture or server boundary').toEqual(sorted(prompts.map((row) => String(row.execution_id))));
-    const own = sorted(prompts.map((row) => s5Instant(row.recorded_at)));
+    const own = sorted(prompts.map((row) => String(row.execution_id)));
 
     // Entry: exactly those rows, and support counting only them.
     const viewerSees = async () => {
@@ -1793,7 +1818,7 @@ async function s5ScopedViewer() {
     await viewerSees();
 
     // The full reader's late answer never becomes the viewer's.
-    await support.release(0);
+    late.release();
     await board.idle();
     await viewerSees();
 
@@ -2414,6 +2439,15 @@ test('explorers preserve table controls and executed queries', async () => {
     const sorted = await step(board, () => main.getByRole('columnheader', { name: /^Time/ }).getByRole('button').click(), () => eventually(shown).toEqual([...bodies].reverse()));
     expect(param('sort')).toBe('time_unix_nano:asc');
     expect(sorted.upstream).toEqual(['list']);
+
+    // A refused list read shows the server's refusal in place of the rows, never the last page; the next read shows them again.
+    const refusal = proxy.gate((entry) => entry.path.startsWith('/v1/query') && kind(entry) === 'list' && (entry.sql ?? '').includes('bifrost.logs.records'), S8_REFUSED);
+    refusal.release();
+    await step(board, () => page.reload({ waitUntil: 'load' }), () => eventually(() => main.innerText()).toContain('the board proxy refused this read'));
+    expect((await refusal.arrived).status).toBe(403);
+    expect(await shown()).toEqual([]);
+    await step(board, () => page.reload({ waitUntil: 'load' }), () => eventually(shown).toEqual([...bodies].reverse()));
+    expect(param('sort')).toBe('time_unix_nano:asc');
 
     // Group by Severity, then ungroup: the same rows, under two group headings and then none.
     const groupBy = main.getByLabel('Group by');

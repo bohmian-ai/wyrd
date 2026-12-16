@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * The tenant rail: Experiments opens the Cards inventory filtered to the
+ * The tenant rail and Registry destinations: Experiments opens the Cards inventory filtered to the
  * Experiment kind and is the current destination there and on an
  * Experiment's detail page, while every other Cards page stays Cards.
  */
@@ -50,16 +50,16 @@ async function rail(path: string) {
   await act(async () => {
     for (let i = 0; i < 5; i += 1) await Promise.resolve();
   });
-  const nav = container.querySelector('nav[aria-label="Destinations"]')!;
-  const current = [...nav.querySelectorAll('a[aria-current="page"]')].map((link) => link.textContent);
-  const experiments = nav.querySelector<HTMLAnchorElement>('a[title="Experiments"]')!;
-  return { current, experiments: experiments.getAttribute('href') };
+  const texts = (nav: Element | null) => [...(nav?.querySelectorAll('a[aria-current="page"]') ?? [])].map((link) => link.textContent);
+  const destinations = container.querySelector('nav[aria-label$=" destinations"]');
+  const experiments = container.querySelector<HTMLAnchorElement>('nav[aria-label="Registry destinations"] a[href*="kind=Experiment"]');
+  return { product: texts(container.querySelector('nav[aria-label="Products"]')), current: texts(destinations), experiments: experiments?.getAttribute('href') };
 }
 
 test('Experiments links to the Experiment-filtered inventory and is current only on Experiment pages', async () => {
-  expect(await rail('/t/acme/cards?kind=Experiment')).toEqual({ current: ['Experiments'], experiments: '/t/acme/cards?kind=Experiment' });
+  expect(await rail('/t/acme/cards?kind=Experiment')).toEqual({ product: ['Registry'], current: ['Experiments'], experiments: '/t/acme/cards?kind=Experiment' });
   expect((await rail('/t/acme/cards/detail?kind=Experiment&name=churn&version=1&tab=runs')).current).toEqual(['Experiments']);
   expect((await rail('/t/acme/cards')).current).toEqual(['Cards']);
   expect((await rail('/t/acme/cards/detail?kind=Model&name=churn-model&version=1')).current).toEqual(['Cards']);
-  expect((await rail('/t/acme/verify')).current).toEqual(['Verify']);
+  expect(await rail('/t/acme/verify')).toEqual({ product: ['Verify'], current: ['Executions'], experiments: undefined });
 });

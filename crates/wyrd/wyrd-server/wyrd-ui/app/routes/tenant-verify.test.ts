@@ -42,3 +42,24 @@ test.each(MALFORMED)('support refuses where=%s as a field error and reads nothin
   expect(((await response.json()) as { detail: string }).detail).toContain('input.where');
   expect(reads).toBe(0);
 });
+
+const HALF = [
+  ['from=2026-12-16T08:00:00.000Z', 'input.to'],
+  ['to=2026-12-16T09:00:00.000Z', 'input.from'],
+] as const;
+
+test.each(HALF)('both Verify entries refuse the half range %s before any read', async (bound, field) => {
+  const page = await board.loader({ params: { tenantKey: 'dev' }, request: new Request(`http://ui.test/t/dev/verify?${bound}`, { headers: { Accept: 'text/html' } }), context: {} } as never);
+  expect(page.problem?.detail).toContain(field);
+  expect(page.list).toBeUndefined();
+  expect(page.support).toBeUndefined();
+  const response = (await support.loader({ params: { tenantKey: 'dev' }, request: new Request(`http://ui.test/t/dev/verify/support?${bound}`), context: {} } as never)) as Response;
+  expect(response.status).toBe(400);
+  expect(((await response.json()) as { detail: string }).detail).toContain(field);
+  expect(reads).toBe(0);
+});
+
+test.each(HALF)('other signals keep their default window for the half range %s', async (bound) => {
+  const { readState } = await import('$lib/observe-host');
+  expect(readState(new URLSearchParams(`signal=logs&${bound}`))).toMatchObject({ last: '1h', from: undefined, to: undefined });
+});

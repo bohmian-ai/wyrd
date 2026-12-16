@@ -31,9 +31,10 @@ const queries = (sent: readonly WireRequest[]) => sent.filter((each): each is Ex
  * relation, before any GROUP BY, ORDER BY or LIMIT, with both literals bound
  * in order and never written into the SQL.
  */
-function expectCondition(plan: { sql: string; params: readonly QueryParam[] }) {
-  const first = plan.params.indexOf('pending') + 1;
-  expect(plan.params[first]).toBe("O'Brien%");
+function expectCondition(plan: { sql: string; params?: readonly QueryParam[] }) {
+  const params = plan.params ?? [];
+  const first = params.indexOf('pending') + 1;
+  expect(params[first]).toBe("O'Brien%");
   const condition = `((status = $${first} OR verdict IS NULL) AND subject_name LIKE $${first + 1})`;
   const outerWhere = plan.sql.split(') AS executions WHERE ').at(-1)!;
   const beforeGrouping = outerWhere.split(/ GROUP BY | ORDER BY | LIMIT /)[0];

@@ -332,6 +332,11 @@ export function VerificationExecution({ executionId, base, result, selection, de
   const wanted = selection.tab ?? (selection.node === 'outputs' ? 'artifacts' : selection.node?.includes(':') ? 'pipeline' : reported ? 'review' : 'pipeline');
   const tab = tabs.some((each) => each.id === wanted) ? wanted : 'pipeline';
 
+  /**
+   * Open the report on `finding`. The link names the report itself, so a reload reads it again whether or not
+   * the execution reviewed a pull request.
+   */
+  const toReview = (finding?: string) => onselect({ tab: 'review', node: 'report', finding });
   /** Show `next` in this tab, keeping the open finding, so a step opened from a finding can return to it. */
   const select = (next: ExecutionSelection) => onselect({ tab, finding: selection.finding, ...next });
 
@@ -558,7 +563,7 @@ export function VerificationExecution({ executionId, base, result, selection, de
                 {fact('Tool calls', record.tool_calls?.length ? String(record.tool_calls.length) : undefined)}
               </dl>
               {record.output !== undefined ? (
-                <PayloadView value={record.output} onreview={reported ? () => onselect({ tab: 'review', finding: selection.finding }) : undefined} />
+                <PayloadView value={record.output} onreview={reported ? () => toReview(selection.finding) : undefined} />
               ) : (
                 <p className="hint">The completed record contains no captured step output.</p>
               )}
@@ -617,7 +622,7 @@ export function VerificationExecution({ executionId, base, result, selection, de
                   <>
                     {upstream?.output !== undefined ? (
                       <Disclosure summary={`Output of ${name} · ${sizeOf(upstream.output)}`}>
-                        <PayloadView value={upstream.output} onreview={reported ? () => onselect({ tab: 'review', finding: selection.finding }) : undefined} />
+                        <PayloadView value={upstream.output} onreview={reported ? () => toReview(selection.finding) : undefined} />
                       </Disclosure>
                     ) : (
                       <p className="hint">{completed ? 'No output of this step is captured.' : 'Its output is recorded when the execution completes.'}</p>
@@ -675,6 +680,8 @@ export function VerificationExecution({ executionId, base, result, selection, de
               </div>
             ) : !data.invocations ? (
               readStep
+            ) : data.invocations.state === 'empty' ? (
+              <p className="hint">{data.invocations.reason}</p>
             ) : (
               data.invocations.state === 'populated' && <p className="hint">{final ? 'No invocation of this step was recorded.' : 'No invocation of this step is recorded yet.'}</p>
             )}
@@ -731,7 +738,7 @@ export function VerificationExecution({ executionId, base, result, selection, de
               const scope = [each.step ? `step ${each.step}` : '', each.item_index == null ? '' : `item ${each.item_index}`, each.iteration_index == null ? '' : `iteration ${each.iteration_index}`].filter(Boolean).join(' · ');
               return (
                 <div key={index} className="judgment" data-outcome={each.outcome}>
-                  <VerdictView judgment={each} check={check} onreview={reported ? () => onselect({ tab: 'review', finding: selection.finding }) : undefined} findings={isReviewReport(report) ? report.findings.length : undefined} />
+                  <VerdictView judgment={each} check={check} onreview={reported ? () => toReview(selection.finding) : undefined} findings={isReviewReport(report) ? report.findings.length : undefined} />
                   {scope && (
                     <p className="hint">
                       Judged on {scope}.{' '}
@@ -1058,8 +1065,8 @@ export function VerificationExecution({ executionId, base, result, selection, de
           }
           actions={actions}
           onaction={onaction}
-          onfinding={(finding) => onselect({ tab: 'review', finding })}
-          onstep={(step) => onselect({ tab: 'pipeline', node: `step:${step}`, finding: selection.finding })}
+          onfinding={toReview}
+          onstep={(step) => onselect({ tab: 'pipeline', node: `step:${step}`, finding: selection.finding, details: true })}
         />
       )}
 
@@ -1067,7 +1074,7 @@ export function VerificationExecution({ executionId, base, result, selection, de
         <>
           {selection.finding && reported && (
             <p className="hint">
-              <button type="button" className="open" onClick={() => onselect({ tab: 'review', finding: selection.finding })}>
+              <button type="button" className="open" onClick={() => toReview(selection.finding)}>
                 ← Back to finding {selection.finding}
               </button>
             </p>
@@ -1085,7 +1092,7 @@ export function VerificationExecution({ executionId, base, result, selection, de
                   graph={graph}
                   states={states}
                   selected={node}
-                  onSelect={(key) => key && select({ node: key })}
+                  onSelect={(key) => select({ node: key || 'none' })}
                   tools={
                     <button type="button" className="tool" aria-pressed={!expanded} title="Toggle stacked full-width or side-by-side layout" onClick={() => setExpanded(!expanded)}>
                       {expanded ? 'Side-by-side' : 'Stack'}
@@ -1224,7 +1231,7 @@ export function VerificationExecution({ executionId, base, result, selection, de
                       </button>
                     </div>
                     <Disclosure summary="Value">
-                      <PayloadView value={step.output} onreview={reported ? () => onselect({ tab: 'review', finding: selection.finding }) : undefined} />
+                      <PayloadView value={step.output} onreview={reported ? () => toReview(selection.finding) : undefined} />
                     </Disclosure>
                   </div>
                 ))

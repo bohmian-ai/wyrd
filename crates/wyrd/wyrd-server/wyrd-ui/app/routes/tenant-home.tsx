@@ -203,6 +203,8 @@ const Refused = ({ problem }: { problem: ShownProblem }) => (
 /** A loaded section that was refused or failed: its own problem, never an empty answer. */
 const Unloaded = ({ read }: { read: Extract<Loaded<unknown>, { problem: unknown }> }) => <Refused problem={read.problem as ShownProblem} />;
 const Lost = ({ what }: { what: string }) => <Said>{what} could not be read.</Said>;
+/** A summary whose read did not answer: a refusal (`denied`) says so, and anything else is a failure, so neither reads as the other. */
+const unread = (what: string, state?: string) => (state === 'denied' ? `No access to ${what}` : `${what[0].toUpperCase()}${what.slice(1)} could not be read`);
 
 export default function TenantHome() {
   const data = useLoaderData<typeof loader>();
@@ -239,10 +241,10 @@ export default function TenantHome() {
         <div>
           <h1 className="m-0 text-[24px] font-semibold tracking-[-0.02em] text-[var(--text)]">
             <Suspense fallback={<>Reading failed verifications…</>}>
-              <Await resolve={data.failures} errorElement={<>Failed verifications are unavailable</>}>
+              <Await resolve={data.failures} errorElement={<>{unread('failed verifications')}</>}>
                 {(failures) => {
                   const result = failures.table.result;
-                  if (result.state === 'denied' || result.state === 'error' || result.state === 'loading') return <>Failed verifications are unavailable</>;
+                  if (result.state === 'denied' || result.state === 'error' || result.state === 'loading') return <>{unread('failed verifications', result.state)}</>;
                   const shown = result.state === 'populated' ? Math.min(result.data.rows.rows.length, HOME_FAILURES) : 0;
                   // A full sample is the newest failures, not their total, and says so.
                   return shown > 0 ? (
@@ -259,9 +261,9 @@ export default function TenantHome() {
           </h1>
           <p className="mt-1 m-0 text-[13.5px] text-[var(--muted)]">
             <Suspense fallback={<>Reading Services…</>}>
-              <Await resolve={data.services} errorElement={<>Services unavailable</>}>
+              <Await resolve={data.services} errorElement={<>{unread('Services')}</>}>
                 {({ summary }) => {
-                  if (summary.state !== 'populated' && summary.state !== 'empty') return <>Services unavailable</>;
+                  if (summary.state !== 'populated' && summary.state !== 'empty') return <>{unread('Services', summary.state)}</>;
                   const erroring = summary.data.filter((s) => s.errors > 0).length;
                   return (
                     <>
@@ -275,8 +277,8 @@ export default function TenantHome() {
             </Suspense>
             {' · '}
             <Suspense fallback={<>Reading Cards…</>}>
-              <Await resolve={data.inventory} errorElement={<>Cards unavailable</>}>
-                {(inventory) => (inventory.state === 'populated' ? <>{inventory.data.counts.reduce((sum, each) => sum + each.count, 0)} registered cards</> : <>Cards unavailable</>)}
+              <Await resolve={data.inventory} errorElement={<>{unread('Cards')}</>}>
+                {(inventory) => (inventory.state === 'populated' ? <>{inventory.data.counts.reduce((sum, each) => sum + each.count, 0)} registered cards</> : <>{unread('Cards', inventory.state)}</>)}
               </Await>
             </Suspense>
           </p>

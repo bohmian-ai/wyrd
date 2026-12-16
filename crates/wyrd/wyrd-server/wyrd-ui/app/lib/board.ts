@@ -234,6 +234,9 @@ export function useLiveHold<T>(latest: T, { live, scope, opened, keys }: { live:
   if (opened !== wasOpened) {
     setWasOpened(opened);
     if (opened) setKept(scope);
+  } else if (kept !== undefined && kept !== scope) {
+    // Leaving the opened record's scope ends its hold, so a return there shows its rows at once.
+    setKept(undefined);
   }
   const reasons = reading.scope === scope ? reading : IDLE;
   if (reading.scope !== scope) setReading({ ...IDLE, scope });

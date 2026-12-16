@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 /**
  * The Verify board in a memory router: Apply always restarts the list and
- * clears the last refusal, a facet toggle edits only `facets` and rereads no
- * list, and a refused URL renders its malformed filters.
+ * clears the last refusal, Back restores the entry's applied SQL while Live
+ * keeps an edit, a facet toggle edits only `facets` and rereads no list, and
+ * a refused URL renders its malformed filters.
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -100,6 +101,30 @@ test('applying the SQL already applied clears the last refusal and returns to th
   expect(container.querySelector('#verify-where-error')).toBeNull();
   expect(new URLSearchParams(router.state.location.search).get('where_sql')).toBe("verdict = 'failed'");
   expect(router.state.location.search).not.toContain('after=');
+});
+
+test("Back restores the entry's applied SQL over an invalid draft, and a Live refresh keeps the draft", async () => {
+  const sql = "verdict = 'failed'";
+  const { container, router } = await render(`/t/a/verify?where_sql=${encodeURIComponent(sql)}`);
+  const input = () => container.querySelector<HTMLInputElement>('#verify-where')!;
+  // Another page of the same applied SQL, then an invalid draft refused there.
+  await act(async () => router.navigate(`/t/a/verify?where_sql=${encodeURIComponent(sql)}&last=1h`));
+  await settle();
+  await typeWhere(container, 'verdict =');
+  await act(async () => button(container, 'Apply').click());
+  expect(container.querySelector('#verify-where-error')).not.toBeNull();
+
+  // A Live refresh replaces the entry in place: the reader's draft and its refusal stay.
+  await act(async () => router.navigate(`/t/a/verify?where_sql=${encodeURIComponent(sql)}&last=1h&at=2026-12-16T09%3A00%3A00.000Z`, { replace: true }));
+  await settle();
+  expect(input().value).toBe('verdict =');
+  expect(container.querySelector('#verify-where-error')).not.toBeNull();
+
+  await act(async () => router.navigate(-1));
+  await settle();
+  expect(router.state.location.search).toBe(`?where_sql=${encodeURIComponent(sql)}`);
+  expect(input().value).toBe(sql);
+  expect(container.querySelector('#verify-where-error')).toBeNull();
 });
 
 test('opening and closing a facet edits only `facets`, keeping the list params in place, and rereads no list', async () => {

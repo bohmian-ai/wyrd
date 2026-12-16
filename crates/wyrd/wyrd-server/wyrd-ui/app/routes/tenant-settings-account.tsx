@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Form, Link, Navigate, redirect, useActionData, useFetcher, useLoaderData, useLocation, useNavigation, type ActionFunctionArgs, type LoaderFunctionArgs } from 'react-router';
+import { Form, Link, Navigate, redirect, useActionData, useFetcher, useLoaderData, useLocation, useNavigation, useRevalidator, type ActionFunctionArgs, type LoaderFunctionArgs } from 'react-router';
 import { isHttpError } from '$lib/server/http';
 import type { CredentialList } from 'wyrd-ai';
 import { call, id, read, settle } from '$lib/server/admin';
@@ -33,14 +33,16 @@ const KEYS_ONLY = 'only';
  * The Recovery email section shows only when the server offers email
  * discovery, which needs a mail relay. `tenants` are the workspaces this
  * browser is signed in to. With `only=keys` it reads just the key page
- * `after` names, for the page's Older and Newest links, answering the tenant
- * and cursor it read so the page shows it only for that URL.
+ * `after` names, for the page's Older and Newest links, answering the tenant,
+ * principal and cursor it read so the page shows it only for that URL and
+ * that User.
  */
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const { session, url, jar } = await requireTenantSession(params.tenantKey ?? '', request);
   const tenant = { key: session.tenantKey, name: session.tenantName };
+  const principal = session.principalId;
   const after = url.searchParams.get('after');
-  if (url.searchParams.get(KEYS_ONLY) === 'keys') return { page: { tenant: tenant.key, after, keys: await settle(read<CredentialList>(session, keysPath(session, after))) } };
+  if (url.searchParams.get(KEYS_ONLY) === 'keys') return { page: { tenant: tenant.key, principal, after, keys: await settle(read<CredentialList>(session, keysPath(session, after))) } };
   const tenants = browserSessions.metadata(session, url, jar.cookies).then(
     (metadata) => metadata.tenants,
     () => [tenant],
@@ -52,10 +54,10 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
       read<CredentialList>(session, keysPath(session, after)),
       browserSessions.methods(session.tenantKey, url),
     ]);
-    return { tenant, after, tenants: await tenants, profile, keys, recovery: methods.email_discovery, problem: null };
+    return { tenant, principal, after, tenants: await tenants, profile, keys, recovery: methods.email_discovery, problem: null };
   } catch (cause) {
     if (!isHttpError(cause)) throw cause;
-    return { tenant, after, tenants: await tenants, profile: null, keys: null, recovery: false, problem: safeProblem(cause) as ShownProblem };
+    return { tenant, principal, after, tenants: await tenants, profile: null, keys: null, recovery: false, problem: safeProblem(cause) as ShownProblem };
   }
 }
 
@@ -126,7 +128,8 @@ export default function TenantSettingsAccount() {
     query.delete(KEYS_ONLY);
     return <Navigate replace to={`${pathname}${query.size ? `?${query}` : ''}`} />;
   }
-  return <Account data={loaded} />;
+  // Another User's account starts fresh: no key page, issued key or dismissal of the previous User carries over.
+  return <Account key={`${loaded.tenant.key}/${loaded.principal}`} data={loaded} />;
 }
 
 /** The whole account page, from the route's own load. */
@@ -137,14 +140,20 @@ function Account({ data }: { data: Exclude<ReturnType<typeof useLoaderData<typeo
   const after = new URLSearchParams(search).get('after');
   // A submission from this page drops any key page read beside it, before the page reads its own again.
   const submitting = navigation.state === 'submitting' && new URL(navigation.formAction ?? pathname, 'http://page').pathname === pathname;
-  const pager = useFetcher<typeof loader>(submitting ? undefined : { key: `account-keys:${data.tenant.key}` });
+  const pager = useFetcher<typeof loader>(submitting ? undefined : { key: `account-keys:${data.tenant.key}:${data.principal}` });
+  const revalidator = useRevalidator();
   /** Whether the page's own read is of the URL's key page; otherwise the keys-only read supplies it. */
   const own = data.after === after;
   useEffect(() => {
     if (!own && data.profile) void pager.load(`${pathname}?${new URLSearchParams({ [KEYS_ONLY]: 'keys', ...(after ? { after } : {}) })}`);
   }, [own, after, data.tenant.key]);
   const answered = pager.data && 'page' in pager.data ? pager.data.page : undefined;
-  const page = answered?.tenant === data.tenant.key && answered.after === after ? answered : undefined;
+  const page = answered?.tenant === data.tenant.key && answered.principal === data.principal && answered.after === after ? answered : undefined;
+  /** The session now names another User or workspace (a sign-in in another tab): read the whole account again for it. */
+  const moved = !!answered && (answered.tenant !== data.tenant.key || answered.principal !== data.principal);
+  useEffect(() => {
+    if (moved && revalidator.state === 'idle') void revalidator.revalidate();
+  }, [moved]);
   const [dismissed, setDismissed] = useState<string>();
   const issued = form?.issued && form.issued.id !== dismissed ? form.issued : undefined;
   const { profile } = data;

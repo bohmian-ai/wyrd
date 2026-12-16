@@ -53,13 +53,14 @@ export function verifyInputs(state: ObserveState, facets: readonly string[] = VE
 }
 
 /**
- * The refusal of the URL's WHERE clauses and expression exactly as they
- * arrived, before any state or filter could trim or drop them, or `undefined`
- * when both parse. `where`, when present, must be a JSON array: state reading
- * drops anything else, which would silently widen the read to every
- * execution. Each Verify entry checks it before issuing any read.
+ * The refusal of the URL's WHERE clauses, expression and absolute range
+ * exactly as they arrived, before any state or filter could trim or drop
+ * them, or `undefined` when they parse. `where`, when present, must be a JSON
+ * array, and `from` and `to` come together: state reading drops anything
+ * else, which would silently widen the read to every execution or to the
+ * default window. Each Verify entry checks it before issuing any read.
  */
-export function verifyWhereProblem(search: URLSearchParams): Problem | undefined {
+export function verifySearchProblem(search: URLSearchParams): Problem | undefined {
   const where = search.get('where');
   if (where !== null) {
     let clauses: unknown;
@@ -70,6 +71,8 @@ export function verifyWhereProblem(search: URLSearchParams): Problem | undefined
     }
     if (!Array.isArray(clauses)) return inputProblem('Verify', { path: ['where'], message: 'must be a JSON array of filter clauses' });
   }
+  const [from, to] = [search.has('from'), search.has('to')];
+  if (from !== to) return inputProblem('Verify', { path: [from ? 'to' : 'from'], message: `is required with ${from ? 'from' : 'to'}: an absolute range names both bounds` });
   const message = executionWhereProblem(search.get('where_sql') ?? undefined);
   return message ? inputProblem('Verify', { path: ['where_sql'], message }) : undefined;
 }

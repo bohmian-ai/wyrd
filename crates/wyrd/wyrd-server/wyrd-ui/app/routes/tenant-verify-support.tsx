@@ -3,7 +3,7 @@ import { RangeSchema, inputProblem, resolveRange } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { untilDeparted, verifySupport } from '$lib/server/support';
 import { appliedRange, population, readState } from '$lib/observe-host';
-import { VERIFY_OPEN, verifyInputs, verifyRails, verifyWhereProblem } from '$lib/verify-host';
+import { VERIFY_OPEN, verifyInputs, verifyRails, verifySearchProblem } from '$lib/verify-host';
 import { refuse, requireApiSession } from '~/server/session';
 
 /**
@@ -13,12 +13,13 @@ import { refuse, requireApiSession } from '~/server/session';
  * Status and Verdict when absent; `charts=0` reads those facets alone, as
  * opening one does. Only the population's params are read, so list choices
  * never change the answer; the browser cancels the reads by abandoning the
- * request. A malformed range, WHERE expression or refused input reads nothing.
+ * request. A malformed or incomplete range, WHERE expression or refused input
+ * reads nothing.
  */
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const session = await requireApiSession(params.tenantKey, request);
   const search = new URL(request.url).searchParams;
-  const unparsed = verifyWhereProblem(search);
+  const unparsed = verifySearchProblem(search);
   if (unparsed) return refuse(unparsed);
   const state = population(readState(search));
   const applied = RangeSchema.safeParse(appliedRange(state));

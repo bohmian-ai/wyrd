@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 /**
  * Home in a memory router: a full sample of failures says it is a sample,
- * each grouped execution keeps its own link, and while a created dashboard
- * waits to be selected no chart form creates another.
+ * each grouped execution keeps its own link, each summary tells a refusal
+ * from a failure, and while a created dashboard waits to be selected no
+ * chart form creates another.
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -56,7 +57,10 @@ const failures = (count: number) => ({
   labels: { 'uid-1': 'quality' },
 });
 
-async function render(count: number) {
+/** The sections Home's loader streams; a test replaces one to refuse or fail it. */
+type Sections = { failures?: Promise<unknown>; services?: Promise<unknown>; inventory?: Promise<unknown> };
+
+async function render(count: number, sections: Sections = {}) {
   const router = createMemoryRouter(
     [
       {
@@ -71,6 +75,7 @@ async function render(count: number) {
           failures: Promise.resolve(failures(count)),
           services: Promise.resolve({ summary: { state: 'empty', data: [], query: { sql: '', params: [] } }, trends: null }),
           inventory: Promise.resolve({ state: 'populated', data: { counts: [], recent: [] } }),
+          ...sections,
         }),
         action: () => ({ problem: { code: 'WYRD_UI_502_UPSTREAM', title: 'Upstream unavailable', status: 502 }, unselected: 'dash-1' }),
       },
@@ -100,6 +105,25 @@ test('a full sample of failures is labelled as the latest, and each grouped exec
   document.body.innerHTML = '';
   const fewer = await render(2);
   expect(fewer.querySelector('h1')?.textContent).toBe('2 failed verifications in the last 6h');
+});
+
+const problem = (status: number) => ({ code: status === 403 ? 'WYRD_AUTH_403_FORBIDDEN' : 'WYRD_UI_502_UPSTREAM', title: 'refused', status });
+/** Every summary's read answered `state`, as a loaded section carries it. */
+const unread = (state: 'denied' | 'error', status: number): Sections => ({
+  failures: Promise.resolve({ table: { result: { state, problem: problem(status) } }, labels: {} }),
+  services: Promise.resolve({ summary: { state, problem: problem(status) }, trends: null }),
+  inventory: Promise.resolve({ state, problem: problem(status) }),
+});
+const summaries = (container: HTMLElement) => [container.querySelector('h1')?.textContent, container.querySelector('h1 + p')?.textContent];
+
+test('each Home summary tells a refusal from a failure', async () => {
+  expect(summaries(await render(0, unread('denied', 403)))).toEqual(['No access to failed verifications', 'No access to Services · No access to Cards']);
+  document.body.innerHTML = '';
+  expect(summaries(await render(0, unread('error', 502)))).toEqual(['Failed verifications could not be read', 'Services could not be read · Cards could not be read']);
+  document.body.innerHTML = '';
+  const lost = Promise.reject(new Error('disconnected'));
+  lost.catch(() => undefined);
+  expect(summaries(await render(0, { failures: lost, services: lost, inventory: lost }))).toEqual(['Failed verifications could not be read', 'Services could not be read · Cards could not be read']);
 });
 
 test('while a created dashboard waits to be selected, no chart form creates another', async () => {

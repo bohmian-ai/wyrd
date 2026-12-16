@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useLoaderData, useNavigate, useSearchParams } from 'react-router';
+import { Link, useLoaderData, useLocation, useNavigate, useNavigationType, useSearchParams } from 'react-router';
 import type { LoaderFunctionArgs } from 'react-router';
 import {
   NO_VERDICT,
@@ -21,7 +21,7 @@ import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { verifySupport, type VerifyCharts, type VerifyFacets } from '$lib/server/support';
 import { PRESETS, appliedRange, clauseLabel, moved, population, readState, stateRange, writeState, zoomed, type ObserveState } from '$lib/observe-host';
 import { pullHref } from '$lib/repositories-host';
-import { VERIFY_FACETS, VERIFY_GROUPS, VERIFY_OPEN, verifyInputs, verifyRails, verifyWhereProblem } from '$lib/verify-host';
+import { VERIFY_FACETS, VERIFY_GROUPS, VERIFY_OPEN, verifyInputs, verifyRails, verifySearchProblem } from '$lib/verify-host';
 import { boardRevalidation } from '~/lib/revalidate';
 import { failedRails, mergedRail, useBoard, useLiveHold, type Settled } from '~/lib/board';
 import { requireTenantSession } from '~/server/session';
@@ -78,7 +78,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const asked = readState(url.searchParams);
   const principal = session.principalId;
   const refused = (problem: Problem, range?: AbsoluteRange, state: ObserveState = asked) => ({ tenantKey, principal, state, range, problem, list: undefined, support: undefined });
-  const unparsed = verifyWhereProblem(url.searchParams);
+  const unparsed = verifySearchProblem(url.searchParams);
   if (unparsed) return refused(unparsed);
   const applied = RangeSchema.safeParse(appliedRange(asked));
   if (!applied.success) return refused(inputProblem('Verify', applied.error.issues[0]));
@@ -208,12 +208,15 @@ export default function TenantVerify() {
   });
 
   // The WHERE draft: applied on submit when it parses, else refused inline with the URL and last results kept.
+  // Back and Forward restore the entry's applied SQL, even when it equals the last one; Live's in-place refreshes keep the edit.
   const [draft, setDraft] = useState(current.where_sql);
   const [draftProblem, setDraftProblem] = useState<string>();
+  const { key: entry } = useLocation();
+  const restored = useNavigationType() === 'POP' ? entry : undefined;
   useEffect(() => {
     setDraft(current.where_sql);
     setDraftProblem(undefined);
-  }, [current.where_sql, data.tenantKey]);
+  }, [current.where_sql, data.tenantKey, restored]);
   const applyDraft = () => {
     const problem = executionWhereProblem(draft);
     if (problem) return setDraftProblem(problem);

@@ -270,6 +270,11 @@ test('a Live list holds its rows while read, counts distinct arrivals once, and 
   expect(shown()).toEqual({ shown: ['d', 'c', 'a'], holding: true, fresh: 1 });
   render(['x'], { scope: 'acme-errors' });
   expect(shown()).toEqual({ shown: ['x'], holding: false, fresh: 0 });
+  // Back in the first population, the ended hold stays ended: its fresh rows show at once.
+  render(['e', 'd', 'c']);
+  expect(shown()).toEqual({ shown: ['e', 'd', 'c'], holding: false, fresh: 0 });
+  render(['f', 'e', 'd']);
+  expect(shown()).toEqual({ shown: ['f', 'e', 'd'], holding: false, fresh: 0 });
   // Paused, nothing holds.
   render(['y'], { live: false, opened: true });
   expect(shown()).toMatchObject({ shown: ['y'], holding: false });

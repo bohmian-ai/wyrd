@@ -65,7 +65,7 @@ test('gateway paging and expiration changes keep the counts', () => {
 
 test('account key paging reads one key page alone', async () => {
   expect(await account.loader(args('/t/acme/settings/account?only=keys&after=cursor-50'))).toEqual({
-    page: { tenant: 'acme', after: 'cursor-50', keys: { credentials: [{ id: 'key-51' }], next_cursor: null } },
+    page: { tenant: 'acme', principal: 'user-1', after: 'cursor-50', keys: { credentials: [{ id: 'key-51' }], next_cursor: null } },
   });
   expect(reads).toEqual(['/principals/user-1/credentials?limit=50&cursor=cursor-50']);
   const cursor = (from: string, to: string, formMethod?: 'POST') =>

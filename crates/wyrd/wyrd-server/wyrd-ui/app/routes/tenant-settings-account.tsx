@@ -25,7 +25,8 @@ const MAX_DAYS = 365;
  * never taken from the page. No key secret is ever part of this page load.
  * The Recovery email section shows only when the server offers email
  * discovery, which needs a mail relay. `tenants` are the workspaces this
- * browser is signed in to.
+ * browser is signed in to. `viewer` names the principal, since paging keys
+ * holds the Settings layout's read.
  */
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const { session, url, jar } = await requireTenantSession(params.tenantKey ?? '', request);
@@ -42,10 +43,10 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
       read<CredentialList>(session, `/principals/${id(session.principalId)}/credentials?limit=50${after ? `&cursor=${id(after)}` : ''}`),
       browserSessions.methods(session.tenantKey, url),
     ]);
-    return { tenant, tenants: await tenants, profile, keys, recovery: methods.email_discovery, problem: null };
+    return { tenant, viewer: session.principalId, tenants: await tenants, profile, keys, recovery: methods.email_discovery, problem: null };
   } catch (cause) {
     if (!isHttpError(cause)) throw cause;
-    return { tenant, tenants: await tenants, profile: null, keys: null, recovery: false, problem: safeProblem(cause) as ShownProblem };
+    return { tenant, viewer: session.principalId, tenants: await tenants, profile: null, keys: null, recovery: false, problem: safeProblem(cause) as ShownProblem };
   }
 }
 

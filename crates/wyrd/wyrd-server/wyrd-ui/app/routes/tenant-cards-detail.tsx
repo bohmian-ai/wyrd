@@ -386,9 +386,9 @@ export default function TenantCardsDetail() {
   const going = useNavigation().location;
   const base = `/t/${encodeURIComponent(data.tenantKey)}`;
   const [actions, setActions] = useState<Record<string, ActionState>>({});
-  const expExecutor = useMemo(() => experimentExecutor(data.tenantKey), [data.tenantKey]);
-  /** The tenant shell, when this page renders inside it: it keeps the Run this page loaded in Recent. */
+  /** The tenant shell, when this page renders inside it: it keeps the Run this page loaded in Recent, under the viewer the workspace's reads answered as. */
   const shell = useOutletContext<ShellContext | undefined>();
+  const expExecutor = useMemo(() => experimentExecutor(data.tenantKey, shell?.viewerSeen), [data.tenantKey, shell]);
   const { cardRef, state, header } = data;
   const card = header?.result.state === 'populated' ? header.result.data.card : undefined;
   /** The exact Card shown, by the UID its records and executions carry. */

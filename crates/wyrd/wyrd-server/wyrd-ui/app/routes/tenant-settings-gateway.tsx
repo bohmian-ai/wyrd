@@ -103,7 +103,8 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const { session, url } = await requireTenantSession(params.tenantKey ?? '', request);
   const tab = tabOf(url.searchParams.get('tab'));
   const now = Date.now();
-  const shown = { tenant: { key: session.tenantKey, name: session.tenantName }, now };
+  // A tab change holds the Settings layout's read, so this names the principal it was read as.
+  const shown = { tenant: { key: session.tenantKey, name: session.tenantName }, viewer: session.principalId, now };
   const executor = () => nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body));
 
   if (tab === 'overview') {

@@ -8,7 +8,7 @@
  * opens its full URL with the Service and window it names.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useFetcher, useLoaderData, useNavigate, useSearchParams } from 'react-router';
+import { useFetcher, useLoaderData, useNavigate, useOutletContext, useRevalidator, useSearchParams } from 'react-router';
 import type { LoaderFunctionArgs } from 'react-router';
 import { RangeSchema, cellText, inputProblem, loadPanel, spanTree, type LoadContext, type Problem, type RecordDetailProps, type TraceWaterfallProps } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
@@ -18,7 +18,7 @@ import { requireTenantSession } from '~/server/session';
 import { boardRevalidation } from '~/lib/revalidate';
 import { writeDetail } from '$lib/cards-host';
 import { LiveTraceWaterfall, type ThreadLinks } from '~/components/TraceWaterfall';
-import { OWN_FRAME, ShellFrame } from '~/components/Shell';
+import { OWN_FRAME, ShellFrame, type ShellContext } from '~/components/Shell';
 import type { loader as spanLoader } from './tenant-observe-span';
 
 /** This page supplies its own breadcrumb and status line. */
@@ -62,6 +62,7 @@ export default function TenantObserveTrace() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const spanFetcher = useFetcher<typeof spanLoader>();
+  const shell = useOutletContext<ShellContext | undefined>();
   const base = `/t/${encodeURIComponent(data.tenantKey)}`;
 
   /** The Observe list this trace was opened from: its own search, without the span. */
@@ -71,7 +72,29 @@ export default function TenantObserveTrace() {
   const state = closed(readState(searchParams));
   const observe = (next: ObserveState) => navigate(`${base}/observe?${writeState(moved(state, next))}`);
 
-  const waterfall = data.waterfall && !('code' in data.waterfall) ? data.waterfall : undefined;
+  /**
+   * The viewer the newest answer, the trace's or a span's, was read as. After
+   * another tab signs in as someone else, a span read names the new viewer
+   * before this page's trace is read again; every record read as anyone else
+   * is then dropped, so a refusal is never undone by a previous viewer's
+   * record on reselection. The trace read as the previous viewer is hidden
+   * and read again as the new one, and the shell is told, so its Recent
+   * follows the new viewer.
+   */
+  const [latest, setLatest] = useState({ loaded: data, fetched: spanFetcher.data, viewer: data.viewer });
+  const answered = latest.loaded !== data || latest.fetched !== spanFetcher.data;
+  const viewer = answered ? (latest.fetched !== spanFetcher.data && spanFetcher.data ? spanFetcher.data.viewer : data.viewer) : latest.viewer;
+  if (answered) setLatest({ loaded: data, fetched: spanFetcher.data, viewer });
+  useEffect(() => {
+    if (spanFetcher.data) shell?.viewerSeen(spanFetcher.data.viewer);
+  }, [shell, spanFetcher.data]);
+  const stale = data.viewer !== viewer;
+  const revalidator = useRevalidator();
+  useEffect(() => {
+    if (stale) void revalidator.revalidate();
+  }, [stale]);
+
+  const waterfall = !stale && data.waterfall && !('code' in data.waterfall) ? data.waterfall : undefined;
   const spans = useMemo(() => (waterfall?.result.state === 'populated' ? spanTree(waterfall.result.data) : []), [waterfall]);
   const summary = useMemo(() => {
     if (waterfall?.result.state !== 'populated') return undefined;
@@ -96,17 +119,6 @@ export default function TenantObserveTrace() {
     next.set('span', spanId);
     setSearchParams(next, { replace: true, preventScrollReset: true });
   };
-  /**
-   * The viewer the newest answer, the trace's or a span's, was read as. After
-   * another tab signs in as someone else, a span read names the new viewer
-   * before this page's trace is read again; every record read as anyone else
-   * is then dropped, so a refusal is never undone by a previous viewer's
-   * record on reselection.
-   */
-  const [latest, setLatest] = useState({ loaded: data, fetched: spanFetcher.data, viewer: data.viewer });
-  const answered = latest.loaded !== data || latest.fetched !== spanFetcher.data;
-  const viewer = answered ? (latest.fetched !== spanFetcher.data && spanFetcher.data ? spanFetcher.data.viewer : data.viewer) : latest.viewer;
-  if (answered) setLatest({ loaded: data, fetched: spanFetcher.data, viewer });
   /** A record answered for this trace as this viewer, so one read for another trace or viewer never shows here. */
   const fetched = spanFetcher.data?.traceId === data.traceId && spanFetcher.data.viewer === viewer ? spanFetcher.data : undefined;
   const loaded = data.viewer === viewer ? data.record : undefined;
@@ -202,7 +214,7 @@ export default function TenantObserveTrace() {
         </span>
       </div>
       <div className="flex min-h-0 flex-1 flex-col border-t border-[var(--border-soft)]">
-        {data.problem ? (
+        {stale ? null : data.problem ? (
           <p className="m-0 px-4 py-6 font-mono text-[12px] text-[var(--danger-text)]">{data.problem.title}</p>
         ) : waterfall ? (
           <LiveTraceWaterfall

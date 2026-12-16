@@ -4,20 +4,33 @@
  * mark the page's product and destination, and Recent lists the records
  * this viewer opened in this tenant in this tab.
  */
-import { Profiler, act, useEffect } from 'react';
+import { Profiler, act, useEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { Form, RouterProvider, createMemoryRouter, redirect, useLoaderData, useOutletContext, useSearchParams } from 'react-router';
+import { Form, Outlet, RouterProvider, createMemoryRouter, redirect, useOutletContext, useSearchParams, type ShouldRevalidateFunctionArgs } from 'react-router';
 import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 import * as loaders from 'wyrd-ai-ui/loaders';
 import type { ShellContext } from '~/components/Shell';
 import TenantLayout from './tenant-layout';
+import { shouldRevalidate as cardsRevalidates } from './tenant-cards-detail';
+import { shouldRevalidate as pullRevalidates } from './tenant-repository-pr';
+import { shouldRevalidate as pinnedRevalidates } from './tenant-repository-pr-review';
+import { shouldRevalidate as settingsRevalidates } from './tenant-settings-layout';
+import { loader as pinnedLoader } from './tenant-repository-pr-review';
+import { loader as accountLoader } from './tenant-settings-account';
 import { loader as verifyLoader } from './tenant-verify';
 
 /** Who the session cookie signs in as; the real page loaders under test read it through the session. */
 const cookie = vi.hoisted(() => ({ viewer: 'principal-1' }));
+// Every `/v1` call a real page loader makes here answers unavailable.
+const unavailable = { code: 'WYRD_TEST_503_UNAVAILABLE', status: 503, title: 'Unavailable' };
 vi.mock('~/server/session', () => ({
-  requireTenantSession: vi.fn(async (tenantKey: string, request: Request) => ({ session: { principalId: cookie.viewer, tenantKey, client: () => ({}) }, url: new URL(request.url) })),
+  requireTenantSession: vi.fn(async (tenantKey: string, request: Request) => ({
+    session: { principalId: cookie.viewer, tenantKey, client: () => ({}), api: async () => Response.json(unavailable, { status: 503 }) },
+    url: new URL(request.url),
+    jar: { cookies: [] },
+  })),
 }));
+vi.mock('$lib/server/auth/browser-sessions', () => ({ browserSessions: { metadata: async () => ({ tenants: [] }), methods: async () => ({ email_discovery: false }) } }));
 // Every read a real page loader makes here answers unavailable; the shell reads only the viewer it names.
 vi.mock('wyrd-ai-ui/node', () => ({
   nodeExecutor: () => ({ run: async (reads: unknown[]) => reads.map(() => ({ ok: false, problem: { code: 'WYRD_TEST_503_UNAVAILABLE', status: 503, title: 'Unavailable' } })) }),
@@ -61,6 +74,7 @@ afterEach(() => {
   document.body.innerHTML = '';
   sessionStorage.clear();
   pendingRunsFor.clear();
+  holdCards.on = false;
   vi.unstubAllGlobals();
 });
 
@@ -103,6 +117,7 @@ const RECORDS = [
   { path: 'repositories/:name', loader: ({ params }: { params: { name?: string } }) => ({ name: params.name, policy: { result: populated } }) },
   {
     path: 'repositories/:name/pulls/:number',
+    shouldRevalidate: pullRevalidates,
     // Pull request 404 retains no review, and 403 is refused its history: neither opened.
     loader: ({ params }: { params: { name?: string; number?: string } }) => ({
       name: params.name,
@@ -110,14 +125,8 @@ const RECORDS = [
       problem: undefined,
       reviews: { history: params.number === '404' ? { state: 'empty' } : params.number === '403' ? { state: 'error' } : populated },
     }),
-    // As routes.ts mounts it: the pinned review is the index child, whose loader answers null or the pinned selection.
-    children: [
-      {
-        index: true,
-        loader: ({ request }: { request: Request }) => (new URL(request.url).searchParams.get('set') ? { generation: 'g1', membersCursor: undefined, selected: populated } : null),
-        Component: () => null,
-      },
-    ],
+    // As routes.ts mounts it: the pinned review is the index child, with its own loader.
+    children: [{ index: true, shouldRevalidate: pinnedRevalidates, loader: pinnedLoader, Component: () => null }],
   },
   { path: 'observe/dashboards/:id', loader: () => ({ asset: { title: 'Failures by Prompt version' }, dashboard: {} }) },
 ];
@@ -151,21 +160,35 @@ async function mount(path: string, viewer = 'principal-1') {
         Component: TenantLayout,
         loader: ({ params }) => ({ tenant: { key: params.tenantKey, name: TENANTS[params.tenantKey ?? ''] }, me: { name: 'Ada Lovelace', detail: null }, principalId: session.viewer }),
         children: [
-          ...RECORDS.map(({ path, loader, children }) => ({
+          ...RECORDS.map(({ path, loader, shouldRevalidate, children }) => ({
             path,
             loader: reading(loader as never) as never,
+            // The Card page holds its read while the Experiment workspace moves, as the real route does, once a test asks.
+            shouldRevalidate: path === 'cards/detail' ? (args: ShouldRevalidateFunctionArgs) => (holdCards.on ? cardsRevalidates(args) : args.defaultShouldRevalidate) : shouldRevalidate,
             Component: path === 'cards/detail' ? ExperimentRun : () => null,
             ...(children ? { children: children.map((child) => ({ ...child, loader: child.loader as never })) } : {}),
           })),
           // Verify's own loader: a non-record page, which like every page loader under the tenant names its viewer.
           { path: 'verify', loader: verifyLoader as never, Component: () => null },
           {
-            path: 'settings/account',
-            action: async ({ params }) => {
-              await new Promise<void>((resolve) => (answerLogout = resolve));
-              return redirect(`/t/${params.tenantKey}/login`);
-            },
-            Component: AccountSession,
+            // As the real Settings layout, its read is held while a section pages or changes tab; each section reads as the session.
+            path: 'settings',
+            loader: reading(() => ({})) as never,
+            shouldRevalidate: settingsRevalidates,
+            Component: Outlet,
+            children: [
+              {
+                path: 'account',
+                loader: accountLoader as never,
+                action: async ({ params }) => {
+                  await new Promise<void>((resolve) => (answerLogout = resolve));
+                  return redirect(`/t/${params.tenantKey}/login`);
+                },
+                Component: AccountSession,
+              },
+              { path: 'gateway', loader: reading(() => ({})) as never, Component: () => null },
+              { path: '*', Component: () => null },
+            ],
           },
           { path: '*', Component: () => null },
         ],
@@ -223,22 +246,31 @@ async function mount(path: string, viewer = 'principal-1') {
 
 /** Viewers whose Run reads have not answered yet. */
 const pendingRunsFor = new Set<string>();
+/** Whether the Card page holds its read across workspace moves, as the real route does. */
+const holdCards = { on: false };
 
 /**
- * The Experiment workspace's report, as the real one makes it: a Run named
- * `Run <id>` loads unless its id is `refused` or the viewer's read is pending;
- * null until then, and withdrawn when the page leaves.
+ * The Experiment workspace's report, as the real one makes it: each visit
+ * reads the Run in the browser as whoever the session cookie names then, and
+ * an answer names that viewer to the shell before the Run is reported. A Run
+ * named `Run <id>` loads unless its id is `refused` or the viewer's read is
+ * pending; null until then, and withdrawn when the page leaves.
  */
 function ExperimentRun() {
   const shell = useOutletContext<ShellContext>();
-  const { viewer } = useLoaderData<{ viewer: string }>();
   const [search] = useSearchParams();
   const run = search.get('kind') === 'Experiment' ? search.get('run') : null;
-  const loaded = Boolean(run && run !== 'refused' && !pendingRunsFor.has(viewer));
+  const [loaded, setLoaded] = useState<string | null>(null);
   useEffect(() => {
-    shell.runOpened(loaded && run ? { run, label: `Run ${run}` } : null);
+    const readAs = cookie.viewer;
+    if (!run || run === 'refused' || pendingRunsFor.has(readAs)) return setLoaded(null);
+    shell.viewerSeen(readAs);
+    setLoaded(run);
+  }, [shell, run, search.toString()]);
+  useEffect(() => {
+    shell.runOpened(loaded ? { run: loaded, label: `Run ${loaded}` } : null);
     return () => shell.runOpened(null);
-  }, [shell, run, loaded]);
+  }, [shell, loaded]);
   return null;
 }
 
@@ -444,6 +476,55 @@ test("a Run loaded for one viewer never enters another viewer's Recent", async (
   pendingRunsFor.clear();
   await tab.go(`${run}&tab=overview`);
   expect(tab.recent()).toEqual(['churn@1 · Run r1']);
+});
+
+test('paging Account or changing a Gateway tab under the held Settings read reconciles the viewer', async () => {
+  for (const [first, next] of [
+    ['/t/acme/settings/account', '/t/acme/settings/account?after=k1'],
+    ['/t/acme/settings/gateway?tab=overview', '/t/acme/settings/gateway?tab=controls'],
+  ]) {
+    const tab = await mount(`/t/acme/verify/executions/${EXECUTION}`);
+    await tab.go(first);
+    expect(tab.recent()).toEqual(['policy-check · 01JFE4XY…96BD7']);
+    const before = tab.renders.length;
+
+    // The Settings layout is not read again; the section's own read names the new viewer.
+    tab.signInElsewhere('principal-2');
+    await tab.go(next);
+    expect(tab.recent(), next).toEqual([]);
+    expect(tab.renders.slice(before + 1).flatMap((each) => each.recent), next).toEqual([]);
+    await tab.unmount();
+  }
+});
+
+test('choosing a pinned review reconciles the viewer while the pull request history is held', async () => {
+  const pull = '/t/acme/repositories/wyrd-example-py/pulls/214?host=github.com&repository_id=77';
+  const tab = await mount(pull);
+  expect(tab.recent()).toEqual(['wyrd-example-py #214']);
+  const before = tab.renders.length;
+
+  // Pinning a review reads only the pin, as the new viewer; the first viewer's history and Recent are not theirs.
+  tab.signInElsewhere('principal-2');
+  await tab.go(`${pull}&set=g1`);
+  expect(tab.recent()).toEqual([]);
+  expect(tab.renders.slice(before + 1).flatMap((each) => each.recent)).toEqual([]);
+  expect(sessionStorage.getItem('wyrd-recent:principal-2:acme')).toBeNull();
+});
+
+test("a Run first read as a new viewer under the held Card page never enters the previous viewer's Recent", async () => {
+  holdCards.on = true;
+  const card = '/t/acme/cards/detail?kind=Experiment&name=churn&version=1';
+  const tab = await mount(`${card}&run=r1`);
+  expect(tab.recent()).toEqual(['churn@1 · Run r1']);
+  const before = tab.renders.length;
+
+  // The Card page is not read again; the workspace reads the new Run as the new viewer, who did not open this Card.
+  tab.signInElsewhere('principal-2');
+  await tab.go(`${card}&run=r2`);
+  expect(tab.recent()).toEqual([]);
+  expect(tab.renders.slice(before + 1).flatMap((each) => each.recent)).toEqual([]);
+  expect(JSON.parse(sessionStorage.getItem('wyrd-recent:principal-1:acme')!).map((each: { label: string }) => each.label)).toEqual(['churn@1 · Run r1']);
+  expect(sessionStorage.getItem('wyrd-recent:principal-2:acme')).toBeNull();
 });
 
 test('a pull request whose history is refused or empty never enters Recent', async () => {

@@ -27,6 +27,12 @@ export type Crumb = { readonly label: string; readonly to?: string; readonly tit
 export type ShellContext = {
   /** An Experiment page reports the Run it loaded, by id and name, so Recent admits only a Run that opened; null when none has. */
   runOpened(run: { readonly run: string; readonly label: string } | null): void;
+  /**
+   * A page reports the principal an authenticated read it made in the browser
+   * (a fetcher, a resource route) answered as, so the shell's Recent follows
+   * the newest viewer even when no loader under the tenant ran again.
+   */
+  viewerSeen(viewer: string): void;
 };
 
 /**

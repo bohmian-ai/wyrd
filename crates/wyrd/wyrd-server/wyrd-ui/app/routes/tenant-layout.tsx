@@ -248,7 +248,6 @@ export default function TenantLayout() {
    */
   const [openedRun, setOpenedRun] = useState<OpenedRun | null>(null);
   const scopeAt = useRef('');
-  const shell = useMemo<ShellContext>(() => ({ runOpened: (run) => setOpenedRun(run && { scope: scopeAt.current, ...run }) }), []);
 
   const base = `/t/${encodeURIComponent(tenant.key)}`;
   /** The path under the tenant, without a leading slash. */
@@ -283,26 +282,47 @@ export default function TenantLayout() {
    * The viewer Recent is kept for. The shell's own read settles with the
    * tenant, so after another tab signs in as someone else, the pages' own
    * authenticated reads name the new viewer first: every page loader under
-   * the tenant reports its session's principal as `viewer`, so any
-   * navigation reconciles, not only a record page. Once one does, this
-   * shell keeps that viewer until its own read runs again.
+   * the tenant reports its session's principal as `viewer`, and a read a page
+   * makes in the browser reports its answer's through `viewerSeen`. The
+   * newest report wins: a loader's counts once its data is new (a held
+   * loader's is the same object), so a held page never takes back a viewer a
+   * later read named. This shell keeps that viewer until its own read runs
+   * again.
    */
-  const childViewer = matches.map((match) => text(field(match.data, 'viewer'))).findLast(Boolean);
-  const [reported, setReported] = useState({ shell: principalId, viewer: principalId });
-  if (reported.shell !== principalId || (childViewer && childViewer !== reported.viewer)) setReported({ shell: principalId, viewer: childViewer ?? principalId });
-  const viewer = childViewer ?? (reported.shell === principalId ? reported.viewer : principalId);
+  const childData = matches.findLast((match) => text(field(match.data, 'viewer')))?.data;
+  const childViewer = text(field(childData, 'viewer'));
+  const [reported, setReported] = useState({ shell: principalId, child: childData, viewer: childViewer ?? principalId });
+  let settled = reported;
+  if (reported.shell !== principalId) settled = { shell: principalId, child: childData, viewer: childViewer ?? principalId };
+  else if (reported.child !== childData) settled = { ...reported, child: childData, viewer: childViewer ?? reported.viewer };
+  if (settled !== reported) setReported(settled);
+  const viewer = settled.viewer;
+  const shell = useMemo<ShellContext>(
+    () => ({
+      runOpened: (run) => setOpenedRun(run && { scope: scopeAt.current, ...run }),
+      viewerSeen: (seen) => setReported((at) => (at.viewer === seen ? at : { ...at, viewer: seen })),
+    }),
+    []
+  );
   const scope = recentScope(viewer, tenant.key);
   scopeAt.current = scope;
   if (openedRun && openedRun.scope !== scope) setOpenedRun(null);
   const run = openedRun?.scope === scope ? openedRun : null;
-  /** The record is the deepest match whose data opened one: a pull request's record is its page's, not its pinned review's index child. */
+  /**
+   * The record is the deepest match whose data opened one: a pull request's
+   * record is its page's, not its pinned review's index child. Data read as
+   * another viewer than the current one opens none, so a held page never
+   * enters the newer viewer's Recent.
+   */
   const record = useMemo(() => {
     for (const match of [...matches].reverse()) {
+      const readAs = text(field(match.data, 'viewer'));
+      if (readAs && readAs !== viewer) continue;
       const found = recordOf(path, new URLSearchParams(location.search), match.data, run);
       if (found) return found;
     }
     return null;
-  }, [matches, path, location.search, run]);
+  }, [matches, path, location.search, run, viewer]);
   const href = location.pathname + location.search;
   /** Either sign-out form (the identity menu's or Account's Session) posting intent=logout to this tenant's Account. */
   const signingOut =

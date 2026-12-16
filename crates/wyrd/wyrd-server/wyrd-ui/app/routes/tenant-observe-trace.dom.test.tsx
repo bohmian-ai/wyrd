@@ -3,14 +3,17 @@
  * The trace page as a reader moves through one trace: a span-only URL change
  * selects in place and reads only the new span's record, a same-trace Thread
  * link opens its full URL with its Service and fixed window, a record read as
- * a previous viewer never returns once another viewer's read is refused, and
- * the status line names the keyboard shortcuts.
+ * a previous viewer never returns once another viewer's read is refused, a
+ * span read as a new viewer hides the previous viewer's trace and Recent
+ * until the trace is read as them, and the status line names the keyboard
+ * shortcuts. The page renders inside the tenant shell, as it does in the app.
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { RouterProvider, createMemoryRouter, type LoaderFunctionArgs } from 'react-router';
 import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 import type { RecordDetailProps, TraceWaterfallProps } from 'wyrd-ai-ui/loaders';
+import TenantLayout, { shouldRevalidate as shellRevalidates } from './tenant-layout';
 import TenantObserveTrace, { shouldRevalidate } from './tenant-observe-trace';
 
 // The route's own loaders are server code; this test replaces them, so their server modules are never called.
@@ -48,6 +51,7 @@ afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount());
   vi.unstubAllGlobals();
   document.body.innerHTML = '';
+  sessionStorage.clear();
 });
 
 const TRACE = '7f3a9c21e4b0d18e7f3a9c21e4b0d18e';
@@ -99,10 +103,14 @@ const REFUSED = { code: 'WYRD_AUTH_403_FORBIDDEN', status: 403, title: 'Not allo
 async function mount(search: string, refused: string[] = []) {
   const session = { viewer: 'principal-1' };
   const spanOf = (spanId: string) => (refused.includes(session.viewer) ? REFUSED : record(spanId));
+  /** While set, a trace read waits for it, as a slow server read would. */
+  let held: Promise<void> | undefined;
   // The trace read as the real loader shapes it: a relative range resolved once to fixed bounds.
-  const traceRead = vi.fn(({ params, request }: LoaderFunctionArgs) => {
+  const traceRead = vi.fn(async ({ params, request }: LoaderFunctionArgs) => {
     const spanId = new URL(request.url).searchParams.get('span');
-    return { tenantKey: 'acme', viewer: session.viewer, traceId: params.traceId!, spanId, problem: undefined, waterfall: WATERFALL, record: spanId ? spanOf(spanId) : undefined, bounds: BOUNDS };
+    const read = { tenantKey: 'acme', viewer: session.viewer, traceId: params.traceId!, spanId, problem: undefined, waterfall: WATERFALL, record: spanId ? spanOf(spanId) : undefined, bounds: BOUNDS };
+    await held;
+    return read;
   });
   const spanRead = vi.fn(({ request }: LoaderFunctionArgs) => {
     const asked = new URL(request.url).searchParams;
@@ -110,8 +118,18 @@ async function mount(search: string, refused: string[] = []) {
   });
   const router = createMemoryRouter(
     [
-      { path: '/t/:tenantKey/observe/traces/:traceId', loader: traceRead, shouldRevalidate, Component: TenantObserveTrace, HydrateFallback: () => null },
-      { path: '/t/:tenantKey/observe/span', loader: spanRead },
+      {
+        path: '/t/:tenantKey',
+        // The shell's own read, which stays settled while another tab signs in as someone else.
+        loader: () => ({ tenant: { key: 'acme', name: 'Acme' }, me: { name: 'Ada Lovelace', detail: null }, principalId: 'principal-1' }),
+        shouldRevalidate: shellRevalidates,
+        Component: TenantLayout,
+        HydrateFallback: () => null,
+        children: [
+          { path: 'observe/traces/:traceId', loader: traceRead, shouldRevalidate, Component: TenantObserveTrace },
+          { path: 'observe/span', loader: spanRead },
+        ],
+      },
     ],
     { initialEntries: [`/t/acme/observe/traces/${TRACE}?${search}`] },
   );
@@ -120,8 +138,19 @@ async function mount(search: string, refused: string[] = []) {
   await act(async () => root.render(<RouterProvider router={router} />));
   /** Another tab signs out and back in as `principal`; this page is not read again. */
   const signInElsewhere = (principal: string) => void (session.viewer = principal);
-  return { router, traceRead, spanRead, signInElsewhere };
+  /** Hold trace reads until the returned release is called. */
+  const holdTraceReads = () => {
+    let release = () => {};
+    held = new Promise<void>((resolve) => (release = resolve));
+    return () => act(async () => release());
+  };
+  return { router, traceRead, spanRead, signInElsewhere, holdTraceReads };
 }
+
+/** The labels the shell's Recent lists. */
+const recent = () => [...document.querySelectorAll('nav[aria-label="Recent"] a')].map((link) => link.textContent);
+/** The labels kept in one viewer's Recent in Acme. */
+const kept = (viewer: string) => (JSON.parse(sessionStorage.getItem(`wyrd-recent:${viewer}:acme`) ?? '[]') as { label: string }[]).map((each) => each.label);
 
 const inspector = () => document.querySelector<HTMLElement>('[aria-label="Inspector"]')!;
 const observed = () => document.querySelector<HTMLAnchorElement>('[aria-label="Thread"] li[data-role="Observed"] a');
@@ -169,11 +198,32 @@ test('a previous viewer\'s span record never returns after the new viewer is ref
 
   // Reselecting the span the first viewer read reads it again as the new viewer instead of showing the first viewer's record.
   await act(async () => page.router.navigate(`/t/acme/observe/traces/${TRACE}?last=15m&span=${ROOT}`));
-  expect(page.spanRead).toHaveBeenCalledTimes(2);
-  expect(new URL(page.spanRead.mock.calls[1][0].request.url).searchParams.get('span')).toBe(ROOT);
+  // The selected span, read again with the trace as the new viewer, then the reselected one.
+  expect(page.spanRead.mock.calls.map(([args]) => new URL(args.request.url).searchParams.get('span'))).toEqual([TOOL, TOOL, ROOT]);
   expect(inspector().textContent).toContain(REFUSED.title);
   expect(inspector().textContent).not.toContain(`span ${ROOT}`);
-  expect(page.traceRead).toHaveBeenCalledTimes(1);
+  // The trace itself was read once more, as the new viewer.
+  expect(page.traceRead).toHaveBeenCalledTimes(2);
+});
+
+test("a span read as a new viewer hides the previous viewer's trace and Recent until the trace is read as them", async () => {
+  const page = await mount(`last=15m&span=${ROOT}`);
+  expect(recent()).toEqual(['desk.request']);
+
+  // Another tab signs in as someone else; selecting a span reads it as them, and the trace is read again as them.
+  page.signInElsewhere('principal-2');
+  const release = page.holdTraceReads();
+  await act(async () => page.router.navigate(`/t/acme/observe/traces/${TRACE}?last=15m&span=${TOOL}`));
+  expect(page.traceRead).toHaveBeenCalledTimes(2);
+  expect(document.querySelector('[aria-label="Inspector"]')).toBeNull();
+  expect(document.body.textContent).not.toContain('desk.request');
+  expect(recent()).toEqual([]);
+
+  // Once that read answers, the new viewer sees their own read of the trace, kept in their own Recent.
+  await release();
+  expect(inspector().textContent).toContain(`span ${TOOL}`);
+  expect(recent()).toEqual(['desk.request']);
+  expect([kept('principal-1'), kept('principal-2')]).toEqual([['desk.request'], ['desk.request']]);
 });
 
 test('Thread follows Attributes and links over the fixed window the trace was read in', async () => {

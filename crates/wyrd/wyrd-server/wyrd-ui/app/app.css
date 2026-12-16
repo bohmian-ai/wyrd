@@ -2,31 +2,58 @@
 /* Evidence Thread tokens, fonts, and both modes, generated from brand/palette.json. */
 @import "../brand/theme.css";
 
-/* Host-only tokens the palette does not carry. */
+/* Host-only tokens the palette does not carry. Surfaces are flat in both modes: no raised cards. */
 :root {
   --selected: var(--declare-soft);
-  --card-shadow: 0 1px 2px rgba(16, 16, 20, 0.04);
+  --card-shadow: none;
 }
 
-.dark {
-  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
-}
+/* Defaults only: in the base layer, so any utility a component sets still wins. */
+@layer base {
+  html,
+  body {
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+  }
 
-html, body {
-  height: 100%;
-  margin: 0;
-  background: var(--bg);
-  color: var(--text);
-  font-family: var(--font-sans);
-  -webkit-font-smoothing: antialiased;
-}
+  body {
+    font: 13px/1.35 var(--font-sans);
+    letter-spacing: -0.005em;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+  }
 
-.font-mono {
-  font-family: var(--font-mono);
-}
+  /* Machine-shaped values (IDs, SQL, timestamps) set in JetBrains Mono keep its own spacing. */
+  code,
+  kbd,
+  samp,
+  pre,
+  .font-mono {
+    font-family: var(--font-mono);
+    letter-spacing: 0;
+  }
 
-/* Consistent subtle scrollbars matching theme tokens */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: var(--border) transparent;
+  :focus-visible {
+    outline: 2px solid var(--declare);
+    outline-offset: 1px;
+  }
+
+  /* Data tables: 28px headings and 30px rows divided by 1px hairlines. */
+  th {
+    height: 28px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--muted);
+    text-align: left;
+  }
+
+  td {
+    height: 30px;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
 }

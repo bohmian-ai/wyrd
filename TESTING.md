@@ -102,8 +102,10 @@ mise exec -- cargo nextest run --locked -p <crate> --test <target> \
 
 Confirm target and test names from source or `mise exec -- cargo nextest list`.
 For new tests, planning identifies the test owner, tier, existing runner and
-needed setup without inventing names or selectors. After adding a test, the
-implementer confirms and records its actual focused command before RED.
+needed setup without inventing names or selectors. After adding a test, its
+author confirms and records the focused command. Run it before production
+edits for changes to existing behavior or alongside a new capability under
+[executable acceptance](changes/spec-driven-development.md#executable-acceptance).
 Include the repository-managed setup wrapper, or use the narrowest
 environment-owning `mise` task, when the test needs Postgres, storage
 emulators, or a live server. Never use a positional filter that can pass after

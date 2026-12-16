@@ -1,22 +1,23 @@
 # Spec-Driven Development
 
-This file defines Wyrd's human-approved, spec-driven development workflow and
-its test-driven execution discipline: change specifications, implementation
-tasks, task review, remediation, and final change verification. Execution
-discipline for one task is in
-[implementation execution](implementation-execution.md).
+This workflow covers human approval, planning, implementation, review,
+remediation and final verification. See [implementation execution](implementation-execution.md)
+for the rules governing one task.
 
 ## Design to observable proof
 
 The normal authoring flow is `$wyrd-design` → `$wyrd-spec` → `$wyrd-plan` →
-implementation and observable proof. Use the existing Markdown packet and
-approval process.
+acceptance review → implementation → candidate review → change review.
+Use the existing Markdown packet and approval process.
 
 | Skill | Predecessor | Responsibility and handoff |
 |---|---|---|
 | `wyrd-design` | User intent and repository evidence | Settle the solution, implementation flow, material decisions and observable success in finalized notes and useful supplements. |
 | `wyrd-spec` | Finalized design and supplements | Record the agreement as a concise behavioral contract for human approval. |
-| `wyrd-plan` | Approved spec and finalized design | Carry the agreed approach into cohesive tasks with real inputs, outputs, dependencies and proof. |
+| `wyrd-plan` | Approved spec and finalized design | Define observable scenarios. Prepare executable tests for changes to existing behavior. |
+| `wyrd-task-review` (acceptance) | Task and any required baseline tests | Independently check readiness, scenario coverage and applicable baseline proof before production edits. |
+| `wyrd-implement` | Accepted scope | Write tests alongside new capabilities, satisfy accepted regression tests and record results. |
+| `wyrd-task-review` (candidate) | Completed task candidate | Verify behavior and test integrity, then issue a verdict and any remediation. |
 
 Each stage preserves its predecessor's agreement and adds only the detail
 needed for its responsibility. Surface missing material decisions in the
@@ -89,8 +90,9 @@ specification and human approval when the approved contract must change.
 Existing repository safeguards remain mandatory. Reference
 their relevant consequences without restating policy as new change requirements.
 
-Resolve decisions that materially change the agreed outcome, public or
-persisted contract, required ownership, or safety boundary. Ordinary reversible
+Resolve a decision when plausible implementations differ in correctness,
+resource guarantees, failure behavior, concurrency, ownership, supported
+behavior or required proof, even inside a private module. Ordinary reversible
 implementation decisions remain implementation-owned. Resolve repository
 contradictions only when they prevent specifying or delivering this change
 correctly; report unrelated documentation drift separately.
@@ -175,6 +177,9 @@ interpretation. Ask it to explain, citing the relevant sections:
 4. What does each important proof exercise and assert? Could a plausible
    incomplete implementation or a test that skips the required boundary pass?
 5. What exactly is the maintainer being asked to approve or decide?
+6. For each proposed task, can you reconstruct the implementation flow from
+   the packet? Identify any material decision you would have to guess and
+   the competing outcomes. Apply [implementation readiness](#implementation-readiness).
 
 The reader reports missing explanations, ambiguous interpretations,
 contradictions and obligations without a source in the agreement or applicable
@@ -233,8 +238,10 @@ changes/active/<slug>/
 |-- design/                    agreed solution, flow and supporting evidence
 |   `-- notes.md
 |-- spec.md
-`-- tasks/
-    |-- TASK-001-<name>.md
+|-- tasks/
+|   `-- TASK-001-<name>.md
+`-- review/<review-name>/
+    |-- verdict.md
     `-- TASK-001-R1-<name>.md
 ```
 
@@ -318,7 +325,11 @@ consumer or artifact when it determines what can establish the claim. Link
 affected guarantees that carry forward to their governing source. Define
 material terms such as completion or visibility; do not substitute an outcome
 label such as "supports retries" for a promise a scenario can falsify.
-Acceptance observations reference requirements rather than redefining them.
+For each runtime promise, identify the production entry point, positive
+evidence of execution, applicable bounds or ordering, and a plausible failure
+the evidence must detect. Include an executable observation for each runtime
+invariant. The approved spec or governing authority fixes the limits. Reference
+obligation IDs without duplicating promises.
 
 Address failure and edge behavior, security, tenancy, durability, performance,
 compatibility, concurrency and persistent formats only where the change affects
@@ -345,6 +356,34 @@ distinct behavioral owners or independently deliverable outcomes. Include each
 outcome's necessary consumer and test updates rather than creating mechanical
 subtasks.
 
+### Implementation readiness
+
+Write each task so a small model at high reasoning effort can implement it
+from the task, its explicit references and the named repository patterns.
+The implementer may inspect source to follow those patterns. The task must
+settle every material decision needed to connect them.
+
+Trace one real input through the owner to its consumer. Where relevant,
+identify the entry points and types, data representation, state lifetime,
+ordering, concurrency, admission before allocation, cancellation, error
+propagation, cleanup and recovery. State what is reused or replaced and
+which observation distinguishes correct behavior. Reference a settled
+decision at its source instead of duplicating it.
+
+Try two plausible implementations. If both fit the instructions but differ
+in correctness, resource guarantees, security, ownership, failure behavior
+or required proof, the task is incomplete. Resolve the difference from
+authority or the agreed design. Return an unsettled design choice to design
+and a material contract change to specification. Leave equivalent private
+choices such as helper names and loop structure to the implementer.
+
+Apply this check to each scope proposed for release, including remediation.
+Identify the missing predecessor output for deferred work. A test can
+establish an observable result while leaving its implementation ambiguous.
+Check both in the same acceptance review. Completed work retains its verdict.
+
+### Task contents
+
 Each task identifies:
 
 ```yaml
@@ -369,7 +408,7 @@ remediates: []
 - inputs and their actual sources, outputs and their consumers;
 - an ordered list of user-journey scenarios mapped once to approved obligations;
 - credible verification at the required test tier, with the test owner and
-  existing runner; exact commands for existing tests named in the task;
+  runner, exact selectors and commands for all named tests;
 - applicable owner lanes, boundary and format/lint checks;
 - relevant exclusions and any real dependencies or material blockers; and
 - for remediation, the parent task and validated finding IDs.
@@ -404,8 +443,9 @@ states:
 Include these details only as needed to make the scenario unambiguous. A
 scenario is a user journey, not a separate task, a single unit test, or a new
 requirement. Benchmarks, measurements and closeout runs are verification
-steps, not scenarios. Leave exact new test names, private mechanics and useful
-refactoring to implementation. Static or already-correct behavior needs
+steps, not scenarios. Name the production paths and symbols, material signatures, state and error
+boundaries, ordering, replacements and preserved tests. Leave equivalent
+private choices to implementation. Static or already-correct behavior needs
 appropriate proof, not manufactured tests.
 
 Maintain one acceptance list through planning and implementation. Implementers
@@ -418,11 +458,9 @@ from the entries they cover.
 The scenario's expected behavior, required observation boundary, and assertions
 remain fixed while evidence is added. Record the actual assertion or observation
 location, focused command, RED and GREEN results where required, the tested
-revision, and material limitations. A substitute must preserve the
-required boundary, dependencies, and assertions. Record why it is equivalent
-under [equivalent verification](implementation-execution.md#equivalent-verification).
+revision, and material limitations. Preserve the [accepted scope](#acceptance-integrity) as tests are added.
 Leave a required case open and record the blocker when its proof cannot be run.
-If an existing requirement lacks a necessary scenario, add it with that
+Route missing scenarios to the acceptance author with the existing
 requirement reference. Keep the original promise and ID.
 
 Proof exercises actual inputs and demonstrates the promised outputs. At
@@ -430,9 +468,11 @@ connected boundaries it establishes that the downstream consumer uses the
 predecessor's output through the agreed path. Preserve the end-to-end
 acceptance journey; disconnected fixtures alone do not prove the delivered flow.
 
-A task is ready when it covers its approved obligations and an implementer can
-proceed without a new material decision as defined in Scope discipline. It may
-not weaken, reinterpret or enlarge the approved spec. Preserve required
+A task becomes ready when its obligations are covered, material decisions
+are settled and its runtime scenarios have `ACCEPTANCE_READY`. For dependent
+work, use the actual predecessor output to review the scenario and any
+required baseline tests before starting that scope. Artifact-only tasks proceed with named inspections.
+No task may weaken, reinterpret or enlarge the approved spec. Preserve required
 journeys and shipped language surfaces; full journey lanes and required broad
 aggregates run on the integrated candidate at change review.
 
@@ -463,51 +503,130 @@ required.
 
 ## Test command precision
 
-Every existing test named in a task carries the required assertions it covers
-and its exact focused command, as defined in [`TESTING.md`](../TESTING.md#named-tests).
-For new tests, planning identifies the test owner, tier, existing harness, and
-what the assertions must distinguish. Implementation records actual selectors
-and focused commands after adding the tests and before any required RED run. Related named tests may share one
-exact selection. Run their focused selection when a package-wide lane also runs.
+Planning names the test owner, tier, runner and required setup. Once a test
+exists, its author records the location, assertions, exact selector and focused
+command under [named tests](../TESTING.md#named-tests). Related tests may share
+a selection. Verify every expected case ran.
+
+## Executable acceptance
+
+Classify each runtime scenario against the starting revision. Can a caller
+exercise the behavior being changed through a real entry point today?
+
+| Scenario | Planning and independent acceptance review | Implementation and candidate review |
+|---|---|---|
+| New capability with no executable path | Review real input sources, trigger, consumer, expected results, failure cases, prohibited effects and how to observe them. | The implementer writes and runs tests alongside the capability. Review the actual assertions and results against the accepted scenario. TDD is `NOT_APPLICABLE`. |
+| Change to executable behavior | The planner reuses or writes focused tests and runs them on the baseline. Review the tests and the expected behavioral failure before production edits. | The implementer makes the accepted tests pass. Review RED, GREEN and test integrity. |
+| Preserved or already correct behavior | Identify adequate existing proof or fill a coverage gap against the baseline. | Verify preservation. Do not manufacture a failure. |
+
+A new operation joining two existing components can have no executable path
+even when each component has tests. A bug fix or changed result through an
+existing operation still needs a regression test, even if it uses a new
+module. A missing fixture, broken environment or missing predecessor does
+not make an existing path new. In mixed work apply the rule to each case
+within its journey. Preserve the tests for existing behavior.
+
+For a new capability the reviewed scenario is the acceptance contract.
+Describe what a plausible faulty implementation would get wrong and how the
+test would expose it. Do not write speculative tests, build stand-ins, invent
+selectors or run predecessor suites to obtain a planning verdict. No RED
+or GREEN cycle is required. The implementer records executable evidence
+before candidate review. Both paths require the same final test coverage.
+
+Apply this distinction to remaining work in existing packets. Keep valid
+prior tests, verdicts and recorded history. Resolve conflicting task mechanics
+through the planner. For work completed under an earlier workflow, audit
+actual tests and controls at candidate review. Never reconstruct historical
+RED or backdate review.
+
+### Executable proof
+
+When writing tests, exercise each promise through the real planner, ingress, worker or
+lifecycle and required dependencies on each shipped surface. Follow actual
+inputs to the consumer. Focused owner tests can cover distinct invariants.
+Use deterministic counts, ordered events, synchronized interleavings, typed
+errors or observed release where they establish the guarantee. Establish
+positive execution independently of a zero or upper bound. Trace measurements
+to actual producers over the same operation and window. Reject absent or
+invalid samples, skipped cases, incomplete runs and unmatched comparisons.
+
+Demonstrate that each distinct measurement mechanism and material bypass risk
+detects a known failure. Reuse a diagnostic RED when sufficient. Otherwise use
+a controlled input or an isolated negative control without altering the
+reviewed source. Share controls across equivalent cases. For example:
+
+| Shortcut | What exposes it |
+|---|---|
+| Helper passes while the planner bypasses it | Send real input through the planner and observe the selected execution and result. |
+| Missing metrics read as zero | Observe a known nonzero operation, then require rejection of an absent sample. |
+| Allocation precedes admission | Drive a real refusal, observe the admission attempt and assert no allocation before rejection with a working allocation probe. |
+| Two callers charge one event | Exercise both paths for the same operation and assert one attributable charge, then a distinct operation adds its own. |
+
+## Acceptance integrity
+
+Pin the starting source, task and spec revision. For changes to existing
+behavior also pin the baseline tests and any test-only changes. Use commit refs
+or HEAD plus tracked diff and untracked content checksums. For a dirty base,
+preserve the relevant starting contents before editing so reviewers can
+isolate the test delta from existing work. A checksum alone cannot show what
+changed. Keep snapshots outside review reports. Do not stage or commit
+without authorization.
+
+Independent acceptance covers the required cases, expected results,
+thresholds and observation boundaries. Changes to those require renewed
+review. For a new capability the implementer may write and refine tests
+within that agreement. Candidate review checks their fidelity.
+
+For tests reviewed before implementation, preserve retrievable source or
+hashes of the reviewed blocks, including fixtures and controls. Changes to
+accepted test code, selectors, adapters or measurement sources return to the
+acceptance author for independent review before use. Additional tests may
+supplement accepted proof. Product changes require spec approval.
+
+Reuse evidence only while relevant inputs remain equivalent. Changes to code
+under test, dependencies, configuration, data, harness or commands invalidate
+affected results. Rerun them on the final candidate. Ordinary production edits
+require fresh execution, not renewed test review unless they change the proof
+itself. Reuse a reviewed shared harness while its inputs and use remain valid.
 
 ## TDD execution
 
-Execute one journey at a time:
+Use the [scenario distinction](#executable-acceptance) for packet work,
+remediation and bounded direct instructions. Direct work needs no packet
+verdict. For packet work the author of baseline regression tests must be
+independent of the implementer.
 
-1. **RED** — when the journey changes or fixes existing behavior, add or select
-   its test, run its exact focused command, and confirm it fails for the
-   expected missing behavior rather than setup, compilation, or an unrelated
-   defect. Record the exact command and expected failure before writing
-   production code for that journey. Completely new work, where the only
-   possible failure is that the capability does not exist yet, skips RED:
-   write the journey test alongside the code and report TDD as
-   `NOT_APPLICABLE`.
-2. **GREEN** — implement the minimum cohesive behavior. Add a focused owner
-   test, RED then GREEN, only where it protects distinct behavior at a cheaper
-   tier than the journey test. The journey is GREEN when its test and its cases
-   pass; run the relevant previously green tests.
-3. **REFACTOR** — improve the implementation when the passing behavior exposes
-   a clearer repository-native design; keep the tests green.
-4. Repeat for the next journey.
-5. **VERIFY** — run the broader module-, crate-, family-, integration-, journey-,
-   codegen-, format-, lint-, and boundary checks required by `AGENTS.md` for the
-   touched surface.
+1. **Baseline.** Only for changes to existing behavior, run the focused
+   test before production edits. Record RED from the expected behavioral
+   failure. Compilation or setup failures and empty selections never count.
+   Explain unexpected passes and verify already-correct behavior.
+2. **Review.** For packet work obtain independent `ACCEPTANCE_READY` for
+   the scenarios and any required baseline evidence before production edits.
+3. **Implement and verify.** Work one accepted journey at a time. For a new
+   capability write tests with the implementation. For changed behavior
+   record GREEN against the accepted tests. Confirm each case ran and passed,
+   demonstrate applicable failure controls and refactor as needed. Before
+   advancing rerun affected earlier journeys and deterministic invariants.
+   Inspect ownership, obsolete paths, isolation, complexity and local rules.
+4. **Compare before advancing each journey** only for benchmarks explicitly
+   requested for this change. Use the authorized small comparison against a
+   frozen baseline with matching inputs and configuration before expensive runs. Judge correctness, latency
+   and resource cost independently against applicable approved criteria.
+   Inconclusive or smoke-only results cannot establish a performance bound.
+5. **Verify** the final affected checks and record results against the task
+   entries. Leave full journey suites and broad aggregates to change review.
 
-Record the expected RED failure, GREEN result, and final verification against
-the existing acceptance entries. A pre-existing regression test may supply RED.
-When executable behavior already
-exists, report a verification-only or no-op result instead of manufacturing
-production churn. Documentation, generated-artifact, and static obligations
-may use a credible non-runtime proof; do not add meaningless tests solely to
-imitate TDD.
-
-Report behavioral verification separately from TDD compliance (`PASS`,
-`VIOLATED`, or `NOT_APPLICABLE`). Production written before its failing test, on a
-journey that changes existing behavior, is a process violation; disclose the affected scenarios and resume test-first work
-for the remaining scenarios. Later mutation checks may prove assertion
-strength, but cannot establish test-first execution. Do not undo correct code
-or manufacture historical RED evidence. Verified behavior does not erase the
-violation; preserve it in the implementation handoff and task-review verdict.
+Report behavioral verification, TDD compliance (`PASS`, `VIOLATED`, or
+`NOT_APPLICABLE`) and acceptance review history separately. Missing required
+RED violates TDD. Missing required review is a separate process violation, even
+when RED ran on time. Stop affected work and return missing review to the
+caller. Have an independent reviewer audit the scenarios and any required
+baseline proof. Verify delivered tests and failure controls at candidate review.
+If the original baseline is unavailable, assess current proof and disclose
+the limitation.
+Resume only after `ACCEPTANCE_READY` for the affected scope. Preserve both
+violations where applicable. Never undo correct work, manufacture historical
+RED or backdate approval.
 
 ## Review and remediation
 
@@ -515,13 +634,15 @@ The maintainer initiates review, directly or through an explicit instruction to
 an orchestrator. Implementers and reviewers return results to the caller;
 neither automatically launches the next implementation or review phase.
 
-Pre-implementation task readiness and post-implementation task correctness are
-different reviews.
+Acceptance mode reviews the pinned task and any required baseline tests.
+Only `ACCEPTANCE_READY` releases the covered runtime scope of a packet task. Return
+`ACCEPTANCE_FIX_REQUIRED` to the planner for an incomplete implementation
+handoff or inadequate proof,
+`SPEC_REVISION_REQUIRED` for a material contract decision or `BLOCKED` for
+missing access, subject or independent review. The document comprehension
+pass cannot grant readiness.
 
-Task readiness reviews one or more proposed tasks and returns `READY`,
-`REVISE_TASKS`, `SPEC_REVISION_REQUIRED`, or `BLOCKED`.
-
-Task review inspects one immutable cumulative task candidate against the
+Candidate mode inspects one immutable cumulative task candidate against the
 approved spec, original task, all remediation tasks, and available evidence. It
 returns `PASS`, `FIX_REQUIRED`, `SPEC_REVISION_REQUIRED`, or `BLOCKED`.
 Check assigned spec requirements independently of the task's scenario list,
@@ -561,7 +682,13 @@ appropriate executable evidence; source inspection may establish structural
 constraints. A finding is not new product authority.
 
 `wyrd-task-review` packages validated `FIX_REQUIRED` findings into the minimum
-cohesive remediation task and returns it to the caller for `wyrd-implement`.
+cohesive remediation task. Classify against the reviewed candidate. A defect
+in an executable path needs regression proof even if the original task was
+new. Reuse valid tests. After the verdict, prepare missing regression tests
+on a separate candidate or return their specification to the planner. For
+a still absent capability, review the corrected scenario and let the
+implementer write tests with the change. Obtain fresh independent acceptance
+for changed scope or proof. Keep the review subject immutable.
 An implementation defect needs a correction at its owner; an evidence gap may
 need only a test or valid execution evidence. If the required outcome changes
 approved behavior or a material constraint, or that behavior is ambiguous,
@@ -592,9 +719,9 @@ These sources inform the workflow but do not override Wyrd authority:
   production-readiness questions;
 - [GitHub Spec Kit specification template](https://github.com/github/spec-kit/blob/main/templates/spec-template.md)
   — plain-language scenarios, independently testable outcomes and measurable
-  success criteria; Wyrd retains its own mandatory TDD and journey rules;
+  success criteria; Wyrd applies TDD where required and retains its journey rules;
 - [Kent Beck, Canon TDD](https://newsletter.kentbeck.com/p/canon-tdd) — one
-  scenario and one Red-Green-Refactor cycle at a time;
+  scenario at a time, with Red-Green-Refactor for changed behavior;
 - [Martin Fowler, Test-Driven Development](https://martinfowler.com/bliki/TestDrivenDevelopment.html)
   — test sequencing and refactoring discipline;
 - [W3C, A Method for Writing Testable Conformance Requirements](https://www.w3.org/TR/test-methodology/)

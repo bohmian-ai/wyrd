@@ -54,14 +54,22 @@ record until every required outcome and proof is complete. Do not create a
 second obligations ledger or evidence table.
 
 Requirements remain defined in the approved spec. Task scenarios exercise
-them; implementation only adds evidence and source-backed coverage corrections.
+them. Implementation adds evidence and reports missing coverage to the
+acceptance author. For packet runtime work require independent
+`ACCEPTANCE_READY` for the affected scope before production edits, including
+remediation. Follow [acceptance integrity](spec-driven-development.md#acceptance-integrity)
+before applying any local correction or equivalent verification below.
+For a new capability the implementer writes and refines tests alongside the
+code within the reviewed scenario. For an existing path preserve accepted
+baseline tests. Never change accepted proof unilaterally. Return affected proof to its author
+through the caller and require renewed independent review. Continue unaffected
+work and report `BLOCKED` for the missing correction or review.
 Preserve the expected behavior when recording results. Follow
 [ambiguous wording](spec-driven-development.md#ambiguous-wording) rather than
 guessing, omitting behavior, or introducing another promise.
 
-Do not require the task to predict helpers, private methods, local module
-structure, exact control flow, already-approved dependency APIs, test fixture
-structure, or other reversible choices. The implementation agent owns them.
+The implementor owns reversible choices within the settled interfaces,
+ordering, state and error boundaries, including supplemental test structure.
 
 Before adding architectural machinery, revalidate relevant reuse evidence as
 defined in
@@ -128,8 +136,8 @@ The execution record may append or correct:
 - progress, failures, and evidence.
 
 Update the existing acceptance entries with proof references and results.
-Include actual assertion locations, focused commands, observed RED failures,
-GREEN results, and material limitations. Record shared commands once.
+Include assertion locations, focused commands, results, material limitations
+and RED/GREEN evidence only where required. Record shared commands once.
 Add a short note for a material failure, bounded
 correction or deviation: affected criterion, repository evidence, action and
 verification result. Do not narrate routine implementation or repeat the
@@ -194,7 +202,8 @@ established otherwise.
 
 ## Equivalent verification
 
-A corrected command is equivalent only when it:
+Equivalence cannot waive renewed review of accepted proof, including
+selector and fixture corrections. A corrected command is equivalent only when it:
 
 - proves the same acceptance criterion;
 - exercises the same relevant code, feature, and target;
@@ -221,9 +230,9 @@ particular:
 - preserve operation order, validation, transactions, concurrency,
   cancellation, side effects, errors, and invariants;
 - avoid speculative abstractions, dependencies, features, and cleanup;
-- execute behavioral scenarios through the Red-Green-Refactor loop defined in
-  [spec-driven development](spec-driven-development.md#tdd-execution), one
-  scenario at a time;
+- verify one scenario at a time under [spec-driven development](spec-driven-development.md#tdd-execution),
+  using test-first execution for changes to existing behavior and writing
+  tests alongside new capabilities;
 - map every test to an acceptance criterion.
 
 Never pass a check by:
@@ -241,6 +250,8 @@ is a material blocker.
 
 ## Focused verification
 
+Run the per-journey checks in [TDD execution](spec-driven-development.md#tdd-execution)
+before advancing. Rerun affected results whenever relevant inputs change.
 Run the smallest complete affected surface sequentially:
 
 1. each named narrow test or reproduction through its exact command
@@ -257,8 +268,7 @@ Cargo use are in [`TESTING.md`](../TESTING.md#which-lane-do-i-run).
 
 A red lane blocks completion whoever turned it red. If its fix needs a
 material change, return `SPEC_REVISION_REQUIRED` with the diagnosis after every
-unaffected item is complete. Use `BLOCKED` only for unavailable access or
-authority, or contradictory task mechanics under settled approved behavior.
+unaffected item is complete. Apply the [completion standard](#completion-standard) for `BLOCKED`.
 
 ## Final diff audit
 
@@ -294,8 +304,8 @@ correctness requires a new material decision. Name the contract or boundary
 affected and the exact decision needed.
 
 `BLOCKED` requires evidence that no in-scope solution remains because necessary
-access or external authority is unavailable, or contradictory task mechanics
-need correction under settled approved behavior. Difficulty, elapsed
+access, independent acceptance review or external authority is unavailable,
+or accepted proof or task mechanics need correction under settled behavior. Difficulty, elapsed
 time, partial progress, context compaction, a recoverable command failure,
 missing repository-managed setup, or a convenient handoff point do not qualify.
 

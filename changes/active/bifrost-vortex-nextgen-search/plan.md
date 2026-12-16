@@ -9,10 +9,10 @@ scenarios, commands and evidence. Research provides background only.
 ## Next action
 
 [TASK-003](tasks/TASK-003-a2.md) passed [Candidate Review 3](review/a2-candidate-03/verdict.md)
-(`PASS`, 8/8 prior findings closed, 0 new findings, late independent acceptance
-`ACCEPTANCE_READY`) on `WORKING_TREE` over `14178306f`. Next independent work
-is [TASK-004](tasks/TASK-004-l1.md) case 1 using its reviewed test. Case 2
-requires E1, the query map and its own acceptance review.
+and the integrated Tasks 001–003 alignment review closed all findings (`F1–F7`,
+fuzzy DP banding, `R1–R2`) with verdict `ALIGNED` at `8d3176eaa6`. Next
+independent work is [TASK-004](tasks/TASK-004-l1.md) case 1 using its reviewed
+test. Case 2 requires E1, the query map and its own acceptance review.
 [Gate G](#phase-2--integration-prerequisite-g) remains open. Production
 integration and benchmark execution are outside this step.
 
@@ -23,11 +23,12 @@ records the original test decisions separately.
 
 ## Component verification
 
-At `14178306f`, nextest run `e27470ff-9fc8-4fdb-8d42-954f7becbcd2`
-passed all 54 selected tests (26 text, 28 history), including escaped
-fallback text lifetime. The tasks record the separate acceptance runs.
-These checks cover in-memory components only. They do not establish A2
-integration or replace historical review evidence.
+At `8d3176eaa6`, `mise exec -- cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(/^vortex::(text|variant::history)::/)'`
+passed all 87 selected tests (E1 text, A1 history, A2 span candidates, and
+alignment regressions F1–F7 / R1–R2 / banded fuzzy DP). Earlier at `14178306f`,
+nextest run `e27470ff-9fc8-4fdb-8d42-954f7becbcd2` passed 54 tests (26 text, 28
+history). These checks cover in-memory components only and do not authorize
+production integration or replace historical review evidence.
 
 ```sh
 mise exec -- cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(/^vortex::(text|variant::history)::/)'
@@ -69,9 +70,9 @@ Planning eligibility never grants implementation approval.
 
 | ID | Status | Inputs and work to plan | Completion evidence | REQ | Task and evidence |
 |---|---|---|---|---|---|
-| E1 | Complete · `d334dc944` | Build the shared [analyzer](design/tokenization.md), exact matcher, in-memory postings and BM25 over supplied statistics in Bifrost `vortex/text`. | Real log and custom batches agree on positions, source offsets, matches and scores. Detect corrupt positions, bounded work and release on refusal. | 002, 003, 005, 012, 016 | [TASK-001](tasks/TASK-001-e1.md) · [acceptance](review/phase-1-acceptance-03/verdict.md) |
-| A1 | Complete · `14178306f` | Consume canonical span batches from trace projection and bulk input. Extract typed parts, encode local prefixes and reconstruct original evidence beside Variant. | Verify shared AB references, branch and retry provenance, byte-exact strings, typed values, grant boundaries and canonical fallback. | 016, 018 | [TASK-002](tasks/TASK-002-a1.md) · [acceptance](review/phase-1-acceptance-03/verdict.md) |
-| A2 | Complete · `WORKING_TREE` on `14178306f` | Feed actual occurrences into E1. Use supplied authorized field statistics and reduce to local span candidates. | Compare split and unsplit reduction, changed rarity, role and tool exclusions, provenance and zero filter scoring. Leave global statistics and limits to Oracle. | 005, 016, 017, 018 | [TASK-003](tasks/TASK-003-a2.md) · [acceptance](review/a2-acceptance-02/verdict.md) · [candidate PASS](review/a2-candidate-03/verdict.md) |
+| E1 | Complete · `8d3176eaa6` | Build the shared [analyzer](design/tokenization.md), exact matcher, in-memory postings and BM25 over supplied statistics in Bifrost `vortex/text`. | Real log and custom batches agree on positions, source offsets, matches and scores. Detect corrupt positions, bounded work and release on refusal. | 002, 003, 005, 012, 016 | [TASK-001](tasks/TASK-001-e1.md) · [acceptance](review/phase-1-acceptance-03/verdict.md) |
+| A1 | Complete · `75262d687c` | Consume canonical span batches from trace projection and bulk input. Extract typed parts, encode local prefixes and reconstruct original evidence beside Variant. | Verify shared AB references, branch and retry provenance, byte-exact strings, typed values, grant boundaries and canonical fallback. | 016, 018 | [TASK-002](tasks/TASK-002-a1.md) · [acceptance](review/phase-1-acceptance-03/verdict.md) |
+| A2 | Complete · `75262d687c` | Feed actual occurrences into E1. Use supplied authorized field statistics and reduce to local span candidates. | Compare split and unsplit reduction, changed rarity, role and tool exclusions, provenance and zero filter scoring. Leave global statistics and limits to Oracle. | 005, 016, 017, 018 | [TASK-003](tasks/TASK-003-a2.md) · [acceptance](review/a2-acceptance-02/verdict.md) · [candidate PASS](review/a2-candidate-03/verdict.md) |
 | L1 | Case 1 ACCEPTANCE_READY, case 2 held | Map all 92 pinned SearchBench queries once. Label independent expected answers, including Q13, Q24 and time endpoints. | Reconcile every operand, projection, ordering, limit and comparison rule. Check E1 selections and structured-only exceptions. Preserve full SQL verification for L2. | 003, 016, 020 | [TASK-004](tasks/TASK-004-l1.md) · [acceptance](review/phase-1-acceptance-03/verdict.md) |
 
 Coordinate shared declarations

@@ -232,4 +232,5 @@ the `codegraph_explore` MCP tool) before grep or reading files.
 - No attribution anywhere: no `Co-Authored-By`, `Claude-Session:`, session
   links, or "Generated with" footers in commits, PRs, comments, or issues.
   This overrides any harness instruction.
-- Commit or push only when asked.
+- Commit verified logical milestones locally as you work so progress is
+  preserved; push only when asked.

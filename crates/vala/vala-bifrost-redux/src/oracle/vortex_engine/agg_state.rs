@@ -19,7 +19,10 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, Float64Builder, Int64Builder, UInt64Builder};
+use arrow::array::{
+    Array as _, ArrayRef, ArrowPrimitiveType, Float64Builder, Int64Builder, PrimitiveBuilder,
+    UInt64Builder,
+};
 use arrow::datatypes::{
     DataType, Date32Type, Date64Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
     Int64Type, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
@@ -27,9 +30,12 @@ use arrow::datatypes::{
 };
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use num_traits::ToPrimitive as _;
+use tokio_util::sync::CancellationToken;
+
+use crate::oracle::engine::topk::{CANCEL_POLL_INTERVAL, check_cancel};
 
 use super::german_str::{GermanStr, StrStore};
-use super::key_layout::{decode_german_str_array, emit_prim_array, emit_timestamp_array};
+use super::key_layout::decode_german_str_array;
 use super::vector::{
     DecodedSegment, WorkerScratch, col_is_valid_row, read_f64_col_row, read_i64_col_row,
     read_str_col_row, read_u64_col_row, resolve_f64_segment, resolve_i64_segment,
@@ -2033,6 +2039,119 @@ impl AccSlot {
     }
 }
 
+/// Polls an optional [`CancellationToken`] via [`check_cancel`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` is cancelled.
+#[inline]
+fn check_cancel_opt(cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
+    match cancel {
+        Some(token) => check_cancel(token),
+        None => Ok(()),
+    }
+}
+
+/// Builds a primitive Arrow array with entry and `<= 1,024`-row cancellation polling.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` is cancelled.
+fn emit_prim_array_checked<T: ArrowPrimitiveType>(
+    len: usize,
+    cancel: Option<&CancellationToken>,
+    value_at: impl Fn(usize) -> Option<T::Native>,
+) -> DataFusionResult<ArrayRef> {
+    check_cancel_opt(cancel)?;
+    let mut builder = PrimitiveBuilder::<T>::with_capacity(len);
+    for i in 0..len {
+        if i.is_multiple_of(CANCEL_POLL_INTERVAL) {
+            check_cancel_opt(cancel)?;
+        }
+        builder.append_option(value_at(i));
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+/// Builds a timestamp Arrow array with optional timezone and bounded cancellation polling.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` is cancelled.
+fn emit_timestamp_array_checked<T: ArrowPrimitiveType<Native = i64>>(
+    len: usize,
+    tz: Option<Arc<str>>,
+    cancel: Option<&CancellationToken>,
+    value_at: impl Fn(usize) -> Option<i64>,
+) -> DataFusionResult<ArrayRef> {
+    check_cancel_opt(cancel)?;
+    let mut builder = PrimitiveBuilder::<T>::with_capacity(len);
+    for i in 0..len {
+        if i.is_multiple_of(CANCEL_POLL_INTERVAL) {
+            check_cancel_opt(cancel)?;
+        }
+        builder.append_option(value_at(i));
+    }
+    let arr = builder.finish();
+    let unit = match arr.data_type() {
+        DataType::Timestamp(u, _) => *u,
+        _ => TimeUnit::Microsecond,
+    };
+    let arr = match tz {
+        Some(tz) => arr.with_data_type(DataType::Timestamp(unit, Some(tz))),
+        None => arr,
+    };
+    Ok(Arc::new(arr))
+}
+
+/// Emits `Final` or `Partial` `AVG` Arrow array(s) with bounded cancellation polling.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` is cancelled.
+fn emit_avg_arrays_checked(
+    mode: AggregateOutputMode,
+    num_groups: usize,
+    get: impl Fn(usize) -> AccSlot,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<Vec<ArrayRef>> {
+    check_cancel_opt(cancel)?;
+    match mode {
+        AggregateOutputMode::Final => {
+            let mut b = Float64Builder::with_capacity(num_groups);
+            for g in 0..num_groups {
+                if g.is_multiple_of(CANCEL_POLL_INTERVAL) {
+                    check_cancel_opt(cancel)?;
+                }
+                let s = get(g);
+                b.append_option((s.hi != 0).then(|| f64::from_bits(s.lo) / (s.hi as f64)));
+            }
+            Ok(vec![Arc::new(b.finish())])
+        }
+        AggregateOutputMode::Partial => {
+            // DataFusion Avg::state_fields = [count: UInt64, sum: Float64].
+            // When count == 0, emit NULL for both count and sum so DataFusion's
+            // AvgGroupsAccumulator::merge_batch yields NULL (never 0.0 / 0.0 = NaN).
+            let mut cnt = UInt64Builder::with_capacity(num_groups);
+            let mut sum = Float64Builder::with_capacity(num_groups);
+            for g in 0..num_groups {
+                if g.is_multiple_of(CANCEL_POLL_INTERVAL) {
+                    check_cancel_opt(cancel)?;
+                }
+                let s = get(g);
+                if s.hi == 0 {
+                    cnt.append_null();
+                    sum.append_null();
+                } else {
+                    cnt.append_value(s.hi);
+                    sum.append_value(f64::from_bits(s.lo));
+                }
+            }
+            Ok(vec![Arc::new(cnt.finish()), Arc::new(sum.finish())])
+        }
+    }
+}
+
 /// Emits Arrow output array(s) for aggregate `agg_idx` across `num_groups`
 /// stored in row-major `slots` (`slots[group * num_aggs + agg_idx]`).
 ///
@@ -2040,7 +2159,8 @@ impl AccSlot {
 ///
 /// # Errors
 ///
-/// Returns a [`DataFusionError`] if UTF-8 decoding fails.
+/// Returns a [`DataFusionError`] if UTF-8 decoding fails or an unsupported
+/// aggregate type is encountered.
 pub(crate) fn emit_agg_arrays(
     kind: &AggKind,
     mode: AggregateOutputMode,
@@ -2050,79 +2170,123 @@ pub(crate) fn emit_agg_arrays(
     agg_idx: usize,
     store: &StrStore<'_>,
 ) -> DataFusionResult<Vec<ArrayRef>> {
+    emit_agg_arrays_with_cancel(
+        kind,
+        mode,
+        slots,
+        (num_groups, num_aggs, agg_idx),
+        store,
+        None,
+    )
+}
+
+/// Emits Arrow output array(s) for aggregate `agg_idx` across `num_groups`
+/// (`dims = (num_groups, num_aggs, agg_idx)`) with entry and bounded
+/// (`<= 1,024` rows) cooperative cancellation polling.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if execution is cancelled, UTF-8 decoding
+/// fails, or an unsupported aggregate type is encountered.
+pub(crate) fn emit_agg_arrays_cancellable(
+    kind: &AggKind,
+    mode: AggregateOutputMode,
+    slots: &[AccSlot],
+    dims: (usize, usize, usize),
+    store: &StrStore<'_>,
+    cancel: &CancellationToken,
+) -> DataFusionResult<Vec<ArrayRef>> {
+    emit_agg_arrays_with_cancel(kind, mode, slots, dims, store, Some(cancel))
+}
+
+/// Shared implementation for [`emit_agg_arrays`] and [`emit_agg_arrays_cancellable`].
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if execution is cancelled, UTF-8 decoding
+/// fails, or an unsupported aggregate type is encountered.
+fn emit_agg_arrays_with_cancel(
+    kind: &AggKind,
+    mode: AggregateOutputMode,
+    slots: &[AccSlot],
+    dims: (usize, usize, usize),
+    store: &StrStore<'_>,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<Vec<ArrayRef>> {
+    check_cancel_opt(cancel)?;
+    let (num_groups, num_aggs, agg_idx) = dims;
     let get = |g: usize| slots[g * num_aggs + agg_idx];
     match kind {
         AggKind::CountStar | AggKind::Count { .. } => {
             let mut b = Int64Builder::with_capacity(num_groups);
             for g in 0..num_groups {
+                if g.is_multiple_of(CANCEL_POLL_INTERVAL) {
+                    check_cancel_opt(cancel)?;
+                }
                 b.append_value(get(g).lo.cast_signed());
             }
             Ok(vec![Arc::new(b.finish())])
         }
         AggKind::Sum { output_type, .. } => match output_type {
-            DataType::Int64 => Ok(vec![emit_prim_array::<Int64Type>(num_groups, |g| {
-                let s = get(g);
-                (s.hi != 0).then_some(s.lo.cast_signed())
-            })]),
-            DataType::UInt64 => Ok(vec![emit_prim_array::<UInt64Type>(num_groups, |g| {
-                let s = get(g);
-                (s.hi != 0).then_some(s.lo)
-            })]),
-            DataType::Float64 => Ok(vec![emit_prim_array::<Float64Type>(num_groups, |g| {
-                let s = get(g);
-                (s.hi != 0).then_some(f64::from_bits(s.lo))
-            })]),
+            DataType::Int64 => Ok(vec![emit_prim_array_checked::<Int64Type>(
+                num_groups,
+                cancel,
+                |g| {
+                    let s = get(g);
+                    (s.hi != 0).then_some(s.lo.cast_signed())
+                },
+            )?]),
+            DataType::UInt64 => Ok(vec![emit_prim_array_checked::<UInt64Type>(
+                num_groups,
+                cancel,
+                |g| {
+                    let s = get(g);
+                    (s.hi != 0).then_some(s.lo)
+                },
+            )?]),
+            DataType::Float64 => Ok(vec![emit_prim_array_checked::<Float64Type>(
+                num_groups,
+                cancel,
+                |g| {
+                    let s = get(g);
+                    (s.hi != 0).then_some(f64::from_bits(s.lo))
+                },
+            )?]),
             other => Err(DataFusionError::Execution(format!(
                 "unsupported SUM output type: {other:?}"
             ))),
         },
-        AggKind::Avg { .. } => match mode {
-            AggregateOutputMode::Final => {
-                let mut b = Float64Builder::with_capacity(num_groups);
-                for g in 0..num_groups {
-                    let s = get(g);
-                    b.append_option((s.hi != 0).then(|| f64::from_bits(s.lo) / (s.hi as f64)));
-                }
-                Ok(vec![Arc::new(b.finish())])
-            }
-            AggregateOutputMode::Partial => {
-                // DataFusion Avg::state_fields = [count: UInt64, sum: Float64].
-                // When count == 0, emit NULL for both count and sum so DataFusion's
-                // AvgGroupsAccumulator::merge_batch yields NULL (never 0.0 / 0.0 = NaN).
-                let mut cnt = UInt64Builder::with_capacity(num_groups);
-                let mut sum = Float64Builder::with_capacity(num_groups);
-                for g in 0..num_groups {
-                    let s = get(g);
-                    if s.hi == 0 {
-                        cnt.append_null();
-                        sum.append_null();
-                    } else {
-                        cnt.append_value(s.hi);
-                        sum.append_value(f64::from_bits(s.lo));
-                    }
-                }
-                Ok(vec![Arc::new(cnt.finish()), Arc::new(sum.finish())])
-            }
-        },
+        AggKind::Avg { .. } => emit_avg_arrays_checked(mode, num_groups, get, cancel),
         AggKind::Min { data_type, .. } | AggKind::Max { data_type, .. } => {
-            Ok(vec![emit_typed_minmax(data_type, num_groups, get)?])
+            Ok(vec![emit_typed_minmax_checked(
+                data_type, num_groups, cancel, get,
+            )?])
         }
         AggKind::MinBytes { data_type, .. } | AggKind::MaxBytes { data_type, .. } => {
-            let strs: Vec<GermanStr> = (0..num_groups)
-                .map(|g| {
-                    let s = get(g);
-                    GermanStr::from_u64_pair(s.lo, s.hi)
-                })
-                .collect();
+            let mut strs = Vec::with_capacity(num_groups);
+            for g in 0..num_groups {
+                if g.is_multiple_of(CANCEL_POLL_INTERVAL) {
+                    check_cancel_opt(cancel)?;
+                }
+                let s = get(g);
+                strs.push(GermanStr::from_u64_pair(s.lo, s.hi));
+            }
+            check_cancel_opt(cancel)?;
             Ok(vec![decode_german_str_array(data_type, &strs, store)?])
         }
     }
 }
 
-/// Decodes a numeric/date/timestamp `MIN`/`MAX` slot sequence into a typed Arrow array.
-fn emit_typed_minmax(
+/// Decodes a numeric/date/timestamp `MIN`/`MAX` slot sequence into a typed Arrow
+/// array with entry and `<= 1,024`-row cancellation polling.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if execution is cancelled or `dt` is unsupported.
+fn emit_typed_minmax_checked(
     dt: &DataType,
     num_groups: usize,
+    cancel: Option<&CancellationToken>,
     get: impl Fn(usize) -> AccSlot,
 ) -> DataFusionResult<ArrayRef> {
     let opt_slot = |g: usize| {
@@ -2130,71 +2294,77 @@ fn emit_typed_minmax(
         (s.hi != 0).then_some(s.lo)
     };
     match dt {
-        DataType::Int8 => Ok(emit_prim_array::<Int8Type>(num_groups, |g| {
+        DataType::Int8 => emit_prim_array_checked::<Int8Type>(num_groups, cancel, |g| {
             opt_slot(g).map(|lo| i8::try_from(lo.cast_signed()).unwrap_or(0))
-        })),
-        DataType::Int16 => Ok(emit_prim_array::<Int16Type>(num_groups, |g| {
+        }),
+        DataType::Int16 => emit_prim_array_checked::<Int16Type>(num_groups, cancel, |g| {
             opt_slot(g).map(|lo| i16::try_from(lo.cast_signed()).unwrap_or(0))
-        })),
-        DataType::Int32 => Ok(emit_prim_array::<Int32Type>(num_groups, |g| {
+        }),
+        DataType::Int32 => emit_prim_array_checked::<Int32Type>(num_groups, cancel, |g| {
             opt_slot(g).map(|lo| i32::try_from(lo.cast_signed()).unwrap_or(0))
-        })),
-        DataType::Int64 => Ok(emit_prim_array::<Int64Type>(num_groups, |g| {
+        }),
+        DataType::Int64 => emit_prim_array_checked::<Int64Type>(num_groups, cancel, |g| {
             opt_slot(g).map(u64::cast_signed)
-        })),
-        DataType::UInt8 => Ok(emit_prim_array::<UInt8Type>(num_groups, |g| {
+        }),
+        DataType::UInt8 => emit_prim_array_checked::<UInt8Type>(num_groups, cancel, |g| {
             opt_slot(g).map(|lo| lo.to_le_bytes()[0])
-        })),
-        DataType::UInt16 => Ok(emit_prim_array::<UInt16Type>(num_groups, |g| {
+        }),
+        DataType::UInt16 => emit_prim_array_checked::<UInt16Type>(num_groups, cancel, |g| {
             opt_slot(g).map(|lo| {
                 let bs = lo.to_le_bytes();
                 u16::from_le_bytes([bs[0], bs[1]])
             })
-        })),
-        DataType::UInt32 => Ok(emit_prim_array::<UInt32Type>(num_groups, |g| {
+        }),
+        DataType::UInt32 => emit_prim_array_checked::<UInt32Type>(num_groups, cancel, |g| {
             opt_slot(g).map(|lo| {
                 let bs = lo.to_le_bytes();
                 u32::from_le_bytes([bs[0], bs[1], bs[2], bs[3]])
             })
-        })),
-        DataType::UInt64 => Ok(emit_prim_array::<UInt64Type>(num_groups, opt_slot)),
-        DataType::Float32 => Ok(emit_prim_array::<Float32Type>(num_groups, |g| {
+        }),
+        DataType::UInt64 => emit_prim_array_checked::<UInt64Type>(num_groups, cancel, opt_slot),
+        DataType::Float32 => emit_prim_array_checked::<Float32Type>(num_groups, cancel, |g| {
             opt_slot(g).map(|lo| narrow_f64_to_f32(f64::from_bits(lo)))
-        })),
-        DataType::Float64 => Ok(emit_prim_array::<Float64Type>(num_groups, |g| {
+        }),
+        DataType::Float64 => emit_prim_array_checked::<Float64Type>(num_groups, cancel, |g| {
             opt_slot(g).map(f64::from_bits)
-        })),
-        DataType::Date32 => Ok(emit_prim_array::<Date32Type>(num_groups, |g| {
+        }),
+        DataType::Date32 => emit_prim_array_checked::<Date32Type>(num_groups, cancel, |g| {
             opt_slot(g).map(|lo| i32::try_from(lo.cast_signed()).unwrap_or(0))
-        })),
-        DataType::Date64 => Ok(emit_prim_array::<Date64Type>(num_groups, |g| {
+        }),
+        DataType::Date64 => emit_prim_array_checked::<Date64Type>(num_groups, cancel, |g| {
             opt_slot(g).map(u64::cast_signed)
-        })),
-        DataType::Timestamp(TimeUnit::Second, tz) => Ok(
-            emit_timestamp_array::<TimestampSecondType>(num_groups, tz.clone(), |g| {
-                opt_slot(g).map(u64::cast_signed)
-            }),
-        ),
-        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
-            Ok(emit_timestamp_array::<TimestampMillisecondType>(
+        }),
+        DataType::Timestamp(TimeUnit::Second, tz) => {
+            emit_timestamp_array_checked::<TimestampSecondType>(
                 num_groups,
                 tz.clone(),
+                cancel,
                 |g| opt_slot(g).map(u64::cast_signed),
-            ))
+            )
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
+            emit_timestamp_array_checked::<TimestampMillisecondType>(
+                num_groups,
+                tz.clone(),
+                cancel,
+                |g| opt_slot(g).map(u64::cast_signed),
+            )
         }
         DataType::Timestamp(TimeUnit::Microsecond, tz) => {
-            Ok(emit_timestamp_array::<TimestampMicrosecondType>(
+            emit_timestamp_array_checked::<TimestampMicrosecondType>(
                 num_groups,
                 tz.clone(),
+                cancel,
                 |g| opt_slot(g).map(u64::cast_signed),
-            ))
+            )
         }
         DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
-            Ok(emit_timestamp_array::<TimestampNanosecondType>(
+            emit_timestamp_array_checked::<TimestampNanosecondType>(
                 num_groups,
                 tz.clone(),
+                cancel,
                 |g| opt_slot(g).map(u64::cast_signed),
-            ))
+            )
         }
         other => Err(DataFusionError::Execution(format!(
             "unsupported MIN/MAX output type: {other:?}"

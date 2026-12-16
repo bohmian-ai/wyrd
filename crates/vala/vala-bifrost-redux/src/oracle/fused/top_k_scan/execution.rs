@@ -1509,6 +1509,289 @@ impl Drop for Phase2LaneSessionGuard<'_> {
     }
 }
 
+/// Resolved column plan when an eligible predicated single-sort Q23 query
+/// routes Phase-2 late materialization through [`crate::oracle::vortex_scan::prepared_lanes::late_mat`].
+struct Q23PayloadPlan<'a> {
+    /// Source column name of the single deferred payload column.
+    payload_col: &'a str,
+    /// Output schema ordinal receiving the gathered payload column.
+    payload_out_idx: usize,
+    /// Optional output schema ordinal receiving the Phase-1 sort key column.
+    sort_out_idx: Option<usize>,
+}
+
+/// Returns `true` when `dt` can be reconstructed from [`vortex::scalar::Scalar`]s
+/// via `scalars_to_arrow_array`.
+fn is_q23_supported_payload_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Boolean
+    )
+}
+
+/// Resolves single-deferred-payload Q23 eligibility for `spec`, returning
+/// `None` for unpredicated, multi-sort, multi-payload, partitioned, or
+/// remapped queries so they stay on `CrossPartPositionalGatherer`.
+fn resolve_q23_payload_plan(spec: &TopKScanSpec) -> Option<Q23PayloadPlan<'_>> {
+    if spec.phase1_source.predicate().is_none()
+        || spec.sort_options.len() != 1
+        || spec.direct_emit_map.is_some()
+        || !spec.phase2_config.table_partition_cols().is_empty()
+        || spec.phase2_col_remap.is_some()
+    {
+        return None;
+    }
+    let fields = spec.output_schema.fields();
+    match fields.len() {
+        1 => is_q23_supported_payload_type(fields[0].data_type()).then_some(Q23PayloadPlan {
+            payload_col: fields[0].name().as_str(),
+            payload_out_idx: 0,
+            sort_out_idx: None,
+        }),
+        2 => {
+            let sort_dt = &spec.narrow_types[spec.sort_narrow_indices[0]];
+            let sort_out_idx = fields
+                .iter()
+                .position(|f| f.name() == &spec.leading_col_name && f.data_type() == sort_dt)?;
+            let payload_out_idx = 1 - sort_out_idx;
+            is_q23_supported_payload_type(fields[payload_out_idx].data_type()).then_some(
+                Q23PayloadPlan {
+                    payload_col: fields[payload_out_idx].name().as_str(),
+                    payload_out_idx,
+                    sort_out_idx: Some(sort_out_idx),
+                },
+            )
+        }
+        _ => None,
+    }
+}
+
+/// Opens all winning physical [`vortex::file::VortexFile`] handles and performs
+/// footer-based pre-admission BEFORE Q23 payload reading.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, missing `UncompressedSizeInBytes`
+/// footer metadata, file open failure, or memory refusal from
+/// `VortexTopKScanExec[phase2_fetch]`.
+async fn prepare_q23_vortex_files(
+    spec: &TopKScanSpec,
+    plan: &CompactedPhase2Plan,
+    handles: &Arc<Phase2FileHandles>,
+    object_store: &Arc<dyn datafusion::object_store::ObjectStore>,
+    phase2_res: &mut FusedReservation,
+    substrate: &TopKSubstrateMetrics,
+    cancel: &CancellationToken,
+) -> DataFusionResult<Vec<vortex::file::VortexFile>> {
+    let vx_session = spec.phase2_source.vortex_session();
+    let mut files = Vec::with_capacity(plan.num_files);
+    for win_idx in 0..plan.num_files {
+        check_cancelled(Some(cancel))?;
+        let vxf = if let Some(opened) = &handles.opened_files[win_idx] {
+            opened.as_ref().clone()
+        } else {
+            let fut = crate::oracle::vortex_scan::open_session_vortex_file(
+                vx_session,
+                object_store,
+                &handles.winning_files[win_idx],
+            );
+            let opened = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                res = fut => res?,
+            };
+            if !handles.opened_file_flags[win_idx].swap(true, AtomicOrdering::AcqRel) {
+                substrate.files_opened.add(1);
+            }
+            opened
+        };
+        files.push(vxf);
+    }
+
+    if !spec.phase2_varlen_col_names.is_empty() {
+        let mut admitted_est = 0_usize;
+        for task in &plan.file_tasks {
+            let base_file = &handles.winning_files[task.win_idx];
+            let Some(uncompressed) = footer_varlen_uncompressed_bytes(
+                files[task.win_idx].footer(),
+                &spec.phase2_varlen_col_names,
+            ) else {
+                return Err(DataFusionError::ResourcesExhausted(format!(
+                    "VortexTopKScanExec[phase2_fetch]: refusing Phase-2 payload materialization for {} because footer lacks exact UncompressedSizeInBytes statistics for all projected variable-length/nested columns ({:?})",
+                    base_file.object_meta.location, spec.phase2_varlen_col_names
+                )));
+            };
+            let file_bytes = usize::try_from(base_file.object_meta.size).unwrap_or(usize::MAX);
+            admitted_est = admitted_est.saturating_add(estimate_phase2_payload_bytes(
+                &spec.output_schema,
+                None,
+                task.row_ranks.len(),
+                file_bytes,
+                Phase2FooterBound::UncompressedBytes(uncompressed),
+            ));
+        }
+        phase2_res.sync_exact(phase2_res.reserved().max(admitted_est))?;
+    }
+    Ok(files)
+}
+
+/// Emits Q23 output columns in `<= TOP_K_DRAIN_BATCH_ROWS` chunks retained by
+/// `phase2_res`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if [`RecordBatch`] assembly or exact output
+/// memory reservation fails.
+fn finish_q23_batches(
+    output_schema: &SchemaRef,
+    q23: &Q23PayloadPlan<'_>,
+    sort_col: Option<ArrayRef>,
+    payload_col: ArrayRef,
+    mut phase2_res: FusedReservation,
+) -> DataFusionResult<RetainedBatches> {
+    let total_rows = payload_col.len();
+    let cols: Vec<ArrayRef> = match q23.sort_out_idx {
+        Some(sort_idx) => {
+            let sort_arr = sort_col.ok_or_else(|| {
+                DataFusionError::Internal("missing Q23 sort output column".to_owned())
+            })?;
+            if sort_idx == 0 {
+                vec![sort_arr, payload_col]
+            } else {
+                vec![payload_col, sort_arr]
+            }
+        }
+        None => vec![payload_col],
+    };
+    let batch_count = total_rows.div_ceil(TOP_K_DRAIN_BATCH_ROWS);
+    let mut out_batches = Vec::with_capacity(batch_count);
+    let mut total_bytes = 0_usize;
+    let mut off = 0_usize;
+    while off < total_rows {
+        let len = (total_rows - off).min(TOP_K_DRAIN_BATCH_ROWS);
+        let sliced: Vec<ArrayRef> = cols.iter().map(|c| c.slice(off, len)).collect();
+        let batch = RecordBatch::try_new(Arc::clone(output_schema), sliced)
+            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+        total_bytes = total_bytes.saturating_add(batch.get_array_memory_size());
+        out_batches.push(batch);
+        off = off.saturating_add(len);
+    }
+    drop(cols);
+    phase2_res.sync_exact(total_bytes)?;
+    Ok(RetainedBatches::from_parts(out_batches, vec![phase2_res]))
+}
+
+/// Executes Q23 single-deferred-payload Phase-2 gather directly through
+/// `vortex_scan::prepared_lanes::late_mat::gather_q23_winner_payload`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, admission failure, file I/O,
+/// or Arrow batch construction error.
+async fn execute_q23_late_mat_gather(
+    spec: &TopKScanSpec,
+    q23: Q23PayloadPlan<'_>,
+    compacted: (CompactedPhase2Plan, Arc<Phase2FileHandles>),
+    sort_col: Option<ArrayRef>,
+    mut phase2_res: FusedReservation,
+    env: Phase2RunEnv<'_>,
+    run_metrics: &TopKRunMetrics,
+) -> DataFusionResult<RetainedBatches> {
+    use crate::oracle::vortex_scan::prepared_lanes::late_mat::{
+        RowLocator, gather_q23_winner_payload,
+    };
+    use vortex::array::VortexSessionExecute as _;
+
+    let (plan, handles) = compacted;
+    let (object_store, pool, _, _, phase2_cancel) = env;
+    let vortex_files = prepare_q23_vortex_files(
+        spec,
+        &plan,
+        &handles,
+        object_store,
+        &mut phase2_res,
+        &run_metrics.substrate,
+        &phase2_cancel,
+    )
+    .await?;
+
+    let mut locators = vec![
+        RowLocator {
+            part_id: 0,
+            row_idx: 0,
+        };
+        plan.winners_len
+    ];
+    let mut bytes_read = 0_usize;
+    for task in &plan.file_tasks {
+        let part_id = u32::try_from(task.win_idx)
+            .map_err(|_| DataFusionError::Execution("Q23 file index exceeds u32".to_owned()))?;
+        bytes_read =
+            bytes_read.saturating_add(file_scanned_bytes(&handles.winning_files[task.win_idx]));
+        for &(row_idx, rank_pos) in &task.row_ranks {
+            locators[rank_pos] = RowLocator { part_id, row_idx };
+        }
+    }
+
+    let mut vx_ctx = spec.phase2_source.vortex_session().create_execution_ctx();
+    let admitted = gather_q23_winner_payload(
+        &vortex_files,
+        q23.payload_col,
+        &locators,
+        Some(pool),
+        &phase2_cancel,
+        &mut vx_ctx,
+    )
+    .await
+    .map_err(|e| match e {
+        DataFusionError::ResourcesExhausted(msg) => {
+            DataFusionError::ResourcesExhausted(format!("VortexTopKScanExec[phase2_fetch]: {msg}"))
+        }
+        other => other,
+    })?;
+    tracing::trace!(
+        payload_reserved_bytes = admitted.reserved_bytes(),
+        "VortexTopKScanExec phase2 winner payload gathered"
+    );
+
+    run_metrics.substrate.scans_built.add(plan.file_tasks.len());
+    run_metrics.substrate.bytes_read.add(bytes_read);
+    if let Some(counter) = &run_metrics.phase2_selected_rows {
+        counter.add(plan.winners_len);
+    }
+    if let Some(counter) = &run_metrics.payload_rows {
+        counter.add(plan.winners_len);
+    }
+
+    let payload_dt = spec.output_schema.field(q23.payload_out_idx).data_type();
+    let payload_arr = scalars_to_arrow_array(payload_dt, admitted.as_slice())?;
+    drop(admitted);
+    drop(vortex_files);
+    drop(handles);
+    drop(plan);
+    drop(locators);
+
+    finish_q23_batches(&spec.output_schema, &q23, sort_col, payload_arr, phase2_res)
+}
+
 /// Runs Phase 2 payload materialization over `winners` (`[skip..skip + fetch]`),
 /// dropping `all_winners` and `global_res` before sorting and compacting file
 /// handles strictly to winning files.
@@ -1532,13 +1815,23 @@ async fn execute_phase2_payload_gather(
     check_cancelled(Some(&phase2_cancel))?;
     let winners = &all_winners[spec.skip..];
     let winners_len = winners.len();
+    let q23_plan = resolve_q23_payload_plan(spec);
+    let q23_sort_col = match q23_plan.as_ref().and_then(|q| q.sort_out_idx) {
+        Some(idx) => Some(build_array_from_sort_vals(
+            winners,
+            0,
+            spec.output_schema.field(idx).data_type(),
+        )?),
+        None => None,
+    };
+
     let mut phase2_res = FusedReservation::new("VortexTopKScanExec[phase2_fetch]", pool);
-    let requests_bytes = winners_len.saturating_mul(size_of::<(u32, u64, usize)>());
-    phase2_res.sync_exact(requests_bytes)?;
-    let mut requests: Vec<(u32, u64, usize)> = Vec::with_capacity(winners_len);
-    for (rank_pos, entry) in winners.iter().enumerate() {
-        requests.push((entry.file_idx, entry.row_idx, rank_pos));
-    }
+    phase2_res.sync_exact(winners_len.saturating_mul(size_of::<(u32, u64, usize)>()))?;
+    let requests: Vec<(u32, u64, usize)> = winners
+        .iter()
+        .enumerate()
+        .map(|(rank_pos, entry)| (entry.file_idx, entry.row_idx, rank_pos))
+        .collect();
     drop(all_winners);
     drop(global_res);
 
@@ -1551,6 +1844,20 @@ async fn execute_phase2_payload_gather(
         sched_res,
         &mut phase2_res,
     )?;
+
+    if let Some(q23) = q23_plan {
+        let env2 = (object_store, pool, target_partitions, attempt_cancel, phase2_cancel);
+        return execute_q23_late_mat_gather(
+            spec,
+            q23,
+            (plan, phase2_handles),
+            q23_sort_col,
+            phase2_res,
+            env2,
+            run_metrics,
+        )
+        .await;
+    }
 
     let gather_concurrency = target_partitions.min(plan.file_tasks.len()).max(1);
     let active_requests_bytes = if gather_concurrency > 1 {

@@ -70,6 +70,7 @@ pub mod codec;
 pub mod dispatcher;
 #[cfg(test)]
 mod distinct_riders_tests;
+pub(crate) mod engine;
 pub(crate) mod exec;
 #[cfg(feature = "test-support")]
 pub mod fused;

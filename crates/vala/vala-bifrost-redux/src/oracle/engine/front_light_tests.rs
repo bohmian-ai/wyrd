@@ -1,0 +1,1142 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow::array::{Array as _, Int64Array, StringArray};
+use arrow::datatypes::{DataType, Field, Schema};
+use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+use datafusion::error::DataFusionError;
+use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::context::TaskContext;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::physical_plan::collect;
+use datafusion::prelude::SessionConfig;
+use object_store::memory::InMemory;
+use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStore, ObjectStoreExt as _};
+use tokio_util::sync::CancellationToken;
+use vortex::array::IntoArray as _;
+use vortex::arrow::ArrowSessionExt as _;
+use vortex::encodings::fastlanes::TileValidity;
+use vortex::file::WriteOptionsSessionExt as _;
+use vortex_datafusion::VortexSource;
+
+use super::{
+    CodeFingerprints, CodeKeyWindow, CodeWindow, CostAnchor, CostRatios, DictEntryValidity,
+    FrontCostFacts, FrontDecision, FrontKeyDesc, FrontLight, FrontPlan, LIGHT_KEYS_MAX_GROUPS,
+    LIGHT_MAX_CODES, LIGHT_MIN_CODES, light_dense_on, light_way_rows_per_code_on, snap_cost_ratio,
+};
+use crate::oracle::engine::block_store::BlockStore;
+use crate::oracle::engine::key::{
+    CodeRepresentative, FingerprintKeys, fp128_bytes, write_str_image,
+};
+use crate::oracle::engine::owner::{OwnerFold, PartitionInput as _};
+use crate::oracle::engine::region::{GroupKeyKind, OwnerPlan, OwnerRegion, RUN_OFF, ResultForm};
+use crate::oracle::engine::t1::{MachineFacts, T1, T1Plan};
+use crate::oracle::engine::topk::{KeyTieCmp, KeyWordOrder};
+use crate::oracle::engine::{FoldDesc, RecordDesc, SlotKind, open_record_keys, set_record_valid};
+use crate::oracle::fused::dictionary::countwalk::{DictGroupAggKind, DictTopKSpec};
+use crate::oracle::fused::grouped_exec::{
+    DictExecTestHooks, FusedDictGroupExec, FusedDictGroupSpec,
+};
+use crate::oracle::fused::planner::fuse_vortex_plans;
+use crate::oracle::fused::spec::AggregateOutputMode;
+use crate::oracle::fused::test_support::count_thread_allocations;
+use crate::oracle::memory::TrackedReservation;
+use crate::oracle::vortex_scan::prepared_lanes::dict::{PreparedDictBinding, PreparedDictOptions};
+use crate::oracle::vortex_scan::{
+    CachedFrontCodedFingerprintsEntry, FrontCodedDictCache, VortexAttemptContext,
+    extract_front_coded_fingerprints, oracle_vortex_session,
+    with_session_front_coded_cache_for_test,
+};
+use vortex::array::VortexSessionExecute as _;
+
+/// Builds a single-key nullable `(Count, MinCode)` descriptor and plan.
+fn single_str_layout() -> (RecordDesc, FrontPlan) {
+    let desc = RecordDesc::try_new(3, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), true)
+        .expect("desc");
+    let plan = FrontPlan::single_str(
+        desc.clone(),
+        0,
+        Some(1),
+        None,
+        true,
+        4_096,
+        FrontCostFacts::reference(),
+    )
+    .expect("plan");
+    (desc, plan)
+}
+
+/// Opens `T1` (`pbits = 3`, `8` partitions) and `BlockStore` for unit tests.
+fn open_t1_and_store<'a>(
+    buf: &'a mut [u64],
+    desc: &'a RecordDesc,
+    pool: &Arc<dyn MemoryPool>,
+) -> (T1<'a>, BlockStore) {
+    let t1_plan = T1Plan {
+        machine: MachineFacts::reference(),
+        pinned_partition_bits: Some(3),
+        ..T1Plan::default()
+    };
+    let t1 = T1::try_open(buf, desc, t1_plan).expect("t1");
+    let store =
+        BlockStore::new(8, desc.words, TrackedReservation::new("fl_test", pool)).expect("store");
+    (t1, store)
+}
+
+/// Generates deterministic `[u64; 2]` fingerprints `[lo, hi]`.
+fn make_fps(count: usize, seed: u64) -> Arc<[[u64; 2]]> {
+    let fps: Vec<[u64; 2]> = (0..count)
+        .map(|i| fp128_bytes(format!("k-{seed}-{i:06}").as_bytes()))
+        .collect();
+    Arc::from(fps)
+}
+
+/// Builds a [`CodeKeyWindow`] with all-valid entries.
+fn valid_kw<'a>(
+    codes: &'a [u32],
+    dict_len: usize,
+    dict_id: u64,
+    fps: &Arc<[[u64; 2]]>,
+) -> CodeKeyWindow<'a> {
+    CodeKeyWindow {
+        codes,
+        validity: TileValidity::AllValid,
+        dict_len,
+        dict_id,
+        dict_validity: DictEntryValidity::AllValid,
+        fingerprints: CodeFingerprints::ArcSlice(Arc::clone(fps)),
+    }
+}
+
+/// Folds all `8` partitions of `store` and returns `([fp0, fp1, flag], count, rep)`.
+fn fold_single_partition(
+    desc: &RecordDesc,
+    store: &BlockStore,
+    pool: &Arc<dyn MemoryPool>,
+) -> BTreeMap<[u64; 3], (u64, CodeRepresentative)> {
+    let mut map = BTreeMap::new();
+    let count_off = desc.slots[0].offset;
+    let rep_off = desc.slots[1].offset;
+    for part in 0..8_u32 {
+        if store.estimated_records(part) == 0 {
+            continue;
+        }
+        let owner_plan = OwnerPlan {
+            fold: FoldDesc::ordinary(desc.clone()),
+            group_key: GroupKeyKind::Bytes,
+            groups: 512,
+            rows: None,
+            pbits: 3,
+            result: ResultForm::Runs,
+            dense: None,
+            owners: 1,
+            table_cap_override: None,
+            key_cmp: Some(KeyTieCmp::uniform(KeyWordOrder::Fingerprint128, Some(2))),
+        };
+        let bytes = owner_plan.min_bytes().expect("min bytes").max(64 << 10);
+        let region = OwnerRegion::try_open(
+            TrackedReservation::new("fl_owner", pool),
+            bytes,
+            &owner_plan,
+        )
+        .expect("region");
+        let mut fold =
+            OwnerFold::try_open(owner_plan, region, CancellationToken::new()).expect("fold");
+        fold.fold_partition(part, store).expect("fold_partition");
+        let owned = fold.finish().expect("finish");
+        let words = owned.words();
+        let total_bytes = usize::try_from(words[3]).expect("usize");
+        if total_bytes > 0 {
+            for rec in words[RUN_OFF / 8..(RUN_OFF + total_bytes) / 8].chunks_exact(desc.words) {
+                map.insert(
+                    [rec[0], rec[1], rec[2]],
+                    (rec[count_off], CodeRepresentative::from_word(rec[rep_off])),
+                );
+            }
+        }
+    }
+    map
+}
+
+/// Opens a 2-key `FrontLight` instance, rejecting over-ceiling estimates.
+fn open_two_key_front_light<'a>(
+    storage: &'a mut [u64],
+    pool: &Arc<dyn MemoryPool>,
+) -> (RecordDesc, FrontLight<'a>) {
+    let mk_desc = RecordDesc::try_new(4, 4, &[SlotKind::Count, SlotKind::MinCode], Some(0), true)
+        .expect("mk desc");
+    let kd = [
+        FrontKeyDesc {
+            rep_slot: Some(1),
+            nonnull_count_slot: None,
+            nullable: false,
+        },
+        FrontKeyDesc {
+            rep_slot: None,
+            nonnull_count_slot: None,
+            nullable: false,
+        },
+    ];
+    let over_est = FrontPlan::try_new(
+        mk_desc.clone(),
+        0,
+        &kd,
+        LIGHT_KEYS_MAX_GROUPS + 1,
+        FrontCostFacts::reference(),
+    )
+    .expect("over est plan");
+    assert!(
+        FrontLight::try_open(storage, over_est)
+            .expect("open")
+            .is_declined()
+    );
+    let _ = pool;
+    let mk_plan = FrontPlan::try_new(mk_desc.clone(), 0, &kd, 64, FrontCostFacts::reference())
+        .expect("mk plan");
+    (
+        mk_desc,
+        FrontLight::try_open(storage, mk_plan).expect("open mk"),
+    )
+}
+
+/// Verifies multi-key admission (`product <= 1<<20`, `2*product <= rows`) and
+/// retention latching (`24*touched > 10*rows`).
+fn verify_multi_key_boundaries(
+    storage: &mut [u64],
+    fps: &Arc<[[u64; 2]]>,
+    pool: &Arc<dyn MemoryPool>,
+) {
+    let (mk_desc, mut mk_fl) = open_two_key_front_light(storage, pool);
+    let mut mk_t1_buf = vec![0_u64; 8_192];
+    let (mut t1, mut store) = open_t1_and_store(&mut mk_t1_buf, &mk_desc, pool);
+    let big_kw = valid_kw(&[0_u32], LIGHT_MAX_CODES + 1, 1, fps);
+    let one_kw = valid_kw(&[0_u32], 1, 2, fps);
+    let over = CodeWindow {
+        part_id: 0,
+        claim_rows: (LIGHT_MAX_CODES as u64) * 3,
+        window_rows: 1,
+        bounds: 0..1,
+        selection: None,
+        keys: &[big_kw, one_kw],
+    };
+    assert_eq!(
+        mk_fl.consume(over, &mut t1, &mut store).expect("over"),
+        FrontDecision::Declined
+    );
+
+    let k4_a = [0_u32, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
+    let k4_b = [0_u32, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0];
+    let w_bad = CodeWindow {
+        part_id: 0,
+        claim_rows: 31,
+        window_rows: 12,
+        bounds: 0..12,
+        selection: None,
+        keys: &[valid_kw(&k4_a, 4, 10, fps), valid_kw(&k4_b, 4, 20, fps)],
+    };
+    assert_eq!(
+        mk_fl.consume(w_bad, &mut t1, &mut store).expect("2*p"),
+        FrontDecision::Declined
+    );
+    verify_multi_key_retention(&mut mk_fl, fps, &k4_a, &k4_b, &mut t1, &mut store);
+}
+
+/// Verifies multi-key sparse admission followed by retention latching on flush.
+fn verify_multi_key_retention(
+    mk_fl: &mut FrontLight<'_>,
+    fps: &Arc<[[u64; 2]]>,
+    k4_a: &[u32],
+    k4_b: &[u32],
+    t1: &mut T1<'_>,
+    store: &mut BlockStore,
+) {
+    let w1 = CodeWindow {
+        part_id: 1,
+        claim_rows: 32,
+        window_rows: 10,
+        bounds: 0..10,
+        selection: None,
+        keys: &[
+            valid_kw(&k4_a[..10], 4, 11, fps),
+            valid_kw(&k4_b[..10], 4, 21, fps),
+        ],
+    };
+    assert_eq!(
+        mk_fl.consume(w1, t1, store).expect("admitted"),
+        FrontDecision::Consumed
+    );
+
+    let k5_a = [0_u32, 1, 2, 3, 0, 1, 2, 3, 0, 1];
+    let k5_b = [0_u32, 0, 0, 0, 1, 0, 0, 0, 0, 0];
+    let w2 = CodeWindow {
+        part_id: 2,
+        claim_rows: 32,
+        window_rows: 10,
+        bounds: 0..10,
+        selection: None,
+        keys: &[valid_kw(&k5_a, 4, 12, fps), valid_kw(&k5_b, 4, 22, fps)],
+    };
+    assert_eq!(
+        mk_fl.consume(w2, t1, store).expect("part 2"),
+        FrontDecision::Consumed
+    );
+
+    let w3 = CodeWindow {
+        part_id: 3,
+        claim_rows: 32,
+        window_rows: 10,
+        bounds: 0..10,
+        selection: None,
+        keys: &[
+            valid_kw(&k4_a[..10], 4, 13, fps),
+            valid_kw(&k4_b[..10], 4, 23, fps),
+        ],
+    };
+    assert_eq!(
+        mk_fl.consume(w3, t1, store).expect("latched"),
+        FrontDecision::Declined
+    );
+    assert!(mk_fl.is_declined());
+}
+
+#[test]
+fn claim_product_and_retention_boundaries() {
+    let (desc, plan) = single_str_layout();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let mut t1_buf = vec![0_u64; 8_192];
+    let (mut t1, mut store) = open_t1_and_store(&mut t1_buf, &desc, &pool);
+
+    let mut tiny_storage = vec![0_u64; LIGHT_MIN_CODES - 1];
+    assert!(matches!(
+        FrontLight::try_open(&mut tiny_storage, plan.clone()),
+        Err(DataFusionError::ResourcesExhausted(_))
+    ));
+
+    let mut storage = vec![0_u64; 4_096];
+    let mut fl = FrontLight::try_open(&mut storage, plan).expect("open");
+    let fps = make_fps(300, 1);
+    let codes = [0_u32; 100];
+    let kw = valid_kw(&codes, 300, 1, &fps);
+    assert_eq!(
+        fl.consume(
+            CodeWindow {
+                part_id: 0,
+                claim_rows: 99,
+                window_rows: 100,
+                bounds: 0..100,
+                selection: None,
+                keys: std::slice::from_ref(&kw),
+            },
+            &mut t1,
+            &mut store,
+        )
+        .expect("below threshold"),
+        FrontDecision::Declined
+    );
+    assert_eq!(
+        fl.consume(
+            CodeWindow {
+                part_id: 0,
+                claim_rows: 100,
+                window_rows: 100,
+                bounds: 0..100,
+                selection: None,
+                keys: std::slice::from_ref(&kw),
+            },
+            &mut t1,
+            &mut store,
+        )
+        .expect("at threshold"),
+        FrontDecision::Consumed
+    );
+    fl.finish(&mut t1, &mut store).expect("finish");
+    verify_multi_key_boundaries(&mut storage, &fps, &pool);
+}
+
+/// Runs one masked single-key walk and folds partition `0` for comparison.
+///
+/// `sizing` packs `[dict_len, groups, claim_rows]`.
+fn run_masked_walk(
+    desc: &RecordDesc,
+    codes: &[u32],
+    valids: &[bool],
+    fps: &Arc<[[u64; 2]]>,
+    sizing: [u64; 3],
+    pool: &Arc<dyn MemoryPool>,
+) -> BTreeMap<[u64; 3], (u64, CodeRepresentative)> {
+    let [dict_len, groups, claim_rows] = sizing;
+    let dict_len = usize::try_from(dict_len).expect("dict_len fits usize");
+    let mut t1_buf = vec![0_u64; 16_384];
+    let (mut t1, mut store) = open_t1_and_store(&mut t1_buf, desc, pool);
+    let plan = FrontPlan::single_str(
+        desc.clone(),
+        0,
+        Some(1),
+        None,
+        true,
+        groups,
+        FrontCostFacts::reference(),
+    )
+    .expect("plan");
+    let mut storage = vec![0_u64; 16_384];
+    let mut fl = FrontLight::try_open(&mut storage, plan).expect("open");
+    let kw = CodeKeyWindow {
+        codes,
+        validity: TileValidity::Mask(valids),
+        dict_len,
+        dict_id: 1,
+        dict_validity: DictEntryValidity::AllValid,
+        fingerprints: CodeFingerprints::ArcSlice(Arc::clone(fps)),
+    };
+    assert_eq!(
+        fl.consume(
+            CodeWindow {
+                part_id: 0,
+                claim_rows,
+                window_rows: codes.len() as u64,
+                bounds: 0..codes.len(),
+                selection: None,
+                keys: std::slice::from_ref(&kw),
+            },
+            &mut t1,
+            &mut store,
+        )
+        .expect("consume"),
+        FrontDecision::Consumed
+    );
+    fl.finish(&mut t1, &mut store).expect("finish fl");
+    t1.finish(&mut store).expect("finish t1");
+    fold_single_partition(desc, &store, pool)
+}
+
+#[test]
+fn dense_sparse_and_four_way_walks_agree() {
+    let (desc, _) = single_str_layout();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let codes: Vec<u32> = (0..300_usize)
+        .map(|i| u32::try_from(i % 20).expect("u32"))
+        .collect();
+    let valids: Vec<bool> = (0..300_usize).map(|i| i % 15 != 0).collect();
+    let fps = make_fps(5_000, 7);
+
+    let r_four_way = run_masked_walk(&desc, &codes, &valids, &fps, [64, 64, 300], &pool);
+    let r_sparse = run_masked_walk(&desc, &codes, &valids, &fps, [5_000, 5_000, 5_000], &pool);
+    let r_dense = run_masked_walk(&desc, &codes, &valids, &fps, [55, 5_000, 300], &pool);
+    assert_eq!(r_four_way, r_sparse);
+    assert_eq!(r_dense, r_sparse);
+    assert_eq!(r_sparse.get(&[0, 0, 1]).map(|x| x.0), Some(20));
+}
+
+#[test]
+fn part_change_flushes_and_clears_touched_codes() {
+    let (desc, plan) = single_str_layout();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let mut t1_buf = vec![0_u64; 8_192];
+    let (mut t1, mut store) = open_t1_and_store(&mut t1_buf, &desc, &pool);
+    let mut storage = vec![0_u64; 2_048];
+    let mut fl = FrontLight::try_open(&mut storage, plan).expect("open");
+    let fps0 = make_fps(16, 10);
+    let fps1 = make_fps(16, 20);
+    let kw0 = valid_kw(&[2_u32, 5, 5], 16, 10, &fps0);
+    let kw1 = valid_kw(&[1_u32, 2], 16, 11, &fps1);
+    let w0 = CodeWindow {
+        part_id: 0,
+        claim_rows: 16,
+        window_rows: 3,
+        bounds: 0..3,
+        selection: None,
+        keys: std::slice::from_ref(&kw0),
+    };
+    let w1 = CodeWindow {
+        part_id: 1,
+        claim_rows: 16,
+        window_rows: 2,
+        bounds: 0..2,
+        selection: None,
+        keys: std::slice::from_ref(&kw1),
+    };
+    assert_eq!(
+        fl.consume(w0, &mut t1, &mut store).expect("p0"),
+        FrontDecision::Consumed
+    );
+    assert_eq!(
+        fl.consume(w1, &mut t1, &mut store).expect("p1"),
+        FrontDecision::Consumed
+    );
+    fl.finish(&mut t1, &mut store).expect("finish fl");
+    t1.finish(&mut store).expect("finish t1");
+
+    let out = fold_single_partition(&desc, &store, &pool);
+    assert_eq!(
+        out.get(&[fps0[2][0], fps0[2][1], 0]),
+        Some(&(1, CodeRepresentative::new(0, 2)))
+    );
+    assert_eq!(
+        out.get(&[fps0[5][0], fps0[5][1], 0]),
+        Some(&(2, CodeRepresentative::new(0, 5)))
+    );
+    assert_eq!(
+        out.get(&[fps1[1][0], fps1[1][1], 0]),
+        Some(&(1, CodeRepresentative::new(1, 1)))
+    );
+    assert_eq!(
+        out.get(&[fps1[2][0], fps1[2][1], 0]),
+        Some(&(1, CodeRepresentative::new(1, 2)))
+    );
+}
+
+/// Builds a tagged front-coded `VarBinArray`, wraps it through
+/// `FrontCodedDictCache::decode_front_coded` (hash-only emptiness mode), and
+/// returns `(PreparedDictBinding, CachedFrontCodedFingerprintsEntry, keepalive_pool)`
+/// where `binding` is directly backed by that exact `entry`.
+fn build_prod_fp_binding_and_entry() -> (
+    Arc<PreparedDictBinding>,
+    Arc<CachedFrontCodedFingerprintsEntry>,
+    Arc<dyn MemoryPool>,
+    Arc<FrontCodedDictCache>,
+) {
+    use std::collections::HashMap;
+    use std::sync::RwLock;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::arrays::VarBinArray;
+    use vortex::array::dtype::{DType, Nullability};
+    use vortex::array::validity::Validity;
+    use vortex::buffer::ByteBuffer;
+
+    use crate::storage::file_cache::{ImmutableFileCache, ObjectIdentity};
+    use crate::storage::{SegmentExternalOwner, SegmentIdentity};
+
+    let strings: Vec<String> = (0..64_usize).map(|i| format!("fl-val-{i:03}")).collect();
+    let mut offsets = Vec::with_capacity(65);
+    offsets.push(0_u32);
+    let mut raw = Vec::new();
+    let mut prev: Option<&str> = None;
+    for (idx, cur) in strings.iter().enumerate() {
+        if idx % 32 == 0 {
+            raw.extend_from_slice(cur.as_bytes());
+        } else if let Some(p) = prev {
+            let shared = p
+                .bytes()
+                .zip(cur.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            raw.push(u8::try_from(shared).expect("u8"));
+            raw.extend_from_slice(&cur.as_bytes()[shared..]);
+        }
+        offsets.push(u32::try_from(raw.len()).expect("u32"));
+        prev = Some(cur.as_str());
+    }
+    let tagged = SegmentExternalOwner::tag_buffer(
+        ByteBuffer::from(raw),
+        SegmentIdentity {
+            tenant_id: *crate::oracle::exec::tests::FIXTURE_TENANT,
+            object: ObjectIdentity::from_path("fl_conv_unit.vortex", None),
+            segment_id: 901,
+        },
+        *blake3::hash(b"fl_conv_unit.vortex").as_bytes(),
+    );
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let attempt = VortexAttemptContext::new();
+    attempt.bind(None, Some(Arc::clone(&pool)));
+    attempt.bind_hash_only_emptiness_cols([20]);
+    let mut map = HashMap::new();
+    map.insert(
+        (
+            ObjectIdentity::from_path("fl_conv_unit.vortex", None),
+            901_u32,
+        ),
+        (20_u32, 0_u32),
+    );
+    let file_cache = Arc::new(ImmutableFileCache::new(16 << 20, None));
+    let fc_cache = Arc::new(FrontCodedDictCache::new(
+        file_cache,
+        attempt,
+        Arc::new(RwLock::new(map)),
+    ));
+    let session = with_session_front_coded_cache_for_test(
+        oracle_vortex_session().fork(),
+        Arc::clone(&fc_cache),
+    );
+    let mut exec_ctx = session.create_execution_ctx();
+    let fc_arr = VarBinArray::new(
+        PrimitiveArray::from_iter(offsets).into_array(),
+        tagged,
+        DType::Utf8(Nullability::NonNullable),
+        Validity::NonNullable,
+        &mut exec_ctx,
+    )
+    .into_array();
+    let wrapped = vortex::layout::layouts::dict::FrontCodedDictCache::decode_front_coded(
+        fc_cache.as_ref(),
+        fc_arr,
+        &mut exec_ctx,
+    )
+    .expect("decode_front_coded");
+    let entry = extract_front_coded_fingerprints(&wrapped).expect("wrapped entry");
+    let opts = PreparedDictOptions::new(FingerprintKeys::process(), true, false, true);
+    let binding = Arc::new(
+        PreparedDictBinding::from_values_array(&wrapped, opts, &mut exec_ctx).expect("binding"),
+    );
+    (binding, entry, pool, fc_cache)
+}
+
+/// Runs one `FrontLight` open + consume + finish conversion cycle under
+/// `count_thread_allocations`, optionally injecting a transient allocation as a
+/// positive control on the exact same execution path.
+fn run_measured_fl_conversion(
+    binding: &Arc<PreparedDictBinding>,
+    pool: &Arc<dyn MemoryPool>,
+    inject_alloc: bool,
+) -> (usize, BTreeMap<[u64; 3], (u64, CodeRepresentative)>) {
+    let (desc, plan) = single_str_layout();
+    let mut t1_buf = vec![0_u64; 16_384];
+    let (mut t1, mut store) = open_t1_and_store(&mut t1_buf, &desc, pool);
+    let mut storage = vec![0_u64; 4_096];
+    let codes: Vec<u32> = (0..256_u32).map(|i| i % 32).collect();
+    let kw = CodeKeyWindow {
+        codes: &codes,
+        validity: TileValidity::AllValid,
+        dict_len: 64,
+        dict_id: 1,
+        dict_validity: DictEntryValidity::AllValid,
+        fingerprints: CodeFingerprints::Binding(Arc::clone(binding)),
+    };
+    let win = CodeWindow {
+        part_id: 0,
+        claim_rows: 256,
+        window_rows: 256,
+        bounds: 0..256,
+        selection: None,
+        keys: std::slice::from_ref(&kw),
+    };
+    let ((), allocs) = count_thread_allocations(|| {
+        let mut fl = FrontLight::try_open(&mut storage, plan).expect("open");
+        if inject_alloc {
+            let b = std::hint::black_box(Box::new([1_u64, 2, 3, 4]));
+            std::hint::black_box(b);
+        }
+        assert_eq!(
+            fl.consume(win, &mut t1, &mut store).expect("consume"),
+            FrontDecision::Consumed
+        );
+        fl.finish(&mut t1, &mut store).expect("finish");
+    });
+    t1.finish(&mut store).expect("finish t1");
+    let folded = fold_single_partition(&desc, &store, pool);
+    (allocs, folded)
+}
+
+#[test]
+fn conversion_does_no_decode_scratch_or_allocation() {
+    let (binding, entry, _fc_pool, _fc_cache) = build_prod_fp_binding_and_entry();
+    let mut ctrl_scratch = entry.resolution_scratch();
+    entry.reset_resolve_block_calls();
+    entry
+        .with_resolved_entry_bytes(0, &mut ctrl_scratch, |b| {
+            assert_eq!(b, Some(b"fl-val-000".as_slice()));
+        })
+        .expect("decode positive control");
+    assert_eq!(
+        entry.resolve_block_calls(),
+        1,
+        "decode positive control must fire on actual binding entry"
+    );
+    entry.reset_resolve_block_calls();
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let (pos_allocs, _) = run_measured_fl_conversion(&binding, &pool, true);
+    assert!(
+        pos_allocs > 0,
+        "allocation positive control on FrontLight closure failed"
+    );
+    assert_eq!(entry.resolve_block_calls(), 0);
+
+    let (allocs, folded) = run_measured_fl_conversion(&binding, &pool, false);
+    assert_eq!(
+        allocs, 0,
+        "FrontLight consume+conversion must allocate 0 heap bytes"
+    );
+    assert_eq!(
+        entry.resolve_block_calls(),
+        0,
+        "FrontLight must never decode dictionary strings from binding entry"
+    );
+    assert_eq!(
+        folded.len(),
+        32,
+        "positive conversion must convert all 32 distinct codes"
+    );
+    assert_eq!(folded.values().map(|(c, _)| *c).sum::<u64>(), 256);
+}
+
+#[test]
+fn decline_and_pool_exhaustion_preserve_rows() {
+    let (desc, plan) = single_str_layout();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let mut t1_buf = vec![0_u64; 8_192];
+    let (mut t1, mut store) = open_t1_and_store(&mut t1_buf, &desc, &pool);
+    let mut storage = vec![0_u64; 2_048];
+    let mut fl = FrontLight::try_open(&mut storage, plan.clone()).expect("open");
+    let fps = make_fps(120, 42);
+    let codes = [3_u32; 30];
+    let kw = valid_kw(&codes, 120, 1, &fps);
+    let decl_win = CodeWindow {
+        part_id: 0,
+        claim_rows: 30,
+        window_rows: 30,
+        bounds: 0..30,
+        selection: None,
+        keys: std::slice::from_ref(&kw),
+    };
+    assert_eq!(
+        fl.consume(decl_win, &mut t1, &mut store).expect("declined"),
+        FrontDecision::Declined
+    );
+    let mut rec = vec![0_u64; desc.words];
+    let mut keys = [0_u64; 3];
+    for &c in &codes {
+        write_str_image(fps[c as usize], false, true, &mut keys).expect("img");
+        open_record_keys(&desc, &mut rec, &keys);
+        rec[desc.slots[0].offset] = 1;
+        set_record_valid(&desc, &mut rec, 0);
+        rec[desc.slots[1].offset] = CodeRepresentative::new(0, c).word();
+        set_record_valid(&desc, &mut rec, 1);
+        t1.push(&rec, &mut store).expect("fallback row");
+    }
+    fl.finish(&mut t1, &mut store).expect("finish fl");
+    t1.finish(&mut store).expect("finish t1");
+    assert_eq!(
+        fold_single_partition(&desc, &store, &pool)
+            .get(&[fps[3][0], fps[3][1], 0])
+            .map(|x| x.0),
+        Some(30)
+    );
+
+    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128));
+    let mut tiny_t1_buf = vec![0_u64; 2_048];
+    let (mut tiny_t1, mut tiny_store) = open_t1_and_store(&mut tiny_t1_buf, &desc, &tight);
+    let mut tiny_fl = FrontLight::try_open(&mut storage, plan).expect("open");
+    let many_codes: Vec<u32> = (0..1_500_u32).collect();
+    let many_fps = make_fps(1_500, 77);
+    let many_kw = valid_kw(&many_codes, 1_500, 9, &many_fps);
+    let many_win = CodeWindow {
+        part_id: 0,
+        claim_rows: 1_500,
+        window_rows: 1_500,
+        bounds: 0..1_500,
+        selection: None,
+        keys: std::slice::from_ref(&many_kw),
+    };
+    let _ = tiny_fl.consume(many_win, &mut tiny_t1, &mut tiny_store);
+    let err = tiny_fl
+        .finish(&mut tiny_t1, &mut tiny_store)
+        .and_then(|()| tiny_t1.finish(&mut tiny_store))
+        .expect_err("tight pool must exhaust");
+    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+    drop(tiny_store);
+    assert_eq!(tight.reserved(), 0);
+}
+
+/// Builds a two-file Vortex fixture and expected `(COUNT(*), COUNT(url))` map.
+async fn build_grouped_plan_fixture(
+    vx: &vortex::session::VortexSession,
+    mem_store: &Arc<dyn ObjectStore>,
+) -> (Vec<PartitionedFile>, BTreeMap<Option<String>, (i64, i64)>) {
+    let mut expected: BTreeMap<Option<String>, (i64, i64)> = BTreeMap::new();
+    let mut files = Vec::new();
+    for f_idx in 0..2_usize {
+        let vals: Vec<Option<String>> = (0..400_usize)
+            .map(|r| (r % 25 != 0).then(|| format!("https://wyrd.dev/item/{}", r % 30)))
+            .collect();
+        for v in &vals {
+            let entry = expected.entry(v.clone()).or_insert((0, 0));
+            entry.0 += 1;
+            if v.is_some() {
+                entry.1 += 1;
+            }
+        }
+        let arr = Arc::new(StringArray::from(vals));
+        let rb = arrow::record_batch::RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)])),
+            vec![arr],
+        )
+        .expect("rb");
+        let rb_schema = rb.schema();
+        let st = vx
+            .arrow()
+            .from_arrow_record_batch(rb, &rb_schema)
+            .expect("from arrow");
+        let mut bytes = Vec::new();
+        vx.write_options()
+            .write(&mut bytes, st.to_array_stream())
+            .await
+            .expect("write vortex");
+        let path = format!("fl_test_{f_idx}.vortex");
+        let file_len = u64::try_from(bytes.len()).expect("len");
+        mem_store
+            .put(&ObjectPath::from(path.as_str()), bytes.into())
+            .await
+            .expect("put");
+        files.push(PartitionedFile::new(path, file_len));
+    }
+    (files, expected)
+}
+
+/// Extracts `(Option<String>, (c_all, c_nn))` rows from grouped output batches.
+fn extract_grouped_rows(
+    batches: &[arrow::record_batch::RecordBatch],
+) -> Vec<(Option<String>, (i64, i64))> {
+    batches
+        .iter()
+        .flat_map(|b| {
+            let k = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8");
+            let c0 = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64");
+            let c1 = b
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64");
+            (0..b.num_rows()).map(|i| {
+                (
+                    (!k.is_null(i)).then(|| k.value(i).to_owned()),
+                    (c0.value(i), c1.value(i)),
+                )
+            })
+        })
+        .collect()
+}
+
+/// Builds a deterministic [`FusedDictGroupExec`] over the two-file Vortex fixture.
+fn make_grouped_exec_fixture(
+    vx: vortex::session::VortexSession,
+    files: Vec<PartitionedFile>,
+    top_k: Option<DictTopKSpec>,
+    hooks: Option<DictExecTestHooks>,
+) -> Arc<FusedDictGroupExec> {
+    let schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
+    let out_schema = Arc::new(Schema::new(vec![
+        Field::new("url", DataType::Utf8, true),
+        Field::new("c_all", DataType::Int64, false),
+        Field::new("c_nn", DataType::Int64, false),
+    ]));
+    let vx_source = Arc::new(VortexSource::new(
+        datafusion_datasource::TableSchema::from(Arc::clone(&schema)),
+        vx,
+    ));
+    let url = ObjectStoreUrl::parse("memory://").expect("url");
+    let fsc = FileScanConfigBuilder::new(url, Arc::clone(&vx_source) as Arc<_>)
+        .with_file_group(FileGroup::new(files))
+        .build();
+    let mut exec = FusedDictGroupExec::from_spec(FusedDictGroupSpec {
+        file_scan_config: fsc,
+        vortex_source: vx_source,
+        source_scan_col: 0,
+        source_field: Arc::clone(&schema.fields()[0]),
+        key_expr: None,
+        key_output_type: DataType::Utf8,
+        output_mode: AggregateOutputMode::Single,
+        aggs: vec![DictGroupAggKind::CountStar, DictGroupAggKind::CountSameCol],
+        output_schema: out_schema,
+        has_filter: false,
+    })
+    .with_top_k(top_k);
+    if let Some(h) = hooks {
+        exec = exec.with_test_hooks(h);
+    }
+    Arc::new(exec)
+}
+
+/// Builds a DataFusion [`TaskContext`] backed by `pool` and `mem_store`.
+fn make_grouped_task_ctx(
+    mem_store: Arc<dyn ObjectStore>,
+    pool: Arc<dyn MemoryPool>,
+    partitions: usize,
+) -> Arc<TaskContext> {
+    let url = ObjectStoreUrl::parse("memory://").expect("url");
+    let rt = RuntimeEnvBuilder::new()
+        .with_memory_pool(pool)
+        .build_arc()
+        .expect("rt");
+    rt.register_object_store(url.as_ref(), mem_store);
+    let state = SessionStateBuilder::new()
+        .with_config(SessionConfig::new().with_target_partitions(partitions))
+        .with_runtime_env(rt)
+        .build();
+    Arc::new(TaskContext::from(&state))
+}
+
+/// Finds the first [`FusedDictGroupExec`] node inside a physical plan tree.
+fn find_fused_dict_group_node(
+    plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+) -> Option<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+    if plan.name() == "FusedDictGroupExec" {
+        return Some(Arc::clone(plan));
+    }
+    plan.children()
+        .iter()
+        .find_map(|c| find_fused_dict_group_node(c))
+}
+
+/// Executes grouped SQL with `ORDER BY ... LIMIT 12 OFFSET 4` through `fuse_vortex_plans`
+/// and verifies exact typed SQL parity against `expected` and real `FusedDictGroupExec` execution.
+async fn verify_grouped_sql_offset_parity(
+    vx: &vortex::session::VortexSession,
+    mem_store: &Arc<dyn ObjectStore>,
+    files: Vec<PartitionedFile>,
+    expected: &BTreeMap<Option<String>, (i64, i64)>,
+) {
+    let schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    let url = ObjectStoreUrl::parse("memory://").expect("url");
+    let rt = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .build_arc()
+        .expect("rt");
+    rt.register_object_store(url.as_ref(), Arc::clone(mem_store));
+    let ctx = datafusion::prelude::SessionContext::new_with_config_rt(
+        SessionConfig::new().with_target_partitions(2),
+        rt,
+    );
+    let format = Arc::new(vortex_datafusion::VortexFormat::new(vx.clone()));
+    let provider = datafusion::datasource::listing::ListingTable::try_new(
+        datafusion::datasource::listing::ListingTableConfig::new(
+            datafusion::datasource::listing::ListingTableUrl::parse("memory:///").expect("tbl"),
+        )
+        .with_listing_options(
+            datafusion::datasource::listing::ListingOptions::new(format)
+                .with_file_extension(".vortex"),
+        )
+        .with_schema(schema),
+    )
+    .expect("tbl");
+    ctx.register_table("t", Arc::new(provider)).expect("reg");
+    let _ = files;
+    let sql = "SELECT url, COUNT(*) AS c_all, COUNT(url) AS c_nn FROM t GROUP BY url ORDER BY c_all DESC, url ASC NULLS LAST LIMIT 12 OFFSET 4";
+    let fused = fuse_vortex_plans(
+        ctx.sql(sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan"),
+    );
+    let dict_node =
+        find_fused_dict_group_node(&fused).expect("OFFSET query must select FusedDictGroupExec");
+    let batches = collect(fused, ctx.task_ctx()).await.expect("collect sql");
+    assert!(
+        dict_node
+            .metrics()
+            .and_then(|m| m.output_rows())
+            .is_some_and(|rows| rows > 0),
+        "FusedDictGroupExec must execute and emit rows for OFFSET query"
+    );
+    let mut exp_vec: Vec<_> = expected.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    exp_vec.sort_by(|a, b| {
+        b.1.0.cmp(&a.1.0).then_with(|| match (&a.0, &b.0) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (Some(x), Some(y)) => x.cmp(y),
+        })
+    });
+    assert_eq!(extract_grouped_rows(&batches), exp_vec[4..16].to_vec());
+    drop(batches);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Verifies mid-execution barrier cancellation and tight-pool OOM settle to `0`.
+async fn verify_grouped_cancel_and_oom_release(
+    vx: &vortex::session::VortexSession,
+    mem_store: &Arc<dyn ObjectStore>,
+    files: Vec<PartitionedFile>,
+) {
+    let cancel = CancellationToken::new();
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let hooks = DictExecTestHooks {
+        worker_barrier: Some(Arc::clone(&barrier)),
+        cancel_override: Some(cancel.clone()),
+        ..DictExecTestHooks::default()
+    };
+    let c_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    let exec_c = make_grouped_exec_fixture(vx.clone(), files.clone(), None, Some(hooks));
+    let task_c = make_grouped_task_ctx(Arc::clone(mem_store), Arc::clone(&c_pool), 2);
+    let jh = tokio::spawn(async move { collect(exec_c, task_c).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while c_pool.reserved() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("workers should admit memory before cancel");
+    assert!(c_pool.reserved() > 0);
+    cancel.cancel();
+    assert!(jh.await.expect("join").is_err(), "cancelled run must error");
+    assert_eq!(c_pool.reserved(), 0, "cancel must settle pool to 0");
+
+    let oom_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024));
+    let exec_o = make_grouped_exec_fixture(vx.clone(), files, None, None);
+    let task_o = make_grouped_task_ctx(Arc::clone(mem_store), Arc::clone(&oom_pool), 2);
+    let oom_err = collect(exec_o, task_o).await.expect_err("OOM must fail");
+    assert!(matches!(oom_err, DataFusionError::ResourcesExhausted(_)));
+    assert_eq!(oom_pool.reserved(), 0, "OOM must settle pool to 0");
+}
+
+#[tokio::test]
+async fn grouped_plan_matches_sql_and_releases_output() {
+    let vx = crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mem_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (files, expected) = build_grouped_plan_fixture(&vx, &mem_store).await;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    let exec = make_grouped_exec_fixture(
+        vx.clone(),
+        files.clone(),
+        Some(DictTopKSpec {
+            limit: 12,
+            count_agg_idx: 0,
+            key_tie_break: Some((false, false)),
+        }),
+        None,
+    );
+    let batches = collect(
+        exec,
+        make_grouped_task_ctx(Arc::clone(&mem_store), Arc::clone(&pool), 2),
+    )
+    .await
+    .expect("collect");
+    let mut exp_vec: Vec<_> = expected.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    exp_vec.sort_by(|a, b| {
+        b.1.0.cmp(&a.1.0).then_with(|| match (&a.0, &b.0) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (Some(x), Some(y)) => x.cmp(y),
+        })
+    });
+    assert_eq!(extract_grouped_rows(&batches), exp_vec[..12].to_vec());
+    drop(batches);
+    assert_eq!(pool.reserved(), 0);
+    verify_grouped_sql_offset_parity(&vx, &mem_store, files.clone(), &expected).await;
+    verify_grouped_cancel_and_oom_release(&vx, &mem_store, files).await;
+}
+
+/// Verifies 2-key [`FrontLight`] conversion with host machine facts and 32-code lookahead.
+fn verify_multi_key_lookahead_parity(
+    storage: &mut [u64],
+    t1_buf: &mut [u64],
+    fps: &Arc<[[u64; 2]]>,
+    pool: &Arc<dyn MemoryPool>,
+) {
+    let mk_desc = RecordDesc::try_new(
+        5,
+        5,
+        &[SlotKind::Count, SlotKind::MinCode, SlotKind::MinCode],
+        Some(0),
+        true,
+    )
+    .expect("mk");
+    let kd = [
+        FrontKeyDesc {
+            rep_slot: Some(1),
+            nonnull_count_slot: None,
+            nullable: true,
+        },
+        FrontKeyDesc {
+            rep_slot: Some(2),
+            nonnull_count_slot: None,
+            nullable: true,
+        },
+    ];
+    let mk_plan = FrontPlan::try_new(mk_desc.clone(), 0, &kd, 64, FrontCostFacts::detect_host())
+        .expect("mk plan");
+    let (mut mk_t1, mut mk_store) = open_t1_and_store(t1_buf, &mk_desc, pool);
+    let mut mk_fl = FrontLight::try_open(storage, mk_plan).expect("open mk");
+    let mk_codes: Vec<u32> = (0..96_u32).map(|i| i % 4).collect();
+    let mk_w = CodeWindow {
+        part_id: 0,
+        claim_rows: 96,
+        window_rows: 96,
+        bounds: 0..96,
+        selection: None,
+        keys: &[
+            valid_kw(&mk_codes, 4, 1, fps),
+            valid_kw(&mk_codes, 4, 2, fps),
+        ],
+    };
+    assert_eq!(
+        mk_fl
+            .consume(mk_w, &mut mk_t1, &mut mk_store)
+            .expect("mk consume"),
+        FrontDecision::Consumed
+    );
+    mk_fl.finish(&mut mk_t1, &mut mk_store).expect("mk finish");
+    mk_t1.finish(&mut mk_store).expect("mk t1");
+    let total_recs: usize = (0..8_u32).map(|p| mk_store.estimated_records(p)).sum();
+    assert_eq!(total_recs, 4);
+}
+
+#[test]
+fn bounded_cancel_and_multi_key_lookahead_preserve_parity() {
+    let (desc, base_plan) = single_str_layout();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let plan = base_plan.with_cancel(Some(cancel));
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let mut t1_buf = vec![0_u64; 8_192];
+    let (mut t1, mut store) = open_t1_and_store(&mut t1_buf, &desc, &pool);
+    let mut storage = vec![0_u64; 4_096];
+    let mut fl = FrontLight::try_open(&mut storage, plan).expect("open");
+    let fps = make_fps(64, 5);
+    let codes: Vec<u32> = (0..128_u32).map(|i| i % 16).collect();
+    let kw = valid_kw(&codes, 64, 1, &fps);
+    let win = CodeWindow {
+        part_id: 0,
+        claim_rows: 128,
+        window_rows: 128,
+        bounds: 0..128,
+        selection: None,
+        keys: &[kw],
+    };
+    assert!(
+        fl.consume(win, &mut t1, &mut store).is_err(),
+        "pre-cancelled FrontLight must abort"
+    );
+    drop((t1, fl));
+    verify_multi_key_lookahead_parity(&mut storage, &mut t1_buf, &fps, &pool);
+}
+
+#[test]
+fn machine_cost_ratios_adjust_front_thresholds() {
+    assert_eq!(snap_cost_ratio(1.05), 1.0);
+    assert_eq!(snap_cost_ratio(0.5), 0.5);
+    assert_eq!(light_dense_on(&CostRatios::ONE), 3);
+    assert_eq!(light_way_rows_per_code_on(&CostRatios::ONE), 4);
+
+    let gather_fast = CostRatios([1.0, 0.5, 1.0]);
+    assert_eq!(light_dense_on(&gather_fast), 2);
+    let update_slow = CostRatios([1.0, 1.0, 2.0]);
+    assert_eq!(light_way_rows_per_code_on(&update_slow), 2);
+
+    let facts = FrontCostFacts::from_topology_and_ratios(32 << 10, 2, &CostRatios([1.0, 0.5, 2.0]));
+    assert_eq!(facts.l1_share_bytes, 16 << 10);
+    assert_eq!(facts.ways_max_codes(), 1_024);
+    assert_eq!(facts.light_dense, 2);
+    assert_eq!(facts.way_rows_per_code, 2);
+
+    let host = FrontCostFacts::detect_host();
+    assert!(host.l1_share_bytes >= 16);
+    assert!(host.light_dense >= 1);
+    assert!(host.way_rows_per_code >= 1);
+    let _ = CostAnchor::Read;
+}

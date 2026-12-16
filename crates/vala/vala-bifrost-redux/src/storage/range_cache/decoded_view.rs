@@ -185,63 +185,6 @@ pub(super) enum DecodedDictBacking {
     },
 }
 
-/// Lazily computed canonical per-entry 64-bit hashes for a cache-resident
-/// `VarBinView` dictionary, paired with its optional Oracle metadata-memory
-/// reservation.
-pub(super) struct CachedVarBinViewHashes {
-    /// Canonical `LocalByteHasher::with_seed(BYTE_HASHER_SEED)` hash per entry.
-    pub(super) hashes: Box<[u64]>,
-    /// Optional Oracle metadata-memory reservation released when the owning
-    /// [`CachedDecodedVarBinView`] drops.
-    pub(super) _reservation: Option<MetadataReservation>,
-}
-
-/// Computes canonical per-entry 64-bit hashes for a [`VarBinViewArray`] using
-/// `LocalByteHasher::with_seed(BYTE_HASHER_SEED)` without per-entry
-/// `ByteBuffer` clones.
-///
-/// Consults `validity` before dereferencing any view so `NULL` slots never
-/// touch potentially uninitialized or out-of-range buffer references (storing
-/// positional `0_u64` entries instead). Uses checked buffer/range indexing for
-/// valid entries, returning `None` if any valid view is out of bounds.
-///
-/// Returns `Some((hashes, valid_hashed_count))` on success.
-#[must_use]
-pub(super) fn compute_varbinview_entry_hashes(
-    array: &VarBinViewArray,
-    validity: &Mask,
-) -> Option<(Box<[u64]>, usize)> {
-    let views = array.views();
-    if matches!(validity, Mask::AllFalse(_)) {
-        return Some((vec![0_u64; views.len()].into_boxed_slice(), 0));
-    }
-    let hasher = datafusion::common::hash_utils::LocalByteHasher::with_seed(
-        crate::oracle::fused::keys::strings::BYTE_HASHER_SEED,
-    );
-    let all_valid = matches!(validity, Mask::AllTrue(_));
-    let buffers: Vec<&[u8]> = (0..array.data_buffers().len())
-        .map(|idx| array.buffer(idx).as_slice())
-        .collect();
-    let mut hashes = Vec::with_capacity(views.len());
-    let mut computed_valid = 0_usize;
-    for (idx, view) in views.iter().enumerate() {
-        if !all_valid && !validity.value(idx) {
-            hashes.push(0_u64);
-            continue;
-        }
-        let slice: &[u8] = if view.is_inlined() {
-            view.as_inlined().value()
-        } else {
-            let vref = view.as_view();
-            let buf = buffers.get(vref.buffer_index as usize)?;
-            buf.get(vref.as_range())?
-        };
-        hashes.push(hasher.hash_bytes(slice));
-        computed_valid = computed_valid.saturating_add(1);
-    }
-    Some((hashes.into_boxed_slice(), computed_valid))
-}
-
 /// Owned, immutable canonical decoded dictionary paired with its full
 /// retained-memory byte size and optional [`DecodedOnPairCache`]
 /// [`MetadataReservation`] or borrower-pinned [`FlatDict`] reservation.
@@ -253,12 +196,8 @@ pub struct CachedDecodedVarBinView {
     /// Optional Oracle metadata-memory reservation owned by this `Arc`.
     cache_reservation: Option<MetadataReservation>,
     /// Cache key in [`DecodedOnPairCache`] when this `VarBinView` entry is
-    /// cache-resident, used to charge lazy [`Self::vbv_entry_hashes`] against
-    /// the owning shard's byte budget and eviction accounting.
+    /// cache-resident.
     pub(super) cache_key: Option<DecodedOnPairKey>,
-    /// Lazily computed per-entry 64-bit hashes for cache-resident
-    /// `DecodedDictBacking::VarBinView` entries.
-    pub(super) vbv_entry_hashes: OnceLock<CachedVarBinViewHashes>,
 }
 
 impl CachedDecodedVarBinView {
@@ -272,7 +211,6 @@ impl CachedDecodedVarBinView {
             retained_bytes,
             cache_reservation: None,
             cache_key: None,
-            vbv_entry_hashes: OnceLock::new(),
         }
     }
 
@@ -289,7 +227,6 @@ impl CachedDecodedVarBinView {
             retained_bytes,
             cache_reservation: None,
             cache_key: None,
-            vbv_entry_hashes: OnceLock::new(),
         }
     }
 
@@ -306,13 +243,11 @@ impl CachedDecodedVarBinView {
             retained_bytes,
             cache_reservation,
             cache_key: None,
-            vbv_entry_hashes: OnceLock::new(),
         }
     }
 
     /// Wraps a measured [`VarBinViewArray`] admitted to [`DecodedOnPairCache`]
-    /// under `cache_key` so lazy per-entry hashes are accounted against the
-    /// owning shard's byte ceiling, `total_bytes`, and eviction budget.
+    /// under `cache_key`.
     #[must_use]
     pub(super) const fn with_cache_entry(
         array: VarBinViewArray,
@@ -325,7 +260,6 @@ impl CachedDecodedVarBinView {
             retained_bytes,
             cache_reservation,
             cache_key: Some(cache_key),
-            vbv_entry_hashes: OnceLock::new(),
         }
     }
 
@@ -351,7 +285,6 @@ impl CachedDecodedVarBinView {
             retained_bytes,
             cache_reservation: None,
             cache_key: None,
-            vbv_entry_hashes: OnceLock::new(),
         }
     }
 
@@ -595,21 +528,6 @@ impl CachedDecodedVarBinView {
     #[must_use]
     pub(crate) const fn retained_bytes(&self) -> usize {
         self.retained_bytes
-    }
-
-    /// Returns the heap bytes currently retained by lazily computed
-    /// `entry_hashes` on this dictionary (`0` before first access).
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) fn entry_hashes_bytes(&self) -> usize {
-        match &self.backing {
-            DecodedDictBacking::Flat { flat, .. } => flat.entry_hashes_bytes(),
-            DecodedDictBacking::VarBinView(_) => self
-                .vbv_entry_hashes
-                .get()
-                .map_or(0, |c| c.hashes.len().saturating_mul(size_of::<u64>())),
-        }
     }
 
     /// Returns `true` when this decoded dictionary is already charged against

@@ -1737,3 +1737,4 @@ include!("tests/lifecycle.rs");
 include!("tests/admission.rs");
 include!("tests/scan.rs");
 include!("tests/tail_split.rs");
+include!("tests/engine.rs");

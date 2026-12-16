@@ -584,6 +584,51 @@ pub(super) fn scan_batch_to_record_batch(
     }
 }
 
+/// Optional opt-in (`WYRD_ORACLE_WORK_DIAGNOSTICS=1`) counters exposing
+/// distinct pair emissions, partition skew, routing, and retry counts.
+#[derive(Clone)]
+struct DistinctDiagCounters {
+    emitted_pairs: datafusion::physical_plan::metrics::Count,
+    max_partition_records: datafusion::physical_plan::metrics::Count,
+    group_routed: datafusion::physical_plan::metrics::Count,
+    resplit_triggered: datafusion::physical_plan::metrics::Count,
+    bounded_insert_failures: datafusion::physical_plan::metrics::Count,
+    subdivision_retries: datafusion::physical_plan::metrics::Count,
+    region_growth_retries: datafusion::physical_plan::metrics::Count,
+}
+
+impl DistinctDiagCounters {
+    fn register(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
+        Self {
+            emitted_pairs: MetricBuilder::new(metrics).counter("distinct_emitted_pairs", partition),
+            max_partition_records: MetricBuilder::new(metrics)
+                .counter("distinct_max_partition_records", partition),
+            group_routed: MetricBuilder::new(metrics).counter("distinct_group_routed", partition),
+            resplit_triggered: MetricBuilder::new(metrics)
+                .counter("distinct_resplit_triggered", partition),
+            bounded_insert_failures: MetricBuilder::new(metrics)
+                .counter("distinct_bounded_insert_failures", partition),
+            subdivision_retries: MetricBuilder::new(metrics)
+                .counter("distinct_subdivision_retries", partition),
+            region_growth_retries: MetricBuilder::new(metrics)
+                .counter("distinct_region_growth_retries", partition),
+        }
+    }
+
+    fn flush_from(&self, exec_metrics: &DistinctExecutionMetrics) {
+        let (emitted, max_part, group_routed, resplit, fail, sub, growth) =
+            exec_metrics.work_diag_counts();
+        let sat = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
+        self.emitted_pairs.add(sat(emitted));
+        self.max_partition_records.add(sat(max_part));
+        self.group_routed.add(sat(group_routed));
+        self.resplit_triggered.add(sat(resplit));
+        self.bounded_insert_failures.add(sat(fail));
+        self.subdivision_retries.add(sat(sub));
+        self.region_growth_retries.add(sat(growth));
+    }
+}
+
 /// Per-partition substrate diagnostic counter handles emitted by
 /// [`FusedDistinctRidersExec`].
 #[derive(Clone)]
@@ -598,23 +643,25 @@ struct DistinctSubstrateMetrics {
     segments_scanned: datafusion::physical_plan::metrics::Count,
     /// Scheduled storage bytes scanned across workers.
     bytes_read: datafusion::physical_plan::metrics::Count,
-    /// Key/distinct hashes computed across workers.
+    /// Dictionary entry hashes computed across workers.
     hashes_computed: datafusion::physical_plan::metrics::Count,
-    /// Dictionary slices materialized/bound across workers.
-    dict_slices_materialized: datafusion::physical_plan::metrics::Count,
-    /// Proven full-dictionary domains admitted onto cached owner runs across workers.
-    full_dict_owner_run_hits: datafusion::physical_plan::metrics::Count,
-    /// Rows whose dictionary codes or raw bytes were visited on fallback paths.
-    row_code_visits: datafusion::physical_plan::metrics::Count,
+    /// Full dictionary slices materialized across workers.
+    dict_slices: datafusion::physical_plan::metrics::Count,
     /// Query-arena bytes copied/allocated on fallback paths across workers.
     arena_copied_bytes: datafusion::physical_plan::metrics::Count,
-    /// Global bytes distinct fallback tiles/batches across workers.
-    fallback_hits: datafusion::physical_plan::metrics::Count,
+    /// Optional work diagnostic: prepared 1,024-row tiles decoded.
+    prepared_tiles_consumed: Option<datafusion::physical_plan::metrics::Count>,
+    /// Optional work diagnostic: generic Arrow fallback spans decoded.
+    generic_decode_spans: Option<datafusion::physical_plan::metrics::Count>,
+    /// Optional work diagnostic: rows evaluated via string fallback.
+    full_string_fallback_rows: Option<datafusion::physical_plan::metrics::Count>,
     /// Nanoseconds spent in ingest (allocated only when `work_diagnostics_enabled()`).
     ingest_ns: Option<datafusion::physical_plan::metrics::Count>,
     /// Nanoseconds spent in merge (allocated only when `work_diagnostics_enabled()`).
     merge_ns: Option<datafusion::physical_plan::metrics::Count>,
-    /// Execution-scoped distinct telemetry collector (all 14 counters).
+    /// Optional opt-in counters for distinct routing, emissions, and retries.
+    diag_counters: Option<DistinctDiagCounters>,
+    /// Execution-scoped distinct telemetry collector (all counters).
     exec_metrics: Arc<DistinctExecutionMetrics>,
 }
 
@@ -682,6 +729,76 @@ fn estimate_retained_file_queue_bytes(
         .saturating_add(owned_bytes)
 }
 
+/// Cost ratio (in tenths) of Round-2 accumulator re-sink work relative to
+/// Round-1 distinct pair work used by group-vs-pair partition routing.
+const GROUP_ROUTE_RESINK_X10: u64 = 66;
+
+/// Tabulated `round(b * ln(2) * 2^16)` for partition exponents `b = 0..=20`.
+const GROUP_ROUTE_LN_P_Q16: [u64; 21] = [
+    0, 45_426, 90_852, 136_278, 181_704, 227_130, 272_557, 317_983, 363_409, 408_835, 454_261,
+    499_687, 545_113, 590_539, 635_965, 681_391, 726_817, 772_244, 817_670, 863_096, 908_522,
+];
+
+/// Returns `true` when `groups` balanced groups across `2^bits` partitions and
+/// `rows` estimated input rows pay off for one-round group-hash routing rather
+/// than pair-hash two-stage routing.
+#[must_use]
+fn should_route_by_group(groups: u64, bits: u8, rows: u64, parallel: bool) -> bool {
+    if groups == 0 {
+        return false;
+    }
+    if !parallel {
+        return true;
+    }
+    let b = bits.min(20);
+    let p = 1_u128 << b;
+    let g = u128::from(groups);
+    let n = u128::from(rows);
+    let ln = u128::from(GROUP_ROUTE_LN_P_Q16[usize::from(b)]);
+    let r2 = u128::from(GROUP_ROUTE_RESINK_X10 * GROUP_ROUTE_RESINK_X10);
+    if rows == 0 || g.saturating_mul(p) >= n {
+        200 * p * ln <= (r2 * g) << 16
+    } else {
+        (200 * ln).saturating_mul(n.saturating_mul(n))
+            <= (r2 << 16)
+                .saturating_mul(g.saturating_mul(g))
+                .saturating_mul(g)
+                .saturating_mul(p)
+    }
+}
+
+/// Returns `true` when group-hash routing remains profitable even with a
+/// heavy group holding `top_q16` (`2^-16` units, `0` = unknown) of `rows`.
+#[must_use]
+fn should_route_by_group_skewed(
+    groups: u64,
+    bits: u8,
+    rows: u64,
+    parallel: bool,
+    top_q16: u32,
+) -> bool {
+    if !should_route_by_group(groups, bits, rows, parallel) {
+        return false;
+    }
+    if !parallel || top_q16 == 0 {
+        return true;
+    }
+    let p = 1_u128 << bits.min(20);
+    let load = u128::from(top_q16).min(1 << 16) * p;
+    if load <= (1 << 16) {
+        return true;
+    }
+    let excess = load - (1 << 16);
+    let g = u128::from(groups);
+    let n = u128::from(rows);
+    let resink = u128::from(GROUP_ROUTE_RESINK_X10) << 16;
+    if rows == 0 || g.saturating_mul(p) >= n {
+        10 * excess <= resink
+    } else {
+        (10 * excess).saturating_mul(n) <= resink.saturating_mul(g).saturating_mul(p)
+    }
+}
+
 /// Memory-admitted execution plan for one [`execute_distinct_riders_scan`]
 /// invocation, holding live scheduler and coalesced-queue reservations until
 /// worker drain completes.
@@ -694,8 +811,6 @@ struct PreparedDistinctScan {
     attempt_cancel: Option<CancellationToken>,
     /// Configured target parallelism (`>= 1`).
     target_partitions: usize,
-    /// Aggregate emission mode (`Single`, `Partial`, `Final`).
-    merge_mode: AggregateOutputMode,
     /// Effective Top-K pushdown specification (`None` in `Partial` mode).
     effective_top_k: Option<DistinctTopKSpec>,
     /// Optional single-partition file-group filter in `Partial` mode.
@@ -704,53 +819,51 @@ struct PreparedDistinctScan {
     full_dict_col_idx: Option<usize>,
     /// Total coalesced files scheduled for this execution.
     total_files: usize,
-    /// Number of parallel scan workers to spawn.
+    /// Number of parallel scan workers to spawn (resolved after footer inspection).
     worker_count: usize,
-    /// Deterministic reverse-ordered queue of whole files for Phase 1 admission.
-    whole_dict_files: Vec<(usize, PartitionedFile)>,
+    /// Candidate whole files awaiting footer full-dictionary inspection.
+    whole_dict_candidates: Vec<(usize, PartitionedFile)>,
+    /// Per-group file lists destined for `MorselScheduler` (including declined candidates).
+    morsel_groups: Vec<Vec<PartitionedFile>>,
+    /// Number of files currently in `morsel_groups`.
+    morsel_file_count: usize,
     /// Reservation tracking the coalesced file queue memory.
     coalesce_res: FusedReservation,
-    /// Optional morsel scheduler for Phase 2 partial/filtered/non-full-dict files.
+    /// Optional morsel scheduler for partial/filtered/non-full-dict files.
     scheduler: Option<Arc<MorselScheduler>>,
     /// Reservation tracking scheduler queue memory.
     scheduler_res: FusedReservation,
-    /// Initial per-worker seeded morsels pre-drawn from `scheduler`.
-    seeded_morsels: Vec<Morsel>,
+    /// Initial per-worker running claims pre-drawn from `scheduler`.
+    seeded_claims: Vec<crate::oracle::vortex_engine::morsel::RunningClaim>,
 }
 
-/// Shared Phase 1 queue of whole coalesced files awaiting full-dictionary
-/// admission across scan workers.
-type WholeDictFileQueue = Arc<Mutex<Vec<(usize, PartitionedFile)>>>;
+/// Shared queue of independently readable full-dictionary-domain slices
+/// consumed in parallel across all scan workers.
+type FullDictSliceQueue = Arc<Mutex<Vec<FullDictSliceTask>>>;
 
-/// Per-worker scan task state executing Phase 1 whole-file dictionary admission
-/// and Phase 2 morsel scanning into a worker-local [`FusedDistinctAggregator`].
+/// Per-worker scan task state executing parallel dictionary-slice ingestion
+/// and parallel morsel scanning into [`ingest::EngineIngestWorker`].
 struct DistinctScanWorker {
     /// Zero-based worker index.
     worker_idx: usize,
     /// Total worker count spawned for this scan.
     worker_count: usize,
-    /// Configured target partitions for owner-region sizing.
-    target_partitions: usize,
     /// Estimated total input records across the scan.
     estimated_records: u64,
-    /// Per-worker owner-region memory share in bytes.
-    share_bytes: u64,
-    /// Optional initial morsel seeded before spawning.
-    first_morsel: Option<Morsel>,
-    /// Optional morsel scheduler for subsequent Phase 2 steals.
+    /// Pre-planned common `(pbits, t1_bytes)` shared across all workers.
+    t1_budget: (u8, usize),
+    /// Optional initial running claim seeded before spawning.
+    first_claim: Option<crate::oracle::vortex_engine::morsel::RunningClaim>,
+    /// Optional morsel scheduler for subsequent claim steals.
     scheduler: Option<Arc<MorselScheduler>>,
-    /// Shared Phase 1 whole-file queue.
-    whole_queue: WholeDictFileQueue,
+    /// Shared queue of proven full-dictionary slices.
+    dict_slice_queue: FullDictSliceQueue,
     /// Physical distinct+rider specification.
     spec: Arc<FusedDistinctRidersSpec>,
-    /// Optional column index eligible for whole-file full-dictionary admission.
-    full_dict_col_idx: Option<usize>,
+    /// Compiled engine descriptor layout.
+    layout: Arc<plan::DistinctEngineLayout>,
     /// Optional partition filter override for `open_scan_batches`.
     partition_filter: Option<usize>,
-    /// Projection column indices needed by this distinct spec.
-    needed_cols: Arc<Vec<usize>>,
-    /// Pre-admitted tile scratch floor per worker.
-    scratch_bytes: usize,
     /// Object store backing the scanned Vortex files.
     object_store: Arc<dyn ObjectStore>,
     /// Query memory pool.
@@ -759,8 +872,6 @@ struct DistinctScanWorker {
     vx_session: VortexSession,
     /// Invocation-scoped cooperative cancellation token.
     cancel: CancellationToken,
-    /// Optional diagnostic rider row counter.
-    diag_rider_rows: Option<datafusion::physical_plan::metrics::Count>,
     /// Shared substrate diagnostic counters.
     substrate: DistinctSubstrateMetrics,
     /// Optional test-only parallel scan probe.
@@ -782,13 +893,36 @@ struct WorkerScanCounts {
     segments_scanned: usize,
     /// Scheduled storage bytes scanned by this worker.
     bytes_read: usize,
+    /// Full dictionary slices materialized by this worker.
+    dict_slices_materialized: usize,
     /// Execution-local retained file scan opener enabling synchronous range
     /// rebinding across consecutive compatible morsels.
     range_opener: crate::oracle::vortex_scan::LiveScanRangeOpener,
 }
 
-/// Builds a reserved [`MorselScheduler`] and pre-draws one initial seed morsel
-/// per worker up to `target_partitions` when `morsel_file_count > 0`.
+/// Computes the maximum worker count whose minimum per-worker scratch
+/// allocation fits inside remaining memory-pool headroom.
+fn admitted_distinct_worker_cap(
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    target_partitions: usize,
+) -> usize {
+    let target = target_partitions.max(1);
+    match pool.memory_limit() {
+        datafusion::execution::memory_pool::MemoryLimit::Finite(limit) => {
+            let avail = limit.saturating_sub(pool.reserved());
+            let min_per_worker = crate::oracle::engine::t1::T1_PHASE_MIN_BYTES.saturating_mul(2);
+            (avail / min_per_worker).clamp(1, target)
+        }
+        datafusion::execution::memory_pool::MemoryLimit::Infinite
+        | datafusion::execution::memory_pool::MemoryLimit::Unknown => target,
+    }
+}
+
+/// Builds a reserved [`MorselScheduler`] and pre-draws one initial running
+/// claim per worker up to `sched_workers` when `morsel_file_count > 0`.
+///
+/// Uses per-file range splitting unless explicit [`VortexAccessPlan`] row
+/// ranges are attached, avoiding 1-granule fragmentation on single large files.
 ///
 /// # Errors
 ///
@@ -798,32 +932,62 @@ fn build_distinct_morsel_scheduler(
     effective_fsc: &FileScanConfig,
     morsel_groups: Vec<Vec<PartitionedFile>>,
     morsel_file_count: usize,
-    target_partitions: usize,
+    sched_workers: usize,
     scheduler_res: &mut FusedReservation,
-) -> DataFusionResult<(Option<Arc<MorselScheduler>>, Vec<Morsel>)> {
+) -> DataFusionResult<(
+    Option<Arc<MorselScheduler>>,
+    Vec<crate::oracle::vortex_engine::morsel::RunningClaim>,
+)> {
+    use crate::oracle::vortex_engine::morsel::RunningClaim;
+
     if morsel_file_count == 0 {
         return Ok((None, Vec::new()));
     }
     let mut coalesced_fsc = effective_fsc.clone();
     coalesced_fsc.file_groups = morsel_groups.into_iter().map(FileGroup::new).collect();
-    let seed_bytes = target_partitions.saturating_mul(size_of::<(usize, Morsel)>());
-    let sched = Arc::new(MorselScheduler::try_new_reserved(
-        &coalesced_fsc,
-        target_partitions,
-        seed_bytes,
-        scheduler_res,
-    )?);
-    let mut seeded = Vec::with_capacity(target_partitions);
-    for worker_idx in 0..target_partitions {
-        match sched.next_coalesced_for_worker(
-            worker_idx,
-            crate::oracle::vortex_engine::morsel::COALESCED_SCAN_GRANULES,
-        ) {
-            Some(first_morsel) => seeded.push(first_morsel),
+    let workers = sched_workers.max(1);
+    let seed_bytes = workers.saturating_mul(size_of::<(usize, RunningClaim)>());
+    let has_row_range_access_plan = coalesced_fsc.file_groups.iter().any(|fg| {
+        fg.files().iter().any(|f| {
+            f.extensions
+                .get::<VortexAccessPlan>()
+                .and_then(VortexAccessPlan::row_ranges)
+                .is_some()
+        })
+    });
+    let sched = Arc::new(if has_row_range_access_plan {
+        MorselScheduler::try_new_reserved(&coalesced_fsc, workers, seed_bytes, scheduler_res)?
+    } else {
+        MorselScheduler::try_new_per_file_reserved(
+            &coalesced_fsc,
+            workers,
+            seed_bytes,
+            scheduler_res,
+        )?
+    });
+    let mut seeded = Vec::with_capacity(workers);
+    for worker_idx in 0..workers {
+        match MorselScheduler::claim_for_worker(&sched, worker_idx) {
+            Some(first_claim) => seeded.push(first_claim),
             None => break,
         }
     }
     Ok((Some(sched), seeded))
+}
+
+/// Returns `base` narrowed to `partition_filter`'s file group when `Some`.
+fn effective_scan_config(
+    base: &FileScanConfig,
+    partition_filter: Option<usize>,
+) -> std::borrow::Cow<'_, FileScanConfig> {
+    match partition_filter {
+        Some(p) => {
+            let mut fsc = base.clone();
+            fsc.file_groups = base.file_groups.get(p).cloned().into_iter().collect();
+            std::borrow::Cow::Owned(fsc)
+        }
+        None => std::borrow::Cow::Borrowed(base),
+    }
 }
 
 impl PreparedDistinctScan {
@@ -842,19 +1006,7 @@ impl PreparedDistinctScan {
         target_partitions: usize,
         partition_filter: Option<usize>,
     ) -> DataFusionResult<Self> {
-        let filtered_fsc = partition_filter.map(|p| {
-            let mut fsc = spec.file_scan_config.clone();
-            fsc.file_groups = spec
-                .file_scan_config
-                .file_groups
-                .get(p)
-                .cloned()
-                .into_iter()
-                .collect();
-            fsc
-        });
-        let effective_fsc = filtered_fsc.as_ref().unwrap_or(&spec.file_scan_config);
-        let merge_mode = spec.distinct_spec.output_mode;
+        let effective_fsc = effective_scan_config(&spec.file_scan_config, partition_filter);
 
         let mut coalesce_res = FusedReservation::new("FusedDistinctRidersExec[coalesce]", &pool);
         coalesce_res.sync_exact(estimate_distinct_coalesce_sched_bytes(
@@ -865,13 +1017,14 @@ impl PreparedDistinctScan {
         let total_files = coalesced_files.len();
 
         let full_dict_col_idx = (!spec.has_filter
+            && !spec.distinct_spec.output_mode.is_partial()
             && spec.distinct_spec.is_global()
             && spec.distinct_spec.riders.is_empty()
             && spec.distinct_spec.distincts.len() == 1
             && spec.distinct_spec.distincts[0].val_kind == DistinctValKind::Bytes)
             .then(|| spec.distinct_spec.distincts[0].col_idx);
 
-        let mut whole_dict_files: Vec<(usize, PartitionedFile)> = Vec::new();
+        let mut whole_dict_candidates: Vec<(usize, PartitionedFile)> = Vec::new();
         let mut morsel_groups: Vec<Vec<PartitionedFile>> =
             vec![Vec::new(); effective_fsc.file_groups.len()];
         let mut morsel_file_count = 0usize;
@@ -880,83 +1033,184 @@ impl PreparedDistinctScan {
                 && file.range.is_none()
                 && file.extensions.get::<VortexAccessPlan>().is_none()
             {
-                whole_dict_files.push((group_idx, file));
+                whole_dict_candidates.push((group_idx, file));
             } else if let Some(slot) = morsel_groups.get_mut(group_idx) {
                 slot.push(file);
                 morsel_file_count = morsel_file_count.saturating_add(1);
             }
         }
-        // Reverse so `.pop()` dispatches whole files in deterministic original order.
-        whole_dict_files.reverse();
-        whole_dict_files.shrink_to_fit();
-
-        let mut scheduler_res = FusedReservation::new("FusedDistinctRidersExec[scheduler]", &pool);
-        let (scheduler, seeded_morsels) = build_distinct_morsel_scheduler(
-            effective_fsc,
-            morsel_groups,
-            morsel_file_count,
-            target_partitions,
-            &mut scheduler_res,
-        )?;
+        whole_dict_candidates.shrink_to_fit();
         coalesce_res.sync_exact(estimate_retained_file_queue_bytes(
-            &whole_dict_files,
-            whole_dict_files.capacity(),
+            &whole_dict_candidates,
+            whole_dict_candidates.capacity(),
         ))?;
 
-        let whole_dict_count = whole_dict_files.len();
-        // Never cap below `seeded_morsels.len()`: a single multi-morsel file
-        // (`total_files == 1`) can produce up to `target_partitions` seeded
-        // morsels, and every seed must be handed to a worker.
-        let worker_count = target_partitions.min(whole_dict_count.max(seeded_morsels.len()));
-
+        let scheduler_res = FusedReservation::new("FusedDistinctRidersExec[scheduler]", &pool);
         Ok(Self {
             spec,
             pool,
             attempt_cancel,
             target_partitions,
-            merge_mode,
             effective_top_k,
             partition_filter,
             full_dict_col_idx,
             total_files,
-            worker_count,
-            whole_dict_files,
+            worker_count: 0,
+            whole_dict_candidates,
+            morsel_groups,
+            morsel_file_count,
             coalesce_res,
-            scheduler,
+            scheduler: None,
             scheduler_res,
-            seeded_morsels,
+            seeded_claims: Vec::new(),
         })
     }
 
-    /// Computes per-worker owner-region share bytes from the remaining pool
-    /// budget.
-    fn compute_worker_share_bytes(&self) -> u64 {
-        match self.pool.memory_limit() {
-            datafusion::execution::memory_pool::MemoryLimit::Finite(limit) => {
-                let avail = limit.saturating_sub(self.pool.reserved());
-                let divisor = self.worker_count.max(1).saturating_mul(2);
-                u64::try_from((avail / divisor).min(crate::oracle::memory::MAX_OWNER_REGION_BYTES))
-                    .unwrap_or(u64::MAX)
+    /// Records admitted full-dictionary file metrics and scan probes.
+    fn record_dict_admission(
+        admitted_files: usize,
+        admitted_bytes: usize,
+        substrate: &DistinctSubstrateMetrics,
+        #[cfg(any(test, feature = "test-support"))] scan_probe: Option<&Arc<ParallelScanProbe>>,
+    ) {
+        if admitted_files > 0 {
+            substrate.files_opened.add(admitted_files);
+            substrate.scans_built.add(admitted_files);
+            substrate.bytes_read.add(admitted_bytes);
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(probe) = scan_probe {
+                probe
+                    .full_dict_files_admitted
+                    .fetch_add(admitted_files, AtomicOrdering::SeqCst);
             }
-            datafusion::execution::memory_pool::MemoryLimit::Infinite
-            | datafusion::execution::memory_pool::MemoryLimit::Unknown => 0,
         }
     }
 
-    /// Spawns `self.worker_count` admitted scan worker tasks into `join_set`.
+    /// Inspects candidate whole files for proven full-dictionary coverage,
+    /// scheduling independently readable dictionary slices in parallel and
+    /// returning any declined files to [`MorselScheduler`].
     ///
     /// # Errors
     ///
-    /// Returns a [`DataFusionError`] if object store lookup fails.
+    /// Returns [`DataFusionError`] on cancellation, object-store/Vortex footer
+    /// failure, or scheduler memory refusal.
+    async fn resolve_scan_queues(
+        &mut self,
+        object_store: &Arc<dyn ObjectStore>,
+        invocation_cancel: &CancellationToken,
+        substrate: &DistinctSubstrateMetrics,
+        #[cfg(any(test, feature = "test-support"))] scan_probe: Option<&Arc<ParallelScanProbe>>,
+    ) -> DataFusionResult<Vec<FullDictSliceTask>> {
+        let mut dict_slice_tasks = Vec::new();
+        let mut declined_bytes = 0_usize;
+        let mut declined_count = 0_usize;
+        let candidates = std::mem::take(&mut self.whole_dict_candidates);
+        if !candidates.is_empty()
+            && let Some(d_col_idx) = self.full_dict_col_idx
+        {
+            let col_name: Arc<str> = Arc::from(self.spec.raw_schema.field(d_col_idx).name().as_str());
+            let vx_session = self.spec.vortex_source.vortex_session();
+            let mut admitted_files = 0_usize;
+            let mut admitted_bytes = 0_usize;
+            let mut inspections = futures_util::stream::iter(candidates.into_iter().map(
+                |(group_idx, file)| {
+                    let col_ref = Arc::clone(&col_name);
+                    async move {
+                        let inspected = inspect_file_full_dict_slices(
+                            &file,
+                            &col_ref,
+                            object_store,
+                            vx_session,
+                            Some(invocation_cancel),
+                        )
+                        .await?;
+                        Ok::<_, DataFusionError>((group_idx, file, inspected))
+                    }
+                },
+            ))
+            .buffer_unordered(self.target_partitions.max(1));
+
+            while let Some(res) = tokio::select! {
+                biased;
+                () = invocation_cancel.cancelled() => {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                item = inspections.next() => item,
+            } {
+                let (group_idx, file, inspected) = res?;
+                match inspected {
+                    InspectedWholeDictFile::Proven {
+                        slices,
+                        segment_source,
+                    } => {
+                        admitted_files = admitted_files.saturating_add(1);
+                        admitted_bytes = admitted_bytes.saturating_add(file_scanned_bytes(&file));
+                        self.coalesce_res
+                            .reserve_list(&mut dict_slice_tasks, slices.len())?;
+                        for slice in slices {
+                            dict_slice_tasks.push(FullDictSliceTask {
+                                col_name: Arc::clone(&col_name),
+                                slice,
+                                segment_source: Arc::clone(&segment_source),
+                            });
+                        }
+                    }
+                    InspectedWholeDictFile::Declined => {
+                        declined_count = declined_count.saturating_add(1);
+                        declined_bytes = declined_bytes.saturating_add(file_scanned_bytes(&file));
+                        if let Some(slot) = self.morsel_groups.get_mut(group_idx) {
+                            slot.push(file);
+                            self.morsel_file_count = self.morsel_file_count.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            Self::record_dict_admission(
+                admitted_files,
+                admitted_bytes,
+                substrate,
+                #[cfg(any(test, feature = "test-support"))]
+                scan_probe,
+            );
+        }
+        dict_slice_tasks.reverse();
+
+        let effective_fsc = effective_scan_config(&self.spec.file_scan_config, self.partition_filter);
+        let morsel_groups = std::mem::take(&mut self.morsel_groups);
+        let single_tiny_declined_dict =
+            self.morsel_file_count == 1 && declined_count == 1 && declined_bytes < (64 << 10);
+        let admitted_cap = admitted_distinct_worker_cap(&self.pool, self.target_partitions);
+        let sched_workers = if single_tiny_declined_dict {
+            1
+        } else {
+            admitted_cap
+        };
+        let (scheduler, seeded_claims) = build_distinct_morsel_scheduler(
+            effective_fsc.as_ref(),
+            morsel_groups,
+            self.morsel_file_count,
+            sched_workers,
+            &mut self.scheduler_res,
+        )?;
+        self.scheduler = scheduler;
+        self.seeded_claims = seeded_claims;
+        let dict_queue_bytes = dict_slice_tasks
+            .capacity()
+            .saturating_mul(size_of::<FullDictSliceTask>());
+        self.coalesce_res.sync_exact(dict_queue_bytes)?;
+        let eligible_claims = dict_slice_tasks.len().max(self.seeded_claims.len());
+        self.worker_count = admitted_cap.min(eligible_claims);
+        Ok(dict_slice_tasks)
+    }
+
+    /// Spawns `self.worker_count` admitted scan worker tasks into `join_set`.
     fn spawn_workers(
         &mut self,
-        context: &TaskContext,
-        invocation_cancel: &CancellationToken,
-        diag_rider_rows: Option<datafusion::physical_plan::metrics::Count>,
-        substrate: &DistinctSubstrateMetrics,
-        join_set: &mut tokio::task::JoinSet<DataFusionResult<FusedDistinctAggregator>>,
+        ctx: &WorkerSpawnCtx<'_>,
+        dict_slice_tasks: Vec<FullDictSliceTask>,
+        join_set: &mut tokio::task::JoinSet<DataFusionResult<ingest::WorkerIngestResult>>,
         #[cfg(any(test, feature = "test-support"))] scan_probe: Option<Arc<ParallelScanProbe>>,
-    ) -> DataFusionResult<WholeDictFileQueue> {
+    ) -> FullDictSliceQueue {
         let estimated_records = self
             .spec
             .file_scan_config
@@ -964,13 +1218,7 @@ impl PreparedDistinctScan {
             .num_rows
             .get_value()
             .map_or(0u64, |&n| u64::try_from(n).unwrap_or(u64::MAX));
-        let share_bytes = self.compute_worker_share_bytes();
-        let whole_dict_queue = Arc::new(Mutex::new(std::mem::take(&mut self.whole_dict_files)));
-        let needed_cols = Arc::new(collect_needed_columns(&self.spec.distinct_spec));
-        let scratch_bytes = estimate_tile_scratch_bytes(&needed_cols, &self.spec.raw_schema);
-        let object_store = context
-            .runtime_env()
-            .object_store(&self.spec.file_scan_config.object_store_url)?;
+        let dict_slice_queue = Arc::new(Mutex::new(dict_slice_tasks));
         let vx_session = self.spec.vortex_source.vortex_session().clone();
 
         #[cfg(any(test, feature = "test-support"))]
@@ -980,34 +1228,30 @@ impl PreparedDistinctScan {
                 .store(self.worker_count, AtomicOrdering::SeqCst);
         }
 
-        self.seeded_morsels.reverse();
+        self.seeded_claims.reverse();
         for worker_idx in 0..self.worker_count {
             let worker = DistinctScanWorker {
                 worker_idx,
                 worker_count: self.worker_count,
-                target_partitions: self.target_partitions,
                 estimated_records,
-                share_bytes,
-                first_morsel: self.seeded_morsels.pop(),
+                t1_budget: ctx.t1_budget,
+                first_claim: self.seeded_claims.pop(),
                 scheduler: self.scheduler.clone(),
-                whole_queue: Arc::clone(&whole_dict_queue),
+                dict_slice_queue: Arc::clone(&dict_slice_queue),
                 spec: Arc::clone(&self.spec),
-                full_dict_col_idx: self.full_dict_col_idx,
+                layout: Arc::clone(ctx.layout),
                 partition_filter: self.partition_filter,
-                needed_cols: Arc::clone(&needed_cols),
-                scratch_bytes,
-                object_store: Arc::clone(&object_store),
+                object_store: Arc::clone(ctx.object_store),
                 pool: Arc::clone(&self.pool),
                 vx_session: vx_session.clone(),
-                cancel: invocation_cancel.clone(),
-                diag_rider_rows: diag_rider_rows.clone(),
-                substrate: substrate.clone(),
+                cancel: ctx.invocation_cancel.clone(),
+                substrate: ctx.substrate.clone(),
                 #[cfg(any(test, feature = "test-support"))]
                 probe: scan_probe.clone(),
             };
             join_set.spawn(worker.run());
         }
-        Ok(whole_dict_queue)
+        dict_slice_queue
     }
 
     /// Releases scheduling queues/reservations and runs the zero-worker merge
@@ -1016,39 +1260,67 @@ impl PreparedDistinctScan {
     /// # Errors
     ///
     /// Returns a [`DataFusionError`] on cancellation, OOM, or merge failure.
-    async fn execute_empty_merge(self) -> DataFusionResult<(RecordBatch, FusedReservation)> {
+    async fn execute_empty_merge(
+        self,
+        layout: Arc<plan::DistinctEngineLayout>,
+        metrics: Arc<DistinctExecutionMetrics>,
+    ) -> DataFusionResult<(RecordBatch, FusedReservation)> {
         let Self {
-            spec,
             pool,
             attempt_cancel,
             target_partitions,
-            merge_mode,
-            effective_top_k,
-            whole_dict_files,
+            whole_dict_candidates,
+            morsel_groups,
             coalesce_res,
             scheduler,
             scheduler_res,
             ..
         } = self;
-        drop(whole_dict_files);
+        drop(whole_dict_candidates);
+        drop(morsel_groups);
         drop(coalesce_res);
         drop(scheduler);
         drop(scheduler_res);
-        merge_workers_parallel(
-            spec.distinct_spec.clone(),
+        let cancel = attempt_cancel.unwrap_or_default();
+        merge::execute_engine_merge(
+            layout,
             Vec::new(),
-            merge_mode,
-            pool,
             target_partitions,
-            attempt_cancel.as_ref(),
-            effective_top_k,
+            pool,
+            cancel,
+            Some(metrics),
         )
         .await
     }
 
+    /// Estimates `(groups, top_group_share_q16, dense_domain)` from scan
+    /// statistics for cardinality- and skew-aware pair routing and guarded
+    /// dense folding.
+    fn estimate_group_shape(&self, est_rows: u64) -> (u64, u32, Option<(i64, u32)>) {
+        estimate_group_shape_for_spec(&self.spec, est_rows)
+    }
+
+    /// Builds the engine layout after deciding group-vs-pair routing from
+    /// cardinality, Top-K count-rider shape, and skew statistics.
+    fn build_routed_layout(
+        &self,
+        est_rows: u64,
+        est_groups: u64,
+        top_q16: u32,
+        dense_domain: Option<(i64, u32)>,
+    ) -> DataFusionResult<Arc<plan::DistinctEngineLayout>> {
+        build_routed_layout_for_spec(
+            &self.spec,
+            self.effective_top_k,
+            self.target_partitions,
+            (est_rows, est_groups, top_q16),
+            dense_domain,
+        )
+    }
+
     /// Runs admitted parallel workers, drains all tasks with cooperative
-    /// cancellation, releases scheduling reservations, and executes parallel
-    /// owner merge.
+    /// cancellation, releases scheduling reservations, and executes bounded
+    /// [`crate::oracle::engine::owner::OwnerFold`] merge.
     ///
     /// # Errors
     ///
@@ -1061,9 +1333,21 @@ impl PreparedDistinctScan {
         substrate: &DistinctSubstrateMetrics,
         #[cfg(any(test, feature = "test-support"))] scan_probe: Option<Arc<ParallelScanProbe>>,
     ) -> DataFusionResult<(RecordBatch, FusedReservation)> {
-        if self.total_files == 0 || self.worker_count == 0 {
-            return self.execute_empty_merge().await;
+        let est_rows = self
+            .spec
+            .file_scan_config
+            .statistics()
+            .num_rows
+            .get_value()
+            .map_or(0_u64, |&n| u64::try_from(n).unwrap_or(u64::MAX));
+        let (est_groups, top_q16, dense_domain) = self.estimate_group_shape(est_rows);
+        let layout = self.build_routed_layout(est_rows, est_groups, top_q16, dense_domain)?;
+        if self.total_files == 0 {
+            return self
+                .execute_empty_merge(layout, Arc::clone(&substrate.exec_metrics))
+                .await;
         }
+        let _ = ingest::plan_t1_budget(&layout, est_groups, est_rows.max(1), 1, &self.pool)?;
 
         let hash_only_cols = composite_front_coded_hash_only_col_ids(&self.spec);
         let _hash_only_guard = (!hash_only_cols.is_empty()).then(|| {
@@ -1077,78 +1361,202 @@ impl PreparedDistinctScan {
             None => CancellationToken::new(),
         };
         let _cancel_on_drop = CancelOnDropGuard(invocation_cancel.clone());
-        let ingest_start = substrate
+        let object_store = context
+            .runtime_env()
+            .object_store(&self.spec.file_scan_config.object_store_url)?;
+        let dict_slice_tasks = self
+            .resolve_scan_queues(
+                &object_store,
+                &invocation_cancel,
+                substrate,
+                #[cfg(any(test, feature = "test-support"))]
+                scan_probe.as_ref(),
+            )
+            .await?;
+        if self.worker_count == 0 {
+            return self
+                .execute_empty_merge(layout, Arc::clone(&substrate.exec_metrics))
+                .await;
+        }
+
+        let t1_budget = ingest::plan_t1_budget(
+            &layout,
+            est_groups,
+            est_rows.max(1),
+            self.worker_count,
+            &self.pool,
+        )?;
+        let workers = self
+            .run_workers(
+                &WorkerSpawnCtx {
+                    object_store: &object_store,
+                    invocation_cancel: &invocation_cancel,
+                    layout: &layout,
+                    t1_budget,
+                    substrate,
+                },
+                dict_slice_tasks,
+                diag_rider_rows,
+                #[cfg(any(test, feature = "test-support"))]
+                scan_probe.clone(),
+            )
+            .await?;
+
+        merge_worker_results(
+            layout,
+            workers,
+            self.target_partitions,
+            &self.pool,
+            invocation_cancel,
+            substrate,
+            #[cfg(any(test, feature = "test-support"))]
+            scan_probe,
+        )
+        .await
+    }
+
+    /// Spawns workers, drains their ingest results, and releases scan queues.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] on cancellation or worker failure.
+    async fn run_workers(
+        &mut self,
+        ctx: &WorkerSpawnCtx<'_>,
+        dict_slice_tasks: Vec<FullDictSliceTask>,
+        diag_rider_rows: Option<datafusion::physical_plan::metrics::Count>,
+        #[cfg(any(test, feature = "test-support"))] scan_probe: Option<Arc<ParallelScanProbe>>,
+    ) -> DataFusionResult<Vec<ingest::WorkerIngestResult>> {
+        let ingest_start = ctx
+            .substrate
             .ingest_ns
             .as_ref()
             .map(|_| std::time::Instant::now());
-
-        let mut join_set: tokio::task::JoinSet<DataFusionResult<FusedDistinctAggregator>> =
+        let mut join_set: tokio::task::JoinSet<DataFusionResult<ingest::WorkerIngestResult>> =
             tokio::task::JoinSet::new();
-        let whole_dict_queue = self.spawn_workers(
-            context,
-            &invocation_cancel,
-            diag_rider_rows,
-            substrate,
+        let dict_slice_queue = self.spawn_workers(
+            ctx,
+            dict_slice_tasks,
             &mut join_set,
             #[cfg(any(test, feature = "test-support"))]
-            scan_probe.clone(),
-        )?;
-
+            scan_probe,
+        );
         let workers = drain_distinct_workers(
             &mut join_set,
             self.worker_count,
             self.attempt_cancel.as_ref(),
-            &invocation_cancel,
+            ctx.invocation_cancel,
         )
         .await?;
         debug_assert!(
-            self.seeded_morsels.is_empty(),
-            "every seeded morsel must be dispatched to a worker"
+            self.seeded_claims.is_empty(),
+            "every seeded claim must be dispatched to a worker"
         );
-        drop(whole_dict_queue);
-        drop(self.coalesce_res);
-        drop(self.scheduler);
-        drop(self.scheduler_res);
-        if let (Some(start), Some(counter)) = (ingest_start, substrate.ingest_ns.as_ref()) {
+        drop(dict_slice_queue);
+        drop(self.coalesce_res.sync_exact(0));
+        drop(self.scheduler.take());
+        drop(self.scheduler_res.sync_exact(0));
+        if let (Some(start), Some(counter)) = (ingest_start, ctx.substrate.ingest_ns.as_ref()) {
             counter.add(usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX));
         }
-
-        #[cfg(any(test, feature = "test-support"))]
-        let merge_diag = scan_probe
-            .as_ref()
-            .map(|_| Arc::new(super::distinct::GroupedMergeDiagnostics::default()));
-        merge_distinct_workers(
-            MergeParallelConfig {
-                spec: self.spec.distinct_spec.clone(),
-                mode: self.merge_mode,
-                memory_pool: Arc::clone(&self.pool),
-                target_partitions: self.target_partitions,
-                cancel: Some(&invocation_cancel),
-                top_k: self.effective_top_k,
-                metrics: Some(Arc::clone(&substrate.exec_metrics)),
-                #[cfg(any(test, feature = "test-support"))]
-                diagnostics: merge_diag.clone(),
-            },
-            workers,
-            substrate,
-            #[cfg(any(test, feature = "test-support"))]
-            scan_probe.as_deref(),
-            #[cfg(any(test, feature = "test-support"))]
-            merge_diag.as_deref(),
-        )
-        .await
+        if let Some(counter) = diag_rider_rows {
+            let total_q: usize = workers.iter().map(|w| w.qualifying_rows).sum();
+            counter.add(total_q);
+        }
+        Ok(workers)
     }
+}
+
+/// Shared immutable context passed into [`PreparedDistinctScan::spawn_workers`].
+struct WorkerSpawnCtx<'a> {
+    object_store: &'a Arc<dyn ObjectStore>,
+    invocation_cancel: &'a CancellationToken,
+    layout: &'a Arc<plan::DistinctEngineLayout>,
+    t1_budget: (u8, usize),
+    substrate: &'a DistinctSubstrateMetrics,
+}
+
+/// Merges finished worker results and records merge timing/probe stats.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation, OOM, or merge failure.
+async fn merge_worker_results(
+    layout: Arc<plan::DistinctEngineLayout>,
+    workers: Vec<ingest::WorkerIngestResult>,
+    target_partitions: usize,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    invocation_cancel: CancellationToken,
+    substrate: &DistinctSubstrateMetrics,
+    #[cfg(any(test, feature = "test-support"))] scan_probe: Option<Arc<ParallelScanProbe>>,
+) -> DataFusionResult<(RecordBatch, FusedReservation)> {
+    let merge_start = substrate
+        .merge_ns
+        .as_ref()
+        .map(|_| std::time::Instant::now());
+    #[cfg(any(test, feature = "test-support"))]
+    let collect_stats = scan_probe.is_some();
+    #[cfg(not(any(test, feature = "test-support")))]
+    let collect_stats = false;
+    let (batch, out_res, merge_stats) = merge::execute_engine_merge_with_stats(
+        layout,
+        workers,
+        target_partitions,
+        Arc::clone(pool),
+        invocation_cancel,
+        Some(Arc::clone(&substrate.exec_metrics)),
+        collect_stats,
+    )
+    .await?;
+    #[cfg(any(test, feature = "test-support"))]
+    record_probe_merge_stats(scan_probe.as_deref(), &merge_stats);
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = &merge_stats;
+    if let (Some(start), Some(counter)) = (merge_start, substrate.merge_ns.as_ref()) {
+        counter.add(usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX));
+    }
+    if let Some(diag) = substrate.diag_counters.as_ref() {
+        diag.flush_from(&substrate.exec_metrics);
+    }
+    Ok((batch, out_res))
+}
+
+/// Records merge statistics into an optional test scan probe.
+#[cfg(any(test, feature = "test-support"))]
+fn record_probe_merge_stats(
+    scan_probe: Option<&ParallelScanProbe>,
+    merge_stats: &merge::MergeProbeStats,
+) {
+    if let Some(probe) = scan_probe {
+        probe
+            .composite_unique_pairs
+            .store(merge_stats.unique_pairs, AtomicOrdering::Relaxed);
+        probe
+            .composite_groups_folded
+            .store(merge_stats.groups_folded, AtomicOrdering::Relaxed);
+        probe
+            .composite_winner_strings
+            .store(merge_stats.winner_strings, AtomicOrdering::Relaxed);
+        probe
+            .composite_max_worker_heap_len
+            .store(merge_stats.max_worker_heap_len, AtomicOrdering::Relaxed);
+        probe
+            .composite_max_final_heap_len
+            .store(merge_stats.max_final_heap_len, AtomicOrdering::Relaxed);
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = (scan_probe, merge_stats);
 }
 
 impl DistinctScanWorker {
     /// Executes Phase 1 whole-file admission and Phase 2 morsel scanning for
     /// this worker, flushes worker counters into `self.substrate`, and returns
-    /// the populated [`FusedDistinctAggregator`].
+    /// the completed [`ingest::WorkerIngestResult`].
     ///
     /// # Errors
     ///
     /// Returns a [`DataFusionError`] on cancellation, OOM, or Vortex scan error.
-    async fn run(mut self) -> DataFusionResult<FusedDistinctAggregator> {
+    async fn run(mut self) -> DataFusionResult<ingest::WorkerIngestResult> {
         #[cfg(test)]
         let _worker_guard = self
             .scheduler
@@ -1158,34 +1566,21 @@ impl DistinctScanWorker {
                 super::test_support::active_execution_lifecycle_observer()
                     .map(|obs| obs.enter_worker())
             });
-        let worker_id = u32::try_from(self.worker_idx).map_err(|_| {
-            DataFusionError::Internal(format!("worker index {} exceeds u32::MAX", self.worker_idx))
-        })?;
-        let mut aggregator = FusedDistinctAggregator::for_estimate(
-            self.spec.distinct_spec.clone(),
-            Arc::clone(&self.pool),
-            self.diag_rider_rows.clone(),
-            worker_id,
-            self.estimated_records,
-            self.worker_count.max(self.target_partitions),
-            self.share_bytes,
-        );
-        if let Some(onpair_cache) =
-            crate::oracle::vortex_scan::session_decoded_onpair_cache(&self.vx_session)
-        {
-            aggregator.set_owner_run_cache(Arc::clone(onpair_cache.owner_run_cache()));
-        }
-        let mut scratch_res = FusedReservation::new(
-            format!("FusedDistinctRidersExec::tile_scratch[{}]", self.worker_idx),
+        let est_rows = self.estimated_records.max(1);
+        let est_groups = (est_rows / 4).max(16);
+        let mut worker = ingest::EngineIngestWorker::try_new_with_budget(
+            Arc::clone(&self.layout),
+            self.worker_idx,
+            est_groups,
+            self.worker_count,
+            self.t1_budget,
             &self.pool,
-        );
-        scratch_res.sync_exact(self.scratch_bytes)?;
-        let mut col_scratches: Vec<ColTileScratch> = self
-            .needed_cols
-            .iter()
-            .map(|_| ColTileScratch::default())
-            .collect();
-        let mut tile_cols = TileColsScratch::with_capacity(self.spec.raw_schema.fields().len());
+            self.cancel.clone(),
+        )?;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(ref probe) = self.probe {
+            worker.set_forced_composite_hash(probe.forced_composite_hash);
+        }
         let (pco_scratch_res, worker_session) =
             crate::oracle::vortex_engine::create_worker_execution_session(
                 &self.vx_session,
@@ -1198,31 +1593,20 @@ impl DistinctScanWorker {
 
         #[cfg(any(test, feature = "test-support"))]
         if let Some(ref probe) = self.probe {
-            #[cfg(test)]
-            aggregator.set_forced_composite_hash(probe.forced_composite_hash);
             probe.enter();
             if let Some(ref barrier) = probe.overlap_barrier {
                 barrier.wait().await;
             }
         }
 
-        let first_morsel = self.first_morsel.take();
-        let scan_res = {
-            let mut driver = DistinctBatchDriver {
-                col_scratches: &mut col_scratches,
-                tile_cols: &mut tile_cols,
-                scratch_res: &mut scratch_res,
-                aggregator: &mut aggregator,
-                ctx: &mut ctx,
-                cancel: Some(&self.cancel),
-            };
-            async {
-                self.scan_whole_dict_files(&mut driver, &mut counts).await?;
-                self.scan_morsels(first_morsel, &mut driver, &mut counts)
-                    .await
-            }
-            .await
-        };
+        let first_claim = self.first_claim.take();
+        let scan_res = async {
+            self.scan_whole_dict_slices(&mut worker, &mut ctx, &mut counts)
+                .await?;
+            self.scan_morsels(first_claim, &mut worker, &mut ctx, &mut counts)
+                .await
+        }
+        .await;
 
         #[cfg(any(test, feature = "test-support"))]
         if let Some(ref probe) = self.probe {
@@ -1232,143 +1616,108 @@ impl DistinctScanWorker {
         counts.range_opener.release();
         drop(ctx);
         drop(pco_scratch_res);
-        aggregator.unbind_dict_caches();
-        drop(tile_cols);
-        drop(col_scratches);
-        drop(scratch_res);
         scan_res?;
-        self.record_metrics(&aggregator, &counts);
-        Ok(aggregator)
+        let res = worker.finish()?;
+        self.record_metrics(&res, &counts);
+        Ok(res)
     }
 
-    /// Phase 1: drains whole coalesced files from `self.whole_queue`,
-    /// attempting full-dictionary-domain admission before falling back to
-    /// `VortexSource::open_scan_batches`.
+    /// Phase 1: claims independently readable full-dictionary slices from
+    /// `self.dict_slice_queue` in parallel across workers and ingests their
+    /// dictionary values directly without scanning row codes.
     ///
     /// # Errors
     ///
     /// Returns a [`DataFusionError`] on cancellation, OOM, or Vortex I/O error.
-    async fn scan_whole_dict_files(
+    async fn scan_whole_dict_slices(
         &self,
-        driver: &mut DistinctBatchDriver<'_>,
+        worker: &mut ingest::EngineIngestWorker,
+        ctx: &mut ExecutionCtx,
         counts: &mut WorkerScanCounts,
     ) -> DataFusionResult<()> {
-        let unfiltered = !self.spec.has_filter && self.spec.vortex_source.predicate().is_none();
-        while let Some((group_idx, file)) = self.whole_queue.lock().ok().and_then(|mut g| g.pop()) {
+        let reader_ctx = LayoutReaderContext::default();
+        while let Some(task) = self.dict_slice_queue.lock().ok().and_then(|mut g| g.pop()) {
             if self.cancel.is_cancelled() {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
-            let mut proven_whole_file = false;
-            if let Some(d_col_idx) = self.full_dict_col_idx {
-                let col_field = self.spec.raw_schema.field(d_col_idx);
-                match try_ingest_file_full_dict_domain(
-                    &file,
-                    col_field,
-                    &self.object_store,
-                    driver.scratch_res,
-                    driver.aggregator,
-                    driver.ctx,
-                    Some(&self.cancel),
-                )
-                .await?
-                {
-                    FullDictFileAdmission::Admitted { slices } => {
-                        counts.files_opened = counts.files_opened.saturating_add(1);
-                        counts.scans_built = counts.scans_built.saturating_add(1);
-                        counts.segments_scanned = counts.segments_scanned.saturating_add(slices);
-                        counts.bytes_read =
-                            counts.bytes_read.saturating_add(file_scanned_bytes(&file));
-                        #[cfg(any(test, feature = "test-support"))]
-                        if let Some(ref probe) = self.probe {
-                            probe
-                                .full_dict_files_admitted
-                                .fetch_add(1, AtomicOrdering::SeqCst);
-                        }
-                        continue;
-                    }
-                    FullDictFileAdmission::ProvenWholeFileScan => {
-                        counts.files_opened = counts.files_opened.saturating_add(1);
-                        proven_whole_file = true;
-                    }
-                    FullDictFileAdmission::Declined { opened_file } => {
-                        if opened_file {
-                            counts.files_opened = counts.files_opened.saturating_add(1);
-                        }
-                    }
-                }
+            if task.slice.values_layout.row_count() == 0 {
+                worker.add_empty_input_rows(task.slice.row_count);
+                counts.segments_scanned = counts.segments_scanned.saturating_add(1);
+                continue;
             }
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(ref probe) = self.probe {
-                if proven_whole_file {
-                    probe
-                        .full_dict_files_admitted
-                        .fetch_add(1, AtomicOrdering::SeqCst);
-                } else {
-                    probe.record_fallback(&file);
-                }
-            }
-            let mode = FullDictFastPathMode::for_scan(unfiltered, true, proven_whole_file);
-            self.open_and_consume_file(group_idx, file, mode, false, driver, counts)
-                .await?;
+            let raw_values = read_full_dict_slice_values(
+                &task.slice,
+                &task.col_name,
+                task.segment_source,
+                ctx.session(),
+                &reader_ctx,
+                Some(&self.cancel),
+            )
+            .await?;
+            worker.ingest_full_dict_domain_values(
+                &raw_values,
+                task.slice.row_count,
+                task.slice.is_front_coded,
+                ctx,
+            )?;
+            counts.segments_scanned = counts.segments_scanned.saturating_add(1);
+            counts.dict_slices_materialized = counts.dict_slices_materialized.saturating_add(1);
         }
         Ok(())
     }
 
-    /// Phase 2: scans morsel-scheduled files (partial byte ranges,
-    /// access-planned files, filtered queries, and non-full-dict distinct
-    /// queries).
+    /// Phase 2: scans morsel-scheduled files.
     ///
     /// # Errors
     ///
     /// Returns a [`DataFusionError`] on cancellation, OOM, or Vortex I/O error.
     async fn scan_morsels(
         &self,
-        first_morsel: Option<Morsel>,
-        driver: &mut DistinctBatchDriver<'_>,
+        first_claim: Option<crate::oracle::vortex_engine::morsel::RunningClaim>,
+        worker: &mut ingest::EngineIngestWorker,
+        ctx: &mut ExecutionCtx,
         counts: &mut WorkerScanCounts,
     ) -> DataFusionResult<()> {
-        let unfiltered = !self.spec.has_filter && self.spec.vortex_source.predicate().is_none();
-        let mut next_morsel = first_morsel.or_else(|| {
-            self.scheduler.as_ref().and_then(|s| {
-                s.next_coalesced_for_worker(
-                    self.worker_idx,
-                    crate::oracle::vortex_engine::morsel::COALESCED_SCAN_GRANULES,
-                )
-            })
+        let mut current_claim = first_claim.or_else(|| {
+            self.scheduler
+                .as_ref()
+                .and_then(|s| MorselScheduler::claim_for_worker(s, self.worker_idx))
         });
-        while let Some(morsel) = next_morsel {
-            if self.cancel.is_cancelled() {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        while let Some(claim) = current_claim {
+            while let Some(morsel) = claim.next_morsel() {
+                let morsel: Morsel = morsel;
+                if self.cancel.is_cancelled() {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some(ref probe) = self.probe {
+                    probe.record_fallback(&morsel.file);
+                }
+                let morsel_units = morsel.units;
+                let morsel_batches = self
+                    .open_and_consume_file(
+                        morsel.group_idx,
+                        morsel.file.clone(),
+                        worker,
+                        ctx,
+                        counts,
+                    )
+                    .await?;
+                if morsel_batches == 0 {
+                    claim.record_skipped(morsel_units);
+                }
             }
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(ref probe) = self.probe {
-                probe.record_fallback(&morsel.file);
-            }
-            let morsel_units = morsel.units;
-            let morsel_is_whole_file = morsel.file.range.is_none()
-                && morsel.file.extensions.get::<VortexAccessPlan>().is_none();
-            let mode = FullDictFastPathMode::for_scan(unfiltered, morsel_is_whole_file, false);
-            let morsel_batches = self
-                .open_and_consume_file(morsel.group_idx, morsel.file, mode, true, driver, counts)
-                .await?;
-            if morsel_batches == 0
-                && let Some(s) = self.scheduler.as_ref()
-            {
-                s.record_skipped_for_worker(self.worker_idx, morsel_units);
-            }
-            next_morsel = self.scheduler.as_ref().and_then(|s| {
-                s.next_coalesced_for_worker(
-                    self.worker_idx,
-                    crate::oracle::vortex_engine::morsel::COALESCED_SCAN_GRANULES,
-                )
-            });
+            drop(claim);
+            current_claim = self
+                .scheduler
+                .as_ref()
+                .and_then(|s| MorselScheduler::claim_for_worker(s, self.worker_idx));
         }
         Ok(())
     }
 
     /// Opens one file through [`LiveScanRangeOpener::open_range`] with
-    /// cancellation-aware polling and streams all batches through `driver`,
-    /// returning the number of batches consumed.
+    /// cancellation-aware polling and feeds all batches into `worker`.
     ///
     /// # Errors
     ///
@@ -1377,9 +1726,8 @@ impl DistinctScanWorker {
         &self,
         group_idx: usize,
         file: PartitionedFile,
-        mode: FullDictFastPathMode,
-        track_input_rows: bool,
-        driver: &mut DistinctBatchDriver<'_>,
+        worker: &mut ingest::EngineIngestWorker,
+        ctx: &mut ExecutionCtx,
         counts: &mut WorkerScanCounts,
     ) -> DataFusionResult<usize> {
         counts.scans_built = counts.scans_built.saturating_add(1);
@@ -1425,69 +1773,87 @@ impl DistinctScanWorker {
                 break;
             };
             let scan_batch = item?;
-            if track_input_rows {
-                let batch_rows = match &scan_batch {
-                    VortexScanBatch::Vortex(arr) => arr.len(),
-                    VortexScanBatch::Arrow(rb) => rb.num_rows(),
-                };
-                counts.input_rows = counts.input_rows.saturating_add(batch_rows);
-            }
+            let batch_rows = match &scan_batch {
+                VortexScanBatch::Vortex(arr) => arr.len(),
+                VortexScanBatch::Arrow(rb) => rb.num_rows(),
+            };
+            counts.input_rows = counts.input_rows.saturating_add(batch_rows);
             batches = batches.saturating_add(1);
             counts.segments_scanned = counts.segments_scanned.saturating_add(1);
-            driver.consume_batch(scan_batch, &self.spec.raw_schema, &self.needed_cols, mode)?;
+            match scan_batch {
+                VortexScanBatch::Vortex(chunk) => {
+                    worker.consume_vortex_chunk(chunk, &self.vx_session, ctx)?;
+                }
+                VortexScanBatch::Arrow(rb) => {
+                    worker.consume_arrow_batch(&rb)?;
+                }
+            }
         }
         Ok(batches)
     }
 
-    /// Flushes this worker's accumulated scan and aggregator counters into
-    /// `self.substrate`.
-    fn record_metrics(&self, aggregator: &FusedDistinctAggregator, counts: &WorkerScanCounts) {
-        let (qualifying_rows, local_dups, emitted_pairs, rider_contributions) =
-            aggregator.distinct_ingest_counts();
-        let effective_input_rows = counts.input_rows.max(qualifying_rows);
+    /// Flushes this worker's accumulated scan and ingest counters into `self.substrate`.
+    fn record_metrics(&self, res: &ingest::WorkerIngestResult, counts: &WorkerScanCounts) {
+        let effective_input_rows = counts.input_rows.max(res.input_rows);
         self.substrate.input_rows.add(effective_input_rows);
         self.substrate.exec_metrics.record_ingest(
             effective_input_rows,
-            qualifying_rows,
-            local_dups,
-            emitted_pairs,
-            rider_contributions,
+            res.qualifying_rows,
+            res.local_duplicate_hits,
+            res.emitted_pairs,
+            res.rider_contributions,
         );
         self.substrate.files_opened.add(counts.files_opened);
         self.substrate.scans_built.add(counts.scans_built);
         self.substrate.segments_scanned.add(counts.segments_scanned);
         self.substrate.bytes_read.add(counts.bytes_read);
+        self.substrate.hashes_computed.add(res.hashes_computed);
         self.substrate
-            .hashes_computed
-            .add(aggregator.hashes_computed());
-        self.substrate
-            .dict_slices_materialized
-            .add(aggregator.dict_slices_materialized());
-        self.substrate
-            .full_dict_owner_run_hits
-            .add(aggregator.full_dict_owner_run_hits());
-        self.substrate
-            .row_code_visits
-            .add(aggregator.row_code_visits());
+            .dict_slices
+            .add(counts.dict_slices_materialized);
+        if let Some(ref c) = self.substrate.prepared_tiles_consumed {
+            c.add(res.prepared_tiles_consumed);
+        }
+        if let Some(ref c) = self.substrate.generic_decode_spans {
+            c.add(res.generic_decode_spans);
+        }
+        if let Some(ref c) = self.substrate.full_string_fallback_rows {
+            c.add(res.full_string_fallback_rows);
+        }
         self.substrate
             .arena_copied_bytes
-            .add(aggregator.arena_copied_bytes());
-        self.substrate.fallback_hits.add(aggregator.fallback_hits());
+            .add(res.text_res.reserved());
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(ref probe) = self.probe {
+            probe
+                .composite_rows
+                .fetch_add(res.composite_rows, AtomicOrdering::Relaxed);
+            probe
+                .composite_dictionary_rows
+                .fetch_add(res.composite_dictionary_rows, AtomicOrdering::Relaxed);
+            probe
+                .composite_front_coded_rows
+                .fetch_add(res.composite_front_coded_rows, AtomicOrdering::Relaxed);
+            probe
+                .composite_fallback_rows
+                .fetch_add(res.full_string_fallback_rows, AtomicOrdering::Relaxed);
+            probe
+                .forced_composite_hash_hits
+                .fetch_add(res.forced_composite_hash_hits, AtomicOrdering::Relaxed);
+            probe
+                .arena_copied_bytes
+                .fetch_add(res.text_res.reserved(), AtomicOrdering::Relaxed);
+        }
     }
 }
 
-/// Joins all spawned worker tasks while honoring cooperative cancellation,
-/// aborting and draining any remaining workers on error or cancel.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] on cancellation, worker error, or task panic.
+/// Joins all spawned worker tasks while honoring cooperative cancellation.
 async fn drain_distinct_workers(
-    join_set: &mut tokio::task::JoinSet<DataFusionResult<FusedDistinctAggregator>>,
+    join_set: &mut tokio::task::JoinSet<DataFusionResult<ingest::WorkerIngestResult>>,
     worker_count: usize,
     attempt_cancel: Option<&CancellationToken>,
     invocation_cancel: &CancellationToken,
-) -> DataFusionResult<Vec<FusedDistinctAggregator>> {
+) -> DataFusionResult<Vec<ingest::WorkerIngestResult>> {
     let mut workers = Vec::with_capacity(worker_count);
     while let Some(joined) = match attempt_cancel {
         Some(token) => tokio::select! {
@@ -1502,7 +1868,7 @@ async fn drain_distinct_workers(
         None => join_set.join_next().await,
     } {
         match joined {
-            Ok(Ok(agg)) => workers.push(agg),
+            Ok(Ok(res)) => workers.push(res),
             Ok(Err(err)) => {
                 invocation_cancel.cancel();
                 abort_and_drain_join_set(join_set).await;
@@ -1517,103 +1883,8 @@ async fn drain_distinct_workers(
             }
         }
     }
+    workers.sort_by_key(|w| w.worker_idx);
     Ok(workers)
-}
-
-/// Records per-worker composite probe diagnostics before owner merge.
-#[cfg(any(test, feature = "test-support"))]
-fn record_worker_probe_metrics(probe: &ParallelScanProbe, workers: &[FusedDistinctAggregator]) {
-    use std::sync::atomic::Ordering;
-    for agg in workers {
-        probe
-            .composite_rows
-            .fetch_add(agg.composite_rows, Ordering::Relaxed);
-        probe
-            .composite_dictionary_rows
-            .fetch_add(agg.composite_dictionary_rows, Ordering::Relaxed);
-        probe
-            .composite_fallback_rows
-            .fetch_add(agg.composite_fallback_rows, Ordering::Relaxed);
-        #[cfg(test)]
-        probe
-            .composite_front_coded_rows
-            .fetch_add(agg.composite_front_coded_rows, Ordering::Relaxed);
-        #[cfg(test)]
-        probe
-            .forced_composite_hash_hits
-            .fetch_add(agg.forced_composite_hash_hits, Ordering::Relaxed);
-        #[cfg(test)]
-        probe
-            .arena_copied_bytes
-            .fetch_add(agg.arena_allocated_bytes(), Ordering::Relaxed);
-    }
-}
-
-/// Records parallel owner-merge diagnostics onto `probe`.
-#[cfg(any(test, feature = "test-support"))]
-fn record_merge_probe_metrics(
-    probe: &ParallelScanProbe,
-    diag: &super::distinct::GroupedMergeDiagnostics,
-) {
-    use std::sync::atomic::Ordering;
-    probe.composite_groups_folded.fetch_add(
-        diag.composite_groups_folded.load(Ordering::Relaxed),
-        Ordering::Relaxed,
-    );
-    probe.composite_unique_pairs.fetch_add(
-        diag.composite_unique_pairs.load(Ordering::Relaxed),
-        Ordering::Relaxed,
-    );
-    probe.composite_candidate_allocations.fetch_add(
-        diag.composite_candidate_allocations.load(Ordering::Relaxed),
-        Ordering::Relaxed,
-    );
-    probe.composite_max_worker_heap_len.fetch_max(
-        diag.composite_max_worker_heap_len.load(Ordering::Relaxed),
-        Ordering::Relaxed,
-    );
-    probe.composite_max_final_heap_len.fetch_max(
-        diag.composite_max_final_heap_len.load(Ordering::Relaxed),
-        Ordering::Relaxed,
-    );
-    probe.composite_winner_strings.fetch_add(
-        diag.composite_winner_strings.load(Ordering::Relaxed),
-        Ordering::Relaxed,
-    );
-}
-
-/// Runs parallel owner merge over completed worker aggregators and records
-/// merge wall time and optional test probe diagnostics.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] on cancellation, OOM, or merge failure.
-async fn merge_distinct_workers(
-    config: MergeParallelConfig<'_>,
-    workers: Vec<FusedDistinctAggregator>,
-    substrate: &DistinctSubstrateMetrics,
-    #[cfg(any(test, feature = "test-support"))] scan_probe: Option<&ParallelScanProbe>,
-    #[cfg(any(test, feature = "test-support"))] merge_diag: Option<
-        &super::distinct::GroupedMergeDiagnostics,
-    >,
-) -> DataFusionResult<(RecordBatch, FusedReservation)> {
-    let merge_start = substrate
-        .merge_ns
-        .as_ref()
-        .map(|_| std::time::Instant::now());
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(probe) = scan_probe {
-        record_worker_probe_metrics(probe, &workers);
-    }
-    let merged = merge_workers_parallel_with_metrics(config, workers).await?;
-    #[cfg(any(test, feature = "test-support"))]
-    if let (Some(probe), Some(diag)) = (scan_probe, merge_diag) {
-        record_merge_probe_metrics(probe, diag);
-    }
-    if let (Some(start), Some(counter)) = (merge_start, substrate.merge_ns.as_ref()) {
-        counter.add(usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX));
-    }
-    Ok(merged)
 }
 
 /// Remaps merged distinct+rider columns into `spec.output_schema` order (or
@@ -1761,4 +2032,199 @@ fn emit_empty_global_distinct_batch(
     }
     RecordBatch::try_new(Arc::clone(&spec.output_schema), columns)
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+}
+
+/// Estimates `(groups, top_group_share_q16, dense_domain)` from scan
+/// statistics for cardinality- and skew-aware pair routing and guarded dense
+/// folding.
+fn estimate_group_shape_for_spec(
+    spec: &FusedDistinctRidersSpec,
+    est_rows: u64,
+) -> (u64, u32, Option<(i64, u32)>) {
+    let group_cols = &spec.distinct_spec.group_cols;
+    if group_cols.is_empty() {
+        return (1, 0, None);
+    }
+    let stats = spec.file_scan_config.statistics();
+    let mut ndv_product = Some(1_u64);
+    for &(col_idx, _) in group_cols {
+        let col_ndv = stats
+            .column_statistics
+            .get(col_idx)
+            .and_then(|c| c.distinct_count.get_value().copied())
+            .and_then(|n| u64::try_from(n).ok());
+        ndv_product = match (ndv_product, col_ndv) {
+            (Some(acc), Some(n)) => Some(acc.saturating_mul(n.max(1))),
+            _ => None,
+        };
+    }
+
+    let mut domain_span_cap = None;
+    let mut dense_domain = None;
+    if group_cols.len() == 1
+        && matches!(
+            group_cols[0].1,
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+        )
+        && let Some((lo, hi)) = crate::oracle::vortex_engine::planner::scan_col_exact_i64_bounds(
+            &spec.file_scan_config,
+            &spec.raw_schema,
+            Some(&stats),
+            group_cols[0].0,
+        )
+    {
+        let span_u128 = (i128::from(hi) - i128::from(lo) + 1)
+            .max(1)
+            .cast_unsigned();
+        let span_u64 = u64::try_from(span_u128).unwrap_or(u64::MAX);
+        domain_span_cap = Some(span_u64.saturating_add(1));
+        if (crate::oracle::engine::region::DENSE_LO_MIN
+            ..=crate::oracle::engine::region::DENSE_LO_MAX)
+            .contains(&lo)
+            && span_u64 <= crate::oracle::engine::owner::DENSE_SPAN_MAX
+            && let Ok(span_u32) = u32::try_from(span_u64)
+        {
+            dense_domain = Some((lo, span_u32));
+        }
+    }
+
+    let est_groups = if let Some(ndv) = ndv_product {
+        let bounded = domain_span_cap.map_or(ndv, |cap| ndv.min(cap));
+        if est_rows > 0 {
+            bounded.min(est_rows).max(1)
+        } else {
+            bounded.max(1)
+        }
+    } else {
+        let fallback = (est_rows / 4).max(16);
+        match domain_span_cap {
+            Some(cap) if est_rows > 0 => fallback.min(cap).min(est_rows).max(1),
+            Some(cap) => fallback.min(cap).max(1),
+            None => fallback,
+        }
+    };
+    let top_q16 = if est_rows > 0 && group_cols.len() == 1 {
+        let col_stats = stats.column_statistics.get(group_cols[0].0);
+        if col_stats
+            .and_then(|c| c.distinct_count.get_value().copied())
+            .is_some_and(|n| n <= 1)
+        {
+            1 << 16
+        } else if let Some(nc) = col_stats
+            .and_then(|c| c.null_count.get_value().copied())
+            .filter(|&nc| nc > 0)
+        {
+            let scaled = (u128::from(u64::try_from(nc).unwrap_or(u64::MAX)) << 16)
+                / u128::from(est_rows);
+            u32::try_from(scaled.clamp(1, 1 << 16)).unwrap_or(1 << 16)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    (est_groups, top_q16, dense_domain)
+}
+
+/// Builds the [`plan::DistinctEngineLayout`] after deciding group-vs-pair
+/// routing from cardinality, descending count-rider Top-K exclusion, and skew.
+fn build_routed_layout_for_spec(
+    spec: &FusedDistinctRidersSpec,
+    effective_top_k: Option<DistinctTopKSpec>,
+    target_partitions: usize,
+    shape: (u64, u64, u32),
+    dense_domain: Option<(i64, u32)>,
+) -> DataFusionResult<Arc<plan::DistinctEngineLayout>> {
+    let (est_rows, est_groups, top_q16) = shape;
+    let provisional = plan::DistinctEngineLayout::try_new(
+        &spec.distinct_spec,
+        effective_top_k,
+        false,
+    )?;
+    let pair_rec_bytes =
+        u64::try_from(provisional.fold.record.bytes().max(8)).unwrap_or(u64::MAX);
+    let route_bits = crate::oracle::engine::t1::partition_bits(
+        est_groups,
+        pair_rec_bytes,
+        u64::try_from(crate::oracle::engine::t1::PARTITION_SLICE).unwrap_or(u64::MAX),
+    );
+    let descending_rider_count_topk = effective_top_k.is_some_and(|tk| {
+        tk.descending
+            && matches!(
+                tk.order_by,
+                super::merge::DistinctTopKOrderBy::Rider(idx)
+                    if matches!(
+                        spec.distinct_spec.riders.get(idx).map(|r| &r.kind),
+                        Some(
+                            crate::oracle::fused::merge::RiderKind::CountStar
+                                | crate::oracle::fused::merge::RiderKind::Count { .. }
+                        )
+                    )
+            )
+    });
+    let descending_distinct_count_topk = effective_top_k.is_some_and(|tk| {
+        tk.descending
+            && matches!(
+                tk.order_by,
+                super::merge::DistinctTopKOrderBy::DistinctCount(_)
+            )
+    });
+    let is_integer_or_dense_group = dense_domain.is_some()
+        || matches!(
+            provisional.group_key_kind,
+            crate::oracle::engine::region::GroupKeyKind::SignedInt
+                | crate::oracle::engine::region::GroupKeyKind::UnsignedInt
+        );
+    let owner_safe_single_group_rows =
+        ((1_u64 << 20) / pair_rec_bytes.max(16)).max(16_384);
+    let dense_group_capacity_unsafe = is_integer_or_dense_group
+        && (descending_distinct_count_topk
+            || (target_partitions > 1
+                && top_q16 == 0
+                && (est_rows == 0 || est_rows > owner_safe_single_group_rows)));
+    let group_routed = !spec.distinct_spec.output_mode.is_partial()
+        && !spec.distinct_spec.is_global()
+        && !descending_rider_count_topk
+        && !dense_group_capacity_unsafe
+        && should_route_by_group_skewed(
+            est_groups,
+            route_bits,
+            est_rows,
+            target_partitions > 1,
+            top_q16,
+        );
+    let chosen = if group_routed {
+        plan::DistinctEngineLayout::try_new(
+            &spec.distinct_spec,
+            effective_top_k,
+            true,
+        )?
+    } else {
+        provisional
+    };
+    Ok(Arc::new(chosen.with_domain_hints(Some(est_groups), dense_domain)))
+}
+
+#[cfg(test)]
+mod c4_tests {
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, UnboundedMemoryPool};
+
+    use super::*;
+
+    #[test]
+    fn admitted_distinct_worker_cap_scales_with_headroom_and_bounds_tight_pools() {
+        let unbounded: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        assert_eq!(admitted_distinct_worker_cap(&unbounded, 16), 16);
+
+        let generous: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+        assert_eq!(admitted_distinct_worker_cap(&generous, 16), 16);
+
+        let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(
+            crate::oracle::engine::t1::T1_PHASE_MIN_BYTES * 6,
+        ));
+        assert_eq!(admitted_distinct_worker_cap(&tight, 16), 3);
+
+        let tiny: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        assert_eq!(admitted_distinct_worker_cap(&tiny, 8), 1);
+    }
 }

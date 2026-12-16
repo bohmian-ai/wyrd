@@ -8,13 +8,9 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use lru::LruCache;
 use vortex::array::arrays::{VarBinView, VarBinViewArray};
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
-use vortex::mask::Mask;
 use vortex_onpair::OnPair;
 
-use super::decoded_view::{
-    CachedDecodedVarBinView, CachedVarBinViewHashes, DecodedDictBacking,
-    compute_varbinview_entry_hashes, measure_varbinview_retained_bytes,
-};
+use super::decoded_view::{CachedDecodedVarBinView, measure_varbinview_retained_bytes};
 use super::dict_key::{
     BuiltVarBinFlatDict, FlatDictBuildErr, build_flat_dict_from_varbinview,
     extract_decoded_dict_key, extract_onpair_key, extract_stable_segment_dict_key,
@@ -148,9 +144,6 @@ pub(crate) struct DecodedOnPairCache {
     /// Optional unified [`ImmutableFileCache`] receiving contiguous [`FlatDict`]
     /// entries for tenant-scoped warehouse dictionaries.
     immutable_file_cache: Option<Arc<ImmutableFileCache>>,
-    /// Bounded, resource-charged cache of prepared bucket-ordered dictionary
-    /// owner runs for global `COUNT(DISTINCT bytes)`.
-    owner_run_cache: Arc<crate::oracle::fused::merge::owner_runs::DictOwnerRunCache>,
     /// Bounded `(object, segment_id) -> (col_id, dict_slice_id)` index
     /// populated by file validation so legacy dictionary decoders also resolve
     /// canonical field and slice coordinates for [`FlatDictKey`].
@@ -178,12 +171,6 @@ impl DecodedOnPairCache {
         } else {
             (limit_bytes / DECODED_ONPAIR_SHARDS).max(1)
         };
-        let owner_run_cache = Arc::new(
-            crate::oracle::fused::merge::owner_runs::DictOwnerRunCache::new(
-                limit_bytes,
-                resources.clone(),
-            ),
-        );
         Self {
             shards: std::array::from_fn(|_| {
                 Mutex::new(DecodedOnPairShard {
@@ -196,7 +183,6 @@ impl DecodedOnPairCache {
             total_bytes: AtomicUsize::new(0),
             resources,
             immutable_file_cache: None,
-            owner_run_cache,
             dict_slice_map: RwLock::new(HashMap::new()),
             compressed_hits: AtomicU64::new(0),
             compressed_misses: AtomicU64::new(0),
@@ -285,21 +271,10 @@ impl DecodedOnPairCache {
         }
     }
 
-    /// Returns the shared [`DictOwnerRunCache`] bound to this cache's budget
-    /// and [`OracleMetadataResources`] owner.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn owner_run_cache(
-        &self,
-    ) -> &Arc<crate::oracle::fused::merge::owner_runs::DictOwnerRunCache> {
-        &self.owner_run_cache
-    }
-
     /// Drops every cached dictionary entry and releases all associated
     /// memory-ledger reservations.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn clear(&self) {
-        self.owner_run_cache.clear();
         for shard in &self.shards {
             if let Ok(mut guard) = shard.lock() {
                 while let Some((_, entry)) = guard.lru.pop_lru() {
@@ -370,29 +345,6 @@ impl DecodedOnPairCache {
         if let Ok(mut guard) = self.shards[idx].lock()
             && let Some((_, evicted)) = guard.lru.pop_lru()
         {
-            guard.bytes = guard.bytes.saturating_sub(evicted.charged_bytes);
-            self.total_bytes
-                .fetch_sub(evicted.charged_bytes, AtomicOrdering::AcqRel);
-            self.evictions.fetch_add(1, AtomicOrdering::Relaxed);
-            metrics::counter!("bifrost_decoded_dict_cache_evictions_total").increment(1);
-            return true;
-        }
-        false
-    }
-
-    /// Evicts one least-recently-used entry from shard `idx` other than
-    /// `protect_key`, returning `false` when no peer entries remain.
-    fn evict_one_in_shard_except(&self, idx: usize, protect_key: DecodedOnPairKey) -> bool {
-        let Ok(mut guard) = self.shards[idx].lock() else {
-            return false;
-        };
-        if guard.lru.peek(&protect_key).is_some() {
-            if guard.lru.len() <= 1 {
-                return false;
-            }
-            guard.lru.promote(&protect_key);
-        }
-        if let Some((_, evicted)) = guard.lru.pop_lru() {
             guard.bytes = guard.bytes.saturating_sub(evicted.charged_bytes);
             self.total_bytes
                 .fetch_sub(evicted.charged_bytes, AtomicOrdering::AcqRel);
@@ -952,166 +904,6 @@ impl DecodedOnPairCache {
                 .get_or_decode_via_flat_dict(file_cache, identity, source, ctx, col_id, cancel);
         }
         self.decode_varbinview_legacy(source, ctx)
-    }
-
-    /// Reserves `hash_bytes` on [`OracleMetadataResources`] when attached,
-    /// evicting peer entries in shard `idx` on pool pressure.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err(())` when metadata reservation is refused even after
-    /// exhausting peer evictions in shard `idx`.
-    fn reserve_entry_hashes_metadata(
-        &self,
-        idx: usize,
-        key: DecodedOnPairKey,
-        hash_bytes: usize,
-    ) -> Result<Option<MetadataReservation>, ()> {
-        let Some(resources) = &self.resources else {
-            return Ok(None);
-        };
-        loop {
-            match resources.try_reserve_metadata(hash_bytes) {
-                Ok(res) => return Ok(Some(res)),
-                Err(_) => {
-                    if !self.evict_one_in_shard_except(idx, key) {
-                        return Err(());
-                    }
-                }
-            }
-        }
-    }
-
-    /// Commits computed `VarBinView` entry hashes under shard `idx`'s lock,
-    /// enforcing `shard_limit` via LRU eviction and updating charged byte
-    /// totals.
-    fn commit_varbinview_entry_hashes<'a>(
-        &self,
-        idx: usize,
-        key: DecodedOnPairKey,
-        cached: &'a CachedDecodedVarBinView,
-        entry_hashes: CachedVarBinViewHashes,
-        computed: usize,
-        hash_bytes: usize,
-    ) -> (Option<&'a [u64]>, usize) {
-        let Ok(mut guard) = self.shards[idx].lock() else {
-            return (None, 0);
-        };
-        if let Some(existing) = cached.vbv_entry_hashes.get() {
-            return (Some(&existing.hashes), 0);
-        }
-        let Some(existing_entry) = guard.lru.get(&key) else {
-            return (None, 0);
-        };
-        let matches_self = matches!(
-            &existing_entry.value,
-            CachedDictValue::Decoded(existing_arc) if std::ptr::eq(Arc::as_ptr(existing_arc), cached)
-        );
-        if !matches_self
-            || existing_entry.charged_bytes.saturating_add(hash_bytes) > self.shard_limit
-        {
-            return (None, 0);
-        }
-        // `guard.lru.get(&key)` above promoted `key` to MRU, so evicting
-        // from the LRU end while `len() > 1` never evicts `key` itself.
-        while guard.lru.len() > 1 && guard.bytes.saturating_add(hash_bytes) > self.shard_limit {
-            if let Some((_, evicted)) = guard.lru.pop_lru() {
-                guard.bytes = guard.bytes.saturating_sub(evicted.charged_bytes);
-                self.total_bytes
-                    .fetch_sub(evicted.charged_bytes, AtomicOrdering::AcqRel);
-                self.evictions.fetch_add(1, AtomicOrdering::Relaxed);
-                metrics::counter!("bifrost_decoded_dict_cache_evictions_total").increment(1);
-            } else {
-                break;
-            }
-        }
-        if guard.bytes.saturating_add(hash_bytes) > self.shard_limit {
-            return (None, 0);
-        }
-        if cached.vbv_entry_hashes.set(entry_hashes).is_ok() {
-            if let Some(entry_mut) = guard.lru.get_mut(&key) {
-                entry_mut.charged_bytes = entry_mut.charged_bytes.saturating_add(hash_bytes);
-            }
-            guard.bytes = guard.bytes.saturating_add(hash_bytes);
-            self.total_bytes
-                .fetch_add(hash_bytes, AtomicOrdering::AcqRel);
-        }
-        (
-            cached.vbv_entry_hashes.get().map(|c| c.hashes.as_ref()),
-            computed,
-        )
-    }
-
-    /// Returns `(entry_hashes, computed_now)` for `cached`, lazily computing
-    /// and charging per-entry 64-bit hashes against both
-    /// [`OracleMetadataResources`] and this cache's shard byte budget /
-    /// eviction accounting on first access.
-    ///
-    /// - Consults `validity` before dereferencing any `VarBinView` entry so
-    ///   `NULL` slots store positional `0_u64` without touching view buffers.
-    /// - Returns `(Some(hashes), 0)` lock-free on warm hits when hashes are
-    ///   already populated.
-    /// - Returns `(Some(hashes), valid_hashed_count)` on the cold call that
-    ///   populates the hash table, updating `entry.charged_bytes`, shard
-    ///   `bytes`, and `total_bytes` (evicting other LRU entries in the shard
-    ///   when needed to respect `shard_limit`).
-    /// - Returns `(None, 0)` when `cached` is uncached, already evicted,
-    ///   corrupt, exceeds `shard_limit`, or [`OracleMetadataResources`]
-    ///   refuses the reservation, ensuring zero uncharged cache growth.
-    #[inline]
-    #[must_use]
-    pub(crate) fn entry_hashes_or_init<'a>(
-        &self,
-        cached: &'a CachedDecodedVarBinView,
-        validity: &Mask,
-    ) -> (Option<&'a [u64]>, usize) {
-        match &cached.backing {
-            DecodedDictBacking::Flat { flat, .. } => {
-                if let Some(entry) = flat.as_cached() {
-                    let was_init = entry.entry_hashes_bytes() > 0;
-                    let hashes = entry.entry_hashes();
-                    let computed = if was_init { 0 } else { hashes.len() };
-                    (Some(hashes), computed)
-                } else {
-                    (None, 0)
-                }
-            }
-            DecodedDictBacking::VarBinView(arr) => {
-                if let Some(existing) = cached.vbv_entry_hashes.get() {
-                    return (Some(&existing.hashes), 0);
-                }
-                if arr.is_empty() {
-                    return (Some(&[]), 0);
-                }
-                let Some(key) = cached.cache_key else {
-                    return (None, 0);
-                };
-                let hash_bytes = arr.len().saturating_mul(size_of::<u64>());
-                if self.shard_limit == 0 || hash_bytes > self.shard_limit {
-                    return (None, 0);
-                }
-                let idx = Self::shard_index(key);
-                let Ok(reservation) = self.reserve_entry_hashes_metadata(idx, key, hash_bytes)
-                else {
-                    return (None, 0);
-                };
-                let Some((hashes, computed)) = compute_varbinview_entry_hashes(arr, validity)
-                else {
-                    return (None, 0);
-                };
-                self.commit_varbinview_entry_hashes(
-                    idx,
-                    key,
-                    cached,
-                    CachedVarBinViewHashes {
-                        hashes,
-                        _reservation: reservation,
-                    },
-                    computed,
-                    hash_bytes,
-                )
-            }
-        }
     }
 }
 

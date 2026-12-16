@@ -267,6 +267,10 @@ const MAX_UNCOSTED_RETENTION_BOUND: usize = 65_536;
 /// columns when column statistics do not provide a byte size.
 pub(crate) const DEFAULT_VARLEN_AVG_WIDTH: usize = 32;
 
+/// Minimum estimated rows required before admitting a 3+ column computed mixed
+/// key (`FixedPlusStr` size <= 128 bits, e.g. Q18) onto two-pass execution.
+const MIN_COMPUTED_MIXED_TWO_PASS_ROWS: usize = 16_384;
+
 /// Per-column statistics and schema width inputs for two-pass profitability
 /// costing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,6 +283,9 @@ pub(crate) struct TwoPassColumnCostInput {
     pub(crate) null_count: Option<usize>,
     /// Estimated average byte width per row for this column.
     pub(crate) avg_byte_width: usize,
+    /// `true` when this grouping column is a computed expression evaluated
+    /// over a raw scan column rather than a raw stored column.
+    pub(crate) is_computed: bool,
 }
 
 impl TwoPassColumnCostInput {
@@ -293,6 +300,7 @@ impl TwoPassColumnCostInput {
             distinct_count: None,
             null_count: None,
             avg_byte_width,
+            is_computed: false,
         }
     }
 }
@@ -334,6 +342,22 @@ pub(crate) struct TwoPassCostInput<'a> {
 }
 
 impl TwoPassCostInput<'_> {
+    /// Returns `true` when this shape has 3+ group columns including at least
+    /// one computed expression, at least one raw 64-bit high-cardinality key
+    /// suitable for Pass 1, and sufficient estimated rows (`>= 16,384` or
+    /// uncosted).
+    fn allows_computed_mixed_shape(&self) -> bool {
+        self.columns.len() >= 3
+            && self.columns.iter().any(|c| c.is_computed)
+            && self
+                .columns
+                .iter()
+                .any(|c| !c.is_computed && is_64bit_high_cardinality_fixed_type(&c.data_type))
+            && self
+                .estimated_rows
+                .is_none_or(|r| r >= MIN_COMPUTED_MIXED_TWO_PASS_ROWS)
+    }
+
     /// Checks global shape and retention eligibility for two-pass grouped
     /// Top-K, returning the count of variable-length grouping columns when the
     /// shape can potentially beat single-pass aggregation.
@@ -372,6 +396,7 @@ impl TwoPassCostInput<'_> {
             && all_non_varlen_fit_fixed
             && fixed_bits <= 128
             && self.rider_col_count == 0
+            && !self.allows_computed_mixed_shape()
         {
             return None;
         }
@@ -487,14 +512,14 @@ impl TwoPassCostInput<'_> {
         total_width_cost: u128,
     ) -> Option<u128> {
         let col = self.columns.get(pos)?;
-        if is_low_cardinality_fixed_type(&col.data_type) {
+        if col.is_computed || is_low_cardinality_fixed_type(&col.data_type) {
             return None;
         }
         let is_varlen = is_varlen_key_type(&col.data_type);
         let other_varlen = varlen_count.saturating_sub(usize::from(is_varlen));
-        if other_varlen == 0
-            && (self.rider_col_count == 0 || !is_64bit_high_cardinality_fixed_type(&col.data_type))
-        {
+        let allow_64_fixed_pass1 = is_64bit_high_cardinality_fixed_type(&col.data_type)
+            && (self.rider_col_count > 0 || self.allows_computed_mixed_shape());
+        if other_varlen == 0 && !allow_64_fixed_pass1 {
             return None;
         }
 
@@ -620,12 +645,17 @@ pub(crate) fn select_profitable_scalar_key_with_cost(
 #[inline]
 fn column_work_weight(col: &TwoPassColumnCostInput) -> u128 {
     let width = u128::from(col.avg_byte_width.max(1) as u64);
-    if is_varlen_key_type(&col.data_type) {
+    let base = if is_varlen_key_type(&col.data_type) {
         // Variable-length string/binary columns pay Arrow offset/UTF-8 decode,
         // byte hashing, and arena copy overhead beyond raw byte width.
         width.saturating_mul(3).saturating_add(24)
     } else {
         width.saturating_add(4)
+    };
+    if col.is_computed {
+        base.saturating_add(16)
+    } else {
+        base
     }
 }
 
@@ -830,6 +860,7 @@ impl FlatU64AdmitSet {
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<Self> {
         const POLL_MASK: usize = 4095;
+        const PREFETCH_AHEAD: usize = 8;
         let est_bytes = keys
             .capacity()
             .saturating_mul(size_of::<u64>())
@@ -841,6 +872,18 @@ impl FlatU64AdmitSet {
         for (slot, &key) in keys.iter().enumerate() {
             if (slot & POLL_MASK) == 0 && cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            if let Some(&ahead_key) = keys.get(slot + PREFETCH_AHEAD) {
+                let ah = mix_u64(ahead_key);
+                table.prefetch(ah);
+                if !prefilter.words.is_empty() {
+                    let b0 = usize::try_from(ah & prefilter.bit_mask)
+                        .expect("prefilter bit index fits in usize");
+                    datafusion::physical_expr_common::binary_view_map::prefetch_slice_element(
+                        &prefilter.words,
+                        b0 >> 6,
+                    );
+                }
             }
             let h = mix_u64(key);
             prefilter.insert_hash(h);
@@ -1909,6 +1952,7 @@ mod tests {
                 distinct_count: Some(90_000),
                 null_count: Some(100),
                 avg_byte_width: 8,
+                is_computed: false,
             },
             TwoPassColumnCostInput::from_data_type(DataType::Utf8),
             TwoPassColumnCostInput::from_data_type(DataType::Utf8),
@@ -2042,6 +2086,7 @@ mod tests {
                 distinct_count: Some(90_000),
                 null_count: Some(0),
                 avg_byte_width: 8,
+                is_computed: false,
             },
             TwoPassColumnCostInput::from_data_type(DataType::Utf8),
         ];
@@ -2167,5 +2212,50 @@ mod tests {
             );
         }
         assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn admission_admits_q18_computed_mixed_when_large_and_declines_when_small() {
+        let q18_cols = [
+            TwoPassColumnCostInput {
+                data_type: DataType::Int64,
+                distinct_count: None,
+                null_count: None,
+                avg_byte_width: 8,
+                is_computed: false,
+            },
+            TwoPassColumnCostInput {
+                data_type: DataType::Int32,
+                distinct_count: None,
+                null_count: None,
+                avg_byte_width: 4,
+                is_computed: true,
+            },
+            TwoPassColumnCostInput::from_data_type(DataType::Utf8),
+        ];
+        assert_eq!(
+            select_profitable_scalar_key_with_cost(&test_cost_input(
+                &q18_cols,
+                None,
+                10,
+                Some(100_000),
+                None,
+            )),
+            Ok(0)
+        );
+        assert_eq!(
+            select_profitable_scalar_key_with_cost(&test_cost_input(
+                &q18_cols,
+                None,
+                10,
+                Some(338),
+                None,
+            )),
+            Err(TwoPassDeclineReason::UnprofitableShape)
+        );
+        assert_eq!(
+            select_profitable_scalar_key(&[DataType::Int64, DataType::Utf8], None),
+            Err(TwoPassDeclineReason::UnprofitableShape)
+        );
     }
 }

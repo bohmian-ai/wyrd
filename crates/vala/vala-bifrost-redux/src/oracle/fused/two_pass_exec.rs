@@ -54,7 +54,7 @@ use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
-use datafusion::physical_expr::{EquivalenceProperties, LexOrdering};
+use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, PhysicalExpr};
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{
@@ -97,7 +97,7 @@ use super::admission::{
 };
 use super::aggregate::update::{SignedTileInt, UnsignedTileInt};
 use super::dictionary::countwalk::{DictRegistry, DictValuesSlice};
-use super::distinct::RiderColSpec;
+use super::distinct_exec::spec::RiderColSpec;
 use super::keys::strings::{
     BYTE_HASHER_SEED, HashedStringKey, INLINE_STR_MAX, NULL_KEY_HASH, STRING_ARENA_SLAB_BYTES,
     StringArena,
@@ -223,6 +223,39 @@ pub(crate) enum TwoPassOutputCol {
     Rider(usize),
 }
 
+/// Fast native integer evaluation kernel for computed two-pass group columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TwoPassComputedKernel {
+    /// `date_part('second' | 'minute' | 'hour', to_timestamp_seconds(col))`
+    /// evaluated as `(ts.div_euclid(unit_sec)).rem_euclid(modulus)`.
+    TimestampSecondsPart {
+        /// Divisor in seconds (`1`, `60`, or `3600`).
+        unit_sec: i64,
+        /// Modulus (`60` or `24`).
+        modulus: i64,
+    },
+    /// `date_trunc('second' | 'minute' | 'hour' | 'day', to_timestamp_seconds(col))`
+    /// evaluated as `ts.div_euclid(step_sec) * step_sec`.
+    TimestampSecondsTrunc {
+        /// Truncation step in seconds (`1`, `60`, `3600`, or `86400`).
+        step_sec: i64,
+    },
+}
+
+/// Specification of a proven-infallible computed `GROUP BY` column evaluated
+/// ONLY on Pass-2 surviving rows of [`FusedTwoPassTopKExec`].
+#[derive(Clone)]
+pub(crate) struct TwoPassComputedGroupCol {
+    /// Rewritten expression over 1-column [`Self::input_schema`] (`Column(0)`).
+    pub(crate) expr: Arc<dyn PhysicalExpr>,
+    /// Single-column input schema matching the underlying raw scan field.
+    pub(crate) input_schema: SchemaRef,
+    /// Exact output Arrow type produced by [`Self::expr`].
+    pub(crate) output_dt: DataType,
+    /// Optional native timestamp arithmetic fast path.
+    pub(crate) native_kernel: Option<TwoPassComputedKernel>,
+}
+
 /// Immutable physical specification of one [`FusedTwoPassTopKExec`].
 #[derive(Clone)]
 pub(crate) struct FusedTwoPassTopKSpec {
@@ -234,6 +267,9 @@ pub(crate) struct FusedTwoPassTopKSpec {
     pub(crate) raw_schema: SchemaRef,
     /// `(raw_scan_col_idx, output_data_type)` for every `GROUP BY` column.
     pub(crate) group_scan_cols: Vec<(usize, DataType)>,
+    /// Optional Pass-2 computed expression per `GROUP BY` column (`len == 0`
+    /// means all identity columns).
+    pub(crate) group_computed_cols: Vec<Option<TwoPassComputedGroupCol>>,
     /// Index into [`Self::group_scan_cols`] for the pass-1 scalar key column.
     pub(crate) scalar_group_pos: usize,
     /// Ordinary scalar rider aggregates (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`)
@@ -250,6 +286,14 @@ pub(crate) struct FusedTwoPassTopKSpec {
     pub(crate) output_ordering: Option<LexOrdering>,
     /// Whether [`Self::vortex_source`] carries a pushed-down filter predicate.
     pub(crate) has_filter: bool,
+}
+
+impl FusedTwoPassTopKSpec {
+    /// Returns the optional computed expression definition for group position `pos`.
+    #[inline]
+    pub(crate) fn group_computed_col(&self, pos: usize) -> Option<&TwoPassComputedGroupCol> {
+        self.group_computed_cols.get(pos).and_then(Option::as_ref)
+    }
 }
 
 /// Fused restricted two-pass grouped Top-K physical operator over
@@ -1142,7 +1186,7 @@ fn build_two_pass_topk_spec(spec: &FusedTwoPassTopKSpec, retention: usize) -> To
 }
 
 /// Substrate diagnostic counter handles emitted by [`FusedTwoPassTopKExec`].
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct TwoPassSubstrateMetrics {
     /// Storage files opened across Pass 1 and Pass 2 workers.
     files_opened: datafusion::physical_plan::metrics::Count,
@@ -1238,12 +1282,22 @@ async fn execute_two_pass_top_k(
         ));
     }
 
-    // Pass 2: parallel scalar-probe-first composite aggregation over admitted
-    // scalar keys only. Drops `admission` as soon as Pass-2 scanning finishes,
-    // merges disjoint hash partitions in parallel owners, feeds each completed
-    // owner directly into bounded `StreamingTopK`, and drops each full
-    // `CompositeGroupTable` immediately so only `<= P * (offset + limit)`
-    // winning rows survive.
+    // Pass 2: route every engine-eligible two-pass shape through the bounded
+    // `oracle/engine/` pipeline (`T1` + `BlockStore` + parallel `OwnerFold`).
+    if supports_engine_pass2(&spec) {
+        return execute_engine_pass2(EnginePass2Args {
+            spec,
+            object_store,
+            pool,
+            admission,
+            diag_metrics,
+            substrate,
+            attempt_cancel,
+            target_partitions,
+        })
+        .await;
+    }
+
     let pass2_cfg = Arc::new(Pass2WorkerConfig {
         rider_kinds: spec.riders.iter().map(|r| r.kind.clone()).collect(),
         spec: Arc::clone(&spec),
@@ -1404,6 +1458,7 @@ include!("two_pass_exec/pass1_workers.rs");
 include!("two_pass_exec/dispatch_and_groups.rs");
 include!("two_pass_exec/winners.rs");
 include!("two_pass_exec/pass2_probe.rs");
+include!("two_pass_exec/engine_pass2.rs");
 include!("two_pass_exec/output.rs");
 
 #[cfg(test)]

@@ -528,6 +528,17 @@ fn varbinview_from_front_coded_fingerprints_emptiness(
     Ok(arr.into_array())
 }
 
+/// Test-only wrapper building an emptiness-preserving `VarBinView` backed by
+/// [`FrontCodedFingerprintsOwner`] for unit tests outside `vortex_scan`.
+#[cfg(test)]
+pub(crate) fn varbinview_from_front_coded_fingerprints_emptiness_for_test(
+    entry: &Arc<CachedFrontCodedFingerprintsEntry>,
+    dtype: vortex::array::dtype::DType,
+    attempt: &VortexAttemptContext,
+) -> VortexResult<vortex::array::ArrayRef> {
+    varbinview_from_front_coded_fingerprints_emptiness(entry, dtype, attempt)
+}
+
 /// Zero-copy external buffer owner attaching [`CachedFrontCodedLengthsEntry`]
 /// to the tiny shared ASCII `'x'` backing buffer of a length- and
 /// emptiness-preserving `VarBinViewArray`.

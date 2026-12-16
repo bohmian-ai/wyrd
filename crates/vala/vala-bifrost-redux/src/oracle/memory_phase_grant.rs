@@ -468,6 +468,7 @@ impl MergePhaseGrant {
     }
 
     /// Returns the total admitted working-set bytes across all active owners.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) const fn admitted_bytes(&self) -> usize {
@@ -475,6 +476,7 @@ impl MergePhaseGrant {
     }
 
     /// Returns the active owner concurrency computed once at admission.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) const fn active_owners(&self) -> usize {

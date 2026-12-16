@@ -377,6 +377,28 @@ pub(crate) fn scoped_bind_hash_only_cols(
     HashOnlyColsGuard { attempt, fc_cache }
 }
 
+/// Binds `cols` as emptiness-and-fingerprint-only columns on `source`'s
+/// [`VortexAttemptContext`], returning a [`HashOnlyColsGuard`] that clears the
+/// binding and releases any governed front-coded key tracking on drop.
+#[must_use]
+pub(crate) fn scoped_bind_hash_only_emptiness_cols(
+    source: &VortexSource,
+    cols: impl IntoIterator<Item = u32>,
+) -> HashOnlyColsGuard {
+    use vortex::session::SessionExt as _;
+    let session = source.vortex_session();
+    let attempt = session
+        .get_opt::<VortexAttemptSession>()
+        .map(|var| Arc::clone(&var.0));
+    let fc_cache = session
+        .get_opt::<VortexFrontCodedCacheSession>()
+        .map(|var| Arc::clone(&var.0));
+    if let Some(ref attempt) = attempt {
+        attempt.bind_hash_only_emptiness_cols(cols);
+    }
+    HashOnlyColsGuard { attempt, fc_cache }
+}
+
 /// Captures a [`HashOnlyColsGuard`] directly from an active [`VortexSession`]
 /// so operators whose `hash_only_cols` / `hash_only_emptiness_cols` were bound
 /// via [`bind_plan_attempt_context`] deterministically release any governed
@@ -644,6 +666,8 @@ pub(super) fn bind_plan_attempt_context(
         bind_plan_attempt_context(child.as_ref(), cancel.clone(), memory_pool.clone());
     }
 }
+
+pub(crate) mod prepared_lanes;
 
 include!("vortex_scan/segments.rs");
 include!("vortex_scan/front_coded.rs");
@@ -1318,6 +1342,7 @@ pub(crate) mod tests {
     include!("vortex_scan/tests/fingerprint_cache.rs");
     include!("vortex_scan/tests/restart_blocks.rs");
     include!("vortex_scan/tests/dictionary_consumers.rs");
+    mod prepared_lanes;
 
     /// Segment source wrapper counting every segment read triggered by
     /// [`build_prepared_file_index_from_file`].

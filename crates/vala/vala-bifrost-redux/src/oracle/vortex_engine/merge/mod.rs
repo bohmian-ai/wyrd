@@ -23,14 +23,7 @@ use arrow::record_batch::RecordBatch;
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
-use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
 use tokio_util::sync::CancellationToken;
-
-/// Software prefetch lookahead distance for production merge hash probes.
-const MERGE_PREFETCH_DIST: usize = 8;
-
-/// Cooperative cancellation poll cadence in source-run fold loops.
-const MERGE_CANCEL_CHUNK: usize = 4_096;
 
 use self::table::MergeScratch;
 pub(crate) use self::table::MergeTable;
@@ -95,9 +88,9 @@ enum MergeAdmissionState {
 /// One phase grant retained until its last worker starts. Active workers then
 /// own its lifetime independently of the cached ingest result.
 pub(super) struct MergeAdmission {
-    /// Largest single-partition physical input across all leaves of the main lane.
+    /// Largest physical input across all leaves of any one selector.
     selector_rows: usize,
-    /// Largest single-partition physical input for the composite empty-string lane.
+    /// Independent physical bound for the composite empty-string selector.
     empty_selector_rows: usize,
     /// Contiguous `[start, end)` partition batches packed by actual partition
     /// byte weights within the available merge memory budget.
@@ -107,7 +100,7 @@ pub(super) struct MergeAdmission {
 }
 
 /// Computes peak per-partition scratch bytes, populated stripes, per-partition
-/// byte weights, and `(selector_rows, empty_selector_rows)` across `data`.
+/// byte weights, and selector row bounds across `data`.
 fn compute_partition_lane_bytes(
     data: &mut IngestPartitions,
     populated: &mut [bool],
@@ -115,8 +108,8 @@ fn compute_partition_lane_bytes(
     aggs: &[AggKind],
     top: Option<&TopKSpec>,
 ) -> (usize, usize, usize) {
-    let mut selector_rows = 0usize;
-    let mut empty_selector_rows = 0usize;
+    let mut selector_rows = 0;
+    let mut empty_selector_rows = 0;
     let bytes = match data {
         IngestPartitions::Empty { .. } | IngestPartitions::Locked { .. } => 0,
         IngestPartitions::FixedU32 { parts, .. } => {
@@ -224,13 +217,6 @@ impl MergeAdmission {
         })
     }
 
-    /// Returns the number of packed merge partition batches planned for this phase.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn batch_count(&self) -> usize {
-        self.batches.len()
-    }
-
     /// Hands a worker its share without keeping completed work charged on the plan.
     ///
     /// # Errors
@@ -322,8 +308,8 @@ fn input_rows<K: GroupKey>(part_idx: usize, input: &PartitionInput<K>) -> usize 
         .saturating_add(usize::from(input.null_acc.is_some()))
 }
 
-/// Counts physical keys and records actual per-partition byte weights and
-/// `selector_rows` without replaying source rows or locking unpublished slots.
+/// Counts physical keys and records actual per-partition byte weights without
+/// replaying source rows or locking unpublished slots.
 fn lane_bytes<K: GroupKey>(
     parts: &mut [PartitionSlot<K>],
     populated: &mut [bool],
@@ -335,7 +321,6 @@ fn lane_bytes<K: GroupKey>(
     if part_bytes.len() < parts.len() {
         part_bytes.resize(parts.len(), 0);
     }
-    let mut stripe_totals = vec![0usize; populated.len()];
     let mut rows = 0;
     for (index, slot) in parts.iter_mut().enumerate() {
         let Some(input) = slot
@@ -345,9 +330,7 @@ fn lane_bytes<K: GroupKey>(
             continue;
         };
         let count = input_rows(index, input);
-        let stripe = index % populated.len();
-        populated[stripe] |= count > 0;
-        stripe_totals[stripe] = stripe_totals[stripe].saturating_add(count);
+        populated[index % populated.len()] |= count > 0;
         if count > 0 {
             let bounded = top.map(|spec| spec.bounded(count));
             let est = working_bytes::<K>(count, aggs, bounded.as_deref()) as u64;
@@ -355,12 +338,11 @@ fn lane_bytes<K: GroupKey>(
         }
         rows = rows.max(count);
     }
-    let max_stripe = stripe_totals.into_iter().max().unwrap_or(0);
     *selector_rows = rows;
     if rows == 0 {
         return 0;
     }
-    let bounded = top.map(|spec| spec.bounded(max_stripe));
+    let bounded = top.map(|spec| spec.bounded(rows));
     working_bytes::<K>(rows.max(64), aggs, bounded.as_deref())
 }
 
@@ -495,6 +477,11 @@ pub(crate) fn aggregate_output_partition_with_cancel(
     }
 }
 
+/// Charges only worker state to the phase. Emitted arrays outlive that phase.
+///
+/// # Errors
+///
+/// Propagates admission, cancellation, decoding and output failures.
 /// Merges fixed-width integer key partitions (`u32`, `u64`, or `u128`) under `schema`.
 ///
 /// # Errors
@@ -828,6 +815,17 @@ fn null_fixed_borrowed_sort_val(dt: &arrow::datatypes::DataType) -> BorrowedSort
     }
 }
 
+/// Runs the bounded source-run fold merge stage across all `part_indices` owned
+/// by one output partition, reusing one [`MergeScratch`] and one [`MergeTable`]
+/// across partitions to eliminate allocator churn.
+///
+/// # Errors
+///
+/// Propagates cancellation, allocation, slot acquisition and output errors.
+///
+/// # Panics
+///
+/// Panics if the plan assigns a partition outside the ingest slots.
 /// Batch slice and phase-grant metadata routed to one output merge worker.
 struct MergePartSlice<'a> {
     /// Contiguous `[start, end)` partition batches packed within merge budget.
@@ -840,41 +838,8 @@ struct MergePartSlice<'a> {
     grant: &'a Arc<MergePhaseGrant>,
     /// Runtime radix partition plan.
     plan: PartitionPlan,
-    /// Maximum single-partition physical row bound.
+    /// Maximum physical selector row bound.
     selector_rows: usize,
-}
-
-/// Counts total physical input rows assigned to `out_part` across `batches`,
-/// stopping early once `limit` is reached so [`TopKSpec::bounded`] is exact
-/// for the stripe without draining slots.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::Execution`] if a partition slot mutex is poisoned.
-fn count_stripe_rows_up_to<K: GroupKey>(
-    parts: &[PartitionSlot<K>],
-    batches: &[(u32, u32)],
-    out_part: usize,
-    num_out_parts: usize,
-    limit: usize,
-) -> DataFusionResult<usize> {
-    let mut total = 0usize;
-    for &(batch_start, batch_end) in batches {
-        for p in
-            (batch_start as usize..batch_end as usize).filter(|&p| p % num_out_parts == out_part)
-        {
-            let guard = parts[p]
-                .lock()
-                .map_err(|_| DataFusionError::Execution("partition slot mutex poisoned".into()))?;
-            if let Some(inp) = guard.as_ref() {
-                total = total.saturating_add(input_rows(p, inp));
-                if total >= limit {
-                    return Ok(limit);
-                }
-            }
-        }
-    }
-    Ok(total)
 }
 
 /// Folds every planned merge batch belonging to `part_slice.out_part`
@@ -912,22 +877,18 @@ fn drain_empty_selector_parts<K: GroupKey>(
 }
 
 /// Executes one packed `[batch_start, batch_end)` merge batch on `out_part`,
-/// releasing its reusable table and scratch before returning while preserving
-/// any stripe-wide [`StreamingTopK`] heap across batches.
+/// releasing its reusable table, scratch, and reservation before returning.
 ///
 /// # Errors
 ///
 /// Propagates cancellation, allocation, slot acquisition, and emission errors.
-fn run_merge_single_batch<'ctx, K: GroupKey>(
+fn run_merge_single_batch<K: GroupKey>(
     parts: &[PartitionSlot<K>],
     range_and_slice: ((u32, u32), &MergePartSlice<'_>),
     limits: (usize, u32, Option<&CancellationToken>),
-    ctx: &MergeContext<'ctx>,
-    stripe_state: (
-        &mut TrackedReservation,
-        &mut Option<StreamingTopK<'ctx, Option<K>>>,
-    ),
-    sink: (&mut MemoryReservation, &mut Vec<RecordBatch>),
+    ctx: &MergeContext<'_>,
+    output: &mut MemoryReservation,
+    out: &mut Vec<RecordBatch>,
     callbacks: (
         &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
         &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
@@ -935,8 +896,6 @@ fn run_merge_single_batch<'ctx, K: GroupKey>(
 ) -> DataFusionResult<()> {
     let ((batch_start, batch_end), part_slice) = range_and_slice;
     let (max_groups, radix_shift, cancel) = limits;
-    let (tracked, shared_topk) = stripe_state;
-    let (output, out) = sink;
     let mut batch_inputs = (batch_start as usize..batch_end as usize)
         .filter(|&p| p % part_slice.num_out_parts == part_slice.out_part)
         .filter_map(|p| {
@@ -958,52 +917,33 @@ fn run_merge_single_batch<'ctx, K: GroupKey>(
     let Some(first) = batch_inputs.next().transpose()? else {
         return Ok(());
     };
-    let init_topk_bytes = shared_topk
-        .as_ref()
-        .map_or(0, StreamingTopK::allocated_bytes);
+    let mut tracked = TrackedReservation::within_grant(Arc::clone(part_slice.grant));
     tracked.sync_exact(
-        init_topk_bytes
-            .saturating_add(ctx.aggs.len().saturating_mul(size_of::<AccSlot>()))
+        ctx.aggs
+            .len()
+            .saturating_mul(size_of::<AccSlot>())
             .saturating_add(MergeTable::<K>::estimate_capacity_bytes(0, ctx.aggs)),
     )?;
     let mut scratch = MergeScratch::new(ctx.aggs.len());
     let mut reusable_table = MergeTable::<K>::new(ctx.aggs);
-    let init_table_cap = part_slice.selector_rows.min(max_groups).max(1);
-    if shared_topk.is_none()
-        && let Some(spec) = ctx.top_k
-    {
-        *shared_topk = Some(StreamingTopK::<Option<K>>::try_new(
-            spec,
-            ctx.num_key_cols,
-            ctx.aggs,
-            ctx.store,
-            tracked,
-            scratch
-                .allocated_bytes()
-                .saturating_add(reusable_table.allocated_bytes()),
-        )?);
-    }
     for item in std::iter::once(Ok(first)).chain(batch_inputs) {
         let (part_idx, mut source) = item?;
         let inp = std::mem::take(&mut source.input);
         if reusable_table.table.allocation_size() == 0
             && (!inp.flushed.is_empty() || !inp.scattered.is_empty() || !inp.spills.is_empty())
         {
-            let topk_bytes = shared_topk
-                .as_ref()
-                .map_or(0, StreamingTopK::allocated_bytes);
             reusable_table.try_reserve_initial(
-                init_table_cap,
+                max_groups,
                 ctx.aggs,
-                tracked,
-                scratch.allocated_bytes().saturating_add(topk_bytes),
+                &mut tracked,
+                scratch.allocated_bytes(),
             );
         }
-        let mut batch_out = execute_merge_partition_with_shared_topk(
+        let mut batch_out = execute_merge_partition_at(
             part_idx,
             inp,
             ctx,
-            tracked,
+            &mut tracked,
             MergeWorkerState {
                 output: Some(output),
                 scratch: &mut scratch,
@@ -1012,22 +952,15 @@ fn run_merge_single_batch<'ctx, K: GroupKey>(
                 radix_shift,
                 cancel,
             },
-            Some(shared_topk),
             callbacks,
         )?;
         out.append(&mut batch_out);
     }
     drop(reusable_table);
     drop(scratch);
-    let end_topk_bytes = shared_topk
-        .as_ref()
-        .map_or(0, StreamingTopK::allocated_bytes);
-    tracked.sync_exact(end_topk_bytes)
+    tracked.sync_exact(0)
 }
 
-/// Folds every planned merge batch belonging to `part_slice.out_part`
-/// batch-by-batch, releasing each batch's merge table and scratch before
-/// starting the next while sharing one stripe-wide [`StreamingTopK`] heap.
 ///
 /// # Errors
 ///
@@ -1056,19 +989,7 @@ fn run_merge_parts<K: GroupKey>(
         )?;
         return Ok(Vec::new());
     }
-    let bounded = match ctx.top_k {
-        Some(spec) => {
-            let stripe_rows = count_stripe_rows_up_to(
-                parts,
-                part_slice.batches,
-                part_slice.out_part,
-                part_slice.num_out_parts,
-                spec.limit,
-            )?;
-            Some(spec.bounded(stripe_rows))
-        }
-        None => None,
-    };
+    let bounded = ctx.top_k.map(|spec| spec.bounded(part_slice.selector_rows));
     let ctx = &MergeContext {
         top_k: bounded.as_deref(),
         ..*ctx
@@ -1081,8 +1002,6 @@ fn run_merge_parts<K: GroupKey>(
             ))
         })?;
     let root_split = part_slice.plan.root_sub_split();
-    let mut tracked = TrackedReservation::within_grant(Arc::clone(part_slice.grant));
-    let mut shared_topk: Option<StreamingTopK<'_, Option<K>>> = None;
     let mut out = Vec::new();
     for &batch_range in part_slice.batches {
         run_merge_single_batch(
@@ -1090,64 +1009,20 @@ fn run_merge_parts<K: GroupKey>(
             (batch_range, &part_slice),
             (max_groups, root_split.base_shift, cancel),
             ctx,
-            (&mut tracked, &mut shared_topk),
-            (output, &mut out),
+            output,
+            &mut out,
             (&key_sort_val, &decode_keys),
         )?;
     }
-    if let Some(heap) = shared_topk.take() {
-        tracked.sync_exact(heap.allocated_bytes())?;
-        let (top_keys, top_accs) = heap.finish(&mut tracked, 0)?;
-        out.extend(emit_decoded_batches(
-            Some(output),
-            ctx,
-            &top_keys,
-            &top_accs,
-            &decode_keys,
-        )?);
-    }
-    tracked.sync_exact(0)?;
     Ok(out)
 }
 
-/// Admits `keys` and `slots` against `output` and builds decoded `RecordBatch`es.
-///
-/// # Errors
-///
-/// Propagates admission, decoding, and batch construction failures.
-fn emit_decoded_batches<K: GroupKey>(
-    output: Option<&MemoryReservation>,
-    ctx: &MergeContext<'_>,
-    keys: &[Option<K>],
-    slots: &[AccSlot],
-    decode: &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
-) -> DataFusionResult<Vec<RecordBatch>> {
-    emit_admitted(
-        output,
-        ctx,
-        keys.len(),
-        keys.iter().flatten().filter_map(|k| k.output_string()),
-        slots,
-        || {
-            build_output_batches(
-                ctx.output_schema,
-                decode(keys)?,
-                ctx.aggs,
-                ctx.mode,
-                slots,
-                keys.len(),
-                ctx.store,
-            )
-        },
-    )
-}
-
 /// Retained per-partition fold executor borrowing the worker's reusable
-/// [`MergeTable`] and holding the optional [`StreamingTopK`] heap and output batches.
+/// [`MergeTable`] and owning the optional [`StreamingTopK`] heap and output batches.
 struct LeafBucketExecutor<'a, 't, K: GroupKey> {
     /// Reusable L2-resident hash table cleared per leaf fold and retained across partitions.
     table: &'t mut MergeTable<K>,
-    /// Optional local Top-K selector (either moved in from a stripe-shared heap or owned per partition).
+    /// Optional local Top-K selector fed across all leaf folds.
     topk_heap: Option<StreamingTopK<'a, Option<K>>>,
     /// Accumulated output batches when Top-K is inactive.
     out_batches: Vec<RecordBatch>,
@@ -1156,9 +1031,9 @@ struct LeafBucketExecutor<'a, 't, K: GroupKey> {
 }
 
 impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
-    /// Creates a new [`LeafBucketExecutor`] borrowing `table` and taking either
-    /// an existing stripe-shared `borrowed_topk` or pre-admitting a new
-    /// [`StreamingTopK`] when `ctx.top_k` is active.
+    /// Creates a new [`LeafBucketExecutor`] borrowing `table` for `ctx`,
+    /// pre-admitting any initial [`StreamingTopK`] heap capacity against
+    /// `tracked` before allocating.
     ///
     /// # Errors
     ///
@@ -1167,28 +1042,24 @@ impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
     fn try_new(
         ctx: &MergeContext<'a>,
         table: &'t mut MergeTable<K>,
-        borrowed_topk: Option<StreamingTopK<'a, Option<K>>>,
         output: Option<&'t mut MemoryReservation>,
         input_rows: usize,
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<Self> {
-        let topk_heap = if borrowed_topk.is_some() {
-            borrowed_topk
-        } else {
-            ctx.top_k
-                .map(|spec| {
-                    StreamingTopK::<Option<K>>::try_new(
-                        &spec.bounded(input_rows),
-                        ctx.num_key_cols,
-                        ctx.aggs,
-                        ctx.store,
-                        tracked,
-                        base_bytes,
-                    )
-                })
-                .transpose()?
-        };
+        let topk_heap = ctx
+            .top_k
+            .map(|spec| {
+                StreamingTopK::<Option<K>>::try_new(
+                    &spec.bounded(input_rows),
+                    ctx.num_key_cols,
+                    ctx.aggs,
+                    ctx.store,
+                    tracked,
+                    base_bytes,
+                )
+            })
+            .transpose()?;
         Ok(Self {
             table,
             topk_heap,
@@ -1208,7 +1079,24 @@ impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
         slots: &[AccSlot],
         decode: &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
     ) -> DataFusionResult<()> {
-        let batches = emit_decoded_batches(self.output.as_deref(), ctx, keys, slots, decode)?;
+        let batches = emit_admitted(
+            self.output.as_deref(),
+            ctx,
+            keys.len(),
+            keys.iter().flatten().filter_map(|k| k.output_string()),
+            slots,
+            || {
+                build_output_batches(
+                    ctx.output_schema,
+                    decode(keys)?,
+                    ctx.aggs,
+                    ctx.mode,
+                    slots,
+                    keys.len(),
+                    ctx.store,
+                )
+            },
+        )?;
         self.out_batches.extend(batches);
         Ok(())
     }
@@ -1415,6 +1303,22 @@ struct MergeWorkerState<'a, K: GroupKey> {
     cancel: Option<&'a CancellationToken>,
 }
 
+/// Folds source `inp_flushed` and `inp_scattered` chunks (both zero-column and
+/// non-zero-column aggregate specs) matching `split` directly into
+/// `executor.table` (bounded to `max_groups`), refining `split` 8-way and
+/// rereading the same source runs on overflow without allocating or scattering
+/// destination key slabs.
+///
+/// Polls `cancel` at entry, every 4,096 scanned source records, and before each
+/// recursive subdivision. Returns [`DataFusionError::ResourcesExhausted`] if
+/// hash bits are exhausted without fitting within `max_groups`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation,
+/// [`DataFusionError::ResourcesExhausted`] on memory-pool or hash-bit
+/// exhaustion, or a [`DataFusionError`] if key decoding or output batch
+/// construction fails.
 /// Borrowed in-memory and sealed disk-spill source runs for one partition.
 #[derive(Clone, Copy)]
 struct MergeSourceRuns<'a, K: GroupKey> {
@@ -1505,81 +1409,6 @@ fn apply_inline_payload_words(
     }
 }
 
-/// Drives a bounded probe/insert loop over `keys` for `split`: uses an 8-ahead
-/// software-prefetched, [`MERGE_CANCEL_CHUNK`]-chunked loop on the root pass
-/// (`split.mask == 0`), or filters by `split.matches(h)` on 8-way sub-splits,
-/// invoking `on_slot(table, slot, row_idx)` for each matching key.
-///
-/// Returns `Ok(true)` if the bounded `max_groups` cap overflowed.
-///
-/// # Errors
-///
-/// Propagates cancellation, reservation, and dictionary decode failures.
-#[inline]
-fn fold_keys_subsplit<K: GroupKey>(
-    table: &mut MergeTable<K>,
-    keys: &[K],
-    key_mask: u128,
-    split_and_cap: (SubSplitFilter, usize, Option<&CancellationToken>),
-    ctx: &MergeContext<'_>,
-    accounting: (&mut TrackedReservation, usize),
-    mut on_slot: impl FnMut(&mut MergeTable<K>, usize, usize),
-) -> DataFusionResult<bool> {
-    let (split, max_groups, cancel) = split_and_cap;
-    let (tracked, merge_base) = accounting;
-    let (store, hasher) = (ctx.store, ctx.hasher);
-    for (chunk_idx, chunk) in keys.chunks(MERGE_CANCEL_CHUNK).enumerate() {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        let base = chunk_idx * MERGE_CANCEL_CHUNK;
-        if split.mask == 0 {
-            let len = chunk.len();
-            let prime = len.min(MERGE_PREFETCH_DIST);
-            let mut ring = [0u64; MERGE_PREFETCH_DIST];
-            for (j, &k) in chunk[..prime].iter().enumerate() {
-                let h = k.mask_key(key_mask).hash_key(store, hasher);
-                ring[j] = h;
-                table.table.prefetch(table_hash(h));
-            }
-            for i in 0..len {
-                let h = ring[i % MERGE_PREFETCH_DIST];
-                let ahead = i + MERGE_PREFETCH_DIST;
-                if ahead < len {
-                    let ah = chunk[ahead].mask_key(key_mask).hash_key(store, hasher);
-                    ring[ahead % MERGE_PREFETCH_DIST] = ah;
-                    table.table.prefetch(table_hash(ah));
-                    prefetch_slice_element(chunk, ahead);
-                }
-                let pure_k = chunk[i].mask_key(key_mask);
-                let Some(slot) = try_probe_or_insert_bounded(
-                    table, pure_k, h, max_groups, ctx, tracked, merge_base,
-                )?
-                else {
-                    return Ok(true);
-                };
-                on_slot(table, slot, base + i);
-            }
-        } else {
-            for (i, &k) in chunk.iter().enumerate() {
-                let pure_k = k.mask_key(key_mask);
-                let h = pure_k.hash_key(store, hasher);
-                if !split.matches(h) {
-                    continue;
-                }
-                let Some(slot) = try_probe_or_insert_bounded(
-                    table, pure_k, h, max_groups, ctx, tracked, merge_base,
-                )?
-                else {
-                    return Ok(true);
-                };
-                on_slot(table, slot, base + i);
-            }
-        }
-    }
-    Ok(false)
-}
-
 /// Folds pre-aggregated [`FlushedPart`] source runs matching `split` into
 /// `table`, returning `Ok(true)` if the bounded group cap overflowed.
 ///
@@ -1592,41 +1421,48 @@ fn fold_flushed_runs_subsplit<K: GroupKey>(
     split_and_cap: (SubSplitFilter, usize, Option<&CancellationToken>),
     ctx: &MergeContext<'_>,
     accounting: (&mut TrackedReservation, usize),
+    scanned: &mut usize,
 ) -> DataFusionResult<bool> {
+    let (split, max_groups, cancel) = split_and_cap;
     let (tracked, merge_base) = accounting;
     let MergeContext {
         aggs,
         scatter_spec,
         store,
+        hasher,
         ..
     } = *ctx;
     let num_aggs = aggs.len();
     let key_mask = scatter_spec.key_mask();
     let stride = table.word_layout.stride;
-    let is_count_star_only = num_aggs == 1 && matches!(aggs[0], AggKind::CountStar);
     for chunk in flushed {
-        let overflow = fold_keys_subsplit(
-            table,
-            &chunk.keys,
-            key_mask,
-            split_and_cap,
-            ctx,
-            (tracked, merge_base),
-            |tbl, slot, i| {
-                if is_count_star_only {
-                    tbl.acc_words[slot] = tbl.acc_words[slot].wrapping_add(chunk.accs[i].lo);
-                } else if num_aggs > 0 {
-                    let gw = &mut tbl.acc_words[slot * stride..(slot + 1) * stride];
-                    let src_base = i * num_aggs;
-                    for (ai, kind) in aggs.iter().enumerate() {
-                        tbl.word_layout
-                            .merge_slot(gw, ai, kind, chunk.accs[src_base + ai], store);
-                    }
+        for (i, &k) in chunk.keys.iter().enumerate() {
+            if (*scanned).is_multiple_of(4_096)
+                && cancel.is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            *scanned = scanned.wrapping_add(1);
+            let pure_k = k.mask_key(key_mask);
+            let h = pure_k.hash_key(store, hasher);
+            if !split.matches(h) {
+                continue;
+            }
+            let Some(slot) = try_probe_or_insert_bounded(
+                table, pure_k, h, max_groups, ctx, tracked, merge_base,
+            )?
+            else {
+                return Ok(true);
+            };
+            if num_aggs > 0 {
+                let gw = &mut table.acc_words[slot * stride..(slot + 1) * stride];
+                let src_base = i * num_aggs;
+                for (ai, kind) in aggs.iter().enumerate() {
+                    table
+                        .word_layout
+                        .merge_slot(gw, ai, kind, chunk.accs[src_base + ai], store);
                 }
-            },
-        )?;
-        if overflow {
-            return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -1645,33 +1481,41 @@ fn fold_scattered_inline_subsplit<K: GroupKey>(
     split_and_cap: (SubSplitFilter, usize, Option<&CancellationToken>),
     ctx: &MergeContext<'_>,
     accounting: (&mut TrackedReservation, usize),
+    scanned: &mut usize,
 ) -> DataFusionResult<bool> {
+    let (split, max_groups, cancel) = split_and_cap;
     let (tracked, merge_base) = accounting;
     let stride = table.word_layout.stride;
     let agg_to_col = &ctx.scatter_spec.agg_to_col;
     for sp in scattered {
-        let overflow = fold_keys_subsplit(
-            table,
-            &sp.keys,
-            inline.key_mask,
-            split_and_cap,
-            ctx,
-            (tracked, merge_base),
-            |tbl, slot, i| {
-                let gw = &mut tbl.acc_words[slot * stride..(slot + 1) * stride];
-                apply_inline_payload_words(
-                    gw,
-                    sp.keys[i].as_u128_raw(),
-                    1,
-                    inline,
-                    ctx.aggs,
-                    agg_to_col,
-                    &tbl.word_layout,
-                );
-            },
-        )?;
-        if overflow {
-            return Ok(true);
+        for &k in &sp.keys {
+            if (*scanned).is_multiple_of(4_096)
+                && cancel.is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            *scanned = scanned.wrapping_add(1);
+            let pure_k = k.mask_key(inline.key_mask);
+            let h = pure_k.hash_key(ctx.store, ctx.hasher);
+            if !split.matches(h) {
+                continue;
+            }
+            let Some(slot) = try_probe_or_insert_bounded(
+                table, pure_k, h, max_groups, ctx, tracked, merge_base,
+            )?
+            else {
+                return Ok(true);
+            };
+            let gw = &mut table.acc_words[slot * stride..(slot + 1) * stride];
+            apply_inline_payload_words(
+                gw,
+                k.as_u128_raw(),
+                1,
+                inline,
+                ctx.aggs,
+                agg_to_col,
+                &table.word_layout,
+            );
         }
     }
     Ok(false)
@@ -1689,6 +1533,7 @@ fn fold_scattered_runs_subsplit<K: GroupKey>(
     split_and_cap: (SubSplitFilter, usize, Option<&CancellationToken>),
     ctx: &MergeContext<'_>,
     accounting: (&mut TrackedReservation, usize),
+    scanned: &mut usize,
 ) -> DataFusionResult<bool> {
     if let Some(inline) = &ctx.scatter_spec.inline_payload {
         return fold_scattered_inline_subsplit(
@@ -1698,66 +1543,55 @@ fn fold_scattered_runs_subsplit<K: GroupKey>(
             split_and_cap,
             ctx,
             accounting,
+            scanned,
         );
     }
+    let (split, max_groups, cancel) = split_and_cap;
     let (tracked, merge_base) = accounting;
     let MergeContext {
         aggs,
         scatter_spec,
         store,
+        hasher,
         ..
     } = *ctx;
     let num_aggs = aggs.len();
     let stride = table.word_layout.stride;
     let is_count_star_only = num_aggs == 1 && matches!(aggs[0], AggKind::CountStar);
     for sp in scattered {
-        let run_lens = sp.run_lens.as_slice();
-        let has_rle = !run_lens.is_empty();
-        let overflow = if is_count_star_only && has_rle {
-            fold_keys_subsplit(
-                table,
-                &sp.keys,
-                u128::MAX,
-                split_and_cap,
-                ctx,
-                (tracked, merge_base),
-                |tbl, slot, i| {
-                    tbl.acc_words[slot] = tbl.acc_words[slot].wrapping_add(u64::from(run_lens[i]));
-                },
-            )?
-        } else if is_count_star_only {
-            fold_keys_subsplit(
-                table,
-                &sp.keys,
-                u128::MAX,
-                split_and_cap,
-                ctx,
-                (tracked, merge_base),
-                |tbl, slot, _| tbl.acc_words[slot] = tbl.acc_words[slot].wrapping_add(1),
-            )?
-        } else {
-            fold_keys_subsplit(
-                table,
-                &sp.keys,
-                u128::MAX,
-                split_and_cap,
-                ctx,
-                (tracked, merge_base),
-                |tbl, slot, i| {
-                    if num_aggs > 0 {
-                        let rl = if has_rle { u64::from(run_lens[i]) } else { 1 };
-                        let gw = &mut tbl.acc_words[slot * stride..(slot + 1) * stride];
-                        for (ai, kind) in aggs.iter().enumerate() {
-                            let col = scatter_spec.agg_to_col[ai].map(|ci| &sp.cols[ci]);
-                            tbl.word_layout
-                                .update_from_scatter(gw, ai, kind, col, (i, rl), store);
-                        }
-                    }
-                },
-            )?
-        };
-        if overflow {
-            return Ok(true);
+        let has_rle = !sp.run_lens.is_empty();
+        for (i, &k) in sp.keys.iter().enumerate() {
+            if (*scanned).is_multiple_of(4_096)
+                && cancel.is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            *scanned = scanned.wrapping_add(1);
+            let h = k.hash_key(store, hasher);
+            if !split.matches(h) {
+                continue;
+            }
+            let Some(slot) =
+                try_probe_or_insert_bounded(table, k, h, max_groups, ctx, tracked, merge_base)?
+            else {
+                return Ok(true);
+            };
+            let rl = if has_rle {
+                u64::from(sp.run_lens[i])
+            } else {
+                1
+            };
+            if is_count_star_only {
+                table.acc_words[slot] = table.acc_words[slot].wrapping_add(rl);
+            } else if num_aggs > 0 {
+                let gw = &mut table.acc_words[slot * stride..(slot + 1) * stride];
+                for (ai, kind) in aggs.iter().enumerate() {
+                    let col = scatter_spec.agg_to_col[ai].map(|ci| &sp.cols[ci]);
+                    table
+                        .word_layout
+                        .update_from_scatter(gw, ai, kind, col, (i, rl), store);
+                }
+            }
         }
     }
     Ok(false)
@@ -2021,12 +1855,14 @@ fn fold_source_runs_subsplit<K: GroupKey>(
         merge_base,
     );
 
+    let mut scanned = 0usize;
     let mut overflowed = fold_flushed_runs_subsplit(
         executor.table,
         sources.flushed,
         split_and_cap,
         ctx,
         (tracked, merge_base),
+        &mut scanned,
     )?;
     if !overflowed {
         overflowed = fold_scattered_runs_subsplit(
@@ -2035,6 +1871,7 @@ fn fold_source_runs_subsplit<K: GroupKey>(
             split_and_cap,
             ctx,
             (tracked, merge_base),
+            &mut scanned,
         )?;
     }
     if !overflowed {
@@ -2183,35 +2020,12 @@ fn execute_merge_partition_inner<K: GroupKey>(
 ///
 /// Returns a [`DataFusionError`] if cancellation fires, or if memory
 /// reservation, key decoding, or batch construction fails.
-#[cfg(test)]
 fn execute_merge_partition_at<K: GroupKey>(
     part_idx: usize,
     input: PartitionInput<K>,
     ctx: &MergeContext<'_>,
     tracked: &mut TrackedReservation,
     state: MergeWorkerState<'_, K>,
-    callbacks: (
-        &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
-        &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
-    ),
-) -> DataFusionResult<Vec<RecordBatch>> {
-    execute_merge_partition_with_shared_topk(part_idx, input, ctx, tracked, state, None, callbacks)
-}
-
-/// Executes one partition fold using either a caller-retained stripe-shared
-/// [`StreamingTopK`] slot (`Some`) or a partition-local [`StreamingTopK`] (`None`).
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] if cancellation fires, or if memory
-/// reservation, key decoding, or batch construction fails.
-fn execute_merge_partition_with_shared_topk<'ctx, K: GroupKey>(
-    part_idx: usize,
-    input: PartitionInput<K>,
-    ctx: &MergeContext<'ctx>,
-    tracked: &mut TrackedReservation,
-    state: MergeWorkerState<'_, K>,
-    shared_topk: Option<&mut Option<StreamingTopK<'ctx, Option<K>>>>,
     callbacks: (
         &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
         &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
@@ -2254,12 +2068,9 @@ fn execute_merge_partition_with_shared_topk<'ctx, K: GroupKey>(
     let executor_base = scratch
         .allocated_bytes()
         .saturating_add(reusable_table.allocated_bytes());
-    let mut shared_topk = shared_topk;
-    let borrowed_topk = shared_topk.as_mut().and_then(|slot| slot.take());
     let mut executor = LeafBucketExecutor::<K>::try_new(
         ctx,
         reusable_table,
-        borrowed_topk,
         output,
         total_rows.saturating_add(usize::from(null_group.is_some())),
         tracked,
@@ -2304,11 +2115,7 @@ fn execute_merge_partition_with_shared_topk<'ctx, K: GroupKey>(
     let worker_end_bytes = scratch
         .allocated_bytes()
         .saturating_add(executor.table.allocated_bytes());
-    if let Some(slot) = shared_topk {
-        *slot = executor.topk_heap.take();
-        let topk_bytes = slot.as_ref().map_or(0, StreamingTopK::allocated_bytes);
-        tracked.sync_exact(topk_bytes.saturating_add(worker_end_bytes))?;
-    } else if let Some(heap) = executor.topk_heap.take() {
+    if let Some(heap) = executor.topk_heap.take() {
         tracked.sync_exact(heap.allocated_bytes().saturating_add(worker_end_bytes))?;
         let (top_keys, top_accs) = heap.finish(tracked, worker_end_bytes)?;
         executor.emit(ctx, &top_keys, &top_accs, decode_keys)?;
@@ -2317,182 +2124,6 @@ fn execute_merge_partition_with_shared_topk<'ctx, K: GroupKey>(
         tracked.sync_exact(worker_end_bytes)?;
     }
     Ok(executor.out_batches)
-}
-
-/// Drains `0..owners - 1` empty stripes in the merge-grant settlement test,
-/// verifying each leaves `grant.charged_bytes() == 0`.
-///
-/// # Panics
-///
-/// Panics if an empty stripe emits batches or retains a charge.
-#[cfg(test)]
-fn drain_empty_settlement_stripes(
-    parts: &[PartitionSlot<u64>],
-    admission: &MergeAdmission,
-    ctx: &MergeContext<'_>,
-    pool: &Arc<dyn MemoryPool>,
-    plan: PartitionPlan,
-    owners: usize,
-) {
-    for p in 0..owners - 1 {
-        let grant = admission.worker().expect("empty worker");
-        let mut output = MemoryConsumer::new("empty").register(pool);
-        let batches = run_merge_parts(
-            parts,
-            MergePartSlice {
-                batches: &[(
-                    u32::try_from(p).expect("p fits u32"),
-                    u32::try_from(p + 1).expect("p+1 fits u32"),
-                )],
-                out_part: 0,
-                num_out_parts: 1,
-                grant: &grant,
-                plan,
-                selector_rows: admission.selector_rows,
-            },
-            ctx,
-            &mut output,
-            None,
-            |_, _| unreachable!(),
-            |_| unreachable!(),
-        )
-        .expect("empty stripe");
-        assert!(batches.is_empty());
-        assert_eq!(grant.charged_bytes(), 0);
-    }
-}
-
-/// Runs one merge-grant settlement case (`owners` stripes, optional decode failure).
-///
-/// # Panics
-///
-/// Panics if working memory is uncharged, double-charged, or leaked on drop.
-#[cfg(test)]
-fn run_merge_grant_settlement_case(
-    ctx: &MergeContext<'_>,
-    aggs: &[AggKind],
-    owners: usize,
-    fail: bool,
-) {
-    use super::key_layout::FixedKeySchema;
-    use arrow::array::Int64Array;
-    use arrow::datatypes::DataType;
-    use datafusion::execution::memory_pool::GreedyMemoryPool;
-
-    let plan = PartitionPlan::with_bits(5);
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8192));
-    let mut data = IngestPartitions::FixedU64 {
-        schema: FixedKeySchema::try_new(&[(0, DataType::Int64, false)], 64, false).expect("key"),
-        parts: (0..owners)
-            .map(|p| {
-                Mutex::new((p == owners - 1).then(|| PartitionInput {
-                    flushed: vec![FlushedPart {
-                        keys: vec![7],
-                        accs: vec![AccSlot { lo: 1, hi: 0 }],
-                        depot: None,
-                    }],
-                    ..Default::default()
-                }))
-            })
-            .collect(),
-    };
-    let admission = MergeAdmission::acquire(&mut data, aggs, None, &pool, owners).expect("grant");
-    let IngestPartitions::FixedU64 { parts, .. } = data else {
-        unreachable!()
-    };
-    drain_empty_settlement_stripes(&parts, &admission, ctx, &pool, plan, owners);
-    let grant = admission.worker().expect("worker");
-    let admitted = grant.admitted_bytes();
-    assert!(admitted > 0 && admitted <= 4096);
-    assert_eq!(grant.owner_share().bytes(), admitted);
-    let mut output = MemoryConsumer::new("output").register(&pool);
-    let result = run_merge_parts(
-        &parts,
-        MergePartSlice {
-            batches: &[(
-                u32::try_from(owners - 1).expect("owners-1 fits u32"),
-                u32::try_from(owners).expect("owners fits u32"),
-            )],
-            out_part: 0,
-            num_out_parts: 1,
-            grant: &grant,
-            plan,
-            selector_rows: admission.selector_rows,
-        },
-        ctx,
-        &mut output,
-        None,
-        |_, _| BorrowedSortVal::I64(None),
-        |keys| {
-            assert!(grant.charged_bytes() > size_of::<AccSlot>());
-            assert!(pool.reserved() > admitted);
-            if fail {
-                return Err(DataFusionError::Execution("decode refused".into()));
-            }
-            Ok(vec![Arc::new(Int64Array::from_iter(
-                keys.iter().map(|k| k.map(u64::cast_signed)),
-            ))])
-        },
-    );
-    assert_eq!(grant.charged_bytes(), 0);
-    drop(grant);
-    if fail {
-        assert!(
-            result
-                .expect_err("decode failure")
-                .to_string()
-                .contains("decode refused")
-        );
-    } else {
-        let mut retained = RetainedBatches::from_parts(result.expect("merge"), Vec::new());
-        let batch = retained.pop_next().expect("one group");
-        assert_eq!(batch.num_rows(), 1);
-        assert_eq!(
-            batch.column(1).as_ref(),
-            &Int64Array::from(vec![1]) as &dyn arrow::array::Array
-        );
-        assert_eq!(pool.reserved(), batch.get_array_memory_size());
-        assert!(retained.pop_next().is_none());
-        assert_eq!(pool.reserved(), batch.get_array_memory_size());
-        drop(batch);
-    }
-    assert_eq!(pool.reserved(), 0);
-}
-
-/// Exercises production admission and worker accounting at the decode boundary.
-///
-/// # Panics
-///
-/// Panics if working memory is uncharged, charged twice, or survives the worker.
-#[cfg(test)]
-pub(crate) fn assert_merge_grant_settlement() {
-    use arrow::datatypes::{DataType, Field, Schema};
-
-    let aggs = [AggKind::CountStar];
-    let scatter = ScatterSpec::build(&aggs);
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("k", DataType::Int64, false),
-        Field::new("n", DataType::Int64, false),
-    ]));
-    let store = StrStore::new(&[], &[]);
-    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-    let ingest_res = IngestReservationPool::default();
-    let ctx = MergeContext {
-        aggs: &aggs,
-        scatter_spec: &scatter,
-        mode: AggregateOutputMode::Final,
-        having: &[],
-        top_k: None,
-        num_key_cols: 1,
-        arrow_rows: false,
-        store: &store,
-        hasher: &hasher,
-        output_schema: &schema,
-        ingest_res: &ingest_res,
-    };
-    for (owners, fail) in [(1, false), (1, true), (32, false)] {
-        run_merge_grant_settlement_case(&ctx, &aggs, owners, fail);
-    }
 }
 
 #[cfg(test)]

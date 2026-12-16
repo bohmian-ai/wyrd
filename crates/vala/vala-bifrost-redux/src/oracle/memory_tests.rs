@@ -13,11 +13,10 @@ use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 use futures_util::StreamExt as _;
 
 use super::{
-    MAX_OWNER_REGION_BYTES, PooledBytes, PooledVec, REGION_MIN, RegionDepot, RetainedBatchStream,
-    RetainedBatches, TrackedReservation, UNKNOWN_POOL_FALLBACK_GRANT_BYTES, count_reservation_work,
-    estimate_flat_tag_table_bytes,
+    MAX_OWNER_REGION_BYTES, MergePhaseGrant, OwnerRegionShare, PooledBytes, PooledVec, REGION_MIN,
+    RegionDepot, RetainedBatchStream, RetainedBatches, TrackedReservation,
+    UNKNOWN_POOL_FALLBACK_GRANT_BYTES, count_reservation_work, estimate_flat_tag_table_bytes,
 };
-use crate::oracle::fused::memory::{MergePhaseGrant, OwnerRegionShare};
 
 /// Worker and scatter credits stay distinct from the directory holding them.
 #[test]

@@ -1219,13 +1219,16 @@ impl CompositeGroupTable {
             .saturating_add(riders_est)
             .saturating_add(arena_projected)
             .saturating_add(dict_est);
-        self.reservation.sync(projected)?;
-        Ok(table_growing
+        let grew = table_growing
             || vec_growing
             || riders_growing
             || arena_growing
             || extra_dict_slots > 0
-            || extra_dict_payload_bytes > 0)
+            || extra_dict_payload_bytes > 0;
+        if grew || projected > self.reservation.reserved() {
+            self.reservation.sync(projected)?;
+        }
+        Ok(grew)
     }
 
     /// Probes or inserts borrowed composite key `vals` with precomputed `hash`,

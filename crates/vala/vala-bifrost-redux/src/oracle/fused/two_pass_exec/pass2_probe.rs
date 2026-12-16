@@ -1,3 +1,13 @@
+/// Borrowed context needed for Pass-2 scalar-column admission probing.
+struct Pass2ScalarProbeCtx<'a> {
+    admission: &'a CompactAdmitSet,
+    aux_reservation: &'a mut FusedReservation,
+    scratch: &'a mut ScalarTileScratch,
+    admitted_rows: &'a mut Vec<u32>,
+    ctx: &'a mut ExecutionCtx,
+    cancel: Option<&'a CancellationToken>,
+}
+
 /// Context passed into prepared primitive tile probing in Pass 2.
 struct PreparedProbeCtx<'a, T: FastLanesChunkUnpack> {
     /// Starting row offset of this peeled column span within the outer struct span.
@@ -82,7 +92,7 @@ fn probe_dict_prim_codes<C: TileScratchSlot + UnsignedTileInt>(
     local_start: usize,
     admit_null: bool,
     dict_admit: &[bool],
-    bctx: &mut Pass2BatchCtx<'_>,
+    bctx: &mut Pass2ScalarProbeCtx<'_>,
 ) -> DataFusionResult<bool> {
     let Some(prepared) =
         prepare_dict_codes_unsigned::<C>(codes, ancestors, bctx.ctx, bctx.aux_reservation)?
@@ -148,7 +158,7 @@ fn try_probe_dict_primitive(
     span_ancestor: &Validity,
     local_start: usize,
     admit_null: bool,
-    bctx: &mut Pass2BatchCtx<'_>,
+    bctx: &mut Pass2ScalarProbeCtx<'_>,
 ) -> DataFusionResult<bool> {
     let Some(dict_arr) = sliced.as_opt::<Dict>() else {
         return Ok(false);
@@ -249,7 +259,7 @@ fn try_probe_run_end_primitive(
     span_ancestor: &Validity,
     local_start: usize,
     admit_null: bool,
-    bctx: &mut Pass2BatchCtx<'_>,
+    bctx: &mut Pass2ScalarProbeCtx<'_>,
 ) -> DataFusionResult<bool> {
     if sliced.is_empty() && sliced.as_opt::<RunEnd>().is_some() {
         return Ok(matches!(
@@ -291,7 +301,7 @@ fn dispatch_probe_prepared_signed<T: TileScratchSlot + SignedTileInt>(
     span_ancestor: &Validity,
     local_start: usize,
     admit_null: bool,
-    bctx: &mut Pass2BatchCtx<'_>,
+    bctx: &mut Pass2ScalarProbeCtx<'_>,
 ) -> DataFusionResult<bool> {
     let CompactAdmitSet::I64(set) = bctx.admission else {
         return Ok(false);
@@ -322,7 +332,7 @@ fn dispatch_probe_prepared_unsigned<T: TileScratchSlot + UnsignedTileInt>(
     span_ancestor: &Validity,
     local_start: usize,
     admit_null: bool,
-    bctx: &mut Pass2BatchCtx<'_>,
+    bctx: &mut Pass2ScalarProbeCtx<'_>,
 ) -> DataFusionResult<bool> {
     let CompactAdmitSet::U64(set) = bctx.admission else {
         return Ok(false);
@@ -355,7 +365,7 @@ fn try_probe_prepared_primitive_dispatch(
     span_ancestor: &Validity,
     local_start: usize,
     admit_null: bool,
-    bctx: &mut Pass2BatchCtx<'_>,
+    bctx: &mut Pass2ScalarProbeCtx<'_>,
 ) -> DataFusionResult<bool> {
     let prep_aux_bytes = prepared_primitive_aux_bytes::<i64>(sliced.len());
     let _ = reserve_temp_decode(bctx.aux_reservation, prep_aux_bytes)?;
@@ -433,7 +443,7 @@ fn try_probe_vortex_prim_span(
     local_start: usize,
     span_ancestor: &Validity,
     admit_null: bool,
-    bctx: &mut Pass2BatchCtx<'_>,
+    bctx: &mut Pass2ScalarProbeCtx<'_>,
 ) -> DataFusionResult<bool> {
     let span_prev_reserved = bctx.aux_reservation.reserved();
     let span_scratch_before = bctx.scratch.allocated_bytes();
@@ -501,7 +511,7 @@ fn try_probe_vortex_prim_spans(
     base_len: usize,
     ancestor: &Validity,
     admit_null: bool,
-    bctx: &mut Pass2BatchCtx<'_>,
+    bctx: &mut Pass2ScalarProbeCtx<'_>,
 ) -> DataFusionResult<bool> {
     for &(ref col_leaf, span_off, span_len, local_start) in col_spans {
         if span_len == 0 {
@@ -540,7 +550,7 @@ fn probe_vortex_scalar_column(
     base_off: usize,
     base_len: usize,
     ancestor: &Validity,
-    bctx: &mut Pass2BatchCtx<'_>,
+    bctx: &mut Pass2ScalarProbeCtx<'_>,
 ) -> DataFusionResult<Option<ArrayRef>> {
     let mut col_spans = Vec::new();
     peel_chunked_and_slice(field_arr, base_off, base_len, 0, &mut col_spans);

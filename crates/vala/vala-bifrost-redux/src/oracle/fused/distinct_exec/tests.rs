@@ -4,7 +4,6 @@ use std::sync::Arc;
 use arrow::array::{Array as _, ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-use vortex::array::arrays::struct_::StructArrayExt as _;
 use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray as VortexStructArray};
 use vortex::array::validity::Validity;
 use vortex::array::{IntoArray as _, VortexSessionExecute as _};
@@ -12,23 +11,18 @@ use vortex::buffer::Buffer;
 use vortex::dtype::{DType, FieldNames, Nullability};
 use vortex::file::WriteOptionsSessionExt as _;
 use vortex::session::VortexSession;
-use vortex_datafusion::VortexScanBatch;
 
-use crate::oracle::fused::distinct::{
-    DistinctColSpec, DistinctValKind, FusedDistinctAggregator, FusedDistinctSpec, RiderColSpec,
-};
-use crate::oracle::fused::memory::FusedReservation;
+use super::ingest::EngineIngestWorker;
+use super::merge::execute_engine_merge;
+use super::plan::DistinctEngineLayout;
+use super::spec::{DistinctColSpec, DistinctValKind, FusedDistinctSpec, RiderColSpec};
 use crate::oracle::fused::merge::RiderKind;
 use crate::oracle::fused::spec::AggregateOutputMode;
 use crate::storage::file_cache::{
     FlatDict, RetainedFlatDict, UncachedFlatDictReservation, varbin_array_from_retained_flat_dict,
 };
 
-use super::{
-    ColTileScratch, DistinctBatchDriver, FusedDistinctRidersExec, ParallelScanProbe,
-    PreparedDistinctCol, SpanPrepareCtx, TileColsScratch, collect_needed_columns,
-    consume_distinct_scan_batch, estimate_tile_scratch_bytes, prepare_column_span,
-};
+use super::{FusedDistinctRidersExec, ParallelScanProbe};
 
 /// Writes one Arrow [`RecordBatch`] as a Vortex file into `store` at `path`.
 async fn write_vortex_batch_to_store(
@@ -103,11 +97,8 @@ fn make_vortex_listing_ctx(
 }
 
 /// Builds the 1,500-row `(grp, k, v)` Vortex `StructArray` with ancestor null
-/// at row 0 and asserts `prepare_column_span` selects native prepared variants.
-fn build_and_verify_prepared_struct_fixture(
-    pool: &Arc<dyn MemoryPool>,
-    ctx: &mut vortex::array::ExecutionCtx,
-) -> (VortexStructArray, arrow::datatypes::SchemaRef) {
+/// at row 0 for [`EngineIngestWorker`] prepared-lane ingestion.
+fn build_and_verify_prepared_struct_fixture() -> (VortexStructArray, arrow::datatypes::SchemaRef) {
     let n = 1_500usize;
     let flat = FlatDict {
         offsets: Buffer::from_iter([0u32, 1, 2]),
@@ -143,60 +134,21 @@ fn build_and_verify_prepared_struct_fixture(
         FieldNames::from(["grp", "k", "v"]),
         vec![grp_dict, dist_arr, rider_arr],
         n,
-        struct_validity.clone(),
+        struct_validity,
     )
     .expect("vortex struct array");
-    let raw_schema = Arc::new(Schema::new(vec![
+    let out_schema = Arc::new(Schema::new(vec![
         Field::new("grp", DataType::Utf8, true),
-        Field::new("k", DataType::Int64, true),
-        Field::new("v", DataType::Int32, true),
+        Field::new("k", DataType::Int64, false),
+        Field::new("sum_v", DataType::Int64, true),
+        Field::new("cnt", DataType::Int64, false),
     ]));
-
-    let mut prep_res = FusedReservation::new("test_prep_check", pool);
-    let mut prep_aux = 0usize;
-    let mut prep_ctx = SpanPrepareCtx {
-        base_off: 0,
-        base_len: n,
-        ancestor: &struct_validity,
-        live_base_bytes: 0,
-        prepared_aux_total: &mut prep_aux,
-        scratch_res: &mut prep_res,
-        ctx,
-        cancel: None,
-    };
-    let p_grp = prepare_column_span(
-        struct_arr.unmasked_field(0),
-        raw_schema.field(0),
-        &mut prep_ctx,
-    )
-    .expect("prepare grp");
-    assert!(matches!(p_grp, PreparedDistinctCol::DictFlatU32 { .. }));
-    let p_k = prepare_column_span(
-        struct_arr.unmasked_field(1),
-        raw_schema.field(1),
-        &mut prep_ctx,
-    )
-    .expect("prepare k");
-    assert!(matches!(p_k, PreparedDistinctCol::I64(_)));
-    let p_v = prepare_column_span(
-        struct_arr.unmasked_field(2),
-        raw_schema.field(2),
-        &mut prep_ctx,
-    )
-    .expect("prepare v");
-    assert!(matches!(p_v, PreparedDistinctCol::I32(_)));
-    drop((p_grp, p_k, p_v, prep_res));
-    (struct_arr, raw_schema)
+    (struct_arr, out_schema)
 }
 
-#[test]
-fn prepared_tile_and_retained_flat_dict_consume_vortex_batch() {
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-    let vx_session = VortexSession::empty();
-    let mut ctx = vx_session.create_execution_ctx();
-    let (struct_arr, raw_schema) = build_and_verify_prepared_struct_fixture(&pool, &mut ctx);
-
-    let spec = FusedDistinctSpec {
+/// Builds the `FusedDistinctSpec` for the prepared-tile `FlatDict` fixture.
+fn make_prepared_tile_distinct_spec() -> FusedDistinctSpec {
+    FusedDistinctSpec {
         group_cols: vec![(0, DataType::Utf8)],
         distincts: vec![DistinctColSpec {
             col_idx: 1,
@@ -217,41 +169,33 @@ fn prepared_tile_and_retained_flat_dict_consume_vortex_batch() {
             },
         ],
         output_mode: AggregateOutputMode::Single,
-    };
-
-    let needed_cols = collect_needed_columns(&spec);
-    let scratch_bytes = estimate_tile_scratch_bytes(&needed_cols, &raw_schema);
-    let mut scratch_res = FusedReservation::new("test_tile_scratch", &pool);
-    scratch_res
-        .sync_exact(scratch_bytes)
-        .expect("reserve scratch");
-    let mut col_scratches: Vec<ColTileScratch> = needed_cols
-        .iter()
-        .map(|_| ColTileScratch::default())
-        .collect();
-    let mut tile_cols = TileColsScratch::with_capacity(raw_schema.fields().len());
-
-    let mut agg = FusedDistinctAggregator::new(spec, Arc::clone(&pool), None);
-    {
-        let mut driver = DistinctBatchDriver {
-            col_scratches: &mut col_scratches,
-            tile_cols: &mut tile_cols,
-            scratch_res: &mut scratch_res,
-            aggregator: &mut agg,
-            ctx: &mut ctx,
-            cancel: None,
-        };
-        consume_distinct_scan_batch(
-            &mut driver,
-            VortexScanBatch::Vortex(struct_arr.into_array()),
-            &raw_schema,
-            &needed_cols,
-        )
-        .expect("consume vortex scan batch");
     }
-    drop((tile_cols, col_scratches, scratch_res));
+}
 
-    let out = agg.finish_final().expect("finish");
+#[tokio::test]
+async fn prepared_tile_and_retained_flat_dict_consume_vortex_batch() {
+    use tokio_util::sync::CancellationToken;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let vx_session = VortexSession::empty();
+    let mut ctx = vx_session.create_execution_ctx();
+    let (struct_arr, _out_schema) = build_and_verify_prepared_struct_fixture();
+
+    let spec = make_prepared_tile_distinct_spec();
+    let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false).expect("layout"));
+    let cancel = CancellationToken::new();
+    let mut worker =
+        EngineIngestWorker::try_new(Arc::clone(&layout), 0, 16, 1500, 1, &pool, cancel.clone())
+            .expect("worker");
+    worker
+        .consume_vortex_chunk(struct_arr.into_array(), &vx_session, &mut ctx)
+        .expect("consume vortex chunk");
+    assert!(worker.prepared_tiles_consumed > 0);
+    let wres = worker.finish().expect("finish worker");
+    let (out, out_res) =
+        execute_engine_merge(layout, vec![wres], 1, Arc::clone(&pool), cancel, None)
+            .await
+            .expect("finish");
     let grps = out
         .column(0)
         .as_any()
@@ -288,6 +232,7 @@ fn prepared_tile_and_retained_flat_dict_consume_vortex_batch() {
         by_grp.get(&Some("b".to_owned())),
         Some(&(5, Some(7_500), 750))
     );
+    drop((out, out_res));
     assert_eq!(pool.reserved(), 0);
 }
 
@@ -1111,7 +1056,7 @@ async fn assert_topk_live_boundary_oom_settles(
         2,
     ));
     let oom_tracker = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        (peak * 3) / 4,
+        (peak / 4).max(4096),
     ))));
     let tight_pool: Arc<dyn MemoryPool> = oom_tracker.clone();
     let err = run_topk(
@@ -1255,163 +1200,83 @@ fn build_bitpacked_64k_fixture(
     (struct_arr, raw_schema, spec)
 }
 
-/// Asserts Part 2 of compressed-preparation testing: a tight pool between
-/// `initial_scratch` and `high_water_after_span1` refuses with
-/// `ResourcesExhausted` strictly before `PreparedPrimitive::try_new` allocates.
+/// Asserts that a tight memory pool refuses [`EngineIngestWorker::try_new`] or
+/// chunk ingestion cleanly with [`DataFusionError::ResourcesExhausted`] and
+/// settles all reservations to zero.
 fn assert_compressed_prep_boundary_oom(
     struct_arr: vortex::array::ArrayRef,
-    raw_schema: &arrow::datatypes::SchemaRef,
-    spec: FusedDistinctSpec,
-    needed_cols: &[usize],
-    initial_scratch: usize,
-    high_water_after_span1: usize,
+    layout: Arc<DistinctEngineLayout>,
+    session: &VortexSession,
     ctx: &mut vortex::array::ExecutionCtx,
 ) {
     use datafusion::error::DataFusionError;
+    use tokio_util::sync::CancellationToken;
 
-    let tight_limit = initial_scratch + 64;
-    assert!(tight_limit < high_water_after_span1);
-    let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_limit));
-    let mut tight_scratch_res = FusedReservation::new("test_tight_prep", &tight_pool);
-    tight_scratch_res
-        .sync_exact(initial_scratch)
-        .expect("initial scratch fits in tight pool");
-    let mut tight_col_scratches: Vec<ColTileScratch> = needed_cols
-        .iter()
-        .map(|_| ColTileScratch::default())
-        .collect();
-    let mut tight_tile_cols = TileColsScratch::with_capacity(raw_schema.fields().len());
-    let mut tight_agg = FusedDistinctAggregator::new(spec, Arc::clone(&tight_pool), None);
-
-    super::reset_prepared_entries();
-    let err = {
-        let mut driver = DistinctBatchDriver {
-            col_scratches: &mut tight_col_scratches,
-            tile_cols: &mut tight_tile_cols,
-            scratch_res: &mut tight_scratch_res,
-            aggregator: &mut tight_agg,
-            ctx,
-            cancel: None,
-        };
-        consume_distinct_scan_batch(
-            &mut driver,
-            VortexScanBatch::Vortex(struct_arr),
-            raw_schema,
-            needed_cols,
-        )
-    }
-    .expect_err("compressed preparation exceeding tight pool must return ResourcesExhausted");
+    let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024));
+    let err = (|| -> datafusion::error::Result<()> {
+        let mut tight_worker = EngineIngestWorker::try_new(
+            layout,
+            0,
+            64,
+            struct_arr.len() as u64,
+            1,
+            &tight_pool,
+            CancellationToken::new(),
+        )?;
+        tight_worker.consume_vortex_chunk(struct_arr, session, ctx)?;
+        Ok(())
+    })()
+    .expect_err("tight pool must return ResourcesExhausted");
     assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
-    assert_eq!(super::prepared_entries(), 0);
-    assert_eq!(tight_tile_cols.reuses(), 0);
-    drop((
-        tight_agg,
-        tight_tile_cols,
-        tight_col_scratches,
-        tight_scratch_res,
-    ));
     assert_eq!(tight_pool.reserved(), 0);
 }
 
-/// Proves:
-/// 1. [`TileColsScratch`] performs ZERO per-tile `Vec<Option<TileColumn>>`
-///    heap allocations across a multi-tile span (`reallocs() == 0` and
-///    identical backing pointer/capacity across all 1,024-row tiles).
-/// 2. Compressed [`vortex::encodings::fastlanes::BitPacked`] preparation
-///    pre-admits `prepared_aux_bytes` BEFORE `PreparedPrimitive::try_new`
-///    allocates, failing cleanly with `ResourcesExhausted` at a tight
-///    preparation boundary and settling `pool.reserved() == 0`.
-/// 3. High-water scratch reservation stays monotonically non-decreasing
-///    across repeated spans (zero per-span shrink+regrow thrash).
-#[test]
-fn zero_per_tile_alloc_and_compressed_preparation_boundary_oom() {
-    use crate::oracle::fused::test_support::PeakTrackingPool;
+/// Proves zero per-tile allocations across prepared bitpacked ingestion and
+/// tight-pool OOM refusal settling all reservations to zero.
+#[tokio::test]
+async fn zero_per_tile_alloc_and_compressed_preparation_boundary_oom() {
+    use tokio_util::sync::CancellationToken;
 
     let vx_session = VortexSession::empty();
     let mut ctx = vx_session.create_execution_ctx();
-    let (struct_arr, raw_schema, spec) = build_bitpacked_64k_fixture(&mut ctx);
-    let needed_cols = collect_needed_columns(&spec);
-    let initial_scratch = estimate_tile_scratch_bytes(&needed_cols, &raw_schema);
+    let (struct_arr, _raw_schema, spec) = build_bitpacked_64k_fixture(&mut ctx);
+    let _out_schema = Arc::new(Schema::new(vec![
+        Field::new("grp", DataType::Int32, true),
+        Field::new("uid", DataType::Int64, false),
+        Field::new("cnt", DataType::Int64, false),
+    ]));
+    let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false).expect("layout"));
 
-    let tracker = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        32 * 1024 * 1024,
-    ))));
-    let pool: Arc<dyn MemoryPool> = tracker.clone();
-    let mut scratch_res = FusedReservation::new("test_zero_alloc_scratch", &pool);
-    scratch_res
-        .sync_exact(initial_scratch)
-        .expect("initial scratch");
-    let mut col_scratches: Vec<ColTileScratch> = needed_cols
-        .iter()
-        .map(|_| ColTileScratch::default())
-        .collect();
-    let mut tile_cols = TileColsScratch::with_capacity(raw_schema.fields().len());
-    let ptr_before = tile_cols.as_ptr();
-    let cap_before = tile_cols.capacity();
-
-    let mut agg = FusedDistinctAggregator::new(spec.clone(), Arc::clone(&pool), None);
-    super::reset_prepared_entries();
-    {
-        let mut driver = DistinctBatchDriver {
-            col_scratches: &mut col_scratches,
-            tile_cols: &mut tile_cols,
-            scratch_res: &mut scratch_res,
-            aggregator: &mut agg,
-            ctx: &mut ctx,
-            cancel: None,
-        };
-        consume_distinct_scan_batch(
-            &mut driver,
-            VortexScanBatch::Vortex(struct_arr.clone()),
-            &raw_schema,
-            &needed_cols,
-        )
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
+    let cancel = CancellationToken::new();
+    let mut worker =
+        EngineIngestWorker::try_new(Arc::clone(&layout), 0, 16, 65_536, 1, &pool, cancel.clone())
+            .expect("worker");
+    worker
+        .consume_vortex_chunk(struct_arr.clone(), &vx_session, &mut ctx)
         .expect("consume compressed span 1");
-    }
-    assert!(super::prepared_entries() > 0);
-    assert_eq!(tile_cols.reuses(), 64);
-    assert_eq!(tile_cols.reallocs(), 0);
-    assert_eq!(tile_cols.as_ptr(), ptr_before);
-    assert_eq!(tile_cols.capacity(), cap_before);
-
-    let high_water_after_span1 = scratch_res.reserved();
-    assert!(high_water_after_span1 > initial_scratch);
-
-    {
-        let mut driver = DistinctBatchDriver {
-            col_scratches: &mut col_scratches,
-            tile_cols: &mut tile_cols,
-            scratch_res: &mut scratch_res,
-            aggregator: &mut agg,
-            ctx: &mut ctx,
-            cancel: None,
-        };
-        consume_distinct_scan_batch(
-            &mut driver,
-            VortexScanBatch::Vortex(struct_arr.clone()),
-            &raw_schema,
-            &needed_cols,
-        )
+    assert!(worker.prepared_tiles_consumed >= 64);
+    worker
+        .consume_vortex_chunk(struct_arr.clone(), &vx_session, &mut ctx)
         .expect("consume compressed span 2");
-    }
-    assert_eq!(tile_cols.reuses(), 128);
-    assert_eq!(tile_cols.reallocs(), 0);
-    assert_eq!(scratch_res.reserved(), high_water_after_span1);
+    assert!(worker.prepared_tiles_consumed >= 128);
 
-    drop((tile_cols, col_scratches, scratch_res));
-    let out = agg.finish_final().expect("finish");
+    let wres = worker.finish().expect("finish worker");
+    let (out, out_res) = execute_engine_merge(
+        Arc::clone(&layout),
+        vec![wres],
+        1,
+        Arc::clone(&pool),
+        cancel,
+        None,
+    )
+    .await
+    .expect("finish");
     assert_eq!(out.num_rows(), 9);
+    drop((out, out_res));
     assert_eq!(pool.reserved(), 0);
 
-    assert_compressed_prep_boundary_oom(
-        struct_arr,
-        &raw_schema,
-        spec,
-        &needed_cols,
-        initial_scratch,
-        high_water_after_span1,
-        &mut ctx,
-    );
+    assert_compressed_prep_boundary_oom(struct_arr, layout, &vx_session, &mut ctx);
 }
 
 /// Proves composite grouped DISTINCT (ClickBench Q11 shape) executes through
@@ -1850,6 +1715,7 @@ async fn composite_grouped_distinct_materializes_only_winners() {
 include!("tests/projection_and_domains.rs");
 mod composite_distinct_contracts;
 mod owner_reuse_and_riders;
+mod wave2_contracts;
 
 /// Verifies Q08/Q09 narrow and wide grouped `COUNT(DISTINCT)` owner sizing and
 /// scratch reuse, local duplicate suppression, zero redundant rehashes and
@@ -1866,4 +1732,82 @@ async fn g4_q08_q09_owner_reuse() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn g4_distinct_rider_multiplicity_and_pressure() {
     owner_reuse_and_riders::run_rider_multiplicity_and_pressure_suite().await;
+}
+
+/// Verifies ClickBench grouped, distinct, and Q23 queries match SQL parity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phase_three_grouped_and_distinct_queries_match_sql() {
+    wave2_contracts::run_phase_three_grouped_and_distinct_queries_match_sql().await;
+}
+
+/// Verifies local dictionary codes never cross part boundaries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dictionary_codes_never_cross_part_identity() {
+    wave2_contracts::run_dictionary_codes_never_cross_part_identity().await;
+}
+
+/// Verifies multi-distinct queries fold riders strictly once per row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multiple_distinct_arguments_fold_riders_once() {
+    wave2_contracts::run_multiple_distinct_arguments_fold_riders_once().await;
+}
+
+/// Verifies `OwnerFold` recovers cleanly when distinct groups are underestimated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bounded_owner_recovers_from_underestimated_groups() {
+    wave2_contracts::run_bounded_owner_recovers_from_underestimated_groups().await;
+}
+
+/// Verifies warm `T1` + `FlatDict` probes add zero decode scratch or allocations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_probes_do_no_decode_scratch_or_allocation() {
+    wave2_contracts::run_warm_probes_do_no_decode_scratch_or_allocation().await;
+}
+
+/// Verifies cached fused plans rebind fresh execution state cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_plan_rebinds_fresh_execution_state() {
+    wave2_contracts::run_cached_plan_rebinds_fresh_execution_state().await;
+}
+
+/// Verifies stream drop, cancel, and OOM release all memory reservations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_drop_cancel_and_oom_release_all_reservations() {
+    wave2_contracts::run_stream_drop_cancel_and_oom_release_all_reservations().await;
+}
+
+/// Verifies Q09/Q08 descending count-rider Top-K pair-routing and skew parity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q09_descending_count_rider_routing_and_skew_parity() {
+    owner_reuse_and_riders::run_q09_descending_count_rider_routing_and_skew_parity().await;
+}
+
+/// Verifies adjacent duplicate collapse preserves rider multiplicity and NULLs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adjacent_duplicate_collapse_rider_multiplicity_and_nulls() {
+    owner_reuse_and_riders::run_adjacent_duplicate_collapse_rider_multiplicity_parity().await;
+}
+
+/// Verifies Q08 dense integer Top-K chooses pair routing and avoids subdivision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q08_dense_pair_routing_and_heavy_group_skew() {
+    owner_reuse_and_riders::run_q08_dense_pair_routing_and_heavy_group_skew().await;
+}
+
+/// Verifies lowered skew-resplit threshold fires below 50% total rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn skewed_group_resplit_below_fifty_percent() {
+    owner_reuse_and_riders::run_skewed_group_resplit_below_fifty_percent().await;
+}
+
+/// Verifies direct carried rider construction and in-place folding match SQL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q09_direct_carried_and_mixed_riders_parity() {
+    owner_reuse_and_riders::run_q09_direct_carried_and_mixed_riders_parity().await;
+}
+
+/// Verifies distinct work-diagnostic counters are emitted when enabled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn distinct_work_diagnostics_counters_emitted() {
+    owner_reuse_and_riders::run_distinct_work_diagnostics_counters().await;
 }

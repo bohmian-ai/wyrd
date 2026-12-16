@@ -1389,6 +1389,7 @@ impl RegionDepot {
     /// `min_elems * size_of::<T>() >= REGION_MIN`, or allocates a fresh
     /// page-rounded `Vec<T>` on miss. Never performs `shrink_to` on a reusable
     /// hit.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn take_vec<T: Send + 'static>(&self, min_elems: usize) -> Vec<T> {
         let elem_size = size_of::<T>();
@@ -1899,23 +1900,6 @@ impl<'a, T: Send + 'static> PooledVec<'a, T> {
         })
     }
 
-    /// Appends all items from `iter` into this vector when the caller has
-    /// already pre-sized capacity for them.
-    #[inline]
-    pub(crate) fn extend_within_capacity(&mut self, iter: impl IntoIterator<Item = T>) {
-        self.vec.extend(iter);
-    }
-
-    /// Transfers ownership of the backing `Vec<T>` and its live
-    /// [`TrackedReservation`] out of this guard without returning the buffer to
-    /// [`RegionDepot`] or releasing the reservation.
-    #[must_use]
-    pub(crate) fn into_parts(mut self) -> (Vec<T>, Option<TrackedReservation>) {
-        let vec = std::mem::take(&mut self.vec);
-        let res = self.reservation.take();
-        (vec, res)
-    }
-
     /// Returns the number of bytes currently reserved for this vector.
     #[cfg(test)]
     #[inline]
@@ -2096,6 +2080,7 @@ impl OwnerRegionShare {
     ///
     /// The resulting byte budget is 8-byte aligned (`& !7`) and preserves
     /// `sub.bytes() * sub.owner_count() <= self.bytes() * self.owner_count()`.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub const fn sub_share(&self, inner_owners: usize) -> Self {
@@ -2103,33 +2088,6 @@ impl OwnerRegionShare {
         Self {
             bytes: (self.bytes / inner) & !7,
             owner_count: self.owner_count.saturating_mul(inner),
-        }
-    }
-
-    /// Leaves the aligned working region available after fixed owner allocations.
-    #[cfg(test)]
-    pub(crate) fn remaining(self, used: usize) -> Self {
-        Self {
-            bytes: self.bytes.saturating_sub(used) & !7,
-            ..self
-        }
-    }
-
-    /// Constructs an 8-byte-aligned [`OwnerRegionShare`] for an owner whose
-    /// assigned working-set slice is `bytes` within a phase of `owner_count`
-    /// concurrent owners, capped at [`MAX_OWNER_REGION_BYTES`].
-    #[inline]
-    #[must_use]
-    pub(crate) const fn with_budget(bytes: usize, owner_count: usize) -> Self {
-        let capped = if bytes > MAX_OWNER_REGION_BYTES {
-            MAX_OWNER_REGION_BYTES
-        } else {
-            bytes
-        };
-        let count = if owner_count == 0 { 1 } else { owner_count };
-        Self {
-            bytes: capped & !7,
-            owner_count: count,
         }
     }
 

@@ -87,20 +87,6 @@ impl TrackedReservation {
         }
     }
 
-    /// Creates a working-set reservation charged against `grant` when present,
-    /// or directly against `pool` under `name` otherwise.
-    #[must_use]
-    pub(crate) fn for_merge_work(
-        name: impl Into<String>,
-        pool: &Arc<dyn MemoryPool>,
-        grant: Option<&Arc<MergePhaseGrant>>,
-    ) -> Self {
-        match grant {
-            Some(g) => Self::within_grant(Arc::clone(g)),
-            None => Self::new(name, pool),
-        }
-    }
-
     /// Creates a new zero-byte child reservation backed by the same pool or
     /// merge phase grant as `self`.
     #[must_use]
@@ -153,25 +139,6 @@ impl TrackedReservation {
             backing,
             reserved: bytes,
         }
-    }
-
-    /// Moves live output from a phase grant to the query pool. The old
-    /// backing stays charged through admission, including on refusal.
-    ///
-    /// # Errors
-    /// Returns pool exhaustion without changing the working reservation.
-    pub(crate) fn transfer_retained_groups(
-        &mut self,
-        out_bytes: usize,
-        pool: &Arc<dyn MemoryPool>,
-    ) -> DataFusionResult<()> {
-        if matches!(self.backing, ReservationBacking::Pool(_)) {
-            return self.sync_exact(out_bytes);
-        }
-        let mut retained = Self::new("FusedDistinct::merge_partition_retained", pool);
-        retained.sync_exact(out_bytes)?;
-        *self = retained;
-        Ok(())
     }
 
     /// Returns the number of bytes currently reserved against the backing pool
@@ -270,27 +237,6 @@ impl TrackedReservation {
             self.reserved = needed_bytes;
         }
         Ok(())
-    }
-
-    /// Admits one Top-K entry while both heap buffers can coexist. The caller
-    /// supplies all non-container bytes, including the incoming payload.
-    ///
-    /// # Errors
-    /// Refusal leaves the heap and its retained entries unchanged.
-    pub(crate) fn reserve_heap_entry<T: Ord>(
-        &mut self,
-        heap: &mut std::collections::BinaryHeap<T>,
-        payload: usize,
-    ) -> DataFusionResult<()> {
-        let cap = heap.capacity();
-        let live = payload.saturating_add(cap.saturating_mul(size_of::<T>()));
-        if heap.len() < cap {
-            return self.try_grow_to(live);
-        }
-        let replacement = cap.saturating_mul(2).max(4).saturating_mul(size_of::<T>());
-        self.try_grow_to(live.saturating_add(replacement))?;
-        heap.reserve(1);
-        self.sync_exact(payload.saturating_add(heap.capacity().saturating_mul(size_of::<T>())))
     }
 
     /// Admits a block list's replacement while its old backing is live.
@@ -465,6 +411,7 @@ impl Drop for CancelOnDropGuard {
 pub(crate) async fn abort_and_drain_join_set<T: 'static>(join_set: &mut JoinSet<T>) {
     join_set.abort_all();
     while join_set.join_next().await.is_some() {}
+    tokio::task::yield_now().await;
 }
 
 /// Emitted output [`RecordBatch`]es paired with the query-owned
@@ -813,6 +760,7 @@ impl IngestReservationPool {
 
     /// Shrinks excess reserved bytes down to `target_bytes` while keeping at
     /// least `target_bytes` continuously charged with zero release/reacquire gap.
+    #[cfg(test)]
     pub(crate) fn shrink_to(&self, target_bytes: usize) {
         #[cfg(test)]
         reservation_counters::note_lock_acquire();

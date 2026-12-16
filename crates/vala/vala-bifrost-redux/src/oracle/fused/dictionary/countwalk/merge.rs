@@ -1,13 +1,12 @@
 use super::{
     AggLaneSlot, Arc, Array, ArrayRef, BinaryArray, BinaryViewArray, CancellationToken,
     DataFusionError, DataFusionResult, DataType, DeferredStringExtremum, DerivedExprChunkEstimator,
-    DerivedFpGroupKeys, DerivedFpRep, DerivedRepResolveScratch, DictGroupAccumulator,
-    DictGroupAggKind, DictHavingCountFloor, DictRegistry, DictTopKSpec, FusedReservation, GroupKey,
-    GroupKeyTable, IncomingDerivedRep, LEN_MINMAX_EMPTY, LargeBinaryArray, LargeStringArray,
-    LengthMetric, LengthSumCount, Mask, MergeSlotRemapScratch, NativeKernel, PREFETCH_AHEAD,
-    RADIX_CANCEL_POLL_MASK, RecordBatch, STRING_ARENA_SLAB_BYTES, Schema, StringArena, StringArray,
-    StringViewArray, arrow_slice_payload_bytes, detect_native_kernel, new_null_array,
-    prefetch_slice_element,
+    DerivedFpGroupKeys, DerivedFpRep, DictGroupAccumulator, DictGroupAggKind, DictHavingCountFloor,
+    DictRegistry, DictTopKSpec, FusedReservation, GroupKey, GroupKeyTable, LEN_MINMAX_EMPTY,
+    LargeBinaryArray, LargeStringArray, LengthMetric, LengthSumCount, Mask, MergeSlotRemapScratch,
+    NativeKernel, PREFETCH_AHEAD, RADIX_CANCEL_POLL_MASK, RecordBatch, STRING_ARENA_SLAB_BYTES,
+    Schema, StringArena, StringArray, StringViewArray, arrow_slice_payload_bytes,
+    detect_native_kernel, new_null_array, prefetch_slice_element,
 };
 #[cfg(test)]
 use super::{DictWorkDiagnosticCounts, FieldRef, PhysicalExpr};
@@ -356,8 +355,6 @@ impl DictGroupAccumulator {
         &mut self,
         src_dfp: &DerivedFpGroupKeys,
         src_gid: usize,
-        resolve_scratch: &mut DerivedRepResolveScratch,
-        allow_rep_arena_grow: bool,
         mut remap_slot: impl FnMut(u32, &mut DictRegistry) -> u32,
     ) -> DataFusionResult<(usize, bool)> {
         match src_dfp.reps[src_gid] {
@@ -366,36 +363,26 @@ impl DictGroupAccumulator {
                 code: rep_code,
             } => {
                 let dst_slot = remap_slot(src_slot, &mut self.registry);
-                let src_compact = src_dfp.compact_reps[src_gid];
-                let src_bytes = src_dfp.cached_bytes_of(src_gid);
                 self.derived_fp_keys
                     .as_mut()
                     .expect("derived_fp_keys initialized")
-                    .intern_rep_with_hint(
-                        IncomingDerivedRep {
-                            fp: src_dfp.fps[src_gid],
-                            rep: DerivedFpRep::DictCode {
-                                slot: dst_slot,
-                                code: rep_code,
-                            },
-                            compact: src_compact,
-                            bytes: src_bytes,
+                    .intern_rep(
+                        src_dfp.fps[src_gid],
+                        DerivedFpRep::DictCode {
+                            slot: dst_slot,
+                            code: rep_code,
                         },
                         &self.registry,
-                        resolve_scratch,
-                        allow_rep_arena_grow,
                     )
             }
             DerivedFpRep::Owned { offset, len } => self
                 .derived_fp_keys
                 .as_mut()
                 .expect("derived_fp_keys initialized")
-                .intern_owned_fp_with_scratch(
+                .intern_owned_fp(
                     src_dfp.fps[src_gid],
                     src_dfp.owned_slice(offset, len),
                     &self.registry,
-                    resolve_scratch,
-                    allow_rep_arena_grow,
                 ),
             DerivedFpRep::Null => Ok(self
                 .derived_fp_keys
@@ -453,19 +440,13 @@ impl DictGroupAccumulator {
                     other_dfp.len(),
                 ));
             }
-            let mut resolve_scratch = DerivedRepResolveScratch::default();
             for src_gid in 0..other_dfp.len() {
-                let (group_id, is_new) = self.intern_derived_fp_from(
-                    other_dfp,
-                    src_gid,
-                    &mut resolve_scratch,
-                    true,
-                    |src_slot, dst_reg| {
+                let (group_id, is_new) =
+                    self.intern_derived_fp_from(other_dfp, src_gid, |src_slot, dst_reg| {
                         *slot_remap[src_slot as usize].get_or_insert_with(|| {
                             dst_reg.register(other.registry.get(src_slot).clone())
                         })
-                    },
-                )?;
+                    })?;
                 if is_new {
                     self.push_new_group();
                 }
@@ -560,7 +541,6 @@ impl DictGroupAccumulator {
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
         let sel_len = selected.len();
-        let mut resolve_scratch = DerivedRepResolveScratch::default();
         for (idx, &(src_idx_u32, grp_idx_u32)) in selected.iter().enumerate() {
             if (idx & RADIX_CANCEL_POLL_MASK) == 0
                 && cancel.is_some_and(CancellationToken::is_cancelled)
@@ -574,7 +554,6 @@ impl DictGroupAccumulator {
                     let pf2_grp = pf2_grp_u32 as usize;
                     prefetch_slice_element(&pf2_dfp.fps, pf2_grp);
                     prefetch_slice_element(&pf2_dfp.reps, pf2_grp);
-                    prefetch_slice_element(&pf2_dfp.compact_reps, pf2_grp);
                 }
             }
             if idx + PREFETCH_AHEAD < sel_len
@@ -593,17 +572,12 @@ impl DictGroupAccumulator {
                     "mixed derived_fp_keys and generic keys in radix merge".to_owned(),
                 )
             })?;
-            let (group_id, is_new) = self.intern_derived_fp_from(
-                src_dfp,
-                grp_idx,
-                &mut resolve_scratch,
-                true,
-                |src_slot, dst_reg| {
+            let (group_id, is_new) =
+                self.intern_derived_fp_from(src_dfp, grp_idx, |src_slot, dst_reg| {
                     remap_scratch.get_or_insert(src_idx, src_slot, || {
                         dst_reg.register(src.registry.get(src_slot).clone())
                     })
-                },
-            )?;
+                })?;
             if is_new {
                 self.push_new_group();
             }
@@ -819,18 +793,13 @@ impl DictGroupAccumulator {
         let mut oversized_count = 0_usize;
         let mut owned_ext_bytes = 0_usize;
         let mut owned_derived_bytes = 0_usize;
-        let mut rep_derived_bytes = 0_usize;
         for &(_, g) in winners {
             if let Some(ref dfp) = self.derived_fp_keys {
                 match dfp.reps[g] {
                     DerivedFpRep::Owned { len, .. } => {
                         owned_derived_bytes = owned_derived_bytes.saturating_add(len as usize);
                     }
-                    DerivedFpRep::DictCode { .. } => {
-                        rep_derived_bytes =
-                            rep_derived_bytes.saturating_add(dfp.compact_reps[g].exact_arena_len());
-                    }
-                    DerivedFpRep::Null => {}
+                    DerivedFpRep::DictCode { .. } | DerivedFpRep::Null => {}
                 }
             } else {
                 let key_bytes = self.out_of_line_key_bytes_at(g);
@@ -861,9 +830,6 @@ impl DictGroupAccumulator {
         };
         let arena_est = if self.derived_fp_keys.is_some() {
             DerivedFpGroupKeys::estimate_fresh_owned_arena_peak_bytes(owned_derived_bytes)
-                .saturating_add(DerivedFpGroupKeys::estimate_fresh_owned_arena_peak_bytes(
-                    rep_derived_bytes,
-                ))
         } else {
             StringArena::estimate_fresh_slab_bytes(
                 regular_payload_bytes,
@@ -917,20 +883,12 @@ impl DictGroupAccumulator {
         src_gid: usize,
         needs_extremum: bool,
         lazy_remap: &mut [Option<u32>],
-        resolve_scratch: &mut DerivedRepResolveScratch,
     ) -> DataFusionResult<()> {
         let (dst_gid, is_new) = if let Some(ref src_dfp) = self.derived_fp_keys {
-            compact.intern_derived_fp_from(
-                src_dfp,
-                src_gid,
-                resolve_scratch,
-                true,
-                |src_slot, dst_reg| {
-                    *lazy_remap[src_slot as usize].get_or_insert_with(|| {
-                        dst_reg.register(self.registry.get(src_slot).clone())
-                    })
-                },
-            )?
+            compact.intern_derived_fp_from(src_dfp, src_gid, |src_slot, dst_reg| {
+                *lazy_remap[src_slot as usize]
+                    .get_or_insert_with(|| dst_reg.register(self.registry.get(src_slot).clone()))
+            })?
         } else {
             let key = self.keys.keys()[src_gid];
             let hash = self.keys.hashes()[src_gid];
@@ -1054,15 +1012,8 @@ impl DictGroupAccumulator {
             Vec::new()
         };
 
-        let mut resolve_scratch = DerivedRepResolveScratch::default();
         for &(_, src_gid) in &winners {
-            self.copy_group_into_compact(
-                &mut compact,
-                src_gid,
-                needs_extremum,
-                &mut lazy_remap,
-                &mut resolve_scratch,
-            )?;
+            self.copy_group_into_compact(&mut compact, src_gid, needs_extremum, &mut lazy_remap)?;
         }
         drop(winners);
         drop(lazy_remap);

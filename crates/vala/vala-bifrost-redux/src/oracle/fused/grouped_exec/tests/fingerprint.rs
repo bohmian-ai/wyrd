@@ -800,85 +800,43 @@ fn build_fp_contract_case4_flat_dict(strings: &[String]) -> RetainedFlatDict {
     }))
 }
 
-/// Ingests all four dictionary representations (`FrontCodedFingerprints`,
-/// `FlatDict`, nullable `VarBinView`, and Arrow fallback) into `collector` and
-/// finalizes fallback entries into radix partitions.
-///
-/// # Panics
-///
-/// Panics if tile counting, ingestion, or fallback finalization fails.
-fn ingest_fp_contract_case4_sources(
-    collector: &mut super::super::dictionary::countwalk::CompactFingerprintCollector,
-    col_res: &mut FusedReservation,
-    fp_entry: &Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
-    strings: &[String],
-) {
-    use vortex::array::arrays::VarBinViewArray;
-    use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
-    use vortex::mask::Mask;
-
-    use super::super::dictionary::front_light::SliceCodeCounter;
-    use super::DictFlushCtx;
-
-    // (a) FrontCodedFingerprints: key[0] x 5, key[1] x 2
-    let mut c_fp = SliceCodeCounter::default();
-    c_fp.prepare_for_dict(FP_CONTRACT_UNIT_N_DICT);
-    c_fp.consume_tile(PrimitiveTile {
-        values: &[0_u32, 0, 0, 0, 0, 1, 1],
-        validity: TileValidity::AllValid,
-    })
-    .expect("count fp");
-    collector
-        .consume_live_codes_with_reservation(
-            DictValuesSlice::FrontCodedFingerprints(Arc::clone(fp_entry)),
-            &c_fp,
-            None,
-            Some((col_res, 0)),
+/// Verifies Case 4: mixing `FrontCodedFingerprints`, `FlatDict`, nullable
+/// `VarBinView`, and Arrow fallback in one 4-partition [`FrontLight`] + `T1` +
+/// Builds the single-string [`EngineCountLayout`] shared by Case 4 contract tests.
+fn fp_contract_mixed_layout(top_k: DictTopKSpec) -> Arc<super::EngineCountLayout> {
+    let source = Arc::new(VortexSource::new(
+        datafusion_datasource::TableSchema::from(fp_contract_schema()),
+        VortexSession::empty(),
+    ));
+    let dummy_spec = FusedDictGroupSpec {
+        file_scan_config: datafusion::datasource::physical_plan::FileScanConfigBuilder::new(
+            fp_contract_url(),
+            Arc::clone(&source) as Arc<_>,
         )
-        .expect("ingest fp");
-
-    // (b) FlatDict: key[0] x 4, key[2] x 6
-    let flat_dict = build_fp_contract_case4_flat_dict(strings);
-    let mut c_flat = SliceCodeCounter::default();
-    c_flat.prepare_for_dict(4);
-    c_flat
-        .consume_tile(PrimitiveTile {
-            values: &[0_u32, 0, 0, 0, 2, 2, 2, 2, 2, 2],
-            validity: TileValidity::AllValid,
-        })
-        .expect("count flat");
-    collector
-        .consume_live_codes_with_reservation(
-            DictValuesSlice::Flat(flat_dict),
-            &c_flat,
-            None,
-            Some((col_res, 0)),
-        )
-        .expect("ingest flat");
-
-    // (c) Nullable VarBinView dict: [Some(key[0]), None, Some(key[1])]
-    let vbv = VarBinViewArray::from_iter_nullable_str([
-        Some(strings[0].as_str()),
-        None,
-        Some(strings[1].as_str()),
-    ]);
-    let vbv_slice = DictValuesSlice::VarBinView {
-        values: vbv,
-        validity: Mask::from_iter([true, false, true]),
+        .build(),
+        vortex_source: source,
+        source_scan_col: 0,
+        source_field: Arc::new(Field::new("k", DataType::Utf8, true)),
+        key_expr: None,
+        key_output_type: DataType::Utf8,
+        output_mode: AggregateOutputMode::Single,
+        aggs: vec![DictGroupAggKind::CountStar],
+        output_schema: fp_contract_out_schema(),
+        has_filter: false,
     };
-    let mut c_vbv = SliceCodeCounter::default();
-    c_vbv.prepare_for_dict(3);
-    c_vbv
-        .consume_tile(PrimitiveTile {
-            values: &[0_u32, 0, 1, 1, 2, 2, 2],
-            validity: TileValidity::AllValid,
-        })
-        .expect("count vbv");
-    collector
-        .consume_live_codes_with_reservation(vbv_slice, &c_vbv, None, Some((col_res, 0)))
-        .expect("ingest vbv");
+    Arc::new(super::EngineCountLayout::try_new(&dummy_spec, Some(top_k), None).expect("layout"))
+}
 
-    // (d) Arrow fallback: key[0] x 3, key[3] x 4
+/// Feeds Case 4 Arrow rows for `part_id = 3` (`key[0] x 3, key[3] x 4`) into `T1`.
+fn push_fp_contract_case4_arrow_part(
+    layout: &super::EngineCountLayout,
+    strings: &[String],
+    t1: &mut crate::oracle::engine::t1::T1<'_>,
+    store: &mut crate::oracle::engine::block_store::BlockStore,
+) -> arrow::array::ArrayRef {
+    use crate::oracle::engine::key::{CodeRepresentative, fp128_bytes, write_str_image};
+    use crate::oracle::engine::{open_record_keys, set_record_valid};
+
     let arrow_col: arrow::array::ArrayRef = Arc::new(StringArray::from(vec![
         strings[0].as_str(),
         strings[0].as_str(),
@@ -888,27 +846,170 @@ fn ingest_fp_contract_case4_sources(
         strings[3].as_str(),
         strings[3].as_str(),
     ]));
-    let key_field = Arc::new(Field::new("key", DataType::Utf8, true));
-    let flush_ctx = DictFlushCtx {
-        source_field: &key_field,
-        key_expr: None,
-        work_diag: None,
-        cancel: None,
+    let arrow_arr = arrow_col
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("utf8");
+    let mut rec = vec![0_u64; layout.desc.words];
+    let mut keys = [0_u64; 3];
+    for row in 0..arrow_arr.len() {
+        let fp = fp128_bytes(arrow_arr.value(row).as_bytes());
+        write_str_image(fp, false, true, &mut keys).expect("img");
+        open_record_keys(&layout.desc, &mut rec, &keys);
+        rec[layout.desc.slots[0].offset] = 1;
+        set_record_valid(&layout.desc, &mut rec, 0);
+        rec[layout.desc.slots[1].offset] =
+            CodeRepresentative::new(3, u32::try_from(row).expect("u32")).word();
+        set_record_valid(&layout.desc, &mut rec, 1);
+        t1.push(&rec, store).expect("push arrow");
+    }
+    arrow_col
+}
+
+/// Consumes Case 4's three dictionary windows (`FrontCodedFingerprints`, `FlatDict`, `VarBinView`)
+/// into `fl` and returns `(flat_dict, vbv_slice)` for winner emission.
+fn consume_fp_contract_case4_dicts(
+    fp_entry: &Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+    strings: &[String],
+    fl: &mut crate::oracle::engine::front_light::FrontLight<'_>,
+    t1: &mut crate::oracle::engine::t1::T1<'_>,
+    store: &mut crate::oracle::engine::block_store::BlockStore,
+) -> (RetainedFlatDict, DictValuesSlice) {
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::encodings::fastlanes::TileValidity;
+    use vortex::mask::Mask;
+
+    use crate::oracle::engine::front_light::{
+        CodeFingerprints, CodeKeyWindow, CodeWindow, DictEntryValidity, FrontDecision,
     };
-    collector
-        .consume_fallback_arrow_with_reservation(&arrow_col, None, &flush_ctx, Some((col_res, 0)))
-        .expect("ingest arrow fallback");
-    collector
-        .finalize_fallback_into_partitions(col_res)
-        .expect("finalize fallback");
+    use crate::oracle::engine::key::fp128_bytes;
+
+    let fp_fps: Arc<[[u64; 2]]> = Arc::from(fp_entry.table.fingerprints.to_vec());
+    let flat_dict = build_fp_contract_case4_flat_dict(strings);
+    let flat_fps: Arc<[[u64; 2]]> = Arc::from(
+        (0..4_u32)
+            .map(|c| fp128_bytes(flat_dict.flat().get_bytes(c).expect("flat bytes")))
+            .collect::<Vec<_>>(),
+    );
+    let vbv = VarBinViewArray::from_iter_nullable_str([
+        Some(strings[0].as_str()),
+        None,
+        Some(strings[1].as_str()),
+    ]);
+    let vbv_fps: Arc<[[u64; 2]]> = Arc::from(vec![
+        fp128_bytes(strings[0].as_bytes()),
+        [0, 0],
+        fp128_bytes(strings[1].as_bytes()),
+    ]);
+    let vbv_mask = Arc::from(vec![true, false, true]);
+    let parts_spec = [
+        (
+            0_u32,
+            FP_CONTRACT_UNIT_N_DICT as u64,
+            &[0_u32, 0, 0, 0, 0, 1, 1][..],
+            FP_CONTRACT_UNIT_N_DICT,
+            DictEntryValidity::AllValid,
+            fp_fps,
+        ),
+        (
+            1,
+            10,
+            &[0_u32, 0, 0, 0, 2, 2, 2, 2, 2, 2][..],
+            4,
+            DictEntryValidity::AllValid,
+            flat_fps,
+        ),
+        (
+            2,
+            7,
+            &[0_u32, 0, 1, 1, 2, 2, 2][..],
+            3,
+            DictEntryValidity::ArcMask(vbv_mask),
+            vbv_fps,
+        ),
+    ];
+    for (part_id, claim_rows, codes, dict_len, dict_validity, fps) in parts_spec {
+        let kw = CodeKeyWindow {
+            codes,
+            validity: TileValidity::AllValid,
+            dict_len,
+            dict_id: u64::from(part_id) + 1,
+            dict_validity,
+            fingerprints: CodeFingerprints::ArcSlice(fps),
+        };
+        let win = CodeWindow {
+            part_id,
+            claim_rows,
+            window_rows: codes.len() as u64,
+            bounds: 0..codes.len(),
+            selection: None,
+            keys: std::slice::from_ref(&kw),
+        };
+        assert_eq!(
+            fl.consume(win, t1, store).expect("consume"),
+            FrontDecision::Consumed
+        );
+    }
+    let vbv_slice = DictValuesSlice::VarBinView {
+        values: vbv,
+        validity: Mask::from_iter([true, false, true]),
+    };
+    (flat_dict, vbv_slice)
+}
+
+/// Verifies Case 4: unified [`FrontLight`] + `T1` + [`OwnerFold`]
+/// pipeline combines equal strings across representations.
+fn verify_fp_contract_case4_mixed_dicts(
+    fp_entry: &Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+    strings: &[String],
+    pool: &Arc<dyn MemoryPool>,
+    _exec_ctx: &mut vortex::array::ExecutionCtx,
+) {
+    use crate::oracle::engine::block_store::BlockStore;
+    use crate::oracle::engine::front_light::FrontLight;
+    use crate::oracle::engine::t1::{MachineFacts, T1, T1Plan};
+
+    let mixed_spec = DictTopKSpec {
+        limit: 10,
+        count_agg_idx: 0,
+        key_tie_break: Some((false, false)),
+    };
+    let layout = fp_contract_mixed_layout(mixed_spec);
+    let mut store =
+        BlockStore::new(8, layout.desc.words, FusedReservation::new("mixed", pool)).expect("store");
+    let mut t1_buf = vec![0_u64; 16_384];
+    let t1_plan = T1Plan {
+        machine: MachineFacts::reference(),
+        pinned_partition_bits: Some(3),
+        ..T1Plan::default()
+    };
+    let mut t1 = T1::try_open(&mut t1_buf, &layout.desc, t1_plan).expect("t1");
+    let mut front_buf = vec![0_u64; 4_096];
+    let mut fl = FrontLight::try_open(&mut front_buf, layout.front_plan.clone()).expect("fl");
+
+    let (flat_dict, vbv_slice) =
+        consume_fp_contract_case4_dicts(fp_entry, strings, &mut fl, &mut t1, &mut store);
+    fl.finish(&mut t1, &mut store).expect("finish fl");
+    let arrow_col = push_fp_contract_case4_arrow_part(&layout, strings, &mut t1, &mut store);
+    t1.finish(&mut store).expect("finish t1");
+
+    let parts = vec![
+        Some(super::RetainedPartSource::Dict(
+            DictValuesSlice::FrontCodedFingerprints(Arc::clone(fp_entry)),
+        )),
+        Some(super::RetainedPartSource::Dict(DictValuesSlice::Flat(
+            flat_dict,
+        ))),
+        Some(super::RetainedPartSource::Dict(vbv_slice)),
+        Some(super::RetainedPartSource::Arrow(arrow_col)),
+    ];
+    let mixed_batch =
+        fold_and_emit_engine_top_k_for_test(&store, parts, layout, 8, mixed_spec, pool);
+    assert_fp_contract_case4_counts(&mixed_batch, strings);
 }
 
 /// Asserts Case 4 combined key counts across all four dictionary
 /// representations (`key[0]=14`, `key[1]=5`, `key[2]=6`, `key[3]=4`).
-///
-/// # Panics
-///
-/// Panics if column types or combined counts do not match expected values.
 fn assert_fp_contract_case4_counts(mixed_batch: &RecordBatch, strings: &[String]) {
     let mk = mixed_batch
         .column(0)
@@ -920,325 +1021,219 @@ fn assert_fp_contract_case4_counts(mixed_batch: &RecordBatch, strings: &[String]
         .as_any()
         .downcast_ref::<Int64Array>()
         .expect("i64");
-    let by_key: HashMap<Vec<u8>, u64> = (0..mixed_batch.num_rows())
+    let by_key: HashMap<Option<&[u8]>, u64> = (0..mixed_batch.num_rows())
         .map(|i| {
-            (
-                mk.value(i).as_bytes().to_vec(),
-                u64::try_from(mc.value(i)).expect("non-negative count"),
-            )
+            let k = if mk.is_null(i) {
+                None
+            } else {
+                Some(mk.value(i).as_bytes())
+            };
+            (k, u64::try_from(mc.value(i)).expect("non-negative count"))
         })
         .collect();
     assert_eq!(
-        by_key.get(strings[0].as_bytes()),
-        Some(&14),
-        "Case 4: key[0] (5 fp + 4 flat + 2 vbv + 3 arrow = 14) must combine across all 4 representations"
-    );
-    assert_eq!(by_key.get(strings[1].as_bytes()), Some(&5));
-    assert_eq!(by_key.get(strings[2].as_bytes()), Some(&6));
-    assert_eq!(by_key.get(strings[3].as_bytes()), Some(&4));
-}
-
-/// Verifies Case 4: mixing `FrontCodedFingerprints`, `FlatDict`, nullable
-/// `VarBinView`, and Arrow fallback in one 4-partition collector combines
-/// equal strings across representations with 0 mid-merge byte-equality
-/// comparisons.
-///
-/// # Panics
-///
-/// Panics if partition ingestion, candidate extraction, reduction, or any
-/// combined count assertion fails.
-fn verify_fp_contract_case4_mixed_dicts(
-    fp_entry: &Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
-    strings: &[String],
-    pool: &Arc<dyn MemoryPool>,
-    exec_ctx: &mut vortex::array::ExecutionCtx,
-) {
-    use super::super::dictionary::countwalk::{
-        CompactCandidateExtractCtx, CompactFingerprintCollector, CompactHashBucketTable,
-    };
-
-    let aggs = vec![DictGroupAggKind::CountStar];
-    let out_schema = fp_contract_out_schema();
-    let mut collector = CompactFingerprintCollector::new(&aggs, 4);
-    let mut col_res = FusedReservation::new("mixed", pool);
-    ingest_fp_contract_case4_sources(&mut collector, &mut col_res, fp_entry, strings);
-
-    let (reg, parts, null_cnt, has_null) = collector.into_parts();
-    assert!(
-        has_null && null_cnt == 2,
+        by_key.get(&None),
+        Some(&2),
         "Case 4: NULL dict entry must count 2"
     );
-    let regs = vec![reg];
-    let mut tbl = CompactHashBucketTable::new();
-    let mut tbl_res = FusedReservation::new("mixed_tbl", pool);
-    let mixed_spec = DictTopKSpec {
-        limit: 10,
-        count_agg_idx: 0,
-        key_tie_break: Some((false, false)),
-    };
-    let mut cands = Vec::new();
-    let mut cands_res = FusedReservation::new("mixed_cands", pool);
-    for p in parts {
-        if p.is_empty() {
-            continue;
-        }
-        let chunks = vec![(0_u32, p)];
-        tbl.ingest_partition(&chunks, &mut tbl_res, 0, None)
-            .expect("ingest mixed");
-        let (mut c, cr) = tbl
-            .extract_top_k_candidates_with_ctx(CompactCandidateExtractCtx {
-                part_chunks: &chunks,
-                workers: &regs,
-                spec: mixed_spec,
-                global_floor: None,
-                cancel: None,
-                pool,
-                exec_ctx: Some(exec_ctx),
-                render_metrics: None,
-            })
-            .expect("extract mixed");
-        assert_eq!(
-            tbl.mid_merge_byte_eq_comparisons(),
-            0,
-            "Case 4: unified 128-bit Fp128 merge must perform 0 mid-merge byte-equality comparisons"
-        );
-        cands.append(&mut c);
-        cands_res
-            .sync_exact(compact_candidates_allocated_bytes(&cands))
-            .expect("sync mixed cands");
-        drop(cr);
-        drop(chunks);
-    }
-    let mut mixed_out_res = FusedReservation::new("mixed_out", pool);
-    let mixed_batch = reduce_and_emit_compact_top_k_candidates(
-        cands,
-        cands_res,
-        CompactLateReduceCtx {
-            workers: &regs,
-            opts: &CompactEmitOpts {
-                total_null_count: 0,
-                has_null_group: false,
-                aggs: &aggs,
-                top_k: mixed_spec,
-                output_schema: &out_schema,
-                key_output_type: &DataType::Utf8,
-            },
-            exec_ctx: Some(exec_ctx),
-            cancel: None,
-            pool,
-            render_metrics: None,
-        },
-        &mut mixed_out_res,
-    )
-    .expect("reduce mixed");
-    assert_fp_contract_case4_counts(&mixed_batch, strings);
-    drop(mixed_batch);
-    drop(mixed_out_res);
-    drop(tbl);
-    drop(tbl_res);
-    drop(col_res);
-    drop(regs);
-}
-
-/// Builds a 16-key skewed `SliceCodeCounter` where code `k` repeats `16 - k`
-/// times for Case 4b deferred restart-block verification.
-///
-/// # Panics
-///
-/// Panics if tile consumption fails.
-fn build_fp_contract_case4b_counter() -> super::super::dictionary::front_light::SliceCodeCounter {
-    use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
-
-    use super::super::dictionary::front_light::SliceCodeCounter;
-
-    let mut topk_counter = SliceCodeCounter::default();
-    topk_counter.prepare_for_dict(FP_CONTRACT_UNIT_N_DICT);
-    let mut codes_buf = Vec::new();
-    for k in 0..16_u32 {
-        let reps = usize::try_from(16 - k).expect("usize");
-        codes_buf.extend(std::iter::repeat_n(k, reps));
-    }
-    topk_counter
-        .consume_tile(PrimitiveTile {
-            values: &codes_buf,
-            validity: TileValidity::AllValid,
-        })
-        .expect("count 16 keys");
-    topk_counter
+    assert_eq!(by_key.get(&Some(strings[0].as_bytes())), Some(&14));
+    assert_eq!(by_key.get(&Some(strings[1].as_bytes())), Some(&5));
+    assert_eq!(by_key.get(&Some(strings[2].as_bytes())), Some(&6));
+    assert_eq!(by_key.get(&Some(strings[3].as_bytes())), Some(&4));
 }
 
 /// Verifies Case 4b: deferred restart-block decodes match only the winning
-/// Top-2 rows (`resolve_block_calls() == 2` after reduction and `0` during
-/// candidate extraction, with `0` mid-merge byte-equality comparisons).
-///
-/// # Panics
-///
-/// Panics if ingestion, extraction, reduction, or decode-count assertions fail.
+/// Top-2 rows (`resolve_block_calls() == 2` after emission and `0` before).
 fn verify_fp_contract_case4b_deferred_block_decodes(
     fp_entry: &Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
     pool: &Arc<dyn MemoryPool>,
-    exec_ctx: &mut vortex::array::ExecutionCtx,
+    _exec_ctx: &mut vortex::array::ExecutionCtx,
 ) {
-    use super::super::dictionary::countwalk::{
-        CompactCandidateExtractCtx, CompactFingerprintCollector, CompactHashBucketTable,
-    };
+    use vortex::encodings::fastlanes::TileValidity;
 
-    let aggs = vec![DictGroupAggKind::CountStar];
-    let out_schema = fp_contract_out_schema();
+    use crate::oracle::engine::block_store::BlockStore;
+    use crate::oracle::engine::front_light::{
+        CodeFingerprints, CodeKeyWindow, CodeWindow, DictEntryValidity, FrontDecision, FrontLight,
+    };
+    use crate::oracle::engine::t1::{MachineFacts, T1, T1Plan};
+
     fp_entry.reset_resolve_block_calls();
-    let topk_counter = build_fp_contract_case4b_counter();
-    let mut c16 = CompactFingerprintCollector::new(&aggs, 1);
-    let mut r16 = FusedReservation::new("deferred_only", pool);
-    c16.consume_live_codes_with_reservation(
-        DictValuesSlice::FrontCodedFingerprints(Arc::clone(fp_entry)),
-        &topk_counter,
-        None,
-        Some((&mut r16, 0)),
-    )
-    .expect("ingest 16 keys");
-    let (reg16, parts16, _, _) = c16.into_parts();
-    let regs16 = vec![reg16];
-    let chunks16 = vec![(0_u32, parts16.into_iter().next().expect("part 0"))];
-    let mut tbl16 = CompactHashBucketTable::new();
-    let mut tbl16_res = FusedReservation::new("deferred_tbl", pool);
-    tbl16
-        .ingest_partition(&chunks16, &mut tbl16_res, 0, None)
-        .expect("ingest 16");
     let spec16 = DictTopKSpec {
         limit: 2,
         count_agg_idx: 0,
         key_tie_break: Some((false, false)),
     };
-    let (c16, c16_res) = tbl16
-        .extract_top_k_candidates_with_ctx(CompactCandidateExtractCtx {
-            part_chunks: &chunks16,
-            workers: &regs16,
-            spec: spec16,
-            global_floor: None,
-            cancel: None,
-            pool,
-            exec_ctx: Some(exec_ctx),
-            render_metrics: None,
-        })
-        .expect("extract top-2");
-    assert_eq!(tbl16.mid_merge_byte_eq_comparisons(), 0);
-    assert_eq!(
-        fp_entry.resolve_block_calls(),
-        0,
-        "Case 4b: candidate extraction must perform 0 restart-block decodes"
+    let source = Arc::new(VortexSource::new(
+        datafusion_datasource::TableSchema::from(fp_contract_schema()),
+        VortexSession::empty(),
+    ));
+    let dummy_spec = FusedDictGroupSpec {
+        file_scan_config: datafusion::datasource::physical_plan::FileScanConfigBuilder::new(
+            fp_contract_url(),
+            Arc::clone(&source) as Arc<_>,
+        )
+        .build(),
+        vortex_source: source,
+        source_scan_col: 0,
+        source_field: Arc::new(Field::new("k", DataType::Utf8, true)),
+        key_expr: None,
+        key_output_type: DataType::Utf8,
+        output_mode: AggregateOutputMode::Single,
+        aggs: vec![DictGroupAggKind::CountStar],
+        output_schema: fp_contract_out_schema(),
+        has_filter: false,
+    };
+    let layout = Arc::new(
+        super::EngineCountLayout::try_new(&dummy_spec, Some(spec16), None).expect("layout"),
     );
-    let mut out16_res = FusedReservation::new("deferred_out", pool);
-    let batch16 = reduce_and_emit_compact_top_k_candidates(
-        c16,
-        c16_res,
-        CompactLateReduceCtx {
-            workers: &regs16,
-            opts: &CompactEmitOpts {
-                total_null_count: 0,
-                has_null_group: false,
-                aggs: &aggs,
-                top_k: spec16,
-                output_schema: &out_schema,
-                key_output_type: &DataType::Utf8,
+    let mut store =
+        BlockStore::new(8, layout.desc.words, FusedReservation::new("def", pool)).expect("store");
+    let mut t1_buf = vec![0_u64; 8_192];
+    let t1_plan = T1Plan {
+        machine: MachineFacts::reference(),
+        pinned_partition_bits: Some(3),
+        ..T1Plan::default()
+    };
+    let mut t1 = T1::try_open(&mut t1_buf, &layout.desc, t1_plan).expect("t1");
+    let mut front_buf = vec![0_u64; 4_096];
+    let mut fl = FrontLight::try_open(&mut front_buf, layout.front_plan.clone()).expect("fl");
+
+    let mut codes_buf = Vec::new();
+    for k in 0..16_u32 {
+        codes_buf.extend(std::iter::repeat_n(
+            k,
+            usize::try_from(16 - k).expect("usize"),
+        ));
+    }
+    let fps_arc: Arc<[[u64; 2]]> = Arc::from(fp_entry.table.fingerprints.to_vec());
+    let kw = CodeKeyWindow {
+        codes: &codes_buf,
+        validity: TileValidity::AllValid,
+        dict_len: FP_CONTRACT_UNIT_N_DICT,
+        dict_id: 1,
+        dict_validity: DictEntryValidity::AllValid,
+        fingerprints: CodeFingerprints::ArcSlice(fps_arc),
+    };
+    assert_eq!(
+        fl.consume(
+            CodeWindow {
+                part_id: 0,
+                claim_rows: FP_CONTRACT_UNIT_N_DICT as u64,
+                window_rows: codes_buf.len() as u64,
+                bounds: 0..codes_buf.len(),
+                selection: None,
+                keys: std::slice::from_ref(&kw),
             },
-            exec_ctx: Some(exec_ctx),
-            cancel: None,
-            pool,
-            render_metrics: None,
-        },
-        &mut out16_res,
-    )
-    .expect("reduce top-2");
+            &mut t1,
+            &mut store,
+        )
+        .expect("consume"),
+        FrontDecision::Consumed
+    );
+    fl.finish(&mut t1, &mut store).expect("finish fl");
+    t1.finish(&mut store).expect("finish t1");
+    assert_eq!(fp_entry.resolve_block_calls(), 0);
+
+    let parts = vec![Some(super::RetainedPartSource::Dict(
+        DictValuesSlice::FrontCodedFingerprints(Arc::clone(fp_entry)),
+    ))];
+    let batch16 = fold_and_emit_engine_top_k_for_test(&store, parts, layout, 8, spec16, pool);
     assert_eq!(batch16.num_rows(), 2);
     assert_eq!(
         fp_entry.resolve_block_calls(),
         2,
-        "Case 4b: deferred restart-block decodes must match ONLY the 2 Top-K winners (not the 14 losers)"
+        "Case 4b: deferred restart-block decodes must match ONLY the 2 Top-K winners"
     );
-    drop(batch16);
-    drop(out16_res);
-    drop(tbl16);
-    drop(tbl16_res);
-    drop(r16);
-    drop(chunks16);
-    drop(regs16);
 }
 
 /// Runs one lexical tie-breaking direction (`desc`) for Case 5 under forced
 /// 64-bit partition-hash collisions.
-///
-/// # Panics
-///
-/// Panics if ingestion, extraction, emission, or lexical ordering parity fails.
 fn verify_fp_contract_case5_tie_pass(
     coll_entry: &Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
-    tie_counter: &super::super::dictionary::front_light::SliceCodeCounter,
+    codes: &[u32],
     desc: bool,
     expected_keys: &[String],
     pool: &Arc<dyn MemoryPool>,
-    exec_ctx: &mut vortex::array::ExecutionCtx,
 ) {
-    use super::super::dictionary::countwalk::{
-        CompactCandidateExtractCtx, CompactFingerprintCollector, CompactHashBucketTable,
-    };
+    use vortex::encodings::fastlanes::TileValidity;
 
-    let aggs = vec![DictGroupAggKind::CountStar];
-    let out_schema = fp_contract_out_schema();
-    let mut tc = CompactFingerprintCollector::new(&aggs, 1);
-    let mut tr = FusedReservation::new("tie", pool);
-    tc.consume_live_codes_with_reservation(
-        DictValuesSlice::FrontCodedFingerprints(Arc::clone(coll_entry)),
-        tie_counter,
-        None,
-        Some((&mut tr, 0)),
-    )
-    .expect("ingest ties");
-    let (treg, tparts, _, _) = tc.into_parts();
-    let tregs = vec![treg];
-    let tchunks = vec![(0_u32, tparts.into_iter().next().expect("part 0"))];
-    let mut ttbl = CompactHashBucketTable::new();
-    let mut ttbl_res = FusedReservation::new("tie_tbl", pool);
-    ttbl.ingest_partition(&tchunks, &mut ttbl_res, 0, None)
-        .expect("ingest tie tbl");
+    use crate::oracle::engine::block_store::BlockStore;
+    use crate::oracle::engine::front_light::{
+        CodeFingerprints, CodeKeyWindow, CodeWindow, DictEntryValidity, FrontDecision, FrontLight,
+    };
+    use crate::oracle::engine::t1::{MachineFacts, T1, T1Plan};
+
     let tie_spec = DictTopKSpec {
         limit: 2,
         count_agg_idx: 0,
         key_tie_break: Some((desc, false)),
     };
-    let (tc_cands, tc_cands_res) = ttbl
-        .extract_top_k_candidates_with_ctx(CompactCandidateExtractCtx {
-            part_chunks: &tchunks,
-            workers: &tregs,
-            spec: tie_spec,
-            global_floor: None,
-            cancel: None,
-            pool,
-            exec_ctx: Some(exec_ctx),
-            render_metrics: None,
-        })
-        .expect("extract ties");
-    let mut emit_res = FusedReservation::new("tie_emit", pool);
-    let batch = reduce_and_emit_compact_top_k_candidates(
-        tc_cands,
-        tc_cands_res,
-        CompactLateReduceCtx {
-            workers: &tregs,
-            opts: &CompactEmitOpts {
-                total_null_count: 0,
-                has_null_group: false,
-                aggs: &aggs,
-                top_k: tie_spec,
-                output_schema: &out_schema,
-                key_output_type: &DataType::Utf8,
+    let source = Arc::new(VortexSource::new(
+        datafusion_datasource::TableSchema::from(fp_contract_schema()),
+        VortexSession::empty(),
+    ));
+    let dummy_spec = FusedDictGroupSpec {
+        file_scan_config: datafusion::datasource::physical_plan::FileScanConfigBuilder::new(
+            fp_contract_url(),
+            Arc::clone(&source) as Arc<_>,
+        )
+        .build(),
+        vortex_source: source,
+        source_scan_col: 0,
+        source_field: Arc::new(Field::new("k", DataType::Utf8, true)),
+        key_expr: None,
+        key_output_type: DataType::Utf8,
+        output_mode: AggregateOutputMode::Single,
+        aggs: vec![DictGroupAggKind::CountStar],
+        output_schema: fp_contract_out_schema(),
+        has_filter: false,
+    };
+    let layout = Arc::new(
+        super::EngineCountLayout::try_new(&dummy_spec, Some(tie_spec), None).expect("layout"),
+    );
+    let mut store =
+        BlockStore::new(8, layout.desc.words, FusedReservation::new("tie", pool)).expect("store");
+    let mut t1_buf = vec![0_u64; 8_192];
+    let t1_plan = T1Plan {
+        machine: MachineFacts::reference(),
+        pinned_partition_bits: Some(3),
+        ..T1Plan::default()
+    };
+    let mut t1 = T1::try_open(&mut t1_buf, &layout.desc, t1_plan).expect("t1");
+    let mut front_buf = vec![0_u64; 4_096];
+    let mut fl = FrontLight::try_open(&mut front_buf, layout.front_plan.clone()).expect("fl");
+    let fps_arc: Arc<[[u64; 2]]> = Arc::from(coll_entry.table.fingerprints.to_vec());
+    let kw = CodeKeyWindow {
+        codes,
+        validity: TileValidity::AllValid,
+        dict_len: FP_CONTRACT_UNIT_N_DICT,
+        dict_id: 1,
+        dict_validity: DictEntryValidity::AllValid,
+        fingerprints: CodeFingerprints::ArcSlice(fps_arc),
+    };
+    assert_eq!(
+        fl.consume(
+            CodeWindow {
+                part_id: 0,
+                claim_rows: FP_CONTRACT_UNIT_N_DICT as u64,
+                window_rows: codes.len() as u64,
+                bounds: 0..codes.len(),
+                selection: None,
+                keys: std::slice::from_ref(&kw),
             },
-            exec_ctx: Some(exec_ctx),
-            cancel: None,
-            pool,
-            render_metrics: None,
-        },
-        &mut emit_res,
-    )
-    .expect("emit ties");
+            &mut t1,
+            &mut store,
+        )
+        .expect("consume"),
+        FrontDecision::Consumed
+    );
+    fl.finish(&mut t1, &mut store).expect("finish fl");
+    t1.finish(&mut store).expect("finish t1");
+
+    let parts = vec![Some(super::RetainedPartSource::Dict(
+        DictValuesSlice::FrontCodedFingerprints(Arc::clone(coll_entry)),
+    ))];
+    let batch = fold_and_emit_engine_top_k_for_test(&store, parts, layout, 8, tie_spec, pool);
     let col_k = batch
         .column(0)
         .as_any()
@@ -1249,32 +1244,18 @@ fn verify_fp_contract_case5_tie_pass(
         .collect();
     assert_eq!(
         got, expected_keys,
-        "Case 5: lexical tie-break (desc={desc}) must preserve exact ordering under forced hash collision"
+        "Case 5: lexical tie-break (desc={desc}) must preserve exact ordering"
     );
-    drop(emit_res);
-    drop(ttbl);
-    drop(ttbl_res);
-    drop(tr);
-    drop(tchunks);
-    drop(tregs);
 }
 
 /// Verifies Case 5: forced 64-bit partition-hash collisions with distinct
-/// 128-bit fingerprints preserve exact counts and both ASC and DESC lexical
-/// tie-breaking.
-///
-/// # Panics
-///
-/// Panics if tile counting or tie-break verification fails.
+/// 128-bit fingerprints preserve exact counts and both ASC and DESC lexical ties.
 fn verify_fp_contract_case5_collisions_and_ties(
     fc_arr: &vortex::array::ArrayRef,
     strings: &[String],
     pool: &Arc<dyn MemoryPool>,
-    exec_ctx: &mut vortex::array::ExecutionCtx,
+    _exec_ctx: &mut vortex::array::ExecutionCtx,
 ) {
-    use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
-
-    use super::super::dictionary::front_light::SliceCodeCounter;
     use crate::oracle::vortex_scan::{CachedFrontCodedFingerprintsEntry, fp128_bytes};
     use crate::storage::file_cache::DictFingerprintTable;
 
@@ -1282,7 +1263,6 @@ fn verify_fp_contract_case5_collisions_and_ties(
     let mut coll_fps: Vec<[u64; 2]> = (0..FP_CONTRACT_UNIT_N_DICT)
         .map(|i| [forced_lo, fp128_bytes(strings[i].as_bytes())[1]])
         .collect();
-    // Ensure distinct hi words for codes 0, 1, 2 (all colliding on lo).
     coll_fps[0] = [forced_lo, 100];
     coll_fps[1] = [forced_lo, 200];
     coll_fps[2] = [forced_lo, 300];
@@ -1293,27 +1273,12 @@ fn verify_fp_contract_case5_collisions_and_ties(
         },
         fc_arr.clone(),
     ));
-    let mut tie_counter = SliceCodeCounter::default();
-    tie_counter.prepare_for_dict(FP_CONTRACT_UNIT_N_DICT);
-    // code 0, 1, 2 all tied at count = 4!
-    tie_counter
-        .consume_tile(PrimitiveTile {
-            values: &[0_u32, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2],
-            validity: TileValidity::AllValid,
-        })
-        .expect("count ties");
+    let tie_codes = [0_u32, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2];
     for (desc, expected_keys) in [
         (false, vec![strings[0].clone(), strings[1].clone()]),
         (true, vec![strings[2].clone(), strings[1].clone()]),
     ] {
-        verify_fp_contract_case5_tie_pass(
-            &coll_entry,
-            &tie_counter,
-            desc,
-            &expected_keys,
-            pool,
-            exec_ctx,
-        );
+        verify_fp_contract_case5_tie_pass(&coll_entry, &tie_codes, desc, &expected_keys, pool);
     }
     drop(coll_entry);
 }
@@ -1386,14 +1351,12 @@ async fn verify_fp_contract_case6_warm_repeated_spans(
     use vortex::array::arrays::{DictArray, PrimitiveArray};
     use vortex::array::validity::Validity;
 
-    use super::super::dictionary::RetainedDictState;
-    use super::super::dictionary::countwalk::CompactFingerprintCollector;
-    use super::super::dictionary::front_light::CodeTileScratch;
+    use super::super::dictionary::{CodeTileScratch, DictFlushCtx, RetainedDictState};
 
     let aggs = vec![DictGroupAggKind::CountStar];
     let mut dict_state = RetainedDictState::new();
     let mut scratch = CodeTileScratch::new_u32();
-    let mut warm_collector = CompactFingerprintCollector::new(&aggs, 4);
+    let mut warm_acc = DictGroupAccumulator::new(&aggs);
     let mut warm_res = FusedReservation::new("warm", pool);
     let codes_u32: Vec<u32> = (0..1_024_u32).map(|i| i % 64).collect();
     let dict_arr = DictArray::try_new(
@@ -1419,10 +1382,11 @@ async fn verify_fp_contract_case6_warm_repeated_spans(
         } else {
             None
         };
-        let mut scan_ctx = super::super::dictionary::CompactDictScanBatchCtx {
+        let mut scan_ctx = super::super::dictionary::DictScanBatchCtx {
             source_scan_col: 0,
             source_field: &key_field,
-            collector: &mut warm_collector,
+            key_expr: None,
+            acc: &mut warm_acc,
             scratch: &mut scratch,
             dict_state: &mut dict_state,
             ctx: &mut warm_ctx,
@@ -1430,7 +1394,7 @@ async fn verify_fp_contract_case6_warm_repeated_spans(
             work_diag: None,
             reservation: &mut warm_res,
         };
-        super::super::dictionary::consume_dict_scan_batch_compact(
+        super::super::dictionary::consume_dict_scan_batch(
             vortex_datafusion::VortexScanBatch::Vortex(struct_arr.clone()),
             &mut scan_ctx,
         )
@@ -1442,26 +1406,24 @@ async fn verify_fp_contract_case6_warm_repeated_spans(
                 "Case 6: warm repeated span pass={pass} must perform 0 hot-loop heap allocations"
             );
         }
-        if pass == 0 {
-            assert_eq!(dict_state.counter_allocs(), 1);
-        } else {
-            assert_eq!(
-                dict_state.counter_allocs(),
-                1,
-                "Case 6: warm repeated spans must have 0 counter-buffer growth"
-            );
-        }
+        assert_eq!(dict_state.counter_allocs(), 1);
     }
     let cap_before_flush = dict_state.cnt_capacity();
+    let flush_ctx = DictFlushCtx {
+        source_field: &key_field,
+        key_expr: None,
+        work_diag: None,
+        cancel: None,
+    };
     dict_state
-        .flush_compact(&mut warm_collector, &scratch, None, &mut warm_res)
+        .flush(&mut warm_acc, &scratch, &flush_ctx, &mut warm_res)
         .expect("flush warm");
     assert_eq!(dict_state.cnt_capacity(), cap_before_flush);
     dict_state.unbind();
     drop(dict_state);
     drop(scratch);
     drop(warm_res);
-    drop(warm_collector);
+    drop(warm_acc);
     warm_fc.clear_hash_only_front_coded_keys();
 }
 
@@ -1513,18 +1475,13 @@ fn verify_fp_contract_case9a_build_refusal(
 /// Panics if tile counting fails.
 fn build_fp_contract_case9b_long_entry(
     exec_ctx: &mut vortex::array::ExecutionCtx,
-) -> (
-    Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
-    super::super::dictionary::front_light::SliceCodeCounter,
-) {
+) -> Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry> {
     use vortex::array::IntoArray as _;
     use vortex::array::arrays::{PrimitiveArray, VarBinArray};
     use vortex::array::dtype::{DType, Nullability};
     use vortex::array::validity::Validity;
     use vortex::buffer::ByteBuffer;
-    use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
 
-    use super::super::dictionary::front_light::SliceCodeCounter;
     use crate::oracle::vortex_scan::{CachedFrontCodedFingerprintsEntry, fp128_bytes};
     use crate::storage::file_cache::DictFingerprintTable;
 
@@ -1537,117 +1494,100 @@ fn build_fp_contract_case9b_long_entry(
         exec_ctx,
     )
     .into_array();
-    let long_entry = Arc::new(CachedFrontCodedFingerprintsEntry::new_for_test(
+    Arc::new(CachedFrontCodedFingerprintsEntry::new_for_test(
         DictFingerprintTable {
             fingerprints: vec![fp128_bytes(long_str.as_bytes())].into_boxed_slice(),
             validity: None,
         },
         long_varbin,
-    ));
-    let mut long_counter = SliceCodeCounter::default();
-    long_counter.prepare_for_dict(1);
-    long_counter
-        .consume_tile(PrimitiveTile {
-            values: &[0_u32, 0, 0],
-            validity: TileValidity::AllValid,
-        })
-        .expect("count long");
-    (long_entry, long_counter)
+    ))
 }
 
-/// Verifies Case 9b: tight-pool refusal on deferred `block_buf` growth during
-/// live late-survivor rendering in `reduce_and_emit_compact_top_k_candidates`
-/// returns `ResourcesExhausted` and settles `tight_block_pool.reserved() == 0`.
+/// Verifies Case 9b: tight-pool refusal during live late-survivor rendering in
+/// `reduce_and_emit_engine_top_k` returns `ResourcesExhausted` and settles
+/// `tight_block_pool.reserved() == 0`.
 ///
 /// # Panics
 ///
-/// Panics if candidate extraction fails, block-buffer growth is not refused
-/// with `ResourcesExhausted`, or reservations leak.
+/// Panics if reservation growth is not refused with `ResourcesExhausted`, or
+/// reservations leak.
 fn verify_fp_contract_case9b_block_buf_refusal(
     pool: &Arc<dyn MemoryPool>,
     exec_ctx: &mut vortex::array::ExecutionCtx,
 ) {
-    use super::super::dictionary::countwalk::{
-        CompactCandidateExtractCtx, CompactFingerprintCollector, CompactHashBucketTable,
-    };
+    use crate::oracle::engine::key::CodeRepresentative;
 
-    let aggs = vec![DictGroupAggKind::CountStar];
+    let long_entry = build_fp_contract_case9b_long_entry(exec_ctx);
     let out_schema = fp_contract_out_schema();
-    let (long_entry, long_counter) = build_fp_contract_case9b_long_entry(exec_ctx);
-    let mut lc = CompactFingerprintCollector::new(&aggs, 1);
-    let mut lr = FusedReservation::new("long_col", pool);
-    lc.consume_live_codes_with_reservation(
-        DictValuesSlice::FrontCodedFingerprints(long_entry),
-        &long_counter,
-        None,
-        Some((&mut lr, 0)),
-    )
-    .expect("ingest long");
-    let (lreg, lparts, _, _) = lc.into_parts();
-    let lregs = vec![lreg];
-    let lchunks = vec![(0_u32, lparts.into_iter().next().expect("part 0"))];
-    let mut ltbl = CompactHashBucketTable::new();
-    let mut ltbl_res = FusedReservation::new("long_tbl", pool);
-    ltbl.ingest_partition(&lchunks, &mut ltbl_res, 0, None)
-        .expect("ingest long tbl");
-    // Pool admits the tiny candidate extraction (< 1 KiB)
-    // but refuses the 4 KiB deferred `block_buf` growth during rendering.
-    let tight_block_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2_048));
+    let source = Arc::new(VortexSource::new(
+        datafusion_datasource::TableSchema::from(fp_contract_schema()),
+        VortexSession::empty(),
+    ));
+    let dummy_spec = Arc::new(FusedDictGroupSpec {
+        file_scan_config: datafusion::datasource::physical_plan::FileScanConfigBuilder::new(
+            fp_contract_url(),
+            Arc::clone(&source) as Arc<_>,
+        )
+        .build(),
+        vortex_source: source,
+        source_scan_col: 0,
+        source_field: Arc::new(Field::new("k", DataType::Utf8, true)),
+        key_expr: None,
+        key_output_type: DataType::Utf8,
+        output_mode: AggregateOutputMode::Single,
+        aggs: vec![DictGroupAggKind::CountStar],
+        output_schema: Arc::clone(&out_schema),
+        has_filter: false,
+    });
     let long_spec = DictTopKSpec {
         limit: 1,
         count_agg_idx: 0,
         key_tie_break: Some((false, false)),
     };
-    let (l_cands, l_cands_res) = ltbl
-        .extract_top_k_candidates_with_ctx(CompactCandidateExtractCtx {
-            part_chunks: &lchunks,
-            workers: &lregs,
-            spec: long_spec,
-            global_floor: None,
-            cancel: None,
-            pool: &tight_block_pool,
-            exec_ctx: Some(exec_ctx),
-            render_metrics: None,
-        })
-        .expect("Case 9b: tiny candidate extraction must fit in 2 KiB pool");
-    let mut l_out_res = FusedReservation::new("long_out", &tight_block_pool);
-    let Err(block_err) = reduce_and_emit_compact_top_k_candidates(
-        l_cands,
-        l_cands_res,
-        CompactLateReduceCtx {
-            workers: &lregs,
-            opts: &CompactEmitOpts {
-                total_null_count: 0,
-                has_null_group: false,
-                aggs: &aggs,
-                top_k: long_spec,
-                output_schema: &out_schema,
-                key_output_type: &DataType::Utf8,
-            },
-            exec_ctx: Some(exec_ctx),
-            cancel: None,
-            pool: &tight_block_pool,
-            render_metrics: None,
-        },
-        &mut l_out_res,
-    ) else {
-        panic!("Case 9b: tight pool must refuse deferred block_buf growth");
+    let layout = Arc::new(
+        super::EngineCountLayout::try_new(&dummy_spec, Some(long_spec), None).expect("layout"),
+    );
+    let tight_block_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2_048));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let merge_shared = super::EngineMergeShared {
+        stores: Vec::new(),
+        parts_by_id: vec![Some(super::RetainedPartSource::Dict(
+            DictValuesSlice::FrontCodedFingerprints(long_entry),
+        ))],
+        layout,
+        spec: dummy_spec,
+        pbits: super::FRONT_LIGHT_PBITS,
+        top_k: Some(long_spec),
+        global_floor: None,
+        pool: Arc::clone(pool),
+        cancel: cancel.clone(),
+        cancel_flag: crate::oracle::engine::topk::CancelFlag::new(cancel),
+        next_part: std::sync::atomic::AtomicUsize::new(0),
+        work_diag: None,
+        render_metrics: None,
     };
-    drop(l_out_res);
-    drop(ltbl);
+    let cands = vec![super::EngineCandidateRow {
+        is_null: false,
+        count_star: 3,
+        count_nonnull: 3,
+        sort_cnt: 3,
+        rep: CodeRepresentative::new(0, 0),
+        resolved_bytes: None,
+    }];
+    let Err(block_err) =
+        super::reduce_and_emit_engine_top_k(cands, &merge_shared, long_spec, &tight_block_pool)
+    else {
+        panic!("Case 9b: tight pool must refuse deferred string resolution/output growth");
+    };
     assert!(
         matches!(block_err, DataFusionError::ResourcesExhausted(_)),
-        "Case 9b: expected ResourcesExhausted on block_buf refusal, got {block_err:?}"
+        "Case 9b: expected ResourcesExhausted on tight pool refusal, got {block_err:?}"
     );
     assert_eq!(
         tight_block_pool.reserved(),
         0,
-        "Case 9b: deferred block_buf refusal must release all scratch reservations"
+        "Case 9b: tight pool refusal must release all scratch reservations"
     );
-    drop(ltbl_res);
-    drop(lr);
-    drop(lchunks);
-    drop(lregs);
 }
 
 /// Wave S3 contract test covering all 9 required deterministic cases for

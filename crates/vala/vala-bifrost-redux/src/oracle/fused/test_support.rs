@@ -466,19 +466,8 @@ thread_local! {
     static WORKER_SETUP_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
-/// RAII guard decrementing [`WORKER_SETUP_DEPTH`] on exit or unwind.
-struct WorkerSetupDepthGuard;
-
-impl Drop for WorkerSetupDepthGuard {
-    fn drop(&mut self) {
-        let _ = WORKER_SETUP_DEPTH.try_with(|depth| {
-            depth.set(depth.get().saturating_sub(1));
-        });
-    }
-}
-
 /// Returns `true` when the current thread is inside an active
-/// [`run_in_worker_setup_scope`] region.
+/// setup region.
 #[inline]
 fn in_worker_setup_scope() -> bool {
     WORKER_SETUP_DEPTH
@@ -830,13 +819,16 @@ pub(crate) fn record_worker_alloc_scope_span_and_inject() {
     }
 }
 
+/// Guard restoring [`WORKER_SETUP_DEPTH`] on scope exit or panic.
+struct WorkerSetupDepthGuard;
+
+impl Drop for WorkerSetupDepthGuard {
+    fn drop(&mut self) {
+        let _ = WORKER_SETUP_DEPTH.try_with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
 /// Runs `f` inside a non-kernel setup/recycle allocation-observation region.
-///
-/// Heap allocations inside `f` are still attributed to
-/// [`WorkerAllocScope::observed_allocs`], but entering this region records a
-/// separate setup span ([`WorkerAllocScope::observed_setup_spans`]), does not
-/// increment kernel activation ([`WorkerAllocScope::observed_spans`]), and
-/// never consumes armed kernel-only allocation injections.
 pub(crate) fn run_in_worker_setup_scope<R>(f: impl FnOnce() -> R) -> R {
     if !WORKER_SCOPE_ACTIVE.load(Ordering::Acquire) {
         return f();

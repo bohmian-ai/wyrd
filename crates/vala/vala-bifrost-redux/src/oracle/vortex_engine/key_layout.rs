@@ -66,28 +66,9 @@ pub trait GroupKey: Copy + Send + Sync + 'static {
     /// `hash_key` hashes byte slices in memory.
     const CHEAP_REHASH: bool = false;
 
-    /// Whether [`Self::try_eq_fast`] always decides equality in registers
-    /// without ever touching string storage or returning an error.
-    const INFALLIBLE_EQ: bool = false;
-
     /// Zero/placeholder key value used to initialize fixed-size stack SWWC
     /// staging buffers without `unsafe`.
     const ZERO: Self;
-
-    /// Returns `true` when this key carries a compressed `OnPair` string
-    /// reference that must remain visible to mixed-dictionary redecoding.
-    #[inline]
-    fn is_compressed_key(self) -> bool {
-        false
-    }
-
-    /// Attempts register-only equality between `self` and `other` without
-    /// touching string storage or returning a `Result`, returning `None` when
-    /// fallback byte/dictionary comparison via [`Self::try_eq_key`] is needed.
-    #[inline]
-    fn try_eq_fast(self, _other: Self) -> Option<bool> {
-        None
-    }
 
     /// Variable-width payload whose decoded size must be admitted before emission.
     fn output_string(self) -> Option<GermanStr> {
@@ -188,19 +169,7 @@ pub(crate) fn try_find_group_key<K: GroupKey>(
     store: &StrStore<'_>,
     scratch: &mut StrComparisonScratch,
 ) -> DataFusionResult<Option<usize>> {
-    if K::INFALLIBLE_EQ {
-        let found = table.find(th, |&slot| {
-            let s = slot as usize;
-            if let Some((hashes_ref, hash)) = hashes
-                && hashes_ref[s] != hash
-            {
-                return false;
-            }
-            keys[s].try_eq_fast(key).unwrap_or(false)
-        });
-        return Ok(found.map(|&slot| slot as usize));
-    }
-    let mut eq_err: Option<Box<DataFusionError>> = None;
+    let mut eq_err: Option<DataFusionError> = None;
     let found = table.find(th, |&slot| {
         if eq_err.is_some() {
             return false;
@@ -211,19 +180,16 @@ pub(crate) fn try_find_group_key<K: GroupKey>(
         {
             return false;
         }
-        if let Some(eq) = keys[s].try_eq_fast(key) {
-            return eq;
-        }
         match keys[s].try_eq_key(key, store, scratch) {
             Ok(eq) => eq,
             Err(err) => {
-                eq_err = Some(Box::new(err));
+                eq_err = Some(err);
                 false
             }
         }
     });
     if let Some(err) = eq_err {
-        return Err(*err);
+        return Err(err);
     }
     Ok(found.map(|&slot| slot as usize))
 }
@@ -258,12 +224,7 @@ pub(crate) fn redecode_hashed_german_str(
 
 impl GroupKey for () {
     const CHEAP_REHASH: bool = true;
-    const INFALLIBLE_EQ: bool = true;
     const ZERO: Self = ();
-    #[inline]
-    fn try_eq_fast(self, _other: Self) -> Option<bool> {
-        Some(true)
-    }
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         0
@@ -291,12 +252,7 @@ impl GroupKey for () {
 
 impl GroupKey for u32 {
     const CHEAP_REHASH: bool = true;
-    const INFALLIBLE_EQ: bool = true;
     const ZERO: Self = 0;
-    #[inline]
-    fn try_eq_fast(self, other: Self) -> Option<bool> {
-        Some(self == other)
-    }
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         mix_u64(u64::from(self))
@@ -328,12 +284,7 @@ impl GroupKey for u32 {
 
 impl GroupKey for u64 {
     const CHEAP_REHASH: bool = true;
-    const INFALLIBLE_EQ: bool = true;
     const ZERO: Self = 0;
-    #[inline]
-    fn try_eq_fast(self, other: Self) -> Option<bool> {
-        Some(self == other)
-    }
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         mix_u64(self)
@@ -365,12 +316,7 @@ impl GroupKey for u64 {
 
 impl GroupKey for u128 {
     const CHEAP_REHASH: bool = true;
-    const INFALLIBLE_EQ: bool = true;
     const ZERO: Self = 0;
-    #[inline]
-    fn try_eq_fast(self, other: Self) -> Option<bool> {
-        Some(self == other)
-    }
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         mix_u128(self)
@@ -408,30 +354,6 @@ impl GroupKey for u128 {
     }
 }
 
-/// Register-only fast equality check for a hashed [`GermanStr`] pair.
-///
-/// Returns `Some(false)` when primary 64-bit hashes, null tags, or secondary
-/// 64-bit `Fp128` fingerprints differ, `Some(true)` only on exact null or
-/// bit-identical provenance (`to_u64_pair()`), and `None` when 128-bit
-/// fingerprints match across distinct dictionary or arena representatives so
-/// callers fall back to exact byte comparison via [`StrStore`].
-#[inline]
-fn try_eq_german_str_fast(a: GermanStr, a_hash: u64, b: GermanStr, b_hash: u64) -> Option<bool> {
-    if a_hash != b_hash {
-        return Some(false);
-    }
-    if a.is_null() || b.is_null() {
-        return Some(a.is_null() && b.is_null());
-    }
-    if a.to_u64_pair() == b.to_u64_pair() {
-        return Some(true);
-    }
-    if a.is_fp128() && b.is_fp128() && a.fp128_hi() != b.fp128_hi() {
-        return Some(false);
-    }
-    None
-}
-
 impl GroupKey for HashedGermanStr {
     /// Exposes the borrowed string without constructing output keys.
     fn output_string(self) -> Option<GermanStr> {
@@ -446,16 +368,6 @@ impl GroupKey for HashedGermanStr {
     };
 
     #[inline]
-    fn is_compressed_key(self) -> bool {
-        self.str.is_compressed_ref()
-    }
-
-    #[inline]
-    fn try_eq_fast(self, other: Self) -> Option<bool> {
-        try_eq_german_str_fast(self.str, self.hash, other.str, other.hash)
-    }
-
-    #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         self.hash
     }
@@ -466,8 +378,8 @@ impl GroupKey for HashedGermanStr {
         store: &StrStore<'_>,
         scratch: &mut StrComparisonScratch,
     ) -> DataFusionResult<bool> {
-        if let Some(eq) = self.try_eq_fast(other) {
-            return Ok(eq);
+        if self.hash != other.hash {
+            return Ok(false);
         }
         store.try_eq_with_scratch(self.str, other.str, &mut scratch.left, &mut scratch.right)
     }
@@ -563,19 +475,6 @@ impl GroupKey for CompactFixed64StrKey {
     };
 
     #[inline]
-    fn is_compressed_key(self) -> bool {
-        self.str.is_compressed_ref()
-    }
-
-    #[inline]
-    fn try_eq_fast(self, other: Self) -> Option<bool> {
-        if self.fixed != other.fixed {
-            return Some(false);
-        }
-        try_eq_german_str_fast(self.str, self.str_hash, other.str, other.str_hash)
-    }
-
-    #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         mix_u64(self.fixed) ^ self.str_hash.rotate_left(17)
     }
@@ -587,8 +486,12 @@ impl GroupKey for CompactFixed64StrKey {
         store: &StrStore<'_>,
         scratch: &mut StrComparisonScratch,
     ) -> DataFusionResult<bool> {
-        if let Some(eq) = self.try_eq_fast(other) {
-            return Ok(eq);
+        if self.fixed != other.fixed || self.str_hash != other.str_hash {
+            return Ok(false);
+        }
+        if self.str.is_fp128() && other.str.is_fp128() {
+            return Ok(self.str.fp128_hi() == other.str.fp128_hi()
+                && self.str.is_fp128_null() == other.str.is_fp128_null());
         }
         store.try_eq_with_scratch(self.str, other.str, &mut scratch.left, &mut scratch.right)
     }
@@ -661,19 +564,6 @@ impl GroupKey for (u128, HashedGermanStr) {
     );
 
     #[inline]
-    fn is_compressed_key(self) -> bool {
-        self.1.str.is_compressed_ref()
-    }
-
-    #[inline]
-    fn try_eq_fast(self, other: Self) -> Option<bool> {
-        if self.0 != other.0 {
-            return Some(false);
-        }
-        try_eq_german_str_fast(self.1.str, self.1.hash, other.1.str, other.1.hash)
-    }
-
-    #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         mix_u128(self.0) ^ self.1.hash.rotate_left(17)
     }
@@ -684,8 +574,12 @@ impl GroupKey for (u128, HashedGermanStr) {
         store: &StrStore<'_>,
         scratch: &mut StrComparisonScratch,
     ) -> DataFusionResult<bool> {
-        if let Some(eq) = self.try_eq_fast(other) {
-            return Ok(eq);
+        if self.0 != other.0 || self.1.hash != other.1.hash {
+            return Ok(false);
+        }
+        if self.1.str.is_fp128() && other.1.str.is_fp128() {
+            return Ok(self.1.str.fp128_hi() == other.1.str.fp128_hi()
+                && self.1.str.is_fp128_null() == other.1.str.is_fp128_null());
         }
         store.try_eq_with_scratch(
             self.1.str,
@@ -1293,44 +1187,6 @@ impl CompositeDictKeySchema {
     }
 }
 
-/// Extracts the optional non-null [`DictHandle`] for string slot `s_idx` from
-/// one arena-backed composite key record `k`.
-#[inline]
-fn composite_str_handle(
-    k: GermanStr,
-    (fixed_bytes, valid_bytes, s_idx, handle_off): (usize, usize, usize, usize),
-    store: &StrStore<'_>,
-) -> Option<DictHandle> {
-    let rec = store.resolve_out_of_line(k);
-    let valid_mask = if valid_bytes == 1 {
-        u64::from(rec[fixed_bytes])
-    } else {
-        u64::from_le_bytes([
-            rec[fixed_bytes],
-            rec[fixed_bytes + 1],
-            rec[fixed_bytes + 2],
-            rec[fixed_bytes + 3],
-            rec[fixed_bytes + 4],
-            rec[fixed_bytes + 5],
-            rec[fixed_bytes + 6],
-            rec[fixed_bytes + 7],
-        ])
-    };
-    if ((valid_mask >> s_idx) & 1) == 0 {
-        return None;
-    }
-    Some(DictHandle::from_le_bytes([
-        rec[handle_off],
-        rec[handle_off + 1],
-        rec[handle_off + 2],
-        rec[handle_off + 3],
-        rec[handle_off + 4],
-        rec[handle_off + 5],
-        rec[handle_off + 6],
-        rec[handle_off + 7],
-    ]))
-}
-
 /// Decodes one string column from composite [`GermanStr`] records into an Arrow
 /// string/binary array matching `dt`.
 ///
@@ -1343,46 +1199,54 @@ fn decode_composite_str_col(
     offsets: (usize, usize, usize, usize),
     store: &StrStore<'_>,
 ) -> DataFusionResult<ArrayRef> {
-    let resolve_opt =
-        |k: GermanStr| composite_str_handle(k, offsets, store).map(|h| store.dict_handle_bytes(h));
+    let (fixed_bytes, valid_bytes, s_idx, handle_off) = offsets;
+    let resolve_opt = |k: GermanStr| -> Option<&[u8]> {
+        let rec = store.resolve_out_of_line(k);
+        let valid_mask = if valid_bytes == 1 {
+            u64::from(rec[fixed_bytes])
+        } else {
+            u64::from_le_bytes([
+                rec[fixed_bytes],
+                rec[fixed_bytes + 1],
+                rec[fixed_bytes + 2],
+                rec[fixed_bytes + 3],
+                rec[fixed_bytes + 4],
+                rec[fixed_bytes + 5],
+                rec[fixed_bytes + 6],
+                rec[fixed_bytes + 7],
+            ])
+        };
+        if ((valid_mask >> s_idx) & 1) == 0 {
+            return None;
+        }
+        let handle = DictHandle::from_le_bytes([
+            rec[handle_off],
+            rec[handle_off + 1],
+            rec[handle_off + 2],
+            rec[handle_off + 3],
+            rec[handle_off + 4],
+            rec[handle_off + 5],
+            rec[handle_off + 6],
+            rec[handle_off + 7],
+        ]);
+        Some(store.dict_handle_bytes(handle))
+    };
 
     let payload = || {
-        let mut last: Option<(DictHandle, usize)> = None;
-        let mut total = 0usize;
-        for &k in keys {
-            if let Some(handle) = composite_str_handle(k, offsets, store) {
-                let len = if let Some((lh, ll)) = last
-                    && lh == handle
-                {
-                    ll
-                } else {
-                    let l = store.dict_handle_bytes(handle).len();
-                    last = Some((handle, l));
-                    l
-                };
-                total += len;
-            }
-        }
-        total
+        keys.iter()
+            .filter_map(|&k| resolve_opt(k))
+            .map(<[u8]>::len)
+            .sum()
     };
     macro_rules! build_utf8 {
         ($builder:expr) => {{
             let mut b = $builder;
-            let mut last: Option<(DictHandle, &str)> = None;
             for &k in keys {
-                if let Some(handle) = composite_str_handle(k, offsets, store) {
-                    if let Some((lh, ls)) = last
-                        && lh == handle
-                    {
-                        b.append_value(ls);
-                    } else {
-                        let bytes = store.dict_handle_bytes(handle);
-                        let s = std::str::from_utf8(bytes).map_err(|e| {
-                            DataFusionError::Execution(format!("invalid UTF-8 string key: {e}"))
-                        })?;
-                        last = Some((handle, s));
-                        b.append_value(s);
-                    }
+                if let Some(bytes) = resolve_opt(k) {
+                    let s = std::str::from_utf8(bytes).map_err(|e| {
+                        DataFusionError::Execution(format!("invalid UTF-8 string key: {e}"))
+                    })?;
+                    b.append_value(s);
                 } else {
                     b.append_null();
                 }
@@ -1996,6 +1860,134 @@ fn compacted_dict_to_arrow_slice(
         .map_err(|e| DataFusionError::External(Box::new(e)))
 }
 
+/// Builds a `len`-row Arrow primitive array directly from already-decoded
+/// `RunEnd` `ends`, `values`, and `values_validity` without calling
+/// `RunEndSliceKernel` or `execute_arrow` on the full source.
+fn build_arrow_run_end_typed<T: ArrowPrimitiveType>(
+    ends: &vortex::array::arrays::PrimitiveArray,
+    vals: &[T::Native],
+    values_validity: &vortex::mask::Mask,
+    offset: usize,
+    len: usize,
+) -> ArrayRef {
+    if values_validity.all_true() {
+        let mut out = Vec::with_capacity(len);
+        super::vector::visit_run_ends(ends, offset, len, |run_idx, _row_start, run_len| {
+            out.resize(out.len().saturating_add(run_len), vals[run_idx]);
+        });
+        Arc::new(arrow::array::PrimitiveArray::<T>::from_iter_values(out))
+    } else {
+        let mut builder = PrimitiveBuilder::<T>::with_capacity(len);
+        super::vector::visit_run_ends(ends, offset, len, |run_idx, _row_start, run_len| {
+            if values_validity.value(run_idx) {
+                builder.append_value_n(vals[run_idx], run_len);
+            } else {
+                builder.append_nulls(run_len);
+            }
+        });
+        Arc::new(builder.finish())
+    }
+}
+
+/// Converts a decoded [`VortexColumn::RunEnd`] slice into an Arrow [`ArrayRef`]
+/// without executing `source` across unrequested rows.
+fn run_end_to_arrow_slice(
+    ends: &vortex::array::arrays::PrimitiveArray,
+    values: &vortex::array::arrays::PrimitiveArray,
+    values_validity: &vortex::mask::Mask,
+    span: (usize, usize),
+    fallback: (&vortex::array::ArrayRef, usize),
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<ArrayRef> {
+    use vortex::dtype::PType;
+    let (offset, len) = span;
+    let (source, source_offset) = fallback;
+    match values.ptype() {
+        PType::I8 => Ok(build_arrow_run_end_typed::<Int8Type>(
+            ends,
+            values.as_slice::<i8>(),
+            values_validity,
+            offset,
+            len,
+        )),
+        PType::I16 => Ok(build_arrow_run_end_typed::<Int16Type>(
+            ends,
+            values.as_slice::<i16>(),
+            values_validity,
+            offset,
+            len,
+        )),
+        PType::I32 => Ok(build_arrow_run_end_typed::<Int32Type>(
+            ends,
+            values.as_slice::<i32>(),
+            values_validity,
+            offset,
+            len,
+        )),
+        PType::I64 => Ok(build_arrow_run_end_typed::<Int64Type>(
+            ends,
+            values.as_slice::<i64>(),
+            values_validity,
+            offset,
+            len,
+        )),
+        PType::U8 => Ok(build_arrow_run_end_typed::<UInt8Type>(
+            ends,
+            values.as_slice::<u8>(),
+            values_validity,
+            offset,
+            len,
+        )),
+        PType::U16 => Ok(build_arrow_run_end_typed::<UInt16Type>(
+            ends,
+            values.as_slice::<u16>(),
+            values_validity,
+            offset,
+            len,
+        )),
+        PType::U32 => Ok(build_arrow_run_end_typed::<UInt32Type>(
+            ends,
+            values.as_slice::<u32>(),
+            values_validity,
+            offset,
+            len,
+        )),
+        PType::U64 => Ok(build_arrow_run_end_typed::<UInt64Type>(
+            ends,
+            values.as_slice::<u64>(),
+            values_validity,
+            offset,
+            len,
+        )),
+        PType::F32 => Ok(build_arrow_run_end_typed::<Float32Type>(
+            ends,
+            values.as_slice::<f32>(),
+            values_validity,
+            offset,
+            len,
+        )),
+        PType::F64 => Ok(build_arrow_run_end_typed::<Float64Type>(
+            ends,
+            values.as_slice::<f64>(),
+            values_validity,
+            offset,
+            len,
+        )),
+        PType::F16 => {
+            let sliced = if source_offset == 0 && len == source.len() {
+                source.clone()
+            } else {
+                source
+                    .slice(source_offset..source_offset + len)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+            };
+            sliced
+                .execute_arrow(None, ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))
+        }
+    }
+}
+
 /// Converts one [`VortexColumn`] segment slice into an Arrow [`ArrayRef`] cast to
 /// `target_type` for the `RowBytes` fallback path.
 ///
@@ -2010,21 +2002,30 @@ pub(crate) fn vortex_col_to_arrow_slice(
     let raw: ArrayRef = match col {
         VortexColumn::ArrowFallback { array, offset, len } => array.slice(*offset, *len),
         VortexColumn::OnPair { array, offset, len } => {
-            let arr = array
-                .clone()
+            let sliced = if *offset == 0 && *len == array.len() {
+                array.clone()
+            } else {
+                array
+                    .slice(*offset..*offset + *len)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+            };
+            sliced
                 .execute_arrow(None, ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            arr.slice(*offset, *len)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
         }
         VortexColumn::Primitive {
             array, offset, len, ..
         } => {
-            let arr = array
-                .clone()
-                .into_array()
+            let full = array.clone().into_array();
+            let sliced = if *offset == 0 && *len == full.len() {
+                full
+            } else {
+                full.slice(*offset..*offset + *len)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+            };
+            sliced
                 .execute_arrow(None, ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            arr.slice(*offset, *len)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
         }
         VortexColumn::PackedPrimitive {
             array, offset, len, ..
@@ -2041,17 +2042,21 @@ pub(crate) fn vortex_col_to_arrow_slice(
                 .map_err(|e| DataFusionError::External(Box::new(e)))?
         }
         VortexColumn::RunEnd {
+            ends,
+            values,
+            values_validity,
+            offset,
+            len,
             source,
             source_offset,
-            len,
-            ..
-        } => {
-            let arr = source
-                .clone()
-                .execute_arrow(None, ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            arr.slice(*source_offset, *len)
-        }
+        } => run_end_to_arrow_slice(
+            ends,
+            values,
+            values_validity,
+            (*offset, *len),
+            (source, *source_offset),
+            ctx,
+        )?,
         VortexColumn::Constant { scalar, len } => {
             let c = ConstantArray::new(scalar.clone(), *len).into_array();
             c.execute_arrow(None, ctx)
@@ -2068,14 +2073,19 @@ pub(crate) fn vortex_col_to_arrow_slice(
             if let Some(comp) = compacted {
                 compacted_dict_to_arrow_slice(codes, codes_validity, comp, *offset, *len, ctx)?
             } else {
-                let dict =
-                    vortex::array::arrays::DictArray::try_new(codes.to_array_ref(), values.clone())
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                let arr = dict
-                    .into_array()
-                    .execute_arrow(None, ctx)
+                let codes_arr = codes.to_array_ref();
+                let sliced_codes = if *offset == 0 && *len == codes_arr.len() {
+                    codes_arr
+                } else {
+                    codes_arr
+                        .slice(*offset..*offset + *len)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?
+                };
+                let dict = vortex::array::arrays::DictArray::try_new(sliced_codes, values.clone())
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                arr.slice(*offset, *len)
+                dict.into_array()
+                    .execute_arrow(None, ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
             }
         }
     };
@@ -2087,383 +2097,66 @@ pub(crate) fn vortex_col_to_arrow_slice(
     }
 }
 
-/// Maximum per-lane byte footprint for [`CountFront`] (`256 KiB`, L2-resident).
-pub(crate) const COUNT_FRONT_MAX_BYTES: usize = 256 << 10;
-
-/// Maximum power-of-two slot count for [`CountFront`].
-const COUNT_FRONT_MAX_SLOTS: usize = 4_096;
-
-/// Minimum power-of-two slot count for [`CountFront`].
-const COUNT_FRONT_MIN_SLOTS: usize = 64;
-
-/// Single slot in [`CountFront`]; `count == 0` marks an unoccupied slot.
-#[derive(Clone, Copy)]
-struct CountFrontSlot<K: GroupKey> {
-    /// Resident group key.
-    key: K,
-    /// Precomputed canonical 64-bit hash for O(1) eviction routing and fast reject.
-    hash: u64,
-    /// Accumulated row count (`0` means empty).
-    count: u64,
-}
-
-impl<K: GroupKey> CountFrontSlot<K> {
-    /// Empty slot sentinel.
-    const EMPTY: Self = Self {
-        key: K::ZERO,
-        hash: 0,
-        count: 0,
-    };
-}
-
-/// Result of probing [`CountFront`] for one `(key, hash, run_len)` run.
-pub(crate) enum CountFrontOutcome<K: GroupKey> {
-    /// Folded into an existing slot or placed in an empty home slot.
-    Absorbed,
-    /// Evicted the smaller-count resident `(key, hash, count)` to admit the new key.
-    Evicted(K, u64, u64),
-    /// Front is bypassed (or key is compressed); emit directly to scatter.
-    Bypass,
-}
-
-/// Bounded two-home local count-only pre-aggregation front with smaller-count
-/// victim eviction and adaptive bypass on low-locality streams.
-pub(crate) struct CountFront<K: GroupKey> {
-    /// Power-of-two slot array (`empty` when bypassed).
-    slots: Vec<CountFrontSlot<K>>,
-    /// Right-shift extracting the top `log2(slots.len())` bits as the primary home.
-    shift: u32,
-    /// Bitmask `slots.len() - 1` wrapping the secondary home `(h0 + 1) & mask`.
-    mask: usize,
-    /// Probes observed since the current eviction window began.
-    window_probes: u64,
-    /// Evictions observed in the current window.
-    window_evictions: u64,
-    /// `true` once the table has evicted at least one resident entry.
-    started_evicting: bool,
-    /// `true` when permanently bypassed for this worker.
-    bypass: bool,
-}
-
-impl<K: GroupKey> CountFront<K> {
-    /// Creates a zero-allocation permanently bypassed [`CountFront`].
-    #[inline]
-    pub(crate) const fn bypassed() -> Self {
-        Self {
-            slots: Vec::new(),
-            shift: 0,
-            mask: 0,
-            window_probes: 0,
-            window_evictions: 0,
-            started_evicting: false,
-            bypass: true,
-        }
-    }
-
-    /// Computes the largest power-of-two slot count in
-    /// `[COUNT_FRONT_MIN_SLOTS, COUNT_FRONT_MAX_SLOTS]` fitting inside `budget`,
-    /// or `0` when `budget` cannot hold `COUNT_FRONT_MIN_SLOTS`.
-    #[inline]
-    pub(crate) fn capacity_for_budget(budget: usize) -> usize {
-        let slot_bytes = size_of::<CountFrontSlot<K>>().max(1);
-        let raw = budget / slot_bytes;
-        if raw < COUNT_FRONT_MIN_SLOTS {
-            return 0;
-        }
-        let pow2 = 1usize << raw.ilog2();
-        pow2.min(COUNT_FRONT_MAX_SLOTS)
-    }
-
-    /// Exact heap bytes required for `cap` slots.
-    #[inline]
-    pub(crate) const fn required_bytes(cap: usize) -> usize {
-        cap.saturating_mul(size_of::<CountFrontSlot<K>>())
-    }
-
-    /// Allocates an empty [`CountFront`] with power-of-two `cap` slots.
-    pub(crate) fn with_capacity(cap: usize) -> Self {
-        debug_assert!(cap.is_power_of_two() && cap >= 2);
-        let bits = cap.trailing_zeros();
-        let mut slots = Vec::with_capacity(cap);
-        slots.resize(cap, CountFrontSlot::EMPTY);
-        Self {
-            slots,
-            shift: 64 - bits,
-            mask: cap - 1,
-            window_probes: 0,
-            window_evictions: 0,
-            started_evicting: false,
-            bypass: false,
-        }
-    }
-
-    /// Returns exact heap bytes currently retained by [`Self::slots`] in `O(1)`.
-    #[inline]
-    pub(crate) fn allocated_bytes(&self) -> usize {
-        self.slots
-            .capacity()
-            .saturating_mul(size_of::<CountFrontSlot<K>>())
-    }
-
-    /// Compares two keys using register-only [`GroupKey::try_eq_fast`] before
-    /// falling back to [`GroupKey::try_eq_key`].
-    ///
-    /// # Errors
-    ///
-    /// Propagates lazy front-coded resolution errors from [`GroupKey::try_eq_key`].
-    #[inline]
-    fn eq_keys(
-        a: K,
-        b: K,
-        store: &StrStore<'_>,
-        cmp_scratch: &mut StrComparisonScratch,
-    ) -> DataFusionResult<bool> {
-        if let Some(eq) = a.try_eq_fast(b) {
-            return Ok(eq);
-        }
-        a.try_eq_key(b, store, cmp_scratch)
-    }
-
-    /// Probes both adjacent home slots for `(key, hash)`, folding `run_len` on
-    /// hit, inserting on empty home, or evicting the smaller-count occupant.
-    ///
-    /// # Errors
-    ///
-    /// Propagates lazy front-coded dictionary resolution failures during
-    /// hash-collision equality checks.
-    #[inline]
-    pub(crate) fn probe_or_evict(
-        &mut self,
-        key: K,
-        hash: u64,
-        run_len: u64,
-        store: &StrStore<'_>,
-        cmp_scratch: &mut StrComparisonScratch,
-    ) -> DataFusionResult<CountFrontOutcome<K>> {
-        if self.bypass || self.slots.is_empty() || key.is_compressed_key() {
-            return Ok(CountFrontOutcome::Bypass);
-        }
-        let h0 = usize::from(u16::try_from(hash >> self.shift).expect("front index fits in u16"));
-        let h1 = (h0 + 1) & self.mask;
-        for idx in [h0, h1] {
-            let slot = &mut self.slots[idx];
-            if slot.count == 0 {
-                *slot = CountFrontSlot {
-                    key,
-                    hash,
-                    count: run_len,
-                };
-                self.window_probes += u64::from(self.started_evicting);
-                return Ok(CountFrontOutcome::Absorbed);
-            }
-            if slot.hash == hash && Self::eq_keys(slot.key, key, store, cmp_scratch)? {
-                if let Some(sum) = slot.count.checked_add(run_len) {
-                    slot.count = sum;
-                    self.window_probes += u64::from(self.started_evicting);
-                    return Ok(CountFrontOutcome::Absorbed);
-                }
-                let prev = slot.count;
-                slot.count = run_len;
-                return Ok(CountFrontOutcome::Evicted(slot.key, slot.hash, prev));
-            }
-        }
-        let victim = if self.slots[h0].count <= self.slots[h1].count {
-            h0
-        } else {
-            h1
-        };
-        let evicted = std::mem::replace(
-            &mut self.slots[victim],
-            CountFrontSlot {
-                key,
-                hash,
-                count: run_len,
-            },
-        );
-        self.started_evicting = true;
-        self.window_probes += 1;
-        self.window_evictions += 1;
-        Ok(CountFrontOutcome::Evicted(
-            evicted.key,
-            evicted.hash,
-            evicted.count,
-        ))
-    }
-
-    /// Evaluates whether the completed probe window exhibited low locality
-    /// (`> 90%` eviction rate), signaling the caller to drain and switch to
-    /// direct bypass mode.
-    #[inline]
-    pub(crate) fn observe_bypass(&mut self) -> bool {
-        let win = (self.slots.len() as u64).saturating_mul(2);
-        if self.window_probes < win {
-            return false;
-        }
-        let poor = self.window_evictions.saturating_mul(10) > self.window_probes.saturating_mul(9);
-        self.window_probes = 0;
-        self.window_evictions = 0;
-        poor
-    }
-
-    /// Drains every occupied slot into `emit(key, hash, count)` and releases
-    /// the slot vector.
-    pub(crate) fn drain_into(self, mut emit: impl FnMut(K, u64, u64)) {
-        for slot in self.slots {
-            if slot.count > 0 {
-                emit(slot.key, slot.hash, slot.count);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
-mod tests {
+mod slice_tests {
+    use arrow::array::{Int32Array, StringArray};
+    use vortex::array::VortexSessionExecute as _;
+    use vortex::array::arrays::{DictArray, PrimitiveArray, RunEnd, VarBinViewArray};
+    use vortex::array::validity::Validity;
+    use vortex::mask::Mask;
+
     use super::*;
-    use crate::oracle::vortex_engine::german_str::{STR_NULL_HASH, SharedBorrowedDictRegistry};
-    use crate::oracle::vortex_engine::partitions::{
-        merge_scatter_metrics_snapshot, reset_merge_scatter_metrics,
-    };
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-    use vortex::array::arrays::VarBinViewArray;
+    use crate::oracle::vortex_engine::vector::DictCodes;
 
-    /// Verifies `try_eq_fast` and `try_eq_key` preserve register-only fast paths
-    /// for identical provenance / mismatched secondary fingerprints while falling
-    /// back to exact byte comparison on cross-dictionary 128-bit collisions.
-    fn assert_fp128_key_collision_semantics<K: GroupKey>(
-        a: K,
-        a_same_prov: K,
-        b_diff_bytes: K,
-        b_same_bytes: K,
-        b_diff_hi: K,
-        store: &StrStore<'_>,
-        cmp: &mut StrComparisonScratch,
-    ) {
-        reset_merge_scatter_metrics();
-        assert_eq!(a.try_eq_fast(a_same_prov), Some(true));
-        assert_eq!(a.try_eq_fast(b_diff_hi), Some(false));
-        assert_eq!(
-            merge_scatter_metrics_snapshot().str_store_eq_calls,
-            0,
-            "identical provenance and mismatched fp128_hi must decide in registers"
-        );
-
-        assert_eq!(a.try_eq_fast(b_diff_bytes), None);
-        assert_eq!(a.try_eq_fast(b_same_bytes), None);
-        assert!(
-            !a.try_eq_key(b_diff_bytes, store, cmp)
-                .expect("diff collision")
-        );
-        assert!(
-            a.try_eq_key(b_same_bytes, store, cmp)
-                .expect("same collision")
-        );
-        assert_eq!(
-            merge_scatter_metrics_snapshot().str_store_eq_calls,
-            2,
-            "cross-dict matching 128-bit fingerprints must fall back to StrStore"
-        );
-    }
-
-    /// Injects identical primary and secondary 128-bit fingerprints for unequal
-    /// strings across two dictionaries and verifies exact separation across
-    /// `HashedGermanStr`, `CompactFixed64StrKey`, `(u128, HashedGermanStr)`,
-    /// and `CountFront`.
     #[test]
-    fn fp128_cross_dict_collision_preserves_exact_group_separation() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
-        let reg = SharedBorrowedDictRegistry::new(&pool, false);
-        let mut ctx = vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
-        let d0 = VarBinViewArray::from_iter_str(["alpha_collision_payload_0"]).into_array();
-        let d1 = VarBinViewArray::from_iter_str([
-            "bravo_collision_payload_1",
-            "alpha_collision_payload_0",
-        ])
+    fn vortex_col_to_arrow_slice_narrows_run_end_and_dict_without_full_exec() {
+        let session = crate::oracle::vortex_scan::oracle_vortex_session();
+        let mut ctx = session.create_execution_ctx();
+        let ends = PrimitiveArray::from_iter([3_u64, 7, 10]);
+        let vals = PrimitiveArray::from_iter([10_i32, -20, 30]);
+        let ree_src = RunEnd::try_new(
+            ends.clone().into_array(),
+            vals.clone().into_array(),
+            &mut ctx,
+        )
+        .expect("ree")
         .into_array();
-        let (slot0, _) = reg.get_or_decode_varbinview(&d0, &mut ctx).expect("dict0");
-        let (slot1, _) = reg.get_or_decode_varbinview(&d1, &mut ctx).expect("dict1");
-        assert_ne!(slot0, slot1);
-        let frozen = reg.freeze().expect("freeze");
-        let store = StrStore::new(frozen.as_slice(), &[]);
-        let mut cmp = StrComparisonScratch::default();
+        let ree_col = VortexColumn::RunEnd {
+            ends,
+            values: vals,
+            values_validity: Mask::AllTrue(3),
+            offset: 2,
+            len: 4,
+            source: ree_src,
+            source_offset: 2,
+        };
+        let arrow_ree =
+            vortex_col_to_arrow_slice(&ree_col, &DataType::Int32, &mut ctx).expect("ree");
+        let i32_arr = arrow_ree
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("i32");
+        assert_eq!(i32_arr.values(), &[10, -20, -20, -20]);
 
-        let (fp_lo, fp_hi) = (0xdead_beef_cafe_babe_u64, 0x1122_3344_5566_7788_u64);
-        let a = HashedGermanStr::new(GermanStr::from_fp128_dict_entry(slot0, 0, fp_hi), fp_lo);
-        let a_same = HashedGermanStr::new(GermanStr::from_fp128_dict_entry(slot0, 0, fp_hi), fp_lo);
-        let b_diff = HashedGermanStr::new(GermanStr::from_fp128_dict_entry(slot1, 0, fp_hi), fp_lo);
-        let b_same = HashedGermanStr::new(GermanStr::from_fp128_dict_entry(slot1, 1, fp_hi), fp_lo);
-        let b_diff_hi =
-            HashedGermanStr::new(GermanStr::from_fp128_dict_entry(slot1, 0, fp_hi ^ 1), fp_lo);
-
-        assert_fp128_key_collision_semantics(
-            a, a_same, b_diff, b_same, b_diff_hi, &store, &mut cmp,
-        );
-        let c64 = |h: HashedGermanStr| CompactFixed64StrKey::new(7, h.str, h.hash);
-        assert_fp128_key_collision_semantics(
-            c64(a),
-            c64(a_same),
-            c64(b_diff),
-            c64(b_same),
-            c64(b_diff_hi),
-            &store,
-            &mut cmp,
-        );
-        assert_eq!(
-            c64(a).try_eq_fast(CompactFixed64StrKey::new(8, a.str, a.hash)),
-            Some(false)
-        );
-        assert_fp128_key_collision_semantics(
-            (7u128, a),
-            (7u128, a_same),
-            (7u128, b_diff),
-            (7u128, b_same),
-            (7u128, b_diff_hi),
-            &store,
-            &mut cmp,
-        );
-        assert_eq!((7u128, a).try_eq_fast((8u128, a)), Some(false));
-
-        let null_fp = HashedGermanStr::new(GermanStr::FP128_NULL, STR_NULL_HASH);
-        let non_null_same_hash = HashedGermanStr::new(
-            GermanStr::from_fp128_dict_entry(slot0, 0, fp_hi),
-            STR_NULL_HASH,
-        );
-        assert_eq!(null_fp.try_eq_fast(null_fp), Some(true));
-        assert_eq!(null_fp.try_eq_fast(non_null_same_hash), Some(false));
-        assert_eq!(c64(null_fp).try_eq_fast(c64(null_fp)), Some(true));
-        assert_eq!(
-            c64(null_fp).try_eq_fast(c64(non_null_same_hash)),
-            Some(false)
-        );
-        assert_eq!((7u128, null_fp).try_eq_fast((7u128, null_fp)), Some(true));
-        assert_eq!(
-            (7u128, null_fp).try_eq_fast((7u128, non_null_same_hash)),
-            Some(false)
-        );
-
-        let mut front = CountFront::<HashedGermanStr>::with_capacity(64);
-        for (k, count) in [(a, 3u64), (b_diff, 5), (b_same, 7), (a_same, 2)] {
-            let outcome = front
-                .probe_or_evict(k, fp_lo, count, &store, &mut cmp)
-                .expect("front probe");
-            assert!(matches!(outcome, CountFrontOutcome::Absorbed));
-        }
-        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
-        front.drain_into(|k, _, count| {
-            let s = store
-                .try_with_opt_bytes(k.str, &mut cmp.left, |opt| {
-                    String::from_utf8_lossy(opt.expect("non-null")).into_owned()
-                })
-                .expect("resolve");
-            *counts.entry(s).or_insert(0) += count;
-        });
-        assert_eq!(
-            counts,
-            BTreeMap::from([
-                ("alpha_collision_payload_0".to_owned(), 12),
-                ("bravo_collision_payload_1".to_owned(), 5),
-            ])
-        );
+        let codes = PrimitiveArray::from_iter([0_u32, 1, 2, 0, 1]).into_array();
+        let dict_vals = VarBinViewArray::from_iter_str(["a", "b", "c"]).into_array();
+        let _dict_check = DictArray::try_new(codes.clone(), dict_vals.clone()).expect("dict");
+        let dict_col = VortexColumn::Dict {
+            codes: DictCodes::Packed(codes),
+            codes_validity: Mask::AllTrue(5),
+            values: dict_vals,
+            compacted: None,
+            offset: 1,
+            len: 3,
+        };
+        let arrow_dict =
+            vortex_col_to_arrow_slice(&dict_col, &DataType::Utf8, &mut ctx).expect("dict arrow");
+        let str_arr = arrow_dict
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        let got: Vec<&str> = (0..str_arr.len()).map(|i| str_arr.value(i)).collect();
+        assert_eq!(got, vec!["b", "c", "a"]);
+        let _ = Validity::NonNullable;
     }
 }

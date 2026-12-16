@@ -25,7 +25,11 @@ use std::time::Instant;
 
 use datafusion::datasource::listing::{FileRange, PartitionedFile};
 use datafusion::datasource::physical_plan::FileScanConfig;
+#[cfg(test)]
+use datafusion::error::DataFusionError;
 use datafusion::error::Result as DataFusionResult;
+#[cfg(test)]
+use tokio_util::sync::CancellationToken;
 
 /// Returns the scheduled byte span of `file`: its explicit [`FileRange`] length
 /// when present, otherwise its full `object_meta.size` (saturated to `usize::MAX`).
@@ -114,14 +118,6 @@ fn scan_geometry(span: u64, positions: u32) -> (u32, u64) {
 /// (`remaining_ns / 2 >= split_floor_ns`). Matches the 500 µs photo-finish floor.
 pub const DEFAULT_SPLIT_FLOOR_NS: u128 = 500_000;
 
-/// Maximum contiguous granules coalesced into one projected scan stream per
-/// claim advancement.
-///
-/// Eight 8,192-row granules align with a 65,536-row Vortex chunk, cutting
-/// stream constructions ~8× while leaving remaining unstarted granules in the
-/// claim slot for lock-free peer tail-splitting.
-pub(crate) const COALESCED_SCAN_GRANULES: u32 = 8;
-
 /// One contiguous scan unit executed directly by a single worker.
 #[derive(Debug, Clone)]
 pub(crate) struct Morsel {
@@ -169,9 +165,9 @@ enum SegmentKind {
 struct ClaimSegment {
     /// Original `file_group` index for metrics attribution.
     group_idx: usize,
-    /// Shared base `PartitionedFile` carrying any original `VortexAccessPlan`
-    /// selection so multi-segment files do not duplicate owned paths, partition
-    /// values, or extensions across segments.
+    /// Shared base `PartitionedFile` carrying the file-shared `ScanCache` and
+    /// any original `VortexAccessPlan` selection so multi-segment files do not
+    /// duplicate owned paths, partition values, or extensions across segments.
     base_file: Arc<PartitionedFile>,
     /// Inclusive first global unit index belonging to this segment.
     unit_start: u32,
@@ -181,9 +177,21 @@ struct ClaimSegment {
     kind: SegmentKind,
 }
 
+/// Projection and dictionary binding identity attached to a [`PartitionedFile`]
+/// so [`MorselScheduler`] only coalesces adjacent spans sharing the same file,
+/// partition, projection, and dictionary binding.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClaimCoalesceBinding {
+    /// Stable projection identifier for the scan.
+    pub(crate) projection_id: u64,
+    /// Stable dictionary binding identifier for the span.
+    pub(crate) dict_binding_id: u64,
+}
+
 /// Borrowed span coordinates returned by [`RunningClaim::next_span_meta`]
 /// without cloning `PartitionedFile` or `Extensions`.
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) struct ClaimSpanMeta<'a> {
     /// Object path of the claimed file segment.
     pub(crate) location: &'a str,
@@ -243,7 +251,7 @@ impl ClaimSegment {
     /// Computes the [`ClaimSpanMeta`] coordinates for global unit span
     /// `[lo..hi)` within `[self.unit_start..self.unit_end)` without cloning
     /// `base_file` or `Extensions`.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     fn span_meta(&self, lo: u32, hi: u32) -> ClaimSpanMeta<'_> {
         debug_assert!(lo >= self.unit_start && lo < hi && hi <= self.unit_end);
         let rel_lo = u64::from(lo - self.unit_start);
@@ -466,43 +474,6 @@ impl ActiveClaimSlot {
         }
     }
 
-    /// Atomically advances `cur` by up to `max_granules` contiguous granules
-    /// while leaving at least half of any remaining multi-granule tail (`> 2`
-    /// granules) in the slot for idle peers to split.
-    #[inline]
-    pub fn advance_bounded(&self, max_granules: u32) -> Option<(u32, u32)> {
-        let cap = max_granules.max(1);
-        let step = self.step().max(1);
-        loop {
-            let raw = self.state.load(Ordering::Acquire);
-            let (cur, end) = Self::unpack(raw);
-            if cur >= end {
-                return None;
-            }
-            let rem_granules = (end - cur).div_ceil(step);
-            let take_granules = if rem_granules <= 2 {
-                cap.min(rem_granules)
-            } else {
-                cap.min(rem_granules / 2).max(1)
-            };
-            let next = cur
-                .saturating_add(step.saturating_mul(take_granules))
-                .min(end);
-            if self
-                .state
-                .compare_exchange_weak(
-                    raw,
-                    Self::pack(next, end),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                return Some((cur, next));
-            }
-        }
-    }
-
     /// Atomically splits the upper half `[mid..end)` off a running claim with
     /// at least 2 remaining units, leaving `[cur..mid)` (`>= 1` unit) for the
     /// owner.
@@ -616,7 +587,7 @@ impl RunningClaim {
     /// transition as [`Self::next_morsel`] and returns the next span's
     /// [`ClaimSpanMeta`] coordinates without allocating a cloned
     /// [`PartitionedFile`].
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub(crate) fn next_span_meta(&self) -> Option<ClaimSpanMeta<'_>> {
         let slot = &self.scheduler.slots[self.slot_idx];
@@ -625,12 +596,70 @@ impl RunningClaim {
         Some(self.scheduler.segments[seg_idx].span_meta(lo, hi))
     }
 
+    /// Atomically advances up to `max_units` contiguous units (`>= 1`) of this
+    /// running claim into one bounded [`Morsel`], preserving any unstarted tail
+    /// units in the slot for idle peers to steal.
+    pub(crate) fn next_coalesced_morsel_bounded(&self, max_units: u32) -> Option<Morsel> {
+        let step = max_units.max(1);
+        let (lo, hi) = self.scheduler.slots[self.slot_idx].advance(step)?;
+        Some(self.scheduler.segments[self.seg_idx].materialize(lo, hi))
+    }
+
+    /// Atomically advances one bounded [`Morsel`] capped at `max_rows` (for
+    /// [`SegmentKind::RowRange`]) or `max_bytes` (for [`SegmentKind::ByteRange`]),
+    /// preserving any unstarted tail units in the active slot for peer stealing.
+    pub(crate) fn next_bounded_morsel(&self, max_rows: u64, max_bytes: u64) -> Option<Morsel> {
+        let max_units = match self.scheduler.segments[self.seg_idx].kind {
+            SegmentKind::RowRange { step, .. } => {
+                u32::try_from((max_rows.max(1) / step.max(1)).max(1)).unwrap_or(u32::MAX)
+            }
+            SegmentKind::ByteRange { step, .. } => {
+                let s = step.cast_unsigned().max(1);
+                u32::try_from((max_bytes.max(1) / s).max(1)).unwrap_or(u32::MAX)
+            }
+            SegmentKind::WholeFile | SegmentKind::CoalescedFile => 1,
+        };
+        self.next_coalesced_morsel_bounded(max_units)
+    }
+
+    /// Atomically advances up to `max_units` contiguous units (`>= 1`) while
+    /// polling `cancel` before claiming; on cancellation, clears any unstarted
+    /// remainder from the active slot immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` is already cancelled.
+    #[cfg(test)]
+    pub(crate) fn next_coalesced_morsel_cancellable(
+        &self,
+        max_units: u32,
+        cancel: &CancellationToken,
+    ) -> DataFusionResult<Option<Morsel>> {
+        if cancel.is_cancelled() {
+            self.scheduler.slots[self.slot_idx].clear_if_owned(self.claim_lo, self.claim_hi);
+            return Err(DataFusionError::Execution(
+                "morsel claim cancelled".to_owned(),
+            ));
+        }
+        Ok(self.next_coalesced_morsel_bounded(max_units))
+    }
+
+    /// Atomically advances up to `max_units` contiguous units (`>= 1`) and
+    /// returns the span's [`ClaimSpanMeta`] without cloning [`PartitionedFile`].
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn next_coalesced_span_meta(&self, max_units: u32) -> Option<ClaimSpanMeta<'_>> {
+        let step = max_units.max(1);
+        let (lo, hi) = self.scheduler.slots[self.slot_idx].advance(step)?;
+        let seg_idx = self.scheduler.segment_for_unit(lo)?;
+        Some(self.scheduler.segments[seg_idx].span_meta(lo, hi))
+    }
+
     /// Atomically consumes all remaining unstarted units of this running claim
     /// as a single contiguous [`Morsel`] so the worker opens the file and
     /// builds one scan per claim rather than once per atomic unit.
     pub(crate) fn take_coalesced_morsel(&self) -> Option<Morsel> {
-        let (lo, hi) = self.scheduler.slots[self.slot_idx].advance(u32::MAX)?;
-        Some(self.scheduler.segments[self.seg_idx].materialize(lo, hi))
+        self.next_coalesced_morsel_bounded(u32::MAX)
     }
 
     /// Records `units` skipped unread on this claim's active slot (e.g. when
@@ -761,7 +790,105 @@ impl MorselScheduler {
         retained.saturating_add(workspace)
     }
 
-    /// Pre-admits scheduling vectors, shared per-file [`Arc<PartitionedFile>`]
+    /// Pre-admits scheduling structures against `reservation` and builds a
+    /// [`MorselScheduler`] that partitions eligible whole files with known row
+    /// counts (`resolve_rows`) into dynamic [`SegmentKind::RowRange`] claims,
+    /// preserving existing [`VortexAccessPlan`] and [`FileRange`] boundaries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` refuses
+    /// the scheduling footprint before allocation.
+    pub(crate) fn try_new_row_partitioned_reserved(
+        file_scan_config: &FileScanConfig,
+        worker_count: usize,
+        extra_seed_bytes: usize,
+        reservation: &mut FusedReservation,
+        mut resolve_rows: impl FnMut(&PartitionedFile) -> Option<u64>,
+    ) -> DataFusionResult<Self> {
+        let workers = worker_count.max(1);
+        let (segment_count, owned_file_bytes, max_single_file_bytes) =
+            count_segments_and_file_bytes(file_scan_config);
+        let scheduler_bytes = size_of::<Self>()
+            .saturating_add(segment_count.saturating_mul(size_of::<ClaimSegment>()))
+            .saturating_add(workers.saturating_mul(size_of::<ActiveClaimSlot>()))
+            .saturating_add(owned_file_bytes)
+            .saturating_add(workers.saturating_mul(max_single_file_bytes));
+        let target_bytes = reservation
+            .reserved()
+            .saturating_add(scheduler_bytes.saturating_add(extra_seed_bytes));
+        reservation.sync_exact(target_bytes)?;
+        Ok(Self::build_row_partitioned_with_capacity(
+            file_scan_config,
+            workers,
+            segment_count,
+            &mut resolve_rows,
+        ))
+    }
+
+    /// Builds [`ClaimSegment`]s preferring [`SegmentKind::RowRange`] whenever
+    /// `resolve_rows` yields a known row count for an unsplit whole file.
+    fn build_row_partitioned_with_capacity(
+        file_scan_config: &FileScanConfig,
+        workers: usize,
+        segment_count: usize,
+        resolve_rows: &mut impl FnMut(&PartitionedFile) -> Option<u64>,
+    ) -> Self {
+        let mut segments = Vec::with_capacity(segment_count);
+        let mut total_units = 0_u32;
+        let positions = u32::MAX / u32::try_from(segment_count).unwrap_or(u32::MAX).max(1);
+
+        for (group_idx, fg) in file_scan_config.file_groups.iter().enumerate() {
+            for file in fg.files() {
+                if file.range.is_none()
+                    && file.extensions.get::<VortexAccessPlan>().is_none()
+                    && let Some(row_count) = resolve_rows(file)
+                    && row_count > 0
+                {
+                    let scan_cache = vortex::layout::scan::v2::ScanCache::default();
+                    let mut base_file = file.clone();
+                    base_file.extensions.insert(scan_cache);
+                    let (unit_count, step) = scan_geometry(row_count, positions);
+                    let unit_start = total_units;
+                    let unit_end = unit_start.saturating_add(unit_count);
+                    total_units = unit_end;
+                    segments.push(ClaimSegment {
+                        group_idx,
+                        base_file: Arc::new(base_file),
+                        unit_start,
+                        unit_end,
+                        kind: SegmentKind::RowRange {
+                            start: 0,
+                            end: row_count,
+                            step,
+                        },
+                    });
+                } else {
+                    push_file_segments(group_idx, file, positions, &mut segments, &mut total_units);
+                }
+            }
+        }
+
+        let startup_units = if workers == 1 {
+            total_units.max(1)
+        } else {
+            startup_claim_units(total_units, workers)
+        };
+        let mut slots = Vec::with_capacity(workers);
+        slots.resize_with(workers, ActiveClaimSlot::new);
+
+        Self {
+            segments,
+            total_units,
+            next_unit: AtomicU32::new(0),
+            startup_units,
+            slots,
+            epoch: Instant::now(),
+            split_floor_ns: DEFAULT_SPLIT_FLOOR_NS,
+            #[cfg(test)]
+            observer: active_execution_lifecycle_observer(),
+        }
+    }
     /// heap storage, temporary split-range coalescing workspace, and caller
     /// `extra_seed_bytes` against `reservation` BEFORE allocating, then builds
     /// a per-file coalesced [`MorselScheduler`] and reconciles `reservation`
@@ -824,6 +951,39 @@ impl MorselScheduler {
             let settled_bytes = base_reserved.saturating_add(retained_bytes);
             let _ = reservation.sync_exact(settled_bytes);
         }
+        Ok(sched)
+    }
+
+    /// Pre-admits scheduling structures against `reservation`, builds the
+    /// scheduler, and coalesces adjacent eligible spans from the same file,
+    /// partition, projection, and [`ClaimCoalesceBinding`] up to
+    /// `max_coalesced_units` while preserving work-stealing and cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` refuses
+    /// the scheduling footprint before allocation.
+    #[cfg(test)]
+    pub(crate) fn try_new_coalesced_reserved(
+        file_scan_config: &FileScanConfig,
+        worker_count: usize,
+        max_coalesced_units: u32,
+        extra_seed_bytes: usize,
+        reservation: &mut FusedReservation,
+    ) -> DataFusionResult<Self> {
+        let mut sched = Self::try_new_reserved(
+            file_scan_config,
+            worker_count,
+            extra_seed_bytes,
+            reservation,
+        )?;
+        coalesce_adjacent_eligible_segments(&mut sched.segments, max_coalesced_units.max(1));
+        sched.total_units = sched.segments.last().map_or(0, |s| s.unit_end);
+        sched.startup_units = if sched.slots.len() <= 1 {
+            sched.total_units.max(1)
+        } else {
+            startup_claim_units(sched.total_units, sched.slots.len())
+        };
         Ok(sched)
     }
 
@@ -1072,14 +1232,6 @@ impl MorselScheduler {
         Some(self.segments[self.segment_for_unit(lo)?].materialize(lo, hi))
     }
 
-    /// Reserves up to `max_granules` contiguous granules before opening them,
-    /// leaving unstarted tail granules stealable by idle peers.
-    fn advance_owner_bounded(&self, slot_idx: usize, max_granules: u32) -> Option<Morsel> {
-        let slot = &self.slots[slot_idx];
-        let (lo, hi) = slot.advance_bounded(max_granules)?;
-        Some(self.segments[self.segment_for_unit(lo)?].materialize(lo, hi))
-    }
-
     /// Pops a width-sized claim clipped to one physical segment (used by
     /// the unordered-LIMIT pilot before launching all workers).
     pub(crate) fn pop_pilot(&self) -> Option<Morsel> {
@@ -1100,29 +1252,6 @@ impl MorselScheduler {
         }
         let started = self.begin_claim(slot_idx)?;
         let morsel = self.advance_owner(slot_idx)?;
-        #[cfg(not(test))]
-        let _ = started;
-        #[cfg(test)]
-        let morsel = with_claim_guard(morsel, started.claim_guard);
-        Some(morsel)
-    }
-
-    /// Continues the worker's active claim or publishes fresh work on drain,
-    /// coalescing up to `max_granules` contiguous granules per stream while
-    /// preserving lock-free tail splitting for idle peers.
-    pub(crate) fn next_coalesced_for_worker(
-        &self,
-        worker_idx: usize,
-        max_granules: u32,
-    ) -> Option<Morsel> {
-        let slot_idx = worker_idx % self.slots.len();
-        if let Some(morsel) = self.advance_owner_bounded(slot_idx, max_granules) {
-            #[cfg(test)]
-            let morsel = with_claim_guard(morsel, self.enter_claim());
-            return Some(morsel);
-        }
-        let started = self.begin_claim(slot_idx)?;
-        let morsel = self.advance_owner_bounded(slot_idx, max_granules)?;
         #[cfg(not(test))]
         let _ = started;
         #[cfg(test)]
@@ -1174,11 +1303,14 @@ impl MorselScheduler {
 /// Accounts for the `Arc` inner allocation (`PartitionedFile` plus strong/weak
 /// reference counts), owned `ObjectMeta` strings (`location`, `e_tag`,
 /// `version`), `partition_values` vector and scalar heap bytes, optional
-/// `ordering` vector backing bytes, and the cloned `extensions` map backing table.
+/// `ordering` vector backing bytes, the cloned `extensions` map backing table,
+/// and the per-file `Arc<ScanCache>` inserted into `extensions`.
 fn partitioned_file_heap_bytes(file: &PartitionedFile) -> usize {
     const ARC_REFCOUNT_BYTES: usize = 2 * size_of::<usize>();
     const EXT_ENTRY_BYTES: usize =
         size_of::<(TypeId, Arc<dyn Any + Send + Sync>)>().saturating_add(1);
+    const SCAN_CACHE_ARC_BYTES: usize =
+        size_of::<vortex::layout::scan::v2::ScanCache>().saturating_add(ARC_REFCOUNT_BYTES);
 
     let arc_file_bytes = size_of::<PartitionedFile>().saturating_add(ARC_REFCOUNT_BYTES);
     let path_bytes = file.object_meta.location.as_ref().len();
@@ -1193,15 +1325,11 @@ fn partitioned_file_heap_bytes(file: &PartitionedFile) -> usize {
         .ordering
         .as_ref()
         .map_or(0, |o| o.len().saturating_mul(size_of::<PhysicalSortExpr>()));
-    let ext_entries = file.extensions.len();
-    let ext_buckets = if ext_entries == 0 {
-        0
-    } else {
-        ext_entries
-            .checked_next_power_of_two()
-            .unwrap_or(ext_entries)
-            .max(4)
-    };
+    let ext_entries = file.extensions.len().saturating_add(1);
+    let ext_buckets = ext_entries
+        .checked_next_power_of_two()
+        .unwrap_or(ext_entries)
+        .max(4);
     let ext_map_bytes = ext_buckets.saturating_mul(EXT_ENTRY_BYTES);
 
     arc_file_bytes
@@ -1211,6 +1339,7 @@ fn partitioned_file_heap_bytes(file: &PartitionedFile) -> usize {
         .saturating_add(partition_bytes)
         .saturating_add(ordering_bytes)
         .saturating_add(ext_map_bytes)
+        .saturating_add(SCAN_CACHE_ARC_BYTES)
 }
 
 /// Estimates conservative temporary workspace bytes allocated during
@@ -1531,14 +1660,11 @@ fn split_tail_segments(
     *total_units = cursor;
 }
 
-/// Appends one indivisible [`SegmentKind::WholeFile`] segment for `file`.
-///
-/// Leaves `ScanCache` unattached so `VortexSource`'s query-scoped
-/// `SharedScanCaches` shares one weak cache per file while keeping cached V2
-/// scan templates and synchronous resident range rebinding enabled.
+/// Appends one indivisible [`SegmentKind::WholeFile`] segment for `file` with a
+/// fresh query-scoped `ScanCache`.
 fn push_whole_file_segment(
     group_idx: usize,
-    file: PartitionedFile,
+    mut file: PartitionedFile,
     kind: SegmentKind,
     segments: &mut Vec<ClaimSegment>,
     total_units: &mut u32,
@@ -1548,6 +1674,8 @@ fn push_whole_file_segment(
     };
     let unit_start = *total_units;
     *total_units = unit_end;
+    let scan_cache = vortex::layout::scan::v2::ScanCache::default();
+    file.extensions.insert(scan_cache);
     segments.push(ClaimSegment {
         group_idx,
         base_file: Arc::new(file),
@@ -1589,11 +1717,8 @@ fn count_file_segments(file: &PartitionedFile) -> usize {
 }
 
 /// Appends one or more [`ClaimSegment`] entries for `file`, preserving any
-/// existing [`FileRange`] and [`VortexAccessPlan`].
-///
-/// Leaves `ScanCache` unattached so `VortexSource`'s query-scoped
-/// `SharedScanCaches` shares one weak cache across all ranges of `file` while
-/// allowing cached V2 scan templates and synchronous resident range rebinding.
+/// existing [`FileRange`] and [`VortexAccessPlan`] and attaching one
+/// query-scoped `ScanCache` shared across all claims of that file.
 fn push_file_segments(
     group_idx: usize,
     file: &PartitionedFile,
@@ -1605,7 +1730,10 @@ fn push_file_segments(
         return;
     }
 
-    let base_file = Arc::new(file.clone());
+    let scan_cache = vortex::layout::scan::v2::ScanCache::default();
+    let mut base_file = file.clone();
+    base_file.extensions.insert(scan_cache);
+    let base_file = Arc::new(base_file);
 
     if let Some(plan) = file.extensions.get::<VortexAccessPlan>() {
         if let Some(row_ranges) = plan.row_ranges() {
@@ -1683,6 +1811,121 @@ fn push_file_segments(
         unit_end,
         kind: SegmentKind::ByteRange { start, end, step },
     });
+}
+
+/// Returns `true` when `lhs` and `rhs` belong to the same file, partition,
+/// projection, and dictionary binding so adjacent spans may coalesce.
+#[cfg(test)]
+fn segments_share_binding(lhs: &ClaimSegment, rhs: &ClaimSegment) -> bool {
+    if lhs.group_idx != rhs.group_idx {
+        return false;
+    }
+    let lf = &lhs.base_file;
+    let rf = &rhs.base_file;
+    if lf.object_meta.location != rf.object_meta.location
+        || lf.object_meta.size != rf.object_meta.size
+        || lf.object_meta.e_tag != rf.object_meta.e_tag
+        || lf.object_meta.version != rf.object_meta.version
+        || lf.partition_values != rf.partition_values
+    {
+        return false;
+    }
+    let l_bind = lf.extensions.get::<ClaimCoalesceBinding>().copied();
+    let r_bind = rf.extensions.get::<ClaimCoalesceBinding>().copied();
+    if l_bind != r_bind {
+        return false;
+    }
+    let l_sel = lf
+        .extensions
+        .get::<VortexAccessPlan>()
+        .and_then(VortexAccessPlan::selection)
+        .is_some();
+    let r_sel = rf
+        .extensions
+        .get::<VortexAccessPlan>()
+        .and_then(VortexAccessPlan::selection)
+        .is_some();
+    !l_sel && !r_sel
+}
+
+/// Attempts to merge `rhs` into `lhs` when both are adjacent, share binding and
+/// file/partition identity, and stay within `max_units`.
+#[cfg(test)]
+fn try_merge_adjacent_segment(lhs: &mut ClaimSegment, rhs: &ClaimSegment, max_units: u32) -> bool {
+    if !segments_share_binding(lhs, rhs) {
+        return false;
+    }
+    let lhs_units = lhs.unit_end.saturating_sub(lhs.unit_start);
+    let rhs_units = rhs.unit_end.saturating_sub(rhs.unit_start);
+    let Some(merged_units) = lhs_units.checked_add(rhs_units) else {
+        return false;
+    };
+    if merged_units > max_units {
+        return false;
+    }
+    match (&mut lhs.kind, &rhs.kind) {
+        (
+            SegmentKind::RowRange {
+                end: lhs_end,
+                step: lhs_step,
+                ..
+            },
+            SegmentKind::RowRange {
+                start: rhs_start,
+                end: rhs_end,
+                step: rhs_step,
+            },
+        ) if *lhs_end == *rhs_start && *lhs_step == *rhs_step => {
+            *lhs_end = *rhs_end;
+            lhs.unit_end = lhs.unit_start.saturating_add(merged_units);
+            true
+        }
+        (
+            SegmentKind::ByteRange {
+                end: lhs_end,
+                step: lhs_step,
+                ..
+            },
+            SegmentKind::ByteRange {
+                start: rhs_start,
+                end: rhs_end,
+                step: rhs_step,
+            },
+        ) if *lhs_end == *rhs_start && *lhs_step == *rhs_step => {
+            *lhs_end = *rhs_end;
+            lhs.unit_end = lhs.unit_start.saturating_add(merged_units);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Coalesces adjacent eligible spans in-place up to `max_units`, renumbering
+/// contiguous global unit ranges `[unit_start..unit_end)`.
+#[cfg(test)]
+fn coalesce_adjacent_eligible_segments(segments: &mut Vec<ClaimSegment>, max_units: u32) {
+    if segments.len() <= 1 {
+        return;
+    }
+    let units0 = segments[0].unit_end.saturating_sub(segments[0].unit_start);
+    segments[0].unit_start = 0;
+    segments[0].unit_end = units0;
+    let mut write_idx = 0_usize;
+    for read_idx in 1..segments.len() {
+        let (head, tail) = segments.split_at_mut(read_idx);
+        if try_merge_adjacent_segment(&mut head[write_idx], &tail[0], max_units) {
+            continue;
+        }
+        write_idx += 1;
+        let units = tail[0].unit_end.saturating_sub(tail[0].unit_start);
+        let start = head[write_idx - 1].unit_end;
+        tail[0].unit_start = start;
+        tail[0].unit_end = start.saturating_add(units);
+        if write_idx != read_idx {
+            segments.swap(write_idx, read_idx);
+        }
+    }
+    segments.truncate(write_idx + 1);
 }
 
 #[cfg(test)]

@@ -5,19 +5,26 @@
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
-use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use tokio_util::sync::CancellationToken;
-use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
+use vortex::encodings::fastlanes::TileValidity;
 
 use super::aggregate::{ScalarAggAccumulator, ScalarAggState};
-use super::dictionary::front_light::SliceCodeCounter;
-use super::distinct::grouped_stream::DistinctPair;
-use super::distinct::owner_fold::{BoundedPairInsert, DistinctDedupScratch};
-use super::merge::table::MergeTable;
-use super::merge::{BYTE_HASHER_SEED, ByteArena, Int64GroupKey, MergeGroupKey, RiderKind, mix_u64};
+use super::merge::mix_u64;
 use super::spec::ScalarAggKind;
 use super::top_k::{BorrowedSortVal, StreamingTopK, TopKSortCol, TopKSpec};
+use crate::oracle::engine::FrontDecision;
+use crate::oracle::engine::block_store::BlockStore;
+use crate::oracle::engine::distinct::{DistinctArg, RiderInput, emit_distinct_pairs};
+use crate::oracle::engine::front_light::{
+    CodeFingerprints, CodeKeyWindow, CodeWindow, DictEntryValidity, FrontCostFacts, FrontLight,
+    FrontPlan,
+};
+use crate::oracle::engine::key::CodeRepresentative;
+use crate::oracle::engine::owner::OwnerFold;
+use crate::oracle::engine::region::{GroupKeyKind, OwnerPlan, OwnerRegion, ResultForm};
+use crate::oracle::engine::t1::{T1, T1Plan};
+use crate::oracle::engine::{DistinctDesc, FoldDesc, RecordDesc, SlotKind};
 use crate::oracle::hash_partition::PartitionPlan;
 use crate::oracle::memory::TrackedReservation;
 use crate::oracle::vortex_engine::agg_state::{AccSlot, AggKind};
@@ -26,9 +33,8 @@ use crate::oracle::vortex_engine::ingest::WorkerKeyState;
 use crate::oracle::vortex_engine::partitions::ScatterSpec;
 
 /// Verifies the integrated cost contract covering:
-/// 1. Actual-width sizing and compact-index promotion in [`DistinctDedupScratch`]
-///    and [`MergeTable`] (zero growth within admitted bounds and zero-allocation
-///    flat accessors).
+/// 1. Bounded [`T1`] pair ingestion, [`BlockStore`] partition handoff, and
+///    [`OwnerRegion`]/[`OwnerFold`] bounded merge on [`FoldDesc::try_distinct`].
 /// 2. Inline sparse touched-code tracking and dense transition in [`SliceCodeCounter`].
 /// 3. Zero-allocation inline [`ScalarAggAccumulator`] states (`<= 6` aggregates)
 ///    and deterministic multi-worker merge.
@@ -36,110 +42,154 @@ use crate::oracle::vortex_engine::partitions::ScatterSpec;
 ///    null mask, byte-arena compaction, and reusable `reset_with_cols`/`sort_in_place`.
 /// 5. In-memory L2 compaction in [`WorkerKeyState::with_compact_in_memory_budget`]
 ///    and bounded scatter cancellation polling on block rollover.
-fn verify_dedup_scratch_and_merge_table_contract(
-    pool: &Arc<dyn MemoryPool>,
-    arena: &ByteArena,
-    hasher: &LocalByteHasher,
-) {
-    for cap in [0usize, 1, 16, 64, 100, 112, 113, 256, 1024] {
-        let est = DistinctDedupScratch::<Int64GroupKey, i64>::estimate_capacity_bytes(cap);
-        let actual =
-            DistinctDedupScratch::<Int64GroupKey, i64>::with_capacity(cap).allocated_bytes();
-        assert_eq!(est, actual, "estimate must match actual for cap={cap}");
-    }
-    let fit_entries = DistinctDedupScratch::<Int64GroupKey, i64>::max_entries_for_bytes(4_224);
-    assert!(
-        fit_entries >= 100,
-        "compact index must fit >=100 pairs in 4224 bytes"
-    );
-    let mut tracked = TrackedReservation::new("contract_dedup", pool);
-    let mut dedup = DistinctDedupScratch::<Int64GroupKey, i64>::with_capacity(fit_entries);
-    tracked
-        .sync_exact(dedup.allocated_bytes())
-        .expect("reserve dedup");
-    for i in 0..fit_entries {
-        let i_i64 = i64::try_from(i).expect("index fits i64");
-        let key = Int64GroupKey(Some(i_i64 % 16));
-        let val = i_i64;
-        let gh = key.hash_key(arena, hasher);
-        let pair = DistinctPair {
-            key,
-            val,
-            pair_hash: mix_u64(gh ^ mix_u64(val.cast_unsigned())),
-        };
-        let outcome = dedup
-            .try_insert_pair_bounded(pair, fit_entries, arena, &mut tracked, 0)
-            .expect("insert within bound");
-        assert_eq!(outcome, BoundedPairInsert::Inserted);
-    }
-    assert!(
-        dedup.allocated_bytes() <= 4_224,
-        "bounded dedup must remain within budget"
-    );
-    let overflow_pair = DistinctPair {
-        key: Int64GroupKey(Some(999)),
-        val: 999,
-        pair_hash: mix_u64(999),
-    };
-    assert_eq!(
-        dedup
-            .try_insert_pair_bounded(overflow_pair, fit_entries, arena, &mut tracked, 0)
-            .expect("bounded overflow"),
-        BoundedPairInsert::Overflow
-    );
-    assert!(
-        dedup
-            .try_insert_pair(overflow_pair, arena, &mut tracked, 0)
-            .expect("promote to flat table")
-    );
-    assert_eq!(dedup.seen.len(), fit_entries + 1);
-    drop(dedup);
-    drop(tracked);
+fn verify_engine_distinct_t1_and_owner_contract(pool: &Arc<dyn MemoryPool>) {
+    let pair_desc = RecordDesc::try_new(2, 1, &[], None, false).expect("pair");
+    let acc_desc = RecordDesc::try_new(1, 1, &[SlotKind::Count, SlotKind::Count], Some(0), false)
+        .expect("acc");
+    let fold = FoldDesc::try_distinct(
+        pair_desc,
+        acc_desc,
+        DistinctDesc {
+            group_words: 1,
+            argument_words: 1,
+            tags: 1,
+            flags_word: None,
+            null_argument_bit: None,
+            count_slots: Arc::from([1]),
+        },
+    )
+    .expect("distinct fold");
+    assert!(size_of::<CodeRepresentative>() <= 8);
 
-    let rider_kinds = [RiderKind::CountStar];
-    let max_groups = MergeTable::<Int64GroupKey>::max_groups_for_bytes(8_192, 1, 1, false);
-    assert!(max_groups >= 100);
-    let mut m_tracked = TrackedReservation::new("contract_merge", pool);
-    let mut table = MergeTable::<Int64GroupKey>::with_capacity(max_groups, &rider_kinds, 1, false);
-    m_tracked
-        .sync_exact(table.allocated_bytes())
-        .expect("reserve merge table");
-    assert!(table.allocated_bytes() <= 8_192);
-    let table_ctx = crate::oracle::fused::merge::PartitionMergeContext::for_table_test(
-        &rider_kinds,
-        arena,
-        hasher,
-        pool,
-    );
-    for g in 0..64i64 {
-        let key = Int64GroupKey(Some(g));
-        let gh = key.hash_key(arena, hasher);
-        let (slot, inserted) = table
-            .try_probe_or_insert(key, gh, &table_ctx, &mut m_tracked, 0)
-            .expect("insert group");
-        assert!(inserted);
-        table.add_distinct_count(slot, 0, g.cast_unsigned() + 1);
+    let mut t1_storage = vec![0_u64; 16 * 1024];
+    let mut t1 = T1::try_open(
+        &mut t1_storage,
+        &fold.record,
+        T1Plan {
+            pinned_partition_bits: Some(3),
+            groups: 64,
+            ..T1Plan::default()
+        },
+    )
+    .expect("open T1");
+    let bs_res = TrackedReservation::new("contract_t1_bs", pool);
+    let mut store = BlockStore::new(8, fold.record.words(), bs_res).expect("block store");
+    let mut rec = vec![0_u64; fold.record.words()];
+    let rider = RiderInput::empty();
+    for g in 0..64_u64 {
+        let gk = [g];
+        let arg = [DistinctArg {
+            words: &[g + 1],
+            is_null: false,
+        }];
+        emit_distinct_pairs(&fold, &gk, 0, &arg, &rider, &mut rec, |r| {
+            t1.push(r, &mut store)
+        })
+        .expect("emit distinct pair");
     }
-    assert_eq!(table.keys().len(), 64);
-    assert_eq!(table.distinct_count(0, 0), 1);
-    assert_eq!(table.riders_for(0).len(), 1);
+    t1.finish(&mut store).expect("finish T1");
+
+    let fold_clone = fold.clone();
+    let rec_words = fold.accumulator.words();
+    let plan = OwnerPlan {
+        fold,
+        group_key: GroupKeyKind::UnsignedInt,
+        groups: 128,
+        rows: Some(64),
+        pbits: 3,
+        result: ResultForm::Runs,
+        dense: None,
+        owners: 1,
+        table_cap_override: None,
+        key_cmp: None,
+    };
+    let region_res = TrackedReservation::new("contract_owner", pool);
+    let region_bytes = plan.min_bytes().expect("min bytes").max(64 * 1024);
+    let region = OwnerRegion::try_open(region_res, region_bytes, &plan).expect("open owner region");
+    let cancel = CancellationToken::new();
+    let schedule: Vec<_> = (0..8_u32)
+        .map(|partition| crate::oracle::engine::owner::PartitionEntry {
+            partition,
+            input: &store,
+        })
+        .collect();
+    let mut owner_fold =
+        OwnerFold::try_open_two_round(plan, region, &schedule, None, cancel.clone()).expect("fold");
+    for part in 0..8_u32 {
+        owner_fold
+            .fold_partition(part, &store)
+            .expect("fold partition");
+    }
+    let out = owner_fold.finish().expect("finish owner fold");
+    let mut groups_visited = 0_usize;
+    super::distinct_exec::output::visit_owned_output_records(
+        &out,
+        ResultForm::Runs,
+        rec_words,
+        &cancel,
+        |_| {
+            groups_visited += 1;
+            Ok(())
+        },
+    )
+    .expect("visit owned records");
+    assert_eq!(groups_visited, 64);
+    drop(fold_clone);
 }
 
-fn verify_countwalk_and_scalar_agg_contract() {
-    let mut counter = SliceCodeCounter::default();
-    counter.prepare_for_dict(256);
+fn verify_countwalk_and_scalar_agg_contract(pool: &Arc<dyn MemoryPool>) {
+    let desc = RecordDesc::try_new(3, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), true)
+        .expect("desc");
+    let plan = FrontPlan::single_str(
+        desc.clone(),
+        0,
+        Some(1),
+        None,
+        true,
+        4,
+        FrontCostFacts::reference(),
+    )
+    .expect("front plan");
+    let mut front_buf = vec![0_u64; 1024];
+    let mut front = FrontLight::try_open(&mut front_buf, plan).expect("front open");
+    let mut t1_buf = vec![0_u64; 16 * 1024];
+    let mut t1 = T1::try_open(
+        &mut t1_buf,
+        &desc,
+        T1Plan {
+            pinned_partition_bits: Some(3),
+            groups: 16,
+            ..T1Plan::default()
+        },
+    )
+    .expect("t1 open");
+    let bs_res = TrackedReservation::new("contract_front_bs", pool);
+    let mut store = BlockStore::new(8, desc.words(), bs_res).expect("block store");
+    let fps: Vec<[u64; 2]> = (0..256_u64).map(|i| [i + 1, (i + 1) * 3]).collect();
     let sparse_codes = [1u32, 3, 5, 7, 1, 3];
-    counter
-        .consume_tile(PrimitiveTile {
-            values: &sparse_codes,
-            validity: TileValidity::AllValid,
-        })
-        .expect("consume sparse tile");
-    assert!(!counter.is_dense());
-    assert_eq!(counter.allocated_bytes(), 256 * size_of::<u32>());
-    assert_eq!(counter.touched().len(), 4);
-    counter.clear_touched();
-    assert!(counter.counts().iter().all(|&c| c == 0));
+    let key_win = CodeKeyWindow {
+        codes: &sparse_codes,
+        validity: TileValidity::AllValid,
+        dict_len: 256,
+        dict_id: 1,
+        dict_validity: DictEntryValidity::AllValid,
+        fingerprints: CodeFingerprints::ArcSlice(Arc::from(fps)),
+    };
+    let win = CodeWindow {
+        part_id: 0,
+        claim_rows: 256,
+        window_rows: sparse_codes.len() as u64,
+        bounds: 0..sparse_codes.len(),
+        selection: None,
+        keys: std::slice::from_ref(&key_win),
+    };
+    assert_eq!(
+        front.consume(win, &mut t1, &mut store).expect("consume"),
+        FrontDecision::Consumed
+    );
+    front.finish(&mut t1, &mut store).expect("front finish");
+    t1.finish(&mut store).expect("t1 finish");
+    assert_eq!(store.total_records(), 4);
 
     let scalar_aggs = [
         ScalarAggKind::CountStar,
@@ -308,11 +358,9 @@ fn verify_worker_compaction_and_cancel_contract(pool: &Arc<dyn MemoryPool>) {
 #[test]
 fn distinct_countwalk_topk_and_scalar_agg_contract() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
-    let arena = ByteArena::new();
-    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
 
-    verify_dedup_scratch_and_merge_table_contract(&pool, &arena, &hasher);
-    verify_countwalk_and_scalar_agg_contract();
+    verify_engine_distinct_t1_and_owner_contract(&pool);
+    verify_countwalk_and_scalar_agg_contract(&pool);
     verify_streaming_topk_contract(&pool);
     verify_worker_compaction_and_cancel_contract(&pool);
 

@@ -24,6 +24,7 @@ pub mod agg_state;
 #[cfg(not(feature = "test-support"))]
 pub(crate) mod agg_state;
 pub mod dict_eval;
+pub(crate) mod engine_exec;
 pub mod german_str;
 pub(crate) mod having;
 #[cfg(feature = "test-support")]
@@ -89,7 +90,7 @@ use self::ingest::{FixedPlusStrLane, SegmentScratchBufs, WorkerKeyState, WorkerS
 use self::key_layout::{CompactFixed64StrKey, GroupKey, KeyLayout};
 use self::memory::{IngestReservationPool, TrackedReservation};
 use self::merge::{MergeRunRequest, aggregate_output_partition_with_cancel};
-use self::morsel::{COALESCED_SCAN_GRANULES, MorselScheduler, file_scanned_bytes};
+use self::morsel::{MorselScheduler, file_scanned_bytes};
 use self::partitions::{
     FixedPlusStrPartitions, IngestOutput, IngestPartitions, PartitionInput, PartitionSlot,
 };
@@ -111,7 +112,7 @@ pub(crate) use super::fused::fuse_vortex_plans;
 /// Cloneable error wrapper for sharing ingest failures across output partitions
 /// through [`tokio::sync::OnceCell`].
 #[derive(Clone, Debug)]
-enum IngestError {
+pub(super) enum IngestError {
     /// Memory pool reservation limit exceeded during ingest.
     ResourcesExhausted(String),
     /// Internal execution failure during ingest.
@@ -230,6 +231,8 @@ pub(crate) struct VortexAggregateExec {
     remaining: Arc<AtomicUsize>,
     /// Shared once-cell executing the ingest stage once across all output partitions.
     ingest: SharedIngest,
+    /// Shared Phase-1 engine ingest state for eligible Wave 2 execution paths.
+    engine_ingest: engine_exec::SharedEngineIngest,
 }
 
 /// A cancelled execution relinquishes the plan's reference while active folds
@@ -323,6 +326,7 @@ impl VortexAggregateExec {
             abort_error: Arc::new(OnceLock::new()),
             remaining: Arc::new(AtomicUsize::new(output_partitions)),
             ingest: Arc::new(OnceCell::new()),
+            engine_ingest: Arc::new(OnceCell::new()),
         }
     }
 
@@ -361,6 +365,7 @@ impl VortexAggregateExec {
             abort_error: Arc::new(OnceLock::new()),
             remaining: Arc::new(AtomicUsize::new(self.spec.output_partitions)),
             ingest: Arc::new(OnceCell::new()),
+            engine_ingest: Arc::new(OnceCell::new()),
         })
     }
 
@@ -1571,10 +1576,7 @@ async fn run_ingest_worker(
                 0,
             )
         } else {
-            let Some(morsel) = shared
-                .scheduler
-                .next_coalesced_for_worker(worker_idx, COALESCED_SCAN_GRANULES)
-            else {
+            let Some(morsel) = shared.scheduler.next_for_worker(worker_idx) else {
                 range_opener.release();
                 break;
             };
@@ -2375,6 +2377,7 @@ impl ExecutionPlan for VortexAggregateExec {
             abort_error: Arc::new(OnceLock::new()),
             remaining: Arc::new(AtomicUsize::new(self.spec.output_partitions)),
             ingest: Arc::new(OnceCell::new()),
+            engine_ingest: Arc::new(OnceCell::new()),
         }))
     }
 
@@ -2397,6 +2400,20 @@ impl ExecutionPlan for VortexAggregateExec {
                 "VortexAggregateExec partition {partition} out of range ({})",
                 self.spec.output_partitions
             )));
+        }
+        if self.ingest.get().is_none() && engine_exec::is_eligible(&self.spec) {
+            return Ok(engine_exec::execute_plan(
+                engine_exec::EngineExecState {
+                    spec: Arc::clone(&self.spec),
+                    ingest_cell: Arc::clone(&self.engine_ingest),
+                    metrics: self.metrics.clone(),
+                    aborted: Arc::clone(&self.aborted),
+                    abort_error: Arc::clone(&self.abort_error),
+                    remaining: Arc::clone(&self.remaining),
+                },
+                partition,
+                context,
+            ));
         }
 
         let spec = Arc::clone(&self.spec);

@@ -1098,6 +1098,20 @@ struct Pass2BatchCtx<'a> {
     diag: Option<&'a TwoPassDiagCounters>,
 }
 
+impl Pass2BatchCtx<'_> {
+    /// Returns the narrower scalar-probing context view without shard ownership.
+    fn probe_ctx(&mut self) -> Pass2ScalarProbeCtx<'_> {
+        Pass2ScalarProbeCtx {
+            admission: self.admission,
+            aux_reservation: self.aux_reservation,
+            scratch: self.scratch,
+            admitted_rows: self.admitted_rows,
+            ctx: self.ctx,
+            cancel: self.cancel,
+        }
+    }
+}
+
 /// Executes one Pass-2 worker starting from `seed` and draining remaining
 /// morsels from `scheduler`.
 ///
@@ -1210,28 +1224,45 @@ fn pre_admit_pass2_aux(
     span_len: usize,
     include_tile_scratch: bool,
 ) -> DataFusionResult<usize> {
-    let cur_scratch = bctx.scratch.allocated_bytes();
+    let counts = (bctx.spec.group_scan_cols.len(), bctx.spec.riders.len());
+    let mut pctx = bctx.probe_ctx();
+    pre_admit_aux_buffers(&mut pctx, counts, span_len, include_tile_scratch)
+}
+
+/// Pre-admits worker auxiliary buffers (`tile_scratch`, `admitted_rows`, and
+/// column-reference vectors) against `aux_reservation` before allocating.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool refuses
+/// the projected auxiliary buffer bytes.
+fn pre_admit_aux_buffers(
+    pctx: &mut Pass2ScalarProbeCtx<'_>,
+    col_counts: (usize, usize),
+    span_len: usize,
+    include_tile_scratch: bool,
+) -> DataFusionResult<usize> {
+    let (num_group_cols, num_riders) = col_counts;
+    let cur_scratch = pctx.scratch.allocated_bytes();
     let tile_scratch_bytes = if include_tile_scratch
         && matches!(
-            bctx.admission,
+            pctx.admission,
             CompactAdmitSet::I64(_) | CompactAdmitSet::U64(_)
         ) {
         cur_scratch.max(size_of::<PrimitiveTileScratch<i64>>())
     } else {
         cur_scratch
     };
-    let next_admitted_cap = bctx.admitted_rows.capacity().max(span_len);
-    let admitted_growing = next_admitted_cap > bctx.admitted_rows.capacity();
+    let next_admitted_cap = pctx.admitted_rows.capacity().max(span_len);
+    let admitted_growing = next_admitted_cap > pctx.admitted_rows.capacity();
     let admitted_bytes = if admitted_growing {
-        bctx.admitted_rows
+        pctx.admitted_rows
             .capacity()
             .saturating_add(next_admitted_cap)
             .saturating_mul(size_of::<u32>())
     } else {
         next_admitted_cap.saturating_mul(size_of::<u32>())
     };
-    let num_group_cols = bctx.spec.group_scan_cols.len();
-    let num_riders = bctx.spec.riders.len();
     let aux_vecs_bytes = num_group_cols
         .saturating_mul(
             size_of::<BorrowedKeyVal<'_>>()
@@ -1244,20 +1275,16 @@ fn pre_admit_pass2_aux(
     let peak = tile_scratch_bytes
         .saturating_add(admitted_bytes)
         .saturating_add(aux_vecs_bytes);
-    bctx.aux_reservation.sync(peak)?;
+    pctx.aux_reservation.sync(peak)?;
     if admitted_growing {
-        bctx.admitted_rows
-            .reserve_exact(next_admitted_cap - bctx.admitted_rows.len());
+        pctx.admitted_rows
+            .reserve_exact(next_admitted_cap - pctx.admitted_rows.len());
     }
     let settled = tile_scratch_bytes
-        .saturating_add(
-            bctx.admitted_rows
-                .capacity()
-                .saturating_mul(size_of::<u32>()),
-        )
+        .saturating_add(pctx.admitted_rows.capacity().saturating_mul(size_of::<u32>()))
         .saturating_add(aux_vecs_bytes);
     if admitted_growing {
-        bctx.aux_reservation.sync_exact(settled)?;
+        pctx.aux_reservation.sync_exact(settled)?;
     }
     Ok(settled)
 }
@@ -1310,6 +1337,9 @@ fn consume_pass2_arrow_batch(
     if bctx.admitted_rows.is_empty() {
         return Ok(());
     }
+    if bctx.spec.group_computed_cols.iter().any(Option::is_some) {
+        return consume_pass2_arrow_batch_computed(rb, bctx);
+    }
     let group_arrays: Vec<&dyn Array> = bctx
         .spec
         .group_scan_cols
@@ -1339,6 +1369,130 @@ fn consume_pass2_arrow_batch(
     )
 }
 
+/// Evaluates computed group expressions ONLY on `bctx.admitted_rows` for an
+/// Arrow Pass-2 [`RecordBatch`] and aggregates the surviving compacted rows.
+fn consume_pass2_arrow_batch_computed(
+    rb: &RecordBatch,
+    bctx: &mut Pass2BatchCtx<'_>,
+) -> DataFusionResult<()> {
+    let take_idx = UInt32Array::from(bctx.admitted_rows.clone());
+    let surviving = bctx.admitted_rows.len();
+    let mut owned_groups: Vec<ArrayRef> = Vec::with_capacity(bctx.spec.group_scan_cols.len());
+    for (pos, &(scan_col, _)) in bctx.spec.group_scan_cols.iter().enumerate() {
+        let taken = arrow::compute::take(rb.column(scan_col).as_ref(), &take_idx, None)
+            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+        let final_arr = if let Some(comp) = bctx.spec.group_computed_col(pos) {
+            eval_computed_group_arrow(comp, &taken)?
+        } else {
+            taken
+        };
+        owned_groups.push(final_arr);
+    }
+    let mut owned_riders: Vec<Option<ArrayRef>> = Vec::with_capacity(bctx.spec.riders.len());
+    for r in &bctx.spec.riders {
+        owned_riders.push(match r.col_idx {
+            Some(scan_col) => Some(
+                arrow::compute::take(rb.column(scan_col).as_ref(), &take_idx, None)
+                    .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?,
+            ),
+            None => None,
+        });
+    }
+    let group_arrays: Vec<&dyn Array> = owned_groups.iter().map(Arc::as_ref).collect();
+    let rider_arrays: Vec<Option<&dyn Array>> =
+        owned_riders.iter().map(|o| o.as_deref()).collect();
+    if let Some(d) = bctx.diag
+        && group_arrays
+            .iter()
+            .any(|arr| is_varlen_arrow_type(arr.data_type()))
+    {
+        d.full_string_fallback_rows.add(surviving);
+    }
+    let seq_rows: Vec<u32> = (0..u32::try_from(surviving).unwrap_or(u32::MAX)).collect();
+    aggregate_admitted_arrow_rows(
+        &group_arrays,
+        &rider_arrays,
+        None,
+        &seq_rows,
+        bctx.shards,
+        bctx.cancel,
+    )
+}
+
+/// Evaluates one proven-infallible computed group expression onto a compacted
+/// Pass-2 surviving-rows Arrow array, using [`TwoPassComputedKernel`] when applicable.
+fn eval_computed_group_arrow(
+    comp: &TwoPassComputedGroupCol,
+    input_arr: &ArrayRef,
+) -> DataFusionResult<ArrayRef> {
+    if let Some(kernel) = comp.native_kernel
+        && let Some(out) = try_eval_native_computed_group(kernel, input_arr, &comp.output_dt)
+    {
+        return Ok(out);
+    }
+    let len = input_arr.len();
+    let batch = RecordBatch::try_new(Arc::clone(&comp.input_schema), vec![Arc::clone(input_arr)])?;
+    comp.expr.evaluate(&batch)?.into_array(len)
+}
+
+/// Evaluates [`TwoPassComputedKernel`] natively over surviving `Int32`/`Int64`/
+/// `TimestampSecond` arrays without constructing a `RecordBatch`.
+fn try_eval_native_computed_group(
+    kernel: TwoPassComputedKernel,
+    input_arr: &ArrayRef,
+    output_dt: &DataType,
+) -> Option<ArrayRef> {
+    match kernel {
+        TwoPassComputedKernel::TimestampSecondsPart { unit_sec, modulus } => {
+            let eval = |secs: i64| -> i32 {
+                i32::try_from(secs.div_euclid(unit_sec).rem_euclid(modulus))
+                    .unwrap_or_default()
+            };
+            let vals_i32: Vec<i32> = if let Some(a) = input_arr.as_any().downcast_ref::<Int32Array>()
+            {
+                a.values().iter().map(|&v| eval(i64::from(v))).collect()
+            } else if let Some(a) = input_arr.as_any().downcast_ref::<Int64Array>() {
+                a.values().iter().map(|&v| eval(v)).collect()
+            } else {
+                let a = input_arr.as_any().downcast_ref::<TimestampSecondArray>()?;
+                a.values().iter().map(|&v| eval(v)).collect()
+            };
+            let nulls = input_arr.nulls().cloned();
+            match output_dt {
+                DataType::Int32 => Some(Arc::new(Int32Array::new(vals_i32.into(), nulls))),
+                DataType::Int64 => Some(Arc::new(Int64Array::new(
+                    vals_i32.into_iter().map(i64::from).collect(),
+                    nulls,
+                ))),
+                DataType::Float64 => Some(Arc::new(Float64Array::new(
+                    vals_i32.into_iter().map(f64::from).collect(),
+                    nulls,
+                ))),
+                _ => None,
+            }
+        }
+        TwoPassComputedKernel::TimestampSecondsTrunc { step_sec } => {
+            if !matches!(output_dt, DataType::Timestamp(TimeUnit::Second, None)) {
+                return None;
+            }
+            let eval = |secs: i64| -> i64 { secs.div_euclid(step_sec).saturating_mul(step_sec) };
+            let vals_i64: Vec<i64> = if let Some(a) = input_arr.as_any().downcast_ref::<Int32Array>()
+            {
+                a.values().iter().map(|&v| eval(i64::from(v))).collect()
+            } else if let Some(a) = input_arr.as_any().downcast_ref::<Int64Array>() {
+                a.values().iter().map(|&v| eval(v)).collect()
+            } else {
+                let a = input_arr.as_any().downcast_ref::<TimestampSecondArray>()?;
+                a.values().iter().map(|&v| eval(v)).collect()
+            };
+            Some(Arc::new(TimestampSecondArray::new(
+                vals_i64.into(),
+                input_arr.nulls().cloned(),
+            )))
+        }
+    }
+}
+
 /// Decodes Pass-2 group columns for surviving rows of `struct_arr` over
 /// `base_span`, preserving zero-copy Vortex dictionary slices and returning
 /// `(col_inputs, reused_full_scalar)`.
@@ -1363,7 +1517,9 @@ fn decode_pass2_group_cols(
     let mut saw_full_string_fallback = false;
 
     for (pos, &(scan_col, _)) in bctx.spec.group_scan_cols.iter().enumerate() {
-        if pos == bctx.spec.scalar_group_pos
+        let comp_opt = bctx.spec.group_computed_col(pos);
+        if comp_opt.is_none()
+            && pos == bctx.spec.scalar_group_pos
             && let Some(arr) = scalar_arrow
         {
             col_inputs.push(Pass2ColData::Arrow(Arc::clone(arr)));
@@ -1378,27 +1534,30 @@ fn decode_pass2_group_cols(
                 .slice(base_off..base_off + base_len)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?
         };
-        let unwrapped = unwrap_shared(sliced.clone());
-        if let Some(dict_arr) = unwrapped.as_opt::<Dict>()
-            && let Some(dict_slice) = resolve_pass2_dict_values_slice(dict_arr.values(), bctx.ctx)?
-        {
-            let codes_arr = dict_arr.codes().clone();
-            let target_codes = if let Some(idx_arr) = take_indices {
-                codes_arr
-                    .take(idx_arr.clone())
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?
-            } else {
-                codes_arr
-            };
-            let arrow_codes = target_codes
-                .execute_arrow(None, bctx.ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let dict_slot = bctx.shards.register_worker_dict(dict_slice)?;
-            col_inputs.push(Pass2ColData::Dict {
-                codes: arrow_codes,
-                dict_slot,
-            });
-            continue;
+        if comp_opt.is_none() {
+            let unwrapped = unwrap_shared(sliced.clone());
+            if let Some(dict_arr) = unwrapped.as_opt::<Dict>()
+                && let Some(dict_slice) =
+                    resolve_pass2_dict_values_slice(dict_arr.values(), bctx.ctx)?
+            {
+                let codes_arr = dict_arr.codes().clone();
+                let target_codes = if let Some(idx_arr) = take_indices {
+                    codes_arr
+                        .take(idx_arr.clone())
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?
+                } else {
+                    codes_arr
+                };
+                let arrow_codes = target_codes
+                    .execute_arrow(None, bctx.ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let dict_slot = bctx.shards.register_worker_dict(dict_slice)?;
+                col_inputs.push(Pass2ColData::Dict {
+                    codes: arrow_codes,
+                    dict_slot,
+                });
+                continue;
+            }
         }
         let target = if let Some(idx_arr) = take_indices {
             sliced
@@ -1407,9 +1566,12 @@ fn decode_pass2_group_cols(
         } else {
             sliced
         };
-        let arrow_col = target
+        let mut arrow_col = target
             .execute_arrow(None, bctx.ctx)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        if let Some(comp) = comp_opt {
+            arrow_col = eval_computed_group_arrow(comp, &arrow_col)?;
+        }
         if is_varlen_arrow_type(arrow_col.data_type()) {
             saw_full_string_fallback = true;
         }
@@ -1463,7 +1625,10 @@ fn decode_pass2_rider_cols(
             .group_scan_cols
             .iter()
             .enumerate()
-            .find_map(|(pos, &(g_col, _))| (g_col == scan_col).then(|| (pos, &col_inputs[pos])))
+            .find_map(|(pos, &(g_col, _))| {
+                (g_col == scan_col && bctx.spec.group_computed_col(pos).is_none())
+                    .then(|| (pos, &col_inputs[pos]))
+            })
         {
             let is_full_span =
                 !use_take || (reused_full_scalar && g_pos == bctx.spec.scalar_group_pos);
@@ -1603,13 +1768,16 @@ fn consume_pass2_vortex_span(
 
     bctx.admitted_rows.clear();
     let base_aux = pre_admit_pass2_aux(bctx, base_len, true)?;
-    let scalar_arrow = probe_vortex_scalar_column(
-        struct_arr.unmasked_field(scalar_scan_col),
-        base_off,
-        base_len,
-        &base_ancestor,
-        bctx,
-    )?;
+    let scalar_arrow = {
+        let mut pctx = bctx.probe_ctx();
+        probe_vortex_scalar_column(
+            struct_arr.unmasked_field(scalar_scan_col),
+            base_off,
+            base_len,
+            &base_ancestor,
+            &mut pctx,
+        )?
+    };
 
     let surviving = bctx.admitted_rows.len();
     let rejected = base_len.saturating_sub(surviving);

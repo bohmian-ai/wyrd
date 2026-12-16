@@ -1323,3 +1323,103 @@ fn dict_hash_table_and_derived_str_eval_deduplicate_and_govern_memory() {
 fn sparse_and_out_of_order_prefix_delim_codes_never_cross_contaminate() {
     registry_and_cache::run_sparse_and_out_of_order_prefix_delim_codes_never_cross_contaminate();
 }
+
+/// Verifies `FrontCodedFingerprintsOwner` shares real byte lengths and
+/// emptiness metadata instead of reading dummy `"x"` views.
+#[test]
+fn front_coded_fingerprints_shares_lengths_and_emptiness() {
+    use arrow::array::Int32Array;
+    use arrow::datatypes::Field;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+    use vortex::array::dtype::{DType, Nullability};
+
+    use crate::oracle::vortex_scan::{
+        CachedFrontCodedFingerprintsEntry, VortexAttemptContext, oracle_vortex_session,
+        varbinview_from_front_coded_fingerprints_emptiness_for_test,
+    };
+    use crate::storage::file_cache::DictFingerprintTable;
+
+    let mut ctx = oracle_vortex_session().create_execution_ctx();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+    let attempt = VortexAttemptContext::new();
+    attempt.bind(None, Some(Arc::clone(&pool)));
+    let raw = VarBinViewArray::from_iter_bin([
+        b"".as_slice(),
+        [&[0_u8][..], "https://wyrd.io/café".as_bytes()]
+            .concat()
+            .as_slice(),
+        [&[0_u8][..], b"abc"].concat().as_slice(),
+    ])
+    .into_array();
+    let table = DictFingerprintTable {
+        fingerprints: vec![[1, 1], [2, 2], [3, 3]].into_boxed_slice(),
+        validity: None,
+    };
+    let entry = Arc::new(CachedFrontCodedFingerprintsEntry::new_for_test(table, raw));
+    let wrapped = varbinview_from_front_coded_fingerprints_emptiness_for_test(
+        &entry,
+        DType::Utf8(Nullability::NonNullable),
+        &attempt,
+    )
+    .expect("wrapped");
+    let mut res = MemoryConsumer::new("fc_len_test").register(&pool);
+    let len_arr = try_eval_native_byte_length(
+        &wrapped,
+        NativeKernel::ByteLength,
+        &DataType::Int32,
+        &mut res,
+        &mut ctx,
+    )
+    .expect("eval")
+    .expect("byte_lengths");
+    let field = Field::new("len", DataType::Int32, false);
+    let arrow_lens = len_arr
+        .execute_arrow(Some(&field), &mut ctx)
+        .expect("arrow");
+    let i32s = arrow_lens
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("i32");
+    assert_eq!(i32s.values(), &[0, 21, 3]);
+    let shared_eval = SharedDictEvalRegistry::new(&pool);
+    let shared_lens = shared_eval
+        .get_or_compute_byte_lengths(&wrapped, &mut ctx)
+        .expect("shared")
+        .expect("some");
+    assert!(Arc::ptr_eq(
+        &shared_lens.lengths,
+        entry.byte_lengths.as_arc()
+    ));
+    let codes = DictCodes::Primitive(PrimitiveArray::from_iter([0_u32, 1, 2, 0]));
+    let (emp_col, emp_res) = emptiness::try_eval_native_emptiness_dict(
+        (&codes, &Mask::new_true(4), &wrapped, 0, 4),
+        NativeKernel::IsNonEmpty,
+        &shared_eval,
+        &mut ctx,
+    )
+    .expect("emp")
+    .expect("some emp");
+    let VortexColumn::ArrowFallback { array: emp_rb, .. } = emp_col else {
+        panic!("expected ArrowFallback boolean column");
+    };
+    let bools = emp_rb
+        .as_any()
+        .downcast_ref::<arrow::array::BooleanArray>()
+        .expect("bool arr");
+    assert_eq!(
+        (0..4).map(|i| bools.value(i)).collect::<Vec<_>>(),
+        vec![false, true, true, false]
+    );
+    drop((
+        emp_rb,
+        emp_res,
+        shared_lens,
+        shared_eval,
+        arrow_lens,
+        res,
+        wrapped,
+        entry,
+    ));
+    assert_eq!(pool.reserved(), 0);
+}

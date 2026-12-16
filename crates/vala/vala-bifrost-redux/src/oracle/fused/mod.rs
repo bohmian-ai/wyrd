@@ -14,7 +14,6 @@ mod contract_tests;
 #[cfg(test)]
 mod cost_contracts;
 pub mod dictionary;
-pub mod distinct;
 pub(crate) mod distinct_exec;
 pub(crate) mod grouped_exec;
 pub(crate) mod keys;
@@ -146,6 +145,16 @@ pub(crate) mod worker_span {
             }
         }
         let _guard = WorkerHotLoopDepthGuard;
+        f()
+    }
+}
+
+/// Zero-cost release-build pass-through for [`worker_span`].
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) mod worker_span {
+    /// Executes `f` directly with zero overhead outside test builds.
+    #[inline]
+    pub(crate) fn run_in_worker_hot_loop_scope<R>(f: impl FnOnce() -> R) -> R {
         f()
     }
 }

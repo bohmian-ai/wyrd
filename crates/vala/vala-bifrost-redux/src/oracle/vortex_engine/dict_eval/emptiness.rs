@@ -48,7 +48,7 @@ fn is_target_col_expr(expr: &Arc<dyn PhysicalExpr>, col_idx: usize, col_name: &s
 /// Returns `true` when every reference to `(col_idx, col_name)` inside `expr`
 /// is strictly an emptiness (`= ''` / `<> ''`) or nullability (`IS [NOT] NULL`)
 /// predicate, so the column's dictionary does not need full string expansion.
-fn expr_uses_col_only_for_emptiness_or_nullability(
+pub(crate) fn expr_uses_col_only_for_emptiness_or_nullability(
     expr: &Arc<dyn PhysicalExpr>,
     col_idx: usize,
     col_name: &str,
@@ -388,12 +388,15 @@ pub(crate) fn length_and_emptiness_only_col_ids(
 }
 
 /// Extracts `(has_at_most_one_empty_entry, empty_code)` from all-valid
-/// front-coded length metadata or retained `FlatDict` values when available.
+/// front-coded length/fingerprint metadata or retained `FlatDict` values when available.
 fn fast_empty_code_info(values: &VortexArrayRef) -> Option<(bool, Option<u32>)> {
     if let Some(fc_lens) = crate::oracle::vortex_scan::extract_front_coded_lengths(values)
         && fc_lens.validity().is_none()
     {
         return Some((fc_lens.empty_count() <= 1, fc_lens.empty_code()));
+    }
+    if let Some(fp_entry) = crate::oracle::vortex_scan::extract_front_coded_fingerprints(values) {
+        return fp_entry.fast_empty_code_info();
     }
     let retained = crate::storage::file_cache::extract_retained_flat_dict(values)?;
     let flat = retained.flat();

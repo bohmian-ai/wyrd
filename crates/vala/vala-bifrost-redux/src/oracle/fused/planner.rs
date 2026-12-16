@@ -48,7 +48,9 @@ use super::aggregate_exec::FusedScalarAggregateExec;
 use super::dictionary::countwalk::{
     DictGroupAggKind, DictHavingCountFloor, DictTopKSpec, LengthMetric,
 };
-use super::distinct::{DistinctColSpec, DistinctValKind, FusedDistinctSpec, RiderColSpec};
+use super::distinct_exec::spec::{
+    DistinctColSpec, DistinctValKind, FusedDistinctSpec, RiderColSpec,
+};
 use super::distinct_exec::{FusedDistinctRidersExec, FusedDistinctRidersSpec};
 use super::grouped_exec::{FusedDictGroupExec, FusedDictGroupSpec};
 use super::keys::is_supported_group_key_type;
@@ -203,7 +205,7 @@ fn match_vortex_leaf(plan: &Arc<dyn ExecutionPlan>) -> Option<MatchedLeaf> {
         plan,
         LeafMatchOptions {
             push_filters: true,
-            compute_stats: false,
+            compute_stats: true,
         },
     )
 }
@@ -1602,14 +1604,35 @@ fn has_supported_two_pass_clauses(agg: &AggregateExec) -> bool {
             .all(|a| !a.is_distinct() && a.order_bys().is_empty())
 }
 
-/// Maps a `SortExec` expression through an optional projection back to an
-/// `AggregateExec` output column index.
-fn map_two_pass_sort_col(se: &PhysicalSortExpr, between_proj: Option<&[usize]>) -> Option<usize> {
+/// Maps a `SortExec` expression through an optional column slice projection
+/// back to an `AggregateExec` output column index.
+fn map_two_pass_sort_col_slice(
+    se: &PhysicalSortExpr,
+    between_proj: Option<&[usize]>,
+) -> Option<usize> {
     let idx = (se.expr.as_ref() as &dyn Any)
         .downcast_ref::<Column>()?
         .index();
     match between_proj {
         Some(m) => m.get(idx).copied(),
+        None => Some(idx),
+    }
+}
+
+/// Maps a `SortExec` expression through an optional projection between
+/// `AggregateExec` and `SortExec` back to an `AggregateExec` output column index.
+fn map_two_pass_sort_col(
+    se: &PhysicalSortExpr,
+    between_proj: Option<&BetweenAggProj<'_>>,
+) -> Option<usize> {
+    let idx = (se.expr.as_ref() as &dyn Any)
+        .downcast_ref::<Column>()?
+        .index();
+    match between_proj {
+        Some(BetweenAggProj::Simple(m)) => m.get(idx).copied(),
+        Some(BetweenAggProj::Computed(exprs)) => (exprs.get(idx)?.expr.as_ref() as &dyn Any)
+            .downcast_ref::<Column>()
+            .map(Column::index),
         None => Some(idx),
     }
 }
@@ -1631,7 +1654,7 @@ fn extract_two_pass_sort_orders(
     sort_exprs: &LexOrdering,
     outer_agg: &AggregateExec,
     group_len: usize,
-    between_proj: Option<&[usize]>,
+    between_proj: Option<&BetweenAggProj<'_>>,
 ) -> TwoPassSortOrders {
     let primary_se = sort_exprs.first();
     let primary_count_star_aggr_idx =
@@ -1680,67 +1703,19 @@ fn extract_two_pass_sort_orders(
     }
 }
 
-/// Matched two-pass riders, output aggregate mapping, and group columns.
-type TwoPassAggrAndGroupPlan = (
-    Vec<RiderColSpec>,
-    Vec<TwoPassOutputCol>,
-    Vec<(usize, DataType)>,
-);
-
-/// Matches all aggregates (primary `COUNT(*)` plus optional riders) and group
-/// columns of `bottom_agg` onto raw scan columns of `leaf`.
-fn match_two_pass_aggrs_and_groups(
-    bottom_agg: &AggregateExec,
-    primary_aggr_idx: usize,
-    group_len: usize,
-    leaf: &MatchedLeaf,
-) -> Option<TwoPassAggrAndGroupPlan> {
-    if !bottom_agg
-        .aggr_expr()
-        .get(primary_aggr_idx)
-        .is_some_and(is_count_star_aggr)
-    {
-        return None;
-    }
-
-    let mut riders: Vec<RiderColSpec> = Vec::new();
-    let mut aggr_col_map: Vec<TwoPassOutputCol> = Vec::with_capacity(bottom_agg.aggr_expr().len());
-    for (aggr_idx, aggr_expr) in bottom_agg.aggr_expr().iter().enumerate() {
-        if aggr_idx == primary_aggr_idx || is_count_star_aggr(aggr_expr) {
-            aggr_col_map.push(TwoPassOutputCol::CountStar);
-        } else {
-            let rider = match_two_pass_rider_aggr(aggr_expr, leaf)?;
-            let r_idx = riders.len();
-            riders.push(rider);
-            aggr_col_map.push(TwoPassOutputCol::Rider(r_idx));
-        }
-    }
-
-    let mut group_scan_cols = Vec::with_capacity(group_len);
-    for (g_expr, _) in bottom_agg.group_expr().expr() {
-        let composed = compose_expr_onto_raw(g_expr, leaf)?;
-        let col = (composed.as_ref() as &dyn Any).downcast_ref::<Column>()?;
-        let dt = leaf.raw_schema.field(col.index()).data_type().clone();
-        if !is_supported_two_pass_key_type(&dt) {
-            return None;
-        }
-        group_scan_cols.push((col.index(), dt));
-    }
-
-    Some((riders, aggr_col_map, group_scan_cols))
-}
-
 /// Evaluates the two-pass profitability & scalar-key selection gate
 /// (`second_read_pays`) from scan statistics, returning the winning pass-1
 /// scalar key position when profitable.
 fn select_two_pass_scalar_key(
     leaf: &MatchedLeaf,
     group_scan_cols: &[(usize, DataType)],
+    group_is_computed: &[bool],
     riders: &[RiderColSpec],
     pinned_scalar_pos: Option<usize>,
     retention_bound: usize,
 ) -> Option<usize> {
-    let scan_stats = leaf.file_scan_config.statistics();
+    let fsc_stats = leaf.file_scan_config.statistics();
+    let scan_stats = leaf.scan_stats.as_deref().unwrap_or(&fsc_stats);
     let estimated_rows = scan_stats.num_rows.get_value().copied();
     let avg_row_bytes = estimated_rows.and_then(|rows| {
         scan_stats
@@ -1751,11 +1726,18 @@ fn select_two_pass_scalar_key(
             .map(|bytes| (bytes / rows).max(1))
     });
     let num_raw_cols = leaf.raw_schema.fields().len().max(1);
+    let col_stats_aligned = scan_stats.column_statistics.len() == leaf.raw_schema.fields().len();
     let cost_columns: Vec<super::admission::TwoPassColumnCostInput> = group_scan_cols
         .iter()
-        .map(|(scan_idx, dt)| {
-            let col_stats = scan_stats.column_statistics.get(*scan_idx);
-            let distinct_count = col_stats.and_then(|c| c.distinct_count.get_value().copied());
+        .enumerate()
+        .map(|(pos, (scan_idx, dt))| {
+            let is_computed = group_is_computed.get(pos).copied().unwrap_or(false);
+            let col_stats = col_stats_aligned
+                .then(|| scan_stats.column_statistics.get(*scan_idx))
+                .flatten();
+            let distinct_count = (!is_computed)
+                .then(|| col_stats.and_then(|c| c.distinct_count.get_value().copied()))
+                .flatten();
             let null_count = col_stats.and_then(|c| c.null_count.get_value().copied());
             let default_width = super::admission::default_column_byte_width(dt);
             let avg_byte_width = match (avg_row_bytes, dt) {
@@ -1775,6 +1757,7 @@ fn select_two_pass_scalar_key(
                 distinct_count,
                 null_count,
                 avg_byte_width,
+                is_computed,
             }
         })
         .collect();
@@ -1845,7 +1828,7 @@ fn build_two_pass_output_mapping(
 
     let mut remapped_sort = Vec::with_capacity(sort_exprs.len());
     for se in sort_exprs {
-        if let Some(agg_col) = map_two_pass_sort_col(se, between_proj)
+        if let Some(agg_col) = map_two_pass_sort_col_slice(se, between_proj)
             && let Some(out_pos) = final_agg_indices.iter().position(|&c| c == agg_col)
         {
             remapped_sort.push(PhysicalSortExpr::new(
@@ -1876,15 +1859,18 @@ fn decline_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Execu
 fn peel_two_pass_agg_under_sort(
     sort_input: &Arc<dyn ExecutionPlan>,
     mut crossed_network_boundary: bool,
-) -> Option<(&AggregateExec, Option<Vec<usize>>, bool, bool)> {
+) -> Option<(&AggregateExec, Option<BetweenAggProj<'_>>, bool, bool)> {
     let mut cur = peel_exchange(sort_input);
     if cur.is_network_boundary() {
         cur = peel_exchange(cur.children().into_iter().next()?);
         crossed_network_boundary = true;
     }
-    let mut between_proj: Option<Vec<usize>> = None;
+    let mut between_proj: Option<BetweenAggProj<'_>> = None;
     if let Some(proj) = cur.downcast_ref::<ProjectionExec>() {
-        between_proj = Some(extract_simple_column_projection(proj)?);
+        between_proj = Some(match extract_simple_column_projection(proj) {
+            Some(cols) => BetweenAggProj::Simple(cols),
+            None => BetweenAggProj::Computed(proj.expr()),
+        });
         cur = peel_exchange(proj.input());
     }
     let has_having = if let Some(filter) = cur.downcast_ref::<FilterExec>() {
@@ -1962,7 +1948,7 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
         peel_two_pass_agg_under_sort(sort_input, crossed_network_boundary)?;
     let group_len = outer_agg.group_expr().expr().len();
     let orders =
-        extract_two_pass_sort_orders(&sort_exprs, outer_agg, group_len, between_proj.as_deref());
+        extract_two_pass_sort_orders(&sort_exprs, outer_agg, group_len, between_proj.as_ref());
     let (output_mode, bottom_agg) = match outer_agg.mode() {
         AggregateMode::Final | AggregateMode::FinalPartitioned => {
             if crossed_network_boundary || passes_through_network_boundary(outer_agg.input()) {
@@ -2003,47 +1989,28 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
     let Some(primary_aggr_idx) = orders.primary_count_star_aggr_idx else {
         return decline_two_pass_top_k(node);
     };
-    let Some((riders, aggr_col_map, group_scan_cols)) =
-        match_two_pass_aggrs_and_groups(bottom_agg, primary_aggr_idx, group_len, &leaf)
+    let Some((riders, aggr_col_map, parsed_groups)) =
+        parse_two_pass_aggrs_and_groups(bottom_agg, primary_aggr_idx, &leaf)
     else {
         return decline_two_pass_top_k(node);
     };
-    let Some(scalar_group_pos) = select_two_pass_scalar_key(
-        &leaf,
-        &group_scan_cols,
-        &riders,
-        orders.pinned_scalar_pos,
-        fetch.saturating_add(skip),
-    ) else {
-        return decline_two_pass_top_k(node);
+    let build_out = TwoPassBuildOutput {
+        between_proj: between_proj.as_ref(),
+        outer_proj_map: outer_proj_map.as_deref(),
+        outer_agg_schema: outer_agg.schema(),
+        sort_exprs: &sort_exprs,
+        out_schema: &out_schema,
+        pinned_scalar_pos: orders.pinned_scalar_pos,
     };
-    let Some((output_col_map, output_ordering)) = build_two_pass_output_mapping(
-        group_len,
+    build_fused_two_pass_plan(
+        leaf,
+        parsed_groups,
         &aggr_col_map,
-        &riders,
-        (between_proj.as_deref(), outer_proj_map.as_deref()),
-        &sort_exprs,
-        &out_schema,
-    ) else {
-        return decline_two_pass_top_k(node);
-    };
-
-    let has_filter = leaf.vortex_source.predicate().is_some();
-    Some(Arc::new(FusedTwoPassTopKExec::from_spec(
-        FusedTwoPassTopKSpec {
-            file_scan_config: leaf.file_scan_config,
-            vortex_source: leaf.vortex_source,
-            raw_schema: leaf.raw_schema,
-            group_scan_cols,
-            scalar_group_pos,
-            riders,
-            admission_spec,
-            output_col_map,
-            output_schema: out_schema,
-            output_ordering,
-            has_filter,
-        },
-    )))
+        riders,
+        admission_spec,
+        &build_out,
+    )
+    .or_else(|| decline_two_pass_top_k(node))
 }
 
 /// Matches a built-in ordinary scalar rider aggregate (`COUNT(col)`, `SUM(col)`,
@@ -2230,6 +2197,7 @@ const fn is_numeric_orderable_top_k_key(dt: &DataType) -> bool {
 }
 
 include!("planner/top_k_and_scalar.rs");
+include!("planner/two_pass_groups.rs");
 
 #[cfg(test)]
 mod tests;

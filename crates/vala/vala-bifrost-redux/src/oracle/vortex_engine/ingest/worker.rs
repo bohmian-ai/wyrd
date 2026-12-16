@@ -25,8 +25,10 @@ use super::super::memory::TrackedReservation;
 use super::super::partitions::{FlushedPart, PartitionScatter, SWWC_MAX_BUCKETS};
 use super::super::vector::WorkerScratch;
 use super::spill::{FRAME_INDEX_INIT_CAP, SPILL_IO_BUF_BYTES, SpillStore, spill_store_base_bytes};
-use super::swwc::{INGEST_SWWC_BURST, IngestRleSwwcStage, IngestSwwcStage, SwwcHeapScratch};
-use super::{FinishedWorkerParts, IngestSwwcRunStage, SegmentWorkBufs, l2_max_entries_for_budget};
+use super::swwc::{
+    INGEST_SWWC_BURST, IngestRleSwwcStage, IngestSwwcRunStage, IngestSwwcStage, SwwcHeapScratch,
+};
+use super::{FinishedWorkerParts, SegmentWorkBufs, l2_max_entries_for_budget};
 
 /// Outcome of probing a worker's L2 pre-aggregation table.
 enum L2Probe {
@@ -164,24 +166,22 @@ pub struct WorkerKeyState<K: GroupKey> {
     /// Running exact heap bytes across [`Self::completed_scatter_parts`].
     completed_scatter_bytes: usize,
     /// Active scatter block per radix partition.
-    pub(super) scatter_parts: Vec<PartitionScatter<K>>,
+    scatter_parts: Vec<PartitionScatter<K>>,
     /// Running exact heap bytes across [`Self::scatter_parts`].
     active_scatter_bytes: usize,
     /// Admitted logical record limit for each partition's active scatter block (`0` when unallocated).
     active_block_limits: Vec<usize>,
     /// Lazily allocated reusable heap SWWC staging when `num_partitions > 64`.
     swwc_heap: Option<SwwcHeapScratch<K>>,
-    /// Lazily allocated bounded two-home count-only pre-aggregation front.
-    pub(super) count_front: Option<super::super::key_layout::CountFront<K>>,
     /// Dedicated 1-slot `NULL` side accumulator for single-column nullable fixed keys.
     null_acc: Option<Vec<AccSlot>>,
     /// Number of aggregate expressions per group (`aggs.len()`).
     num_aggs: usize,
     /// Maximum distinct entries retained in the worker-local L2 hash table
     /// before flushing and transitioning to radix scatter mode.
-    pub(super) l2_max_entries: usize,
+    l2_max_entries: usize,
     /// Byte budget governing worker-local L2 and dense pre-aggregation.
-    pub(super) l2_budget_bytes: usize,
+    l2_budget_bytes: usize,
     /// Optional byte ceiling for in-memory L2 compaction before scatter (`0` disables).
     compact_in_memory_budget: usize,
     /// Bytes currently charged in [`Self::scatter_res`] for pre-admitted L2
@@ -202,14 +202,14 @@ pub struct WorkerKeyState<K: GroupKey> {
     spill_store: Option<SpillStore<K>>,
     /// Optional per-worker pre-admission reservation charged BEFORE checking
     /// out new scatter blocks and released once reconciled.
-    pub(super) scatter_res: Option<MemoryReservation>,
+    scatter_res: Option<MemoryReservation>,
     /// Batch-admitted headroom bytes currently held inside [`Self::scatter_res`]
     /// for an active SWWC flush or payload scatter chunk; always drained back to
     /// `0` when the batch finishes, aborts, or reconciles.
     scatter_credit: usize,
     /// Deferred `ResourcesExhausted` or cancellation error recorded when
     /// spill or scatter admission fails inside an infallible inner row loop.
-    pub(super) oom_err: Option<DataFusionError>,
+    oom_err: Option<DataFusionError>,
     /// Reusable left/right front-coded comparison scratch shared across probes.
     pub(super) cmp_scratch: super::super::german_str::StrComparisonScratch,
 }
@@ -314,9 +314,10 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 && scatter_spec.cols.is_empty()
             {
                 let avail_for_blocks = avail.saturating_sub(spill_store_base_bytes(num_parts));
-                let per_part = avail_for_blocks / num_parts.saturating_add(num_parts / 4).max(1);
+                let per_part_cap =
+                    avail_for_blocks / num_parts.saturating_add(num_parts / 4).max(1);
                 let num_vecs = 1 + usize::from(rle);
-                let mut per_vec = per_part / num_vecs;
+                let mut per_vec = per_part_cap / num_vecs;
                 if depot.is_some() && per_vec >= REGION_MIN {
                     per_vec = (per_vec / REGION_MIN) * REGION_MIN;
                 }
@@ -330,14 +331,15 @@ impl<K: GroupKey> WorkerKeyState<K> {
         let record_bytes = size_of::<K>()
             .saturating_add(aggs.len().saturating_mul(size_of::<AccSlot>()))
             .max(1) as u64;
-        let est_groups = (num_parts as u64)
+        let estimated_groups = (num_parts as u64)
             .saturating_mul(block_records[0] as u64)
             .max(1);
-        let working =
-            usize::try_from(t1_open_bytes(est_groups, record_bytes)).unwrap_or(usize::MAX);
+        let l2_working_budget =
+            usize::try_from(t1_open_bytes(estimated_groups, record_bytes)).unwrap_or(usize::MAX);
+        let scatter_reserve = num_parts.saturating_mul(8 * 1024);
         let l2_budget = match avail_after_dir {
-            Some(avail) => working.min(avail.saturating_sub(num_parts.saturating_mul(8 * 1024))),
-            None => working,
+            Some(avail) => l2_working_budget.min(avail.saturating_sub(scatter_reserve)),
+            None => l2_working_budget,
         };
         let l2_max_entries =
             l2_max_entries_for_budget(size_of::<K>(), aggs.len(), num_parts, l2_budget);
@@ -358,7 +360,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
             active_scatter_bytes: 0,
             active_block_limits: vec![0; num_parts * usize::from(num_parts > SWWC_MAX_BUCKETS)],
             swwc_heap: None,
-            count_front: None,
             null_acc: None,
             num_aggs: aggs.len(),
             l2_max_entries,
@@ -784,7 +785,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
     /// ownership through Phase 2 merge with zero transfer peak or gap.
     #[inline]
     pub(crate) fn take_scatter_reservation(&mut self) -> Option<TrackedReservation> {
-        self.drain_count_front();
         self.release_scatter_credit();
         let res = self.scatter_res.as_ref()?;
         if let Some(scratch) = self.swwc_heap.take() {
@@ -1090,7 +1090,16 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 }
             }
         }
-        self.push_scatter_rle_direct(p, key, 1);
+        let cur_limit = self.active_block_limit(p, true);
+        let part = &self.scatter_parts[p];
+        if (part.keys.len() >= cur_limit || (!part.keys.is_empty() && part.run_lens.is_empty()))
+            && !self.roll_scatter_block(p, 1, true)
+        {
+            return;
+        }
+        let part = &mut self.scatter_parts[p];
+        part.keys.push(key);
+        part.run_lens.push(1);
     }
 
     /// Appends a non-RLE burst of `keys` to partition `p`, rolling the active
@@ -1113,20 +1122,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
     #[inline]
     fn push_scatter_burst(&mut self, p: usize, keys: &[K], runs: Option<&[u16]>) {
         let with_rle = runs.is_some();
-        if self.oom_err.is_none() {
-            let limit = self.active_block_limit(p, with_rle);
-            let part = &mut self.scatter_parts[p];
-            if !part.keys.is_empty()
-                && part.run_lens.is_empty() != with_rle
-                && part.keys.len().saturating_add(keys.len()) <= limit
-            {
-                part.keys.extend_from_slice(keys);
-                if let Some(lengths) = runs {
-                    part.run_lens.extend_from_slice(lengths);
-                }
-                return;
-            }
-        }
         let mut start = 0;
         while start < keys.len() {
             if !self.roll_scatter_block(p, 1, with_rle) {
@@ -1274,7 +1269,20 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 }
             }
         }
-        self.push_scatter_rle_run_direct(p, key, run_len);
+        while run_len > 0 {
+            let chunk = u16::try_from(run_len.min(u64::from(u16::MAX))).expect("clamped to u16");
+            let cur_limit = self.active_block_limit(p, true);
+            let part = &self.scatter_parts[p];
+            if (part.keys.len() >= cur_limit || (!part.keys.is_empty() && part.run_lens.is_empty()))
+                && !self.roll_scatter_block(p, 1, true)
+            {
+                return;
+            }
+            let part = &mut self.scatter_parts[p];
+            part.keys.push(key);
+            part.run_lens.push(chunk);
+            run_len -= u64::from(chunk);
+        }
     }
 
     /// Batch-admits and rolls every touched payload partition in `part_counts`,
@@ -1662,7 +1670,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
     /// and recycles the full active block in place for both RLE and non-RLE
     /// burst blocks) before returning OOM.
     #[inline]
-    pub(super) fn roll_scatter_block(&mut self, p: usize, needed: usize, with_rle: bool) -> bool {
+    fn roll_scatter_block(&mut self, p: usize, needed: usize, with_rle: bool) -> bool {
         if self.oom_err.is_some() {
             return false;
         }
@@ -1743,10 +1751,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
             .swwc_heap
             .as_ref()
             .map_or(0, SwwcHeapScratch::allocated_bytes);
-        let count_front_bytes = self
-            .count_front
-            .as_ref()
-            .map_or(0, super::super::key_layout::CountFront::allocated_bytes);
         let null_side = self
             .null_acc
             .as_ref()
@@ -1760,7 +1764,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
             .saturating_add(self.completed_scatter_bytes)
             .saturating_add(self.active_scatter_bytes)
             .saturating_add(swwc_heap_bytes)
-            .saturating_add(count_front_bytes)
             .saturating_add(null_side);
         #[cfg(test)]
         debug_assert_eq!(total, self.exhaustive_allocated_bytes());
@@ -2211,7 +2214,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
         &mut self,
         key: K,
         hash: u64,
-        count: u64,
+        mut count: u64,
         aggs: &[AggKind],
         dicts: &[BorrowedDict],
         arena: &StrArena,
@@ -2235,7 +2238,20 @@ impl<K: GroupKey> WorkerKeyState<K> {
             return;
         }
         let p = self.partition_plan.partition_for_hash(hash);
-        self.push_scatter_rle_run_direct(p, key, count);
+        while count > 0 {
+            let chunk = u16::try_from(count.min(u64::from(u16::MAX))).expect("clamped to u16");
+            let cur_limit = self.active_block_limit(p, true);
+            let part = &self.scatter_parts[p];
+            if (part.keys.len() >= cur_limit || (!part.keys.is_empty() && part.run_lens.is_empty()))
+                && !self.roll_scatter_block(p, 1, true)
+            {
+                return;
+            }
+            let part = &mut self.scatter_parts[p];
+            part.keys.push(key);
+            part.run_lens.push(chunk);
+            count -= u64::from(chunk);
+        }
     }
 
     /// Probes or inserts `(key, hash)` in the worker's L2 pre-aggregation table,
@@ -2294,9 +2310,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
     /// via `.clear()` so repeated L2 flushes avoid reallocation churn.
     pub(crate) fn flush_l2_to_parts(&mut self, keep_alloc: bool) {
         self.release_scatter_credit();
-        if !keep_alloc {
-            self.drain_count_front();
-        }
         if self.l2_keys.is_empty() {
             return;
         }
@@ -2351,7 +2364,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
         worker_idx: u16,
         aggs: &[AggKind],
     ) -> DataFusionResult<FinishedWorkerParts<K>> {
-        self.drain_count_front();
         self.release_scatter_credit();
         self.take_oom_err()?;
         self.flush_l2_to_parts(false);

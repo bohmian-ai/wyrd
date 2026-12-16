@@ -44,20 +44,13 @@ use vortex::array::VortexSessionExecute as _;
 use vortex::encodings::fastlanes::PrimitiveTileScratch;
 use vortex_datafusion::{VortexAccessPlan, VortexScanBatch, VortexSource};
 
-#[cfg(test)]
-use super::dictionary::countwalk::CompactTopKRenderMetrics;
 use super::dictionary::countwalk::{
-    CompactCandidateExtractCtx, CompactEmitOpts, CompactFingerprintCollector,
-    CompactGlobalCountFloor, CompactHashBucketTable, CompactLateReduceCtx, CompactPartitionBlocks,
-    CompactTopKCandidate, CompactWorkerRegistry, DerivedDictKeyCache, DictGroupAccumulator,
-    DictGroupAggKind, DictHavingCountFloor, DictTopKSpec, EmitBatchOpts, MergeSlotRemapScratch,
-    compact_candidates_allocated_bytes, merge_and_emit_compact_top_k,
-    reduce_and_emit_compact_top_k_candidates,
+    DictGroupAccumulator, DictGroupAggKind, DictHavingCountFloor, DictTopKSpec, DictValuesSlice,
+    EmitBatchOpts, MergeSlotRemapScratch,
 };
-use super::dictionary::front_light::CodeTileScratch;
 use super::dictionary::{
-    CompactDictScanBatchCtx, DictFlushCtx, DictScanBatchCtx, DictWorkDiagnosticCounts,
-    RetainedDictState, consume_dict_scan_batch, consume_dict_scan_batch_compact,
+    CodeTileScratch, DictFlushCtx, DictScanBatchCtx, DictWorkDiagnosticCounts, RetainedDictState,
+    consume_dict_scan_batch,
 };
 use super::memory::{
     CancelOnDropGuard, FusedReservation, RetainedBatchStream, RetainedBatches,
@@ -73,12 +66,32 @@ use crate::oracle::profile::{
     BYTES_READ_METRIC, FILES_OPENED_METRIC, GENERIC_DECODE_SPANS_METRIC, SCANS_BUILT_METRIC,
     SEGMENTS_SCANNED_METRIC,
 };
-use crate::oracle::vortex_engine::dict_eval::{NativeKernel, detect_native_kernel};
-use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler, file_scanned_bytes};
+use crate::oracle::vortex_engine::morsel::{
+    Morsel, MorselScheduler, RunningClaim, file_scanned_bytes,
+};
 
 /// Minimum total cross-worker group count required to trigger parallel
 /// radix-partitioned merging by cached 64-bit hash.
 const PARALLEL_MERGE_THRESHOLD: usize = 16_384;
+
+/// Test-only counters tracking Top-K partition count, candidate pruning,
+/// boundary tie decodes, and compressed restart block spans.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TopKRenderMetrics {
+    /// Number of radix partitions executed.
+    pub(crate) radix_partitions: AtomicUsize,
+    /// Candidates skipped by the shared global count floor.
+    pub(crate) globally_eliminated_candidates: AtomicUsize,
+    /// Eliminated candidates that triggered payload rendering (expected `0`).
+    pub(crate) eliminated_output_renderings: AtomicUsize,
+    /// Surviving output rows whose string payload was materialized.
+    pub(crate) output_payload_renderings: AtomicUsize,
+    /// Boundary-tied candidates decoded solely for lexical tie comparison.
+    pub(crate) tie_comparison_decodes: AtomicUsize,
+    /// Maximum entries decoded from any front-coded restart block.
+    pub(crate) max_compressed_restart_entries: AtomicUsize,
+}
 
 /// Execution-local test instrumentation attached to [`FusedDictGroupExec`] to
 /// prove deterministic worker overlap, exact bounded worker spawning, and
@@ -99,7 +112,7 @@ pub(crate) struct DictExecTestHooks {
     pub(crate) cancel_override: Option<CancellationToken>,
     /// Execution-local late Top-K candidate reduction and string rendering
     /// counters.
-    pub(crate) compact_render_metrics: Arc<CompactTopKRenderMetrics>,
+    pub(crate) compact_render_metrics: Arc<TopKRenderMetrics>,
 }
 
 /// Immutable physical specification of one [`FusedDictGroupExec`].
@@ -645,31 +658,25 @@ fn expr_proven_independent_of_col(
     false
 }
 
-/// Returns the stable column ID (`PARQUET:field_id` or fallback file-schema
-/// column index) of `spec.source_scan_col` when it is **proven** eligible for
-/// front-coded fingerprint-only dictionary decoding on the compact Top-K path,
-/// or `None` when any pushed/residual predicate, projection expression,
-/// partition column, or unknown dependency could read the column's string
-/// bytes.
-#[must_use]
-pub(crate) fn prove_compact_hash_only_col_id(spec: &FusedDictGroupSpec) -> Option<u32> {
+/// Proven compact front-coded binding mode for single-column grouped execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompactFrontCodedBinding {
+    /// Column is untouched by pushed predicates and stays raw front-coded.
+    HashOnly(u32),
+    /// Pushed predicates touch the column strictly via emptiness/nullability.
+    EmptinessOnly(u32),
+}
+
+/// Resolves and validates the file-schema column index of `spec.source_scan_col`
+/// for compact front-coded decoding, ensuring no other projected expression reads it.
+fn resolve_compact_front_coded_col(
+    spec: &FusedDictGroupSpec,
+) -> Option<(usize, &arrow::datatypes::Field)> {
     use datafusion::physical_expr::expressions::Column;
 
-    if spec.key_expr.is_some() {
-        return None;
-    }
-    if !spec.aggs.iter().all(|agg| {
-        matches!(
-            agg,
-            DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol
-        )
-    }) {
-        return None;
-    }
     if !spec.file_scan_config.table_partition_cols().is_empty() {
         return None;
     }
-
     let file_schema = spec.file_scan_config.file_schema();
     let num_file_cols = file_schema.fields().len();
     let proj = spec.file_scan_config.file_source().projection();
@@ -686,10 +693,7 @@ pub(crate) fn prove_compact_hash_only_col_id(spec: &FusedDictGroupSpec) -> Optio
             idx
         }
     };
-    if table_col_idx >= num_file_cols {
-        return None;
-    }
-    let field = file_schema.field(table_col_idx);
+    let field = file_schema.fields().get(table_col_idx)?;
     if !matches!(
         field.data_type(),
         DataType::Utf8
@@ -698,79 +702,244 @@ pub(crate) fn prove_compact_hash_only_col_id(spec: &FusedDictGroupSpec) -> Optio
             | DataType::Binary
             | DataType::LargeBinary
             | DataType::BinaryView
-    ) {
+    ) || spec.source_field.data_type() != field.data_type()
+    {
         return None;
     }
-    if spec.source_field.data_type() != field.data_type() {
-        return None;
-    }
-
-    // Verify no other projected column expression reads or depends on this
-    // column (or has unknown dependencies).
     if let Some(proj_exprs) = proj {
         for (pos, pexpr) in proj_exprs.as_ref().iter().enumerate() {
-            if pos == spec.source_scan_col {
-                continue;
-            }
-            if !expr_proven_independent_of_col(
-                &pexpr.expr,
-                table_col_idx,
-                field.name(),
-                file_schema,
-            ) {
+            if pos != spec.source_scan_col
+                && !expr_proven_independent_of_col(
+                    &pexpr.expr,
+                    table_col_idx,
+                    field.name(),
+                    file_schema,
+                )
+            {
                 return None;
             }
         }
     }
+    Some((table_col_idx, field))
+}
 
-    // Verify every final pushed physical predicate is both:
-    // 1. proven independent of `(table_col_idx, field.name())`, and
-    // 2. natively convertible for Vortex pushdown (no residual Arrow filter
-    //    that would force `VortexScanBatch::Arrow` conversion of the grouped
-    //    column).
+/// Proves whether `spec`'s single string/binary source column can avoid full
+/// front-coded `FlatDict` expansion, returning either `HashOnly` or
+/// `EmptinessOnly` binding mode for `VortexAttemptContext`.
+#[must_use]
+pub(crate) fn prove_compact_front_coded_binding(
+    spec: &FusedDictGroupSpec,
+    allow_derived_and_same_col_aggs: bool,
+) -> Option<CompactFrontCodedBinding> {
+    if !allow_derived_and_same_col_aggs {
+        let plain_counts = spec.key_expr.is_none()
+            && spec.aggs.iter().all(|agg| {
+                matches!(
+                    agg,
+                    DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol
+                )
+            });
+        if !plain_counts {
+            return None;
+        }
+    }
+    let (table_col_idx, field) = resolve_compact_front_coded_col(spec)?;
+    let file_schema = spec.file_scan_config.file_schema();
     let vortex_pred = spec.vortex_source.predicate();
     let source_filter = spec.file_scan_config.file_source().filter();
     if spec.has_filter && vortex_pred.is_none() && source_filter.is_none() {
         return None;
     }
     let converter = crate::oracle::vortex_scan::oracle_expression_converter();
+    let mut needs_emptiness = false;
     for pred in vortex_pred.into_iter().chain(source_filter.as_ref()) {
-        if !expr_proven_independent_of_col(pred, table_col_idx, field.name(), file_schema) {
-            return None;
-        }
         if !matches!(converter.try_convert(pred, file_schema), Ok(Some(_))) {
             return None;
         }
+        if !expr_proven_independent_of_col(pred, table_col_idx, field.name(), file_schema) {
+            if allow_derived_and_same_col_aggs
+                && crate::oracle::vortex_engine::dict_eval::expr_uses_col_only_for_emptiness_or_nullability(
+                    pred,
+                    table_col_idx,
+                    field.name(),
+                )
+            {
+                needs_emptiness = true;
+            } else {
+                return None;
+            }
+        }
     }
-
     let col_id = field
         .metadata()
         .get(crate::tables::fields::PARQUET_FIELD_ID)
         .and_then(|raw| raw.parse::<u32>().ok())
         .unwrap_or_else(|| u32::try_from(table_col_idx).unwrap_or(u32::MAX));
-    Some(col_id)
+    Some(if needs_emptiness {
+        CompactFrontCodedBinding::EmptinessOnly(col_id)
+    } else {
+        CompactFrontCodedBinding::HashOnly(col_id)
+    })
 }
 
-/// Pulls the next [`VortexScanBatch`] from `stream_mutex` while honoring
-/// cooperative cancellation on both lock acquisition and stream polling.
+/// Binds any proven compact front-coded mode on `spec.vortex_source` for
+/// `FrontLight` (`allow_derived_and_same_col_aggs = false`) or `CountWalk`
+/// (`true`), returning `(guard, allow_fingerprint_only)`.
+#[must_use]
+pub(crate) fn bind_compact_front_coded_guard(
+    spec: &FusedDictGroupSpec,
+    allow_derived_and_same_col_aggs: bool,
+) -> (Option<crate::oracle::vortex_scan::HashOnlyColsGuard>, bool) {
+    match prove_compact_front_coded_binding(spec, allow_derived_and_same_col_aggs) {
+        Some(CompactFrontCodedBinding::HashOnly(col_id)) => (
+            Some(crate::oracle::vortex_scan::scoped_bind_hash_only_cols(
+                &spec.vortex_source,
+                [col_id],
+            )),
+            true,
+        ),
+        Some(CompactFrontCodedBinding::EmptinessOnly(col_id)) => (
+            Some(
+                crate::oracle::vortex_scan::scoped_bind_hash_only_emptiness_cols(
+                    &spec.vortex_source,
+                    [col_id],
+                ),
+            ),
+            true,
+        ),
+        None => (None, false),
+    }
+}
+
+/// Returns the stable column ID (`PARQUET:field_id` or fallback file-schema
+/// column index) of `spec.source_scan_col` when it is **proven** eligible for
+/// front-coded fingerprint-only dictionary decoding on the compact Top-K path.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn prove_compact_hash_only_col_id(spec: &FusedDictGroupSpec) -> Option<u32> {
+    match prove_compact_front_coded_binding(spec, false) {
+        Some(CompactFrontCodedBinding::HashOnly(col_id)) => Some(col_id),
+        _ => None,
+    }
+}
+
+/// Maximum rows per coalesced intra-file `RowRange` morsel claim (`32,768`
+/// rows, leaving remaining granules stealable by idle workers).
+const GROUPED_CLAIM_MAX_ROWS: u64 = 32_768;
+
+/// Maximum bytes per coalesced intra-file `ByteRange` morsel claim (`8 MiB`).
+const GROUPED_CLAIM_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Minimum known rows in a file before intra-file row-range parallelism splits
+/// whole files across multiple workers (`4 * 8,192` zone granules).
+const MIN_PARALLEL_INTRA_FILE_ROWS: u64 = 32_768;
+
+/// Cooperative state of a shared scan stream so polling never holds any lock
+/// across an `.await` boundary.
+enum SharedStreamState {
+    /// Stream is idle and ready for the next polling worker.
+    Idle(BoxedScanBatchStream),
+    /// One worker currently owns the stream while awaiting `Stream::next`.
+    Polling,
+    /// Stream reached EOF, errored, or was aborted on cancellation.
+    Exhausted,
+}
+
+/// Shared scan stream synchronized without holding any lock across `.await`.
+struct SharedScanStream {
+    state: std::sync::Mutex<SharedStreamState>,
+    ready: tokio::sync::Notify,
+}
+
+impl SharedScanStream {
+    /// Wraps `stream` in a cooperative lock-free-across-await shared slot.
+    fn new(stream: BoxedScanBatchStream) -> Self {
+        Self {
+            state: std::sync::Mutex::new(SharedStreamState::Idle(stream)),
+            ready: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+/// Drop guard resetting [`SharedStreamState::Polling`] to [`SharedStreamState::Exhausted`]
+/// if a polling task is cancelled or dropped mid-await.
+struct SharedStreamPollGuard<'a> {
+    shared: &'a SharedScanStream,
+    armed: bool,
+}
+
+impl Drop for SharedStreamPollGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut guard) = self.shared.state.lock() {
+                *guard = SharedStreamState::Exhausted;
+            }
+            self.shared.ready.notify_waiters();
+        }
+    }
+}
+
+/// Acquires exclusive ownership of the underlying stream without holding any
+/// lock across `.await`, returning `None` once the stream is exhausted.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation or internal lock poisoning.
+async fn acquire_shared_stream(
+    shared: &SharedScanStream,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<Option<BoxedScanBatchStream>> {
+    loop {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        let notified = shared.ready.notified();
+        tokio::pin!(notified);
+        {
+            let mut guard = shared.state.lock().map_err(|_| {
+                DataFusionError::Internal("shared scan stream lock poisoned".to_owned())
+            })?;
+            match std::mem::replace(&mut *guard, SharedStreamState::Polling) {
+                SharedStreamState::Idle(stream) => return Ok(Some(stream)),
+                SharedStreamState::Exhausted => {
+                    *guard = SharedStreamState::Exhausted;
+                    return Ok(None);
+                }
+                SharedStreamState::Polling => {
+                    notified.as_mut().enable();
+                }
+            }
+        }
+        match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                () = token.cancelled() => {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                () = notified => {}
+            },
+            None => notified.await,
+        }
+    }
+}
+
+/// Pulls the next [`VortexScanBatch`] from `shared` while honoring cooperative
+/// cancellation and never holding any lock across `.await`.
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError::Execution`] on cancellation or propagates any
 /// stream error.
 async fn next_shared_scan_batch(
-    stream_mutex: &tokio::sync::Mutex<BoxedScanBatchStream>,
+    shared: &SharedScanStream,
     cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<Option<VortexScanBatch>> {
-    let mut guard = match cancel {
-        Some(token) => tokio::select! {
-            biased;
-            () = token.cancelled() => {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            g = stream_mutex.lock() => g,
-        },
-        None => stream_mutex.lock().await,
+    let Some(mut stream) = acquire_shared_stream(shared, cancel).await? else {
+        return Ok(None);
+    };
+    let mut poll_guard = SharedStreamPollGuard {
+        shared,
+        armed: true,
     };
     let next_item = match cancel {
         Some(token) => tokio::select! {
@@ -778,11 +947,24 @@ async fn next_shared_scan_batch(
             () = token.cancelled() => {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
-            item = guard.next() => item,
+            item = stream.next() => item,
         },
-        None => guard.next().await,
+        None => stream.next().await,
     };
-    drop(guard);
+    {
+        let mut guard = shared.state.lock().map_err(|_| {
+            DataFusionError::Internal("shared scan stream lock poisoned".to_owned())
+        })?;
+        match &next_item {
+            Some(Ok(_)) => *guard = SharedStreamState::Idle(stream),
+            None | Some(Err(_)) => *guard = SharedStreamState::Exhausted,
+        }
+    }
+    poll_guard.armed = false;
+    match &next_item {
+        Some(Ok(_)) => shared.ready.notify_one(),
+        None | Some(Err(_)) => shared.ready.notify_waiters(),
+    }
     next_item.transpose()
 }
 
@@ -807,10 +989,9 @@ struct SharedFileScanSlot {
     partition_values: Vec<datafusion::scalar::ScalarValue>,
     /// Coalesced [`PartitionedFile`] covering `[span_start..span_end)`.
     coalesced_file: PartitionedFile,
-    /// Lazily opened single-flight scan stream guarded by an async mutex so
-    /// multiple workers pull distinct [`VortexScanBatch`]es concurrently
-    /// without opening duplicate scans.
-    stream: tokio::sync::OnceCell<tokio::sync::Mutex<BoxedScanBatchStream>>,
+    /// Lazily opened single-flight scan stream guarded without holding any
+    /// lock across `.await`, allowing multiple workers to pull batches safely.
+    stream: tokio::sync::OnceCell<SharedScanStream>,
 }
 
 /// Per-pass registry of [`SharedFileScanSlot`]s keyed by physical file
@@ -1097,7 +1278,7 @@ impl SharedFileScanPool {
         self.slots_by_location.values().map(Vec::len).sum()
     }
 
-    /// Returns the shared async stream mutex for the coalesced slot containing
+    /// Returns the shared scan stream for the coalesced slot containing
     /// `morsel`'s exact byte range, opening that slot's Vortex scan at most
     /// once across all workers and crediting `counts` only to the single worker
     /// that opens it.
@@ -1114,7 +1295,7 @@ impl SharedFileScanPool {
         file_scan_config: &FileScanConfig,
         cancel: Option<&CancellationToken>,
         counts: &mut WorkerScanCounts,
-    ) -> DataFusionResult<Option<&'a tokio::sync::Mutex<BoxedScanBatchStream>>> {
+    ) -> DataFusionResult<Option<&'a SharedScanStream>> {
         if morsel.file.extensions.get::<VortexAccessPlan>().is_some() {
             return Ok(None);
         }
@@ -1137,7 +1318,7 @@ impl SharedFileScanPool {
             return Ok(None);
         };
         let mut opened_here = false;
-        let stream_mutex = slot
+        let shared_stream = slot
             .stream
             .get_or_try_init(|| async {
                 let open_fut = vortex_source.open_scan_batches(
@@ -1157,7 +1338,7 @@ impl SharedFileScanPool {
                     None => open_fut.await?,
                 };
                 opened_here = true;
-                Ok::<_, DataFusionError>(tokio::sync::Mutex::new(batch_stream))
+                Ok::<_, DataFusionError>(SharedScanStream::new(batch_stream))
             })
             .await?;
         if opened_here {
@@ -1167,7 +1348,489 @@ impl SharedFileScanPool {
                 .bytes_read
                 .saturating_add(file_scanned_bytes(&slot.coalesced_file));
         }
-        Ok(Some(stream_mutex))
+        Ok(Some(shared_stream))
+    }
+}
+
+/// Resolves known row count for `file` from [`VortexAccessPlan`], attached
+/// statistics, or already-cached opened Vortex file metadata without IO.
+fn resolve_known_file_rows(
+    file: &PartitionedFile,
+    vortex_source: &VortexSource,
+    object_store: &Arc<dyn ObjectStore>,
+) -> Option<u64> {
+    if let Some(plan) = file.extensions.get::<VortexAccessPlan>() {
+        if let Some(ranges) = plan.row_ranges() {
+            let sum: u64 = ranges.iter().map(|r| r.end.saturating_sub(r.start)).sum();
+            return Some(sum);
+        }
+        if plan.selection().is_some() {
+            return None;
+        }
+    }
+    if let Some(rows) = file
+        .statistics
+        .as_ref()
+        .and_then(|s| s.num_rows.get_value().copied())
+    {
+        return Some(u64::try_from(rows).unwrap_or(u64::MAX));
+    }
+    crate::oracle::vortex_scan::lookup_cached_opened_vortex_file(
+        vortex_source.vortex_session(),
+        object_store,
+        file,
+    )
+    .map(|cached| cached.file().row_count())
+}
+
+/// Returns `true` when `filtered_config` benefits from independent intra-file
+/// row-range parallel scans instead of coalesced [`SharedFileScanPool`] streams.
+fn is_parallel_row_range_eligible(
+    filtered_config: &FileScanConfig,
+    vortex_source: &VortexSource,
+    object_store: &Arc<dyn ObjectStore>,
+    target_partitions: usize,
+) -> bool {
+    if target_partitions <= 1 {
+        return false;
+    }
+    let mut total_files = 0_usize;
+    let mut total_bytes = 0_u64;
+    let mut max_file_rows = 0_u64;
+    let mut any_rows_known = false;
+    for fg in &filtered_config.file_groups {
+        for file in fg.files() {
+            if file.range.is_some() {
+                return false;
+            }
+            if let Some(plan) = file.extensions.get::<VortexAccessPlan>()
+                && plan.selection().is_some()
+                && plan.row_ranges().is_none()
+            {
+                return false;
+            }
+            total_files = total_files.saturating_add(1);
+            total_bytes = total_bytes.saturating_add(file.object_meta.size);
+            if let Some(rows) = resolve_known_file_rows(file, vortex_source, object_store) {
+                any_rows_known = true;
+                max_file_rows = max_file_rows.max(rows);
+            }
+        }
+    }
+    if total_files == 0 || total_files >= target_partitions {
+        return false;
+    }
+    max_file_rows >= MIN_PARALLEL_INTRA_FILE_ROWS
+        || (total_files == 1 && !any_rows_known && total_bytes >= 1024 * 1024)
+}
+
+/// Computes an adaptive worker budget bounded by `target_partitions`, input
+/// work volume, and available memory-pool headroom.
+fn choose_adaptive_scan_workers(
+    filtered_config: &FileScanConfig,
+    vortex_source: &VortexSource,
+    object_store: &Arc<dyn ObjectStore>,
+    target_partitions: usize,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    per_worker_min_bytes: usize,
+    parallel_row_range: bool,
+) -> usize {
+    let target = target_partitions.max(1);
+    let mut total_files = 0_usize;
+    let mut total_bytes = 0_u64;
+    let mut total_known_rows = 0_u64;
+    let mut any_rows_known = false;
+    let mut any_byte_split = false;
+    for fg in &filtered_config.file_groups {
+        for file in fg.files() {
+            total_files = total_files.saturating_add(1);
+            total_bytes = total_bytes.saturating_add(file.object_meta.size);
+            if file.range.is_some() {
+                any_byte_split = true;
+            }
+            if let Some(rows) = resolve_known_file_rows(file, vortex_source, object_store) {
+                any_rows_known = true;
+                total_known_rows = total_known_rows.saturating_add(rows);
+            }
+        }
+    }
+    let work_cap = if parallel_row_range {
+        let work_units = if any_rows_known {
+            (total_known_rows / 16_384).max(total_files as u64)
+        } else {
+            (total_bytes / (256 * 1024)).max(total_files as u64)
+        };
+        usize::try_from(work_units.max(1)).unwrap_or(usize::MAX)
+    } else if any_rows_known && total_known_rows <= 16_384 && !any_byte_split {
+        total_files.max(1)
+    } else {
+        target
+    };
+    let mem_cap = match pool.memory_limit() {
+        MemoryLimit::Finite(limit) => {
+            let avail = limit.saturating_sub(pool.reserved());
+            (avail / per_worker_min_bytes.max(1)).max(1)
+        }
+        MemoryLimit::Infinite | MemoryLimit::Unknown => target,
+    };
+    target.min(work_cap).min(mem_cap).max(1)
+}
+
+/// Initial worker seed assignment for either independent parallel row-range
+/// execution (`Claim`) or per-file / pooled morsel execution (`Morsel`).
+enum GroupedWorkerSeed {
+    Claim(RunningClaim),
+    Morsel(Box<Morsel>),
+}
+
+/// Prepared scan scheduler, optional shared pool, and worker seed assignments.
+struct PreparedGroupedScan {
+    scheduler: Arc<MorselScheduler>,
+    scan_pool: Arc<SharedFileScanPool>,
+    seeds: Vec<(usize, GroupedWorkerSeed)>,
+    parallel_row_range: bool,
+    reservation: FusedReservation,
+}
+
+impl PreparedGroupedScan {
+    /// Reserves scheduler/pool metadata and pre-claims worker seeds.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`DataFusionError::ResourcesExhausted`] if `pool` refuses
+    /// scheduler or scan-pool pre-admission.
+    fn try_new(
+        filtered_config: &FileScanConfig,
+        vortex_source: &VortexSource,
+        object_store: &Arc<dyn ObjectStore>,
+        target_partitions: usize,
+        pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+        per_worker_min_bytes: usize,
+        res_label: &str,
+    ) -> DataFusionResult<Option<Self>> {
+        let parallel_row_range = is_parallel_row_range_eligible(
+            filtered_config,
+            vortex_source,
+            object_store,
+            target_partitions,
+        );
+        let worker_budget = choose_adaptive_scan_workers(
+            filtered_config,
+            vortex_source,
+            object_store,
+            target_partitions,
+            pool,
+            per_worker_min_bytes,
+            parallel_row_range,
+        );
+        let mut reservation = FusedReservation::new(res_label, pool);
+        let seed_bytes = worker_budget.saturating_mul(size_of::<(usize, GroupedWorkerSeed)>());
+        let (scheduler, scan_pool, seeds) = if parallel_row_range {
+            let sched = Arc::new(MorselScheduler::try_new_row_partitioned_reserved(
+                filtered_config,
+                worker_budget,
+                seed_bytes,
+                &mut reservation,
+                |file| resolve_known_file_rows(file, vortex_source, object_store),
+            )?);
+            let s_pool = Arc::new(SharedFileScanPool::empty());
+            let seeds: Vec<(usize, GroupedWorkerSeed)> = (0..worker_budget)
+                .filter_map(|w| {
+                    MorselScheduler::claim_for_worker(&sched, w)
+                        .map(|c| (w, GroupedWorkerSeed::Claim(c)))
+                })
+                .collect();
+            (sched, s_pool, seeds)
+        } else {
+            let sched = Arc::new(MorselScheduler::try_new_per_file_reserved(
+                filtered_config,
+                worker_budget,
+                seed_bytes,
+                &mut reservation,
+            )?);
+            let s_pool = Arc::new(
+                if worker_budget <= 1 && !SharedFileScanPool::needs_pooling(filtered_config) {
+                    SharedFileScanPool::empty()
+                } else {
+                    SharedFileScanPool::try_new_reserved(filtered_config, &mut reservation)?
+                },
+            );
+            let seeds: Vec<(usize, GroupedWorkerSeed)> = (0..worker_budget)
+                .filter_map(|w| {
+                    sched
+                        .next_for_worker(w)
+                        .map(|m| (w, GroupedWorkerSeed::Morsel(Box::new(m))))
+                })
+                .collect();
+            (sched, s_pool, seeds)
+        };
+        if seeds.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            scheduler,
+            scan_pool,
+            seeds,
+            parallel_row_range,
+            reservation,
+        }))
+    }
+}
+
+/// Computes prorated scanned bytes for a `RowRange` morsel, or full byte-range
+/// size for `ByteRange` / `WholeFile` morsels.
+fn morsel_prorated_bytes(
+    range_rows: Option<u64>,
+    total_rows: Option<u64>,
+    file_size: u64,
+    fallback_bytes: usize,
+    rebound: bool,
+) -> usize {
+    if let (Some(rows), Some(total)) = (range_rows, total_rows)
+        && total > 0
+    {
+        let scaled = (u128::from(file_size).saturating_mul(u128::from(rows))) / u128::from(total);
+        return usize::try_from(scaled).unwrap_or(usize::MAX);
+    }
+    if rebound { 0 } else { fallback_bytes }
+}
+
+/// Polls one batch from a [`crate::oracle::vortex_scan::LiveScanBatchStream`]
+/// while honoring optional cooperative `cancel`.
+async fn next_live_scan_batch(
+    batch_stream: &mut crate::oracle::vortex_scan::LiveScanBatchStream,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<Option<VortexScanBatch>> {
+    let next_item = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            () = token.cancelled() => {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            item = batch_stream.next() => item,
+        },
+        None => batch_stream.next().await,
+    };
+    next_item.transpose()
+}
+
+/// Per-worker scan cursor managing dynamic [`RunningClaim`] stealing,
+/// [`crate::oracle::vortex_scan::LiveScanRangeOpener`] file-handle retention,
+/// and [`SharedFileScanPool`] dispatch.
+struct GroupedMorselCursor {
+    worker_idx: usize,
+    scheduler: Arc<MorselScheduler>,
+    scan_pool: Arc<SharedFileScanPool>,
+    parallel_row_range: bool,
+    active_claim: Option<RunningClaim>,
+    pending_morsel: Option<Morsel>,
+    range_opener: crate::oracle::vortex_scan::LiveScanRangeOpener,
+}
+
+impl GroupedMorselCursor {
+    /// Creates a new per-worker scan cursor initialized from `seed`.
+    fn new(
+        worker_idx: usize,
+        seed: GroupedWorkerSeed,
+        scheduler: Arc<MorselScheduler>,
+        scan_pool: Arc<SharedFileScanPool>,
+        parallel_row_range: bool,
+    ) -> Self {
+        let (active_claim, pending_morsel) = match seed {
+            GroupedWorkerSeed::Claim(c) => (Some(c), None),
+            GroupedWorkerSeed::Morsel(m) => (None, Some(*m)),
+        };
+        Self {
+            worker_idx,
+            scheduler,
+            scan_pool,
+            parallel_row_range,
+            active_claim,
+            pending_morsel,
+            range_opener: crate::oracle::vortex_scan::LiveScanRangeOpener::new(),
+        }
+    }
+
+    /// Claims the next [`Morsel`] for this worker, preserving bounded granules
+    /// and dynamic running-claim tail stealing.
+    fn next_morsel(&mut self) -> Option<Morsel> {
+        if self.parallel_row_range {
+            loop {
+                if let Some(ref claim) = self.active_claim
+                    && let Some(m) =
+                        claim.next_bounded_morsel(GROUPED_CLAIM_MAX_ROWS, GROUPED_CLAIM_MAX_BYTES)
+                {
+                    return Some(m);
+                }
+                self.active_claim =
+                    MorselScheduler::claim_for_worker(&self.scheduler, self.worker_idx);
+                self.active_claim.as_ref()?;
+            }
+        }
+        if let Some(m) = self.pending_morsel.take() {
+            return Some(m);
+        }
+        self.scheduler.next_for_worker(self.worker_idx)
+    }
+
+    /// Scans all remaining morsels for this worker, invoking `on_batch` on every
+    /// yielded [`VortexScanBatch`], and releases retained file handles on exit.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation, open, scan, or `on_batch` errors.
+    async fn drain_all(
+        &mut self,
+        vortex_source: &VortexSource,
+        object_store: &Arc<dyn ObjectStore>,
+        file_scan_config: &FileScanConfig,
+        cancel: Option<&CancellationToken>,
+        scan_counts: &mut WorkerScanCounts,
+        mut on_batch: impl FnMut(VortexScanBatch) -> DataFusionResult<()>,
+    ) -> DataFusionResult<()> {
+        while let Some(morsel) = self.next_morsel() {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                self.range_opener.release();
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            if let Some(shared_stream) = self
+                .scan_pool
+                .get_or_open(
+                    &morsel,
+                    vortex_source,
+                    object_store,
+                    file_scan_config,
+                    cancel,
+                    scan_counts,
+                )
+                .await?
+            {
+                while let Some(batch) = next_shared_scan_batch(shared_stream, cancel).await? {
+                    on_batch(batch)?;
+                }
+                continue;
+            }
+            let units = morsel.units;
+            let batches = if self.parallel_row_range {
+                self.drain_parallel_row_morsel(
+                    morsel,
+                    (vortex_source, object_store, file_scan_config),
+                    cancel,
+                    scan_counts,
+                    &mut on_batch,
+                )
+                .await?
+            } else {
+                let mut stream = open_unshared_morsel_stream(
+                    morsel,
+                    vortex_source,
+                    object_store,
+                    file_scan_config,
+                    cancel,
+                    scan_counts,
+                )
+                .await?;
+                let mut cnt = 0_usize;
+                while let Some(batch) = next_unshared_scan_batch(&mut stream, cancel).await? {
+                    cnt = cnt.saturating_add(1);
+                    on_batch(batch)?;
+                }
+                cnt
+            };
+            if batches == 0 {
+                if let Some(ref claim) = self.active_claim {
+                    claim.record_skipped(units);
+                } else {
+                    self.scheduler
+                        .record_skipped_for_worker(self.worker_idx, units);
+                }
+            }
+        }
+        self.range_opener.release();
+        Ok(())
+    }
+
+    /// Scans one parallel row-range [`Morsel`] via [`LiveScanRangeOpener`] and
+    /// returns the count of yielded batches.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation, file open, scan, or `on_batch` errors.
+    async fn drain_parallel_row_morsel(
+        &mut self,
+        morsel: Morsel,
+        (vortex_source, object_store, file_scan_config): (
+            &VortexSource,
+            &Arc<dyn ObjectStore>,
+            &FileScanConfig,
+        ),
+        cancel: Option<&CancellationToken>,
+        scan_counts: &mut WorkerScanCounts,
+        on_batch: &mut impl FnMut(VortexScanBatch) -> DataFusionResult<()>,
+    ) -> DataFusionResult<usize> {
+        let range_rows = (morsel.file.range.is_none())
+            .then(|| {
+                morsel
+                    .file
+                    .extensions
+                    .get::<VortexAccessPlan>()
+                    .and_then(VortexAccessPlan::row_range)
+                    .map(|r| r.end.saturating_sub(r.start))
+            })
+            .flatten();
+        let total_rows = range_rows.and_then(|_| {
+            morsel
+                .file
+                .statistics
+                .as_ref()
+                .and_then(|s| s.num_rows.get_value().copied())
+                .map(|r| u64::try_from(r).unwrap_or(u64::MAX))
+                .or_else(|| {
+                    crate::oracle::vortex_scan::lookup_cached_opened_vortex_file(
+                        vortex_source.vortex_session(),
+                        object_store,
+                        &morsel.file,
+                    )
+                    .map(|cached| cached.file().row_count())
+                })
+        });
+        let file_size = morsel.file.object_meta.size;
+        let fallback_bytes = file_scanned_bytes(&morsel.file);
+        let open_fut = self.range_opener.open_range(
+            vortex_source,
+            object_store,
+            file_scan_config,
+            morsel.group_idx,
+            morsel.file,
+        );
+        let (mut stream, rebound) = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                () = token.cancelled() => {
+                    self.range_opener.release();
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                res = open_fut => res?,
+            },
+            None => open_fut.await?,
+        };
+        if !rebound {
+            scan_counts.files_opened = scan_counts.files_opened.saturating_add(1);
+        }
+        scan_counts.scans_built = scan_counts.scans_built.saturating_add(1);
+        scan_counts.bytes_read = scan_counts.bytes_read.saturating_add(morsel_prorated_bytes(
+            range_rows,
+            total_rows,
+            file_size,
+            fallback_bytes,
+            rebound,
+        ));
+        let mut batches = 0_usize;
+        while let Some(batch) = next_live_scan_batch(&mut stream, cancel).await? {
+            batches = batches.saturating_add(1);
+            on_batch(batch)?;
+        }
+        Ok(batches)
     }
 }
 
@@ -1177,6 +1840,8 @@ struct MorselWorkerShared {
     scheduler: Arc<MorselScheduler>,
     /// Per-pass shared file-scan pool opening one Vortex scan per physical file.
     scan_pool: Arc<SharedFileScanPool>,
+    /// Whether workers claim independent row-range segments via `LiveScanRangeOpener`.
+    parallel_row_range: bool,
     /// Immutable grouped-scan specification.
     spec: Arc<FusedDictGroupSpec>,
     /// Object store backing the Vortex files.
@@ -1189,10 +1854,6 @@ struct MorselWorkerShared {
     substrate: DictGroupSubstrateMetrics,
     /// Query memory pool for worker-local [`FusedReservation`].
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-    /// Optional query-scoped native derived-key cache shared across workers so
-    /// each dictionary's native `PrefixDelimExtract` host extraction is
-    /// computed once per dictionary across all worker flushes.
-    derived_key_cache: Option<Arc<DerivedDictKeyCache>>,
     /// Optional execution-local barrier for overlap and cancellation tests.
     #[cfg(test)]
     worker_barrier: Option<Arc<tokio::sync::Barrier>>,
@@ -1319,6 +1980,12 @@ impl DictMorselWorkerState<'_> {
     /// # Errors
     ///
     /// Propagates any decode, expression, cancellation, or memory-pool error.
+    /// Consumes one scan `batch` into `self.acc` and records per-batch segment
+    /// and row metrics.
+    ///
+    /// # Errors
+    ///
+    /// Propagates decode, expression, cancellation, or memory-pool error.
     fn consume_batch(&mut self, batch: VortexScanBatch) -> DataFusionResult<()> {
         let batch_rows = match &batch {
             VortexScanBatch::Vortex(arr) => arr.len(),
@@ -1340,64 +2007,10 @@ impl DictMorselWorkerState<'_> {
         };
         consume_dict_scan_batch(batch, &mut scan_ctx)
     }
-
-    /// Scans one `morsel` through either the shared file-scan pool or a direct
-    /// per-morsel Vortex stream.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Execution`] on cancellation or propagates any
-    /// Vortex open/decode/memory-pool error.
-    async fn process_morsel(&mut self, worker_idx: usize, morsel: Morsel) -> DataFusionResult<()> {
-        if let Some(stream_mutex) = self
-            .shared
-            .scan_pool
-            .get_or_open(
-                &morsel,
-                &self.shared.spec.vortex_source,
-                &self.shared.object_store,
-                &self.shared.spec.file_scan_config,
-                self.shared.cancel.as_ref(),
-                &mut self.scan_counts,
-            )
-            .await?
-        {
-            while let Some(batch) =
-                next_shared_scan_batch(stream_mutex, self.shared.cancel.as_ref()).await?
-            {
-                self.consume_batch(batch)?;
-            }
-            return Ok(());
-        }
-
-        let morsel_units = morsel.units;
-        let mut batch_stream = open_unshared_morsel_stream(
-            morsel,
-            &self.shared.spec.vortex_source,
-            &self.shared.object_store,
-            &self.shared.spec.file_scan_config,
-            self.shared.cancel.as_ref(),
-            &mut self.scan_counts,
-        )
-        .await?;
-        let mut morsel_batches = 0usize;
-        while let Some(batch) =
-            next_unshared_scan_batch(&mut batch_stream, self.shared.cancel.as_ref()).await?
-        {
-            morsel_batches = morsel_batches.saturating_add(1);
-            self.consume_batch(batch)?;
-        }
-        if morsel_batches == 0 {
-            self.shared
-                .scheduler
-                .record_skipped_for_worker(worker_idx, morsel_units);
-        }
-        Ok(())
-    }
 }
 
 /// Runs one pinned work-stealing morsel worker starting with its pre-claimed
-/// `seed_morsel`, draining contiguous morsels from `shared.scheduler` into a
+/// `seed`, draining contiguous morsels from `shared.scheduler` into a
 /// worker-local [`DictGroupAccumulator`] with [`RetainedDictState`] retained
 /// across consecutive spans and morsels sharing the same dictionary identity.
 ///
@@ -1409,13 +2022,12 @@ impl DictMorselWorkerState<'_> {
 /// error.
 async fn run_morsel_worker(
     worker_idx: usize,
-    seed_morsel: Morsel,
+    seed: GroupedWorkerSeed,
     shared: Arc<MorselWorkerShared>,
 ) -> DataFusionResult<(DictGroupAccumulator, FusedReservation)> {
     #[cfg(test)]
     let _worker_guard = shared.scheduler.enter_worker();
-    let mut acc = DictGroupAccumulator::new(&shared.spec.aggs);
-    acc.set_derived_key_cache(shared.derived_key_cache.clone());
+    let acc = DictGroupAccumulator::new(&shared.spec.aggs);
     let mut reservation =
         FusedReservation::new(format!("FusedDictGroupExec[w:{worker_idx}]"), &shared.pool);
     let required_scratch =
@@ -1440,18 +2052,25 @@ async fn run_morsel_worker(
         input_rows: 0,
     };
 
-    let mut next_morsel: Option<Morsel> = Some(seed_morsel);
-    while let Some(morsel) = next_morsel {
-        if shared
-            .cancel
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-        {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        worker.process_morsel(worker_idx, morsel).await?;
-        next_morsel = shared.scheduler.next_for_worker(worker_idx);
-    }
+    let mut cursor = GroupedMorselCursor::new(
+        worker_idx,
+        seed,
+        Arc::clone(&shared.scheduler),
+        Arc::clone(&shared.scan_pool),
+        shared.parallel_row_range,
+    );
+    let mut scan_counts = WorkerScanCounts::default();
+    cursor
+        .drain_all(
+            &shared.spec.vortex_source,
+            &shared.object_store,
+            &shared.spec.file_scan_config,
+            shared.cancel.as_ref(),
+            &mut scan_counts,
+            |batch| worker.consume_batch(batch),
+        )
+        .await?;
+    worker.scan_counts = scan_counts;
 
     if worker.segments_scanned > 0 {
         #[cfg(test)]
@@ -1497,7 +2116,6 @@ async fn run_morsel_worker(
     worker.dict_state.unbind();
     drop(worker.dict_state);
     drop(worker.scratch);
-    worker.acc.clear_derived_key_cache();
     worker
         .reservation
         .sync_exact(worker.acc.allocated_bytes())?;
@@ -1549,6 +2167,14 @@ pub(crate) struct RadixMergeStats {
 }
 
 include!("grouped_exec/merge.rs");
+
+include!("grouped_exec/front_light.rs");
+
+include!("grouped_exec/countwalk_scratch.rs");
+
+include!("grouped_exec/countwalk.rs");
+
+include!("grouped_exec/countwalk_merge.rs");
 
 include!("grouped_exec/scan.rs");
 

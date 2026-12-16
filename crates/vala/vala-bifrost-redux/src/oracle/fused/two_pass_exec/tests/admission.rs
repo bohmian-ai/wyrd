@@ -1324,3 +1324,417 @@ async fn high_cardinality_1_to_1_bare_pass1_parity_and_bounded_peak_memory() {
 
     assert_high_card_1to1_parity_and_peak_memory(&ctx).await;
 }
+
+/// Shared schema for Q18 computed timestamp + functional dependence parity tests.
+fn q18_test_schema(ts_i64: bool) -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new("user_id", DataType::Int64, true),
+        Field::new("ip", DataType::Int32, true),
+        Field::new(
+            "event_time",
+            if ts_i64 { DataType::Int64 } else { DataType::Int32 },
+            true,
+        ),
+        Field::new("url", DataType::Utf8, true),
+        Field::new("phrase", DataType::Utf8, true),
+    ]))
+}
+
+/// Persists 2 Vortex files totaling 20,000 rows covering duplicate/tied/singleton
+/// `user_id` keys, negative & positive `event_time` values, empty strings, NULLs,
+/// and per-file mixed dictionaries.
+async fn write_q18_test_files(
+    fixture: &ParityFixture,
+    tenant: DataTenantId,
+    schema: &SchemaRef,
+    ts_i64: bool,
+) -> Vec<(String, usize)> {
+    let mut files = Vec::with_capacity(2);
+    for f_idx in 0..2_usize {
+        let rows_per_file = 10_000_usize;
+        let mut ts = Vec::with_capacity(rows_per_file);
+        let mut user_id: Vec<Option<i64>> = Vec::with_capacity(rows_per_file);
+        let mut ip: Vec<Option<i32>> = Vec::with_capacity(rows_per_file);
+        let mut ev_i32: Vec<Option<i32>> = Vec::with_capacity(rows_per_file);
+        let mut url: Vec<Option<String>> = Vec::with_capacity(rows_per_file);
+        let mut phrase: Vec<Option<String>> = Vec::with_capacity(rows_per_file);
+        for i in 0..rows_per_file {
+            let gid = i64::try_from(f_idx * rows_per_file + i).expect("gid fits i64");
+            ts.push(1_700_000_000_000_000_i64 + gid);
+            if i < 96 {
+                // 12 groups (8 rows each per file -> 16 total); pairs tie on COUNT(*)
+                // with strictly distinct user_id so ORDER BY c DESC, user_id ASC is unique.
+                let grp = i32::try_from(i / 8).expect("grp fits i32");
+                let keep = (i % 8) < usize::try_from(8 - (grp / 2)).expect("fits");
+                let key_id = if keep { grp } else { 100 + i32::try_from(i).expect("fits") };
+                user_id.push(Some(10_i64 + i64::from(key_id)));
+                ip.push(Some(100 + key_id));
+                ev_i32.push(Some(if key_id % 2 == 0 { 1_700_000_040 } else { -125 }));
+                url.push(Some(format!("https://u.test/{key_id}")));
+                phrase.push(if key_id == 0 {
+                    Some(String::new())
+                } else {
+                    Some(format!("hot_{}", key_id % 5))
+                });
+            } else if i < 100 {
+                user_id.push(None);
+                ip.push(None);
+                ev_i32.push(None);
+                url.push(None);
+                phrase.push(None);
+            } else {
+                user_id.push(Some(1_000_000_i64 + gid));
+                ip.push(Some(i32::try_from(gid % 50).expect("mod fits i32") - 25));
+                ev_i32.push(Some(
+                    1_700_000_000 + i32::try_from(gid % 600).expect("mod fits i32"),
+                ));
+                url.push(Some(format!("https://uniq.test/{f_idx}/{}", gid % 128)));
+                phrase.push(Some(format!("uniq_f{f_idx}_{}", gid % 128)));
+            }
+        }
+        let ev_col: ArrayRef = if ts_i64 {
+            Arc::new(Int64Array::from(
+                ev_i32.into_iter().map(|o| o.map(i64::from)).collect::<Vec<_>>(),
+            ))
+        } else {
+            Arc::new(Int32Array::from(ev_i32))
+        };
+        let rb = RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(ts).with_timezone("UTC")),
+                Arc::new(Int64Array::from(user_id)),
+                Arc::new(Int32Array::from(ip)),
+                ev_col,
+                Arc::new(StringArray::from(url)),
+                Arc::new(StringArray::from(phrase)),
+            ],
+        )
+        .expect("q18 batch");
+        files.push(
+            fixture
+                .write_vortex_batch(tenant, &format!("tenant/q18_f{f_idx}.vortex"), &rb)
+                .await,
+        );
+    }
+    files
+}
+
+/// Runs one SQL query on baseline vs fused plan and asserts exact parity plus 0 leak.
+async fn assert_two_pass_sql_parity(
+    ctx: &SessionContext,
+    sql: &str,
+    expect_two_pass: bool,
+    expect_outer_proj: bool,
+) -> Arc<dyn ExecutionPlan> {
+    let baseline = plan_sql(ctx, sql).await;
+    let base_display = format!("{}", displayable(baseline.as_ref()).indent(true));
+    let fused = fuse_vortex_plans(Arc::clone(&baseline));
+    let display = format!("{}", displayable(fused.as_ref()).indent(true));
+    assert_eq!(
+        display.contains("FusedTwoPassTopKExec"),
+        expect_two_pass,
+        "unexpected two-pass admission for `{sql}`:\nbaseline:\n{base_display}\nfused:\n{display}"
+    );
+    if expect_outer_proj {
+        assert!(
+            display.starts_with("ProjectionExec:"),
+            "expected outer ProjectionExec for functional dependence:\n{display}"
+        );
+    }
+    let b_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let f_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let expected = collect(baseline, make_pool_task_ctx(ctx, "q18_base", &b_pool))
+        .await
+        .expect("baseline");
+    let actual = collect(Arc::clone(&fused), make_pool_task_ctx(ctx, "q18_fused", &f_pool))
+        .await
+        .expect("fused");
+    assert_batches_pretty_eq(&actual, &expected, sql);
+    drop((expected, actual));
+    assert_eq!(f_pool.reserved(), 0, "pool leak on `{sql}`");
+    fused
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q18_computed_timestamp_two_pass_parity_ties_and_empty_strings() {
+    let _diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+    let fixture = ParityFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let schema = q18_test_schema(false);
+    let files = write_q18_test_files(&fixture, tenant, &schema, false).await;
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+    MultiFileTable {
+        schema,
+        warehouse: Arc::clone(&fixture.warehouse),
+        tenant,
+        files,
+        max_partitions: Some(4),
+    }
+    .register(&ctx, "hits");
+
+    let q18_extract = "SELECT user_id, extract(minute FROM to_timestamp_seconds(event_time)) AS m, \
+         phrase, COUNT(*) AS c FROM hits GROUP BY user_id, m, phrase \
+         ORDER BY c DESC, user_id ASC LIMIT 10 OFFSET 2";
+    let f1 = assert_two_pass_sql_parity(&ctx, q18_extract, true, false).await;
+    assert!(plan_metric_sum(f1.as_ref(), TWO_PASS_ELIMINATED_ROWS_METRIC) > 10_000);
+
+    let q18_trunc = "SELECT user_id, date_trunc('minute', to_timestamp_seconds(event_time)) AS dt, \
+         phrase, COUNT(*) AS c FROM hits GROUP BY user_id, dt, phrase \
+         ORDER BY c DESC, user_id ASC LIMIT 10";
+    let _ = assert_two_pass_sql_parity(&ctx, q18_trunc, true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q18_unbounded_int64_timestamp_declines_two_pass_safely() {
+    let fixture = ParityFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let schema = q18_test_schema(true);
+    let files = write_q18_test_files(&fixture, tenant, &schema, true).await;
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
+    MultiFileTable {
+        schema,
+        warehouse: Arc::clone(&fixture.warehouse),
+        tenant,
+        files,
+        max_partitions: Some(2),
+    }
+    .register(&ctx, "hits");
+    let sql = "SELECT user_id, extract(minute FROM to_timestamp_seconds(event_time)) AS m, \
+               phrase, COUNT(*) AS c FROM hits GROUP BY user_id, m, phrase \
+               ORDER BY c DESC, user_id ASC LIMIT 10";
+    let _ = assert_two_pass_sql_parity(&ctx, sql, false, false).await;
+}
+
+/// Builds a 2-file, 20,000-row ClickBench-typed `hits` fixture (`UserID: Int64`,
+/// `EventTime: Int64`, `SearchPhrase: Utf8`) with strictly distinct counts across
+/// the top 12 composite groups so `ORDER BY COUNT(*) DESC LIMIT 10` is deterministic.
+async fn build_clickbench_q18_ctx(
+    fixture: &ParityFixture,
+    tenant: DataTenantId,
+) -> (SessionContext, Arc<dyn MemoryPool>) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new("UserID", DataType::Int64, true),
+        Field::new("EventTime", DataType::Int64, true),
+        Field::new("SearchPhrase", DataType::Utf8, true),
+    ]));
+    let mut files = Vec::with_capacity(2);
+    for f_idx in 0..2_usize {
+        let rows_per_file = 10_000_usize;
+        let mut ts = Vec::with_capacity(rows_per_file);
+        let mut user_id: Vec<Option<i64>> = Vec::with_capacity(rows_per_file);
+        let mut ev: Vec<Option<i64>> = Vec::with_capacity(rows_per_file);
+        let mut phrase: Vec<Option<String>> = Vec::with_capacity(rows_per_file);
+        for i in 0..rows_per_file {
+            let gid = i64::try_from(f_idx * rows_per_file + i).expect("gid");
+            ts.push(1_700_000_000_000_000_i64 + gid);
+            let slot = i % 20;
+            if i < 240 && slot < 12 && (i / 20) < (12 - slot) {
+                let grp = i64::try_from(slot).expect("grp");
+                user_id.push(Some(10 + grp));
+                ev.push(Some(1_372_636_800 + (grp % 10) * 60));
+                phrase.push(Some(if grp == 0 {
+                    String::new()
+                } else {
+                    format!("hot_{}", grp % 5)
+                }));
+            } else if i == 240 {
+                user_id.push(None);
+                ev.push(None);
+                phrase.push(None);
+            } else {
+                user_id.push(Some(1_000_000 + gid));
+                ev.push(Some(1_372_636_800 + (gid % 600)));
+                phrase.push(Some(format!("uniq_f{f_idx}_{}", gid % 128)));
+            }
+        }
+        let rb = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(ts).with_timezone("UTC")),
+                Arc::new(Int64Array::from(user_id)),
+                Arc::new(Int64Array::from(ev)),
+                Arc::new(StringArray::from(phrase)),
+            ],
+        )
+        .expect("batch");
+        files.push(
+            fixture
+                .write_vortex_batch(tenant, &format!("tenant/cb_q18_f{f_idx}.vortex"), &rb)
+                .await,
+        );
+    }
+    let ctx = SessionContext::new_with_config(
+        crate::resources::OracleSessionShape::new(4).session_config(),
+    );
+    MultiFileTable {
+        schema,
+        warehouse: Arc::clone(&fixture.warehouse),
+        tenant,
+        files,
+        max_partitions: Some(4),
+    }
+    .register(&ctx, "hits");
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    (ctx, pool)
+}
+
+/// Attaches scan-level exact statistics on `DataSourceExec(FileScanConfig)`
+/// matching `OracleTableProvider::persisted_input` for ClickBench `hits`.
+fn attach_clickbench_q18_scan_stats(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
+    use datafusion::common::tree_node::{Transformed, TreeNode as _};
+    use datafusion::datasource::memory::DataSourceExec;
+    use datafusion::scalar::ScalarValue;
+
+    plan.transform_up(|node| {
+        let Some(dse) = node.downcast_ref::<DataSourceExec>() else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(fsc) = dse.data_source().downcast_ref::<FileScanConfig>() else {
+            return Ok(Transformed::no(node));
+        };
+        let stats = Statistics {
+            num_rows: Precision::Exact(20_000),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![
+                ColumnStatistics::new_unknown(),
+                ColumnStatistics {
+                    null_count: Precision::Exact(2),
+                    min_value: Precision::Exact(ScalarValue::Int64(Some(10))),
+                    max_value: Precision::Exact(ScalarValue::Int64(Some(1_020_000))),
+                    ..ColumnStatistics::new_unknown()
+                },
+                ColumnStatistics {
+                    null_count: Precision::Exact(2),
+                    min_value: Precision::Exact(ScalarValue::Int64(Some(1_372_636_800))),
+                    max_value: Precision::Exact(ScalarValue::Int64(Some(1_372_637_400))),
+                    ..ColumnStatistics::new_unknown()
+                },
+                ColumnStatistics::new_unknown(),
+            ],
+        };
+        let next = FileScanConfigBuilder::from(fsc.clone())
+            .with_statistics(stats)
+            .build();
+        Ok(Transformed::yes(Arc::new(DataSourceExec::new(Arc::new(
+            next,
+        )))))
+    })
+    .expect("transform")
+    .data
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clickbench_q18_scan_stats_admits_two_pass_with_exact_parity() {
+    let _diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+    let fixture = ParityFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let (ctx, pool) = build_clickbench_q18_ctx(&fixture, tenant).await;
+
+    let sql = r#"SELECT "UserID", extract(minute FROM to_timestamp_seconds("EventTime")) AS m, "SearchPhrase", COUNT(*) FROM hits GROUP BY "UserID", m, "SearchPhrase" ORDER BY COUNT(*) DESC LIMIT 10"#;
+    let baseline = plan_sql(&ctx, sql).await;
+    let fused = fuse_vortex_plans(attach_clickbench_q18_scan_stats(Arc::clone(&baseline)));
+    let display = format!("{}", displayable(fused.as_ref()).indent(true));
+    assert!(
+        display.contains("FusedTwoPassTopKExec"),
+        "ClickBench Q18 with exact EventTime scan bounds must fuse into FusedTwoPassTopKExec:\n{display}"
+    );
+    let expected = collect(baseline, make_pool_task_ctx(&ctx, "cb_q18_base", &pool))
+        .await
+        .expect("baseline");
+    let actual = collect(
+        Arc::clone(&fused),
+        make_pool_task_ctx(&ctx, "cb_q18_fused", &pool),
+    )
+    .await
+    .expect("fused");
+    assert_batches_pretty_eq(&actual, &expected, sql);
+    assert!(plan_metric_sum(fused.as_ref(), TWO_PASS_ELIMINATED_ROWS_METRIC) > 10_000);
+    assert!(plan_metric_sum(fused.as_ref(), TWO_PASS_ADMITTED_KEYS_METRIC) <= 32);
+    drop((expected, actual, fused));
+    assert_eq!(pool.reserved(), 0, "ClickBench Q18 must release all pool memory");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn functional_dependence_trims_safe_expr_and_rejects_overflow_risk() {
+    let fixture = ParityFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let schema = q18_test_schema(false);
+    let files = write_q18_test_files(&fixture, tenant, &schema, false).await;
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
+    MultiFileTable {
+        schema,
+        warehouse: Arc::clone(&fixture.warehouse),
+        tenant,
+        files,
+        max_partitions: Some(2),
+    }
+    .register(&ctx, "hits");
+
+    // Widened arithmetic CAST(ip AS BIGINT) - 1 over Int32 is statically overflow-safe;
+    // with 2 varlen cols (url, phrase), two-pass fuses with group_cols trimmed from 4 -> 3.
+    let sql_safe = "SELECT ip, CAST(ip AS BIGINT) - 1 AS ip_prev, url, phrase, COUNT(*) AS c \
+                    FROM hits GROUP BY ip, ip_prev, url, phrase \
+                    ORDER BY c DESC, ip ASC LIMIT 10";
+    let fused_safe = assert_two_pass_sql_parity(&ctx, sql_safe, true, true).await;
+    let display_safe = format!("{}", displayable(fused_safe.as_ref()).indent(true));
+    assert!(
+        display_safe.contains("group_cols=3"),
+        "expected 4->3 trimmed group_cols:\n{display_safe}"
+    );
+
+    // Narrowing cast has potential overflow risk and must NOT defer onto post-Top-K ProjectionExec.
+    let sql_risky = "SELECT ip, CAST(CAST(ip AS BIGINT) AS SMALLINT) AS ip_prev, url, phrase, \
+                     COUNT(*) AS c FROM hits GROUP BY ip, ip_prev, url, phrase \
+                     ORDER BY c DESC, ip ASC LIMIT 10";
+    let _ = assert_two_pass_sql_parity(&ctx, sql_risky, false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q18_two_pass_cancellation_releases_all_memory() {
+    let fixture = ParityFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let schema = q18_test_schema(false);
+    let files = write_q18_test_files(&fixture, tenant, &schema, false).await;
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
+    MultiFileTable {
+        schema,
+        warehouse: Arc::clone(&fixture.warehouse),
+        tenant,
+        files,
+        max_partitions: Some(2),
+    }
+    .register(&ctx, "hits");
+
+    let sql = "SELECT user_id, extract(minute FROM to_timestamp_seconds(event_time)) AS m, \
+               phrase, COUNT(*) AS c FROM hits GROUP BY user_id, m, phrase \
+               ORDER BY c DESC, user_id ASC LIMIT 10";
+    let fused = fuse_vortex_plans(plan_sql(&ctx, sql).await);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
+    grant.cancellation.cancel();
+    bind_plan_attempt_context(
+        fused.as_ref(),
+        Some(grant.cancellation.clone()),
+        Some(Arc::clone(&pool)),
+    );
+    let task_ctx = bind_test_session(
+        SessionConfig::new().with_target_partitions(2),
+        Arc::clone(&pool),
+        grant,
+    );
+    let res = collect(fused, task_ctx).await;
+    assert!(res.is_err(), "cancelled Q18 two-pass query must error");
+    assert_eq!(pool.reserved(), 0);
+}

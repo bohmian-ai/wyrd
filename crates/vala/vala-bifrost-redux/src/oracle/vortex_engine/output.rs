@@ -7,7 +7,7 @@ use arrow::array::ArrayRef;
 use arrow::datatypes::{DataType, SchemaRef, UnionMode};
 use arrow::record_batch::RecordBatch;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 
 use super::agg_state::{AccSlot, AggKind, AggregateOutputMode, emit_agg_arrays};
 use super::german_str::{GermanStr, StrStore};
@@ -99,6 +99,28 @@ impl arrow_buffer::MemoryPool for OutputCharge {
     fn capacity(&self) -> usize {
         self.0.size()
     }
+}
+
+/// Reserves `batch.get_array_memory_size()` against `pool` and attaches the
+/// [`MemoryReservation`] to `batch`'s backing buffers via [`RecordBatch::claim`]
+/// so the charge stays live across downstream clones until every handle drops.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `pool` refuses the
+/// output batch charge.
+pub(crate) fn claim_batch_output_charge(
+    batch: &RecordBatch,
+    pool: &Arc<dyn MemoryPool>,
+) -> DataFusionResult<()> {
+    let bytes = batch.get_array_memory_size();
+    if bytes == 0 {
+        return Ok(());
+    }
+    let charge = MemoryConsumer::new("VortexAggregateExec::output").register(pool);
+    charge.try_grow(bytes)?;
+    batch.claim(&OutputCharge(Arc::new(charge)));
+    Ok(())
 }
 
 /// Tracks the out-of-line capacity of one Arrow byte view builder in append order.

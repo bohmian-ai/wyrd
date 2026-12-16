@@ -46,6 +46,7 @@ pub(crate) use self::read::{
     col_is_valid_row, read_arrow_bytes, read_f64_col_row, read_i64_col_row, read_str_col_row,
     read_u64_col_row, resolve_arrow_dict_entry, resolve_f64_segment, resolve_i64_segment,
     resolve_str_segment, resolve_u64_segment, resolve_valid_segment, visit_dict_codes,
+    visit_run_ends,
 };
 use self::read::{find_run_end_index, read_prim_code};
 

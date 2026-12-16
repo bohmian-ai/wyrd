@@ -74,6 +74,7 @@ use crate::storage::DecodedOnPairCache;
 pub mod cache;
 pub mod compact;
 mod emptiness;
+pub(crate) use emptiness::expr_uses_col_only_for_emptiness_or_nullability;
 mod eval;
 pub use cache::{CacheMap, CachedEvalResult, ChargedDictResult};
 use cache::{

@@ -1,4 +1,7 @@
 use super::*;
+use arrow::datatypes::FieldRef;
+use arrow::record_batch::RecordBatch;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -33,6 +36,40 @@ fn extract_count_pair_map(
 /// Class C proof: nullable `VarBinView` dictionary checks validity via
 /// bitmap (`is_valid`) and borrows zero-copy bytes without reading or
 /// copying bytes on null dictionary codes.
+fn assert_nullable_dict_acc(
+    dict_slice: DictValuesSlice,
+    counter: &OwnedCodeCounts,
+    source_field: &FieldRef,
+    key_expr: Option<&Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
+) -> BTreeMap<Option<String>, (i64, i64)> {
+    let aggs = [DictGroupAggKind::CountStar, DictGroupAggKind::CountSameCol];
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("url", DataType::Utf8, true),
+        Field::new("c_star", DataType::Int64, false),
+        Field::new("c_col", DataType::Int64, false),
+    ]));
+    let mut acc = DictGroupAccumulator::new(&aggs);
+    acc.consume_live_codes(
+        dict_slice,
+        &counter.view(),
+        source_field,
+        key_expr,
+        None,
+        None,
+    )
+    .expect("consume live codes");
+    let batch = acc
+        .emit_batch(
+            &schema,
+            &DataType::Utf8,
+            AggregateOutputMode::Single,
+            None,
+            None,
+        )
+        .expect("emit");
+    extract_count_pair_map(&batch)
+}
+
 #[test]
 fn nullable_varbinview_dict_validity_and_zero_copy_countwalk() {
     let vx_session = vortex::session::VortexSession::empty();
@@ -44,10 +81,8 @@ fn nullable_varbinview_dict_validity_and_zero_copy_countwalk() {
         None,
     ];
     let dict_slice = make_vbv_slice(entries, &mut ctx);
-    assert!(dict_slice.is_valid(0).expect("valid 0"));
-    assert!(!dict_slice.is_valid(1).expect("null 1"));
-    assert!(dict_slice.is_valid(2).expect("valid 2"));
-    assert!(!dict_slice.is_valid(3).expect("null 3"));
+    assert!(dict_slice.is_valid(0).expect("v0") && !dict_slice.is_valid(1).expect("n1"));
+    assert!(dict_slice.is_valid(2).expect("v2") && !dict_slice.is_valid(3).expect("n3"));
     assert!(dict_slice.get_opt_bytes(1).expect("null bytes").is_none());
     assert_eq!(
         dict_slice.get_opt_bytes(0).expect("valid bytes"),
@@ -56,26 +91,7 @@ fn nullable_varbinview_dict_validity_and_zero_copy_countwalk() {
 
     let counter = make_all_valid_counter(4, &[0u32, 1, 2, 3, 0, 1]);
     let source_field = Arc::new(Field::new("url", DataType::Utf8, true));
-    let aggs = [DictGroupAggKind::CountStar, DictGroupAggKind::CountSameCol];
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("url", DataType::Utf8, true),
-        Field::new("c_star", DataType::Int64, false),
-        Field::new("c_col", DataType::Int64, false),
-    ]));
-
-    let mut acc = DictGroupAccumulator::new(&aggs);
-    acc.consume_live_codes(dict_slice, &counter, &source_field, None, None, None)
-        .expect("consume live codes");
-    let batch = acc
-        .emit_batch(
-            &schema,
-            &DataType::Utf8,
-            AggregateOutputMode::Single,
-            None,
-            None,
-        )
-        .expect("emit");
-    let got = extract_count_pair_map(&batch);
+    let got = assert_nullable_dict_acc(dict_slice, &counter, &source_field, None);
     assert_eq!(
         got.get(&Some("https://a.example/long-url-one".to_owned())),
         Some(&(2, 2))
@@ -90,27 +106,10 @@ fn nullable_varbinview_dict_validity_and_zero_copy_countwalk() {
         datafusion::physical_expr::expressions::Column::new("url", 0),
     );
     let dict_slice2 = make_vbv_slice(entries, &mut ctx);
-    let mut expr_acc = DictGroupAccumulator::new(&aggs);
-    expr_acc
-        .consume_live_codes(
-            dict_slice2,
-            &counter,
-            &source_field,
-            Some(&expr),
-            None,
-            None,
-        )
-        .expect("consume live codes with key_expr");
-    let expr_batch = expr_acc
-        .emit_batch(
-            &schema,
-            &DataType::Utf8,
-            AggregateOutputMode::Single,
-            None,
-            None,
-        )
-        .expect("emit expr");
-    assert_eq!(extract_count_pair_map(&expr_batch), got);
+    assert_eq!(
+        assert_nullable_dict_acc(dict_slice2, &counter, &source_field, Some(&expr)),
+        got
+    );
 }
 
 /// Verifies `estimate_radix_dest_bytes_cancellable` bounds actual
@@ -131,7 +130,7 @@ fn assert_radix_dest_bytes_bounds_small_dicts(source_field: &Arc<Field>) {
         let dict_slice = make_vbv_slice(vals.iter().map(|s| Some(s.as_str())), &mut vx_ctx);
         let mut ext_acc = DictGroupAccumulator::new(&ext_aggs);
         ext_acc
-            .consume_live_codes(dict_slice, &counter, source_field, None, None, None)
+            .consume_live_codes(dict_slice, &counter.view(), source_field, None, None, None)
             .expect("live codes");
         ext_sources.push(ext_acc);
     }
@@ -470,17 +469,14 @@ fn assert_dict_str_forced_hash_collisions(slice0: DictValuesSlice) {
     assert_eq!(col_table.len(), 3);
 }
 
-/// Non-cheatable proof (a): dictionary-origin `GROUP BY` keys (>12 B long
-/// URLs) allocate ZERO `StringArena` bytes across multi-file workers,
-/// cross-worker radix merge, and Top-K compaction — and preserve exact byte
-/// equality under forced identical 64-bit hash collisions.
-#[test]
-fn zero_copy_dict_keys_allocate_zero_string_arena_bytes_and_survive_forced_hash_collisions() {
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool as _};
+fn build_zero_copy_worker_slices() -> (
+    Arc<Field>,
+    Arc<Schema>,
+    DictValuesSlice,
+    DictGroupAccumulator,
+    DictGroupAccumulator,
+) {
     use vortex::mask::Mask;
-
-    use crate::oracle::fused::memory::FusedReservation;
-    use crate::oracle::fused::test_support::PeakTrackingPool;
 
     let source_field = Arc::new(Field::new("url", DataType::Utf8, true));
     let out_schema = Arc::new(Schema::new(vec![
@@ -488,7 +484,6 @@ fn zero_copy_dict_keys_allocate_zero_string_arena_bytes_and_survive_forced_hash_
         Arc::new(Field::new("c", DataType::Int64, false)),
     ]));
     let aggs = vec![DictGroupAggKind::CountStar];
-
     let dict0_vals: Vec<Option<String>> = (0..64)
         .map(|i| {
             Some(format!(
@@ -505,24 +500,35 @@ fn zero_copy_dict_keys_allocate_zero_string_arena_bytes_and_survive_forced_hash_
         values: VarBinViewArray::from_iter_nullable_str(dict1_vals),
         validity: Mask::new_true(64),
     };
-
-    let mut codes0: Vec<u32> = Vec::new();
-    for code in 0..64_u32 {
-        codes0.extend(std::iter::repeat_n(code, (code % 7 + 1) as usize));
-    }
+    let codes0: Vec<u32> = (0..64_u32)
+        .flat_map(|code| std::iter::repeat_n(code, (code % 7 + 1) as usize))
+        .collect();
     let c0 = make_all_valid_counter(64, &codes0);
     let mut w0 = DictGroupAccumulator::new(&aggs);
-    w0.consume_live_codes(slice0.clone(), &c0, &source_field, None, None, None)
+    w0.consume_live_codes(slice0.clone(), &c0.view(), &source_field, None, None, None)
         .expect("w0 consume");
-    assert_eq!(w0.keys().arena().allocated_bytes(), 0);
-
     let codes1: Vec<u32> = (0..64_u32).flat_map(|code| [code, code]).collect();
     let c1 = make_all_valid_counter(64, &codes1);
     let mut w1 = DictGroupAccumulator::new(&aggs);
-    w1.consume_live_codes(slice1, &c1, &source_field, None, None, None)
+    w1.consume_live_codes(slice1, &c1.view(), &source_field, None, None, None)
         .expect("w1 consume");
+    assert_eq!(w0.keys().arena().allocated_bytes(), 0);
     assert_eq!(w1.keys().arena().allocated_bytes(), 0);
+    (source_field, out_schema, slice0, w0, w1)
+}
 
+/// Non-cheatable proof (a): dictionary-origin `GROUP BY` keys (>12 B long
+/// URLs) allocate ZERO `StringArena` bytes across multi-file workers,
+/// cross-worker radix merge, and Top-K compaction — and preserve exact byte
+/// equality under forced identical 64-bit hash collisions.
+#[test]
+fn zero_copy_dict_keys_allocate_zero_string_arena_bytes_and_survive_forced_hash_collisions() {
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool as _};
+
+    use crate::oracle::fused::memory::FusedReservation;
+    use crate::oracle::fused::test_support::PeakTrackingPool;
+
+    let (_, out_schema, slice0, w0, w1) = build_zero_copy_worker_slices();
     let sources = vec![w0, w1];
     let selected: Vec<(u32, u32)> = sources
         .iter()
@@ -531,7 +537,7 @@ fn zero_copy_dict_keys_allocate_zero_string_arena_bytes_and_survive_forced_hash_
             (0..src.len()).map(move |g| (u32::try_from(s).unwrap(), u32::try_from(g).unwrap()))
         })
         .collect();
-    let mut merged = DictGroupAccumulator::new(&aggs);
+    let mut merged = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
     merged
         .merge_selected_from(&sources, &selected)
         .expect("merge_selected_from");
@@ -685,16 +691,9 @@ fn assert_derived_host_min_max_batch(batch: &arrow::record_batch::RecordBatch) {
     }
 }
 
-/// Non-cheatable proof (c): adaptive `front_light` chooses sparse vs dense
-/// ordered walk by touched density (`>= 25%`), and `countwalk` collapses
-/// adjacent equal derived-expression keys into single hash-table interns
-/// while preserving exact counts and deferred `MIN`/`MAX`.
-#[test]
-fn adaptive_front_light_sparse_vs_dense_walk_and_derived_key_run_collapse() {
-    use datafusion::physical_expr::PhysicalExpr;
-    use vortex::mask::Mask;
-
-    let mut entries: Vec<Option<String>> = Vec::with_capacity(200);
+/// Builds a 200-entry host dictionary slice for adaptive dense/sparse walk tests.
+fn build_host_dict_slice() -> DictValuesSlice {
+    let mut entries = Vec::with_capacity(200);
     for h in 0..5_usize {
         for p in 0..40_usize {
             entries.push(Some(format!(
@@ -702,12 +701,30 @@ fn adaptive_front_light_sparse_vs_dense_walk_and_derived_key_run_collapse() {
             )));
         }
     }
-    let dict_slice = DictValuesSlice::VarBinView {
+    DictValuesSlice::VarBinView {
         values: VarBinViewArray::from_iter_nullable_str(entries),
-        validity: Mask::new_true(200),
-    };
-    let source_field = Arc::new(Field::new("url", DataType::Utf8, true));
-    let aggs = vec![
+        validity: vortex::mask::Mask::new_true(200),
+    }
+}
+
+fn assert_dense_derived_walk(
+    dict_slice: DictValuesSlice,
+    counter: &mut OwnedCodeCounts,
+    source_field: &FieldRef,
+) {
+    let dense_codes: Vec<u32> = (0..5_u32)
+        .flat_map(|h| (0..32_u32).flat_map(move |p| [h * 40 + p; 2]))
+        .collect();
+    counter
+        .consume_tile(PrimitiveTile {
+            values: &dense_codes,
+            validity: TileValidity::AllValid,
+        })
+        .expect("dense");
+    assert!(
+        counter.is_dense() && counter.live_code_count() == 160 && counter.touched().len() < 160
+    );
+    let aggs = [
         DictGroupAggKind::CountStar,
         DictGroupAggKind::MinSameCol {
             data_type: DataType::Utf8,
@@ -716,51 +733,25 @@ fn adaptive_front_light_sparse_vs_dense_walk_and_derived_key_run_collapse() {
             data_type: DataType::Utf8,
         },
     ];
-
-    let sparse_codes: Vec<u32> = (0..10_u32).map(|i| i * 20).collect();
-    let mut counter = make_all_valid_counter(200, &sparse_codes);
-    assert_eq!(counter.active_dict_len(), 200);
-    assert!(!counter.is_dense());
-    assert_eq!(counter.touched().len(), 10);
-
-    let mut direct_acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
-    direct_acc
+    let expr: Arc<dyn datafusion::physical_expr::PhysicalExpr> = Arc::new(Prefix22Expr);
+    let mut derived_acc = DictGroupAccumulator::new(&aggs);
+    derived_acc
         .consume_live_codes(
-            dict_slice.clone(),
-            &counter,
-            &source_field,
-            None,
+            dict_slice,
+            &counter.view(),
+            source_field,
+            Some(&expr),
             None,
             None,
         )
-        .expect("sparse flush");
-    assert_eq!(direct_acc.walk_mode_counts(), (0, 1));
-    counter.clear_touched();
-
-    let mut dense_codes: Vec<u32> = Vec::new();
-    for h in 0..5_u32 {
-        for p in 0..32_u32 {
-            let code = h * 40 + p;
-            dense_codes.extend([code, code]);
-        }
-    }
-    counter
-        .consume_tile(PrimitiveTile {
-            values: &dense_codes,
-            validity: TileValidity::AllValid,
-        })
-        .expect("dense consume");
-    assert!(counter.is_dense());
-    assert_eq!(counter.live_code_count(), 160);
-    assert!(counter.touched().len() < 160);
-
-    let expr: Arc<dyn PhysicalExpr> = Arc::new(Prefix22Expr);
-    let mut derived_acc = DictGroupAccumulator::new(&aggs);
-    derived_acc
-        .consume_live_codes(dict_slice, &counter, &source_field, Some(&expr), None, None)
         .expect("dense derived flush");
-    assert_eq!(derived_acc.walk_mode_counts(), (1, 0));
-    assert_eq!(derived_acc.derived_key_interns(), 5);
+    assert_eq!(
+        (
+            derived_acc.walk_mode_counts(),
+            derived_acc.derived_key_interns()
+        ),
+        ((1, 0), 5)
+    );
     counter.clear_touched();
     assert!(!counter.has_pending() && counter.counts().iter().all(|&c| c == 0));
 
@@ -778,8 +769,39 @@ fn adaptive_front_light_sparse_vs_dense_walk_and_derived_key_run_collapse() {
             None,
             None,
         )
-        .expect("emit derived");
+        .unwrap();
     assert_derived_host_min_max_batch(&batch);
+}
+
+#[test]
+fn adaptive_front_light_sparse_vs_dense_walk_and_derived_key_run_collapse() {
+    let dict_slice = build_host_dict_slice();
+    let source_field = Arc::new(Field::new("url", DataType::Utf8, true));
+    let sparse_codes: Vec<u32> = (0..10_u32).map(|i| i * 20).collect();
+    let mut counter = make_all_valid_counter(200, &sparse_codes);
+    assert_eq!(
+        (
+            counter.active_dict_len(),
+            counter.is_dense(),
+            counter.touched().len()
+        ),
+        (200, false, 10)
+    );
+
+    let mut direct_acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+    direct_acc
+        .consume_live_codes(
+            dict_slice.clone(),
+            &counter.view(),
+            &source_field,
+            None,
+            None,
+            None,
+        )
+        .expect("sparse flush");
+    assert_eq!(direct_acc.walk_mode_counts(), (0, 1));
+    counter.clear_touched();
+    assert_dense_derived_walk(dict_slice, &mut counter, &source_field);
 }
 
 /// Instrumented [`datafusion::physical_expr::PhysicalExpr`] wrapper tracking
@@ -945,7 +967,7 @@ fn run_expanding_concat_oom_probe(
             let counter = make_all_valid_counter(total_rows, &codes);
             acc.consume_live_codes_with_reservation(
                 dict_slice,
-                &counter,
+                &counter.view(),
                 &ctx,
                 Some((&mut res, external_bytes)),
             )
@@ -972,19 +994,17 @@ fn run_expanding_concat_oom_probe(
 #[test]
 fn expanding_derived_concat_evaluates_in_bounded_chunks_and_rejects_before_unbounded_eval() {
     use arrow::array::ArrayRef;
-    use datafusion::logical_expr::ScalarUDF;
     use datafusion::physical_expr::expressions::{Column, Literal};
     use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
     use datafusion::scalar::ScalarValue;
 
     use super::super::DERIVED_EXPR_CHUNK_ROWS;
 
-    let total_rows = 2_048_usize;
+    let (total_rows, tight_limit, zero_eval_ext) = (2_048_usize, 2 * 1024 * 1024, 1_536 * 1024);
     let source_field = Arc::new(Field::new("url", DataType::Utf8, true));
-    let concat_udf: Arc<ScalarUDF> = datafusion::functions::string::concat();
     let concat_inner: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
         "concat",
-        concat_udf,
+        datafusion::functions::string::concat(),
         vec![
             Arc::new(Column::new("url", 0)),
             Arc::new(Literal::new(ScalarValue::Utf8(Some("x".repeat(64 * 1024))))),
@@ -992,59 +1012,36 @@ fn expanding_derived_concat_evaluates_in_bounded_chunks_and_rejects_before_unbou
         Arc::new(Field::new("concat_url", DataType::Utf8, true)),
         Arc::new(datafusion::config::ConfigOptions::default()),
     ));
-    let tight_limit = 2 * 1024 * 1024;
-    let zero_eval_external_bytes = 1_536 * 1024;
     let source_array: ArrayRef = Arc::new(StringArray::from(
         (0..total_rows)
             .map(|i| format!("{i:04}"))
             .collect::<Vec<_>>(),
     ));
 
-    let c1a = run_expanding_concat_oom_probe(
-        &concat_inner,
-        &source_field,
-        total_rows,
-        tight_limit,
-        0,
-        None,
-    );
-    assert!(c1a.max_batch_rows.load(Ordering::Relaxed) < DERIVED_EXPR_CHUNK_ROWS);
-    assert!(c1a.max_eval_bytes.load(Ordering::Relaxed) <= tight_limit);
-    assert!(c1a.total_evaluated_rows.load(Ordering::Relaxed) < total_rows);
+    for arr_opt in [None, Some(&source_array)] {
+        let bounded = run_expanding_concat_oom_probe(
+            &concat_inner,
+            &source_field,
+            total_rows,
+            tight_limit,
+            0,
+            arr_opt,
+        );
+        assert!(bounded.max_batch_rows.load(Ordering::Relaxed) < DERIVED_EXPR_CHUNK_ROWS);
+        assert!(bounded.max_eval_bytes.load(Ordering::Relaxed) <= tight_limit);
+        assert!(bounded.total_evaluated_rows.load(Ordering::Relaxed) < total_rows);
 
-    let c1b = run_expanding_concat_oom_probe(
-        &concat_inner,
-        &source_field,
-        total_rows,
-        tight_limit,
-        zero_eval_external_bytes,
-        None,
-    );
-    assert_eq!(c1b.eval_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(c1b.total_evaluated_rows.load(Ordering::Relaxed), 0);
-
-    let c2a = run_expanding_concat_oom_probe(
-        &concat_inner,
-        &source_field,
-        total_rows,
-        tight_limit,
-        0,
-        Some(&source_array),
-    );
-    assert!(c2a.max_batch_rows.load(Ordering::Relaxed) < DERIVED_EXPR_CHUNK_ROWS);
-    assert!(c2a.max_eval_bytes.load(Ordering::Relaxed) <= tight_limit);
-    assert!(c2a.total_evaluated_rows.load(Ordering::Relaxed) < total_rows);
-
-    let c2b = run_expanding_concat_oom_probe(
-        &concat_inner,
-        &source_field,
-        total_rows,
-        tight_limit,
-        zero_eval_external_bytes,
-        Some(&source_array),
-    );
-    assert_eq!(c2b.eval_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(c2b.total_evaluated_rows.load(Ordering::Relaxed), 0);
+        let rejected = run_expanding_concat_oom_probe(
+            &concat_inner,
+            &source_field,
+            total_rows,
+            tight_limit,
+            zero_eval_ext,
+            arr_opt,
+        );
+        assert_eq!(rejected.eval_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(rejected.total_evaluated_rows.load(Ordering::Relaxed), 0);
+    }
 }
 
 /// Verifies `inner` is rejected BEFORE invoking `evaluate` (`eval_calls == 0`)
@@ -1081,7 +1078,12 @@ fn assert_rejects_before_eval_both_paths(
             cancel: None,
         };
         let err = acc
-            .consume_live_codes_with_reservation(dict_slice, &counter, &ctx, Some((&mut res, 0)))
+            .consume_live_codes_with_reservation(
+                dict_slice,
+                &counter.view(),
+                &ctx,
+                Some((&mut res, 0)),
+            )
             .expect_err("3 MiB pool must refuse 4 MiB multibyte pad on live-code path");
         assert!(
             matches!(err, DataFusionError::ResourcesExhausted(_)),
@@ -1240,7 +1242,7 @@ fn all_null_dictionary_derived_concat_rejects_before_eval() {
         values: VarBinViewArray::from_iter_nullable_str([None::<&str>; 2]),
         validity: Mask::new_false(2),
     };
-    let mut counter = SliceCodeCounter::default();
+    let mut counter = OwnedCodeCounts::default();
     counter.prepare_for_dict(2);
     counter
         .consume_tile(PrimitiveTile {
@@ -1260,7 +1262,12 @@ fn all_null_dictionary_derived_concat_rejects_before_eval() {
             cancel: None,
         };
         let err = acc
-            .consume_live_codes_with_reservation(dict_slice, &counter, &ctx, Some((&mut res, 0)))
+            .consume_live_codes_with_reservation(
+                dict_slice,
+                &counter.view(),
+                &ctx,
+                Some((&mut res, 0)),
+            )
             .expect_err("1 MiB pool must refuse 2 MiB concat on all-NULL dictionary");
         assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
     }
@@ -1272,9 +1279,28 @@ fn all_null_dictionary_derived_concat_rejects_before_eval() {
     );
 }
 
-/// Verifies dense and sparse live-code flushes over a cache-resident
-/// `RetainedFlatDict::Cached` reuse cached `entry_hashes()` with ZERO
-/// `GroupKeyTable::hash_computations()` while producing exact group counts.
+/// Evaluates `codes` against `slice` and asserts zero key hash recomputations.
+fn flush_codes_zero_rehash(
+    slice: DictValuesSlice,
+    dict_len: usize,
+    codes: &[u32],
+    source_field: &FieldRef,
+) -> usize {
+    let mut counter = OwnedCodeCounts::default();
+    counter.prepare_for_dict(dict_len);
+    counter
+        .consume_tile(PrimitiveTile {
+            values: codes,
+            validity: TileValidity::AllValid,
+        })
+        .unwrap();
+    let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+    acc.consume_live_codes(slice, &counter.view(), source_field, None, None, None)
+        .unwrap();
+    assert_eq!(acc.keys().hash_computations(), 0);
+    acc.len()
+}
+
 #[test]
 fn cached_flat_dict_reuses_entry_hashes_with_zero_rehash_dense_and_sparse() {
     use crate::storage::file_cache::{
@@ -1289,13 +1315,9 @@ fn cached_flat_dict_reuses_entry_hashes_with_zero_rehash_dense_and_sparse() {
         dict_slice_id: 0,
     };
     let n = 64_usize;
-    let strings: Vec<String> = (0..n)
-        .map(|i| format!("https://zero-rehash.example.com/page/{i:04}"))
-        .collect();
-    let mut offsets = vec![0_u32];
-    let mut bytes = Vec::new();
-    for s in &strings {
-        bytes.extend_from_slice(s.as_bytes());
+    let (mut offsets, mut bytes) = (vec![0_u32], Vec::new());
+    for i in 0..n {
+        bytes.extend_from_slice(format!("https://zero-rehash.example.com/page/{i:04}").as_bytes());
         offsets.push(u32::try_from(bytes.len()).expect("offset fits u32"));
     }
     let CacheOutcome::Cached(entry) = cache
@@ -1314,57 +1336,38 @@ fn cached_flat_dict_reuses_entry_hashes_with_zero_rehash_dense_and_sparse() {
     };
     let slice = DictValuesSlice::Flat(RetainedFlatDict::Cached(entry));
     let source_field = Arc::new(Field::new("url", DataType::Utf8, false));
+    let all_codes: Vec<u32> = (0..n).map(|i| u32::try_from(i).unwrap()).collect();
+    assert_eq!(
+        flush_codes_zero_rehash(slice.clone(), n, &all_codes, &source_field),
+        n
+    );
+    assert_eq!(
+        flush_codes_zero_rehash(slice, n, &[2_u32, 17, 63, 17], &source_field),
+        3
+    );
+}
 
-    // 1. Dense flush (all 64 codes touched -> dense path).
-    let mut dense_counter = SliceCodeCounter::default();
-    dense_counter.prepare_for_dict(n);
-    let all_codes: Vec<u32> = (0..n)
-        .map(|i| u32::try_from(i).expect("code fits u32"))
+fn make_vbv_dict_acc(prefix: &str, count: usize, source_field: &FieldRef) -> DictGroupAccumulator {
+    let vals: Vec<Option<String>> = (0..count)
+        .map(|i| Some(format!("{prefix}-{i:04}-{}", "x".repeat(64))))
         .collect();
-    dense_counter
+    let slice = DictValuesSlice::VarBinView {
+        values: VarBinViewArray::from_iter_nullable_str(vals),
+        validity: vortex::mask::Mask::new_true(count),
+    };
+    let mut counter = OwnedCodeCounts::default();
+    counter.prepare_for_dict(count);
+    let codes: Vec<u32> = (0..count).map(|i| u32::try_from(i).unwrap()).collect();
+    counter
         .consume_tile(PrimitiveTile {
-            values: &all_codes,
+            values: &codes,
             validity: TileValidity::AllValid,
         })
-        .expect("consume dense tile");
-    let mut dense_acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
-    dense_acc
-        .consume_live_codes(
-            slice.clone(),
-            &dense_counter,
-            &source_field,
-            None,
-            None,
-            None,
-        )
-        .expect("dense flush");
-    assert_eq!(dense_acc.len(), n);
-    assert_eq!(
-        dense_acc.keys().hash_computations(),
-        0,
-        "dense flush over cached FlatDict must perform zero per-query re-hashes"
-    );
-
-    // 2. Sparse flush (only 3 codes touched -> sparse path).
-    let mut sparse_counter = SliceCodeCounter::default();
-    sparse_counter.prepare_for_dict(n);
-    let sparse_codes = [2_u32, 17, 63, 17];
-    sparse_counter
-        .consume_tile(PrimitiveTile {
-            values: &sparse_codes,
-            validity: TileValidity::AllValid,
-        })
-        .expect("consume sparse tile");
-    let mut sparse_acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
-    sparse_acc
-        .consume_live_codes(slice, &sparse_counter, &source_field, None, None, None)
-        .expect("sparse flush");
-    assert_eq!(sparse_acc.len(), 3);
-    assert_eq!(
-        sparse_acc.keys().hash_computations(),
-        0,
-        "sparse flush over cached FlatDict must perform zero per-query re-hashes"
-    );
+        .unwrap();
+    let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+    acc.consume_live_codes(slice, &counter.view(), source_field, None, None, None)
+        .unwrap();
+    acc
 }
 
 /// Verifies [`MergeSlotRemapScratch`] reuses one flat allocation across
@@ -1372,82 +1375,407 @@ fn cached_flat_dict_reuses_entry_hashes_with_zero_rehash_dense_and_sparse() {
 /// sizes registry footprint from participating dictionaries only.
 #[test]
 fn merge_slot_remap_scratch_reuses_allocation_and_sizes_participating_dicts_only() {
-    use vortex::mask::Mask;
-
     use super::super::MergeSlotRemapScratch;
 
-    let source_field = Arc::new(Field::new("url", DataType::Utf8, false));
-    let make_dict_acc = |prefix: &str, count: usize| {
-        let vals: Vec<Option<String>> = (0..count)
-            .map(|i| Some(format!("{prefix}-{i:04}-{}", "x".repeat(64))))
-            .collect();
-        let slice = DictValuesSlice::VarBinView {
-            values: VarBinViewArray::from_iter_nullable_str(vals),
-            validity: Mask::new_true(count),
-        };
-        let mut counter = SliceCodeCounter::default();
-        counter.prepare_for_dict(count);
-        let codes: Vec<u32> = (0..count)
-            .map(|i| u32::try_from(i).expect("code fits u32"))
-            .collect();
-        counter
-            .consume_tile(PrimitiveTile {
-                values: &codes,
-                validity: TileValidity::AllValid,
-            })
-            .expect("consume codes");
-        let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
-        acc.consume_live_codes(slice, &counter, &source_field, None, None, None)
-            .expect("consume live codes");
-        acc
-    };
-
-    // Two sources: source 0 has a small dict (8 entries), source 1 has a
-    // much larger VarBinView dict (512 entries).
-    let src0 = make_dict_acc("small", 8);
-    let src1 = make_dict_acc("large", 512);
+    let sf = Arc::new(Field::new("url", DataType::Utf8, false));
+    let (src0, src1) = (
+        make_vbv_dict_acc("small", 8, &sf),
+        make_vbv_dict_acc("large", 512, &sf),
+    );
     let large_dict_bytes = src1.registry().varbinview_bytes();
     assert!(large_dict_bytes > 32_000);
     let sources = [src0, src1];
 
     let mut scratch = MergeSlotRemapScratch::default();
     scratch.prepare(&sources);
-    let scratch_ptr_before = scratch.slots.as_ptr();
-    let scratch_bytes_before = scratch.allocated_bytes();
-
+    let (ptr_before, bytes_before) = (scratch.slots.as_ptr(), scratch.allocated_bytes());
     let mut dest = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
 
-    // Partition 1 touches ONLY source 0 -> estimate must NOT charge source 1's large dict.
     let part0: Vec<(u32, u32)> = (0..8).map(|g| (0, g)).collect();
-    let (est_part0, _) = dest
+    let (est0, _) = dest
         .estimate_reused_dest_bytes_cancellable(&sources, &part0, &mut scratch, None)
-        .expect("estimate part0");
+        .unwrap();
     assert!(
-        est_part0 < large_dict_bytes,
-        "partition touching only src0 ({est_part0} B) must not charge src1's unreferenced dict ({large_dict_bytes} B)"
+        est0 < large_dict_bytes,
+        "est0={est0} large={large_dict_bytes}"
     );
     dest.merge_selected_from_cancellable_with_scratch(&sources, &part0, &mut scratch, None)
-        .expect("merge part0");
+        .unwrap();
     assert_eq!(dest.len(), 8);
     dest.clear_retain_capacity();
 
-    // Partition 2 touches source 1 -> reuses exact same scratch buffer.
     let part1: Vec<(u32, u32)> = (0..8).map(|g| (1, g)).collect();
-    let (est_part1, _) = dest
+    let (est1, _) = dest
         .estimate_reused_dest_bytes_cancellable(&sources, &part1, &mut scratch, None)
-        .expect("estimate part1");
+        .unwrap();
     assert!(
-        est_part1 >= large_dict_bytes,
-        "partition touching src1 ({est_part1} B) must include src1's participating dict ({large_dict_bytes} B)"
+        est1 >= large_dict_bytes,
+        "est1={est1} large={large_dict_bytes}"
     );
     dest.merge_selected_from_cancellable_with_scratch(&sources, &part1, &mut scratch, None)
-        .expect("merge part1");
-    assert_eq!(dest.len(), 8);
-
+        .unwrap();
     assert_eq!(
-        scratch.slots.as_ptr(),
-        scratch_ptr_before,
-        "MergeSlotRemapScratch must reuse its single flat allocation across partitions"
+        (
+            dest.len(),
+            scratch.slots.as_ptr(),
+            scratch.allocated_bytes()
+        ),
+        (8, ptr_before, bytes_before)
     );
-    assert_eq!(scratch.allocated_bytes(), scratch_bytes_before);
+}
+
+async fn write_custom_dict_vortex_fixture(
+    dict_vals: &[&str],
+    codes: &[u32],
+    file_name: &str,
+) -> (
+    Arc<dyn object_store::ObjectStore>,
+    Vec<datafusion::datasource::physical_plan::FileGroup>,
+    arrow::datatypes::SchemaRef,
+    vortex::session::VortexSession,
+) {
+    use arrow::datatypes::Field;
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::FileGroup;
+    use object_store::ObjectStoreExt as _;
+    use object_store::memory::InMemory;
+    use object_store::path::Path as ObjectPath;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+    use vortex::buffer::Buffer;
+    use vortex::dtype::FieldNames;
+    use vortex::file::WriteOptionsSessionExt as _;
+
+    let values = VarBinViewArray::from_iter_str(dict_vals.iter().copied()).into_array();
+    let dict = DictArray::try_new(
+        PrimitiveArray::new(Buffer::from(codes.to_vec()), Validity::NonNullable).into_array(),
+        values,
+    )
+    .expect("dict")
+    .into_array();
+    let struct_arr = StructArray::try_new(
+        FieldNames::from(["url"]),
+        vec![dict],
+        codes.len(),
+        Validity::NonNullable,
+    )
+    .expect("struct")
+    .into_array();
+    let vx_session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut buf = Vec::new();
+    vx_session
+        .write_options()
+        .write(&mut buf, struct_arr.to_array_stream())
+        .await
+        .expect("write");
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let path = ObjectPath::from(file_name);
+    let file_len = u64::try_from(buf.len()).expect("len");
+    store.put(&path, buf.into()).await.expect("put");
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "url",
+        DataType::Utf8View,
+        false,
+    )]));
+    let fgs = vec![FileGroup::new(vec![PartitionedFile::new(
+        path.to_string(),
+        file_len,
+    )])];
+    (store, fgs, schema, vx_session)
+}
+
+async fn write_dict_vortex_fixture(
+    dict_len: usize,
+) -> (
+    Arc<dyn object_store::ObjectStore>,
+    Vec<datafusion::datasource::physical_plan::FileGroup>,
+    arrow::datatypes::SchemaRef,
+    vortex::session::VortexSession,
+) {
+    let dict_owned: Vec<String> = (0..dict_len)
+        .map(|i| format!("https://big.test/p/{i:06}"))
+        .collect();
+    let dict_refs: Vec<&str> = dict_owned.iter().map(String::as_str).collect();
+    let codes: Vec<u32> = (0..dict_len)
+        .map(|i| u32::try_from(i).expect("u32"))
+        .collect();
+    write_custom_dict_vortex_fixture(&dict_refs, &codes, "oversized_dict.vortex").await
+}
+
+#[tokio::test]
+async fn oversized_derived_dict_declines_to_row_fallback() {
+    use arrow::datatypes::Field;
+
+    let dict_len = crate::oracle::engine::countwalk::PERCODE_CODE_DOMAIN + 1;
+    let (store, file_groups, schema, vx_session) = write_dict_vortex_fixture(dict_len).await;
+    let out_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Utf8, true),
+        Field::new("c", DataType::Int64, false),
+    ]));
+    let (got, code_rows, fallback_rows, _) = super::run_fused_cw_exec(
+        store,
+        file_groups,
+        schema,
+        vx_session,
+        (
+            Some(super::make_prefix_regex_expr()),
+            vec![DictGroupAggKind::CountStar],
+            out_schema,
+            None,
+        ),
+    )
+    .await;
+    assert!(code_rows == 0 && fallback_rows == dict_len);
+    let total: i64 = got
+        .iter()
+        .flat_map(|b| {
+            b.column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64")
+                .values()
+                .iter()
+                .copied()
+        })
+        .sum();
+    assert_eq!(total, i64::try_from(dict_len).expect("i64"));
+}
+
+#[derive(Debug)]
+struct UnsortedFaultExpr(&'static str);
+impl PartialEq for UnsortedFaultExpr {
+    fn eq(&self, o: &Self) -> bool {
+        self.0 == o.0
+    }
+}
+impl Eq for UnsortedFaultExpr {}
+impl std::hash::Hash for UnsortedFaultExpr {
+    fn hash<H: std::hash::Hasher>(&self, s: &mut H) {
+        self.0.hash(s);
+    }
+}
+impl std::fmt::Display for UnsortedFaultExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "fault({})", self.0)
+    }
+}
+impl datafusion::physical_expr::PhysicalExpr for UnsortedFaultExpr {
+    fn data_type(&self, _: &Schema) -> DataFusionResult<DataType> {
+        Ok(DataType::Utf8)
+    }
+    fn nullable(&self, _: &Schema) -> DataFusionResult<bool> {
+        Ok(true)
+    }
+    fn evaluate(
+        &self,
+        b: &RecordBatch,
+    ) -> DataFusionResult<datafusion::logical_expr::ColumnarValue> {
+        let col = arrow::compute::cast(b.column(0), &DataType::Utf8)?;
+        let strs = col.as_any().downcast_ref::<StringArray>().expect("utf8");
+        let mut out = Vec::with_capacity(strs.len());
+        for i in 0..strs.len() {
+            if strs.is_valid(i) && strs.value(i).contains(self.0) {
+                return Err(DataFusionError::Execution("injected unsorted fault".into()));
+            }
+            out.push(strs.is_valid(i).then_some("g.test"));
+        }
+        Ok(datafusion::logical_expr::ColumnarValue::Array(Arc::new(
+            StringArray::from(out),
+        )))
+    }
+    fn children(&self) -> Vec<&Arc<dyn datafusion::physical_expr::PhysicalExpr>> {
+        Vec::new()
+    }
+    fn with_new_children(
+        self: Arc<Self>,
+        _: Vec<Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
+    ) -> DataFusionResult<Arc<dyn datafusion::physical_expr::PhysicalExpr>> {
+        Ok(self)
+    }
+    fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "fault({})", self.0)
+    }
+}
+
+async fn run_unsorted_min_fault(
+    codes: &[u32],
+) -> DataFusionResult<(Vec<RecordBatch>, usize, usize)> {
+    use crate::oracle::fused::grouped_exec::{FusedDictGroupExec, FusedDictGroupSpec};
+    use crate::oracle::fused::{CODE_DOMAIN_ROWS_METRIC, FULL_STRING_FALLBACK_ROWS_METRIC};
+    use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource as _};
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+    use datafusion::physical_plan::{ExecutionPlan as _, collect};
+    use datafusion::prelude::SessionContext;
+    use datafusion::scalar::ScalarValue;
+    use vortex_datafusion::VortexSource;
+
+    let dict = [
+        "https://g.test/z",
+        "https://excl.test/fault",
+        "https://g.test/a",
+        "https://sel.test/fault",
+    ];
+    let (store, fgs, schema, vx) =
+        write_custom_dict_vortex_fixture(&dict, codes, "unsorted.vortex").await;
+    let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("url", 0)),
+        Operator::NotEq,
+        Arc::new(Literal::new(ScalarValue::Utf8View(Some(
+            "https://excl.test/fault".into(),
+        )))),
+    ));
+    let vs = Arc::new(
+        VortexSource::new(Arc::clone(&schema).into(), vx)
+            .try_pushdown_filters(vec![pred], &datafusion::config::ConfigOptions::default())?
+            .updated_node
+            .expect("u")
+            .downcast_ref::<VortexSource>()
+            .expect("vx")
+            .clone(),
+    );
+    let url = ObjectStoreUrl::parse("memory://cw_unsorted/").expect("url");
+    let fsc = FileScanConfigBuilder::new(url.clone(), Arc::clone(&vs) as _)
+        .with_file_groups(fgs)
+        .build();
+    let out_s = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Utf8, true),
+        Field::new("bl", DataType::Int64, true),
+        Field::new("mn", DataType::Utf8View, true),
+    ]));
+    let exec = Arc::new(FusedDictGroupExec::from_spec(FusedDictGroupSpec {
+        file_scan_config: fsc,
+        vortex_source: vs,
+        source_scan_col: 0,
+        source_field: Arc::new(schema.field(0).clone()),
+        key_expr: Some(Arc::new(UnsortedFaultExpr("fault"))),
+        key_output_type: DataType::Utf8,
+        aggs: vec![
+            DictGroupAggKind::SumLengthSameCol {
+                metric: crate::oracle::fused::dictionary::countwalk::LengthMetric::ByteLength,
+                output_type: DataType::Int64,
+            },
+            DictGroupAggKind::MinSameCol {
+                data_type: DataType::Utf8View,
+            },
+        ],
+        output_mode: AggregateOutputMode::Single,
+        output_schema: out_s,
+        has_filter: true,
+    }));
+    let ctx = SessionContext::new();
+    ctx.runtime_env().register_object_store(url.as_ref(), store);
+    let batches = collect(Arc::clone(&exec) as _, ctx.task_ctx()).await?;
+    let ms = exec.metrics().expect("metrics");
+    let sum_m = |n: &str| {
+        ms.iter()
+            .filter(|m| m.value().name() == n)
+            .map(|m| m.value().as_usize())
+            .sum()
+    };
+    Ok((
+        batches,
+        sum_m(CODE_DOMAIN_ROWS_METRIC),
+        sum_m(FULL_STRING_FALLBACK_ROWS_METRIC),
+    ))
+}
+
+#[tokio::test]
+async fn unsorted_dict_min_text_skips_excluded_fault_before_eval() {
+    let _diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+    let ok_codes = [0_u32, 1, 2].repeat(300);
+    let (got, code_rows, fb_rows) = run_unsorted_min_fault(&ok_codes)
+        .await
+        .expect("excluded fault skipped");
+    assert_eq!((got.len(), code_rows, fb_rows), (1, 600, 0));
+    let bl_col = got[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let min_col = got[0]
+        .column(2)
+        .as_any()
+        .downcast_ref::<arrow::array::StringViewArray>()
+        .unwrap();
+    assert_eq!(
+        (bl_col.value(0), min_col.value(0)),
+        (9_600, "https://g.test/a")
+    );
+
+    let sel_codes = [0_u32, 1, 2, 3].repeat(300);
+    let err = run_unsorted_min_fault(&sel_codes)
+        .await
+        .expect_err("selected fault must raise");
+    assert!(
+        err.to_string().contains("injected unsorted fault"),
+        "err={err}"
+    );
+}
+
+#[test]
+fn unsorted_group_initial_insert_refusal_settles_zero() {
+    use crate::oracle::engine::{hashmap_backing_bytes, hashmap_next_backing_bytes};
+    use crate::oracle::fused::grouped_exec::fold_unsorted_group_entry;
+    use crate::oracle::fused::memory::FusedReservation;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use std::collections::HashMap;
+
+    type V = (u64, u64, u32, Vec<u8>);
+    let init = hashmap_next_backing_bytes::<[u64; 2], V>(0);
+    let grow = hashmap_next_backing_bytes::<[u64; 2], V>(3);
+    // Exact 1-byte-short refusal on initial allocation.
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(init + 128 - 1));
+    let mut group_res = FusedReservation::new("cw_unsorted_init_oom", &pool);
+    let mut groups: HashMap<[u64; 2], V> = HashMap::new();
+    let err = fold_unsorted_group_entry(&mut groups, &mut group_res, [1, 2], 128, 0, &[b'z'; 128])
+        .unwrap_err();
+    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+    assert_eq!((groups.len(), groups.capacity()), (0, 0));
+    drop(group_res);
+    assert_eq!(pool.reserved(), 0);
+    // Exact initial funding + 1-byte-short resize-overlap refusal on 4th group.
+    let pool2: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(init + grow + 4 - 1));
+    let mut res2 = FusedReservation::new("cw_unsorted_grow_oom", &pool2);
+    let mut g2: HashMap<[u64; 2], V> = HashMap::new();
+    for i in 0_u32..3 {
+        let k = u64::from(i);
+        fold_unsorted_group_entry(&mut g2, &mut res2, [k, k + 1], 1, i, b"a").unwrap();
+    }
+    assert_eq!(
+        pool2.reserved(),
+        hashmap_backing_bytes::<[u64; 2], V>(g2.capacity()) + 3
+    );
+    let err2 = fold_unsorted_group_entry(&mut g2, &mut res2, [9, 9], 1, 9, b"b").unwrap_err();
+    assert!(matches!(err2, DataFusionError::ResourcesExhausted(_)));
+    assert_eq!((g2.len(), g2.capacity()), (3, 3));
+    drop((g2, res2));
+    assert_eq!(pool2.reserved(), 0);
+}
+
+#[test]
+fn unsorted_group_min_replacement_refusal_settles_zero() {
+    use crate::oracle::fused::grouped_exec::fold_unsorted_group_entry;
+    use crate::oracle::fused::memory::FusedReservation;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use std::collections::HashMap;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512));
+    let mut group_res = FusedReservation::new("cw_unsorted_min_oom", &pool);
+    let mut groups: HashMap<[u64; 2], (u64, u64, u32, Vec<u8>)> = HashMap::new();
+    fold_unsorted_group_entry(&mut groups, &mut group_res, [1, 2], 4, 0, b"zzzz").unwrap();
+    let used = pool.reserved();
+    let rem = 512 - used;
+    let bigger_min = vec![b'a'; rem + 64];
+    let err = fold_unsorted_group_entry(&mut groups, &mut group_res, [1, 2], 1, 1, &bigger_min)
+        .unwrap_err();
+    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+    assert_eq!(groups[&[1, 2]].3.as_slice(), b"zzzz");
+    assert!(groups[&[1, 2]].3.capacity() < bigger_min.len());
+    drop((groups, group_res));
+    assert_eq!(pool.reserved(), 0);
 }

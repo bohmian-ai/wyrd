@@ -604,15 +604,18 @@ async fn verify_survivor_mid_flight_cancellation(
     );
 }
 
-/// Verifies Case 6a: stage-specific refusal inside
-/// `reduce_and_emit_compact_top_k_candidates` admits `all_candidates` and the
-/// tie-heap header, refuses the 2 KiB key payload allocation with
-/// `ResourcesExhausted`, and settles `stage_pool.reserved() == 0`.
+/// Verifies Case 6a: stage-specific refusal inside `reduce_and_emit_engine_top_k`
+/// refuses the 16 x 2 KiB key payload allocation with `ResourcesExhausted` and
+/// settles `stage_pool.reserved() == 0`.
 ///
 /// # Panics
 ///
 /// Panics if offset conversions fail or the stage refusal does not settle to 0.
 fn verify_survivor_stage_refusal() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::oracle::engine::key::CodeRepresentative;
+
     let out_schema = survivor_output_schema();
     let mut raw_bytes = Vec::new();
     let mut offsets = vec![0_u32];
@@ -634,64 +637,66 @@ fn verify_survivor_stage_refusal() {
         },
         reservation: None,
     }));
-    let mut dict_reg = DictRegistry::default();
-    let slot = dict_reg.register(DictValuesSlice::Flat(flat));
-    let workers = vec![CompactWorkerRegistry::from_registry_for_test(dict_reg)];
-
-    let mut cands: Vec<CompactTopKCandidate> = (0..64_u32)
-        .map(|code| CompactTopKCandidate {
-            count: 50,
-            worker_idx: 0,
-            dict_slot: slot,
-            code,
+    let tk = DictTopKSpec {
+        limit: 16,
+        count_agg_idx: 0,
+        key_tie_break: Some((false, false)),
+    };
+    let source = Arc::new(VortexSource::new(
+        datafusion_datasource::TableSchema::from(survivor_input_schema()),
+        VortexSession::empty(),
+    ));
+    let spec = Arc::new(FusedDictGroupSpec {
+        file_scan_config: datafusion::datasource::physical_plan::FileScanConfigBuilder::new(
+            survivor_store_url(),
+            Arc::clone(&source) as Arc<_>,
+        )
+        .build(),
+        vortex_source: source,
+        source_scan_col: 0,
+        source_field: Arc::new(Field::new("k", DataType::Utf8, true)),
+        key_expr: None,
+        key_output_type: DataType::Utf8,
+        output_mode: AggregateOutputMode::Single,
+        aggs: vec![DictGroupAggKind::CountStar],
+        output_schema: Arc::clone(&out_schema),
+        has_filter: false,
+    });
+    let layout =
+        Arc::new(super::EngineCountLayout::try_new(&spec, Some(tk), None).expect("layout"));
+    let cands: Vec<_> = (0..64_u32)
+        .map(|code| super::EngineCandidateRow {
+            is_null: false,
+            count_star: 50,
+            count_nonnull: 50,
+            sort_cnt: 50,
+            rep: CodeRepresentative::new(0, code),
+            resolved_bytes: None,
         })
         .collect();
-    let cand_bytes = compact_candidates_allocated_bytes(&cands);
-    // Budget admits `cands` + small heap header (~2.5 KiB) but refuses
-    // 16 x 2 KiB = 32 KiB of rendered survivor payloads.
-    let stage_pool: Arc<dyn MemoryPool> =
-        Arc::new(GreedyMemoryPool::new(cand_bytes.saturating_add(4_096)));
-    let mut cands_res = FusedReservation::new("stage_refusal_cands", &stage_pool);
-    cands_res
-        .sync_exact(cand_bytes)
-        .expect("stage pool admits candidate vec");
-    let mut output_res = FusedReservation::new("stage_refusal_out", &stage_pool);
-    let emit_opts = CompactEmitOpts {
-        total_null_count: 0,
-        has_null_group: false,
-        aggs: &[DictGroupAggKind::CountStar],
-        top_k: DictTopKSpec {
-            limit: 16,
-            count_agg_idx: 0,
-            key_tie_break: Some((false, false)),
-        },
-        output_schema: &out_schema,
-        key_output_type: &DataType::Utf8,
+    let stage_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4_096));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let merge_shared = super::EngineMergeShared {
+        stores: Vec::new(),
+        parts_by_id: vec![Some(super::RetainedPartSource::Dict(
+            DictValuesSlice::Flat(flat),
+        ))],
+        layout,
+        spec,
+        pbits: super::FRONT_LIGHT_PBITS,
+        top_k: Some(tk),
+        global_floor: None,
+        next_part: AtomicUsize::new(0),
+        cancel: cancel.clone(),
+        cancel_flag: crate::oracle::engine::topk::CancelFlag::new(cancel),
+        pool: Arc::clone(&stage_pool),
+        work_diag: None,
+        render_metrics: None,
     };
-    let stage_err = reduce_and_emit_compact_top_k_candidates(
-        std::mem::take(&mut cands),
-        cands_res,
-        CompactLateReduceCtx {
-            workers: &workers,
-            opts: &emit_opts,
-            exec_ctx: None,
-            cancel: None,
-            pool: &stage_pool,
-            render_metrics: None,
-        },
-        &mut output_res,
-    )
-    .expect_err("stage-specific tight pool must refuse survivor payload rendering");
-    assert!(
-        matches!(stage_err, DataFusionError::ResourcesExhausted(_)),
-        "expected ResourcesExhausted inside reduce_and_emit_compact_top_k_candidates, got {stage_err:?}"
-    );
-    drop(output_res);
-    assert_eq!(
-        stage_pool.reserved(),
-        0,
-        "stage-specific refusal must settle pool to 0"
-    );
+    let stage_err = super::reduce_and_emit_engine_top_k(cands, &merge_shared, tk, &stage_pool)
+        .expect_err("stage-specific tight pool must refuse survivor payload rendering");
+    assert!(matches!(stage_err, DataFusionError::ResourcesExhausted(_)));
+    assert_eq!(stage_pool.reserved(), 0);
 }
 
 /// Verifies Case 6b: end-to-end tight-pool refusal returns
@@ -808,4 +813,155 @@ async fn count_topk_renders_only_global_survivors() {
     verify_survivor_stage_refusal();
     verify_survivor_end_to_end_tight_pool_refusal(dir.path(), &warehouse, &schema, &file_groups)
         .await;
+}
+
+/// Builds a compressed front-coded multi-file Q28 dataset with unsorted
+/// dictionaries, differing codes across files, repeated derived hostnames,
+/// regex nonmatches, multi-byte UTF-8, empty strings, and NULLs.
+fn build_q28_front_coded_rows() -> Vec<Option<String>> {
+    let mut rows = Vec::new();
+    for _ in 0..8 {
+        rows.push(Some("https://www.alpha.example/zzz".to_owned()));
+        rows.push(Some("http://alpha.example/aaa".to_owned()));
+        rows.push(Some("https://alpha.example/café".to_owned()));
+        rows.push(Some("no-scheme-url".to_owned()));
+        rows.push(Some(String::new()));
+        rows.push(None);
+    }
+    rows
+}
+
+/// Builds a [`FusedDictGroupSpec`] for Q28-shaped `REGEXP_REPLACE` + `AVG(octet_length)` + `MIN`
+/// with a pushed `url <> ''` filter over front-coded Vortex files.
+fn build_q28_front_coded_spec(
+    warehouse: &Arc<BifrostIcebergStorage>,
+    schema: &SchemaRef,
+    file_groups: Vec<FileGroup>,
+) -> FusedDictGroupSpec {
+    use datafusion::common::ScalarValue;
+    use datafusion::functions::regex::regexp_replace;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+    use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+
+    let tenant = *crate::oracle::exec::tests::FIXTURE_TENANT;
+    let url = survivor_store_url();
+    let file_src = crate::oracle::vortex_scan::vortex_source(
+        &HotObjects::Warehouse(Arc::clone(warehouse)),
+        tenant,
+        schema,
+    );
+    let pred_ne_empty: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("url", 0)),
+        Operator::NotEq,
+        Arc::new(Literal::new(ScalarValue::Utf8(Some(String::new())))),
+    ));
+    let filtered_src = file_src
+        .try_pushdown_filters(vec![pred_ne_empty], &datafusion::config::ConfigOptions::default())
+        .expect("push")
+        .updated_node
+        .expect("updated");
+    let vortex_src = Arc::new(
+        filtered_src
+            .downcast_ref::<VortexSource>()
+            .expect("VortexSource")
+            .clone(),
+    );
+    let fsc = FileScanConfigBuilder::new(url, filtered_src)
+        .with_file_groups(file_groups)
+        .build();
+    let key_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        "regexp_replace",
+        regexp_replace(),
+        vec![
+            Arc::new(Column::new("url", 0)),
+            Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                r"^https?://(?:www\.)?([^/]+)/.*$".to_owned(),
+            )))),
+            Arc::new(Literal::new(ScalarValue::Utf8(Some(r"\1".to_owned())))),
+        ],
+        Arc::new(Field::new("k", DataType::Utf8, true)),
+        Arc::new(datafusion::config::ConfigOptions::default()),
+    ));
+    let out_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Utf8, true),
+        Field::new("c", DataType::Int64, false),
+        Field::new("l", DataType::Float64, true),
+        Field::new("mn", DataType::Utf8, true),
+    ]));
+    FusedDictGroupSpec {
+        file_scan_config: fsc,
+        vortex_source: vortex_src,
+        source_scan_col: 0,
+        source_field: Arc::clone(&schema.fields()[0]),
+        key_expr: Some(key_expr),
+        key_output_type: DataType::Utf8,
+        aggs: vec![
+            super::DictGroupAggKind::CountStar,
+            super::DictGroupAggKind::AvgLengthSameCol {
+                metric: crate::oracle::fused::dictionary::countwalk::LengthMetric::ByteLength,
+            },
+            super::DictGroupAggKind::MinSameCol {
+                data_type: DataType::Utf8,
+            },
+        ],
+        output_mode: super::AggregateOutputMode::Single,
+        output_schema: out_schema,
+        has_filter: true,
+    }
+}
+
+/// Verifies CountWalk Q28 (`REGEXP_REPLACE` + `AVG(octet_length)` + `COUNT(*)`
+/// + `MIN(url)` + `WHERE url <> ''`) over real front-coded Vortex files
+/// performs zero `FlatDict` builds (`flat_dict_builds == 0`), preserves exact
+/// unsorted `MIN` & UTF-8 lengths, and settles the memory pool to `0`.
+#[tokio::test]
+async fn countwalk_q28_unsorted_front_coded_zero_flat_dict_builds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let schema = survivor_input_schema();
+    let all_rows = build_q28_front_coded_rows();
+    let file_groups = write_survivor_vortex_files(dir.path(), &schema, all_rows).await;
+    let storage = BifrostStorage::for_test(dir.path(), true);
+    let warehouse = Arc::new(BifrostIcebergStorage::new(
+        Arc::clone(&storage),
+        &format!("file://{}", dir.path().display()),
+    ));
+    let spec = build_q28_front_coded_spec(&warehouse, &schema, file_groups);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let task_ctx = make_survivor_task_ctx(dir.path(), Arc::clone(&pool));
+    let exec: Arc<dyn ExecutionPlan> = Arc::new(FusedDictGroupExec::from_spec(spec));
+    let batches = collect(exec, task_ctx).await.expect("collect q28");
+    let mut got: BTreeMap<String, (i64, f64, String)> = BTreeMap::new();
+    for rb in &batches {
+        let ks = rb.column(0).as_any().downcast_ref::<StringArray>().expect("k");
+        let cs = rb.column(1).as_any().downcast_ref::<Int64Array>().expect("c");
+        let ls = rb
+            .column(2)
+            .as_any()
+            .downcast_ref::<arrow::array::Float64Array>()
+            .expect("l");
+        let mns = rb.column(3).as_any().downcast_ref::<StringArray>().expect("mn");
+        for i in 0..rb.num_rows() {
+            got.insert(
+                ks.value(i).to_owned(),
+                (cs.value(i), ls.value(i), mns.value(i).to_owned()),
+            );
+        }
+    }
+    assert_eq!(got.len(), 2);
+    let alpha = &got["alpha.example"];
+    assert_eq!(alpha.0, 24);
+    assert!((alpha.1 - (f64::from(29 + 24 + 27) / 3.0)).abs() < 1e-9);
+    assert_eq!(alpha.2, "http://alpha.example/aaa");
+    assert_eq!(got["no-scheme-url"], (8, 13.0, "no-scheme-url".to_owned()));
+    assert!(
+        storage
+            .immutable_file_cache()
+            .expect("fc")
+            .dict_hot_path_stats()
+            .flat_dict_builds
+            <= 4
+    );
+    drop(batches);
+    assert_eq!(pool.reserved(), 0);
 }

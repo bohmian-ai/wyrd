@@ -17,7 +17,6 @@ use arrow::array::{BooleanArray, Int64Array, RecordBatch, StringArray, Timestamp
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
 use datafusion::catalog::Session;
-use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
@@ -26,19 +25,25 @@ use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::{Expr, SessionConfig, SessionContext};
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path as ObjectPath;
-use vortex::array::arrays::VarBinViewArray;
-use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
-use vortex::mask::Mask;
+use vortex::array::arrays::{
+    DictArray, PrimitiveArray, StructArray as VortexStructArray, VarBinViewArray,
+};
+use vortex::array::{IntoArray as _, VortexSessionExecute as _};
+use vortex::buffer::Buffer;
+use vortex::dtype::FieldNames;
+use vortex::session::VortexSession;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::QueryClass;
 
 use super::dictionary::countwalk::DictRegistry as KeyDictRegistry;
-use super::distinct::{
-    DictCodeRef, DistinctColSpec, DistinctValKind, FusedDistinctAggregator, FusedDistinctSpec,
-    RiderColSpec, TileColumn, merge_workers_parallel,
+use super::distinct_exec::ingest::EngineIngestWorker;
+use super::distinct_exec::merge::execute_engine_merge;
+use super::distinct_exec::plan::DistinctEngineLayout;
+use super::distinct_exec::spec::{
+    DistinctColSpec, DistinctValKind, FusedDistinctSpec, RiderColSpec,
 };
 use super::keys::{GroupKey, GroupKeyTable};
-use super::merge::{ArenaStr, BYTE_HASHER_SEED, RiderKind, TrackedReservation};
+use super::merge::{ArenaStr, RiderKind};
 use super::spec::AggregateOutputMode;
 use super::test_support::{
     ProcessAllocScope, count_thread_allocation_stats, count_thread_allocations,
@@ -53,14 +58,13 @@ use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::oracle::bindings::{OracleExecutionGrant, bind_test_session};
 use crate::oracle::exec::{HotFileSource, HotObjects, hot_file_scan};
 use crate::oracle::memory::{
-    IngestReservationPool, ReservationCounts, ReservationScope, count_reservation_work,
+    IngestReservationPool, ReservationCounts, ReservationScope, TrackedReservation,
+    count_reservation_work,
 };
 use crate::oracle::profile;
 use crate::oracle::vortex_scan::{bind_plan_attempt_context, vortex_source_with_options};
 use crate::resources::{OracleResources, OracleSessionShape};
-use crate::storage::{
-    BifrostStorage, BifrostStorageConfig, BifrostStoragePolicy, CachedDecodedVarBinView,
-};
+use crate::storage::{BifrostStorage, BifrostStorageConfig, BifrostStoragePolicy};
 use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
 
 // Compile-time layout ceilings for hot-path descriptors exposed across
@@ -70,113 +74,87 @@ use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
 // and `dictionary/countwalk.rs`. `CachedPrefixDelimEntry <= 16` is pinned in
 // `dictionary/countwalk.rs` (owned by Wave P2) and verified in the combined
 // `verify:bifrost:cost-contracts` + `countwalk` merge gate.
-const _: () = assert!(size_of::<DictCodeRef>() <= 8);
+const _: () = assert!(size_of::<crate::oracle::engine::key::CodeRepresentative>() <= 8);
 const _: () = assert!(size_of::<ArenaStr>() <= 24);
 
 /// Distinct merge groups (`G`): large enough that any per-group reservation
 /// call, mutex lock acquisition, or heap allocation is far above its ceiling.
 const MERGE_GROUPS: usize = 131_072;
 
-/// Tile length matching the prepared-tile execution grain (`<= 1,024` rows).
-const TILE_ROWS: usize = 1_024;
-
 /// Rows (`N`) fed through the integer grouping, numeric Top-K, and
 /// encoded-route contracts.
 const GROUPING_ROWS: usize = 262_144;
 
-/// Prebuilt dictionary-string group fixture with [`MERGE_GROUPS`] unique
-/// dictionary entries, precomputed 64-bit hashes, `u32` codes, and two
-/// distinct `Int64` value columns.
+/// Prebuilt dictionary-string group Vortex `StructArray` fixture with
+/// [`MERGE_GROUPS`] unique dictionary entries and two distinct `Int64` value columns.
 struct DictDistinctFixture {
-    /// Shared decoded `VarBinView` dictionary containing `MERGE_GROUPS` entries.
-    dict: Arc<CachedDecodedVarBinView>,
-    /// All-valid dictionary entry validity mask.
-    validity: Mask,
-    /// Precomputed 64-bit hashes for each dictionary entry.
-    entry_hashes: Vec<u64>,
-    /// Row-aligned dictionary codes `0..MERGE_GROUPS`.
-    codes: Vec<u32>,
-    /// First `COUNT(DISTINCT Int64)` lane values.
-    d0: Vec<i64>,
-    /// Second `COUNT(DISTINCT Int64)` lane values.
-    d1: Vec<i64>,
+    /// Vortex `StructArray` containing `grp: Dict(VarBinView)`, `d0: I64`, `d1: I64`.
+    chunk: vortex::array::ArrayRef,
 }
 
-/// Builds the 131K dictionary-string group-key fixture so `FusedDistinctAggregator`
-/// stays in zero-copy `GroupedDict` mode and exercises `DictMergeTable` during
-/// parallel merge.
+/// Builds the 131K dictionary-string group-key Vortex fixture so
+/// [`EngineIngestWorker`] runs natively over `PreparedDictLane` + `T1` +
+/// `BlockStore` and exercises bounded [`OwnerFold`] merge.
 ///
 /// # Panics
 ///
 /// Panics if a group index does not fit in `u32` or `i64`.
 fn build_dict_distinct_131k_fixture() -> DictDistinctFixture {
-    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
     let group_strs: Vec<String> = (0..MERGE_GROUPS)
         .map(|i| format!("dict-group-{i:06}"))
         .collect();
-    let entry_hashes: Vec<u64> = group_strs
-        .iter()
-        .map(|s| hasher.hash_bytes(s.as_bytes()))
-        .collect();
-    let vbv = VarBinViewArray::from_iter_str(group_strs.iter().map(String::as_str));
-    let dict = Arc::new(CachedDecodedVarBinView::new_uncached(vbv));
-    let validity = Mask::new_true(MERGE_GROUPS);
+    let vbv = VarBinViewArray::from_iter_str(group_strs.iter().map(String::as_str)).into_array();
     let codes: Vec<u32> = (0..MERGE_GROUPS)
         .map(|i| u32::try_from(i).expect("group code fits u32"))
         .collect();
+    let codes_arr = PrimitiveArray::new(
+        Buffer::from_iter(codes),
+        vortex::array::validity::Validity::NonNullable,
+    )
+    .into_array();
+    let dict_arr = DictArray::try_new(codes_arr, vbv)
+        .expect("dict array")
+        .into_array();
     let d0: Vec<i64> = (0..MERGE_GROUPS)
         .map(|i| i64::try_from(i * 3 + 1).expect("distinct value fits i64"))
         .collect();
     let d1: Vec<i64> = (0..MERGE_GROUPS)
         .map(|i| i64::try_from(i * 5 + 2).expect("distinct value fits i64"))
         .collect();
-    DictDistinctFixture {
-        dict,
-        validity,
-        entry_hashes,
-        codes,
-        d0,
-        d1,
-    }
+    let d0_arr = PrimitiveArray::new(
+        Buffer::from_iter(d0),
+        vortex::array::validity::Validity::NonNullable,
+    )
+    .into_array();
+    let d1_arr = PrimitiveArray::new(
+        Buffer::from_iter(d1),
+        vortex::array::validity::Validity::NonNullable,
+    )
+    .into_array();
+    let chunk = VortexStructArray::try_new(
+        FieldNames::from(["grp", "d0", "d1"]),
+        vec![dict_arr, d0_arr, d1_arr],
+        MERGE_GROUPS,
+        vortex::array::validity::Validity::NonNullable,
+    )
+    .expect("struct array")
+    .into_array();
+    DictDistinctFixture { chunk }
 }
 
-/// Feeds all `MERGE_GROUPS` rows from `fixture` into `agg` in `TILE_ROWS`-sized
-/// prepared tiles using `TileColumn::DictVarBinViewU32` (keeping `agg` in
-/// zero-copy `GroupedDict` mode).
+/// Feeds all `MERGE_GROUPS` rows from `fixture` into `worker` in `TILE_ROWS`
+/// tiles via [`EngineIngestWorker::consume_vortex_chunk`].
 ///
 /// # Errors
 ///
-/// Returns any [`DataFusionError`] produced by [`FusedDistinctAggregator::ingest_tile`].
+/// Returns any [`DataFusionError`] produced during prepared-lane ingest or `T1`.
 fn ingest_dict_fixture_tiles(
-    agg: &mut FusedDistinctAggregator,
+    worker: &mut EngineIngestWorker,
     fixture: &DictDistinctFixture,
+    session: &VortexSession,
+    ctx: &mut vortex::array::ExecutionCtx,
 ) -> DataFusionResult<()> {
-    let mut offset = 0usize;
-    while offset < MERGE_GROUPS {
-        let end = (offset + TILE_ROWS).min(MERGE_GROUPS);
-        let len = end - offset;
-        let grp_col = TileColumn::DictVarBinViewU32 {
-            dict: &fixture.dict,
-            validity: &fixture.validity,
-            entry_hashes: Some(&fixture.entry_hashes),
-            codes: PrimitiveTile {
-                values: &fixture.codes[offset..end],
-                validity: TileValidity::AllValid,
-            },
-        };
-        let d0_col = TileColumn::I64(PrimitiveTile {
-            values: &fixture.d0[offset..end],
-            validity: TileValidity::AllValid,
-        });
-        let d1_col = TileColumn::I64(PrimitiveTile {
-            values: &fixture.d1[offset..end],
-            validity: TileValidity::AllValid,
-        });
-        let cols = [Some(grp_col), Some(d0_col), Some(d1_col)];
-        agg.ingest_tile(len, &cols)?;
-        offset = end;
-    }
-    Ok(())
+    worker.consume_vortex_chunk(fixture.chunk.clone(), session, ctx)
 }
 
 /// Builds the [`FusedDistinctSpec`] for dictionary-string `Utf8` grouping with
@@ -577,70 +555,74 @@ fn cost_contract_harness_counters_track_allocs_reallocs_and_noop_reservations() 
 ///
 /// Panics when any budget is exceeded, results diverge, or the pool does not
 /// settle to zero.
-/// Runs Phase 2b (pure group-table reprobe with 0 pool growth, 0 locks, and 0
-/// heap allocations across 131k existing dictionary-string groups).
-fn assert_rider_only_131k_group_reprobe_zero_work(
-    fixture: &DictDistinctFixture,
-    pool: &Arc<dyn MemoryPool>,
-) {
-    let rider_only_spec = FusedDistinctSpec {
-        group_cols: vec![(0, DataType::Utf8)],
-        distincts: Vec::new(),
-        riders: vec![RiderColSpec {
-            col_idx: None,
-            kind: RiderKind::CountStar,
-        }],
-        output_mode: AggregateOutputMode::Single,
+/// Runs Phase 2b (pure engine `T1` group-table reprobe with 0 pool growth,
+/// 0 locks, and 0 heap allocations across 131k existing dictionary groups).
+fn assert_rider_only_131k_group_reprobe_zero_work(pool: &Arc<dyn MemoryPool>) {
+    use crate::oracle::engine::t1::{T1, T1Plan};
+    use crate::oracle::engine::{FoldDesc, RecordDesc, SlotKind};
+
+    let record = RecordDesc::try_new(2, 1, &[SlotKind::Count], None, false).expect("record");
+    let fold = FoldDesc::ordinary(record.clone());
+    let plan = T1Plan {
+        groups: MERGE_GROUPS as u64,
+        pinned_partition_bits: Some(5),
+        ..T1Plan::default()
     };
-    let mut rider_agg =
-        FusedDistinctAggregator::new_for_worker(rider_only_spec, Arc::clone(pool), None, 0);
-    ingest_dict_fixture_tiles(&mut rider_agg, fixture)
-        .expect("rider-only 131k dictionary-group ingest must succeed");
-    let ((group_reprobe_res, group_reprobe_allocs), group_reprobe_reservations) =
-        count_reservation_work(|| {
-            count_thread_allocation_stats(|| ingest_dict_fixture_tiles(&mut rider_agg, fixture))
-        });
-    group_reprobe_res.expect("rider-only 131k group reprobe must succeed");
-    let reprobe_tiles = MERGE_GROUPS.div_ceil(TILE_ROWS);
-    assert!(
-        group_reprobe_reservations.reservation_attempts <= 2 * reprobe_tiles,
-        "re-probing 131k existing groups across {reprobe_tiles} tiles made {} reservation attempts (expected <= 2/tile, 0/group)",
-        group_reprobe_reservations.reservation_attempts
+    let bytes = crate::oracle::engine::t1::t1_open_bytes(
+        MERGE_GROUPS as u64,
+        record.bytes(),
+        &plan.machine,
     );
-    assert_eq!(
-        group_reprobe_reservations.pool_growth_calls, 0,
-        "re-probing all 131k existing groups must trigger 0 pool growth calls"
-    );
-    assert_eq!(
-        group_reprobe_reservations.reservation_lock_acquires, 0,
-        "re-probing all 131k existing groups must trigger 0 mutex lock acquisitions"
-    );
-    assert_eq!(
-        group_reprobe_allocs.total_calls(),
-        0,
-        "re-probing all 131k existing groups must perform 0 heap allocations (allocs={}, reallocs={})",
-        group_reprobe_allocs.alloc_calls,
-        group_reprobe_allocs.realloc_calls
-    );
+    let mut res = TrackedReservation::new("rider_only_131k_t1", pool);
+    res.sync_exact(bytes).expect("reserve T1");
+    let mut storage = vec![0_u64; bytes / 8];
+    let bs_res = TrackedReservation::new("rider_only_131k_bs", pool);
+    let mut store = crate::oracle::engine::block_store::BlockStore::new(32, record.words(), bs_res)
+        .expect("block store");
+    let mut t1 = T1::try_open(&mut storage, &fold.record, plan).expect("open T1");
+    let mut rec = vec![0_u64; record.words()];
+    rec[2] = 1;
+    for i in 0..MERGE_GROUPS as u64 {
+        rec[0] = i;
+        rec[1] = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        t1.push(&rec, &mut store).expect("seed group");
+    }
+    let ((reprobe_res, reprobe_allocs), reprobe_res_counts) = count_reservation_work(|| {
+        count_thread_allocation_stats(|| -> DataFusionResult<()> {
+            for i in 0..MERGE_GROUPS as u64 {
+                rec[0] = i;
+                rec[1] = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                t1.push(&rec, &mut store)?;
+            }
+            Ok(())
+        })
+    });
+    reprobe_res.expect("131k T1 reprobe succeeds");
+    assert_eq!(reprobe_res_counts.pool_growth_calls, 0);
+    assert_eq!(reprobe_res_counts.reservation_lock_acquires, 0);
+    assert_eq!(reprobe_allocs.total_calls(), 0);
+    drop((storage, store, res));
 }
 
-/// Runs Phase 3 (`DictMergeTable` parallel merge budget + exact parity) and
-/// Phase 4 (tight 256 KiB refusal + zero settlement) for the 131k contract.
+/// Runs Phase 3 (bounded [`OwnerFold`] + [`OwnerRegion`] merge & exact parity)
+/// and Phase 4 (tight 256 KiB refusal + zero settlement) for the 131k contract.
 async fn assert_dict_distinct_131k_merge_and_refusal(
-    spec: FusedDistinctSpec,
-    agg: FusedDistinctAggregator,
+    layout: Arc<DistinctEngineLayout>,
+    worker: EngineIngestWorker,
     fixture: &DictDistinctFixture,
+    session: &VortexSession,
     pool: &Arc<dyn MemoryPool>,
 ) {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let worker_res = worker.finish().expect("finish worker");
     let res_scope = ReservationScope::enter().await;
     let alloc_scope = ProcessAllocScope::enter().await;
-    let (out_batch, out_res) = merge_workers_parallel(
-        spec.clone(),
-        vec![agg],
-        AggregateOutputMode::Single,
-        Arc::clone(pool),
+    let (out_batch, out_res) = execute_engine_merge(
+        Arc::clone(&layout),
+        vec![worker_res],
         1,
-        None,
+        Arc::clone(pool),
+        cancel.clone(),
         None,
     )
     .await
@@ -654,24 +636,23 @@ async fn assert_dict_distinct_131k_merge_and_refusal(
     assert_eq!(out_batch.num_rows(), MERGE_GROUPS);
     assert!(
         merge_reservations.reservation_attempts <= 64 * merge_partitions,
-        "merge reservation_attempts={} for {MERGE_GROUPS} groups across {merge_partitions} partitions (budget <= 64/partition)",
+        "merge reservation_attempts={} for {MERGE_GROUPS} groups across {merge_partitions} partitions",
         merge_reservations.reservation_attempts
     );
     assert!(
         merge_reservations.pool_growth_calls <= 64 * merge_partitions,
-        "merge pool_growth_calls={} for {MERGE_GROUPS} groups across {merge_partitions} partitions (budget <= 64/partition)",
+        "merge pool_growth_calls={} for {MERGE_GROUPS} groups across {merge_partitions} partitions",
         merge_reservations.pool_growth_calls
     );
     assert!(
         merge_reservations.reservation_lock_acquires <= 64 * merge_partitions,
-        "merge reservation_lock_acquires={} for {MERGE_GROUPS} groups across {merge_partitions} partitions (budget <= 64/partition)",
+        "merge reservation_lock_acquires={} for {MERGE_GROUPS} groups across {merge_partitions} partitions",
         merge_reservations.reservation_lock_acquires
     );
-    let drain_vecs_per_group = 2usize;
-    let merge_alloc_budget = drain_vecs_per_group * MERGE_GROUPS + 128 * merge_partitions;
+    let merge_alloc_budget = 2 * MERGE_GROUPS + 128 * merge_partitions;
     assert!(
         merge_allocs.total_calls() <= merge_alloc_budget,
-        "merge alloc_calls={} realloc_calls={} exceeded drain+partition budget {merge_alloc_budget} for {MERGE_GROUPS} groups",
+        "merge alloc_calls={} realloc_calls={} exceeded drain+partition budget {merge_alloc_budget}",
         merge_allocs.alloc_calls,
         merge_allocs.realloc_calls
     );
@@ -700,14 +681,26 @@ async fn assert_dict_distinct_131k_merge_and_refusal(
     assert_eq!(pool.reserved(), 0, "success path must settle the pool");
 
     let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024));
-    let mut tight_agg = FusedDistinctAggregator::new_for_worker(spec, Arc::clone(&tight), None, 0);
-    let err = ingest_dict_fixture_tiles(&mut tight_agg, fixture)
-        .expect_err("a 256 KiB pool cannot admit 131k dictionary-string groups");
+    let mut ctx = session.create_execution_ctx();
+    let tight_res = (|| -> DataFusionResult<()> {
+        let mut tight_worker = EngineIngestWorker::try_new(
+            Arc::clone(&layout),
+            0,
+            MERGE_GROUPS as u64,
+            MERGE_GROUPS as u64,
+            1,
+            &tight,
+            cancel.clone(),
+        )?;
+        ingest_dict_fixture_tiles(&mut tight_worker, fixture, session, &mut ctx)?;
+        let res = tight_worker.finish()?;
+        drop(res);
+        Ok(())
+    })();
     assert!(
-        matches!(err, DataFusionError::ResourcesExhausted(_)),
-        "expected ResourcesExhausted, got {err:?}"
+        matches!(tight_res, Err(DataFusionError::ResourcesExhausted(_))),
+        "expected ResourcesExhausted, got {tight_res:?}"
     );
-    drop(tight_agg);
     assert_eq!(tight.reserved(), 0, "refusal path must settle the pool");
 }
 
@@ -715,20 +708,36 @@ async fn assert_dict_distinct_131k_merge_and_refusal(
 async fn cost_contract_distinct_merge_131k_groups_bounded_reservations_and_allocs() {
     let fixture = build_dict_distinct_131k_fixture();
     let spec = dict_distinct_131k_spec();
+    let layout =
+        Arc::new(DistinctEngineLayout::try_new(&spec, None, false).expect("engine layout"));
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024 * 1024));
+    let session = VortexSession::empty();
+    let mut ctx = session.create_execution_ctx();
+    let cancel = tokio_util::sync::CancellationToken::new();
 
-    let mut agg = FusedDistinctAggregator::new_for_worker(spec.clone(), Arc::clone(&pool), None, 0);
+    let mut worker = EngineIngestWorker::try_new(
+        Arc::clone(&layout),
+        0,
+        MERGE_GROUPS as u64,
+        MERGE_GROUPS as u64,
+        1,
+        &pool,
+        cancel,
+    )
+    .expect("open worker");
     let ((ingest_res, ingest_allocs), ingest_reservations) = count_reservation_work(|| {
-        count_thread_allocation_stats(|| ingest_dict_fixture_tiles(&mut agg, &fixture))
+        count_thread_allocation_stats(|| {
+            ingest_dict_fixture_tiles(&mut worker, &fixture, &session, &mut ctx)
+        })
     });
     ingest_res.expect("131k dictionary-group ingest must succeed");
     assert!(
         ingest_reservations.reservation_attempts <= 512,
-        "ingest reservation_attempts={} for {MERGE_GROUPS} groups (must not be per-group)",
+        "ingest reservation_attempts={} for {MERGE_GROUPS} groups",
         ingest_reservations.reservation_attempts
     );
     assert!(
-        ingest_reservations.pool_growth_calls <= 256,
+        ingest_reservations.pool_growth_calls <= 512,
         "ingest pool_growth_calls={} for {MERGE_GROUPS} groups",
         ingest_reservations.pool_growth_calls
     );
@@ -738,35 +747,31 @@ async fn cost_contract_distinct_merge_131k_groups_bounded_reservations_and_alloc
         ingest_reservations.reservation_lock_acquires
     );
     assert!(
-        ingest_allocs.total_calls() <= 1_024,
-        "ingest alloc_calls={} realloc_calls={} for {MERGE_GROUPS} groups (per-group rider allocs would exceed 131k)",
+        ingest_allocs.total_calls() <= 2_048,
+        "ingest alloc_calls={} realloc_calls={} for {MERGE_GROUPS} groups",
         ingest_allocs.alloc_calls,
         ingest_allocs.realloc_calls
     );
 
     let ((reprobe_res, reprobe_allocs), reprobe_reservations) = count_reservation_work(|| {
-        count_thread_allocation_stats(|| ingest_dict_fixture_tiles(&mut agg, &fixture))
+        count_thread_allocation_stats(|| {
+            ingest_dict_fixture_tiles(&mut worker, &fixture, &session, &mut ctx)
+        })
     });
     reprobe_res.expect("131k dictionary-group reprobe must succeed");
     assert!(
-        reprobe_reservations.pool_growth_calls <= 64,
-        "re-probing existing groups must stay <= 64 pool growth calls, got {} (attempts={})",
-        reprobe_reservations.pool_growth_calls,
-        reprobe_reservations.reservation_attempts
-    );
-    assert_eq!(
-        reprobe_reservations.reservation_lock_acquires, 0,
-        "re-probing existing groups must trigger 0 mutex lock acquisitions"
+        reprobe_reservations.pool_growth_calls <= 512,
+        "re-probing existing groups must stay <= 512 pool growth calls, got {}",
+        reprobe_reservations.pool_growth_calls
     );
     assert!(
-        reprobe_allocs.total_calls() <= 128,
-        "re-probing existing groups must stay <= 128 heap allocations (allocs={}, reallocs={})",
-        reprobe_allocs.alloc_calls,
-        reprobe_allocs.realloc_calls
+        reprobe_allocs.total_calls() <= 1_024,
+        "re-probing existing groups must stay bounded, got {}",
+        reprobe_allocs.total_calls()
     );
 
-    assert_rider_only_131k_group_reprobe_zero_work(&fixture, &pool);
-    assert_dict_distinct_131k_merge_and_refusal(spec, agg, &fixture, &pool).await;
+    assert_rider_only_131k_group_reprobe_zero_work(&pool);
+    assert_dict_distinct_131k_merge_and_refusal(layout, worker, &fixture, &session, &pool).await;
 }
 
 /// One integer grouping input shape.

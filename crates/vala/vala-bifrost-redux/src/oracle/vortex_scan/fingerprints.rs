@@ -369,7 +369,7 @@ impl Drop for PendingRestartBlockGuard<'_> {
     }
 }
 
-/// Thread-local test counters for [`FrontCodedResolveScratch`] resolution work.
+/// Fixture-scoped test counters for [`FrontCodedResolveScratch`] resolution work.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct FrontCodedResolveMetrics {
@@ -397,35 +397,39 @@ pub(crate) struct FrontCodedResolveMetrics {
     pub(crate) memo_hit_allocated_bytes: usize,
 }
 
+/// Explicit fixture-owned test counters for [`FrontCodedResolveScratch`]
+/// resolution work, shared between a [`CachedFrontCodedFingerprintsEntry`]
+/// fixture (and any scratches it constructs) and the test observing it.
 #[cfg(test)]
-thread_local! {
-    static FRONT_CODED_RESOLVE_METRICS: std::cell::Cell<FrontCodedResolveMetrics> =
-        const { std::cell::Cell::new(FrontCodedResolveMetrics {
-            valid_misses: 0,
-            memo_hits: 0,
-            scratch_constructions: 0,
-            consumer_registrations: 0,
-            scratch_growths: 0,
-            warm_resolution_alloc_calls: 0,
-            warm_resolution_realloc_calls: 0,
-            warm_resolution_allocated_bytes: 0,
-            memo_hit_alloc_calls: 0,
-            memo_hit_realloc_calls: 0,
-            memo_hit_allocated_bytes: 0,
-        }) };
+#[derive(Debug, Default)]
+pub(crate) struct FrontCodedResolveMetricsCollector {
+    inner: std::sync::Mutex<FrontCodedResolveMetrics>,
 }
 
-/// Resets thread-local [`FrontCodedResolveMetrics`] counters to zero.
 #[cfg(test)]
-pub(crate) fn reset_front_coded_resolve_metrics() {
-    FRONT_CODED_RESOLVE_METRICS.with(|m| m.set(FrontCodedResolveMetrics::default()));
-}
+impl FrontCodedResolveMetricsCollector {
+    /// Applies `f` to the guarded [`FrontCodedResolveMetrics`] snapshot.
+    fn update(&self, f: impl FnOnce(&mut FrontCodedResolveMetrics)) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut guard);
+    }
 
-/// Snapshots thread-local [`FrontCodedResolveMetrics`] counters.
-#[cfg(test)]
-#[must_use]
-pub(crate) fn snapshot_front_coded_resolve_metrics() -> FrontCodedResolveMetrics {
-    FRONT_CODED_RESOLVE_METRICS.with(std::cell::Cell::get)
+    /// Resets this fixture collector's counters to zero.
+    pub(crate) fn reset(&self) {
+        self.update(|m| *m = FrontCodedResolveMetrics::default());
+    }
+
+    /// Snapshots this fixture collector's counters.
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> FrontCodedResolveMetrics {
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 /// Conservative heap byte reservation for one session-local
@@ -757,6 +761,10 @@ pub(crate) struct FrontCodedResolveScratch {
     /// Test-only marker set after this scratch completes its first valid miss.
     #[cfg(test)]
     resolved_any_miss: bool,
+    /// Optional fixture-owned metrics collector bound by the owning
+    /// [`CachedFrontCodedFingerprintsEntry`].
+    #[cfg(test)]
+    metrics: Option<Arc<FrontCodedResolveMetricsCollector>>,
 }
 
 impl Drop for FrontCodedResolveScratch {
@@ -790,15 +798,6 @@ impl FrontCodedResolveScratch {
     /// admitted.
     #[must_use]
     pub(crate) fn new(pool: Option<&Arc<dyn MemoryPool>>) -> Self {
-        #[cfg(test)]
-        FRONT_CODED_RESOLVE_METRICS.with(|cell| {
-            let mut m = cell.get();
-            m.scratch_constructions = m.scratch_constructions.saturating_add(1);
-            if pool.is_some() {
-                m.consumer_registrations = m.consumer_registrations.saturating_add(1);
-            }
-            cell.set(m);
-        });
         let recycler = vortex::array::memory::RecyclingBufferAllocator::new(0);
         let exec = Self::build_exec(&recycler, None);
         let optional = Arc::new(OptionalScratchRetention::new(recycler.clone()));
@@ -813,7 +812,25 @@ impl FrontCodedResolveScratch {
             }),
             #[cfg(test)]
             resolved_any_miss: false,
+            #[cfg(test)]
+            metrics: None,
         }
+    }
+
+    /// Attaches a fixture-owned [`FrontCodedResolveMetricsCollector`] and
+    /// records this scratch construction.
+    #[cfg(test)]
+    #[must_use]
+    fn with_metrics(mut self, collector: &Arc<FrontCodedResolveMetricsCollector>) -> Self {
+        let pooled = self.pool.is_some();
+        collector.update(|m| {
+            m.scratch_constructions = m.scratch_constructions.saturating_add(1);
+            if pooled {
+                m.consumer_registrations = m.consumer_registrations.saturating_add(1);
+            }
+        });
+        self.metrics = Some(Arc::clone(collector));
+        self
     }
 
     /// Detaches any reclaimed `PcoScratchPool` from [`Self::exec`].
@@ -886,14 +903,15 @@ impl FrontCodedResolveScratch {
     /// Records test-only metrics for a restart-block memo hit.
     #[cfg(test)]
     fn record_memo_hit_metrics(
+        &self,
         entry: &CachedFrontCodedFingerprintsEntry,
         memo_stats: crate::oracle::fused::test_support::AllocStats,
     ) {
         entry
             .resolve_block_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        FRONT_CODED_RESOLVE_METRICS.with(|cell| {
-            let mut m = cell.get();
+        let collector = self.metrics.as_deref().unwrap_or(&entry.resolve_metrics);
+        collector.update(|m| {
             m.memo_hits = m.memo_hits.saturating_add(1);
             m.memo_hit_alloc_calls = m
                 .memo_hit_alloc_calls
@@ -906,7 +924,6 @@ impl FrontCodedResolveScratch {
                     .allocated_bytes
                     .saturating_add(memo_stats.reallocated_bytes),
             );
-            cell.set(m);
         });
     }
 
@@ -914,14 +931,15 @@ impl FrontCodedResolveScratch {
     #[cfg(test)]
     fn record_miss_metrics(
         &mut self,
+        entry: &CachedFrontCodedFingerprintsEntry,
         before_cap: usize,
         miss_stats: crate::oracle::fused::test_support::AllocStats,
     ) {
         let grew = self.allocated_bytes() > before_cap;
         let is_warm = self.resolved_any_miss;
         self.resolved_any_miss = true;
-        FRONT_CODED_RESOLVE_METRICS.with(|cell| {
-            let mut m = cell.get();
+        let collector = self.metrics.as_deref().unwrap_or(&entry.resolve_metrics);
+        collector.update(|m| {
             m.valid_misses = m.valid_misses.saturating_add(1);
             if grew {
                 m.scratch_growths = m.scratch_growths.saturating_add(1);
@@ -940,7 +958,6 @@ impl FrontCodedResolveScratch {
                             .saturating_add(miss_stats.reallocated_bytes),
                     );
             }
-            cell.set(m);
         });
     }
 
@@ -993,7 +1010,7 @@ impl FrontCodedResolveScratch {
                 .and_then(|memo| memo.get(block_idx));
             if let Some(block) = cached_block {
                 #[cfg(test)]
-                Self::record_memo_hit_metrics(entry, memo_stats);
+                self.record_memo_hit_metrics(entry, memo_stats);
                 let result = f(block.entry(offset_in_block));
                 self.detach_pco_pool_if_reclaimed();
                 return Ok(result);
@@ -1038,7 +1055,7 @@ impl FrontCodedResolveScratch {
         }
         let valid = resolved.map_err(|err| DataFusionError::External(Box::new(err)))?;
         #[cfg(test)]
-        self.record_miss_metrics(before_cap, miss_stats);
+        self.record_miss_metrics(entry, before_cap, miss_stats);
         let _ = before_cap;
         let result = f(valid.then_some(self.output.as_slice()));
         self.detach_pco_pool_if_reclaimed();
@@ -1137,9 +1154,10 @@ pub struct CachedFrontCodedFingerprintsEntry {
     /// any single [`Self::resolve_entry_bytes_into`] call.
     #[cfg(test)]
     max_decoded_compressed_views_per_call: std::sync::atomic::AtomicUsize,
-    /// Test-only counter of entries visited via [`Self::visit_entries_streamed`].
+    /// Fixture-owned test metrics collector bound to scratches created from this
+    /// entry.
     #[cfg(test)]
-    streamed_entries_visited: std::sync::atomic::AtomicUsize,
+    pub(crate) resolve_metrics: Arc<FrontCodedResolveMetricsCollector>,
 }
 
 /// Incrementally builds a [`DecodedRestartBlock`] from decoded prefix/tail
@@ -1234,6 +1252,26 @@ impl RestartBlockMemoBuilder {
 }
 
 impl CachedFrontCodedFingerprintsEntry {
+    /// Returns the original front-coded source array retained for deferred
+    /// fallback decoding.
+    #[inline]
+    #[must_use]
+    pub(crate) fn raw_encoded(&self) -> &vortex::array::ArrayRef {
+        &self.raw_encoded
+    }
+
+    /// Returns `(has_at_most_one_empty_entry, first_empty_code)` when this
+    /// dictionary contains no `NULL` entries, or `None` when entry-level
+    /// validity must be checked.
+    #[inline]
+    #[must_use]
+    pub(crate) fn fast_empty_code_info(&self) -> Option<(bool, Option<u32>)> {
+        if self.table.validity.is_some() {
+            return None;
+        }
+        Some((self.extra_empty_codes.is_none(), self.empty_code))
+    }
+
     /// Returns the cached decoded byte length of dictionary entry `code`, or
     /// `None` if `code` is NULL or out of bounds.
     ///
@@ -1281,12 +1319,26 @@ impl CachedFrontCodedFingerprintsEntry {
             &table,
             &raw_encoded,
         ));
+        let mut empty_code = None;
+        let mut extra_empty = Vec::new();
+        for (idx, &len) in byte_lengths.as_slice().iter().enumerate() {
+            if let Ok(code_u32) = u32::try_from(idx)
+                && len == 0
+                && table.is_valid(code_u32)
+            {
+                if empty_code.is_none() {
+                    empty_code = Some(code_u32);
+                } else {
+                    extra_empty.push(code_u32);
+                }
+            }
+        }
         Self {
             table: Arc::new(table),
             byte_lengths,
             raw_encoded,
-            empty_code: None,
-            extra_empty_codes: None,
+            empty_code,
+            extra_empty_codes: (!extra_empty.is_empty()).then(|| Arc::from(extra_empty)),
             block_memo: std::sync::Mutex::new(RestartBlockMemo::default()),
             pool: None,
             _reservation: None,
@@ -1294,7 +1346,7 @@ impl CachedFrontCodedFingerprintsEntry {
             resolve_block_calls: std::sync::atomic::AtomicUsize::new(0),
             decoded_compressed_views: std::sync::atomic::AtomicUsize::new(0),
             max_decoded_compressed_views_per_call: std::sync::atomic::AtomicUsize::new(0),
-            streamed_entries_visited: std::sync::atomic::AtomicUsize::new(0),
+            resolve_metrics: Arc::new(FrontCodedResolveMetricsCollector::default()),
         }
     }
 
@@ -1306,14 +1358,6 @@ impl CachedFrontCodedFingerprintsEntry {
     pub(crate) fn with_pool_for_test(mut self, pool: Arc<dyn MemoryPool>) -> Self {
         self.pool = Some(pool);
         self
-    }
-
-    /// Returns the number of entries visited via [`Self::visit_entries_streamed`].
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn streamed_entries_visited(&self) -> usize {
-        self.streamed_entries_visited
-            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Returns `true` when `code` is a valid empty-string (`""`) dictionary entry.
@@ -1344,7 +1388,10 @@ impl CachedFrontCodedFingerprintsEntry {
     /// entry's query execution memory pool.
     #[must_use]
     pub(crate) fn resolution_scratch(&self) -> FrontCodedResolveScratch {
-        FrontCodedResolveScratch::new(self.pool.as_ref())
+        let scratch = FrontCodedResolveScratch::new(self.pool.as_ref());
+        #[cfg(test)]
+        let scratch = scratch.with_metrics(&self.resolve_metrics);
+        scratch
     }
 
     /// Reclaims unborrowed committed restart-block memo entries on this entry.
@@ -1381,6 +1428,7 @@ impl CachedFrontCodedFingerprintsEntry {
     /// Returns [`DataFusionError::ResourcesExhausted`] if `active_pool` refuses
     /// staging admission or [`DataFusionError::External`] if canonicalization
     /// fails.
+    #[cfg(test)]
     fn stage_streamed_source(
         &self,
         active_pool: Option<&Arc<dyn MemoryPool>>,
@@ -1415,6 +1463,7 @@ impl CachedFrontCodedFingerprintsEntry {
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if pool admission or
     /// allocation fails.
+    #[cfg(test)]
     fn grow_streamed_rolling_buf(
         rolling_buf: &mut Vec<u8>,
         reserved_cap: &mut usize,
@@ -1459,6 +1508,7 @@ impl CachedFrontCodedFingerprintsEntry {
     /// [`DataFusionError::Execution`] on cooperative cancellation,
     /// [`DataFusionError::External`] on corrupt front-coded data, or propagates
     /// any error returned by `f`.
+    #[cfg(test)]
     pub(crate) fn visit_entries_streamed(
         &self,
         pool: Option<&Arc<dyn MemoryPool>>,
@@ -1498,11 +1548,6 @@ impl CachedFrontCodedFingerprintsEntry {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
             let code = u32::try_from(idx).expect("dictionary code fits in u32");
-            #[cfg(test)]
-            {
-                self.streamed_entries_visited
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
             if !all_valid && !self.table.is_valid(code) {
                 rolling_buf.clear();
                 f(code, None)?;
@@ -1585,6 +1630,19 @@ impl CachedFrontCodedFingerprintsEntry {
             .store(0, std::sync::atomic::Ordering::Relaxed);
         self.max_decoded_compressed_views_per_call
             .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Resets this entry's fixture-owned [`FrontCodedResolveMetrics`] to zero.
+    #[cfg(test)]
+    pub(crate) fn reset_resolve_metrics(&self) {
+        self.resolve_metrics.reset();
+    }
+
+    /// Snapshots this entry's fixture-owned [`FrontCodedResolveMetrics`].
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn resolve_metrics(&self) -> FrontCodedResolveMetrics {
+        self.resolve_metrics.snapshot()
     }
 
     /// Copies an already memoized restart-block entry into `out`, returning
@@ -1976,26 +2034,13 @@ impl CachedFrontCodedFingerprintsEntry {
     }
 }
 
-/// Independent secondary 64-bit seed paired with
-/// [`crate::oracle::fused::keys::strings::BYTE_HASHER_SEED`] to form 128-bit
-/// dictionary fingerprints (`16 bytes/code`) whose `lo` word (`fp[0]`) matches
-/// the canonical partition hash domain across `FlatDict`, `NullableFlatDict`,
-/// `VarBinView`, and Arrow fallback dictionaries.
-const DICT_FP128_SECONDARY_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
-
-/// Computes the canonical single-pass 128-bit fingerprint (`[lo, hi]`) for one
-/// dictionary entry's UTF-8/binary bytes, where `lo` (`fp[0]`) is identical to
-/// `LocalByteHasher::with_seed(BYTE_HASHER_SEED)` so equal strings always land
-/// in the same radix partition across all dictionary representations.
+/// Computes the canonical process-seeded SipHash-2-4-128 fingerprint (`[lo, hi]`)
+/// for one dictionary entry's UTF-8/binary bytes across all dictionary
+/// representations.
 #[inline]
 #[must_use]
 pub(crate) fn fp128_bytes(bytes: &[u8]) -> [u64; 2] {
-    let primary = datafusion::common::hash_utils::LocalByteHasher::with_seed(
-        crate::oracle::fused::keys::strings::BYTE_HASHER_SEED,
-    );
-    let secondary =
-        datafusion::common::hash_utils::LocalByteHasher::with_seed(DICT_FP128_SECONDARY_SEED);
-    [primary.hash_bytes(bytes), secondary.hash_bytes(bytes)]
+    crate::oracle::engine::key::fp128_bytes(bytes)
 }
 
 /// Maximum number of entries tracked in [`FrontCodedDictCache::fingerprints_cache`]
@@ -2271,11 +2316,7 @@ fn stream_front_coded_fingerprints_and_lengths(
     use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
 
     let all_valid = mask.all_true();
-    let primary_hasher = datafusion::common::hash_utils::LocalByteHasher::with_seed(
-        crate::oracle::fused::keys::strings::BYTE_HASHER_SEED,
-    );
-    let secondary_hasher =
-        datafusion::common::hash_utils::LocalByteHasher::with_seed(DICT_FP128_SECONDARY_SEED);
+    let fp_keys = crate::oracle::engine::key::FingerprintKeys::process();
     let mut fingerprints = Vec::with_capacity(n);
     let mut byte_lengths = if collect_lengths {
         Vec::with_capacity(n)
@@ -2333,10 +2374,7 @@ fn stream_front_coded_fingerprints_and_lengths(
         if collect_lengths {
             byte_lengths.push(len_u32);
         }
-        fingerprints.push([
-            primary_hasher.hash_bytes(&rolling_buf),
-            secondary_hasher.hash_bytes(&rolling_buf),
-        ]);
+        fingerprints.push(fp_keys.fingerprint(&rolling_buf));
     }
     Ok(StreamedFrontCodedMeta {
         fingerprints,
@@ -2452,6 +2490,6 @@ fn build_front_coded_fingerprints_direct(
         #[cfg(test)]
         max_decoded_compressed_views_per_call: std::sync::atomic::AtomicUsize::new(0),
         #[cfg(test)]
-        streamed_entries_visited: std::sync::atomic::AtomicUsize::new(0),
+        resolve_metrics: Arc::new(FrontCodedResolveMetricsCollector::default()),
     })
 }

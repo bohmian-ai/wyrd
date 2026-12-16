@@ -1589,20 +1589,8 @@ impl LiveFileIdentity {
         partition: usize,
         file: &PartitionedFile,
     ) -> bool {
-        let same_store = self
-            .store
-            .upgrade()
-            .is_some_and(|lhs| Arc::ptr_eq(&lhs, store));
-        if !same_store {
-            return false;
-        }
-        let tenant = source
-            .vortex_session()
-            .get_opt::<VortexScanLifecycleSession>()
-            .map(|s| s.tenant);
         let has_output_ordering = !file_scan_config.output_ordering.is_empty();
-        if self.tenant != tenant
-            || self.source_addr != std::ptr::from_ref(source).addr()
+        if self.source_addr != std::ptr::from_ref(source).addr()
             || self.partition != partition
             || self.limit != file_scan_config.limit
             || self.has_output_ordering != has_output_ordering
@@ -1614,6 +1602,20 @@ impl LiveFileIdentity {
             || self.location.as_ref() != file.object_meta.location.as_ref()
             || self.partition_values != file.partition_values
         {
+            return false;
+        }
+        let same_store = self
+            .store
+            .upgrade()
+            .is_some_and(|lhs| Arc::ptr_eq(&lhs, store));
+        if !same_store {
+            return false;
+        }
+        let tenant = source
+            .vortex_session()
+            .get_opt::<VortexScanLifecycleSession>()
+            .map(|s| s.tenant);
+        if self.tenant != tenant {
             return false;
         }
         let same_file_source = self
@@ -1714,21 +1716,12 @@ impl Drop for LiveScanBatchStream {
 pub struct LiveScanRangeOpener {
     /// Full identity of the file retained by [`Self::retained_scan`].
     anchored_identity: Option<LiveFileIdentity>,
-    /// File-level statistics already evaluated by `open_retained_scan_batches`
-    /// when [`Self::retained_scan`] was opened; identical statistics on later
-    /// ranges of the same static-filter file need not disable synchronous
-    /// `try_open_range_sync` rebinding.
-    anchored_statistics: Option<Arc<datafusion::common::Statistics>>,
     /// Execution-local retained file scan handle enabling direct synchronous
     /// range rebinding across consecutive compatible morsels without spawning
     /// dummy anchor streams or reconstructing openers.
     retained_scan: Option<vortex_datafusion::RetainedVortexFileScan>,
     /// Lifecycle counters tracking the retained live source pin until release.
     anchor_counters: Option<Arc<ScanLifecycleCounters>>,
-    /// Number of resident range rebinds satisfied synchronously without
-    /// allocating a boxed async open future.
-    #[cfg(any(test, feature = "test-support"))]
-    sync_resident_rebinds: usize,
 }
 
 impl Default for LiveScanRangeOpener {
@@ -1743,11 +1736,8 @@ impl LiveScanRangeOpener {
     pub const fn new() -> Self {
         Self {
             anchored_identity: None,
-            anchored_statistics: None,
             retained_scan: None,
             anchor_counters: None,
-            #[cfg(any(test, feature = "test-support"))]
-            sync_resident_rebinds: 0,
         }
     }
 
@@ -1770,60 +1760,39 @@ impl LiveScanRangeOpener {
         store: &Arc<dyn ObjectStore>,
         file_scan_config: &datafusion::datasource::physical_plan::FileScanConfig,
         partition: usize,
-        mut file: PartitionedFile,
+        file: PartitionedFile,
     ) -> DataFusionResult<(LiveScanBatchStream, bool)> {
-        let counters = source
-            .vortex_session()
-            .get_opt::<VortexScanLifecycleSession>()
-            .map(|s| Arc::clone(&s.counters));
-        if let Some(counters) = counters.as_ref() {
-            counters.record_range_scheduled();
-        }
         let matches_retained = self.anchored_identity.as_ref().is_some_and(|anchored| {
             anchored.matches_scan(source, store, file_scan_config, partition, &file)
         });
+        let counters = if matches_retained {
+            self.anchor_counters.clone()
+        } else {
+            source
+                .vortex_session()
+                .get_opt::<VortexScanLifecycleSession>()
+                .map(|s| Arc::clone(&s.counters))
+        };
+        if let Some(counters) = counters.as_ref() {
+            counters.record_range_scheduled();
+        }
         let (raw_stream, rebound) = if matches_retained
             && let Some(retained) = self.retained_scan.as_ref()
         {
-            // When `open_retained_scan_batches` returned `Some(retained)`, static
-            // file-level statistics pruning already passed for `anchored_statistics`.
-            // Temporarily omit matching statistics only during the synchronous
-            // probe (which already declines dynamic filters), restoring them if
-            // the async fallback is needed.
-            let same_stats = match (&self.anchored_statistics, &file.statistics) {
-                (None, None) => true,
-                (Some(lhs), Some(rhs)) => Arc::ptr_eq(lhs, rhs) || lhs == rhs,
-                _ => false,
-            };
-            let saved_stats = if same_stats {
-                file.statistics.take()
-            } else {
-                None
-            };
-            let stream = if let Some(sync_stream) = retained.try_open_range_sync(&file)? {
-                #[cfg(any(test, feature = "test-support"))]
-                {
-                    self.sync_resident_rebinds = self.sync_resident_rebinds.saturating_add(1);
-                }
-                sync_stream
-            } else {
-                if saved_stats.is_some() {
-                    file.statistics = saved_stats;
-                }
-                retained.open_range(file)?.await?
+            let stream = match retained.try_open_range_sync(&file)? {
+                Some(sync_stream) => sync_stream,
+                None => retained.open_range(file)?.await?,
             };
             (stream, true)
         } else {
             self.release();
             let identity =
                 LiveFileIdentity::from_scan(source, store, file_scan_config, partition, &file);
-            let stats_for_anchor = file.statistics.clone();
             let (retained, stream) = source
                 .open_retained_scan_batches(Arc::clone(store), file_scan_config, partition, file)?
                 .await?;
             if let Some(retained) = retained {
                 self.anchored_identity = Some(identity);
-                self.anchored_statistics = stats_for_anchor;
                 self.retained_scan = Some(retained);
                 if let Some(c) = counters.as_ref() {
                     c.record_live_source_acquired();
@@ -1845,19 +1814,10 @@ impl LiveScanRangeOpener {
     /// Drops any retained file scan handle immediately.
     pub fn release(&mut self) {
         self.anchored_identity = None;
-        self.anchored_statistics = None;
         self.retained_scan = None;
         if let Some(counters) = self.anchor_counters.take() {
             counters.record_live_source_released();
         }
-    }
-
-    /// Returns the number of resident range rebinds satisfied synchronously via
-    /// `RetainedVortexFileScan::try_open_range_sync`.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub const fn sync_resident_rebinds(&self) -> usize {
-        self.sync_resident_rebinds
     }
 
     /// Returns `true` while this opener holds a live retained file scan handle.

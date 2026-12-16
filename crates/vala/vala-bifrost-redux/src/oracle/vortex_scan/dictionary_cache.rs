@@ -462,7 +462,7 @@ impl FrontCodedDictCache {
             #[cfg(test)]
             max_decoded_compressed_views_per_call: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
-            streamed_entries_visited: std::sync::atomic::AtomicUsize::new(0),
+            resolve_metrics: Arc::new(FrontCodedResolveMetricsCollector::default()),
         })
     }
 

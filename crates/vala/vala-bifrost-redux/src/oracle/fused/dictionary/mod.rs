@@ -4,13 +4,12 @@
 //! each [`VortexScanBatch`] while strictly preserving ancestor `StructArray`
 //! validity (always conjoining `struct_arr.validity()` onto every prepared tile
 //! and fallback span), extracts [`crate::storage::file_cache::RetainedFlatDict`]
-//! in O(1), runs Pass-1 prepared code-tile counting ([`front_light`]), and runs
-//! Pass-2 live-code countwalk transforms and deferred `MIN`/`MAX`
-//! ([`countwalk`]). Non-dict flat-string inputs fall back cleanly to Arrow
-//! evaluation while accounting for `full_string_fallback_rows`.
+//! in O(1), runs Pass-1 prepared code-tile counting, and runs Pass-2 live-code
+//! countwalk transforms and deferred `MIN`/`MAX` ([`countwalk`]). Non-dict
+//! flat-string inputs fall back cleanly to Arrow evaluation while accounting for
+//! `full_string_fallback_rows`.
 
 pub mod countwalk;
-pub mod front_light;
 
 use std::sync::Arc;
 
@@ -25,14 +24,446 @@ use vortex::array::arrays::{Dict, StructArray, VarBinView, VarBinViewArray};
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
 use vortex::arrow::ExecuteArrowExt as _;
-use vortex::dtype::DType;
+use vortex::dtype::{DType, PType};
+use vortex::encodings::fastlanes::{
+    PreparedPrimitive, PrimitiveTile, PrimitiveTileScratch, TileValidity,
+};
 use vortex::mask::Mask;
 use vortex_datafusion::VortexScanBatch;
 
-use self::countwalk::{CompactFingerprintCollector, DictGroupAccumulator, DictValuesSlice};
-use self::front_light::{CodeTileScratch, SliceCodeCounter, count_prepared_dict_codes};
+use self::countwalk::{CodeCountsView, DictGroupAccumulator, DictValuesSlice};
 use crate::oracle::vortex_engine::vector::{peel_chunked_and_slice, slice_validity, unwrap_shared};
+use crate::oracle::vortex_scan::prepared_lanes::TILE_ROWS;
 use crate::storage::file_cache::extract_retained_flat_dict;
+
+/// Default non-width floor reported by [`CodeTileScratch::default`] (`4 KiB`).
+const CODE_TILE_DEFAULT_FLOOR_BYTES: usize = 4_096;
+
+/// Reusable per-width FastLanes code-tile decode scratch (`<= 1,024` codes/tile)
+/// lazily allocating each integer width only on first observed tile of that width.
+#[derive(Default)]
+pub(crate) struct CodeTileScratch {
+    byte_u8: Option<Box<PrimitiveTileScratch<u8>>>,
+    half_u16: Option<Box<PrimitiveTileScratch<u16>>>,
+    word_u32: Option<Box<PrimitiveTileScratch<u32>>>,
+    quad_u64: Option<Box<PrimitiveTileScratch<u64>>>,
+}
+
+impl CodeTileScratch {
+    /// Creates a tile scratch buffer with pre-allocated `u32` decode storage.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new_u32() -> Self {
+        Self {
+            byte_u8: None,
+            half_u16: None,
+            word_u32: Some(Box::new(PrimitiveTileScratch::new())),
+            quad_u64: None,
+        }
+    }
+
+    /// Returns currently allocated heap bytes (with a 4 KiB floor when empty).
+    #[inline]
+    #[must_use]
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        let live = usize::from(self.byte_u8.is_some()) * size_of::<PrimitiveTileScratch<u8>>()
+            + usize::from(self.half_u16.is_some()) * size_of::<PrimitiveTileScratch<u16>>()
+            + usize::from(self.word_u32.is_some()) * size_of::<PrimitiveTileScratch<u32>>()
+            + usize::from(self.quad_u64.is_some()) * size_of::<PrimitiveTileScratch<u64>>();
+        live.max(CODE_TILE_DEFAULT_FLOOR_BYTES)
+    }
+
+    /// Returns additional bytes required before decoding a codes array of `dtype`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn missing_width_delta_bytes(&self, dtype: &DType) -> usize {
+        self.prospective_reserved_bytes(dtype)
+            .saturating_sub(self.reserved_bytes())
+    }
+
+    /// Returns total reserved bytes after allocating storage for `dtype`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn prospective_reserved_bytes(&self, dtype: &DType) -> usize {
+        let mut live = usize::from(self.byte_u8.is_some()) * size_of::<PrimitiveTileScratch<u8>>()
+            + usize::from(self.half_u16.is_some()) * size_of::<PrimitiveTileScratch<u16>>()
+            + usize::from(self.word_u32.is_some()) * size_of::<PrimitiveTileScratch<u32>>()
+            + usize::from(self.quad_u64.is_some()) * size_of::<PrimitiveTileScratch<u64>>();
+        if let DType::Primitive(ptype, _) = dtype {
+            match ptype {
+                PType::U8 if self.byte_u8.is_none() => {
+                    live = live.saturating_add(size_of::<PrimitiveTileScratch<u8>>());
+                }
+                PType::U16 if self.half_u16.is_none() => {
+                    live = live.saturating_add(size_of::<PrimitiveTileScratch<u16>>());
+                }
+                PType::U32 if self.word_u32.is_none() => {
+                    live = live.saturating_add(size_of::<PrimitiveTileScratch<u32>>());
+                }
+                PType::U64 if self.quad_u64.is_none() => {
+                    live = live.saturating_add(size_of::<PrimitiveTileScratch<u64>>());
+                }
+                _ => {}
+            }
+        }
+        live.max(CODE_TILE_DEFAULT_FLOOR_BYTES)
+    }
+}
+
+/// Inline capacity for distinct touched dictionary codes before heap spill.
+const INLINE_TOUCHED_CAP: usize = 64;
+
+/// Reusable worker-local `(cnt, touched)` code frequency table backing
+/// [`RetainedDictState`] across consecutive dictionary spans.
+struct DictCodeCounter {
+    /// Per-code frequency slots (`0..dict_len`).
+    counts: Vec<u32>,
+    /// Inline distinct touched code indices (`<= 64` stays zero-heap).
+    touched_inline: [u32; INLINE_TOUCHED_CAP],
+    /// Count of valid entries stored in `touched_inline`.
+    touched_inline_len: usize,
+    /// Heap spill buffer once distinct touched codes exceed `64`.
+    touched_heap: Vec<u32>,
+    /// Accumulated SQL `NULL` row count across tiles.
+    null_count: u64,
+    /// Total valid + null rows counted since the last clear.
+    selected_rows: u64,
+    /// Test counter tracking `counts` capacity growths.
+    #[cfg(test)]
+    allocs: usize,
+}
+
+impl Default for DictCodeCounter {
+    fn default() -> Self {
+        Self {
+            counts: Vec::new(),
+            touched_inline: [0_u32; INLINE_TOUCHED_CAP],
+            touched_inline_len: 0,
+            touched_heap: Vec::new(),
+            null_count: 0,
+            selected_rows: 0,
+            #[cfg(test)]
+            allocs: 0,
+        }
+    }
+}
+
+impl DictCodeCounter {
+    /// Returns heap bytes currently backing `counts` and `touched_heap`.
+    #[inline]
+    fn allocated_bytes(&self) -> usize {
+        self.counts
+            .capacity()
+            .saturating_add(self.touched_heap.capacity())
+            .saturating_mul(size_of::<u32>())
+    }
+
+    /// Returns the retained capacity of `counts` for reuse assertions.
+    #[cfg(test)]
+    #[inline]
+    fn cnt_capacity(&self) -> usize {
+        self.counts.capacity()
+    }
+
+    /// Returns the count of `counts` allocation/reallocation events.
+    #[cfg(test)]
+    #[inline]
+    const fn alloc_count(&self) -> usize {
+        self.allocs
+    }
+
+    /// Returns total selected rows counted since the last flush.
+    #[inline]
+    const fn selected_rows(&self) -> u64 {
+        self.selected_rows
+    }
+
+    /// Returns `true` when any live codes or `NULL` rows await flushing.
+    #[inline]
+    fn has_pending(&self) -> bool {
+        self.live_code_count() > 0 || self.null_count > 0
+    }
+
+    /// Returns the number of distinct live codes accumulated so far.
+    #[inline]
+    fn live_code_count(&self) -> usize {
+        if self.touched_heap.is_empty() {
+            self.touched_inline_len
+        } else {
+            self.touched_heap.len()
+        }
+    }
+
+    /// Returns `true` if adding `span_len` rows could overflow `u32` counters.
+    #[inline]
+    fn would_overflow_span(&self, span_len: usize) -> bool {
+        self.selected_rows.saturating_add(span_len as u64) > u64::from(u32::MAX)
+    }
+
+    /// Estimates required `(counts, touched_heap)` heap bytes for `dict_len` codes.
+    #[inline]
+    fn required_bytes_for_dict(&self, dict_len: usize, span_len: usize) -> usize {
+        let cnt_cap = self.counts.capacity().max(dict_len);
+        let add_touched = dict_len.min(span_len);
+        let touched_cap = if self.touched_heap.capacity() > 0 {
+            let max_len = self.touched_heap.len().saturating_add(add_touched);
+            if max_len <= self.touched_heap.capacity() {
+                self.touched_heap.capacity()
+            } else {
+                max_len.max(self.touched_heap.capacity().saturating_mul(2))
+            }
+        } else if self.touched_inline_len.saturating_add(add_touched) > INLINE_TOUCHED_CAP {
+            INLINE_TOUCHED_CAP.saturating_mul(2)
+        } else {
+            0
+        };
+        cnt_cap
+            .saturating_add(touched_cap)
+            .saturating_mul(size_of::<u32>())
+    }
+
+    /// Resets touched entries and ensures `counts` covers at least `dict_len`
+    /// using `reserve_exact`.
+    fn prepare_for_dict(&mut self, dict_len: usize) {
+        self.clear_touched();
+        if self.counts.len() < dict_len {
+            let prev_cap = self.counts.capacity();
+            let missing = dict_len - self.counts.len();
+            self.counts.reserve_exact(missing);
+            self.counts.resize(dict_len, 0);
+            #[cfg(test)]
+            if self.counts.capacity() != prev_cap {
+                self.allocs = self.allocs.saturating_add(1);
+            }
+            let _ = prev_cap;
+        }
+    }
+
+    /// Zeroes only touched slots in `counts` and resets pending row tallies.
+    fn clear_touched(&mut self) {
+        if self.touched_heap.is_empty() {
+            for &c in &self.touched_inline[..self.touched_inline_len] {
+                if let Some(slot) = self.counts.get_mut(c as usize) {
+                    *slot = 0;
+                }
+            }
+        } else {
+            for &c in &self.touched_heap {
+                if let Some(slot) = self.counts.get_mut(c as usize) {
+                    *slot = 0;
+                }
+            }
+            self.touched_heap.clear();
+        }
+        self.touched_inline_len = 0;
+        self.null_count = 0;
+        self.selected_rows = 0;
+    }
+
+    /// Increments `counts[code]`, recording `code` in `touched` on `0 -> 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `code` exceeds `counts.len()`.
+    #[inline]
+    fn bump(&mut self, code: u32) -> DataFusionResult<()> {
+        let idx = code as usize;
+        let Some(slot) = self.counts.get_mut(idx) else {
+            return Err(DataFusionError::Execution(format!(
+                "dictionary code {code} exceeds counter len {}",
+                self.counts.len()
+            )));
+        };
+        if *slot == 0 {
+            if !self.touched_heap.is_empty() {
+                if self.touched_heap.len() == self.touched_heap.capacity() {
+                    let grow = self.touched_heap.capacity().max(INLINE_TOUCHED_CAP);
+                    self.touched_heap.reserve_exact(grow);
+                }
+                self.touched_heap.push(code);
+            } else if self.touched_inline_len < INLINE_TOUCHED_CAP {
+                self.touched_inline[self.touched_inline_len] = code;
+                self.touched_inline_len += 1;
+            } else {
+                self.touched_heap.reserve_exact(INLINE_TOUCHED_CAP * 2);
+                self.touched_heap.extend_from_slice(&self.touched_inline);
+                self.touched_heap.push(code);
+            }
+        }
+        *slot = slot.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Accumulates one decoded primitive code tile into `counts` / `null_count`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `to_u32` overflows or a code
+    /// exceeds the prepared dictionary length.
+    fn consume_tile<T>(
+        &mut self,
+        tile: PrimitiveTile<'_, T>,
+        mut to_u32: impl FnMut(T) -> DataFusionResult<u32>,
+    ) -> DataFusionResult<()>
+    where
+        T: Copy,
+    {
+        self.selected_rows = self.selected_rows.saturating_add(tile.values.len() as u64);
+        match tile.validity {
+            TileValidity::AllValid => {
+                for &v in tile.values {
+                    self.bump(to_u32(v)?)?;
+                }
+            }
+            TileValidity::AllNull => {
+                self.null_count = self.null_count.saturating_add(tile.values.len() as u64);
+            }
+            TileValidity::Mask(mask) => {
+                for (&v, &valid) in tile.values.iter().zip(mask.iter()) {
+                    if valid {
+                        self.bump(to_u32(v)?)?;
+                    } else {
+                        self.null_count = self.null_count.saturating_add(1);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Borrows the accumulated counts as a [`CodeCountsView`] for live-code
+    /// expression walks.
+    #[inline]
+    fn as_counts_view(&self) -> CodeCountsView<'_> {
+        let dict_len = self.counts.len();
+        let touched = if self.touched_heap.is_empty() {
+            &self.touched_inline[..self.touched_inline_len]
+        } else {
+            &self.touched_heap
+        };
+        let is_dense = dict_len > 0 && touched.len().saturating_mul(3) >= dict_len;
+        CodeCountsView {
+            counts: &self.counts,
+            touched,
+            live_code_count: touched.len(),
+            null_count: self.null_count,
+            is_dense,
+        }
+    }
+}
+
+/// Decodes `codes` via FastLanes [`PreparedPrimitive`] tiles of at most `1,024`
+/// rows and accumulates frequencies into `counter`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation or invalid code
+/// conversion, or propagates Vortex decoding errors.
+fn count_prepared_dict_codes(
+    codes: &VortexArrayRef,
+    ancestor: &Validity,
+    counter: &mut DictCodeCounter,
+    scratch: &mut CodeTileScratch,
+    ctx: &mut ExecutionCtx,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<bool> {
+    let ancestors = [ancestor.clone()];
+    match codes.dtype() {
+        DType::Primitive(PType::U8, _) => {
+            let Some(prep) = PreparedPrimitive::<u8>::try_new(codes.clone(), &ancestors, ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+            else {
+                return Ok(false);
+            };
+            let buf = scratch
+                .byte_u8
+                .get_or_insert_with(|| Box::new(PrimitiveTileScratch::new()));
+            let len = prep.len();
+            let mut off = 0;
+            while off < len {
+                check_cancelled(cancel)?;
+                let end = (off + TILE_ROWS).min(len);
+                let tile = prep
+                    .decode_tile(off..end, buf)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                counter.consume_tile(tile, |v| Ok(u32::from(v)))?;
+                off = end;
+            }
+            Ok(true)
+        }
+        DType::Primitive(PType::U16, _) => {
+            let Some(prep) = PreparedPrimitive::<u16>::try_new(codes.clone(), &ancestors, ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+            else {
+                return Ok(false);
+            };
+            let buf = scratch
+                .half_u16
+                .get_or_insert_with(|| Box::new(PrimitiveTileScratch::new()));
+            let len = prep.len();
+            let mut off = 0;
+            while off < len {
+                check_cancelled(cancel)?;
+                let end = (off + TILE_ROWS).min(len);
+                let tile = prep
+                    .decode_tile(off..end, buf)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                counter.consume_tile(tile, |v| Ok(u32::from(v)))?;
+                off = end;
+            }
+            Ok(true)
+        }
+        DType::Primitive(PType::U32, _) => {
+            let Some(prep) = PreparedPrimitive::<u32>::try_new(codes.clone(), &ancestors, ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+            else {
+                return Ok(false);
+            };
+            let buf = scratch
+                .word_u32
+                .get_or_insert_with(|| Box::new(PrimitiveTileScratch::new()));
+            let len = prep.len();
+            let mut off = 0;
+            while off < len {
+                check_cancelled(cancel)?;
+                let end = (off + TILE_ROWS).min(len);
+                let tile = prep
+                    .decode_tile(off..end, buf)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                counter.consume_tile(tile, Ok)?;
+                off = end;
+            }
+            Ok(true)
+        }
+        DType::Primitive(PType::U64, _) => {
+            let Some(prep) = PreparedPrimitive::<u64>::try_new(codes.clone(), &ancestors, ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+            else {
+                return Ok(false);
+            };
+            let buf = scratch
+                .quad_u64
+                .get_or_insert_with(|| Box::new(PrimitiveTileScratch::new()));
+            let len = prep.len();
+            let mut off = 0;
+            while off < len {
+                check_cancelled(cancel)?;
+                let end = (off + TILE_ROWS).min(len);
+                let tile = prep
+                    .decode_tile(off..end, buf)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                counter.consume_tile(tile, |v| {
+                    u32::try_from(v).map_err(|_| {
+                        DataFusionError::Execution(format!("u64 dictionary code {v} overflows u32"))
+                    })
+                })?;
+                off = end;
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
 
 /// Optional REQ-011 work-diagnostic counters allocated ONLY when
 /// [`super::work_diagnostics_enabled`] is `true`.
@@ -102,7 +533,7 @@ pub(crate) struct DictFlushCtx<'a> {
 /// Worker-owned dictionary counting state retained across consecutive spans
 /// and morsels sharing the same dictionary identity.
 ///
-/// Accumulates `(cnt: Vec<u32>, touched: Vec<u32>)` inside [`SliceCodeCounter`]
+/// Accumulates `(cnt: Vec<u32>, touched: Vec<u32>)` inside [`DictCodeCounter`]
 /// and flushes live touched codes into [`DictGroupAccumulator`] ONLY when:
 /// - a span arrives with a different dictionary identity,
 /// - adding the next span could overflow a `u32` counter slot, or
@@ -113,7 +544,7 @@ pub(crate) struct DictFlushCtx<'a> {
 #[derive(Default)]
 pub(crate) struct RetainedDictState {
     /// Reusable `(cnt, touched)` code frequency table.
-    counter: SliceCodeCounter,
+    counter: DictCodeCounter,
     /// Currently bound dictionary, if any.
     bound: Option<BoundDict>,
     /// Diagnostic count of dictionary flushes into [`DictGroupAccumulator`].
@@ -218,7 +649,7 @@ impl RetainedDictState {
 
         acc.consume_live_codes_with_reservation(
             bound.dict_slice.clone(),
-            &self.counter,
+            &self.counter.as_counts_view(),
             ctx,
             Some((reservation, external_bytes)),
         )?;
@@ -236,61 +667,6 @@ impl RetainedDictState {
         Ok(())
     }
 
-    /// Flushes any accumulated live codes and `NULL` counts for the currently
-    /// bound dictionary directly into `collector` as compact 24-byte
-    /// fingerprint-count records without worker-local string interning,
-    /// clearing ONLY touched slots afterward.
-    ///
-    /// # Errors
-    ///
-    /// Propagates cancellation, memory-pool reservation refusal, or dictionary
-    /// bounds errors from
-    /// [`CompactFingerprintCollector::consume_live_codes_with_reservation`].
-    pub(crate) fn flush_compact(
-        &mut self,
-        collector: &mut CompactFingerprintCollector,
-        scratch: &CodeTileScratch,
-        cancel: Option<&CancellationToken>,
-        reservation: &mut crate::oracle::fused::memory::FusedReservation,
-    ) -> DataFusionResult<()> {
-        if !self.counter.has_pending() {
-            return Ok(());
-        }
-        let Some(bound) = self.bound.as_ref() else {
-            self.counter.clear_touched();
-            return Ok(());
-        };
-        let reg_growth = collector
-            .registry_growth_bytes(1)
-            .saturating_add(bound.dict_slice.owned_heap_bytes());
-        let external_bytes = scratch
-            .reserved_bytes()
-            .saturating_add(self.allocated_bytes());
-        let target = external_bytes
-            .saturating_add(collector.allocated_bytes())
-            .saturating_add(reg_growth);
-        reservation.sync(target)?;
-
-        collector.consume_live_codes_with_reservation(
-            bound.dict_slice.clone(),
-            &self.counter,
-            cancel,
-            Some((reservation, external_bytes)),
-        )?;
-        self.counter.clear_touched();
-        #[cfg(test)]
-        {
-            self.flush_count = self.flush_count.saturating_add(1);
-        }
-        reservation.sync(
-            scratch
-                .reserved_bytes()
-                .saturating_add(collector.allocated_bytes())
-                .saturating_add(self.allocated_bytes()),
-        )?;
-        Ok(())
-    }
-
     /// Releases the bound dictionary handle after flushing so pinned dictionary
     /// buffers do not outlive the scan worker.
     pub(crate) fn unbind(&mut self) {
@@ -299,108 +675,7 @@ impl RetainedDictState {
     }
 }
 
-/// Target sink for [`consume_dict_scan_batch_inner`], sharing Pass-1 Vortex
-/// wrapper peeling and prepared tile counting across both generic and compact
-/// Top-K execution paths.
-enum DictBatchTarget<'a> {
-    /// Generic worker-local dictionary group accumulator.
-    Generic(&'a mut DictGroupAccumulator),
-    /// Compact fingerprint-count collector bypassing worker-local string
-    /// interning for single-dictionary `COUNT(*)` / `COUNT(col)` Top-K queries.
-    Compact(&'a mut CompactFingerprintCollector),
-}
-
-impl DictBatchTarget<'_> {
-    /// Returns exact live heap bytes owned by the target sink.
-    #[inline]
-    fn allocated_bytes(&self) -> usize {
-        match self {
-            Self::Generic(acc) => acc.allocated_bytes(),
-            Self::Compact(collector) => collector.allocated_bytes(),
-        }
-    }
-
-    /// Returns whether the target tracks `MIN`/`MAX` extremums.
-    #[inline]
-    fn has_extremum(&self) -> bool {
-        match self {
-            Self::Generic(acc) => acc.has_extremum(),
-            Self::Compact(_) => false,
-        }
-    }
-
-    /// Estimates worst-case growth for consuming a fallback Arrow column.
-    #[inline]
-    fn estimate_arrow_growth(&self, col: &arrow::array::ArrayRef) -> usize {
-        match self {
-            Self::Generic(acc) => acc.estimate_arrow_growth(col),
-            Self::Compact(collector) => collector.estimate_arrow_growth(col),
-        }
-    }
-
-    /// Flushes `dict_state` into this sink.
-    fn flush_state(
-        &mut self,
-        dict_state: &mut RetainedDictState,
-        scratch: &CodeTileScratch,
-        ctx: &DictFlushCtx<'_>,
-        reservation: &mut crate::oracle::fused::memory::FusedReservation,
-    ) -> DataFusionResult<()> {
-        match self {
-            Self::Generic(acc) => dict_state.flush(acc, scratch, ctx, reservation),
-            Self::Compact(collector) => {
-                dict_state.flush_compact(collector, scratch, ctx.cancel, reservation)
-            }
-        }
-    }
-
-    /// Consumes a fallback Arrow column into this sink.
-    fn consume_fallback_arrow(
-        &mut self,
-        col: &arrow::array::ArrayRef,
-        ancestor_mask: Option<&Mask>,
-        ctx: &DictFlushCtx<'_>,
-        pre_admit: Option<(&mut crate::oracle::fused::memory::FusedReservation, usize)>,
-    ) -> DataFusionResult<()> {
-        match self {
-            Self::Generic(acc) => {
-                acc.consume_fallback_arrow_with_reservation(col, ancestor_mask, ctx, pre_admit)
-            }
-            Self::Compact(collector) => collector.consume_fallback_arrow_with_reservation(
-                col,
-                ancestor_mask,
-                ctx,
-                pre_admit,
-            ),
-        }
-    }
-}
-
-/// Borrowed execution context for [`consume_dict_scan_batch_compact`].
-pub(crate) struct CompactDictScanBatchCtx<'a> {
-    /// Column index into the raw `DataSourceExec` output schema.
-    pub(crate) source_scan_col: usize,
-    /// Arrow field metadata for `source_scan_col`.
-    pub(crate) source_field: &'a FieldRef,
-    /// Target worker-local compact fingerprint-count collector.
-    pub(crate) collector: &'a mut CompactFingerprintCollector,
-    /// Reusable `<= 1,024`-code tile scratch buffer.
-    pub(crate) scratch: &'a mut CodeTileScratch,
-    /// Worker-retained `(cnt, touched)` dictionary counter state across spans.
-    pub(crate) dict_state: &'a mut RetainedDictState,
-    /// Vortex execution context.
-    pub(crate) ctx: &'a mut ExecutionCtx,
-    /// Optional cancellation token checked across spans and tiles.
-    pub(crate) cancel: Option<&'a CancellationToken>,
-    /// Optional REQ-011 work-diagnostic counters.
-    pub(crate) work_diag: Option<&'a DictWorkDiagnosticCounts>,
-    /// Query-owned memory reservation charged BEFORE allocating temporary
-    /// countwalk buffers, dictionary entries, or partition growth.
-    pub(crate) reservation: &'a mut crate::oracle::fused::memory::FusedReservation,
-}
-
-/// Internal borrowed execution context shared by [`consume_dict_scan_batch`]
-/// and [`consume_dict_scan_batch_compact`].
+/// Internal borrowed execution context driving [`consume_dict_scan_batch`].
 struct InnerScanBatchCtx<'a> {
     /// Column index into the raw `DataSourceExec` output schema.
     source_scan_col: usize,
@@ -408,8 +683,8 @@ struct InnerScanBatchCtx<'a> {
     source_field: &'a FieldRef,
     /// Optional single-column `GROUP BY` transform rewritten to `Column(0)`.
     key_expr: Option<&'a Arc<dyn PhysicalExpr>>,
-    /// Target sink (generic accumulator or compact collector).
-    target: DictBatchTarget<'a>,
+    /// Target cross-file dictionary group accumulator.
+    acc: &'a mut DictGroupAccumulator,
     /// Reusable `<= 1,024`-code tile scratch buffer.
     scratch: &'a mut CodeTileScratch,
     /// Worker-retained `(cnt, touched)` dictionary counter state across spans.
@@ -433,12 +708,12 @@ impl InnerScanBatchCtx<'_> {
             .scratch
             .reserved_bytes()
             .saturating_add(self.dict_state.allocated_bytes())
-            .saturating_add(self.target.allocated_bytes())
+            .saturating_add(self.acc.allocated_bytes())
             .saturating_add(extra_bytes);
         self.reservation.sync(target)
     }
 
-    /// Flushes `dict_state` into `target` using this context's flush metadata.
+    /// Flushes `dict_state` into `self.acc` using this context's flush metadata.
     fn flush_dict_state(&mut self) -> DataFusionResult<()> {
         let flush_ctx = DictFlushCtx {
             source_field: self.source_field,
@@ -446,30 +721,22 @@ impl InnerScanBatchCtx<'_> {
             work_diag: self.work_diag,
             cancel: self.cancel,
         };
-        self.target
-            .flush_state(self.dict_state, self.scratch, &flush_ctx, self.reservation)
+        self.dict_state
+            .flush(self.acc, self.scratch, &flush_ctx, self.reservation)
     }
 
     /// Returns whether fingerprint-only dictionary decoding is permitted for
-    /// this sink and key expression.
+    /// this key expression.
     fn allow_fingerprint_only(&self) -> bool {
-        matches!(self.target, DictBatchTarget::Compact(_))
-            || self.key_expr.is_some_and(|expr| {
-                let input_schema = Arc::new(arrow::datatypes::Schema::new(vec![Arc::clone(
-                    self.source_field,
-                )]));
-                matches!(
-                    crate::oracle::vortex_engine::dict_eval::detect_native_kernel(
-                        expr,
-                        &input_schema,
-                    ),
-                    Some(
-                        crate::oracle::vortex_engine::dict_eval::NativeKernel::PrefixDelimExtract(
-                            _
-                        )
-                    )
-                )
-            })
+        self.key_expr.is_some_and(|expr| {
+            let input_schema = Arc::new(arrow::datatypes::Schema::new(vec![Arc::clone(
+                self.source_field,
+            )]));
+            matches!(
+                crate::oracle::vortex_engine::dict_eval::detect_native_kernel(expr, &input_schema,),
+                Some(crate::oracle::vortex_engine::dict_eval::NativeKernel::PrefixDelimExtract(_))
+            )
+        })
     }
 
     /// Consumes a pre-decoded Arrow [`arrow::record_batch::RecordBatch`]
@@ -493,13 +760,13 @@ impl InnerScanBatchCtx<'_> {
         } else {
             0
         };
-        let ext_scratch = if self.target.has_extremum() {
+        let ext_scratch = if self.acc.has_extremum() {
             col_bytes
         } else {
             0
         };
         let fallback_headroom = self
-            .target
+            .acc
             .estimate_arrow_growth(col)
             .saturating_add(expr_scratch)
             .saturating_add(ext_scratch);
@@ -514,7 +781,7 @@ impl InnerScanBatchCtx<'_> {
             work_diag: self.work_diag,
             cancel: self.cancel,
         };
-        let res = self.target.consume_fallback_arrow(
+        let res = self.acc.consume_fallback_arrow_with_reservation(
             col,
             None,
             &flush_ctx,
@@ -727,7 +994,7 @@ impl InnerScanBatchCtx<'_> {
         } else {
             0
         };
-        let ext_scratch = if self.target.has_extremum() {
+        let ext_scratch = if self.acc.has_extremum() {
             arr_bytes
         } else {
             0
@@ -738,7 +1005,7 @@ impl InnerScanBatchCtx<'_> {
             0
         };
         let fallback_headroom = arr_bytes
-            .saturating_add(self.target.estimate_arrow_growth(&arrow_arr))
+            .saturating_add(self.acc.estimate_arrow_growth(&arrow_arr))
             .saturating_add(expr_scratch)
             .saturating_add(ext_scratch)
             .saturating_add(mask_scratch);
@@ -754,7 +1021,7 @@ impl InnerScanBatchCtx<'_> {
             work_diag: self.work_diag,
             cancel: self.cancel,
         };
-        self.target.consume_fallback_arrow(
+        self.acc.consume_fallback_arrow_with_reservation(
             &arrow_arr,
             ancestor_mask.as_ref(),
             &flush_ctx,
@@ -894,7 +1161,7 @@ fn check_cancelled(cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
 /// Returns [`DataFusionError::Execution`] if `cancel` is triggered while
 /// waiting on a cache leader, or [`DataFusionError::External`] if Vortex fails
 /// to decode the dictionary values or materialize their validity mask.
-fn resolve_dict_values_slice(
+pub(super) fn resolve_dict_values_slice(
     values: &VortexArrayRef,
     ctx: &mut ExecutionCtx,
     cancel: Option<&CancellationToken>,
@@ -972,7 +1239,7 @@ pub(crate) fn consume_dict_scan_batch(
         source_scan_col: scan_ctx.source_scan_col,
         source_field: scan_ctx.source_field,
         key_expr: scan_ctx.key_expr,
-        target: DictBatchTarget::Generic(scan_ctx.acc),
+        acc: scan_ctx.acc,
         scratch: scan_ctx.scratch,
         dict_state: scan_ctx.dict_state,
         ctx: scan_ctx.ctx,
@@ -983,37 +1250,7 @@ pub(crate) fn consume_dict_scan_batch(
     consume_dict_scan_batch_inner(batch, &mut inner)
 }
 
-/// Consumes one [`VortexScanBatch`] into `scan_ctx.collector` using the compact
-/// fingerprint-count Top-K path, sharing Pass-1 wrapper peeling, ancestor
-/// validity preservation, and prepared code-tile counting with
-/// [`consume_dict_scan_batch`].
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::Execution`] on cancellation,
-/// [`DataFusionError::ResourcesExhausted`] on memory-pool refusal, or
-/// propagates any Vortex decoding or Arrow conversion error.
-pub(crate) fn consume_dict_scan_batch_compact(
-    batch: VortexScanBatch,
-    scan_ctx: &mut CompactDictScanBatchCtx<'_>,
-) -> DataFusionResult<()> {
-    let mut inner = InnerScanBatchCtx {
-        source_scan_col: scan_ctx.source_scan_col,
-        source_field: scan_ctx.source_field,
-        key_expr: None,
-        target: DictBatchTarget::Compact(scan_ctx.collector),
-        scratch: scan_ctx.scratch,
-        dict_state: scan_ctx.dict_state,
-        ctx: scan_ctx.ctx,
-        cancel: scan_ctx.cancel,
-        work_diag: scan_ctx.work_diag,
-        reservation: scan_ctx.reservation,
-    };
-    consume_dict_scan_batch_inner(batch, &mut inner)
-}
-
-/// Shared implementation for [`consume_dict_scan_batch`] and
-/// [`consume_dict_scan_batch_compact`].
+/// Shared implementation for [`consume_dict_scan_batch`].
 fn consume_dict_scan_batch_inner(
     batch: VortexScanBatch,
     scan_ctx: &mut InnerScanBatchCtx<'_>,
@@ -1040,9 +1277,8 @@ mod tests {
     use vortex::dtype::FieldNames;
     use vortex_datafusion::VortexScanBatch;
 
-    use super::{DictScanBatchCtx, RetainedDictState, consume_dict_scan_batch};
+    use super::{CodeTileScratch, DictScanBatchCtx, RetainedDictState, consume_dict_scan_batch};
     use crate::oracle::fused::dictionary::countwalk::{DictGroupAccumulator, DictGroupAggKind};
-    use crate::oracle::fused::dictionary::front_light::CodeTileScratch;
     use crate::oracle::fused::memory::FusedReservation;
     use crate::oracle::fused::spec::AggregateOutputMode;
 

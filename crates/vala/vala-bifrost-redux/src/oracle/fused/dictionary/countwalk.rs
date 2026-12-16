@@ -1,8 +1,8 @@
 //! Pass-2 live-code countwalk transforms, deferred `MIN`/`MAX`, and cross-file
 //! group merging for `oracle/fused/dictionary/`.
 //!
-//! After [`super::front_light::SliceCodeCounter`] counts selected codes in Pass
-//! 1, [`DictGroupAccumulator::consume_live_codes`] walks **only** live codes
+//! After [`CodeCountsView`] reports selected code counts from Pass 1,
+//! [`DictGroupAccumulator::consume_live_codes`] walks **only** live codes
 //! (`count > 0`):
 //! - Evaluates any eligible typed `PhysicalExpr` (`LOWER`, `UPPER`, `CAST`,
 //!   etc.) on a compact 1-column Arrow `RecordBatch` containing ONLY live code
@@ -16,9 +16,8 @@
 //!   [`GroupKeyTable`], never treating slice-local codes as global identities.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryBuilder, BinaryViewArray, BinaryViewBuilder, BooleanArray,
@@ -33,7 +32,6 @@ use arrow::buffer::{Buffer, OffsetBuffer};
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
@@ -44,15 +42,11 @@ use vortex::array::arrays::VarBinViewArray;
 use vortex::mask::Mask;
 
 use super::DictWorkDiagnosticCounts;
-use super::front_light::SliceCodeCounter;
-use crate::oracle::fused::keys::strings::{
-    BYTE_HASHER_SEED, INLINE_STR_MAX, STRING_ARENA_SLAB_BYTES, StringArena,
-};
+use crate::oracle::fused::keys::strings::{STRING_ARENA_SLAB_BYTES, StringArena};
 use crate::oracle::fused::keys::{GroupKey, GroupKeyTable};
 use crate::oracle::fused::memory::{FusedReservation, estimate_flat_tag_table_bytes};
 use crate::oracle::fused::spec::AggregateOutputMode;
 use crate::oracle::hash_partition::table_hash;
-use crate::oracle::memory::{RegionDepot, oracle_region_depot};
 use crate::oracle::vortex_engine::dict_eval::{
     NativeKernel, PrefixDelimPattern, detect_native_kernel, extract_prefix_delim_bytes,
     utf8_char_len,
@@ -694,15 +688,6 @@ impl DictRegistry {
     #[must_use]
     pub(crate) fn contains(&self, dict: &DictValuesSlice) -> bool {
         self.index.contains_key(&dict.identity_key())
-    }
-
-    /// Returns the existing `dict_slot` if a [`DictValuesSlice`] with the same
-    /// identity key is already pinned in this registry, avoiding a handle clone
-    /// on repeated flushes of the same dictionary.
-    #[inline]
-    #[must_use]
-    pub(crate) fn slot_of(&self, dict: &DictValuesSlice) -> Option<u32> {
-        self.index.get(&dict.identity_key()).copied()
     }
 
     /// Registers `dict` and returns its stable `dict_slot` in `O(1)` amortized
@@ -1354,151 +1339,56 @@ const NATIVE_DERIVED_CHUNK_CODES: usize = 1_024;
 /// latency across multiple runs before interning.
 const NATIVE_DERIVED_RUN_BATCH: usize = 8;
 
-/// Maximum derived-key byte length stored inline inside [`CompactDerivedRep`].
-pub(super) const COMPACT_DERIVED_INLINE_MAX: usize = 24;
-
-/// Leading byte prefix stored inline for out-of-line [`CompactDerivedRep`]
-/// entries to reject unequal fingerprint collisions in `O(1)` before touching
-/// arena or dictionary memory.
-const COMPACT_DERIVED_PREFIX_LEN: usize = 20;
-
-/// Compact exact representative cache paired with each group in
-/// [`DerivedFpGroupKeys`] so cross-file / cross-worker merges and collision
-/// checks avoid repeatedly resolving dictionary representatives (especially
-/// front-coded restart blocks).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CompactDerivedRep {
-    /// Representative bytes have not yet been resolved (resolved lazily on
-    /// first cross-provenance fingerprint match).
-    Unresolved,
-    /// SQL `NULL` group.
-    Null,
-    /// Exact derived bytes live in [`DerivedFpGroupKeys::owned_arena`] at the
-    /// parallel [`DerivedFpRep::Owned`] span.
-    Owned,
-    /// Exact derived bytes (`<= COMPACT_DERIVED_INLINE_MAX` bytes) stored
-    /// inline with zero heap allocation.
-    Inline {
-        /// Exact byte length (`0..=COMPACT_DERIVED_INLINE_MAX`).
-        len: u8,
-        /// Inline derived bytes (zero-padded beyond `len`).
-        bytes: [u8; COMPACT_DERIVED_INLINE_MAX],
-    },
-    /// Exact derived bytes (`> COMPACT_DERIVED_INLINE_MAX` bytes) cached once
-    /// in [`DerivedFpGroupKeys::rep_arena`] with an inline prefix for fast
-    /// mismatch rejection.
-    Arena {
-        /// Byte offset in [`DerivedFpGroupKeys::rep_arena`].
-        offset: u32,
-        /// Exact byte length in [`DerivedFpGroupKeys::rep_arena`].
-        len: u32,
-        /// Leading bytes for `O(1)` mismatch rejection.
-        prefix: [u8; COMPACT_DERIVED_PREFIX_LEN],
-    },
-    /// Exact byte length and leading prefix recorded without arena backing
-    /// when out-of-line arena growth was not admitted.
-    PrefixOnly {
-        /// Exact derived byte length.
-        len: u32,
-        /// Leading bytes for `O(1)` mismatch rejection.
-        prefix: [u8; COMPACT_DERIVED_PREFIX_LEN],
-    },
-}
-
-impl CompactDerivedRep {
-    /// Builds an inline representative when `bytes.len() <= COMPACT_DERIVED_INLINE_MAX`,
-    /// or a zero-allocation [`Self::PrefixOnly`] summary otherwise.
-    #[inline]
-    #[must_use]
-    pub(super) fn from_bytes_no_arena(bytes: &[u8]) -> Self {
-        if bytes.len() <= COMPACT_DERIVED_INLINE_MAX {
-            let mut inline = [0_u8; COMPACT_DERIVED_INLINE_MAX];
-            inline[..bytes.len()].copy_from_slice(bytes);
-            Self::Inline {
-                len: u8::try_from(bytes.len()).expect("len <= COMPACT_DERIVED_INLINE_MAX"),
-                bytes: inline,
-            }
-        } else {
-            let mut prefix = [0_u8; COMPACT_DERIVED_PREFIX_LEN];
-            prefix.copy_from_slice(&bytes[..COMPACT_DERIVED_PREFIX_LEN]);
-            Self::PrefixOnly {
-                len: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-                prefix,
-            }
-        }
-    }
-
-    /// Returns the inline byte slice when `self` is [`Self::Inline`].
-    #[inline]
-    #[must_use]
-    pub(super) fn inline_bytes(&self) -> Option<&[u8]> {
-        match self {
-            Self::Inline { len, bytes } => Some(&bytes[..usize::from(*len)]),
-            _ => None,
-        }
-    }
-
-    /// Returns out-of-line `rep_arena` byte length cached by `self` (`0` for
-    /// inline, owned, unresolved, or prefix-only entries).
-    #[inline]
-    #[must_use]
-    pub(super) const fn exact_arena_len(self) -> usize {
-        match self {
-            Self::Arena { len, .. } => len as usize,
-            _ => 0,
-        }
-    }
-}
-
-/// Borrowed incoming derived representative passed into
-/// [`DerivedFpGroupKeys::intern_rep_with_hint`].
-struct IncomingDerivedRep<'a> {
-    /// 128-bit derived fingerprint `[fp_lo, fp_hi]`.
+/// Coalesced run of consecutive dictionary codes sharing one derived key image
+/// inside [`DictGroupAccumulator::consume_live_codes_native_prefix_delim`].
+#[derive(Clone, Copy)]
+struct PendingDerivedRun {
+    /// Precomputed 128-bit derived key fingerprint (`[fp_lo, fp_hi]`).
     fp: [u64; 2],
-    /// Authoritative provenance (`DictCode`, `Owned`, or `Null`).
-    rep: DerivedFpRep,
-    /// Optional pre-extracted compact representative (inline or prefix summary).
-    compact: CompactDerivedRep,
-    /// Optional borrowed exact derived bytes already materialized by the caller.
-    bytes: Option<&'a [u8]>,
+    /// Representative source dictionary code for lazy derived key rendering.
+    rep_code: u32,
+    /// Sum of code frequencies across the run.
+    run_count: u64,
+    /// Start index of the run in `chunk_codes`.
+    run_start: usize,
+    /// Exclusive end index of the run in `chunk_codes`.
+    next_idx: usize,
+    /// Minimum code observed in the run (used when the dictionary is sorted).
+    min_code: u32,
+    /// Maximum code observed in the run (used when the dictionary is sorted).
+    max_code: u32,
+    /// Frequency-weighted sum of original byte lengths across the run.
+    byte_sum: u128,
+    /// Minimum original byte length across the run.
+    byte_min: u64,
+    /// Maximum original byte length across the run.
+    byte_max: u64,
+    /// Frequency-weighted sum of original UTF-8 char lengths across the run.
+    char_sum: u128,
+    /// Minimum original UTF-8 char length across the run.
+    char_min: u64,
+    /// Maximum original UTF-8 char length across the run.
+    char_max: u64,
 }
 
-/// Reusable front-coded decode scratch pair eliminating per-call heap
-/// allocations during cross-provenance derived equality and merge checks.
-#[derive(Default)]
-struct DerivedRepResolveScratch {
-    /// Scratch for resolving an incoming representative once outside chain loops.
-    incoming: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
-    /// Scratch for resolving an existing candidate representative once.
-    candidate: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
-}
-
-/// Resolves exact derived bytes for dictionary entry `(slot, code)` under
-/// `pattern`, reusing `scratch` across front-coded lookups.
-///
-/// # Errors
-///
-/// Propagates dictionary lookup or front-coded decode errors.
-fn with_dict_code_derived_bytes<R>(
-    slot: u32,
-    code: u32,
-    pattern: PrefixDelimPattern,
-    registry: &DictRegistry,
-    scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
-    f: impl FnOnce(Option<&[u8]>) -> DataFusionResult<R>,
-) -> DataFusionResult<R> {
-    let slice = registry.get(slot);
-    if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = slice {
-        let sc = scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
-        fp_entry.with_resolved_entry_bytes(code, sc, |opt| {
-            let derived = opt.map(|bytes| extract_prefix_delim_bytes(bytes, pattern, true).0);
-            f(derived)
-        })?
-    } else {
-        let opt = slice.get_opt_bytes(code)?;
-        let derived = opt.map(|orig| extract_prefix_delim_bytes(orig, pattern, true).0);
-        f(derived)
-    }
+impl PendingDerivedRun {
+    /// Empty sentinel used to initialize fixed-size stack run batches without
+    /// heap allocation.
+    const EMPTY: Self = Self {
+        fp: [0, 0],
+        rep_code: u32::MAX,
+        run_count: 0,
+        run_start: 0,
+        next_idx: 0,
+        min_code: 0,
+        max_code: 0,
+        byte_sum: 0,
+        byte_min: LEN_MINMAX_EMPTY,
+        byte_max: 0,
+        char_sum: 0,
+        char_min: LEN_MINMAX_EMPTY,
+        char_max: 0,
+    };
 }
 
 /// Representative provenance for one group in [`DerivedFpGroupKeys`].
@@ -1525,40 +1415,23 @@ enum DerivedFpRep {
     },
 }
 
-/// Lazy `16 B/code` derived `Fp128` group key table retaining representative
-/// `(dict_slot, rep_code)` provenance paired with compact exact representative
-/// caching ([`CompactDerivedRep`]) and a SIMD [`FlatTagTable<u32>`] index so
-/// cross-file and cross-worker merges never repeatedly re-resolve dictionary
-/// representatives.
+/// `16 B/code` derived `Fp128` group key table comparing both 64-bit fingerprint
+/// words directly with zero representative byte comparisons or decoding.
 struct DerivedFpGroupKeys {
-    /// SIMD 1-byte H2 tag table mapping `table_hash(fp[0])` to primary group id.
+    /// SIMD 1-byte H2 tag table mapping `table_hash(fp[0])` to group id.
     table: FlatTagTable<u32>,
-    /// Collision chains for genuinely unequal derived representatives sharing
-    /// the same 128-bit fingerprint (stays empty with 0 bytes allocated when no
-    /// collisions occur).
-    collisions: HashMap<[u64; 2], Vec<u32>>,
     /// Per-group 128-bit derived fingerprints (`[fp_lo, fp_hi]`), or `[0, 0]`
     /// for the SQL `NULL` group.
     fps: Vec<[u64; 2]>,
     /// Per-group representative provenance.
     reps: Vec<DerivedFpRep>,
-    /// Per-group compact representative cache eliminating repeated dictionary
-    /// resolution during merge and fingerprint collision checks.
-    compact_reps: Vec<CompactDerivedRep>,
     /// Byte arena backing [`DerivedFpRep::Owned`] fallback keys (remains
     /// 0 bytes when all groups originate from dictionary batches).
     owned_arena: Vec<u8>,
-    /// Admitted byte arena caching out-of-line (`> COMPACT_DERIVED_INLINE_MAX`)
-    /// dictionary representatives after first cross-provenance resolution.
-    rep_arena: Vec<u8>,
     /// Group index of SQL `NULL`, if observed.
     null_group: Option<usize>,
     /// Active prefix-delim extraction pattern for lazy survivor rendering.
     pattern: PrefixDelimPattern,
-    /// Diagnostic count of dictionary representative byte resolutions during
-    /// equality / merge checks (for bounded-resolution regression tests).
-    #[cfg(test)]
-    rep_resolutions: usize,
 }
 
 impl DerivedFpGroupKeys {
@@ -1567,16 +1440,11 @@ impl DerivedFpGroupKeys {
     fn new(pattern: PrefixDelimPattern) -> Self {
         Self {
             table: FlatTagTable::new(),
-            collisions: HashMap::new(),
             fps: Vec::new(),
             reps: Vec::new(),
-            compact_reps: Vec::new(),
             owned_arena: Vec::new(),
-            rep_arena: Vec::new(),
             null_group: None,
             pattern,
-            #[cfg(test)]
-            rep_resolutions: 0,
         }
     }
 
@@ -1589,16 +1457,11 @@ impl DerivedFpGroupKeys {
         }
         Self {
             table: FlatTagTable::with_capacity(expected_groups),
-            collisions: HashMap::new(),
             fps: Vec::with_capacity(expected_groups),
             reps: Vec::with_capacity(expected_groups),
-            compact_reps: Vec::with_capacity(expected_groups),
             owned_arena: Vec::new(),
-            rep_arena: Vec::new(),
             null_group: None,
             pattern,
-            #[cfg(test)]
-            rep_resolutions: 0,
         }
     }
 
@@ -1606,14 +1469,6 @@ impl DerivedFpGroupKeys {
     #[inline]
     fn prefetch(&self, fp_lo: u64) {
         self.table.prefetch(table_hash(fp_lo));
-    }
-
-    /// Returns the diagnostic count of dictionary representative resolutions
-    /// performed during equality and merge checks.
-    #[cfg(test)]
-    #[must_use]
-    const fn rep_resolutions(&self) -> usize {
-        self.rep_resolutions
     }
 
     /// Returns the number of groups currently stored (including `NULL` if present).
@@ -1626,19 +1481,15 @@ impl DerivedFpGroupKeys {
     /// Clears all groups while retaining backing capacity.
     fn clear_retain_capacity(&mut self) {
         self.table.clear();
-        self.collisions.clear();
         self.fps.clear();
         self.reps.clear();
-        self.compact_reps.clear();
         self.owned_arena.clear();
-        self.rep_arena.clear();
         self.null_group = None;
     }
 
     /// Ensures this currently empty table has capacity for `expected_groups`
-    /// distinct entries and `arena_bytes` of out-of-line arena payload without
-    /// mid-merge rehashing.
-    fn reserve_for_empty_merge(&mut self, expected_groups: usize, arena_bytes: usize) {
+    /// distinct entries without mid-merge rehashing.
+    fn reserve_for_empty_merge(&mut self, expected_groups: usize, _arena_bytes: usize) {
         debug_assert!(self.fps.is_empty());
         if expected_groups > self.table.capacity() {
             self.table = FlatTagTable::with_capacity(expected_groups);
@@ -1649,58 +1500,27 @@ impl DerivedFpGroupKeys {
         if expected_groups > self.reps.capacity() {
             self.reps.reserve_exact(expected_groups);
         }
-        if expected_groups > self.compact_reps.capacity() {
-            self.compact_reps.reserve_exact(expected_groups);
-        }
-        if arena_bytes > self.rep_arena.capacity() {
-            self.rep_arena.reserve_exact(arena_bytes);
-        }
     }
 
-    /// Returns bytes currently allocated by this table's index, collision
-    /// chains, provenance, compact representatives, and arenas.
+    /// Returns bytes currently allocated by this table's index, provenance,
+    /// and owned fallback arena.
     #[inline]
     #[must_use]
     fn allocated_bytes(&self) -> usize {
-        let map_bytes = self.table.allocation_size();
-        let collision_bytes = if self.collisions.capacity() == 0 {
-            0
-        } else {
-            let cb = self
-                .collisions
-                .capacity()
-                .saturating_mul(8)
-                .div_ceil(7)
-                .next_power_of_two();
-            let vec_bytes: usize = self
-                .collisions
-                .values()
-                .map(|v| v.capacity().saturating_mul(size_of::<u32>()))
-                .sum();
-            cb.saturating_mul(size_of::<([u64; 2], Vec<u32>)>().saturating_add(1))
-                .saturating_add(vec_bytes)
-        };
-        map_bytes
-            .saturating_add(collision_bytes)
+        self.table
+            .allocation_size()
             .saturating_add(self.fps.capacity().saturating_mul(size_of::<[u64; 2]>()))
             .saturating_add(
                 self.reps
                     .capacity()
                     .saturating_mul(size_of::<DerivedFpRep>()),
             )
-            .saturating_add(
-                self.compact_reps
-                    .capacity()
-                    .saturating_mul(size_of::<CompactDerivedRep>()),
-            )
             .saturating_add(self.owned_arena.capacity())
-            .saturating_add(self.rep_arena.capacity())
     }
 
-    /// Conservative worst-case peak heap bytes (including collision-map
-    /// buckets, chain backing, and `old + next` reallocation overlap during
-    /// incremental power-of-two growth) for a fresh [`DerivedFpGroupKeys`]
-    /// growing to `expected_groups` entries.
+    /// Conservative worst-case peak heap bytes (including `old + next`
+    /// reallocation overlap during incremental power-of-two growth) for a fresh
+    /// [`DerivedFpGroupKeys`] growing to `expected_groups` entries.
     #[inline]
     #[must_use]
     fn estimate_growth_peak_bytes(expected_groups: usize) -> usize {
@@ -1716,91 +1536,13 @@ impl DerivedFpGroupKeys {
             0
         };
         let vec_peak = prev_vec_cap.saturating_add(next_vec_cap);
-        let per_group_vecs = size_of::<[u64; 2]>()
-            .saturating_add(size_of::<DerivedFpRep>())
-            .saturating_add(size_of::<CompactDerivedRep>());
-        let ordinary_peak = prev_table
+        let per_group_vecs = size_of::<[u64; 2]>().saturating_add(size_of::<DerivedFpRep>());
+        prev_table
             .saturating_add(next_table)
-            .saturating_add(vec_peak.saturating_mul(per_group_vecs));
-        let collision_peak = if expected_groups >= 2 {
-            let coll_keys = expected_groups / 2;
-            let next_coll_buckets = coll_keys
-                .saturating_mul(8)
-                .div_ceil(7)
-                .next_power_of_two()
-                .max(4);
-            let prev_coll_buckets = if next_coll_buckets > 4 {
-                next_coll_buckets / 2
-            } else {
-                0
-            };
-            let coll_stride = size_of::<([u64; 2], Vec<u32>)>().saturating_add(1);
-            let coll_map_peak = prev_coll_buckets
-                .saturating_add(next_coll_buckets)
-                .saturating_mul(coll_stride);
-            let coll_chain_peak = (expected_groups - 1)
-                .saturating_mul(4)
-                .saturating_mul(size_of::<u32>());
-            coll_map_peak.saturating_add(coll_chain_peak)
-        } else {
-            0
-        };
-        ordinary_peak.saturating_add(collision_peak)
+            .saturating_add(vec_peak.saturating_mul(per_group_vecs))
     }
 
-    /// Conservative worst-case collision-map and collision-chain byte growth
-    /// (including `old + next` reallocation overlap) when inserting up to
-    /// `additional_groups` new derived groups.
-    #[inline]
-    #[must_use]
-    fn worst_case_collision_growth_bytes(&self, additional_groups: usize) -> usize {
-        let possible_collisions = if self.fps.is_empty() {
-            additional_groups.saturating_sub(1)
-        } else {
-            additional_groups
-        };
-        if possible_collisions == 0 {
-            return 0;
-        }
-        let mut coll_growth = 0_usize;
-        let new_coll_keys = self.collisions.len().saturating_add(possible_collisions);
-        if new_coll_keys > self.collisions.capacity() {
-            let old_cb = if self.collisions.capacity() == 0 {
-                0
-            } else {
-                self.collisions
-                    .capacity()
-                    .saturating_mul(8)
-                    .div_ceil(7)
-                    .next_power_of_two()
-                    .max(4)
-            };
-            let next_cb = new_coll_keys
-                .saturating_mul(8)
-                .div_ceil(7)
-                .next_power_of_two()
-                .max(old_cb.saturating_mul(2))
-                .max(4);
-            let prev_cb = old_cb.max(if next_cb > 4 { next_cb / 2 } else { 0 });
-            let peak_delta = prev_cb.saturating_add(next_cb).saturating_sub(old_cb);
-            let coll_stride = size_of::<([u64; 2], Vec<u32>)>().saturating_add(1);
-            coll_growth = coll_growth.saturating_add(peak_delta.saturating_mul(coll_stride));
-        }
-        let (existing_cap_sum, max_existing_cap) =
-            self.collisions
-                .values()
-                .fold((0_usize, 0_usize), |(sum, max_cap), chain| {
-                    let cap = chain.capacity();
-                    (sum.saturating_add(cap), max_cap.max(cap))
-                });
-        let chain_peak_elems = existing_cap_sum
-            .saturating_add(max_existing_cap)
-            .saturating_add(possible_collisions.saturating_mul(4));
-        coll_growth.saturating_add(chain_peak_elems.saturating_mul(size_of::<u32>()))
-    }
-
-    /// Conservative worst-case heap byte growth (including collision-map
-    /// buckets, chain backing, compact representative lanes, and `old + next`
+    /// Conservative worst-case heap byte growth (including `old + next`
     /// reallocation overlap) when inserting up to `additional_groups` new
     /// derived groups.
     #[inline]
@@ -1838,15 +1580,9 @@ impl DerivedFpGroupKeys {
                 .saturating_sub(old_cap)
                 .saturating_mul(elem_size)
         };
-        growth = growth
+        growth
             .saturating_add(vec_growth(self.fps.capacity(), size_of::<[u64; 2]>()))
             .saturating_add(vec_growth(self.reps.capacity(), size_of::<DerivedFpRep>()))
-            .saturating_add(vec_growth(
-                self.compact_reps.capacity(),
-                size_of::<CompactDerivedRep>(),
-            ));
-
-        growth.saturating_add(self.worst_case_collision_growth_bytes(additional_groups))
     }
 
     /// Conservative worst-case byte growth (including `old + next` reallocation
@@ -1883,14 +1619,6 @@ impl DerivedFpGroupKeys {
         )
     }
 
-    /// Conservative worst-case heap byte growth when caching `add_bytes` of
-    /// out-of-line dictionary representatives in [`Self::rep_arena`].
-    #[inline]
-    #[must_use]
-    fn estimate_rep_arena_growth(&self, add_bytes: usize) -> usize {
-        Self::estimate_byte_arena_growth(self.rep_arena.len(), self.rep_arena.capacity(), add_bytes)
-    }
-
     /// Conservative worst-case peak heap bytes (including `old + next`
     /// reallocation overlap) for a fresh byte arena growing to `total_bytes`.
     #[inline]
@@ -1902,195 +1630,8 @@ impl DerivedFpGroupKeys {
         total_bytes.saturating_mul(3).max(8)
     }
 
-    /// Returns already-materialized exact derived bytes for group `gid` if
-    /// available (`Inline`, `Arena`, or `Owned`), without touching any
-    /// dictionary.
-    #[inline]
-    #[must_use]
-    fn cached_bytes_of(&self, gid: usize) -> Option<&[u8]> {
-        match self.compact_reps[gid] {
-            CompactDerivedRep::Inline { len, ref bytes } => Some(&bytes[..usize::from(len)]),
-            CompactDerivedRep::Arena { offset, len, .. } => {
-                let start = offset as usize;
-                Some(&self.rep_arena[start..start + len as usize])
-            }
-            CompactDerivedRep::Owned => match self.reps[gid] {
-                DerivedFpRep::Owned { offset, len } => Some(self.owned_slice(offset, len)),
-                _ => None,
-            },
-            CompactDerivedRep::Unresolved
-            | CompactDerivedRep::Null
-            | CompactDerivedRep::PrefixOnly { .. } => None,
-        }
-    }
-
-    /// Encodes `bytes` as a [`CompactDerivedRep`], storing `<= 24` bytes inline
-    /// and caching longer slices in [`Self::rep_arena`] whenever spare capacity
-    /// exists or `allow_rep_arena_grow` is permitted.
-    fn store_compact_rep(&mut self, bytes: &[u8], allow_rep_arena_grow: bool) -> CompactDerivedRep {
-        if bytes.len() <= COMPACT_DERIVED_INLINE_MAX {
-            return CompactDerivedRep::from_bytes_no_arena(bytes);
-        }
-        let mut prefix = [0_u8; COMPACT_DERIVED_PREFIX_LEN];
-        prefix.copy_from_slice(&bytes[..COMPACT_DERIVED_PREFIX_LEN]);
-        let needed = self.rep_arena.len().checked_add(bytes.len());
-        let fits_u32 = needed.is_some_and(|e| u32::try_from(e).is_ok());
-        let can_write = fits_u32
-            && needed.is_some_and(|e| e <= self.rep_arena.capacity() || allow_rep_arena_grow);
-        if can_write {
-            let offset = u32::try_from(self.rep_arena.len()).expect("checked <= u32::MAX");
-            let len = u32::try_from(bytes.len()).expect("checked <= u32::MAX");
-            self.rep_arena.extend_from_slice(bytes);
-            CompactDerivedRep::Arena {
-                offset,
-                len,
-                prefix,
-            }
-        } else {
-            CompactDerivedRep::PrefixOnly {
-                len: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-                prefix,
-            }
-        }
-    }
-
-    /// Tests whether candidate group `cand_idx` has exact derived bytes equal
-    /// to `target`, resolving and caching `cand_idx` at most once when
-    /// previously unresolved.
-    ///
-    /// # Errors
-    ///
-    /// Propagates dictionary lookup or front-coded decode errors.
-    fn cand_matches_bytes(
-        &mut self,
-        cand_idx: usize,
-        target: &[u8],
-        registry: &DictRegistry,
-        cand_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
-        allow_rep_arena_grow: bool,
-    ) -> DataFusionResult<bool> {
-        match &self.compact_reps[cand_idx] {
-            CompactDerivedRep::Inline { len, bytes } => {
-                return Ok(&bytes[..usize::from(*len)] == target);
-            }
-            CompactDerivedRep::Arena {
-                offset,
-                len,
-                prefix,
-            } => {
-                if (*len as usize) != target.len()
-                    || target.len() < COMPACT_DERIVED_PREFIX_LEN
-                    || target[..COMPACT_DERIVED_PREFIX_LEN] != *prefix
-                {
-                    return Ok(false);
-                }
-                let start = *offset as usize;
-                return Ok(&self.rep_arena[start..start + *len as usize] == target);
-            }
-            CompactDerivedRep::Owned => {
-                return Ok(match self.reps[cand_idx] {
-                    DerivedFpRep::Owned { offset, len } => self.owned_slice(offset, len) == target,
-                    _ => false,
-                });
-            }
-            CompactDerivedRep::Null => return Ok(false),
-            CompactDerivedRep::PrefixOnly { len, prefix } => {
-                if (*len as usize) != target.len()
-                    || target.len() < COMPACT_DERIVED_PREFIX_LEN
-                    || target[..COMPACT_DERIVED_PREFIX_LEN] != *prefix
-                {
-                    return Ok(false);
-                }
-            }
-            CompactDerivedRep::Unresolved => {}
-        }
-        let DerivedFpRep::DictCode { slot, code } = self.reps[cand_idx] else {
-            return Ok(false);
-        };
-        #[cfg(test)]
-        {
-            self.rep_resolutions = self.rep_resolutions.saturating_add(1);
-        }
-        let pattern = self.pattern;
-        with_dict_code_derived_bytes(slot, code, pattern, registry, cand_scratch, |opt| {
-            let Some(cand_bytes) = opt else {
-                return Ok(false);
-            };
-            let stored = self.store_compact_rep(cand_bytes, allow_rep_arena_grow);
-            self.compact_reps[cand_idx] = stored;
-            Ok(cand_bytes == target)
-        })
-    }
-
-    /// Finds an existing group in `[head_gid]` + `self.collisions[fp]` whose
-    /// exact derived bytes equal `target`, caching any resolved candidate once.
-    ///
-    /// # Errors
-    ///
-    /// Propagates dictionary lookup or front-coded decode errors.
-    fn find_matching_by_bytes(
-        &mut self,
-        fp: [u64; 2],
-        head_gid: u32,
-        target: &[u8],
-        registry: &DictRegistry,
-        cand_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
-        allow_rep_arena_grow: bool,
-    ) -> DataFusionResult<Option<usize>> {
-        if self.cand_matches_bytes(
-            head_gid as usize,
-            target,
-            registry,
-            cand_scratch,
-            allow_rep_arena_grow,
-        )? {
-            return Ok(Some(head_gid as usize));
-        }
-        if self.collisions.is_empty() {
-            return Ok(None);
-        }
-        let chain_len = self.collisions.get(&fp).map_or(0, Vec::len);
-        for i in 0..chain_len {
-            let cand_idx = self.collisions[&fp][i] as usize;
-            if self.cand_matches_bytes(
-                cand_idx,
-                target,
-                registry,
-                cand_scratch,
-                allow_rep_arena_grow,
-            )? {
-                return Ok(Some(cand_idx));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Returns an existing group id sharing `fp` whose provenance equals `rep`
-    /// with zero dictionary byte reads.
-    #[inline]
-    fn find_matching_provenance(
-        &self,
-        fp: [u64; 2],
-        head_gid: u32,
-        rep: DerivedFpRep,
-    ) -> Option<usize> {
-        if self.reps[head_gid as usize] == rep {
-            return Some(head_gid as usize);
-        }
-        if !self.collisions.is_empty()
-            && let Some(chain) = self.collisions.get(&fp)
-        {
-            for &cand in chain {
-                if self.reps[cand as usize] == rep {
-                    return Some(cand as usize);
-                }
-            }
-        }
-        None
-    }
-
-    /// Appends a new non-null group with `fp`, `rep`, and `compact` to this
-    /// table and indexes it in `self.table` or `self.collisions`.
+    /// Appends a new non-null group with `fp` and `rep` to this table and
+    /// indexes it in `self.table`.
     ///
     /// # Errors
     ///
@@ -2100,8 +1641,6 @@ impl DerivedFpGroupKeys {
         &mut self,
         fp: [u64; 2],
         rep: DerivedFpRep,
-        compact: CompactDerivedRep,
-        is_collision: bool,
     ) -> DataFusionResult<(usize, bool)> {
         let next_gid = u32::try_from(self.fps.len()).map_err(|_| {
             DataFusionError::ResourcesExhausted(
@@ -2110,199 +1649,59 @@ impl DerivedFpGroupKeys {
         })?;
         self.fps.push(fp);
         self.reps.push(rep);
-        self.compact_reps.push(compact);
-        if is_collision {
-            self.collisions.entry(fp).or_default().push(next_gid);
-        } else {
-            let th = table_hash(fp[0]);
-            let fps = &self.fps;
-            let _ = self.table.get_or_insert_with(
-                th,
-                |&gid| fps[gid as usize] == fp,
-                |&gid| table_hash(fps[gid as usize][0]),
-                || next_gid,
-            );
-        }
+        let th = table_hash(fp[0]);
+        let fps = &self.fps;
+        let _ = self.table.get_or_insert_with(
+            th,
+            |&gid| fps[gid as usize] == fp,
+            |&gid| table_hash(fps[gid as usize][0]),
+            || next_gid,
+        );
         Ok((next_gid as usize, true))
     }
 
-    /// Interns a derived representative using provenance equality first,
-    /// compact inline/arena equality second, and at-most-once lazy dictionary
-    /// resolution only on cross-provenance fingerprint matches.
+    /// Interns a derived representative by comparing both 64-bit words of its
+    /// 128-bit fingerprint directly, performing zero representative decoding or
+    /// byte comparison.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if group count exceeds
-    /// `u32::MAX`, or propagates dictionary resolution errors.
-    fn intern_rep_with_hint(
-        &mut self,
-        incoming: IncomingDerivedRep<'_>,
-        registry: &DictRegistry,
-        scratch: &mut DerivedRepResolveScratch,
-        allow_rep_arena_grow: bool,
-    ) -> DataFusionResult<(usize, bool)> {
-        if incoming.rep == DerivedFpRep::Null {
-            return Ok(self.intern_null());
-        }
-        let th = table_hash(incoming.fp[0]);
-        let existing_head = self
-            .table
-            .find(th, |&gid| self.fps[gid as usize] == incoming.fp)
-            .copied();
-        let Some(head_gid) = existing_head else {
-            let stored = if let Some(bytes) = incoming.bytes {
-                CompactDerivedRep::from_bytes_no_arena(bytes)
-            } else if matches!(
-                incoming.compact,
-                CompactDerivedRep::Inline { .. } | CompactDerivedRep::PrefixOnly { .. }
-            ) {
-                incoming.compact
-            } else {
-                CompactDerivedRep::Unresolved
-            };
-            return self.push_derived_group(incoming.fp, incoming.rep, stored, false);
-        };
-        if let Some(matched) = self.find_matching_provenance(incoming.fp, head_gid, incoming.rep) {
-            return Ok((matched, false));
-        }
-        let direct_bytes = incoming.bytes.or_else(|| incoming.compact.inline_bytes());
-        if let Some(inc_bytes) = direct_bytes {
-            if let Some(matched) = self.find_matching_by_bytes(
-                incoming.fp,
-                head_gid,
-                inc_bytes,
-                registry,
-                &mut scratch.candidate,
-                allow_rep_arena_grow,
-            )? {
-                return Ok((matched, false));
-            }
-            let stored = self.store_compact_rep(inc_bytes, allow_rep_arena_grow);
-            return self.push_derived_group(incoming.fp, incoming.rep, stored, true);
-        }
-        let DerivedFpRep::DictCode { slot, code } = incoming.rep else {
-            return self.push_derived_group(
-                incoming.fp,
-                incoming.rep,
-                CompactDerivedRep::Unresolved,
-                true,
-            );
-        };
-        #[cfg(test)]
-        {
-            self.rep_resolutions = self.rep_resolutions.saturating_add(1);
-        }
-        let pattern = self.pattern;
-        with_dict_code_derived_bytes(
-            slot,
-            code,
-            pattern,
-            registry,
-            &mut scratch.incoming,
-            |opt| {
-                let Some(lhs_bytes) = opt else {
-                    return self.push_derived_group(
-                        incoming.fp,
-                        incoming.rep,
-                        CompactDerivedRep::Unresolved,
-                        true,
-                    );
-                };
-                if let Some(matched) = self.find_matching_by_bytes(
-                    incoming.fp,
-                    head_gid,
-                    lhs_bytes,
-                    registry,
-                    &mut scratch.candidate,
-                    allow_rep_arena_grow,
-                )? {
-                    return Ok((matched, false));
-                }
-                let stored = self.store_compact_rep(lhs_bytes, allow_rep_arena_grow);
-                self.push_derived_group(incoming.fp, incoming.rep, stored, true)
-            },
-        )
-    }
-
-    /// Shared interning operation for a derived key fingerprint `fp` and
-    /// representative `rep` without caller-supplied compact hints.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if group count exceeds
-    /// `u32::MAX`, or propagates dictionary resolution errors.
-    #[cfg(test)]
+    /// `u32::MAX`.
     fn intern_rep(
         &mut self,
         fp: [u64; 2],
         rep: DerivedFpRep,
-        registry: &DictRegistry,
+        _registry: &DictRegistry,
     ) -> DataFusionResult<(usize, bool)> {
-        let mut scratch = DerivedRepResolveScratch::default();
-        self.intern_rep_with_hint(
-            IncomingDerivedRep {
-                fp,
-                rep,
-                compact: CompactDerivedRep::Unresolved,
-                bytes: None,
-            },
-            registry,
-            &mut scratch,
-            true,
-        )
+        if rep == DerivedFpRep::Null {
+            return Ok(self.intern_null());
+        }
+        let th = table_hash(fp[0]);
+        if let Some(&head_gid) = self.table.find(th, |&gid| self.fps[gid as usize] == fp) {
+            return Ok((head_gid as usize, false));
+        }
+        self.push_derived_group(fp, rep)
     }
 
     /// Interns an already-evaluated non-null derived key `bytes` with
-    /// fingerprint `fp`, verifying exact derived-byte equality on fingerprint
-    /// matches and copying `bytes` into [`Self::owned_arena`] only when no
-    /// equal group exists yet.
+    /// fingerprint `fp`, copying `bytes` into [`Self::owned_arena`] only when
+    /// no matching 128-bit fingerprint exists yet.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if group count or
-    /// accumulated owned fallback arena size would exceed `u32::MAX` bytes, or
-    /// propagates dictionary resolution errors.
+    /// accumulated owned fallback arena size exceeds `u32::MAX` bytes.
     #[inline]
     fn intern_owned_fp(
         &mut self,
         fp: [u64; 2],
         bytes: &[u8],
-        registry: &DictRegistry,
-    ) -> DataFusionResult<(usize, bool)> {
-        let mut scratch = DerivedRepResolveScratch::default();
-        self.intern_owned_fp_with_scratch(fp, bytes, registry, &mut scratch, true)
-    }
-
-    /// Scratch-reusing variant of [`Self::intern_owned_fp`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if group count or owned
-    /// arena size exceeds `u32::MAX`, or propagates dictionary resolution errors.
-    fn intern_owned_fp_with_scratch(
-        &mut self,
-        fp: [u64; 2],
-        bytes: &[u8],
-        registry: &DictRegistry,
-        scratch: &mut DerivedRepResolveScratch,
-        allow_rep_arena_grow: bool,
+        _registry: &DictRegistry,
     ) -> DataFusionResult<(usize, bool)> {
         let th = table_hash(fp[0]);
-        let existing_head = self
-            .table
-            .find(th, |&gid| self.fps[gid as usize] == fp)
-            .copied();
-        if let Some(head_gid) = existing_head
-            && let Some(matched) = self.find_matching_by_bytes(
-                fp,
-                head_gid,
-                bytes,
-                registry,
-                &mut scratch.candidate,
-                allow_rep_arena_grow,
-            )?
-        {
-            return Ok((matched, false));
+        if let Some(&head_gid) = self.table.find(th, |&gid| self.fps[gid as usize] == fp) {
+            return Ok((head_gid as usize, false));
         }
         let end = self
             .owned_arena
@@ -2317,12 +1716,7 @@ impl DerivedFpGroupKeys {
         let offset = u32::try_from(self.owned_arena.len()).expect("checked <= u32::MAX");
         let len = u32::try_from(end - self.owned_arena.len()).expect("checked <= u32::MAX");
         self.owned_arena.extend_from_slice(bytes);
-        self.push_derived_group(
-            fp,
-            DerivedFpRep::Owned { offset, len },
-            CompactDerivedRep::Owned,
-            existing_head.is_some(),
-        )
+        self.push_derived_group(fp, DerivedFpRep::Owned { offset, len })
     }
 
     /// Returns the owned derived key byte slice for `(offset, len)`.
@@ -2342,7 +1736,6 @@ impl DerivedFpGroupKeys {
         let gid = self.fps.len();
         self.fps.push([0, 0]);
         self.reps.push(DerivedFpRep::Null);
-        self.compact_reps.push(CompactDerivedRep::Null);
         self.null_group = Some(gid);
         (gid, true)
     }
@@ -2385,8 +1778,6 @@ pub(crate) struct DictGroupAccumulator {
     /// Incremental heap byte total for [`DeferredStringExtremum::Owned`]
     /// fallback buffers, keeping [`Self::allocated_bytes`] `O(1)`.
     owned_extremum_bytes: usize,
-    /// Optional query-scoped native derived-key cache shared across workers.
-    derived_key_cache: Option<Arc<DerivedDictKeyCache>>,
     /// Lazy `16 B/code` derived `Fp128` group key table retaining representative
     /// `(dict_slot, rep_code)` provenance so derived grouping performs zero
     /// string arena copies during interning.
@@ -2413,15 +1804,11 @@ pub(crate) struct DictGroupAccumulator {
 }
 
 mod accumulator;
-pub mod compact;
-mod derived_cache;
-#[cfg(test)]
-mod derived_fold_tests;
+mod counts_view;
 mod ingest;
 mod merge;
 mod output;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
-pub(crate) use compact::*;
-pub(crate) use derived_cache::DerivedDictKeyCache;
+pub(crate) use counts_view::CodeCountsView;

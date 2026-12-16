@@ -994,17 +994,10 @@ fn combine_pass1_u64_merge_outputs(
     let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool);
     reservation.sync_exact(total_admitted.saturating_mul(size_of::<u64>()))?;
     let mut raw_keys = Vec::with_capacity(total_admitted);
-    let mut copied = 0usize;
-    for o in &outputs {
-        for &k in &o.admitted {
-            if (copied & CANCEL_POLL_MASK) == 0 {
-                check_cancelled(cancel)?;
-            }
-            copied += 1;
-            raw_keys.push(k);
-        }
+    for o in outputs {
+        check_cancelled(cancel)?;
+        raw_keys.extend_from_slice(&o.admitted);
     }
-    drop(outputs);
     FlatU64AdmitSet::try_from_keys(raw_keys, admit_null, eliminated_rows, reservation, cancel)
 }
 

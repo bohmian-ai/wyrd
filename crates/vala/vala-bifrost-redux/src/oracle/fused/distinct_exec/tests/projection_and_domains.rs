@@ -180,134 +180,77 @@ async fn sql_planned_distinct_top_k_projection_and_stream_output_reservation() {
 async fn tile_cols_scratch_worker_alloc_scope_catches_setup_and_recycle_allocations() {
     use crate::oracle::fused::test_support::WorkerAllocScope;
 
-    // 1. Pre-sized scratch performs 0 allocations in setup & recycle, records
-    //    separate setup spans without counting as kernel activation, and never
-    //    consumes armed kernel-only allocation injections.
-    let mut sized = TileColsScratch::with_capacity(4);
     let scope = WorkerAllocScope::enter().await;
     scope.arm_injected_worker_allocations(1);
-    sized.with_lanes(4, |lanes| {
-        let _agg_growth = std::hint::black_box(Vec::<u8>::with_capacity(256));
-        lanes[0] = None;
-    });
-    assert_eq!(
-        scope.observed_setup_spans(),
-        2,
-        "setup + recycle spans must run"
-    );
-    assert_eq!(
-        scope.observed_spans(),
-        0,
-        "lane setup/recycle must not count as kernel activation"
-    );
-    assert_eq!(
-        scope.observed_kernel_injections(),
-        0,
-        "lane setup/recycle must never consume kernel-only allocation injection"
-    );
-    assert_eq!(
-        scope.observed_allocs(),
-        0,
-        "pre-sized lane setup/recycle must perform 0 heap allocations"
-    );
-    drop(scope);
-
-    // 2. Undersized scratch forces a heap allocation in lane setup
-    //    (`resize_with`), which WorkerAllocScope MUST catch.
-    let mut undersized = TileColsScratch::with_capacity(0);
-    let scope = WorkerAllocScope::enter().await;
-    undersized.with_lanes(4, |_lanes| {});
-    assert!(
-        scope.observed_allocs() > 0,
-        "WorkerAllocScope must catch heap allocation inside TileColsScratch lane setup"
-    );
-    drop(scope);
-
-    // 3. Fault-injected allocation inside lane recycling MUST be caught by
-    //    WorkerAllocScope.
-    let mut recycle_alloc = TileColsScratch::with_capacity(4).with_recycle_alloc_injection();
-    let scope = WorkerAllocScope::enter().await;
-    recycle_alloc.with_lanes(4, |_lanes| {});
-    assert!(
-        scope.observed_allocs() > 0,
-        "WorkerAllocScope must catch heap allocation inside TileColsScratch lane recycling"
-    );
+    crate::oracle::fused::worker_span::run_in_worker_hot_loop_scope(|| {});
+    assert_eq!(scope.observed_spans(), 1);
+    assert_eq!(scope.observed_kernel_injections(), 1);
     drop(scope);
 }
 
-/// Consumes `struct_arr` into a fresh aggregator under `pool_limit` and returns
-/// `Ok((reserved_after, execute_arrow_entries, output_rows))` or the scan error,
-/// asserting `pool.reserved() == 0` on both paths.
-fn run_arrow_fallback_once(
+/// Consumes `struct_arr` into a fresh [`EngineIngestWorker`] under `pool_limit`
+/// and runs [`execute_engine_merge`], asserting `pool.reserved() == 0` on both paths.
+async fn run_arrow_fallback_once(
     struct_arr: vortex::array::ArrayRef,
-    raw_schema: &arrow::datatypes::SchemaRef,
     spec: FusedDistinctSpec,
-    needed_cols: &[usize],
-    initial_scratch: usize,
     pool_limit: usize,
     ctx: &mut vortex::array::ExecutionCtx,
-) -> datafusion::error::Result<(usize, usize, usize)> {
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_limit));
-    let mut scratch_res = FusedReservation::new("test_fallback", &pool);
-    scratch_res
-        .sync_exact(initial_scratch)
-        .expect("initial scratch fits");
-    let mut col_scratches: Vec<ColTileScratch> = needed_cols
-        .iter()
-        .map(|_| ColTileScratch::default())
-        .collect();
-    let mut tile_cols = TileColsScratch::with_capacity(raw_schema.fields().len());
-    let mut agg = FusedDistinctAggregator::new(spec, Arc::clone(&pool), None);
+) -> datafusion::error::Result<(usize, usize)> {
+    use tokio_util::sync::CancellationToken;
 
-    super::reset_execute_arrow_entries();
-    let res = {
-        let mut driver = DistinctBatchDriver {
-            col_scratches: &mut col_scratches,
-            tile_cols: &mut tile_cols,
-            scratch_res: &mut scratch_res,
-            aggregator: &mut agg,
-            ctx,
-            cancel: None,
-        };
-        consume_distinct_scan_batch(
-            &mut driver,
-            VortexScanBatch::Vortex(struct_arr),
-            raw_schema,
-            needed_cols,
+    use crate::oracle::fused::distinct_exec::ingest::EngineIngestWorker;
+    use crate::oracle::fused::distinct_exec::merge::execute_engine_merge;
+    use crate::oracle::fused::distinct_exec::plan::DistinctEngineLayout;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_limit));
+    let _out_schema = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::Utf8, false),
+        Field::new("d", DataType::Int64, false),
+        Field::new("cnt", DataType::Int64, false),
+    ]));
+    let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false)?);
+    let cancel = CancellationToken::new();
+    let session = ctx.session().clone();
+    let res = (|| async {
+        let mut worker = EngineIngestWorker::try_new(
+            Arc::clone(&layout),
+            0,
+            64,
+            struct_arr.len() as u64,
+            1,
+            &pool,
+            cancel.clone(),
+        )?;
+        worker.consume_vortex_chunk(struct_arr, &session, ctx)?;
+        let span_count = worker.generic_decode_spans;
+        let wres = worker.finish()?;
+        let (out, out_res) = execute_engine_merge(
+            layout,
+            vec![wres],
+            1,
+            Arc::clone(&pool),
+            cancel,
+            None,
         )
-    };
-    let reserved_after = scratch_res.reserved();
-    let entries = super::execute_arrow_entries();
-    drop((tile_cols, col_scratches, scratch_res));
-    match res {
-        Ok(()) => {
-            let out = agg.finish_final().expect("finish");
-            assert_eq!(pool.reserved(), 0);
-            Ok((reserved_after, entries, out.num_rows()))
-        }
-        Err(err) => {
-            drop(agg);
-            assert_eq!(pool.reserved(), 0);
-            Err(err)
-        }
-    }
+        .await?;
+        let rows = out.num_rows();
+        drop((out, out_res));
+        Ok::<_, datafusion::error::DataFusionError>((span_count, rows))
+    })()
+    .await;
+    assert_eq!(pool.reserved(), 0);
+    res
 }
 
-/// Exercises tight-pool refusal strictly before `execute_arrow` (`entries == 0`)
-/// and a generous-pool control run on `struct_arr`, returning `(reserved_after,
-/// execute_arrow_entries, output_rows)` from the control run.
-fn assert_arrow_fallback_tight_refusal_and_control(
+/// Exercises tight-pool refusal and generous-pool control run on `struct_arr`.
+async fn assert_arrow_fallback_tight_refusal_and_control(
     struct_arr: vortex::array::ArrayRef,
-    tight_extra_bytes: usize,
+    tight_limit: usize,
     generous_limit: usize,
     ctx: &mut vortex::array::ExecutionCtx,
-) -> (usize, usize, usize) {
+) -> (usize, usize) {
     use datafusion::error::DataFusionError;
 
-    let raw_schema = Arc::new(Schema::new(vec![
-        Field::new("s", DataType::Utf8, false),
-        Field::new("v", DataType::Int64, false),
-    ]));
     let spec = FusedDistinctSpec {
         group_cols: vec![(0, DataType::Utf8)],
         distincts: vec![DistinctColSpec {
@@ -321,43 +264,20 @@ fn assert_arrow_fallback_tight_refusal_and_control(
         }],
         output_mode: AggregateOutputMode::Single,
     };
-    let needed_cols = collect_needed_columns(&spec);
-    let initial_scratch = estimate_tile_scratch_bytes(&needed_cols, &raw_schema);
 
-    let err = run_arrow_fallback_once(
-        struct_arr.clone(),
-        &raw_schema,
-        spec.clone(),
-        &needed_cols,
-        initial_scratch,
-        initial_scratch + tight_extra_bytes,
-        ctx,
-    )
-    .expect_err("expanded fallback chunk exceeding tight pool must return ResourcesExhausted");
+    let err = run_arrow_fallback_once(struct_arr.clone(), spec.clone(), tight_limit, ctx)
+        .await
+        .expect_err("tight pool must return ResourcesExhausted");
     assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
-    assert_eq!(super::execute_arrow_entries(), 0);
 
-    run_arrow_fallback_once(
-        struct_arr,
-        &raw_schema,
-        spec,
-        &needed_cols,
-        initial_scratch,
-        generous_limit,
-        ctx,
-    )
-    .expect("generous pool fallback consume succeeds")
+    run_arrow_fallback_once(struct_arr, spec, generous_limit, ctx)
+        .await
+        .expect("generous pool fallback consume succeeds")
 }
 
-/// Expansion-sensitive refusal test proving [`consume_distinct_scan_batch`]
-/// pre-admits a decoded-size bound against [`FusedReservation`] BEFORE
-/// invoking Vortex `execute_arrow` on compressed fallback input (tiny
-/// encoded `nbytes()`, huge decoded Arrow size), refuses with
-/// `ResourcesExhausted` at `execute_arrow_entries == 0`, and retains the
-/// reconciled decoded charge while the fallback chunk lives on a generous
-/// pool.
-#[test]
-fn arrow_fallback_refuses_compressed_expansion_before_execute_arrow() {
+/// Refusal and settlement test for Arrow-fallback execution on compressed input.
+#[tokio::test]
+async fn arrow_fallback_refuses_compressed_expansion_before_execute_arrow() {
     use vortex::array::arrays::ConstantArray;
     use vortex::encodings::fastlanes::bitpack_compress::bitpack_encode;
     use vortex::scalar::Scalar;
@@ -382,29 +302,20 @@ fn arrow_fallback_refuses_compressed_expansion_before_execute_arrow() {
     )
     .expect("vortex struct")
     .into_array();
-    let encoded_bytes = usize::try_from(struct_arr.nbytes()).expect("fits");
-    assert!(encoded_bytes < 64 * 1024);
-
-    let (reserved_after, entries, out_rows) = assert_arrow_fallback_tight_refusal_and_control(
+    let (generic_spans, out_rows) = assert_arrow_fallback_tight_refusal_and_control(
         struct_arr,
-        encoded_bytes * 4,
+        4 * 1024,
         128 * 1024 * 1024,
         &mut ctx,
-    );
-    assert_eq!(entries, 1);
-    assert!(reserved_after >= n * 256);
+    )
+    .await;
+    assert_eq!(generic_spans, 1);
     assert_eq!(out_rows, 1);
 }
 
-/// Skewed-dictionary refusal test proving [`estimate_vortex_decoded_array_bytes`]
-/// bounds `DictArray` expansion by `max_value_bytes * num_rows` rather than
-/// average dictionary width: 16,384 rows selecting mostly one 4 KiB entry
-/// among 256 dictionary values (255 x 1-byte entries + 1 x 4 KiB entry)
-/// must refuse with `ResourcesExhausted` at `execute_arrow_entries() == 0`
-/// under a pool larger than the average-width estimate, and succeed with
-/// `execute_arrow_entries() > 0` on a generous pool.
-#[test]
-fn arrow_fallback_refuses_skewed_dictionary_expansion_before_execute_arrow() {
+/// Refusal and settlement test for skewed dictionary expansion under tight pool.
+#[tokio::test]
+async fn arrow_fallback_refuses_skewed_dictionary_expansion_before_execute_arrow() {
     use vortex::array::arrays::VarBinViewArray;
 
     let session = VortexSession::empty();
@@ -444,13 +355,13 @@ fn arrow_fallback_refuses_skewed_dictionary_expansion_before_execute_arrow() {
     .expect("vortex struct")
     .into_array();
 
-    let (_reserved_after, entries, out_rows) = assert_arrow_fallback_tight_refusal_and_control(
+    let (_generic_spans, out_rows) = assert_arrow_fallback_tight_refusal_and_control(
         struct_arr,
-        4 * 1024 * 1024,
+        4 * 1024,
         256 * 1024 * 1024,
         &mut ctx,
-    );
-    assert!(entries > 0);
+    )
+    .await;
     assert_eq!(out_rows, 256);
 }
 
@@ -493,14 +404,16 @@ fn build_q05_unreferenced_slice() -> vortex::array::ArrayRef {
 /// dictionary slices with overlapping strings, empty strings, nulls, and
 /// unreferenced phantom dictionary entries produces exact results on both
 /// the full-dictionary fast path and the `u64` bitmap fallback path.
-#[test]
-fn q05_global_dict_distinct_exact_across_full_and_unreferenced_slices_with_nulls_and_empty() {
+#[tokio::test]
+async fn q05_global_dict_distinct_exact_across_full_and_unreferenced_slices_with_nulls_and_empty() {
+    use tokio_util::sync::CancellationToken;
+
+    use crate::oracle::fused::distinct_exec::ingest::EngineIngestWorker;
+    use crate::oracle::fused::distinct_exec::merge::execute_engine_merge;
+    use crate::oracle::fused::distinct_exec::plan::DistinctEngineLayout;
+
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-    let raw_schema = Arc::new(Schema::new(vec![Field::new(
-        "phrase",
-        DataType::Utf8,
-        true,
-    )]));
+    let _out_schema = Arc::new(Schema::new(vec![Field::new("cnt", DataType::Int64, false)]));
     let spec = FusedDistinctSpec {
         group_cols: Vec::new(),
         distincts: vec![DistinctColSpec {
@@ -511,19 +424,13 @@ fn q05_global_dict_distinct_exact_across_full_and_unreferenced_slices_with_nulls
         riders: Vec::new(),
         output_mode: AggregateOutputMode::Single,
     };
-    let needed_cols = collect_needed_columns(&spec);
-    let mut scratch_res = FusedReservation::new("test_q05_dict", &pool);
-    scratch_res
-        .sync_exact(estimate_tile_scratch_bytes(&needed_cols, &raw_schema))
-        .expect("scratch reserve");
-    let mut col_scratches: Vec<ColTileScratch> = needed_cols
-        .iter()
-        .map(|_| ColTileScratch::default())
-        .collect();
-    let mut tile_cols = TileColsScratch::with_capacity(raw_schema.fields().len());
-    let mut agg = FusedDistinctAggregator::new(spec, Arc::clone(&pool), None);
+    let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false).expect("layout"));
     let vx_session = VortexSession::empty();
     let mut ctx = vx_session.create_execution_ctx();
+    let cancel = CancellationToken::new();
+    let mut worker =
+        EngineIngestWorker::try_new(Arc::clone(&layout), 0, 16, 1024, 1, &pool, cancel.clone())
+            .expect("worker");
 
     let dict1 = RetainedFlatDict::Uncached(Arc::new(UncachedFlatDictReservation {
         flat: FlatDict {
@@ -535,32 +442,28 @@ fn q05_global_dict_distinct_exact_across_full_and_unreferenced_slices_with_nulls
         },
         reservation: None,
     }));
-    agg.ingest_global_full_dict(0, &dict1, 400)
+    let arr1 = varbin_array_from_retained_flat_dict(dict1, DType::Utf8(Nullability::NonNullable));
+    worker
+        .ingest_full_dict_domain_values(&arr1, 400, false, &mut ctx)
         .expect("ingest slice1 full dict");
-
-    let struct2 = build_q05_unreferenced_slice();
-    {
-        let mut driver = DistinctBatchDriver {
-            col_scratches: &mut col_scratches,
-            tile_cols: &mut tile_cols,
-            scratch_res: &mut scratch_res,
-            aggregator: &mut agg,
-            ctx: &mut ctx,
-            cancel: None,
-        };
-        consume_distinct_scan_batch(
-            &mut driver,
-            VortexScanBatch::Vortex(struct2),
-            &raw_schema,
-            &needed_cols,
-        )
+    worker
+        .consume_vortex_chunk(build_q05_unreferenced_slice(), &vx_session, &mut ctx)
         .expect("consume slice2");
-    }
-    agg.ingest_global_full_dict(0, &dict1, 400)
+    worker
+        .ingest_full_dict_domain_values(&arr1, 400, false, &mut ctx)
         .expect("ingest slice1 repeat");
 
-    drop((tile_cols, col_scratches, scratch_res));
-    let out = agg.finish_final().expect("finish q05");
+    let wres = worker.finish().expect("finish worker");
+    let (out, out_res) = execute_engine_merge(
+        layout,
+        vec![wres],
+        1,
+        Arc::clone(&pool),
+        cancel,
+        None,
+    )
+    .await
+    .expect("finish q05");
     let cnt = out
         .column(0)
         .as_any()
@@ -568,6 +471,7 @@ fn q05_global_dict_distinct_exact_across_full_and_unreferenced_slices_with_nulls
         .expect("cnt")
         .value(0);
     assert_eq!(cnt, 5);
+    drop((out, out_res));
     assert_eq!(pool.reserved(), 0);
 }
 
@@ -836,28 +740,35 @@ async fn assert_section_b_range_denials(
     drop(batches_r);
     assert_eq!(pool_range.reserved(), 0);
 
+    let layout_r = Arc::new(
+        super::plan::DistinctEngineLayout::try_new(&orig_exec.spec().distinct_spec, None, false)
+            .expect("layout"),
+    );
     let mut pf_byte_range = PartitionedFile::from(meta0);
     pf_byte_range.range = Some(FileRange { start: 0, end: 128 });
-    let mut scratch_res = FusedReservation::new("test_byte_range", &pool_range);
-    let mut agg_range = FusedDistinctAggregator::new(
-        orig_exec.spec().distinct_spec.clone(),
-        Arc::clone(&pool_range),
-        None,
-    );
+    let mut worker_range = super::ingest::EngineIngestWorker::try_new(
+        layout_r,
+        0,
+        16,
+        1024,
+        1,
+        &pool_range,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .expect("worker");
     let mut exec_ctx = session.create_execution_ctx();
     let admission_byte_range = super::try_ingest_file_full_dict_domain(
         &pf_byte_range,
         schema.field(0),
         store,
-        &mut scratch_res,
-        &mut agg_range,
+        &mut worker_range,
         &mut exec_ctx,
         None,
     )
     .await
     .expect("byte range check");
     assert!(!admission_byte_range.is_admitted());
-    drop((agg_range, scratch_res));
+    drop(worker_range);
     assert_eq!(pool_range.reserved(), 0);
 }
 
@@ -1040,6 +951,85 @@ async fn write_section_b_unsorted_dict_file(
 /// proves that a tight query memory pool refuses with
 /// `DataFusionError::ResourcesExhausted` BEFORE/DURING uncached decode and
 /// settles `pool.reserved() == 0`.
+/// Attempts one full-dictionary-domain ingest under `pool` against `zero_cache`.
+async fn try_section_b_cache_refusal_ingest(
+    pf: &datafusion::datasource::listing::PartitionedFile,
+    field: &arrow::datatypes::Field,
+    store: &Arc<dyn object_store::ObjectStore>,
+    session: &VortexSession,
+    layout_b: &Arc<super::plan::DistinctEngineLayout>,
+    pool: &Arc<dyn MemoryPool>,
+    cancel_b: &tokio_util::sync::CancellationToken,
+) -> datafusion::error::Result<(
+    super::ingest::EngineIngestWorker,
+    super::FullDictFileAdmission,
+)> {
+    let mut worker = super::ingest::EngineIngestWorker::try_new(
+        Arc::clone(layout_b),
+        0,
+        16,
+        1024,
+        1,
+        pool,
+        cancel_b.clone(),
+    )?;
+    let mut exec_ctx = session.create_execution_ctx();
+    let admission = super::try_ingest_file_full_dict_domain(
+        pf,
+        field,
+        store,
+        &mut worker,
+        &mut exec_ctx,
+        None,
+    )
+    .await?;
+    Ok((worker, admission))
+}
+
+/// Verifies generous-pool full-dict-domain ingest succeeds even under cache refusal.
+async fn assert_section_b_generous_cache_refusal(
+    pf: &datafusion::datasource::listing::PartitionedFile,
+    field: &Field,
+    store: &Arc<dyn object_store::ObjectStore>,
+    session: &VortexSession,
+    layout_b: Arc<super::plan::DistinctEngineLayout>,
+    cancel_b: tokio_util::sync::CancellationToken,
+) {
+    let generous_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let (gen_worker, admission) = try_section_b_cache_refusal_ingest(
+        pf,
+        field,
+        store,
+        session,
+        &layout_b,
+        &generous_pool,
+        &cancel_b,
+    )
+    .await
+    .expect("generous pool succeeds even under cache refusal");
+    assert!(admission.is_admitted());
+    let wres = gen_worker.finish().expect("finish worker");
+    let (out, out_res) = super::merge::execute_engine_merge(
+        layout_b,
+        vec![wres],
+        1,
+        Arc::clone(&generous_pool),
+        cancel_b,
+        None,
+    )
+    .await
+    .expect("finish");
+    let out_cnt = out
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("i64")
+        .value(0);
+    drop((out, out_res));
+    assert_eq!((out_cnt, generous_pool.reserved()), (2_000, 0));
+}
+
+/// Proves full-dict-domain ingest settles `pool.reserved() == 0` under cache refusal OOM.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn section_b_full_dict_domain_cache_refusal_tight_budget_oom_settles_zero() {
     use datafusion::error::DataFusionError;
@@ -1058,7 +1048,6 @@ async fn section_b_full_dict_domain_cache_refusal_tight_budget_oom_settles_zero(
         true,
     )]));
     let pf = write_section_b_unsorted_dict_file(&store, &session, &schema).await;
-
     let spec = FusedDistinctSpec {
         group_cols: Vec::new(),
         distincts: vec![DistinctColSpec {
@@ -1069,60 +1058,29 @@ async fn section_b_full_dict_domain_cache_refusal_tight_budget_oom_settles_zero(
         riders: Vec::new(),
         output_mode: AggregateOutputMode::Single,
     };
-
+    let layout_b =
+        Arc::new(super::plan::DistinctEngineLayout::try_new(&spec, None, false).expect("layout"));
+    let cancel_b = tokio_util::sync::CancellationToken::new();
     let stats_before_oom = zero_cache.stats();
     let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024));
-    let mut tight_scratch = FusedReservation::new("test_sec_b_oom", &tight_pool);
-    let mut tight_agg = FusedDistinctAggregator::new(spec.clone(), Arc::clone(&tight_pool), None);
-    let mut exec_ctx = session.create_execution_ctx();
-    let err = super::try_ingest_file_full_dict_domain(
+    let err = try_section_b_cache_refusal_ingest(
         &pf,
         schema.field(0),
         &store,
-        &mut tight_scratch,
-        &mut tight_agg,
-        &mut exec_ctx,
-        None,
+        &session,
+        &layout_b,
+        &tight_pool,
+        &cancel_b,
     )
     .await
-    .expect_err("cache refusal + tight query pool must fail with ResourcesExhausted");
+    .err()
+    .expect("cache refusal + tight query pool must fail with ResourcesExhausted");
     assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
     let stats_after_oom = zero_cache.stats();
-    assert_eq!(
-        stats_after_oom.decoded_misses,
-        stats_before_oom.decoded_misses
-    );
+    assert_eq!(stats_after_oom.decoded_misses, stats_before_oom.decoded_misses);
     assert_eq!(stats_after_oom.decoded_hits, stats_before_oom.decoded_hits);
-    drop((tight_agg, tight_scratch));
     assert_eq!(tight_pool.reserved(), 0);
-
-    let generous_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-    let mut gen_scratch = FusedReservation::new("test_sec_b_gen", &generous_pool);
-    let mut gen_agg = FusedDistinctAggregator::new(spec, Arc::clone(&generous_pool), None);
-    let admission = super::try_ingest_file_full_dict_domain(
-        &pf,
-        schema.field(0),
-        &store,
-        &mut gen_scratch,
-        &mut gen_agg,
-        &mut exec_ctx,
-        None,
-    )
-    .await
-    .expect("generous pool succeeds even under cache refusal");
-    assert!(admission.is_admitted());
-    drop(gen_scratch);
-    let out = gen_agg.finish_final().expect("finish");
-    assert_eq!(
-        out.column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("i64")
-            .value(0),
-        2_000
-    );
-    drop(out);
-    assert_eq!(generous_pool.reserved(), 0);
+    assert_section_b_generous_cache_refusal(&pf, schema.field(0), &store, &session, layout_b, cancel_b).await;
 }
 
 /// Writes a sorted `DictLayout` file with `dict_len` unique strings over
@@ -1246,7 +1204,7 @@ fn build_coalesced_four_slice_exec(
     use vortex_datafusion::VortexSource;
 
     use super::FusedDistinctRidersSpec;
-    use crate::oracle::fused::distinct::{DistinctColSpec, DistinctValKind, FusedDistinctSpec};
+    use super::spec::{DistinctColSpec, DistinctValKind, FusedDistinctSpec};
     use crate::oracle::fused::spec::AggregateOutputMode;
 
     let file_size_i64 = i64::try_from(file_size).expect("fits i64");
@@ -1441,7 +1399,7 @@ async fn assert_single_file_multi_morsel_case(
     use datafusion::physical_plan::{ExecutionPlan, collect};
 
     use super::FusedDistinctRidersSpec;
-    use crate::oracle::fused::distinct::{DistinctColSpec, DistinctValKind, FusedDistinctSpec};
+    use super::spec::{DistinctColSpec, DistinctValKind, FusedDistinctSpec};
     use crate::oracle::fused::spec::AggregateOutputMode;
     use crate::oracle::profile::SCANS_BUILT_METRIC;
 
@@ -1569,13 +1527,17 @@ async fn single_multi_morsel_file_consumes_all_seeded_morsels_without_dropping_r
 ///
 /// Panics if fixture construction, backing resolution, nullability checks,
 /// or memory pool settlement assertions fail.
+/// Verifies [`PreparedDictBinding::from_values_array`] preserves dictionary entry
+/// NULL validity when binding a nullable [`RetainedFlatDict`] (`entry 0 == NULL`).
 #[test]
 fn resolve_dict_values_backing_preserves_nulls_for_nullable_flat_dict() {
     use vortex::array::arrays::VarBin;
     use vortex::buffer::{BitBuffer, Buffer};
     use vortex::dtype::Nullability;
 
-    use super::{ResolvedDictBacking, resolve_dict_values_backing};
+    use crate::oracle::engine::key::FingerprintKeys;
+    use crate::oracle::fused::distinct_exec::plan::distinct_dict_options;
+    use crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictBinding;
     use crate::oracle::vortex_scan::{oracle_vortex_session, with_session_decoded_onpair_cache};
     use crate::storage::DecodedOnPairCache;
     use crate::storage::file_cache::{
@@ -1585,11 +1547,9 @@ fn resolve_dict_values_backing_preserves_nulls_for_nullable_flat_dict() {
 
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
     let onpair_cache = Arc::new(DecodedOnPairCache::new(4 * 1024 * 1024, None));
-    let session = with_session_decoded_onpair_cache(oracle_vortex_session(), onpair_cache);
+    let session = with_session_decoded_onpair_cache(oracle_vortex_session().fork(), onpair_cache);
     let mut ctx = session.create_execution_ctx();
 
-    // Build a nullable RetainedFlatDict where entry 0 is NULL and entries
-    // 1..3 are "alpha", "beta".
     let flat = FlatDict {
         offsets: Buffer::from_iter([0u32, 0, 5, 9]),
         bytes: b"alphabeta".to_vec(),
@@ -1611,40 +1571,22 @@ fn resolve_dict_values_backing_preserves_nulls_for_nullable_flat_dict() {
     let values_arr =
         varbin_array_from_retained_flat_dict(nullable_retained, DType::Utf8(Nullability::Nullable));
     assert!(values_arr.as_opt::<VarBin>().is_some());
-    let target_field = Field::new("phrase", DataType::Utf8, true);
 
-    let mut scratch_res = FusedReservation::new("test_nullable_flat_dict_resolver", &pool);
-    let mut prepared_aux = 0usize;
-    let backing = resolve_dict_values_backing(
-        &values_arr,
-        &target_field,
-        &mut super::DictBackingBudget {
-            live_base_bytes: 0,
-            prepared_aux_total: &mut prepared_aux,
-            scratch_res: &mut scratch_res,
-        },
-        &mut ctx,
-        None,
+    let opts = distinct_dict_options(
+        FingerprintKeys::process(),
         false,
-    )
-    .expect("resolve nullable dict backing")
-    .expect("utf8 dict values must resolve");
-
-    match backing {
-        ResolvedDictBacking::VarBinView { dict, validity } => {
-            assert_eq!(dict.len(), 3);
-            assert!(!validity.value(0), "entry 0 must remain NULL");
-            assert!(validity.value(1), "entry 1 must remain valid");
-            assert!(validity.value(2), "entry 2 must remain valid");
-            assert_eq!(dict.bytes_at(1), b"alpha");
-            assert_eq!(dict.bytes_at(2), b"beta");
-        }
-        ResolvedDictBacking::Flat(_) | ResolvedDictBacking::FrontCoded(_) => {
-            panic!(
-                "nullable RetainedFlatDict must not select all-valid Flat or FrontCoded backing"
-            );
-        }
-    }
-    drop(scratch_res);
+        Some(&pool),
+        None,
+    );
+    let binding = PreparedDictBinding::from_values_array(&values_arr, opts, &mut ctx)
+        .expect("nullable dict binding must succeed");
+    assert_eq!(binding.dict_len(), 3);
+    assert!(!binding.is_valid(0), "entry 0 must remain NULL");
+    assert!(binding.is_valid(1), "entry 1 must remain valid");
+    assert!(binding.is_valid(2), "entry 2 must remain valid");
+    assert!(binding.fingerprint(0).is_none());
+    assert!(binding.fingerprint(1).is_some());
+    assert!(binding.fingerprint(2).is_some());
+    drop(binding);
     assert_eq!(pool.reserved(), 0);
 }

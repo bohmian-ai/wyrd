@@ -1,32 +1,114 @@
-/// Returns `Some(tk)` when `spec` and `top_k` qualify for the compact
-/// fingerprint-count Top-K fast path: single direct string/binary dictionary
-/// `GROUP BY` (no `key_expr`) with `COUNT(*)` / `COUNT(col)` aggregates only
-/// and a positive `ORDER BY count DESC LIMIT K` bound in `Single`/`Final` mode.
+/// Resolves `(win_len, tile_validity, dict_validity)` for a single-key tile
+/// in either 4-word non-nullable or 6/7-word nullable mode, returning `None`
+/// when all rows in the tile were `NULL` (already accumulated in `null_rows`).
+fn prepare_single_tile_window<'a>(
+    key_words: usize,
+    validity: OwnedTileValidity,
+    len: usize,
+    (codes, mask_buf): (&mut [u32], &'a [bool]),
+    (dv, binding): (
+        &crate::oracle::engine::front_light::DictEntryValidity,
+        &crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictBinding,
+    ),
+    null_rows: &mut u64,
+) -> Option<(usize, vortex::encodings::fastlanes::TileValidity<'a>, crate::oracle::engine::front_light::DictEntryValidity)> {
+    use crate::oracle::engine::front_light::DictEntryValidity;
+    use vortex::encodings::fastlanes::TileValidity;
+
+    if key_words != 2 {
+        let tv = match validity {
+            OwnedTileValidity::AllValid => TileValidity::AllValid,
+            OwnedTileValidity::AllNull => TileValidity::AllNull,
+            OwnedTileValidity::Mask(m_len) => TileValidity::Mask(&mask_buf[..m_len]),
+        };
+        return Some((len, tv, dv.clone()));
+    }
+    match validity {
+        OwnedTileValidity::AllNull => {
+            *null_rows = null_rows.saturating_add(len as u64);
+            None
+        }
+        OwnedTileValidity::AllValid if matches!(dv, DictEntryValidity::AllValid) => {
+            Some((len, TileValidity::AllValid, DictEntryValidity::AllValid))
+        }
+        _ => {
+            let mask_opt = match validity {
+                OwnedTileValidity::Mask(m_len) => Some(&mask_buf[..m_len]),
+                _ => None,
+            };
+            let valid_len = compact_4w_tile_codes(codes, len, mask_opt, dv, binding, null_rows);
+            (valid_len > 0).then_some((valid_len, TileValidity::AllValid, DictEntryValidity::AllValid))
+        }
+    }
+}
+
+/// Compacts non-null codes in `codes[..len]` in place for 4-word non-nullable
+/// `FrontLight` tiles, accumulating null counts in `null_rows` and returning
+/// the surviving code count.
+fn compact_4w_tile_codes(
+    codes: &mut [u32],
+    len: usize,
+    row_mask: Option<&[bool]>,
+    dv: &crate::oracle::engine::front_light::DictEntryValidity,
+    binding: &crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictBinding,
+    null_rows: &mut u64,
+) -> usize {
+    use crate::oracle::engine::front_light::DictEntryValidity;
+
+    let dict_mask = match dv {
+        DictEntryValidity::AllValid => None,
+        DictEntryValidity::ArcMask(m) => Some(m.as_ref()),
+    };
+    let mut valid_len = 0_usize;
+    for idx in 0..len {
+        let code = codes[idx];
+        let row_ok = row_mask.is_none_or(|m| m[idx]);
+        let dict_ok = dict_mask.is_none_or(|m| m.get(code as usize).copied().unwrap_or(false))
+            && binding.is_valid(code);
+        if row_ok && dict_ok {
+            codes[valid_len] = code;
+            valid_len += 1;
+        } else {
+            *null_rows = null_rows.saturating_add(1);
+        }
+    }
+    valid_len
+}
+
+/// Returns `true` when `spec` qualifies for the [`FrontLight`] + `T1` +
+/// [`OwnerFold`] dictionary-code counting engine: single direct string/binary
+/// column `GROUP BY` (no `key_expr`) with `COUNT(*)` / `COUNT(col)` aggregates
+/// in `Single`/`Final` mode.
 #[must_use]
-fn is_compact_fingerprint_top_k_eligible(
+fn is_front_light_engine_eligible(
     spec: &FusedDictGroupSpec,
     top_k: Option<DictTopKSpec>,
     having_count_floor: Option<DictHavingCountFloor>,
-) -> Option<DictTopKSpec> {
-    if spec.output_mode == AggregateOutputMode::Partial
-        || spec.key_expr.is_some()
-        || having_count_floor.is_some()
+) -> bool {
+    if spec.output_mode == AggregateOutputMode::Partial || spec.key_expr.is_some() {
+        return false;
+    }
+    if spec.aggs.is_empty()
+        || !spec.aggs.iter().all(|a| {
+            matches!(
+                a,
+                DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol
+            )
+        })
     {
-        return None;
+        return false;
     }
-    let tk = top_k?;
-    if tk.limit == 0 || spec.aggs.is_empty() || tk.count_agg_idx >= spec.aggs.len() {
-        return None;
+    if let Some(tk) = top_k
+        && (tk.limit == 0 || tk.count_agg_idx >= spec.aggs.len())
+    {
+        return false;
     }
-    if !spec.aggs.iter().all(|a| {
-        matches!(
-            a,
-            DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol
-        )
-    }) {
-        return None;
+    if let Some(hf) = having_count_floor
+        && hf.count_agg_idx >= spec.aggs.len()
+    {
+        return false;
     }
-    if !matches!(
+    matches!(
         spec.key_output_type,
         DataType::Utf8
             | DataType::LargeUtf8
@@ -34,944 +116,774 @@ fn is_compact_fingerprint_top_k_eligible(
             | DataType::Binary
             | DataType::LargeBinary
             | DataType::BinaryView
-    ) {
-        return None;
-    }
-    Some(tk)
+    )
 }
 
-/// Derives the power-of-two owner radix partition count `P` for compact
-/// fingerprint-count Top-K execution from CPU concurrency (`target_partitions`)
-/// and `pool`'s configured memory limit.
-#[must_use]
-fn choose_compact_partition_count(
-    worker_count: usize,
-    target_partitions: usize,
-    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-) -> usize {
-    let desired = target_partitions
-        .max(1)
-        .next_power_of_two()
-        .saturating_mul(4);
-    match pool.memory_limit() {
-        MemoryLimit::Finite(limit) => {
-            let header_budget = limit / 16;
-            let per_part_headers = worker_count
-                .max(1)
-                .saturating_mul(size_of::<CompactPartitionBlocks>());
-            let max_by_mem = header_budget
-                .checked_div(per_part_headers)
-                .map_or(desired, |v| v.max(1));
-            let bounded = desired.min(max_by_mem);
-            // Round down to the largest power of two <= bounded.
-            let highest_bit = usize::BITS - 1 - bounded.leading_zeros();
-            (1_usize << highest_bit).max(1)
+/// Partition fanout exponent (`1 << 6 = 64` radix partitions) matching
+/// [`FrontLight`] / `T1` routing and late Top-K survivor pruning.
+const FRONT_LIGHT_PBITS: u8 = 6;
+
+/// Number of radix partitions (`64`) for the multi-key engine path and tests.
+#[cfg(test)]
+const FRONT_LIGHT_PARTS: usize = 1 << FRONT_LIGHT_PBITS;
+
+/// Retained single-key part source backing deferred dictionary/Arrow decoding.
+enum RetainedPartSource {
+    Dict(DictValuesSlice),
+    Arrow(arrow::array::ArrayRef),
+}
+
+/// Worker-local part entry unpacked into `RetainedPartSource` or `MultiKeyPartSource`.
+enum WorkerPartEntry {
+    Single(RetainedPartSource),
+    Multi(MultiKeyPartSource),
+}
+
+impl WorkerPartEntry {
+    fn into_single(self) -> Option<RetainedPartSource> {
+        match self {
+            Self::Single(s) => Some(s),
+            Self::Multi(_) => None,
         }
-        _ => desired,
+    }
+    fn into_multi(self) -> MultiKeyPartSource {
+        match self {
+            Self::Single(RetainedPartSource::Dict(s)) => MultiKeyPartSource::Dict(vec![s]),
+            Self::Single(RetainedPartSource::Arrow(a)) => MultiKeyPartSource::Arrow(vec![a]),
+            Self::Multi(m) => m,
+        }
     }
 }
 
-/// Shared immutable context passed to each spawned [`run_compact_morsel_worker`].
-struct CompactMorselWorkerShared {
-    /// Work-stealing contiguous morsel scheduler.
+/// Resolved payload reference returned by [`RetainedPartSource::resolve_bytes_into`].
+enum ResolvedPartBytes<'a> {
+    Borrowed(&'a [u8]),
+    Scratch,
+}
+
+impl RetainedPartSource {
+    /// Returns a source deduplication key grouping parts that share the same
+    /// retained dictionary handle (`tag = 0`) vs Arrow buffers (`tag = 1`).
+    fn batch_source_key(&self, part_id: usize) -> (u8, u8, usize, usize) {
+        match self {
+            Self::Dict(slice) => {
+                let id = slice.identity_key();
+                (0, id.0, id.1, id.2)
+            }
+            Self::Arrow(_) => (1, 0, part_id, 0),
+        }
+    }
+
+    /// Resolves key bytes for `code` into `scratch` without decoding unrelated blocks,
+    /// reusing `fc_scratch` across calls on front-coded dictionaries.
+    fn resolve_bytes_into<'a>(
+        &'a self,
+        code: u32,
+        scratch: &mut Vec<u8>,
+        fc_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+        #[cfg(test)] render_metrics: Option<&TopKRenderMetrics>,
+        admit_scratch: &mut impl FnMut(usize) -> DataFusionResult<()>,
+    ) -> DataFusionResult<Option<ResolvedPartBytes<'a>>> {
+        match self {
+            Self::Dict(s) => resolve_dict_slice_bytes_into(
+                s,
+                code,
+                scratch,
+                fc_scratch,
+                #[cfg(test)]
+                render_metrics,
+                admit_scratch,
+            ),
+            Self::Arrow(c) => Ok(arrow_bytes_at(c, code as usize)?.map(ResolvedPartBytes::Borrowed)),
+        }
+    }
+}
+
+/// Resolves bytes for `code` from one retained [`DictValuesSlice`] using
+/// `fc_scratch` so front-coded restart blocks hit `block_memo` and local Pco pools.
+fn resolve_dict_slice_bytes_into<'a>(
+    slice: &'a DictValuesSlice,
+    code: u32,
+    scratch: &mut Vec<u8>,
+    fc_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    #[cfg(test)] render_metrics: Option<&TopKRenderMetrics>,
+    admit_scratch: &mut impl FnMut(usize) -> DataFusionResult<()>,
+) -> DataFusionResult<Option<ResolvedPartBytes<'a>>> {
+    let DictValuesSlice::FrontCodedFingerprints(entry) = slice else {
+        return Ok(slice.get_opt_bytes(code)?.map(ResolvedPartBytes::Borrowed));
+    };
+    #[cfg(test)]
+    if let Some(metrics) = render_metrics {
+        let block_entries =
+            vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE.min(entry.table.len());
+        metrics
+            .max_compressed_restart_entries
+            .fetch_max(block_entries, Ordering::Relaxed);
+    }
+    let sc = fc_scratch.get_or_insert_with(|| entry.resolution_scratch());
+    let mut admit_err: Option<DataFusionError> = None;
+    let resolved = entry.with_resolved_entry_bytes(code, sc, |opt| {
+        let Some(bytes) = opt else {
+            return false;
+        };
+        if bytes.len() > scratch.capacity()
+            && let Err(err) = admit_scratch(bytes.len() - scratch.capacity())
+        {
+            admit_err = Some(err);
+            return false;
+        }
+        scratch.clear();
+        scratch.extend_from_slice(bytes);
+        true
+    })?;
+    if let Some(err) = admit_err {
+        return Err(err);
+    }
+    Ok(resolved.then_some(ResolvedPartBytes::Scratch))
+}
+
+/// Retained multi-column part source exported through [`FrontLightPartTable`].
+enum MultiKeyPartSource {
+    Dict(Vec<DictValuesSlice>),
+    Arrow(Vec<arrow::array::ArrayRef>),
+}
+
+impl MultiKeyPartSource {
+    /// Resolves key `key_idx`'s bytes for `code` without decoding unrelated blocks.
+    fn resolve_key_bytes_into<'a>(
+        &'a self,
+        key_idx: usize,
+        code: u32,
+        scratch: &mut Vec<u8>,
+        fc_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    ) -> DataFusionResult<Option<ResolvedPartBytes<'a>>> {
+        match self {
+            Self::Dict(slices) => {
+                let s = slices.get(key_idx).ok_or_else(|| {
+                    DataFusionError::Internal(format!("multi-key index {key_idx} out of bounds"))
+                })?;
+                resolve_dict_slice_bytes_into(
+                    s,
+                    code,
+                    scratch,
+                    fc_scratch,
+                    #[cfg(test)]
+                    None,
+                    &mut |_| Ok(()),
+                )
+            }
+            Self::Arrow(cols) => {
+                let c = cols.get(key_idx).ok_or_else(|| {
+                    DataFusionError::Internal(format!("multi-key index {key_idx} out of bounds"))
+                })?;
+                Ok(arrow_bytes_at(c, code as usize)?.map(ResolvedPartBytes::Borrowed))
+            }
+        }
+    }
+}
+
+/// Retained dictionary and Arrow fallback part table exported to multi-key callers.
+pub(crate) struct FrontLightPartTable {
+    parts_by_id: Vec<Option<MultiKeyPartSource>>,
+}
+
+impl FrontLightPartTable {
+    /// Returns an empty part table for zero-morsel plans.
+    pub(crate) const fn empty() -> Self {
+        Self {
+            parts_by_id: Vec::new(),
+        }
+    }
+
+    /// Streams decoded bytes for `records`' key column `slots.2` into `push`,
+    /// polling cancellation every `<= 1,024` records.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation, representative lookup errors, or decoding errors.
+    pub(crate) fn visit_key_bytes(
+        &self,
+        records: &[&[u64]],
+        slots: (usize, usize, usize),
+        _exec_ctx: &mut vortex::array::ExecutionCtx,
+        cancel: &CancellationToken,
+        mut push: impl FnMut(Option<&[u8]>) -> DataFusionResult<()>,
+    ) -> DataFusionResult<()> {
+        let (rep_off, null_word, key_idx) = slots;
+        let null_bit = 1_u64 << key_idx;
+        let (mut scratch, mut fc_scratch) = (Vec::new(), None);
+        for (idx, &rec) in records.iter().enumerate() {
+            if idx.trailing_zeros() >= 10 {
+                crate::oracle::engine::topk::check_cancel(cancel)?;
+            }
+            if (rec[null_word] & null_bit) != 0
+                || self
+                    .resolve_key_bytes_with_scratch(
+                        rec[rep_off],
+                        key_idx,
+                        &mut scratch,
+                        &mut fc_scratch,
+                    )?
+                    .is_none()
+            {
+                push(None)?;
+            } else {
+                push(Some(scratch.as_slice()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves key `key_idx`'s payload for encoded `rep_word` into `scratch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if `part_id` is missing or decoding fails.
+    pub(crate) fn resolve_key_bytes_at(
+        &self,
+        rep_word: u64,
+        key_idx: usize,
+        scratch: &mut Vec<u8>,
+        _exec_ctx: &mut vortex::array::ExecutionCtx,
+    ) -> DataFusionResult<Option<()>> {
+        let mut fc_scratch = None;
+        self.resolve_key_bytes_with_scratch(rep_word, key_idx, scratch, &mut fc_scratch)
+    }
+
+    /// Resolves key `key_idx`'s payload reusing `fc_scratch` across calls.
+    fn resolve_key_bytes_with_scratch(
+        &self,
+        rep_word: u64,
+        key_idx: usize,
+        scratch: &mut Vec<u8>,
+        fc_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    ) -> DataFusionResult<Option<()>> {
+        if rep_word == crate::oracle::engine::MINCODE_NONE {
+            return Ok(None);
+        }
+        let rep = crate::oracle::engine::key::CodeRepresentative::from_word(rep_word);
+        let src = self
+            .parts_by_id
+            .get(rep.part() as usize)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "missing FrontLight part_id {} for key {key_idx}",
+                    rep.part()
+                ))
+            })?;
+        match src.resolve_key_bytes_into(key_idx, rep.code(), scratch, fc_scratch)? {
+            Some(ResolvedPartBytes::Borrowed(bytes)) => {
+                scratch.clear();
+                scratch.extend_from_slice(bytes);
+                Ok(Some(()))
+            }
+            Some(ResolvedPartBytes::Scratch) => Ok(Some(())),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Multi-key FrontLight scan contract consumed by `VortexAggregateExec`.
+pub(crate) struct MultiKeyFrontLightSpec {
+    /// Filtered file scan config whose projected schema aligns with `key_scan_cols`.
+    pub(crate) file_scan_config: FileScanConfig,
+    /// Underlying Vortex file source.
+    pub(crate) vortex_source: Arc<VortexSource>,
+    /// Projected column indices for each string/binary grouping key.
+    pub(crate) key_scan_cols: Vec<usize>,
+    /// Arrow field descriptors aligned with `key_scan_cols`.
+    pub(crate) key_fields: Vec<arrow::datatypes::FieldRef>,
+    /// Optional key-column index (`0..K`) for each `AggKind::Count`, `None` for `CountStar`.
+    pub(crate) agg_key_indices: Vec<Option<usize>>,
+}
+
+/// Output of Phase-1 multi-key [`FrontLight`] + `T1` + [`BlockStore`] ingestion.
+pub(crate) struct MultiKeyFrontLightScanOutput {
+    /// Compiled engine record descriptor (`key_words = 2*K + 1`).
+    pub(crate) desc: crate::oracle::engine::RecordDesc,
+    /// Slot indices aligned with `VortexAggregateSpec::aggs`.
+    pub(crate) agg_slot_indices: Vec<usize>,
+    /// Representative `MinCode` slot indices aligned with `key_scan_cols`.
+    pub(crate) rep_slots: Vec<usize>,
+    /// Worker-local partitioned block stores ready for `OwnerFold`.
+    pub(crate) stores: Vec<crate::oracle::engine::block_store::BlockStore>,
+    /// Retained dictionary / fallback sources keyed by `part_id`.
+    pub(crate) parts_table: FrontLightPartTable,
+    /// Estimated total groups across partitions.
+    pub(crate) groups_est: u64,
+}
+
+/// Extracts optional byte slice from a supported Arrow string/binary array at `row`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `col` has an unsupported array type.
+fn arrow_bytes_at(col: &arrow::array::ArrayRef, row: usize) -> DataFusionResult<Option<&[u8]>> {
+    use arrow::array::{
+        Array as _, BinaryArray, BinaryViewArray, LargeBinaryArray, LargeStringArray, StringArray,
+        StringViewArray,
+    };
+    if col.is_null(row) {
+        return Ok(None);
+    }
+    let any = col.as_any();
+    let bytes = if let Some(a) = any.downcast_ref::<StringArray>() {
+        a.value(row).as_bytes()
+    } else if let Some(a) = any.downcast_ref::<LargeStringArray>() {
+        a.value(row).as_bytes()
+    } else if let Some(a) = any.downcast_ref::<StringViewArray>() {
+        a.value(row).as_bytes()
+    } else if let Some(a) = any.downcast_ref::<BinaryArray>() {
+        a.value(row)
+    } else if let Some(a) = any.downcast_ref::<LargeBinaryArray>() {
+        a.value(row)
+    } else if let Some(a) = any.downcast_ref::<BinaryViewArray>() {
+        a.value(row)
+    } else {
+        return Err(DataFusionError::Execution(format!(
+            "unsupported Arrow key column type {:?}",
+            col.data_type()
+        )));
+    };
+    Ok(Some(bytes))
+}
+
+/// Builds an Arrow string/binary column of `len` elements using `value_at(row)`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on invalid UTF-8 or unsupported key types.
+fn build_engine_key_col_from_fn<'a>(
+    len: usize,
+    key_type: &DataType,
+    total_payload: usize,
+    mut value_at: impl FnMut(usize) -> Option<&'a [u8]>,
+) -> DataFusionResult<arrow::array::ArrayRef> {
+    use arrow::array::{
+        ArrayRef as ArrowArrayRef, BinaryBuilder, BinaryViewBuilder, LargeBinaryBuilder,
+        LargeStringBuilder, StringBuilder, StringViewBuilder,
+    };
+
+    fn as_utf8(bytes: &[u8]) -> DataFusionResult<&str> {
+        std::str::from_utf8(bytes)
+            .map_err(|e| DataFusionError::Execution(format!("invalid utf8 key: {e}")))
+    }
+
+    macro_rules! finish_str {
+        ($builder:expr) => {{
+            let mut b = $builder;
+            for i in 0..len {
+                match value_at(i) {
+                    Some(bytes) => b.append_value(as_utf8(bytes)?),
+                    None => b.append_null(),
+                }
+            }
+            Arc::new(b.finish())
+        }};
+    }
+    macro_rules! finish_bin {
+        ($builder:expr) => {{
+            let mut b = $builder;
+            (0..len).for_each(|i| b.append_option(value_at(i)));
+            Arc::new(b.finish())
+        }};
+    }
+    let col: ArrowArrayRef = match key_type {
+        DataType::Utf8 => finish_str!(StringBuilder::with_capacity(len, total_payload)),
+        DataType::LargeUtf8 => finish_str!(LargeStringBuilder::with_capacity(len, total_payload)),
+        DataType::Utf8View => finish_str!(StringViewBuilder::with_capacity(len)),
+        DataType::Binary => finish_bin!(BinaryBuilder::with_capacity(len, total_payload)),
+        DataType::LargeBinary => finish_bin!(LargeBinaryBuilder::with_capacity(len, total_payload)),
+        DataType::BinaryView => finish_bin!(BinaryViewBuilder::with_capacity(len)),
+        other => {
+            return Err(DataFusionError::Execution(format!(
+                "unsupported engine key output type {other:?}"
+            )));
+        }
+    };
+    Ok(col)
+}
+
+/// Target `T1` workspace size (`512 KiB` = `65,536` `u64` words) on normal pools.
+const DEFAULT_T1_WORDS: usize = 65_536;
+
+/// Minimum `T1` workspace size (`8,192` `u64` words = `64 KiB`) on tighter pools.
+const MIN_T1_WORDS: usize = 8_192;
+
+/// Target [`FrontLight`] workspace size (`65,536` `u64` words = `512 KiB`).
+const DEFAULT_FRONT_WORDS: usize = 65_536;
+
+/// Prepared scheduler, pool, worker-seed, and `FrontLightScanShared` builder output.
+struct FrontLightLaunchBundle {
+    seeds: Vec<(usize, GroupedWorkerSeed)>,
+    reservation: FusedReservation,
+}
+
+/// Seeded scheduler, pool, worker claims, and initial workspace bounds.
+struct PreparedFrontLightSeeds {
     scheduler: Arc<MorselScheduler>,
-    /// Per-pass shared file-scan pool opening one Vortex scan per physical file.
     scan_pool: Arc<SharedFileScanPool>,
-    /// Immutable grouped-scan specification.
-    spec: Arc<FusedDictGroupSpec>,
-    /// Object store backing the Vortex files.
-    object_store: Arc<dyn ObjectStore>,
-    /// Number of owner radix partitions (`P`, power of two).
-    num_parts: usize,
-    /// Optional cooperative cancellation token.
-    cancel: Option<CancellationToken>,
-    /// Optional REQ-011 work-diagnostic counters.
+    parallel_row_range: bool,
+    bundle: FrontLightLaunchBundle,
+    t1_plan: crate::oracle::engine::t1::T1Plan,
+    pbits: u8,
+    t1_words: usize,
+    front_words: usize,
+}
+
+/// Raw stores and part entries collected across parallel [`FrontLight`] workers.
+struct RawFrontLightWorkersOut {
+    stores: Vec<crate::oracle::engine::block_store::BlockStore>,
+    pbits: u8,
+    total_parts: usize,
+    parts: Vec<(u32, WorkerPartEntry)>,
+    null_rows: u64,
+}
+
+/// Outputs collected from all [`FrontLight`] scan workers before merge folding.
+struct FrontLightScanPhaseOutput {
+    layout: Arc<EngineCountLayout>,
+    pbits: u8,
+    stores: Vec<crate::oracle::engine::block_store::BlockStore>,
+    parts_by_id: Vec<Option<RetainedPartSource>>,
+    null_rows: u64,
+}
+
+/// Bundles scan metadata for [`launch_front_light_workers`].
+struct FrontLightScanReq {
+    vortex_source: Arc<VortexSource>,
+    file_scan_config: FileScanConfig,
+    key_scan_cols: Vec<usize>,
+    key_fields: Vec<arrow::datatypes::FieldRef>,
     work_diag: Option<DictWorkDiagnosticCounts>,
-    /// Substrate diagnostic counter handles.
-    substrate: DictGroupSubstrateMetrics,
-    /// Query memory pool for worker-local [`FusedReservation`].
-    pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-    /// Optional execution-local barrier for overlap and cancellation tests.
+    substrate: Option<DictGroupSubstrateMetrics>,
+    allow_fp_only: bool,
+    use_plan_phase: bool,
     #[cfg(test)]
     worker_barrier: Option<Arc<tokio::sync::Barrier>>,
-    /// Optional execution-local counter incremented once per worker that
-    /// processes at least one scan batch.
     #[cfg(test)]
     active_workers: Option<Arc<AtomicUsize>>,
 }
 
-/// Per-worker mutable state owned by [`run_compact_morsel_worker`].
-struct CompactMorselWorkerState<'a> {
-    /// Shared immutable worker configuration and metrics handles.
-    shared: &'a CompactMorselWorkerShared,
-    /// Worker-local compact fingerprint collector.
-    collector: CompactFingerprintCollector,
-    /// Worker-local governed memory reservation.
-    reservation: FusedReservation,
-    /// Reusable dictionary-code decode tile scratch.
-    scratch: CodeTileScratch,
-    /// Retained dictionary count buffer across consecutive spans and morsels.
-    dict_state: RetainedDictState,
-    /// Reusable Vortex execution context for this worker.
-    ctx: vortex::array::ExecutionCtx,
-    /// Per-worker file/scan/byte open counters.
-    scan_counts: WorkerScanCounts,
-    /// Number of scan batches consumed by this worker.
-    segments_scanned: usize,
-}
-
-impl CompactMorselWorkerState<'_> {
-    /// Consumes one scan `batch` into `self.collector` and increments
-    /// `self.segments_scanned`.
-    ///
-    /// # Errors
-    ///
-    /// Propagates any decode, cancellation, or memory-pool error.
-    fn consume_batch(&mut self, batch: VortexScanBatch) -> DataFusionResult<()> {
-        self.segments_scanned = self.segments_scanned.saturating_add(1);
-        let mut scan_ctx = CompactDictScanBatchCtx {
-            source_scan_col: self.shared.spec.source_scan_col,
-            source_field: &self.shared.spec.source_field,
-            collector: &mut self.collector,
-            scratch: &mut self.scratch,
-            dict_state: &mut self.dict_state,
-            ctx: &mut self.ctx,
-            cancel: self.shared.cancel.as_ref(),
-            work_diag: self.shared.work_diag.as_ref(),
-            reservation: &mut self.reservation,
-        };
-        consume_dict_scan_batch_compact(batch, &mut scan_ctx)
-    }
-
-    /// Scans one `morsel` through either the shared file-scan pool or a direct
-    /// per-morsel Vortex stream.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Execution`] on cancellation or propagates any
-    /// Vortex open/decode/memory-pool error.
-    async fn process_morsel(&mut self, worker_idx: usize, morsel: Morsel) -> DataFusionResult<()> {
-        if let Some(stream_mutex) = self
-            .shared
-            .scan_pool
-            .get_or_open(
-                &morsel,
-                &self.shared.spec.vortex_source,
-                &self.shared.object_store,
-                &self.shared.spec.file_scan_config,
-                self.shared.cancel.as_ref(),
-                &mut self.scan_counts,
-            )
-            .await?
-        {
-            while let Some(batch) =
-                next_shared_scan_batch(stream_mutex, self.shared.cancel.as_ref()).await?
-            {
-                self.consume_batch(batch)?;
-            }
-            return Ok(());
-        }
-
-        let morsel_units = morsel.units;
-        let mut batch_stream = open_unshared_morsel_stream(
-            morsel,
-            &self.shared.spec.vortex_source,
-            &self.shared.object_store,
-            &self.shared.spec.file_scan_config,
-            self.shared.cancel.as_ref(),
-            &mut self.scan_counts,
-        )
-        .await?;
-        let mut morsel_batches = 0usize;
-        while let Some(batch) =
-            next_unshared_scan_batch(&mut batch_stream, self.shared.cancel.as_ref()).await?
-        {
-            morsel_batches = morsel_batches.saturating_add(1);
-            self.consume_batch(batch)?;
-        }
-        if morsel_batches == 0 {
-            self.shared
-                .scheduler
-                .record_skipped_for_worker(worker_idx, morsel_units);
-        }
-        Ok(())
-    }
-}
-
-/// Runs one work-stealing morsel worker for the compact fingerprint-count Top-K
-/// path, counting live dictionary codes per slice and scattering 24-byte
-/// [`super::dictionary::countwalk::CompactHashRecord`]s directly into `shared.num_parts` radix partitions
-/// without worker-local string interning.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool rejects
-/// scratch, counter, or partition growth; [`DataFusionError::Execution`] if
-/// `shared.cancel` fires; or propagates any Vortex scan or decode error.
-async fn run_compact_morsel_worker(
-    worker_idx: usize,
-    seed_morsel: Morsel,
-    shared: Arc<CompactMorselWorkerShared>,
-) -> DataFusionResult<(FusedReservation, CompactFingerprintCollector)> {
-    #[cfg(test)]
-    let _worker_guard = shared.scheduler.enter_worker();
-    let collector = CompactFingerprintCollector::new(&shared.spec.aggs, shared.num_parts);
-    let mut reservation = FusedReservation::new(
-        format!("FusedDictGroupExec[compact_w:{worker_idx}]"),
-        &shared.pool,
-    );
-    let required_scratch =
-        size_of::<PrimitiveTileScratch<u32>>().max(MIN_SCRATCH_RESERVATION_BYTES);
-    reservation.sync_exact(required_scratch.saturating_add(collector.allocated_bytes()))?;
-
-    #[cfg(test)]
-    if let Some(barrier) = &shared.worker_barrier {
-        wait_worker_barrier(barrier, shared.cancel.as_ref()).await?;
-    }
-
-    let vx_session = shared.spec.vortex_source.vortex_session().clone();
-    let mut worker = CompactMorselWorkerState {
-        shared: &shared,
-        collector,
-        reservation,
-        scratch: CodeTileScratch::default(),
-        dict_state: RetainedDictState::new(),
-        ctx: vx_session.create_execution_ctx(),
-        scan_counts: WorkerScanCounts::default(),
-        segments_scanned: 0,
-    };
-
-    let mut next_morsel: Option<Morsel> = Some(seed_morsel);
-    while let Some(morsel) = next_morsel {
-        if shared
-            .cancel
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-        {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        worker.process_morsel(worker_idx, morsel).await?;
-        next_morsel = shared.scheduler.next_for_worker(worker_idx);
-    }
-
-    if worker.segments_scanned > 0 {
-        #[cfg(test)]
-        if let Some(active) = &shared.active_workers {
-            active.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    shared
-        .substrate
-        .files_opened
-        .add(worker.scan_counts.files_opened);
-    shared
-        .substrate
-        .scans_built
-        .add(worker.scan_counts.scans_built);
-    GROUPED_EXEC_SCANS_BUILT.fetch_add(
-        u64::try_from(worker.scan_counts.scans_built).unwrap_or(u64::MAX),
-        Ordering::Relaxed,
-    );
-    shared
-        .substrate
-        .segments_scanned
-        .add(worker.segments_scanned);
-    shared
-        .substrate
-        .bytes_read
-        .add(worker.scan_counts.bytes_read);
-    worker.dict_state.flush_compact(
-        &mut worker.collector,
-        &worker.scratch,
-        shared.cancel.as_ref(),
-        &mut worker.reservation,
-    )?;
-    worker.dict_state.unbind();
-    drop(worker.dict_state);
-    drop(worker.scratch);
-    worker
-        .collector
-        .finalize_fallback_into_partitions(&mut worker.reservation)?;
-    worker
-        .reservation
-        .sync_exact(worker.collector.allocated_bytes())?;
-    // Return `(reservation, collector)` so Rust's forward tuple drop order
-    // releases `reservation` BEFORE `collector` drops and parks blocks in
-    // `oracle_region_depot()` if a completed JoinSet result is discarded.
-    Ok((worker.reservation, worker.collector))
-}
-
-/// Borrowed execution context for [`execute_compact_fingerprint_top_k`].
-struct CompactTopKExecCtx<'a> {
-    /// Immutable grouped-scan specification.
-    spec: &'a Arc<FusedDictGroupSpec>,
-    /// Partition-filtered file scan configuration.
-    filtered_config: &'a FileScanConfig,
-    /// Object store backing the Vortex files.
-    object_store: &'a Arc<dyn ObjectStore>,
-    /// Configured parallel worker budget (`target_partitions`).
+/// Reserves scheduler / pool state and claims initial per-worker [`GroupedWorkerSeed`]s.
+fn prepare_front_light_seeds(
+    filtered_config: &FileScanConfig,
+    vortex_source: &VortexSource,
+    object_store: &Arc<dyn ObjectStore>,
+    layout: &EngineCountLayout,
     target_partitions: usize,
-    /// Validated count-descending Top-K contract.
-    top_k: DictTopKSpec,
-    /// Optional REQ-011 work-diagnostic counters.
-    work_diag: Option<&'a DictWorkDiagnosticCounts>,
-    /// Substrate diagnostic counter handles.
-    substrate: &'a DictGroupSubstrateMetrics,
-    /// Parent execution cancellation token (child token is created locally so
-    /// OOM fallback does not cancel the parent execution).
-    exec_cancel: &'a CancellationToken,
-    /// Query memory pool.
-    pool: &'a Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-    /// Optional execution-local test hooks.
-    #[cfg(test)]
-    test_hooks: Option<&'a DictExecTestHooks>,
-}
-
-/// Per-worker chunk list for one owner compact radix partition.
-type CompactPartChunkList = Vec<(u32, CompactPartitionBlocks)>;
-
-/// Owned compact radix partition slot claimed exclusively by one merge worker.
-type CompactPartSlot = std::sync::Mutex<Option<CompactPartChunkList>>;
-
-/// RAII guard over a claimed compact radix partition's worker chunks that
-/// releases each chunk's bytes from its scan-worker [`FusedReservation`] BEFORE
-/// dropping [`CompactPartitionBlocks`] (which parks blocks back in
-/// [`crate::oracle::memory::oracle_region_depot`]) on every exit path (normal
-/// completion, error, cancellation, or unwind).
-struct CompactPartChunksGuard<'a> {
-    /// Claimed per-worker block chains for one owner radix partition.
-    chunks: CompactPartChunkList,
-    /// Shared per-worker reservations covering live [`CompactPartitionBlocks`].
-    worker_reservations: &'a [std::sync::Mutex<FusedReservation>],
-}
-
-impl Drop for CompactPartChunksGuard<'_> {
-    /// Shrinks each worker's [`FusedReservation`] (even across mutex poisoning)
-    /// by its partition block chain's exact byte footprint before dropping
-    /// [`CompactPartitionBlocks`] so parked depot blocks are never
-    /// double-counted against active query reservations.
-    fn drop(&mut self) {
-        for (w_idx, part_blocks) in self.chunks.drain(..) {
-            let freed_bytes = part_blocks.allocated_bytes();
-            let mut res = self.worker_reservations[w_idx as usize]
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            res.shrink_up_to(freed_bytes);
-            drop(res);
-            drop(part_blocks);
-        }
-    }
-}
-
-/// RAII cleanup guard for unclaimed [`CompactPartSlot`]s in `shared_parts` so
-/// early return, cancellation, or unwind shrinks each scan-worker
-/// [`FusedReservation`] BEFORE dropping [`CompactPartitionBlocks`] (which parks
-/// blocks back into [`crate::oracle::memory::oracle_region_depot`]).
-struct CompactSharedPartsCleanupGuard {
-    /// Shared owner radix partition slots that may still hold unclaimed chunks
-    /// on early cancellation or merge error.
-    shared_parts: Arc<Vec<CompactPartSlot>>,
-    /// Shared per-worker reservations covering live [`CompactPartitionBlocks`].
-    worker_reservations: Arc<Vec<std::sync::Mutex<FusedReservation>>>,
-}
-
-impl Drop for CompactSharedPartsCleanupGuard {
-    /// Drains any unclaimed partition slots, shrinking each chunk's worker
-    /// [`FusedReservation`] (even across mutex poisoning) before dropping
-    /// [`CompactPartitionBlocks`] so blocks are never parked in
-    /// [`crate::oracle::memory::oracle_region_depot`] while still charged.
-    fn drop(&mut self) {
-        for slot in self.shared_parts.iter() {
-            let mut slot_guard = slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(chunks) = slot_guard.take() {
-                drop(slot_guard);
-                for (w_idx, part_blocks) in chunks {
-                    let freed_bytes = part_blocks.allocated_bytes();
-                    let mut res = self.worker_reservations[w_idx as usize]
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    res.shrink_up_to(freed_bytes);
-                    drop(res);
-                    drop(part_blocks);
-                }
-            }
-        }
-    }
-}
-
-/// Appends `src` compact Top-K candidates into `dst`, pre-admitting vector
-/// growth on `dst_res` before reserving, then releases `src_res` and syncs
-/// `dst_res` to `dst`'s exact byte footprint.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::ResourcesExhausted`] if `dst_res` or vector
-/// allocation fails.
-fn append_reserved_compact_candidates(
-    dst: &mut Vec<CompactTopKCandidate>,
-    dst_res: &mut FusedReservation,
-    mut src: Vec<CompactTopKCandidate>,
-    src_res: FusedReservation,
-    label: &'static str,
-) -> DataFusionResult<()> {
-    if src.is_empty() {
-        drop(src);
-        drop(src_res);
-        return Ok(());
-    }
-    let new_len = dst.len().saturating_add(src.len());
-    if new_len > dst.capacity() {
-        let old_bytes = compact_candidates_allocated_bytes(dst);
-        let next_bytes = new_len.saturating_mul(size_of::<CompactTopKCandidate>());
-        dst_res.sync_exact(old_bytes.saturating_add(next_bytes))?;
-        dst.try_reserve_exact(new_len - dst.len()).map_err(|e| {
-            DataFusionError::ResourcesExhausted(format!("{label} allocation failed: {e}"))
-        })?;
-    }
-    dst.append(&mut src);
-    drop(src);
-    drop(src_res);
-    dst_res.sync_exact(compact_candidates_allocated_bytes(dst))
-}
-
-/// Output of the compact fingerprint scan phase before owner-partition merge.
-struct CompactScanPhaseOutput {
-    /// Per-worker dictionary registries referenced by partition records.
-    worker_registries: Vec<CompactWorkerRegistry>,
-    /// Per-worker scan reservations (declared BEFORE `non_empty_parts` so
-    /// Rust's forward struct-field drop order releases reservations BEFORE
-    /// `CompactPartitionBlocks` drop and park in `oracle_region_depot()`).
-    worker_reservations: Vec<FusedReservation>,
-    /// Non-empty owner radix partition slots.
-    non_empty_parts: Vec<CompactPartSlot>,
-    /// Total null-key row count summed across scan workers.
-    total_null_count: u64,
-    /// Whether any scan worker observed a SQL `NULL` key.
-    has_null_group: bool,
-}
-
-/// Drains `scan_join` compact scan workers into owner-partition slots and
-/// per-worker registries, preserving drop order so `worker_reservations` drop
-/// BEFORE `part_chunks` on early cancellation, error, or unwind.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::Execution`] on cancellation or join failure, or
-/// propagates the first worker error.
-///
-/// # Panics
-///
-/// Panics if the number of non-empty scan workers exceeds `u32::MAX`.
-async fn drain_compact_scan_workers(
-    scan_join: &mut JoinSet<DataFusionResult<(FusedReservation, CompactFingerprintCollector)>>,
-    compact_cancel: &CancellationToken,
-    worker_count: usize,
-    num_parts: usize,
-) -> DataFusionResult<CompactScanPhaseOutput> {
-    let mut worker_registries: Vec<CompactWorkerRegistry> = Vec::with_capacity(worker_count);
-    // Declared before `worker_reservations` so on early scan error/cancellation/unwind,
-    // Rust's reverse-declaration drop order releases `worker_reservations` BEFORE
-    // `part_chunks` drops and parks `CompactPartitionBlocks` in `oracle_region_depot()`.
-    let mut part_chunks: Vec<CompactPartChunkList> = (0..num_parts).map(|_| Vec::new()).collect();
-    let mut worker_reservations: Vec<FusedReservation> = Vec::with_capacity(worker_count);
-    let mut total_null_count = 0_u64;
-    let mut has_null_group = false;
-
-    while let Some(joined) = tokio::select! {
-        biased;
-        () = compact_cancel.cancelled() => {
-            abort_and_drain_join_set(scan_join).await;
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        res = scan_join.join_next() => res,
-    } {
-        let (res, collector) = match joined {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(err)) => {
-                compact_cancel.cancel();
-                abort_and_drain_join_set(scan_join).await;
-                return Err(err);
-            }
-            Err(join_err) => {
-                compact_cancel.cancel();
-                abort_and_drain_join_set(scan_join).await;
-                return Err(DataFusionError::Execution(format!(
-                    "compact morsel worker join error: {join_err}"
-                )));
-            }
-        };
-        if collector.is_empty() {
-            continue;
-        }
-        let w_u32 = u32::try_from(worker_registries.len()).expect("worker index fits in u32");
-        let (registry, parts, null_cnt, worker_has_null) = collector.into_parts();
-        total_null_count = total_null_count.saturating_add(null_cnt);
-        has_null_group |= worker_has_null;
-        worker_registries.push(registry);
-        worker_reservations.push(res);
-        for (p_idx, recs) in parts.into_iter().enumerate() {
-            if !recs.is_empty() {
-                part_chunks[p_idx].push((w_u32, recs));
-            }
-        }
-    }
-
-    let non_empty_parts: Vec<CompactPartSlot> = part_chunks
-        .into_iter()
-        .filter(|chunks| !chunks.is_empty())
-        .map(|chunks| std::sync::Mutex::new(Some(chunks)))
-        .collect();
-
-    Ok(CompactScanPhaseOutput {
-        worker_registries,
-        worker_reservations,
-        non_empty_parts,
-        total_null_count,
-        has_null_group,
-    })
-}
-
-/// Spawns and drains compact scan workers for [`execute_compact_fingerprint_top_k`],
-/// returning `Ok(None)` when the scan has zero seed morsels.
-///
-/// # Errors
-///
-/// Propagates any scheduling, scan, cancellation, or memory-pool error.
-async fn run_compact_scan_phase(
-    ctx: &CompactTopKExecCtx<'_>,
-    compact_cancel: &CancellationToken,
-) -> DataFusionResult<Option<CompactScanPhaseOutput>> {
-    let mut scheduler_reservation =
-        FusedReservation::new("FusedDictGroupExec[scheduler]", ctx.pool);
-    let seed_bytes = ctx
-        .target_partitions
-        .saturating_mul(size_of::<(usize, Morsel)>());
-    let scheduler = Arc::new(MorselScheduler::try_new_per_file_reserved(
-        ctx.filtered_config,
-        ctx.target_partitions,
-        seed_bytes,
-        &mut scheduler_reservation,
-    )?);
-    let scan_pool = Arc::new(SharedFileScanPool::try_new_reserved(
-        ctx.filtered_config,
-        &mut scheduler_reservation,
-    )?);
-
-    let mut seeds: Vec<(usize, Morsel)> = Vec::with_capacity(ctx.target_partitions);
-    for worker_idx in 0..ctx.target_partitions {
-        if let Some(morsel) = scheduler.next_for_worker(worker_idx) {
-            seeds.push((worker_idx, morsel));
-        }
-    }
-    if seeds.is_empty() {
-        return Ok(None);
-    }
-
-    #[cfg(test)]
-    if let Some(hooks) = ctx.test_hooks {
-        hooks.spawned_workers.store(seeds.len(), Ordering::Relaxed);
-    }
-
-    let worker_count = seeds.len();
-    let num_parts = choose_compact_partition_count(worker_count, ctx.target_partitions, ctx.pool);
-    #[cfg(test)]
-    if let Some(hooks) = ctx.test_hooks {
-        hooks
-            .compact_render_metrics
-            .radix_partitions
-            .store(num_parts, Ordering::Relaxed);
-    }
-
-    let shared_worker = Arc::new(CompactMorselWorkerShared {
-        scheduler: Arc::clone(&scheduler),
-        scan_pool: Arc::clone(&scan_pool),
-        spec: Arc::clone(ctx.spec),
-        object_store: Arc::clone(ctx.object_store),
-        num_parts,
-        cancel: Some(compact_cancel.clone()),
-        work_diag: ctx.work_diag.cloned(),
-        substrate: ctx.substrate.clone(),
-        pool: Arc::clone(ctx.pool),
-        #[cfg(test)]
-        worker_barrier: ctx.test_hooks.and_then(|h| h.worker_barrier.clone()),
-        #[cfg(test)]
-        active_workers: ctx.test_hooks.map(|h| Arc::clone(&h.active_workers)),
-    });
-    let mut scan_join: JoinSet<DataFusionResult<(FusedReservation, CompactFingerprintCollector)>> =
-        JoinSet::new();
-    for (worker_idx, seed_morsel) in seeds {
-        scan_join.spawn(run_compact_morsel_worker(
-            worker_idx,
-            seed_morsel,
-            Arc::clone(&shared_worker),
-        ));
-    }
-
-    let out =
-        drain_compact_scan_workers(&mut scan_join, compact_cancel, worker_count, num_parts).await?;
-    drop(shared_worker);
-    drop(scan_pool);
-    drop(scheduler);
-    drop(scheduler_reservation);
-    Ok(Some(out))
-}
-
-/// Shared immutable state for compact owner-partition merge workers.
-struct CompactMergeWorkerShared {
-    /// Per-worker scan reservations shrunk as partitions are consumed.
-    worker_reservations: Arc<Vec<std::sync::Mutex<FusedReservation>>>,
-    /// Shared non-empty compact radix partition slots.
-    shared_parts: Arc<Vec<CompactPartSlot>>,
-    /// Per-worker dictionary registries for candidate string resolution.
-    registries: Arc<Vec<CompactWorkerRegistry>>,
-    /// Next partition slot index to claim.
-    cursor: Arc<AtomicUsize>,
-    /// Shared monotonic Top-K count floor across merge workers.
-    global_floor: Arc<CompactGlobalCountFloor>,
-    /// Query memory pool.
-    pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-    /// Child cancellation token scoped to the merge phase.
-    cancel: CancellationToken,
-    /// Vortex session for creating per-worker execution contexts.
-    vx_session: vortex::session::VortexSession,
-    /// Validated count-descending Top-K contract.
-    top_k: DictTopKSpec,
-    /// Optional test metrics for candidate pruning/rendering.
-    #[cfg(test)]
-    render_metrics: Option<Arc<CompactTopKRenderMetrics>>,
-}
-
-/// Runs one compact merge worker, resolving claimed owner partitions into
-/// bounded local Top-K candidates and releasing `table` + `table_res` before
-/// returning.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::Execution`] on cancellation,
-/// [`DataFusionError::Internal`] on mutex poisoning, or propagates any
-/// memory-pool / resolution error.
-async fn run_compact_merge_worker(
-    merge_idx: usize,
-    shared: Arc<CompactMergeWorkerShared>,
-) -> DataFusionResult<(Vec<CompactTopKCandidate>, FusedReservation)> {
-    let mut table = CompactHashBucketTable::new();
-    let mut table_res = FusedReservation::new(
-        format!("FusedDictGroupExec[compact_merge:{merge_idx}]"),
-        &shared.pool,
-    );
-    let mut local_candidates: Vec<CompactTopKCandidate> = Vec::new();
-    let mut local_candidates_res = FusedReservation::new(
-        format!("FusedDictGroupExec[compact_local_candidates:{merge_idx}]"),
-        &shared.pool,
-    );
-    let mut resolve_ctx = shared.vx_session.create_execution_ctx();
-
-    loop {
-        if shared.cancel.is_cancelled() {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        let task_idx = shared.cursor.fetch_add(1, Ordering::Relaxed);
-        if task_idx >= shared.shared_parts.len() {
-            break;
-        }
-        let chunks = {
-            let mut guard = shared.shared_parts[task_idx].lock().map_err(|_| {
-                DataFusionError::Internal("compact partition mutex poisoned".to_owned())
-            })?;
-            guard.take().unwrap_or_default()
-        };
-        if chunks.is_empty() {
-            continue;
-        }
-        let chunks_guard = CompactPartChunksGuard {
-            chunks,
-            worker_reservations: &shared.worker_reservations,
-        };
-        table.ingest_partition(
-            &chunks_guard.chunks,
-            &mut table_res,
-            0,
-            Some(&shared.cancel),
-        )?;
-        let (part_cands, part_cands_res) =
-            table.extract_top_k_candidates_with_ctx(CompactCandidateExtractCtx {
-                part_chunks: &chunks_guard.chunks,
-                workers: &shared.registries,
-                spec: shared.top_k,
-                global_floor: Some(&shared.global_floor),
-                cancel: Some(&shared.cancel),
-                pool: &shared.pool,
-                exec_ctx: Some(&mut resolve_ctx),
-                #[cfg(test)]
-                render_metrics: shared.render_metrics.as_deref(),
-            })?;
-        drop(chunks_guard);
-        if !part_cands.is_empty() {
-            shared.global_floor.observe_candidates(&part_cands);
-        }
-        append_reserved_compact_candidates(
-            &mut local_candidates,
-            &mut local_candidates_res,
-            part_cands,
-            part_cands_res,
-            "compact local candidate vector",
-        )?;
-        if local_candidates.len() > shared.top_k.limit.saturating_mul(4) {
-            let cur_floor = shared.global_floor.floor();
-            if cur_floor > 0 {
-                let before_len = local_candidates.len();
-                local_candidates.retain(|c| c.count >= cur_floor);
-                #[cfg(test)]
-                if let Some(m) = shared.render_metrics.as_deref() {
-                    m.globally_eliminated_candidates.fetch_add(
-                        before_len.saturating_sub(local_candidates.len()),
-                        Ordering::Relaxed,
-                    );
-                }
-                #[cfg(not(test))]
-                let _ = before_len;
-            }
-        }
-        tokio::task::yield_now().await;
-    }
-    // Release `table_res` BEFORE dropping `table` so `CompactHashBucketTable::drop`
-    // parks its resident buffers into `oracle_region_depot()` without momentary
-    // double-charging against the active query memory pool.
-    drop(table_res);
-    drop(table);
-    Ok((local_candidates, local_candidates_res))
-}
-
-/// Drains `merge_join` compact merge workers into one reserved candidate vector,
-/// aborting and draining siblings on cancellation, error, or join failure.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::Execution`] on cancellation or join failure, or
-/// propagates any worker or memory-pool error.
-async fn drain_compact_merge_workers(
-    merge_join: &mut JoinSet<DataFusionResult<(Vec<CompactTopKCandidate>, FusedReservation)>>,
-    merge_cancel: &CancellationToken,
+    use_plan_phase: bool,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-) -> DataFusionResult<(Vec<CompactTopKCandidate>, FusedReservation)> {
-    let mut all_candidates: Vec<CompactTopKCandidate> = Vec::new();
-    let mut all_candidates_res =
-        FusedReservation::new("FusedDictGroupExec[compact_all_candidates]", pool);
-    while let Some(joined) = tokio::select! {
-        biased;
-        () = merge_cancel.cancelled() => {
-            abort_and_drain_join_set(merge_join).await;
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+) -> DataFusionResult<Option<PreparedFrontLightSeeds>> {
+    use crate::oracle::engine::front_light::{LIGHT_MIN_CODES, detect_host_machine_facts};
+    use crate::oracle::engine::t1::T1Plan;
+
+    let per_worker_min = (MIN_T1_WORDS + LIGHT_MIN_CODES) * size_of::<u64>();
+    let Some(PreparedGroupedScan {
+        scheduler,
+        scan_pool,
+        seeds,
+        parallel_row_range,
+        reservation,
+    }) = PreparedGroupedScan::try_new(
+        filtered_config,
+        vortex_source,
+        object_store,
+        target_partitions,
+        pool,
+        per_worker_min,
+        "FusedDictGroupExec[engine_sched]",
+    )?
+    else {
+        return Ok(None);
+    };
+    let (_, front_words) = choose_engine_worker_words(filtered_config, seeds.len(), pool);
+    let (t1_plan, t1_words, pbits) = if use_plan_phase {
+        plan_front_light_t1_budget(
+            &layout.desc,
+            layout.groups_est,
+            filtered_config,
+            seeds.len(),
+            pool,
+        )?
+    } else {
+        let (words, _) = choose_engine_worker_words(filtered_config, seeds.len(), pool);
+        let plan = T1Plan {
+            machine: detect_host_machine_facts(),
+            groups: layout.groups_est,
+            pinned_partition_bits: Some(FRONT_LIGHT_PBITS),
+            ..T1Plan::default()
+        };
+        (plan, words, FRONT_LIGHT_PBITS)
+    };
+    Ok(Some(PreparedFrontLightSeeds {
+        scheduler,
+        scan_pool,
+        parallel_row_range,
+        bundle: FrontLightLaunchBundle { seeds, reservation },
+        t1_plan,
+        pbits,
+        t1_words,
+        front_words,
+    }))
+}
+
+/// Maps `(part_id, WorkerPartEntry)` list into an indexed `Vec<Option<T>>`.
+fn pack_parts_table<T>(
+    total_parts: usize,
+    all_parts: Vec<(u32, WorkerPartEntry)>,
+    mut map: impl FnMut(WorkerPartEntry) -> Option<T>,
+) -> Vec<Option<T>> {
+    let mut table: Vec<Option<T>> = (0..total_parts).map(|_| None).collect();
+    for (part_id, entry) in all_parts {
+        if let Some(slot) = table.get_mut(part_id as usize) {
+            *slot = map(entry);
         }
-        res = merge_join.join_next() => res,
-    } {
-        let (cands, cands_res) = match joined {
-            Ok(Ok(c)) => c,
-            Ok(Err(err)) => {
-                merge_cancel.cancel();
-                abort_and_drain_join_set(merge_join).await;
-                return Err(err);
-            }
-            Err(join_err) => {
-                merge_cancel.cancel();
-                abort_and_drain_join_set(merge_join).await;
-                return Err(DataFusionError::Execution(format!(
-                    "compact merge worker join error: {join_err}"
-                )));
-            }
-        };
-        append_reserved_compact_candidates(
-            &mut all_candidates,
-            &mut all_candidates_res,
-            cands,
-            cands_res,
-            "compact global candidate vector",
-        )?;
     }
-    Ok((all_candidates, all_candidates_res))
+    table
 }
 
-/// Initializes the shared [`CompactGlobalCountFloor`] reserved on `ctx.pool`
-/// and seeds it with the SQL `NULL` group count when present.
+/// Plans grant- and cardinality-aware `(t1_plan, t1_words, common_pbits)` via
+/// [`T1Plan::plan_phase`] so [`FrontLight`] ingest (`T1` + `BlockStore`) and
+/// [`OwnerFold`] merge share identical radix partitioning.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError::ResourcesExhausted`] if reserving the floor
-/// buffer fails.
-fn init_compact_global_floor(
-    ctx: &CompactTopKExecCtx<'_>,
-    total_null_count: u64,
-    has_null_group: bool,
-) -> DataFusionResult<(Arc<CompactGlobalCountFloor>, FusedReservation)> {
-    let mut floor_res = FusedReservation::new("FusedDictGroupExec[compact_global_floor]", ctx.pool);
-    let global_floor = Arc::new(CompactGlobalCountFloor::try_new_reserved(
-        ctx.top_k.limit,
-        &mut floor_res,
-    )?);
-    if has_null_group || total_null_count > 0 {
-        let null_sort_count = if matches!(
-            ctx.spec.aggs.get(ctx.top_k.count_agg_idx),
-            Some(DictGroupAggKind::CountStar)
-        ) {
-            total_null_count
+/// Returns [`DataFusionError::ResourcesExhausted`] if `pool` headroom cannot
+/// satisfy minimum `T1` storage per worker.
+fn plan_front_light_t1_budget(
+    desc: &crate::oracle::engine::RecordDesc,
+    groups_est: u64,
+    filtered_config: &FileScanConfig,
+    worker_count: usize,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> DataFusionResult<(crate::oracle::engine::t1::T1Plan, usize, u8)> {
+    use crate::oracle::engine::front_light::detect_host_machine_facts;
+    use crate::oracle::engine::t1::T1Plan;
+
+    let workers = worker_count.max(1);
+    let per_worker_grant = match pool.memory_limit() {
+        MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()) / workers,
+        MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
+    };
+    let (total_file_bytes, mut est_rows, has_row_stats) = scan_config_size_stats(filtered_config);
+    if !has_row_stats {
+        est_rows = if total_file_bytes > 0 {
+            (total_file_bytes / 16).max(1)
         } else {
-            0
+            1
         };
-        global_floor.observe_count(null_sort_count);
     }
-    Ok((global_floor, floor_res))
-}
-
-/// Runs the parallel owner-partition merge phase over `scan_out` and emits the
-/// final Top-K [`RetainedBatches`].
-///
-/// # Errors
-///
-/// Propagates any cancellation, memory-pool, resolution, or emission error.
-async fn run_compact_merge_and_emit(
-    ctx: &CompactTopKExecCtx<'_>,
-    scan_out: CompactScanPhaseOutput,
-    compact_cancel: &CancellationToken,
-) -> DataFusionResult<RetainedBatches> {
-    let CompactScanPhaseOutput {
-        worker_registries,
-        worker_reservations,
-        non_empty_parts,
-        total_null_count,
-        has_null_group,
-    } = scan_out;
-    let vx_session = ctx.spec.vortex_source.vortex_session().clone();
-    let registries_arc = Arc::new(worker_registries);
-    let worker_reservations_arc: Arc<Vec<std::sync::Mutex<FusedReservation>>> = Arc::new(
-        worker_reservations
-            .into_iter()
-            .map(std::sync::Mutex::new)
-            .collect(),
-    );
-    let shared_parts = Arc::new(non_empty_parts);
-    let shared_parts_cleanup = CompactSharedPartsCleanupGuard {
-        shared_parts: Arc::clone(&shared_parts),
-        worker_reservations: Arc::clone(&worker_reservations_arc),
-    };
-    let merge_workers = ctx.target_partitions.max(1).min(shared_parts.len());
-    let (global_floor, floor_res) =
-        init_compact_global_floor(ctx, total_null_count, has_null_group)?;
-
-    let merge_cancel = compact_cancel.child_token();
-    let _merge_cancel_guard = CancelOnDropGuard(merge_cancel.clone());
-    let shared_merge = Arc::new(CompactMergeWorkerShared {
-        worker_reservations: Arc::clone(&worker_reservations_arc),
-        shared_parts: Arc::clone(&shared_parts),
-        registries: Arc::clone(&registries_arc),
-        cursor: Arc::new(AtomicUsize::new(0)),
-        global_floor: Arc::clone(&global_floor),
-        pool: Arc::clone(ctx.pool),
-        cancel: merge_cancel.clone(),
-        vx_session: vx_session.clone(),
-        top_k: ctx.top_k,
-        #[cfg(test)]
-        render_metrics: ctx
-            .test_hooks
-            .map(|h| Arc::clone(&h.compact_render_metrics)),
-    });
-    let mut merge_join: JoinSet<DataFusionResult<(Vec<CompactTopKCandidate>, FusedReservation)>> =
-        JoinSet::new();
-    for merge_idx in 0..merge_workers {
-        merge_join.spawn(run_compact_merge_worker(
-            merge_idx,
-            Arc::clone(&shared_merge),
-        ));
-    }
-
-    let (all_candidates, all_candidates_res) =
-        drain_compact_merge_workers(&mut merge_join, &merge_cancel, ctx.pool).await?;
-
-    drop(shared_merge);
-    drop(shared_parts_cleanup);
-    drop(shared_parts);
-    drop(global_floor);
-    drop(floor_res);
-
-    let mut final_resolve_ctx = vx_session.create_execution_ctx();
-    let emit_opts = CompactEmitOpts {
-        total_null_count,
-        has_null_group,
-        aggs: &ctx.spec.aggs,
-        top_k: ctx.top_k,
-        output_schema: &ctx.spec.output_schema,
-        key_output_type: &ctx.spec.key_output_type,
-    };
-    let mut output_res = FusedReservation::new("FusedDictGroupExec[output]", ctx.pool);
-    let batch = reduce_and_emit_compact_top_k_candidates(
-        all_candidates,
-        all_candidates_res,
-        CompactLateReduceCtx {
-            workers: &registries_arc,
-            opts: &emit_opts,
-            exec_ctx: Some(&mut final_resolve_ctx),
-            cancel: Some(compact_cancel),
-            pool: ctx.pool,
-            #[cfg(test)]
-            render_metrics: ctx.test_hooks.map(|h| h.compact_render_metrics.as_ref()),
-        },
-        &mut output_res,
+    let phase_plan = T1Plan::plan_phase(
+        desc,
+        est_rows,
+        groups_est.max(16),
+        u16::try_from(workers).unwrap_or(u16::MAX),
+        per_worker_grant,
+        detect_host_machine_facts(),
     )?;
-    drop(registries_arc);
-    drop(worker_reservations_arc);
-    Ok(RetainedBatches::single(batch, output_res))
+    let planned_words = phase_plan.worker_storage_bytes / size_of::<u64>();
+    let t1_words = if (has_row_stats && est_rows <= 16_384) || total_file_bytes <= 512 * 1024 {
+        const SMALL_T1_WORDS: usize = 4_096;
+        planned_words.min(SMALL_T1_WORDS)
+    } else {
+        planned_words
+    };
+    Ok((
+        phase_plan.t1_plan,
+        t1_words,
+        phase_plan.common_pbits,
+    ))
 }
 
-/// Executes the compact fingerprint-count Top-K fast path across parallel scan
-/// workers and parallel owner radix partition resolvers.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::ResourcesExhausted`] if any compact buffer or
-/// hash-bucket table exceeds `ctx.pool` (allowing the caller to fall back
-/// cleanly to the bounded generic path), [`DataFusionError::Execution`] on
-/// cancellation or worker join failure, or propagates any scan/decode error.
-async fn execute_compact_fingerprint_top_k(
-    ctx: CompactTopKExecCtx<'_>,
-) -> DataFusionResult<RetainedBatches> {
-    let compact_cancel = ctx.exec_cancel.child_token();
-    let _compact_cancel_guard = CancelOnDropGuard(compact_cancel.clone());
+/// Chooses bounded per-worker `T1` and [`FrontLight`] word sizes based on
+/// input volume, finite pool headroom, and active worker count.
+fn choose_engine_worker_words(
+    filtered_config: &FileScanConfig,
+    worker_count: usize,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> (usize, usize) {
+    use crate::oracle::engine::front_light::LIGHT_MIN_CODES;
 
-    // Bind `hash_only_cols` strictly for the proven-eligible grouped column
-    // (no pushed/residual predicate, projection, partition, or unknown
-    // dependency on its bytes). The RAII guard clears `hash_only_cols` on
-    // completion, error, OOM fallback, or cancellation.
-    let _hash_only_guard = prove_compact_hash_only_col_id(ctx.spec).map(|col_id| {
-        crate::oracle::vortex_scan::scoped_bind_hash_only_cols(&ctx.spec.vortex_source, [col_id])
-    });
+    const SMALL_T1_WORDS: usize = 4_096;
 
-    let Some(scan_out) = run_compact_scan_phase(&ctx, &compact_cancel).await? else {
-        return Ok(RetainedBatches::empty(Arc::clone(&ctx.spec.output_schema)));
-    };
-
-    if scan_out.non_empty_parts.is_empty() {
-        let total_null_count = scan_out.total_null_count;
-        let has_null_group = scan_out.has_null_group;
-        drop(scan_out);
-        let mut output_res = FusedReservation::new("FusedDictGroupExec[output]", ctx.pool);
-        let batch = merge_and_emit_compact_top_k(
-            Vec::new(),
-            &CompactEmitOpts {
-                total_null_count,
-                has_null_group,
-                aggs: &ctx.spec.aggs,
-                top_k: ctx.top_k,
-                output_schema: &ctx.spec.output_schema,
-                key_output_type: &ctx.spec.key_output_type,
-            },
-            &mut output_res,
-        )?;
-        return Ok(RetainedBatches::single(batch, output_res));
+    let (total_file_bytes, est_rows, has_row_stats) = scan_config_size_stats(filtered_config);
+    if (has_row_stats && est_rows <= 16_384) || total_file_bytes <= 512 * 1024 {
+        return (SMALL_T1_WORDS, LIGHT_MIN_CODES);
     }
 
-    run_compact_merge_and_emit(&ctx, scan_out, &compact_cancel).await
+    if let MemoryLimit::Finite(limit) = pool.memory_limit() {
+        let avail = limit.saturating_sub(pool.reserved());
+        let per_worker = avail / worker_count.max(1);
+        let t1_words = (per_worker / 4 / 8).clamp(MIN_T1_WORDS, DEFAULT_T1_WORDS);
+        let front_words = (per_worker / 4 / 8).clamp(LIGHT_MIN_CODES, DEFAULT_FRONT_WORDS);
+        (t1_words, front_words)
+    } else {
+        (DEFAULT_T1_WORDS, DEFAULT_FRONT_WORDS)
+    }
+}
+
+/// Sums total file bytes and estimated rows from `filtered_config` statistics.
+fn scan_config_size_stats(filtered_config: &FileScanConfig) -> (u64, u64, bool) {
+    let (mut total_bytes, mut est_rows, mut has_stats) = (0_u64, 0_u64, false);
+    for group in &filtered_config.file_groups {
+        for file in group.files() {
+            total_bytes = total_bytes.saturating_add(file.object_meta.size);
+            if let Some(rows) = file
+                .statistics
+                .as_ref()
+                .and_then(|s| s.num_rows.get_value().copied())
+            {
+                has_stats = true;
+                est_rows = est_rows.saturating_add(u64::try_from(rows).unwrap_or(u64::MAX));
+            }
+        }
+    }
+    (total_bytes, est_rows, has_stats)
+}
+
+/// Estimates distinct group cardinality from scan statistics or file byte sizes.
+fn estimate_front_light_groups(filtered_config: &FileScanConfig) -> u64 {
+    let (total_bytes, est_rows, has_row_stats) = scan_config_size_stats(filtered_config);
+    if has_row_stats && est_rows > 0 {
+        (est_rows / 16).clamp(64, 1 << 20)
+    } else if total_bytes > 0 {
+        (total_bytes / 64).clamp(64, 1 << 20)
+    } else {
+        1_024
+    }
+}
+
+/// Physical record layout shared across [`FrontLight`], `T1`, [`BlockStore`],
+/// and [`OwnerFold`] for single- and multi-column dictionary-code scans.
+#[derive(Clone)]
+struct EngineCountLayout {
+    desc: crate::oracle::engine::RecordDesc,
+    front_plan: crate::oracle::engine::front_light::FrontPlan,
+    count_slot: usize,
+    rep_slot: usize,
+    rep_slots: Vec<usize>,
+    nonnull_count_slot: Option<usize>,
+    nonnull_slots: Vec<Option<usize>>,
+    sort_count_agg_offset: usize,
+    having_count_agg_offset: Option<usize>,
+    having_min_count: u64,
+    groups_est: u64,
+}
+
+impl EngineCountLayout {
+    /// Builds and validates the engine record and [`FrontPlan`] descriptors for `spec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Plan`] if record layout validation fails.
+    #[cfg(test)]
+    fn try_new(
+        spec: &FusedDictGroupSpec,
+        top_k: Option<DictTopKSpec>,
+        having: Option<DictHavingCountFloor>,
+    ) -> DataFusionResult<Self> {
+        Self::try_new_inner(spec, &spec.file_scan_config, top_k, having, None, false)
+    }
+
+    /// Builds and validates descriptors using `filtered_config` and cooperative cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Plan`] if record layout validation fails.
+    fn try_new_with_config(
+        spec: &FusedDictGroupSpec,
+        filtered_config: &FileScanConfig,
+        top_k: Option<DictTopKSpec>,
+        having: Option<DictHavingCountFloor>,
+        cancel: Option<CancellationToken>,
+    ) -> DataFusionResult<Self> {
+        Self::try_new_inner(spec, filtered_config, top_k, having, cancel, true)
+    }
+
+    fn try_new_inner(
+        spec: &FusedDictGroupSpec,
+        filtered_config: &FileScanConfig,
+        top_k: Option<DictTopKSpec>,
+        having: Option<DictHavingCountFloor>,
+        cancel: Option<CancellationToken>,
+        allow_compact_4w: bool,
+    ) -> DataFusionResult<Self> {
+        use crate::oracle::engine::front_light::{FrontCostFacts, FrontPlan};
+        use crate::oracle::engine::{RecordDesc, SlotKind};
+
+        let has_nonnull = spec.aggs.iter().any(|a| matches!(a, DictGroupAggKind::CountSameCol));
+        let mut slots = vec![SlotKind::Count, SlotKind::MinCode];
+        let nonnull_count_slot = has_nonnull.then(|| { slots.push(SlotKind::Count); 2 });
+        let compact_4w = allow_compact_4w && !has_nonnull;
+        let (kw, nullable, validity) = if compact_4w {
+            (2, false, false)
+        } else {
+            (3, true, true)
+        };
+        let desc = RecordDesc::try_new(kw, 2, &slots, Some(0), validity)?;
+        let groups_est = estimate_front_light_groups(filtered_config);
+        let front_plan = FrontPlan::single_str(
+            desc.clone(), 0, Some(1), nonnull_count_slot, nullable, groups_est, FrontCostFacts::detect_host(),
+        )?
+        .with_cancel(cancel);
+        let count_off = desc.slots[0].offset;
+        let nn_off = nonnull_count_slot.map_or(count_off, |s| desc.slots[s].offset);
+        let agg_off = |idx: usize| {
+            if matches!(spec.aggs.get(idx), Some(DictGroupAggKind::CountSameCol)) { nn_off } else { count_off }
+        };
+        let sort_count_agg_offset = top_k.map_or(count_off, |tk| agg_off(tk.count_agg_idx));
+        let (having_count_agg_offset, having_min_count) =
+            having.map_or((None, 0), |hf| (Some(agg_off(hf.count_agg_idx)), hf.min_count));
+        Ok(Self {
+            desc, front_plan, count_slot: 0, rep_slot: 1, rep_slots: vec![1],
+            nonnull_count_slot, nonnull_slots: vec![nonnull_count_slot],
+            sort_count_agg_offset, having_count_agg_offset, having_min_count, groups_est,
+        })
+    }
+
+    /// Builds descriptors for a multi-key string/binary dictionary scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Plan`] if record width or slots exceed limits.
+    fn try_new_multi_key(
+        key_scan_cols: &[usize],
+        agg_key_indices: &[Option<usize>],
+        filtered_config: &FileScanConfig,
+        cancel: Option<CancellationToken>,
+    ) -> DataFusionResult<(Self, Vec<usize>)> {
+        use crate::oracle::engine::front_light::{FrontCostFacts, FrontKeyDesc, FrontPlan};
+        use crate::oracle::engine::{RecordDesc, SlotKind};
+
+        let nkeys = key_scan_cols.len();
+        let mut slots = vec![SlotKind::Count];
+        let rep_slots: Vec<usize> = (0..nkeys).map(|_| { let s = slots.len(); slots.push(SlotKind::MinCode); s }).collect();
+        let mut nonnull_slots = vec![None; nkeys];
+        let agg_slot_indices = agg_key_indices
+            .iter()
+            .map(|&key_opt| match key_opt {
+                Some(k) => *nonnull_slots[k].get_or_insert_with(|| { let s = slots.len(); slots.push(SlotKind::Count); s }),
+                None => 0,
+            })
+            .collect();
+        let kw = nkeys * 2 + 1;
+        let desc = RecordDesc::try_new(kw, kw, &slots, Some(0), true)?;
+        let keys: Vec<FrontKeyDesc> = (0..nkeys)
+            .map(|k| FrontKeyDesc { rep_slot: Some(rep_slots[k]), nonnull_count_slot: nonnull_slots[k], nullable: true })
+            .collect();
+        let groups_est = estimate_front_light_groups(filtered_config);
+        let front_plan =
+            FrontPlan::try_new(desc.clone(), 0, &keys, groups_est, FrontCostFacts::detect_host())?
+                .with_cancel(cancel);
+        let layout = Self {
+            desc, front_plan, count_slot: 0, rep_slot: rep_slots[0], rep_slots,
+            nonnull_count_slot: None, nonnull_slots,
+            sort_count_agg_offset: 0, having_count_agg_offset: None, having_min_count: 0, groups_est,
+        };
+        Ok((layout, agg_slot_indices))
+    }
 }
 
 /// Owned execution inputs for [`execute_dict_group_scan`].
@@ -1090,63 +1002,43 @@ impl DictGroupScanCtx {
         exec_cancel: &CancellationToken,
         pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     ) -> DataFusionResult<Vec<(DictGroupAccumulator, FusedReservation)>> {
-        let mut scheduler_reservation =
-            FusedReservation::new("FusedDictGroupExec[scheduler]", pool);
-        let seed_bytes = target_partitions.saturating_mul(size_of::<(usize, Morsel)>());
-        let scheduler = Arc::new(MorselScheduler::try_new_per_file_reserved(
+        let per_worker_min =
+            size_of::<PrimitiveTileScratch<u32>>().max(MIN_SCRATCH_RESERVATION_BYTES);
+        let Some(PreparedGroupedScan {
+            scheduler,
+            scan_pool,
+            seeds,
+            parallel_row_range,
+            reservation: scheduler_reservation,
+        }) = PreparedGroupedScan::try_new(
             filtered_config,
+            &self.spec.vortex_source,
+            object_store,
             target_partitions,
-            seed_bytes,
-            &mut scheduler_reservation,
-        )?);
-        let scan_pool = Arc::new(
-            if target_partitions <= 1 && !SharedFileScanPool::needs_pooling(filtered_config) {
-                SharedFileScanPool::empty()
-            } else {
-                SharedFileScanPool::try_new_reserved(filtered_config, &mut scheduler_reservation)?
-            },
-        );
-
-        // Pre-claim up to `target_partitions` seed morsels BEFORE spawning so we
-        // spawn exactly `W = min(target_partitions.max(1), actual_morsels)`
-        // workers with zero idle tasks and zero startup race between workers.
-        let mut seeds: Vec<(usize, Morsel)> = Vec::with_capacity(target_partitions);
-        for worker_idx in 0..target_partitions {
-            if let Some(morsel) = scheduler.next_for_worker(worker_idx) {
-                seeds.push((worker_idx, morsel));
-            }
-        }
-        if seeds.is_empty() {
+            pool,
+            per_worker_min,
+            "FusedDictGroupExec[scheduler]",
+        )?
+        else {
             return Ok(Vec::new());
-        }
+        };
 
         #[cfg(test)]
         if let Some(ref hooks) = self.test_hooks {
             hooks.spawned_workers.store(seeds.len(), Ordering::Relaxed);
         }
 
-        let derived_key_cache = self.spec.key_expr.as_ref().and_then(|expr| {
-            let input_schema = Arc::new(arrow::datatypes::Schema::new(vec![Arc::clone(
-                &self.spec.source_field,
-            )]));
-            matches!(
-                detect_native_kernel(expr, &input_schema),
-                Some(NativeKernel::PrefixDelimExtract(_))
-            )
-            .then(|| Arc::new(DerivedDictKeyCache::new(Arc::clone(pool))))
-        });
-
         let worker_count = seeds.len();
         let shared_worker = Arc::new(MorselWorkerShared {
             scheduler: Arc::clone(&scheduler),
             scan_pool: Arc::clone(&scan_pool),
+            parallel_row_range,
             spec: Arc::clone(&self.spec),
             object_store: Arc::clone(object_store),
             cancel: Some(exec_cancel.clone()),
             work_diag: self.work_diag.clone(),
             substrate: self.substrate.clone(),
             pool: Arc::clone(pool),
-            derived_key_cache,
             #[cfg(test)]
             worker_barrier: self
                 .test_hooks
@@ -1159,11 +1051,11 @@ impl DictGroupScanCtx {
                 .map(|h| Arc::clone(&h.active_workers)),
         });
         let partials = if worker_count == 1 {
-            let (worker_idx, seed_morsel) = seeds
+            let (worker_idx, seed) = seeds
                 .into_iter()
                 .next()
-                .expect("worker_count == 1 guarantees one seed morsel");
-            let work = run_morsel_worker(worker_idx, seed_morsel, Arc::clone(&shared_worker));
+                .expect("worker_count == 1 guarantees one seed");
+            let work = run_morsel_worker(worker_idx, seed, Arc::clone(&shared_worker));
             let partial = tokio::select! {
                 biased;
                 () = exec_cancel.cancelled() => {
@@ -1175,10 +1067,10 @@ impl DictGroupScanCtx {
         } else {
             let mut join_set: JoinSet<DataFusionResult<(DictGroupAccumulator, FusedReservation)>> =
                 JoinSet::new();
-            for (worker_idx, seed_morsel) in seeds {
+            for (worker_idx, seed) in seeds {
                 join_set.spawn(run_morsel_worker(
                     worker_idx,
-                    seed_morsel,
+                    seed,
                     Arc::clone(&shared_worker),
                 ));
             }
@@ -1293,33 +1185,17 @@ async fn execute_dict_group_scan(ctx: DictGroupScanCtx) -> DataFusionResult<Reta
         return Ok(RetainedBatches::empty(Arc::clone(&ctx.spec.output_schema)));
     }
 
-    if let Some(compact_top_k) =
-        is_compact_fingerprint_top_k_eligible(&ctx.spec, ctx.top_k, ctx.having_count_floor)
+    if let Some(retained) = try_execute_engine_group(
+        &ctx,
+        &filtered_config,
+        &object_store,
+        target_partitions,
+        &exec_cancel,
+        &pool,
+    )
+    .await?
     {
-        match execute_compact_fingerprint_top_k(CompactTopKExecCtx {
-            spec: &ctx.spec,
-            filtered_config: &filtered_config,
-            object_store: &object_store,
-            target_partitions,
-            top_k: compact_top_k,
-            work_diag: ctx.work_diag.as_ref(),
-            substrate: &ctx.substrate,
-            exec_cancel: &exec_cancel,
-            pool: &pool,
-            #[cfg(test)]
-            test_hooks: ctx.test_hooks.as_ref(),
-        })
-        .await
-        {
-            Ok(retained) => return Ok(retained),
-            Err(DataFusionError::ResourcesExhausted(msg)) => {
-                tracing::debug!(
-                    reason = %msg,
-                    "compact fingerprint-count Top-K path exhausted memory pool; falling back to bounded generic path"
-                );
-            }
-            Err(err) => return Err(err),
-        }
+        return Ok(retained);
     }
 
     let partials = ctx
@@ -1357,4 +1233,414 @@ async fn execute_dict_group_scan(ctx: DictGroupScanCtx) -> DataFusionResult<Reta
     }
 
     ctx.merge_sequential_and_emit(partials, &pool)
+}
+
+/// Attempts fast-path dictionary execution via `FrontLight` or `CountWalk`,
+/// returning `Ok(None)` when the query is ineligible or declines before any
+/// storage scan begins.
+///
+/// # Errors
+///
+/// Propagates execution, cancellation, memory-pool exhaustion
+/// (`ResourcesExhausted`), and object-store errors, as well as
+/// [`CountWalkFallback`] if any storage scan or file open has already started.
+async fn try_execute_engine_group(
+    ctx: &DictGroupScanCtx,
+    filtered_config: &FileScanConfig,
+    object_store: &Arc<dyn ObjectStore>,
+    target_partitions: usize,
+    exec_cancel: &CancellationToken,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> DataFusionResult<Option<RetainedBatches>> {
+    if is_front_light_engine_eligible(&ctx.spec, ctx.top_k, ctx.having_count_floor) {
+        return execute_front_light_count_group(
+            ctx,
+            filtered_config,
+            object_store,
+            target_partitions,
+            exec_cancel,
+            pool,
+        )
+        .await
+        .map(Some);
+    }
+    if is_countwalk_engine_eligible(&ctx.spec, ctx.top_k, ctx.having_count_floor) {
+        match execute_countwalk_group(
+            ctx,
+            filtered_config,
+            object_store,
+            target_partitions,
+            exec_cancel,
+            pool,
+        )
+        .await
+        {
+            Ok(retained) => return Ok(Some(retained)),
+            Err(DataFusionError::External(err))
+                if err.is::<CountWalkFallback>()
+                    && ctx.substrate.scans_built.value() == 0
+                    && ctx.substrate.files_opened.value() == 0 =>
+            {
+                tracing::debug!(
+                    "CountWalk group engine ineligible before storage scan; falling back to generic path"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(None)
+}
+
+/// Unwraps `vortex.shared` and full-length `vortex.slice` shells around a
+/// dictionary `values` array so zero-copy [`RetainedFlatDict`] and cached
+/// front-coded handles remain directly recognizable.
+fn unwrap_dict_values_shell(mut values: vortex::array::ArrayRef) -> vortex::array::ArrayRef {
+    use crate::oracle::vortex_engine::vector::unwrap_shared;
+    use vortex::array::arrays::Slice;
+    use vortex::array::arrays::slice::SliceArraySlotsExt as _;
+
+    loop {
+        values = unwrap_shared(values);
+        if let Some(sliced) = values.as_opt::<Slice>()
+            && sliced.slice_range().start == 0
+            && sliced.slice_range().end == sliced.child().len()
+        {
+            values = sliced.child().clone();
+            continue;
+        }
+        return values;
+    }
+}
+
+/// Computes a pre-decode identity key `(tag, ptr, len)` for `values` **before**
+/// invoking [`resolve_dict_values_slice`] or [`PreparedDictBinding`] so warm
+/// worker-local cache hits avoid validity-mask execution and cache lookups.
+///
+/// Callers storing an entry with tag `3` (raw unwrapped [`ArrayRef`]) MUST
+/// retain a clone of the unwrapped `values` inside the cache entry so its
+/// heap address cannot be reused while cached.
+#[must_use]
+fn dict_values_identity_key(values: &vortex::array::ArrayRef) -> (vortex::array::ArrayRef, (u8, usize, usize)) {
+    use crate::oracle::vortex_scan::extract_front_coded_fingerprints;
+    use crate::storage::file_cache::extract_retained_flat_dict;
+    use vortex::array::arrays::VarBinView;
+
+    let unwrapped = unwrap_dict_values_shell(values.clone());
+    let key = if let Some(retained) = extract_retained_flat_dict(&unwrapped) {
+        let f = retained.flat();
+        (0, std::ptr::from_ref(f) as usize, f.len())
+    } else if let Some(entry) = extract_front_coded_fingerprints(&unwrapped) {
+        (2, Arc::as_ptr(&entry) as usize, entry.table.len())
+    } else if let Some(vbv) = unwrapped.as_opt::<VarBinView>() {
+        (1, vbv.views().as_ptr() as usize, vbv.len())
+    } else {
+        (3, unwrapped.addr(), unwrapped.len())
+    };
+    (unwrapped, key)
+}
+
+/// Normalized leaf produced by [`unwrap_dict_leaves`] preserving dictionary
+/// identity across `Shared`, `Slice`, `Chunked`, `Masked`, and `Filter` layers.
+enum UnwrappedDictLeaf {
+    /// Span whose ancestor or `Masked` validity is statically all-null.
+    AllNull(usize),
+    /// Dictionary leaf with unwrapped `values`, filtered/sliced `codes_span`,
+    /// and conjoined ancestor validity layers.
+    Dict {
+        values: vortex::array::ArrayRef,
+        codes_span: vortex::array::ArrayRef,
+        ancestors: Vec<vortex::array::validity::Validity>,
+    },
+    /// Non-dictionary leaf sliced to the requested range with conjoined
+    /// ancestor validity layers.
+    NonDict {
+        leaf: vortex::array::ArrayRef,
+        ancestors: Vec<vortex::array::validity::Validity>,
+    },
+}
+
+/// Slices every [`Validity`] in `ancestors` to `off..off + len`.
+fn slice_ancestors(
+    ancestors: &[vortex::array::validity::Validity],
+    off: usize,
+    len: usize,
+) -> DataFusionResult<Vec<vortex::array::validity::Validity>> {
+    use crate::oracle::vortex_engine::vector::slice_validity;
+    ancestors
+        .iter()
+        .map(|v| slice_validity(v, off, len))
+        .collect()
+}
+
+/// Conjoins `ancestors` into one [`Validity`] (or [`Mask`]) over `len` rows.
+fn conjoin_ancestors_mask(
+    ancestors: &[vortex::array::validity::Validity],
+    len: usize,
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<Option<vortex::mask::Mask>> {
+    use vortex::array::validity::Validity;
+    let mut combined: Option<vortex::mask::Mask> = None;
+    for anc in ancestors {
+        match anc {
+            Validity::NonNullable | Validity::AllValid => {}
+            Validity::AllInvalid => return Ok(Some(vortex::mask::Mask::new_false(len))),
+            Validity::Array(_) => {
+                let m = anc
+                    .execute_mask(len, ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                combined = Some(match combined {
+                    None => m,
+                    Some(prev) => prev & &m,
+                });
+            }
+        }
+    }
+    Ok(combined)
+}
+
+/// Unwraps `Shared`, `Slice`, `Masked`, `Filter`, and `Chunked` layers around a
+/// column leaf without losing `Dict` identity.
+fn unwrap_dict_leaves(
+    arr: vortex::array::ArrayRef,
+    range: std::ops::Range<usize>,
+    ancestors: Vec<vortex::array::validity::Validity>,
+    out: &mut Vec<UnwrappedDictLeaf>,
+) -> DataFusionResult<()> {
+    use crate::oracle::vortex_engine::vector::{slice_validity, unwrap_shared};
+    use vortex::array::arrays::dict::DictArraySlotsExt as _;
+    use vortex::array::arrays::filter::FilterArraySlotsExt as _;
+    use vortex::array::arrays::masked::{MaskedArrayExt as _, MaskedArraySlotsExt as _};
+    use vortex::array::arrays::slice::SliceArraySlotsExt as _;
+    use vortex::array::arrays::{Chunked, Dict, Filter, Masked, Slice};
+    use vortex::array::validity::Validity;
+
+    if range.is_empty() {
+        return Ok(());
+    }
+    if ancestors.iter().any(|v| matches!(v, Validity::AllInvalid)) {
+        out.push(UnwrappedDictLeaf::AllNull(range.len()));
+        return Ok(());
+    }
+    let cur = unwrap_shared(arr);
+    if let Some(sliced) = cur.as_opt::<Slice>() {
+        let r = sliced.slice_range();
+        return unwrap_dict_leaves(
+            sliced.child().clone(),
+            (r.start + range.start)..(r.start + range.end),
+            ancestors,
+            out,
+        );
+    }
+    if let Some(masked) = cur.as_opt::<Masked>() {
+        let m_val = slice_validity(&masked.masked_validity(), range.start, range.len())?;
+        if matches!(m_val, Validity::AllInvalid) {
+            out.push(UnwrappedDictLeaf::AllNull(range.len()));
+            return Ok(());
+        }
+        let mut next_anc = ancestors;
+        if !matches!(m_val, Validity::NonNullable | Validity::AllValid) {
+            next_anc.push(m_val);
+        }
+        return unwrap_dict_leaves(masked.child().clone(), range, next_anc, out);
+    }
+    if let Some(chunked) = cur.as_opt::<Chunked>() {
+        return unwrap_chunked_dict_leaves(&chunked, range, &ancestors, out);
+    }
+    if let Some(dict) = cur.as_opt::<Dict>() {
+        let values = unwrap_dict_values_shell(dict.values().clone());
+        let codes_span = slice_array_if_needed(unwrap_shared(dict.codes().clone()), range)?;
+        out.push(UnwrappedDictLeaf::Dict {
+            values,
+            codes_span,
+            ancestors,
+        });
+        return Ok(());
+    }
+    if let Some(filt) = cur.as_opt::<Filter>() {
+        return unwrap_filtered_dict_leaves(
+            &cur,
+            filt.child().clone(),
+            filt.filter_mask().clone(),
+            range,
+            ancestors,
+            out,
+        );
+    }
+    let leaf = slice_array_if_needed(cur, range)?;
+    out.push(UnwrappedDictLeaf::NonDict { leaf, ancestors });
+    Ok(())
+}
+
+/// Distributes `range` and `ancestors` across chunks of a `Chunked` array.
+fn unwrap_chunked_dict_leaves(
+    chunked: &vortex::array::ArrayView<'_, vortex::array::arrays::Chunked>,
+    range: std::ops::Range<usize>,
+    ancestors: &[vortex::array::validity::Validity],
+    out: &mut Vec<UnwrappedDictLeaf>,
+) -> DataFusionResult<()> {
+    use vortex::array::arrays::chunked::ChunkedArrayExt as _;
+
+    let mut remaining = range.len();
+    let mut skip = range.start;
+    let mut local_off = 0_usize;
+    for chunk in chunked.iter_chunks() {
+        let clen = chunk.len();
+        if skip >= clen {
+            skip -= clen;
+            continue;
+        }
+        let take = remaining.min(clen - skip);
+        let chunk_anc = slice_ancestors(ancestors, local_off, take)?;
+        unwrap_dict_leaves(chunk.clone(), skip..(skip + take), chunk_anc, out)?;
+        skip = 0;
+        remaining -= take;
+        local_off += take;
+        if remaining == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Unwraps `Filter` around `Dict`, `Slice(Dict)`, `Masked(Dict)`, `Filter(Dict)`,
+/// or `Chunked`, preserving dictionary identity whenever possible.
+fn unwrap_filtered_dict_leaves(
+    orig_leaf: &vortex::array::ArrayRef,
+    child: vortex::array::ArrayRef,
+    outer_mask: vortex::mask::Mask,
+    range: std::ops::Range<usize>,
+    mut ancestors: Vec<vortex::array::validity::Validity>,
+    out: &mut Vec<UnwrappedDictLeaf>,
+) -> DataFusionResult<()> {
+    use crate::oracle::vortex_engine::vector::unwrap_shared;
+    use vortex::array::arrays::dict::DictArraySlotsExt as _;
+    use vortex::array::arrays::filter::FilterArraySlotsExt as _;
+    use vortex::array::arrays::masked::{MaskedArrayExt as _, MaskedArraySlotsExt as _};
+    use vortex::array::arrays::slice::SliceArraySlotsExt as _;
+    use vortex::array::arrays::{Chunked, Dict, Filter, Masked, Slice};
+    use vortex::array::validity::Validity;
+
+    let mut cur = unwrap_shared(child);
+    let mut masks = vec![outer_mask];
+    let mut inner_slice: Option<std::ops::Range<usize>> = None;
+    let mut masked_vals: Vec<(vortex::array::validity::Validity, usize)> = Vec::new();
+    loop {
+        if let Some(sliced) = cur.as_opt::<Slice>() {
+            let r = sliced.slice_range();
+            inner_slice = Some(match inner_slice {
+                None => r.clone(),
+                Some(outer) => (r.start + outer.start)..(r.start + outer.end),
+            });
+            cur = unwrap_shared(sliced.child().clone());
+            continue;
+        }
+        if let Some(masked) = cur.as_opt::<Masked>() {
+            let mv = masked.masked_validity();
+            if !matches!(mv, Validity::NonNullable | Validity::AllValid) {
+                masked_vals.push((mv, masks.len()));
+            }
+            cur = unwrap_shared(masked.child().clone());
+            continue;
+        }
+        if let Some(filt) = cur.as_opt::<Filter>() {
+            if inner_slice.is_some() {
+                break;
+            }
+            masks.push(filt.filter_mask().clone());
+            cur = unwrap_shared(filt.child().clone());
+            continue;
+        }
+        break;
+    }
+
+    if masks.len() == 1
+        && inner_slice.is_none()
+        && masked_vals.is_empty()
+        && let Some(chunked) = cur.as_opt::<Chunked>()
+    {
+        return unwrap_filtered_chunked_dict(&chunked, &masks[0], range, &ancestors, out);
+    }
+
+    if let Some(dict) = cur.as_opt::<Dict>() {
+        let mut codes = unwrap_shared(dict.codes().clone());
+        if let Some(r) = inner_slice {
+            codes = slice_array_if_needed(codes, r)?;
+        }
+        for m in masks.iter().rev() {
+            codes = codes
+                .filter(m.clone())
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        }
+        for (mv, depth) in masked_vals {
+            let mut filtered_mv = mv;
+            for m in masks[..depth].iter().rev() {
+                filtered_mv = filtered_mv
+                    .filter(m)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            }
+            let sliced_mv =
+                crate::oracle::vortex_engine::vector::slice_validity(&filtered_mv, range.start, range.len())?;
+            if matches!(sliced_mv, Validity::AllInvalid) {
+                out.push(UnwrappedDictLeaf::AllNull(range.len()));
+                return Ok(());
+            }
+            if !matches!(sliced_mv, Validity::NonNullable | Validity::AllValid) {
+                ancestors.push(sliced_mv);
+            }
+        }
+        let values = unwrap_dict_values_shell(dict.values().clone());
+        let codes_span = slice_array_if_needed(codes, range)?;
+        out.push(UnwrappedDictLeaf::Dict {
+            values,
+            codes_span,
+            ancestors,
+        });
+        return Ok(());
+    }
+
+    let leaf = slice_array_if_needed(orig_leaf.clone(), range)?;
+    out.push(UnwrappedDictLeaf::NonDict { leaf, ancestors });
+    Ok(())
+}
+
+/// Distributes a single outer `Filter` mask across `Chunked` children while
+/// preserving `Dict` leaves inside each chunk.
+fn unwrap_filtered_chunked_dict(
+    chunked: &vortex::array::ArrayView<'_, vortex::array::arrays::Chunked>,
+    mask: &vortex::mask::Mask,
+    range: std::ops::Range<usize>,
+    ancestors: &[vortex::array::validity::Validity],
+    out: &mut Vec<UnwrappedDictLeaf>,
+) -> DataFusionResult<()> {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::FilterArray;
+    use vortex::array::arrays::chunked::ChunkedArrayExt as _;
+
+    let mut pre_off = 0_usize;
+    let mut out_off = 0_usize;
+    for chunk in chunked.iter_chunks() {
+        let clen = chunk.len();
+        let sub_mask = mask.slice(pre_off..(pre_off + clen));
+        pre_off += clen;
+        let sub_true = sub_mask.true_count();
+        if sub_true == 0 {
+            continue;
+        }
+        let chunk_end = out_off + sub_true;
+        if chunk_end > range.start && out_off < range.end {
+            let local_lo = range.start.saturating_sub(out_off);
+            let local_hi = (range.end - out_off).min(sub_true);
+            let anc_lo = out_off + local_lo - range.start;
+            let chunk_anc = slice_ancestors(ancestors, anc_lo, local_hi - local_lo)?;
+            let sub_filt = FilterArray::try_new(chunk.clone(), sub_mask)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+                .into_array();
+            unwrap_dict_leaves(sub_filt, local_lo..local_hi, chunk_anc, out)?;
+        }
+        out_off = chunk_end;
+        if out_off >= range.end {
+            break;
+        }
+    }
+    Ok(())
 }

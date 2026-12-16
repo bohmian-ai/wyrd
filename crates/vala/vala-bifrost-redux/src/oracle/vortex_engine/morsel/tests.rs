@@ -995,162 +995,189 @@ fn concurrent_finish_declines_live_split_and_leaves_slot_idle() {
     }
 }
 
-/// Verifies bounded contiguous coalescing (`next_coalesced_for_worker`) cuts
-/// 18-file ClickBench-scale stream constructions into `1,500..=3,100`, leaves
-/// `ScanCache` unattached so resident V2 sync rebinding stays eligible, never
-/// crosses segment boundaries, preserves `VortexAccessPlan` selections, and
-/// covers every row/byte exactly once under concurrent stealing and pruning.
-///
-/// # Panics
-///
-/// Panics if scan counts exceed the coalescing target, `ScanCache` is attached,
-/// selections are dropped, or any unit/row is skipped or duplicated.
-#[test]
-fn coalesced_morsel_advancement_cuts_scans_and_preserves_stealing_and_pruning() {
-    use std::sync::Mutex;
-    type FileRanges = HashMap<String, Vec<(i64, i64)>>;
-
-    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
-    let source = Arc::new(VortexSource::new(
-        Arc::clone(&schema).into(),
-        oracle_vortex_session(),
-    ));
-    let granules_per_file: u64 = 680;
-    let rows_per_file: usize = usize::try_from(granules_per_file * 8_192).expect("fits usize");
-    let file_size: u64 = 512 * 1024 * 1024;
-    let mut stats = datafusion::common::Statistics::new_unknown(&schema);
-    stats.num_rows = datafusion::common::stats::Precision::Exact(rows_per_file);
-    let shared_stats = Arc::new(stats);
-    let files: Vec<PartitionedFile> = (0..18_usize)
-        .map(|i| {
-            PartitionedFile::new(format!("hits_{i:02}.vortex"), file_size)
-                .with_statistics(Arc::clone(&shared_stats))
+/// Builds a `PartitionedFile` with explicit `row_range` and `ClaimCoalesceBinding`.
+fn coalesced_row_file(
+    path: &str,
+    row_range: std::ops::Range<u64>,
+    projection_id: u64,
+    dict_binding_id: u64,
+) -> PartitionedFile {
+    PartitionedFile::new(path, 64 * 1024 * 1024)
+        .with_extension(VortexAccessPlan::default().with_row_range(row_range))
+        .with_extension(ClaimCoalesceBinding {
+            projection_id,
+            dict_binding_id,
         })
-        .collect();
-    let cfg = FileScanConfigBuilder::new(
-        ObjectStoreUrl::parse("memory://coalesce-18f").expect("parse url"),
-        Arc::clone(&source) as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
-    )
-    .with_file_groups(vec![FileGroup::new(files)])
-    .build();
-
-    let sched = Arc::new(MorselScheduler::new(&cfg, 16).with_split_floor_ns(0));
-    let by_file: Arc<Mutex<FileRanges>> = Arc::new(Mutex::new(HashMap::new()));
-    let total_scans = Arc::new(AtomicUsize::new(0));
-    std::thread::scope(|s| {
-        for w in 0..16_usize {
-            let sched = Arc::clone(&sched);
-            let by_file = Arc::clone(&by_file);
-            let total_scans = Arc::clone(&total_scans);
-            s.spawn(move || {
-                while let Some(m) = sched.next_coalesced_for_worker(w, COALESCED_SCAN_GRANULES) {
-                    assert!(
-                        m.file
-                            .extensions
-                            .get::<vortex::layout::scan::v2::ScanCache>()
-                            .is_none(),
-                        "morsel must leave ScanCache unattached for V2 template + sync rebind"
-                    );
-                    let r = m.file.range.expect("byte range set");
-                    if w % 4 == 0 {
-                        sched.record_skipped_for_worker(w, m.units);
-                    }
-                    by_file
-                        .lock()
-                        .expect("lock")
-                        .entry(m.file.object_meta.location.to_string())
-                        .or_default()
-                        .push((r.start, r.end));
-                    total_scans.fetch_add(1, Ordering::Relaxed);
-                }
-            });
-        }
-    });
-    let scans = total_scans.load(Ordering::Relaxed);
-    assert!(
-        (1_500..=3_100).contains(&scans),
-        "expected coalesced scans in 1,500..=3,100 across 18x680 granules, got {scans}"
-    );
-    let per_file = by_file.lock().expect("lock");
-    assert_eq!(per_file.len(), 18);
-    for i in 0..18_usize {
-        let name = format!("hits_{i:02}.vortex");
-        let ranges = per_file.get(&name).expect("file covered").clone();
-        assert_contiguous_byte_coverage(ranges, file_size);
-    }
-
-    // Verify RowRange selection preservation + stealing with zero skips/dups.
-    assert_row_range_selection_coalescing(source);
 }
 
-/// Verifies `VortexAccessPlan` row-range selection preservation, hard segment
-/// boundaries, and exact contiguous coverage under multi-worker coalescing.
-///
-/// # Panics
-///
-/// Panics if selections are lost, ranges cross segment edges, or any row is
-/// skipped or duplicated.
-fn assert_row_range_selection_coalescing(source: Arc<VortexSource>) {
-    use std::sync::Mutex;
-
-    let selection = vortex::scan::selection::Selection::IncludeByIndex(
-        vortex::scan::strict_sorted_buffer::StrictSortedBuffer::try_new(
-            vortex::buffer::Buffer::from_iter([0_u64, 5, 10]),
-        )
-        .expect("strictly sorted"),
-    );
-    let mut sel_file = PartitionedFile::new("sel.vortex", 32 * 1024 * 1024);
-    sel_file.extensions.insert(
-        VortexAccessPlan::default()
-            .with_row_ranges(vec![0..100_000, 200_000..300_000])
-            .with_selection(selection),
-    );
-    let sel_cfg = FileScanConfigBuilder::new(
-        ObjectStoreUrl::parse("memory://coalesce-sel").expect("parse url"),
+/// Builds a two-group `FileScanConfig` with adjacent coalescible spans and a
+/// distinct dictionary-binding boundary at `131_072`.
+fn build_coalesced_test_cfg() -> FileScanConfig {
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    let source = Arc::new(VortexSource::new(schema.into(), oracle_vortex_session()));
+    let g0 = FileGroup::new(vec![
+        coalesced_row_file("p0.vortex", 0..32_768, 1, 10),
+        coalesced_row_file("p0.vortex", 32_768..65_536, 1, 10),
+        coalesced_row_file("p0.vortex", 65_536..98_304, 1, 10),
+        coalesced_row_file("p0.vortex", 98_304..131_072, 1, 10),
+        coalesced_row_file("p0.vortex", 131_072..163_840, 1, 20),
+    ]);
+    let g1 = FileGroup::new(vec![
+        coalesced_row_file("p1.vortex", 0..32_768, 1, 10),
+        coalesced_row_file("p1.vortex", 32_768..65_536, 1, 10),
+    ]);
+    FileScanConfigBuilder::new(
+        ObjectStoreUrl::parse("memory://morsel-coalesce").expect("url"),
         source as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
     )
-    .with_file_groups(vec![FileGroup::new(vec![sel_file])])
-    .build();
-    let sel_sched = Arc::new(MorselScheduler::new(&sel_cfg, 4).with_split_floor_ns(0));
-    let row_ranges = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
-    std::thread::scope(|s| {
-        for w in 0..4_usize {
-            let sel_sched = Arc::clone(&sel_sched);
-            let row_ranges = Arc::clone(&row_ranges);
-            s.spawn(move || {
-                while let Some(m) = sel_sched.next_coalesced_for_worker(w, COALESCED_SCAN_GRANULES)
-                {
-                    let plan = m
-                        .file
-                        .extensions
-                        .get::<VortexAccessPlan>()
-                        .expect("access plan preserved");
-                    assert!(
-                        matches!(
-                            plan.selection(),
-                            Some(vortex::scan::selection::Selection::IncludeByIndex(idx))
-                                if idx.as_slice() == [0_u64, 5, 10]
-                        ),
-                        "access plan selection must be preserved verbatim"
-                    );
-                    let r = plan.row_range().expect("row range");
-                    assert!(
-                        (r.end <= 100_000) || (r.start >= 200_000 && r.end <= 300_000),
-                        "coalesced range {r:?} must not cross segment boundary"
-                    );
-                    row_ranges.lock().expect("lock").push((r.start, r.end));
-                }
-            });
+    .with_file_groups(vec![g0, g1])
+    .build()
+}
+
+/// Extracts `(group_idx, start, end)` from a row-range [`Morsel`].
+fn morsel_row_span(m: &Morsel) -> (usize, u64, u64) {
+    let r = m
+        .file
+        .extensions
+        .get::<VortexAccessPlan>()
+        .and_then(VortexAccessPlan::row_range)
+        .expect("row range");
+    (m.group_idx, r.start, r.end)
+}
+
+/// Verifies bounded contiguous claim coalescing respects file, partition, and
+/// dictionary-binding boundaries and covers every unit exactly once under forced
+/// split/steal interleavings.
+#[test]
+fn coalesced_claims_cover_each_unit_once() {
+    let cfg = build_coalesced_test_cfg();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let mut res = FusedReservation::new("coalesce-test", &pool);
+    let sched = Arc::new(
+        MorselScheduler::try_new_coalesced_reserved(&cfg, 2, 65_536, 0, &mut res)
+            .expect("admit coalesced")
+            .with_split_floor_ns(0),
+    );
+    assert_eq!(sched.segments.len(), 4);
+
+    let mut seen: Vec<(usize, u64, u64)> = Vec::new();
+    let w0 = Arc::clone(&sched).claim_for_worker(0).expect("w0 claim");
+    let first_meta = w0.next_coalesced_span_meta(1_024).expect("first meta");
+    let (m_start, m_end) = first_meta.range.expect("meta range");
+    assert!(m_end - m_start <= 1_024);
+    seen.push((first_meta.group_idx, m_start, m_end));
+    let first = w0.next_coalesced_morsel_bounded(1_024).expect("first");
+    seen.push(morsel_row_span(&first));
+
+    let saved_next = sched.next_unit.swap(sched.total_units, Ordering::AcqRel);
+    let w1 = Arc::clone(&sched).claim_for_worker(1).expect("w1 steal");
+    sched.next_unit.store(saved_next, Ordering::Release);
+    for claim in [&w0, &w1] {
+        while let Some(m) = claim.next_coalesced_morsel_bounded(16_384) {
+            seen.push(morsel_row_span(&m));
         }
-    });
-    let mut got = row_ranges.lock().expect("lock").clone();
-    got.sort_unstable();
-    let (seg1, seg2): (Vec<_>, Vec<_>) = got.into_iter().partition(|(_, e)| *e <= 100_000);
-    for (seg, expected_lo, expected_hi) in [(seg1, 0_u64, 100_000_u64), (seg2, 200_000, 300_000)] {
-        assert_eq!(seg.first().expect("non-empty").0, expected_lo);
-        for pair in seg.windows(2) {
-            assert_eq!(pair[0].1, pair[1].0);
-        }
-        assert_eq!(seg.last().expect("non-empty").1, expected_hi);
     }
+    drop((w0, w1));
+    while let Some(claim) = Arc::clone(&sched).claim_for_worker(0) {
+        while let Some(m) = claim.next_coalesced_morsel_bounded(16_384) {
+            seen.push(morsel_row_span(&m));
+        }
+    }
+    seen.sort_unstable();
+    let g0_spans: Vec<_> = seen
+        .iter()
+        .filter(|s| s.0 == 0)
+        .map(|s| (s.1, s.2))
+        .collect();
+    let g1_spans: Vec<_> = seen
+        .iter()
+        .filter(|s| s.0 == 1)
+        .map(|s| (s.1, s.2))
+        .collect();
+    assert_eq!(g0_spans.first().map(|s| s.0), Some(0));
+    assert_eq!(g0_spans.last().map(|s| s.1), Some(163_840));
+    assert!(g0_spans.windows(2).all(|w| w[0].1 == w[1].0));
+    assert_eq!(g1_spans.first().map(|s| s.0), Some(0));
+    assert_eq!(g1_spans.last().map(|s| s.1), Some(65_536));
+    assert!(g1_spans.windows(2).all(|w| w[0].1 == w[1].0));
+    assert_eq!(
+        sched.segments[2].unit_end - sched.segments[2].unit_start,
+        32_768
+    );
+}
+
+/// Runs an active scan worker owning `claim` and [`PreparedLaneStorage`] until
+/// `cancel` triggers an error, verifying automatic release of both claim and
+/// prepared storage on error return.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if [`PreparedLaneStorage::try_new`] fails pool
+/// admission or [`RunningClaim::next_coalesced_morsel_cancellable`] returns an
+/// error on cancellation.
+fn run_cancellable_worker(
+    claim: RunningClaim,
+    storage_res: FusedReservation,
+    cancel: &CancellationToken,
+    ready: &std::sync::atomic::AtomicBool,
+) -> DataFusionResult<()> {
+    use crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage;
+
+    let mut storage = PreparedLaneStorage::try_new(Some(storage_res))?;
+    while let Some(morsel) = claim.next_coalesced_morsel_cancellable(1_024, cancel)? {
+        assert_eq!(morsel.units, 1_024);
+        assert!(storage.reserved_bytes() >= PreparedLaneStorage::fixed_bytes());
+        let _ = storage.selection.evaluate_granule(64, true, |r| r == 0);
+        ready.store(true, Ordering::Release);
+        while !cancel.is_cancelled() {
+            std::thread::yield_now();
+        }
+    }
+    Ok(())
+}
+
+/// Verifies cancelling an active worker owning [`PreparedLaneStorage`] clears
+/// active scheduler slots and automatically releases prepared storage on error.
+#[test]
+fn cancelled_claim_releases_prepared_storage() {
+    use crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    let source = Arc::new(VortexSource::new(schema.into(), oracle_vortex_session()));
+    let cfg = FileScanConfigBuilder::new(
+        ObjectStoreUrl::parse("memory://morsel-cancel").expect("url"),
+        source as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
+    )
+    .with_file_groups(vec![FileGroup::new(vec![
+        coalesced_row_file("cancel.vortex", 0..8_192, 1, 1),
+        coalesced_row_file("cancel.vortex", 8_192..16_384, 1, 1),
+    ])])
+    .build();
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let mut sched_res = FusedReservation::new("morsel-cancel-sched", &pool);
+    let sched = Arc::new(
+        MorselScheduler::try_new_coalesced_reserved(&cfg, 2, 16_384, 0, &mut sched_res)
+            .expect("admit scheduler"),
+    );
+    let cancel = CancellationToken::new();
+    let ready = std::sync::atomic::AtomicBool::new(false);
+    let worker_res = FusedReservation::new("morsel-cancel-storage", &pool);
+    let claim = Arc::clone(&sched).claim_for_worker(0).expect("claim");
+    let worker_res_after = std::thread::scope(|s| {
+        let h = s.spawn(|| run_cancellable_worker(claim, worker_res, &cancel, &ready));
+        while !ready.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        assert!(pool.reserved() >= PreparedLaneStorage::fixed_bytes());
+        assert_eq!(sched.active_slot_count(), 1);
+        cancel.cancel();
+        let err = h.join().expect("worker joins").expect_err("must cancel");
+        assert!(matches!(err, DataFusionError::Execution(_)));
+        pool.reserved()
+    });
+    assert_eq!(worker_res_after, sched_res.reserved());
+    assert_eq!(sched.active_slot_count(), 0);
+    drop((sched, sched_res));
+    assert_eq!(pool.reserved(), 0, "cancel must leave zero bytes");
 }

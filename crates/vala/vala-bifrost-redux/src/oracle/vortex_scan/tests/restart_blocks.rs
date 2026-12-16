@@ -462,29 +462,6 @@ async fn build_multi_dict_tie_entries(
     (dict_a_owned, dict_b_owned, dict_a_entry, dict_b_entry)
 }
 
-/// Builds a [`SliceCodeCounter`] populated from a single all-valid tile of `codes`.
-///
-/// # Panics
-///
-/// Panics if tile consumption fails.
-fn build_tie_slice_counter(
-    dict_len: usize,
-    codes: &[u32],
-) -> crate::oracle::fused::dictionary::front_light::SliceCodeCounter {
-    use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
-    use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
-
-    let mut counter = SliceCodeCounter::default();
-    counter.prepare_for_dict(dict_len);
-    counter
-        .consume_tile(PrimitiveTile {
-            values: codes,
-            validity: TileValidity::AllValid,
-        })
-        .expect("count dict codes");
-    counter
-}
-
 /// Computes expected ground-truth `(key, count)` rows and per-dictionary code
 /// vectors for the two-dictionary tie fixture.
 ///
@@ -532,119 +509,104 @@ fn sort_top_k_pairs(rows: &mut Vec<(Vec<u8>, u64)>, key_desc: bool, limit: Optio
     }
 }
 
-/// Extracts `(key_bytes, count)` pairs from an emitted top-K `RecordBatch` and
-/// sorts them in `(count DESC, key ASC/DESC)` order.
-///
-/// # Panics
-///
-/// Panics if batch columns have unexpected types or negative counts.
-fn extract_sorted_top_k_batch(batch: &RecordBatch, key_desc: bool) -> Vec<(Vec<u8>, u64)> {
-    let key_col = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .expect("utf8");
-    let cnt_col = batch
-        .column(1)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("i64");
-    let mut actual: Vec<(Vec<u8>, u64)> = (0..batch.num_rows())
-        .map(|i| {
-            (
-                key_col.value(i).as_bytes().to_vec(),
-                u64::try_from(cnt_col.value(i)).expect("non-negative count"),
-            )
-        })
-        .collect();
-    sort_top_k_pairs(&mut actual, key_desc, None);
-    actual
-}
-
-/// Runs one exact top-K extraction and late-reduction case over `tbl` with
-/// `limit` and lexical tie-break direction `key_desc`, returning the sorted
-/// `(key_bytes, count)` output rows.
-///
-/// # Panics
-///
-/// Panics if candidate extraction or late reduction fails.
-fn run_compact_top_k_tie_query(
+/// Resolves late top-K ties across `entries` over folded `(count, rep)`
+/// candidates and returns sorted `(key_bytes, count)` winners.
+fn resolve_engine_top_k_ties(
     build_session: &VortexSession,
-    tbl: &mut crate::oracle::fused::dictionary::countwalk::CompactHashBucketTable,
-    chunks: &[(
-        u32,
-        crate::oracle::fused::dictionary::countwalk::CompactPartitionBlocks,
-    )],
-    regs: &[crate::oracle::fused::dictionary::countwalk::CompactWorkerRegistry],
-    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    folded_rows: &[(u64, crate::oracle::engine::key::CodeRepresentative)],
+    entries: &[&Arc<CachedFrontCodedFingerprintsEntry>],
     limit: usize,
     key_desc: bool,
 ) -> Vec<(Vec<u8>, u64)> {
-    use crate::oracle::fused::dictionary::countwalk::{
-        CompactCandidateExtractCtx, CompactEmitOpts, CompactLateReduceCtx, DictGroupAggKind,
-        DictTopKSpec, reduce_and_emit_compact_top_k_candidates,
+    let mut cands = folded_rows.to_vec();
+    cands.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    if cands.len() > limit {
+        let cutoff = cands[limit - 1].0;
+        let tie_end = cands.partition_point(|c| c.0 >= cutoff);
+        cands.truncate(tie_end);
+    }
+    let mut resolve_ctx = build_session.create_execution_ctx();
+    let mut scratch = Vec::new();
+    let mut resolved: Vec<(Vec<u8>, u64)> = cands
+        .into_iter()
+        .map(|(cnt, rep)| {
+            let entry = entries[rep.part() as usize];
+            let ok = entry
+                .resolve_entry_bytes_into(rep.code(), &mut scratch, &mut resolve_ctx, &mut |_| {
+                    Ok(())
+                })
+                .expect("resolve restart block");
+            assert!(ok, "missing dictionary code {}", rep.code());
+            (scratch.clone(), cnt)
+        })
+        .collect();
+    sort_top_k_pairs(&mut resolved, key_desc, Some(limit));
+    resolved
+}
+
+/// Folds all 8 partitions of `store` and collects `(count, representative)` pairs.
+fn fold_multi_dict_store(
+    store: &crate::oracle::engine::block_store::BlockStore,
+    desc: &crate::oracle::engine::RecordDesc,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> Vec<(u64, crate::oracle::engine::key::CodeRepresentative)> {
+    use crate::oracle::engine::FoldDesc;
+    use crate::oracle::engine::key::CodeRepresentative;
+    use crate::oracle::engine::owner::{OwnerFold, PartitionInput as _};
+    use crate::oracle::engine::region::{
+        GroupKeyKind, OwnerPlan, OwnerRegion, RUN_OFF, ResultForm,
     };
     use crate::oracle::memory::TrackedReservation;
 
-    let aggs = vec![DictGroupAggKind::CountStar];
-    let out_schema = Arc::new(Schema::new(vec![
-        Field::new("k", DataType::Utf8, true),
-        Field::new("cnt", DataType::Int64, false),
-    ]));
-    let mut resolve_ctx = build_session.create_execution_ctx();
-    let top_k_spec = DictTopKSpec {
-        limit,
-        count_agg_idx: 0,
-        key_tie_break: Some((key_desc, false)),
-    };
-    let (cands, cands_res) = tbl
-        .extract_top_k_candidates_with_ctx(CompactCandidateExtractCtx {
-            part_chunks: chunks,
-            workers: regs,
-            spec: top_k_spec,
-            global_floor: None,
-            cancel: None,
-            pool,
-            exec_ctx: Some(&mut resolve_ctx),
-            render_metrics: None,
-        })
-        .expect("extract exact top-k candidates");
-    let mut out_res = TrackedReservation::new("fc_restart_topk_out", pool);
-    let batch = reduce_and_emit_compact_top_k_candidates(
-        cands,
-        cands_res,
-        CompactLateReduceCtx {
-            workers: regs,
-            opts: &CompactEmitOpts {
-                total_null_count: 0,
-                has_null_group: false,
-                aggs: &aggs,
-                top_k: top_k_spec,
-                output_schema: &out_schema,
-                key_output_type: &DataType::Utf8,
-            },
-            exec_ctx: Some(&mut resolve_ctx),
-            cancel: None,
-            pool,
-            render_metrics: None,
-        },
-        &mut out_res,
-    )
-    .expect("reduce exact top-k ties");
-    let actual = extract_sorted_top_k_batch(&batch, key_desc);
-    drop(batch);
-    drop(out_res);
-    actual
+    let count_off = desc.slots[0].offset;
+    let rep_off = desc.slots[1].offset;
+    let mut folded_rows = Vec::new();
+    for part in 0..8_u32 {
+        let est = store.estimated_records(part);
+        if est == 0 {
+            continue;
+        }
+        let owner_plan = OwnerPlan {
+            fold: FoldDesc::ordinary(desc.clone()),
+            group_key: GroupKeyKind::Bytes,
+            groups: est.max(64),
+            rows: None,
+            pbits: 3,
+            result: ResultForm::Runs,
+            dense: None,
+            owners: 1,
+            table_cap_override: None,
+            key_cmp: Some(crate::oracle::engine::topk::KeyTieCmp::uniform(
+                crate::oracle::engine::topk::KeyWordOrder::Fingerprint128,
+                Some(2),
+            )),
+        };
+        let region_bytes = owner_plan.min_bytes().expect("min bytes").max(64 << 10);
+        let tbl_res = TrackedReservation::new("fc_restart_topk_tbl", pool);
+        let region = OwnerRegion::try_open(tbl_res, region_bytes, &owner_plan).expect("region");
+        let mut fold = OwnerFold::try_open(
+            owner_plan,
+            region,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .expect("fold");
+        fold.fold_partition(part, store).expect("fold partition");
+        let owned = fold.finish().expect("finish");
+        let words = owned.words();
+        let total_bytes = usize::try_from(words[3]).expect("usize");
+        if total_bytes > 0 {
+            for rec in words[RUN_OFF / 8..(RUN_OFF + total_bytes) / 8].chunks_exact(desc.words) {
+                folded_rows.push((rec[count_off], CodeRepresentative::from_word(rec[rep_off])));
+            }
+        }
+    }
+    folded_rows
 }
 
 /// Exercises `K=10` and `K=1010` (`LIMIT 10 OFFSET 1000`) equal-count lexical
 /// ASC/DESC tie resolution across two persisted `OnPair`+`Pco` dictionaries
-/// and asserts bounded per-call views and full pool settlement.
-///
-/// # Panics
-///
-/// Panics if top-K winners disagree with ground truth, decoded views exceed
-/// one restart block, or pool reservations leak.
+/// using [`FrontLight`] + `T1` + [`OwnerFold`], asserting bounded per-call
+/// restart-block views and full pool settlement.
 fn verify_multi_dict_top_k_ties(
     build_session: &VortexSession,
     dict_a_owned: &[String],
@@ -652,53 +614,89 @@ fn verify_multi_dict_top_k_ties(
     dict_a_entry: &Arc<CachedFrontCodedFingerprintsEntry>,
     dict_b_entry: &Arc<CachedFrontCodedFingerprintsEntry>,
 ) {
-    use crate::oracle::fused::dictionary::countwalk::{
-        CompactFingerprintCollector, CompactHashBucketTable, DictGroupAggKind, DictValuesSlice,
-    };
-    use crate::oracle::memory::TrackedReservation;
     use datafusion::execution::memory_pool::MemoryPool;
+    use vortex::encodings::fastlanes::TileValidity;
     use vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
+
+    use crate::oracle::engine::block_store::BlockStore;
+    use crate::oracle::engine::front_light::{
+        CodeFingerprints, CodeKeyWindow, CodeWindow, DictEntryValidity, FrontCostFacts,
+        FrontDecision, FrontLight, FrontPlan,
+    };
+    use crate::oracle::engine::t1::{MachineFacts, T1, T1Plan};
+    use crate::oracle::engine::{RecordDesc, SlotKind};
+    use crate::oracle::memory::TrackedReservation;
 
     let (expected_counts, codes_a, codes_b) =
         build_multi_dict_tie_counts(dict_a_owned, dict_b_owned);
-    let aggs = vec![DictGroupAggKind::CountStar];
-    let counter_a = build_tie_slice_counter(dict_a_owned.len(), &codes_a);
-    let counter_b = build_tie_slice_counter(dict_b_owned.len(), &codes_b);
+    let desc = RecordDesc::try_new(3, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), true)
+        .expect("desc");
+    let front_plan = FrontPlan::single_str(
+        desc.clone(),
+        0,
+        Some(1),
+        None,
+        true,
+        4_096,
+        FrontCostFacts::reference(),
+    )
+    .expect("front plan");
 
     let topk_pool = RecordingMemoryPool::new(64 << 20);
     let topk_pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&topk_pool) as Arc<dyn MemoryPool>;
-    let mut collector = CompactFingerprintCollector::new(&aggs, 1);
-    let mut col_res = TrackedReservation::new("fc_restart_topk_col", &topk_pool_dyn);
-    for (entry, counter) in [(dict_a_entry, &counter_a), (dict_b_entry, &counter_b)] {
-        collector
-            .consume_live_codes_with_reservation(
-                DictValuesSlice::FrontCodedFingerprints(Arc::clone(entry)),
-                counter,
-                None,
-                Some((&mut col_res, 0)),
-            )
-            .expect("collect dict");
-    }
-    let (reg, parts, _, _) = collector.into_parts();
-    let regs = vec![reg];
-    let chunks = vec![(0_u32, parts.into_iter().next().expect("part 0"))];
-    let mut tbl = CompactHashBucketTable::new();
-    let mut tbl_res = TrackedReservation::new("fc_restart_topk_tbl", &topk_pool_dyn);
-    tbl.ingest_partition(&chunks, &mut tbl_res, 0, None)
-        .expect("ingest multi-dict partition");
+    let col_res = TrackedReservation::new("fc_restart_topk_col", &topk_pool_dyn);
+    let mut store = BlockStore::new(8, desc.words, col_res).expect("store");
+    let mut t1_buf = vec![0_u64; 16_384];
+    let t1_plan = T1Plan {
+        machine: MachineFacts::reference(),
+        pinned_partition_bits: Some(3),
+        ..T1Plan::default()
+    };
+    let mut t1 = T1::try_open(&mut t1_buf, &desc, t1_plan).expect("t1");
+    let mut front_buf = vec![0_u64; 4_096];
+    let mut fl = FrontLight::try_open(&mut front_buf, front_plan).expect("fl");
 
+    for (part_id, (entry, codes)) in [(dict_a_entry, &codes_a), (dict_b_entry, &codes_b)]
+        .into_iter()
+        .enumerate()
+    {
+        let fps: Arc<[[u64; 2]]> = Arc::from(entry.table.fingerprints.to_vec());
+        let kw = CodeKeyWindow {
+            codes,
+            validity: TileValidity::AllValid,
+            dict_len: entry.table.len(),
+            dict_id: u64::try_from(part_id + 1).expect("u64"),
+            dict_validity: DictEntryValidity::AllValid,
+            fingerprints: CodeFingerprints::ArcSlice(fps),
+        };
+        assert_eq!(
+            fl.consume(
+                CodeWindow {
+                    part_id: u32::try_from(part_id).expect("u32"),
+                    claim_rows: codes.len() as u64,
+                    window_rows: codes.len() as u64,
+                    bounds: 0..codes.len(),
+                    selection: None,
+                    keys: std::slice::from_ref(&kw),
+                },
+                &mut t1,
+                &mut store,
+            )
+            .expect("consume"),
+            FrontDecision::Consumed
+        );
+    }
+    fl.finish(&mut t1, &mut store).expect("finish fl");
+    t1.finish(&mut store).expect("finish t1");
+
+    let folded_rows = fold_multi_dict_store(&store, &desc, &topk_pool_dyn);
+
+    let entries = [dict_a_entry, dict_b_entry];
     for (limit, key_desc) in [(10_usize, false), (10, true), (1_010, false), (1_010, true)] {
         dict_a_entry.reset_resolve_block_calls();
         dict_b_entry.reset_resolve_block_calls();
-        let actual = run_compact_top_k_tie_query(
-            build_session,
-            &mut tbl,
-            &chunks,
-            &regs,
-            &topk_pool_dyn,
-            limit,
-            key_desc,
-        );
+        let actual =
+            resolve_engine_top_k_ties(build_session, &folded_rows, &entries, limit, key_desc);
         let mut expected: Vec<(Vec<u8>, u64)> = expected_counts
             .iter()
             .map(|(k, &v)| (k.clone(), v))
@@ -711,7 +709,7 @@ fn verify_multi_dict_top_k_ties(
         assert!(dict_a_entry.max_decoded_compressed_views_per_call() <= FRONT_CODE_BLOCK_SIZE);
         assert!(dict_b_entry.max_decoded_compressed_views_per_call() <= FRONT_CODE_BLOCK_SIZE);
     }
-    drop((tbl, tbl_res, chunks, regs, col_res));
+    drop(store);
     assert_eq!(
         topk_pool.reserved(),
         0,
@@ -2143,7 +2141,8 @@ fn make_governed_onpair_pco_entry(
     .with_pool_for_test(Arc::clone(pool));
     let memo_res =
         MemoryConsumer::new("bifrost-vortex-front-coded-restart-memo-test").register(pool);
-    *entry.block_memo.lock().expect("memo lock") = RestartBlockMemo::with_reservation(Some(memo_res));
+    *entry.block_memo.lock().expect("memo lock") =
+        RestartBlockMemo::with_reservation(Some(memo_res));
     entry
 }
 
@@ -2163,7 +2162,10 @@ async fn build_optional_retention_onpair_fixture(
                     "x".repeat(480)
                 )
             } else {
-                format!("https://ret.example.test/{tag}/blk-{:02}/item-{i:04}-payload", i / 32)
+                format!(
+                    "https://ret.example.test/{tag}/blk-{:02}/item-{i:04}-payload",
+                    i / 32
+                )
             }
         })
         .collect();
@@ -2203,6 +2205,67 @@ fn assert_resolve_eq(
         .unwrap_or_else(|e| panic!("resolve code {code} failed: {e}"));
 }
 
+/// Asserts `scratch` holds zero `PcoScratchPool` and zero parked recycler buffers.
+fn assert_no_pco_pool(scratch: &FrontCodedResolveScratch) {
+    assert!(!scratch.has_pco_scratch_pool());
+    assert_eq!(scratch.optional_reserved_bytes(), 0);
+    assert_eq!(scratch.recycler_bytes().0, 0);
+}
+
+/// Verifies optional + mandatory refusal leave zero PCO scratch pool or parked buffers.
+fn verify_pco_scratch_pool_refusal(persisted: &vortex::array::ArrayRef, owned: &[String]) {
+    use datafusion::execution::memory_pool::MemoryPool;
+
+    let tight_ok = RecordingMemoryPool::new(1_024);
+    let tight_ok_dyn: Arc<dyn MemoryPool> = Arc::clone(&tight_ok) as Arc<dyn MemoryPool>;
+    let tight_entry = make_governed_onpair_pco_entry(persisted, owned, &tight_ok_dyn);
+    let mut tight_scratch = tight_entry.resolution_scratch();
+    for &code in &[10_u32, 42_u32] {
+        assert_resolve_eq(&tight_entry, owned, code, &mut tight_scratch);
+        assert_no_pco_pool(&tight_scratch);
+    }
+    drop((tight_scratch, tight_entry));
+    assert_eq!(tight_ok.reserved(), 0);
+
+    let tiny_pool = RecordingMemoryPool::new(256);
+    let tiny_dyn: Arc<dyn MemoryPool> = Arc::clone(&tiny_pool) as Arc<dyn MemoryPool>;
+    let tiny_entry = make_governed_onpair_pco_entry(persisted, owned, &tiny_dyn);
+    let mut tiny_scratch = tiny_entry.resolution_scratch();
+    let err = tiny_entry
+        .with_resolved_entry_bytes(10, &mut tiny_scratch, |_| ())
+        .expect_err("256-byte pool must refuse 512-byte transient view decode");
+    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+    assert_no_pco_pool(&tiny_scratch);
+    assert_eq!(tiny_pool.reserved(), 0);
+    drop((tiny_scratch, tiny_entry));
+    assert_eq!(tiny_pool.reserved(), 0);
+}
+
+/// Verifies warm `PcoScratchPool` + recycler eviction releases both completely.
+fn verify_pco_scratch_pool_eviction(
+    persisted: &vortex::array::ArrayRef,
+    owned: &[String],
+    expected_opt: usize,
+) {
+    use datafusion::execution::memory_pool::MemoryPool;
+
+    let evict_cap = expected_opt + 16 * 1024;
+    let evict_pool = RecordingMemoryPool::new(evict_cap);
+    let evict_dyn: Arc<dyn MemoryPool> = Arc::clone(&evict_pool) as Arc<dyn MemoryPool>;
+    let evict_entry = make_governed_onpair_pco_entry(persisted, owned, &evict_dyn);
+    let mut evict_scratch = evict_entry.resolution_scratch();
+    for &code in &[10_u32, 42_u32] {
+        assert_resolve_eq(&evict_entry, owned, code, &mut evict_scratch);
+    }
+    assert!(evict_scratch.has_pco_scratch_pool());
+    assert!(evict_scratch.recycler_bytes().0 > 0);
+    let pin = pin_pool_headroom(&evict_pool, evict_cap, 200);
+    assert_resolve_eq(&evict_entry, owned, 224, &mut evict_scratch);
+    assert_no_pco_pool(&evict_scratch);
+    drop((pin, evict_scratch, evict_entry));
+    assert_eq!(evict_pool.reserved(), 0);
+}
+
 /// Verifies `PcoScratchPool` retention is explicitly charged under the query
 /// memory pool when admitted, never pre-attached before consumer completion,
 /// and completely detached/released on both admission refusal and eviction so
@@ -2220,15 +2283,11 @@ async fn front_coded_pco_scratch_pool_charged_and_released_on_refusal_and_evicti
     )
     .await;
 
-    // 1. Generous pool: no PcoScratchPool before/during first consumer; admitted
-    //    after return with exact recycler + PCO_SCRATCH_POOL_RETAINED_BYTES charge.
     let gen_pool = RecordingMemoryPool::new(64 << 20);
     let gen_dyn: Arc<dyn MemoryPool> = Arc::clone(&gen_pool) as Arc<dyn MemoryPool>;
     let entry = make_governed_onpair_pco_entry(&persisted, &owned, &gen_dyn);
     let mut scratch = entry.resolution_scratch();
-    assert!(!scratch.has_pco_scratch_pool());
-    assert_eq!(scratch.optional_reserved_bytes(), 0);
-    assert_eq!(scratch.recycler_bytes(), (0, 0));
+    assert_no_pco_pool(&scratch);
 
     let mut reserved_during_consumer = 0_usize;
     entry
@@ -2237,12 +2296,9 @@ async fn front_coded_pco_scratch_pool_charged_and_released_on_refusal_and_evicti
             reserved_during_consumer = gen_pool.reserved();
         })
         .expect("cold resolve on generous pool");
-    assert!(
-        reserved_during_consumer < PCO_SCRATCH_POOL_RETAINED_BYTES,
-        "optional PCO + recycler credit must not be reserved before consumer completes (got {reserved_during_consumer})"
-    );
+    assert!(reserved_during_consumer < PCO_SCRATCH_POOL_RETAINED_BYTES);
     let (_, delta_req) = scratch.recycler_bytes();
-    assert!(delta_req > 0, "compressed OnPair+PCO decode must exercise recycler");
+    assert!(delta_req > 0);
     let expected_opt = delta_req.next_power_of_two() + PCO_SCRATCH_POOL_RETAINED_BYTES;
     assert!(scratch.has_pco_scratch_pool());
     assert_eq!(scratch.optional_reserved_bytes(), expected_opt);
@@ -2250,58 +2306,13 @@ async fn front_coded_pco_scratch_pool_charged_and_released_on_refusal_and_evicti
 
     assert_resolve_eq(&entry, &owned, 42, &mut scratch);
     let (parked_warm, _) = scratch.recycler_bytes();
-    assert!(parked_warm > 0, "admitted recycler must retain parked decode buffers");
+    assert!(parked_warm > 0);
     assert!(scratch.optional_reserved_bytes() >= parked_warm + PCO_SCRATCH_POOL_RETAINED_BYTES);
     drop((scratch, entry));
     assert_eq!(gen_pool.reserved(), 0);
 
-    // 2. Optional refusal + mandatory refusal: ZERO PcoScratchPool & ZERO parked buffers.
-    let tight_ok = RecordingMemoryPool::new(1_024);
-    let tight_ok_dyn: Arc<dyn MemoryPool> = Arc::clone(&tight_ok) as Arc<dyn MemoryPool>;
-    let tight_entry = make_governed_onpair_pco_entry(&persisted, &owned, &tight_ok_dyn);
-    let mut tight_scratch = tight_entry.resolution_scratch();
-    for &code in &[10_u32, 42_u32] {
-        assert_resolve_eq(&tight_entry, &owned, code, &mut tight_scratch);
-        assert!(!tight_scratch.has_pco_scratch_pool());
-        assert_eq!(tight_scratch.optional_reserved_bytes(), 0);
-        assert_eq!(tight_scratch.recycler_bytes().0, 0);
-    }
-    drop((tight_scratch, tight_entry));
-    assert_eq!(tight_ok.reserved(), 0);
-
-    let tiny_pool = RecordingMemoryPool::new(256);
-    let tiny_dyn: Arc<dyn MemoryPool> = Arc::clone(&tiny_pool) as Arc<dyn MemoryPool>;
-    let tiny_entry = make_governed_onpair_pco_entry(&persisted, &owned, &tiny_dyn);
-    let mut tiny_scratch = tiny_entry.resolution_scratch();
-    let err = tiny_entry
-        .with_resolved_entry_bytes(10, &mut tiny_scratch, |_| ())
-        .expect_err("256-byte pool must refuse 512-byte transient view decode");
-    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
-    assert!(!tiny_scratch.has_pco_scratch_pool());
-    assert_eq!(tiny_scratch.optional_reserved_bytes(), 0);
-    assert_eq!(tiny_scratch.recycler_bytes().0, 0);
-    assert_eq!(tiny_pool.reserved(), 0);
-    drop((tiny_scratch, tiny_entry));
-    assert_eq!(tiny_pool.reserved(), 0);
-
-    // 3. Eviction of warm scratch releases BOTH recycler AND PcoScratchPool completely.
-    let evict_cap = expected_opt + 16 * 1024;
-    let evict_pool = RecordingMemoryPool::new(evict_cap);
-    let evict_dyn: Arc<dyn MemoryPool> = Arc::clone(&evict_pool) as Arc<dyn MemoryPool>;
-    let evict_entry = make_governed_onpair_pco_entry(&persisted, &owned, &evict_dyn);
-    let mut evict_scratch = evict_entry.resolution_scratch();
-    for &code in &[10_u32, 42_u32] {
-        assert_resolve_eq(&evict_entry, &owned, code, &mut evict_scratch);
-    }
-    assert!(evict_scratch.has_pco_scratch_pool());
-    assert!(evict_scratch.recycler_bytes().0 > 0);
-    let pin = pin_pool_headroom(&evict_pool, evict_cap, 200);
-    assert_resolve_eq(&evict_entry, &owned, 224, &mut evict_scratch);
-    assert!(!evict_scratch.has_pco_scratch_pool());
-    assert_eq!(evict_scratch.optional_reserved_bytes(), 0);
-    assert_eq!(evict_scratch.recycler_bytes().0, 0);
-    drop((pin, evict_scratch, evict_entry));
-    assert_eq!(evict_pool.reserved(), 0);
+    verify_pco_scratch_pool_refusal(&persisted, &owned);
+    verify_pco_scratch_pool_eviction(&persisted, &owned, expected_opt);
 }
 
 /// Verifies that warm optional retention on an active enclosing scratch, an
@@ -2394,16 +2405,64 @@ fn verify_warm_optional_reclaim_across_nested_and_sibling_scratches(
     assert_eq!(pool.reserved(), 0);
 }
 
+/// Measures the warm optional reserve requirement on `persisted` and verifies
+/// simultaneous cold resolutions succeed under a tight grant excluding it.
+fn verify_simultaneous_cold_resolve_under_tight_grant(
+    persisted: &vortex::array::ArrayRef,
+    owned: &[String],
+) -> usize {
+    use datafusion::execution::memory_pool::MemoryPool;
+    use vortex::array::arrays::varbinview::BinaryView;
+    use vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
+
+    let probe_pool = RecordingMemoryPool::new(64 << 20);
+    let probe_dyn: Arc<dyn MemoryPool> = Arc::clone(&probe_pool) as Arc<dyn MemoryPool>;
+    let probe_entry = make_governed_onpair_pco_entry(persisted, owned, &probe_dyn);
+    let mut probe_scratch = probe_entry.resolution_scratch();
+    probe_entry
+        .with_resolved_entry_bytes(10, &mut probe_scratch, |_| ())
+        .expect("probe resolve");
+    let optional_reserve = probe_scratch.optional_reserved_bytes();
+    drop((probe_scratch, probe_entry));
+    assert_eq!(probe_pool.reserved(), 0);
+
+    let peak_a = FRONT_CODE_BLOCK_SIZE * std::mem::size_of::<BinaryView>() + owned[10].len();
+    let peak_b = FRONT_CODE_BLOCK_SIZE * std::mem::size_of::<BinaryView>() + owned[74].len();
+    let tight_grant = peak_a + peak_b + 128;
+    assert!(
+        tight_grant < optional_reserve,
+        "tight grant ({tight_grant}) must strictly exclude optional reserve ({optional_reserve})"
+    );
+    let tight_pool = RecordingMemoryPool::new(tight_grant);
+    let tight_dyn: Arc<dyn MemoryPool> = Arc::clone(&tight_pool) as Arc<dyn MemoryPool>;
+    let entry = make_governed_onpair_pco_entry(persisted, owned, &tight_dyn);
+    let (mut scratch_a, mut scratch_b) = (entry.resolution_scratch(), entry.resolution_scratch());
+    let both_distinct = entry
+        .with_resolved_entry_bytes(10, &mut scratch_a, |opt_a| {
+            let bytes_a = opt_a.expect("code 10 valid");
+            assert_eq!(bytes_a, owned[10].as_bytes());
+            entry.with_resolved_entry_bytes(74, &mut scratch_b, |opt_b| {
+                let bytes_b = opt_b.expect("code 74 valid");
+                assert_eq!(bytes_b, owned[74].as_bytes());
+                bytes_a != bytes_b
+            })
+        })
+        .expect("outer simultaneous cold resolve must succeed")
+        .expect("inner simultaneous cold resolve must succeed without false OOM");
+    assert!(both_distinct);
+    assert_no_pco_pool(&scratch_a);
+    assert_no_pco_pool(&scratch_b);
+    drop((scratch_a, scratch_b, entry));
+    assert_eq!(tight_pool.reserved(), 0);
+    optional_reserve
+}
+
 /// Verifies TWO simultaneous cold front-coded resolutions succeed cleanly
 /// under a tight grant that fits both mandatory decode peaks while excluding
 /// optional recycler/PCO reserves, and that warm optional retention is
 /// reclaimable across nested, idle-sibling, and cross-entry mandatory decodes.
 #[tokio::test]
 async fn front_coded_simultaneous_cold_resolutions_reclaim_optional_retention() {
-    use datafusion::execution::memory_pool::MemoryPool;
-    use vortex::array::arrays::varbinview::BinaryView;
-    use vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
-
     let session = oracle_vortex_session();
     let (owned_a, persisted_a) = build_optional_retention_onpair_fixture(
         &session,
@@ -2419,58 +2478,8 @@ async fn front_coded_simultaneous_cold_resolutions_reclaim_optional_retention() 
         "sim-b",
     )
     .await;
-
-    // Measure optional reserve requirement so the tight grant strictly excludes it.
-    let probe_pool = RecordingMemoryPool::new(64 << 20);
-    let probe_dyn: Arc<dyn MemoryPool> = Arc::clone(&probe_pool) as Arc<dyn MemoryPool>;
-    let probe_entry = make_governed_onpair_pco_entry(&persisted_a, &owned_a, &probe_dyn);
-    let mut probe_scratch = probe_entry.resolution_scratch();
-    probe_entry
-        .with_resolved_entry_bytes(10, &mut probe_scratch, |_| ())
-        .expect("probe resolve");
-    let optional_reserve = probe_scratch.optional_reserved_bytes();
-    drop((probe_scratch, probe_entry));
-    assert_eq!(probe_pool.reserved(), 0);
-
-    // Grant fits both mandatory decode peaks (transient views + entry bytes)
-    // while strictly excluding optional recycler + PCO pool reserve.
-    let mandatory_peak_a = FRONT_CODE_BLOCK_SIZE * std::mem::size_of::<BinaryView>()
-        + owned_a[10].len();
-    let mandatory_peak_b = FRONT_CODE_BLOCK_SIZE * std::mem::size_of::<BinaryView>()
-        + owned_a[74].len();
-    let tight_grant = mandatory_peak_a + mandatory_peak_b + 128;
-    assert!(
-        tight_grant < optional_reserve,
-        "tight grant ({tight_grant}) must strictly exclude optional reserve ({optional_reserve})"
-    );
-
-    let tight_pool = RecordingMemoryPool::new(tight_grant);
-    let tight_dyn: Arc<dyn MemoryPool> = Arc::clone(&tight_pool) as Arc<dyn MemoryPool>;
-    let entry = make_governed_onpair_pco_entry(&persisted_a, &owned_a, &tight_dyn);
-    let mut scratch_a = entry.resolution_scratch();
-    let mut scratch_b = entry.resolution_scratch();
-    let both_distinct = entry
-        .with_resolved_entry_bytes(10, &mut scratch_a, |opt_a| {
-            let bytes_a = opt_a.expect("code 10 valid");
-            assert_eq!(bytes_a, owned_a[10].as_bytes());
-            entry.with_resolved_entry_bytes(74, &mut scratch_b, |opt_b| {
-                let bytes_b = opt_b.expect("code 74 valid");
-                assert_eq!(bytes_b, owned_a[74].as_bytes());
-                bytes_a != bytes_b
-            })
-        })
-        .expect("outer simultaneous cold resolve must succeed")
-        .expect("inner simultaneous cold resolve must succeed without false OOM");
-    assert!(both_distinct);
-    assert!(!scratch_a.has_pco_scratch_pool());
-    assert!(!scratch_b.has_pco_scratch_pool());
-    assert_eq!(scratch_a.optional_reserved_bytes(), 0);
-    assert_eq!(scratch_b.optional_reserved_bytes(), 0);
-    assert_eq!(scratch_a.recycler_bytes().0, 0);
-    assert_eq!(scratch_b.recycler_bytes().0, 0);
-    drop((scratch_a, scratch_b, entry));
-    assert_eq!(tight_pool.reserved(), 0);
-
+    let optional_reserve =
+        verify_simultaneous_cold_resolve_under_tight_grant(&persisted_a, &owned_a);
     verify_warm_optional_reclaim_across_nested_and_sibling_scratches(
         &persisted_a,
         &owned_a,

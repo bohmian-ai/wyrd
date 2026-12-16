@@ -575,6 +575,7 @@ fn assert_pass2_dict_oob_behavior(
         vortex_source: dummy_source,
         raw_schema: Arc::clone(&dummy_schema),
         group_scan_cols: vec![(0, DataType::Int64)],
+        group_computed_cols: Vec::new(),
         scalar_group_pos: 0,
         riders: Vec::new(),
         admission_spec,
@@ -600,14 +601,18 @@ fn assert_pass2_dict_oob_behavior(
         cancel: None,
         diag: None,
     };
-    let err2 = try_probe_dict_primitive(oob_dict, &Validity::AllValid, 0, true, &mut bctx)
+    let mut pctx = bctx.probe_ctx();
+    let err2 = try_probe_dict_primitive(oob_dict, &Validity::AllValid, 0, true, &mut pctx)
         .expect_err("Pass 2 must reject valid out-of-bounds dictionary code");
     assert!(
         matches!(err2, DataFusionError::Execution(_)),
         "expected Execution error in Pass 2, got {err2:?}"
     );
     bctx.admitted_rows.clear();
-    let ok2 = try_probe_dict_primitive(oob_null_dict, &Validity::AllValid, 0, true, &mut bctx)
+    let ok2 = {
+        let mut pctx = bctx.probe_ctx();
+        try_probe_dict_primitive(oob_null_dict, &Validity::AllValid, 0, true, &mut pctx)
+    }
         .expect("Pass 2 must ignore NULL-masked OOB code");
     assert!(ok2);
     assert_eq!(bctx.admitted_rows.as_slice(), &[0_u32, 1_u32]);

@@ -35,9 +35,7 @@ use super::{
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::oracle::exec::HotObjects;
 use crate::oracle::fused::dictionary::countwalk::{
-    CompactEmitOpts, CompactLateReduceCtx, CompactTopKCandidate, CompactWorkerRegistry,
-    DictGroupAccumulator, DictGroupAggKind, DictRegistry, DictTopKSpec, DictValuesSlice,
-    compact_candidates_allocated_bytes, reduce_and_emit_compact_top_k_candidates,
+    CodeCountsView, DictGroupAccumulator, DictGroupAggKind, DictTopKSpec, DictValuesSlice,
 };
 use crate::oracle::fused::memory::FusedReservation;
 use crate::oracle::fused::spec::AggregateOutputMode;
@@ -874,9 +872,6 @@ fn build_retained_flat_dict_partial(
     pool: &Arc<dyn MemoryPool>,
 ) -> (DictGroupAccumulator, FusedReservation) {
     use vortex::buffer::Buffer;
-    use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
-
-    use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
 
     let n = 20_000_usize;
     let mut offsets: Vec<u32> = Vec::with_capacity(n + 1);
@@ -900,19 +895,19 @@ fn build_retained_flat_dict_partial(
             reservation: None,
         },
     )));
-    let mut counter = SliceCodeCounter::default();
-    counter.prepare_for_dict(n);
-    let codes: Vec<u32> = (0..n)
+    let counts = vec![1_u32; n];
+    let touched: Vec<u32> = (0..n)
         .map(|i| u32::try_from(i).expect("code fits u32"))
         .collect();
-    counter
-        .consume_tile(PrimitiveTile {
-            values: &codes,
-            validity: TileValidity::AllValid,
-        })
-        .expect("consume tile");
+    let view = CodeCountsView {
+        counts: &counts,
+        touched: &touched,
+        live_code_count: n,
+        null_count: 0,
+        is_dense: true,
+    };
     let mut acc = DictGroupAccumulator::new(aggs);
-    acc.consume_live_codes(slice, &counter, source_field, None, None, None)
+    acc.consume_live_codes(slice, &view, source_field, None, None, None)
         .expect("consume live codes");
     assert_eq!(
         acc.keys().arena().allocated_bytes(),
@@ -1170,6 +1165,10 @@ async fn verify_controlled_store_in_flight_cancellation(
         0,
         "cancelled execution must settle PeakTrackingPool reserved bytes to 0"
     );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while controlled_park.current_active() != 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert_eq!(
         controlled_park.current_active(),
         0,
@@ -1779,6 +1778,407 @@ async fn live_active_stream_drop_cancels_in_flight_workers_with_closed_gate_and_
         0,
         "active stream drop must drain all parked object-store reads to 0"
     );
+}
+
+/// Runs one `FrontLightWorkerState` over `(vals, codes, validity)` and merges via `OwnerFold`.
+fn run_fl_local_counter_merge(
+    aggs: Vec<DictGroupAggKind>,
+    vals: vortex::array::ArrayRef,
+    codes: vortex::array::ArrayRef,
+    validity: vortex::array::validity::Validity,
+) -> BTreeMap<Option<String>, (i64, i64)> {
+    run_fl_worker_merge(aggs, vals, codes, validity, false).0
+}
+
+fn make_fl_worker_test_shared(
+    aggs: Vec<DictGroupAggKind>,
+    use_4w_layout: bool,
+    pool: &Arc<dyn MemoryPool>,
+) -> (
+    Arc<FusedDictGroupSpec>,
+    Arc<super::EngineCountLayout>,
+    Arc<super::FrontLightScanShared>,
+) {
+    use super::{
+        EngineCountLayout, FRONT_LIGHT_PBITS, FrontLightScanShared, MorselScheduler,
+        SharedFileScanPool,
+    };
+    use crate::oracle::engine::t1::T1Plan;
+
+    let mut spec = make_spec(
+        &Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)])),
+        Vec::new(),
+        &VortexSession::empty(),
+        AggregateOutputMode::Final,
+    );
+    let mut out_fields = vec![Field::new("url", DataType::Utf8, true)];
+    for (idx, _) in aggs.iter().enumerate() {
+        out_fields.push(Field::new(format!("c{idx}"), DataType::Int64, false));
+    }
+    spec.aggs = aggs;
+    spec.output_schema = Arc::new(Schema::new(out_fields));
+    let spec = Arc::new(spec);
+    let lay = Arc::new(if use_4w_layout {
+        let l =
+            EngineCountLayout::try_new_with_config(&spec, &spec.file_scan_config, None, None, None)
+                .expect("4w lay");
+        assert_eq!((l.desc.words, l.desc.key_words), (4, 2));
+        assert!(l.desc.validity.is_none());
+        l
+    } else {
+        EngineCountLayout::try_new(&spec, None, None).expect("lay")
+    });
+    let shared = Arc::new(FrontLightScanShared {
+        scheduler: Arc::new(MorselScheduler::new(&spec.file_scan_config, 1)),
+        scan_pool: Arc::new(SharedFileScanPool::empty()),
+        parallel_row_range: false,
+        vortex_source: Arc::clone(&spec.vortex_source),
+        file_scan_config: spec.file_scan_config.clone(),
+        key_scan_cols: vec![0],
+        key_fields: vec![Arc::clone(&spec.source_field)],
+        layout: Arc::clone(&lay),
+        object_store: Arc::new(InMemory::new()),
+        cancel: None,
+        work_diag: None,
+        substrate: None,
+        pool: Arc::clone(pool),
+        next_part_id: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        allow_fp_only: false,
+        t1_plan: T1Plan::default(),
+        pbits: FRONT_LIGHT_PBITS,
+        t1_words: 4_096,
+        front_words: 1_024,
+        slab_depot: crate::oracle::engine::block_store::SlabDepot::new(),
+        worker_barrier: None,
+        active_workers: None,
+    });
+    (spec, lay, shared)
+}
+
+/// Helper running `FrontLightWorkerState` with optional 4-word non-nullable layout,
+/// returning `(group_map, worker_null_rows)`.
+fn run_fl_worker_merge(
+    aggs: Vec<DictGroupAggKind>,
+    vals: vortex::array::ArrayRef,
+    codes: vortex::array::ArrayRef,
+    validity: vortex::array::validity::Validity,
+    use_4w_layout: bool,
+) -> (BTreeMap<Option<String>, (i64, i64)>, u64) {
+    use super::{
+        FRONT_LIGHT_PARTS, FrontLightWorkerState, LocalCodeCounter, LocalFrontLightFpFold,
+        WorkerScanCounts,
+    };
+    use crate::oracle::engine::t1::{T1, T1Plan};
+    use crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage;
+    use vortex::array::VortexSessionExecute as _;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let (spec, lay, shared) = make_fl_worker_test_shared(aggs, use_4w_layout, &pool);
+    let (mut t1_buf, mut fl_buf) = (vec![0_u64; 4_096], vec![0_u64; 1_024]);
+    let mut w = FrontLightWorkerState {
+        shared: &shared,
+        t1: T1::try_open(&mut t1_buf, &lay.desc, T1Plan::default()).expect("t1"),
+        front: crate::oracle::engine::front_light::FrontLight::try_open(
+            &mut fl_buf,
+            lay.front_plan.clone(),
+        )
+        .expect("fl"),
+        store: crate::oracle::engine::block_store::BlockStore::new(
+            FRONT_LIGHT_PARTS,
+            lay.desc.words,
+            FusedReservation::new("b", &pool),
+        )
+        .expect("bs"),
+        lane: PreparedLaneStorage::try_new(Some(FusedReservation::new("l", &pool))).expect("ln"),
+        ctx: spec.vortex_source.vortex_session().create_execution_ctx(),
+        dict_cache: HashMap::new(),
+        tuple_part_cache: HashMap::new(),
+        local_parts: Vec::new(),
+        fl_code_counter: LocalCodeCounter::new(),
+        fl_counter_res: FusedReservation::new("c", &pool),
+        local_fp_fold: LocalFrontLightFpFold::new(),
+        active_front_id_key: None,
+        fc_scratch: None,
+        scan_counts: WorkerScanCounts::default(),
+        segments_scanned: 0,
+        input_rows: 0,
+        null_rows: 0,
+        multi_u32_scratch: vec![[0_u32; 1_024]],
+        multi_mask_scratch: vec![[false; 1_024]],
+    };
+    assert!(
+        w.try_consume_single_dict_leaf(&vals, codes, &[validity])
+            .expect("consume")
+    );
+    w.flush_local_code_counter().expect("flush");
+    let null_rows = w.null_rows;
+    let (mut st, mut t1, local_parts) = (w.store, w.t1, w.local_parts);
+    if use_4w_layout {
+        w.front.finish(&mut t1, &mut st).expect("fl finish");
+    }
+    t1.finish(&mut st).expect("t1 finish");
+    let _ = w.fl_counter_res.sync_exact(0);
+    drop((
+        w.lane,
+        w.fl_counter_res,
+        w.dict_cache,
+        w.local_fp_fold,
+        shared,
+    ));
+    (
+        merge_fl_worker_store_to_map(st, local_parts, lay, spec, &pool),
+        null_rows,
+    )
+}
+
+/// Folds a single worker [`BlockStore`] through `OwnerFold` into `(key -> (c0, c1))`.
+fn merge_fl_worker_store_to_map(
+    st: crate::oracle::engine::block_store::BlockStore,
+    local_parts: Vec<(u32, super::WorkerPartEntry)>,
+    lay: Arc<super::EngineCountLayout>,
+    spec: Arc<FusedDictGroupSpec>,
+    pool: &Arc<dyn MemoryPool>,
+) -> BTreeMap<Option<String>, (i64, i64)> {
+    use super::{
+        CombinedBlockStores, EngineMergeShared, FRONT_LIGHT_PARTS, FRONT_LIGHT_PBITS,
+        MergeWorkerOut, fold_engine_partition,
+    };
+
+    let mut parts_by_id: Vec<_> = (0..local_parts.len()).map(|_| None).collect();
+    for (pid, entry) in local_parts {
+        parts_by_id[pid as usize] = entry.into_single();
+    }
+    let merge_shared = EngineMergeShared {
+        stores: vec![st],
+        parts_by_id,
+        layout: lay,
+        spec,
+        pbits: FRONT_LIGHT_PBITS,
+        top_k: None,
+        global_floor: None,
+        next_part: std::sync::atomic::AtomicUsize::new(0),
+        cancel: CancellationToken::new(),
+        cancel_flag: crate::oracle::engine::topk::CancelFlag::new(CancellationToken::new()),
+        pool: Arc::clone(pool),
+        work_diag: None,
+        render_metrics: None,
+    };
+    let combined = CombinedBlockStores {
+        stores: &merge_shared.stores,
+    };
+    let (mut fc_scratch, mut reusable, mut out) = (None, None, MergeWorkerOut::new("m", pool));
+    for p in 0..FRONT_LIGHT_PARTS {
+        fold_engine_partition(
+            (0, p, 64),
+            &combined,
+            &merge_shared,
+            &mut fc_scratch,
+            &mut reusable,
+            &mut out,
+        )
+        .expect("fold");
+    }
+    let mut map = BTreeMap::new();
+    for rb in &out.batches {
+        let ks = rb
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("ks");
+        let c0 = rb
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("c0");
+        let c1 = rb
+            .columns()
+            .get(2)
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>());
+        for row in 0..rb.num_rows() {
+            let k = (!ks.is_null(row)).then(|| ks.value(row).to_owned());
+            let v1 = c1.map_or(c0.value(row), |a| a.value(row));
+            map.insert(k, (c0.value(row), v1));
+        }
+    }
+    drop((out, reusable, merge_shared));
+    assert_eq!(pool.reserved(), 0);
+    map
+}
+
+#[test]
+fn test_local_code_counter_record_tile_and_zero_sort_drain() {
+    use super::LocalCodeCounter;
+    use vortex::encodings::fastlanes::TileValidity;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
+    let mut res = FusedReservation::new("lcc", &pool);
+    let mut counter = LocalCodeCounter::new();
+    counter
+        .reset_for_dict((0, 1, 0), 128, &mut res)
+        .expect("dense reset");
+    let fps: Vec<[u64; 2]> = (0_u64..128).map(|i| [i, 1]).collect();
+    assert_eq!(
+        counter
+            .record_tile(128, &[5, 2, 5], TileValidity::AllValid)
+            .expect("t1"),
+        (0, 3)
+    );
+    assert_eq!(
+        counter
+            .record_tile(128, &[9, 9], TileValidity::AllNull)
+            .expect("t2"),
+        (2, 0)
+    );
+    assert_eq!(
+        counter
+            .record_tile(128, &[2, 7, 8], TileValidity::Mask(&[false, true]))
+            .expect("t3"),
+        (2, 1)
+    );
+    let mut got = Vec::new();
+    counter
+        .for_each_live_and_clear(Some(&fps), None, |c, n| {
+            got.push((c, n));
+            Ok(())
+        })
+        .expect("drain1");
+    got.sort_unstable();
+    assert_eq!(got, vec![(2, 1), (5, 2), (7, 1)]);
+    assert!(counter.is_empty());
+
+    let seq_codes: Vec<u32> = (0..64).collect();
+    assert_eq!(
+        counter
+            .record_tile(128, &seq_codes, TileValidity::AllValid)
+            .expect("seq"),
+        (0, 64)
+    );
+    got.clear();
+    counter
+        .for_each_live_and_clear(Some(&fps), None, |c, n| {
+            got.push((c, n));
+            Ok(())
+        })
+        .expect("drain2");
+    assert_eq!(got.len(), 64);
+    assert!(
+        counter
+            .record_tile(128, &[128], TileValidity::AllValid)
+            .is_err()
+    );
+
+    let big_len = crate::oracle::engine::countwalk::PERCODE_CODE_DOMAIN + 64;
+    let last_code = u32::try_from(big_len - 1).expect("u32");
+    counter
+        .reset_for_dict((0, 2, 0), big_len, &mut res)
+        .expect("sparse reset");
+    assert_eq!(
+        counter
+            .record_tile(big_len, &[last_code, 10, last_code], TileValidity::AllValid)
+            .expect("sp"),
+        (0, 3)
+    );
+    let mut sorted = Vec::new();
+    counter.drain_into(&mut sorted);
+    assert_eq!(sorted, vec![(10, 1), (last_code, 2)]);
+    drop(counter);
+    let _ = res.sync_exact(0);
+    drop(res);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
+fn test_front_light_local_counter_direct_drain_count_star_and_count_col() {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+
+    let dict_vals: Vec<Option<&str>> = (0..4_096)
+        .map(|i| {
+            if i == 1 {
+                None
+            } else {
+                Some(if i % 2 == 0 { "even" } else { "odd" })
+            }
+        })
+        .collect();
+    let vals = VarBinViewArray::from_iter(
+        dict_vals,
+        vortex::dtype::DType::Utf8(vortex::dtype::Nullability::Nullable),
+    )
+    .into_array();
+    let codes = PrimitiveArray::from_iter([0_u32, 1, 2, 3, 0, 1]).into_array();
+    let validity = Validity::Array(
+        vortex::array::arrays::BoolArray::from_iter([true, true, true, false, true, true])
+            .into_array(),
+    );
+
+    let map_star = run_fl_local_counter_merge(
+        vec![DictGroupAggKind::CountStar],
+        vals.clone(),
+        codes.clone(),
+        validity.clone(),
+    );
+    assert_eq!(map_star.get(&Some("even".to_owned())), Some(&(3, 3)));
+    assert_eq!(map_star.get(&None), Some(&(3, 3)));
+
+    let map_both = run_fl_local_counter_merge(
+        vec![DictGroupAggKind::CountStar, DictGroupAggKind::CountSameCol],
+        vals,
+        codes,
+        validity,
+    );
+    assert_eq!(map_both.get(&Some("even".to_owned())), Some(&(3, 3)));
+    assert_eq!(map_both.get(&None), Some(&(3, 0)));
+}
+
+#[test]
+fn test_front_light_local_counter_sparse_domain_direct_drain() {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+
+    let big_len = crate::oracle::engine::countwalk::PERCODE_CODE_DOMAIN + 32;
+    let dict_vals: Vec<String> = (0..big_len)
+        .map(|i| {
+            if i == 5 || i == big_len - 1 {
+                "hot".to_owned()
+            } else {
+                format!("k-{i}")
+            }
+        })
+        .collect();
+    let vals = VarBinViewArray::from_iter_str(dict_vals.iter().map(String::as_str)).into_array();
+    let last_code = u32::try_from(big_len - 1).expect("u32");
+    let codes = PrimitiveArray::from_iter([5_u32, last_code, 7, 5]).into_array();
+    let map = run_fl_local_counter_merge(
+        vec![DictGroupAggKind::CountStar],
+        vals,
+        codes,
+        Validity::AllValid,
+    );
+    assert_eq!(map.get(&Some("hot".to_owned())), Some(&(3, 3)));
+    assert_eq!(map.get(&Some("k-7".to_owned())), Some(&(1, 1)));
+}
+
+#[test]
+fn test_front_light_compact_4_word_count_star_with_nulls() {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{BoolArray, PrimitiveArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+
+    let vals = VarBinViewArray::from_iter(
+        [Some("a"), None, Some("b")],
+        vortex::dtype::DType::Utf8(vortex::dtype::Nullability::Nullable),
+    )
+    .into_array();
+    let codes = PrimitiveArray::from_iter([0_u32, 1, 2, 0, 2]).into_array();
+    let val = Validity::Array(BoolArray::from_iter([true, true, true, false, true]).into_array());
+    let (map, null_rows) =
+        run_fl_worker_merge(vec![DictGroupAggKind::CountStar], vals, codes, val, true);
+    assert_eq!(null_rows, 2);
+    assert_eq!(map.get(&Some("a".to_owned())), Some(&(1, 1)));
+    assert_eq!(map.get(&Some("b".to_owned())), Some(&(2, 2)));
 }
 
 include!("tests/top_k.rs");

@@ -165,7 +165,7 @@ struct MergeWorkerState<'a> {
     /// Optional shared monotonic global Top-K count floor across key-disjoint
     /// radix partitions when `per_part_top_k.is_some()` and compatible with
     /// `per_part_having_floor`.
-    top_k_global_floor: Option<&'a CompactGlobalCountFloor>,
+    top_k_global_floor: Option<&'a RadixTopKGlobalFloor>,
     /// Precomputed flag indicating whether any source accumulator carries
     /// derived `Fp128` group keys.
     is_derived_fp: bool,
@@ -298,7 +298,7 @@ impl MergeWorkerState<'_> {
     fn effective_top_k_having_floor(&self, tk: DictTopKSpec) -> Option<DictHavingCountFloor> {
         let global_min = self
             .top_k_global_floor
-            .map_or(0, CompactGlobalCountFloor::floor);
+            .map_or(0, RadixTopKGlobalFloor::floor);
         match self.per_part_having_floor {
             Some(hf) if hf.count_agg_idx == tk.count_agg_idx => Some(DictHavingCountFloor {
                 count_agg_idx: hf.count_agg_idx,
@@ -340,8 +340,10 @@ impl MergeWorkerState<'_> {
         if compact.is_empty() {
             return Ok(());
         }
-        if let Some(global_floor) = self.top_k_global_floor {
-            global_floor.observe_accumulator_counts(&compact, tk.count_agg_idx);
+        if let Some(global_floor) = self.top_k_global_floor
+            && let Some(counts) = compact.count_lane_values(tk.count_agg_idx)
+        {
+            global_floor.observe_slice(counts);
         }
         let prune_floor = self.effective_top_k_having_floor(tk);
         match self.worker_winners.as_mut() {
@@ -625,16 +627,8 @@ fn scatter_partials_into_radix_buckets(
     cancel: Option<&CancellationToken>,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> DataFusionResult<ScatteredRadixPartials> {
+    let base_parts = target_partitions.max(1).next_power_of_two();
     let est_total_bytes: usize = partials.iter().map(|(acc, _)| acc.allocated_bytes()).sum();
-    let is_derived_fp = partials.iter().any(|(acc, _)| acc.is_derived_fp());
-    let base_parts = if is_derived_fp && est_total_bytes >= 4 * 1024 * 1024 {
-        target_partitions
-            .max(1)
-            .next_power_of_two()
-            .saturating_mul(4)
-    } else {
-        target_partitions.max(1).next_power_of_two()
-    };
     let target_part_bytes = match (has_top_k, pool.memory_limit()) {
         (true, MemoryLimit::Finite(limit)) => {
             let avail = limit.saturating_sub(pool.reserved());
@@ -644,12 +638,7 @@ fn scatter_partials_into_radix_buckets(
         (true, _) => TARGET_TOPK_RADIX_PART_BYTES,
         (false, _) => TARGET_RADIX_PART_BYTES,
     };
-    let effective_total_bytes = if is_derived_fp {
-        est_total_bytes.saturating_mul(2)
-    } else {
-        est_total_bytes
-    };
-    let byte_parts = effective_total_bytes
+    let byte_parts = est_total_bytes
         .div_ceil(target_part_bytes)
         .max(1)
         .next_power_of_two();
@@ -716,12 +705,112 @@ fn scatter_partials_into_radix_buckets(
     })
 }
 
+/// Monotonic global Top-K count floor shared across key-disjoint radix
+/// partitions (`top_counts` min-heap protected by `Mutex` + relaxed `AtomicU64`
+/// fast-path lower bound).
+struct RadixTopKGlobalFloor {
+    /// Confirmed `limit`-th largest count (`0` until `limit` groups observed).
+    floor: std::sync::atomic::AtomicU64,
+    /// Min-heap retaining the top `limit` observed counts across partitions.
+    top_counts: std::sync::Mutex<std::collections::BinaryHeap<std::cmp::Reverse<u64>>>,
+    /// Target Top-K bound (`limit + offset`).
+    limit: usize,
+}
+
+impl RadixTopKGlobalFloor {
+    /// Allocates a bounded global floor pre-admitted on `reservation`,
+    /// returning `Ok(None)` when `limit == 0` or `group_upper_bound <= limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` rejects
+    /// the count heap backing bytes or allocation fails.
+    fn try_new_reserved_bounded(
+        limit: usize,
+        group_upper_bound: usize,
+        reservation: &mut FusedReservation,
+    ) -> DataFusionResult<Option<Self>> {
+        if limit == 0 || group_upper_bound <= limit {
+            return Ok(None);
+        }
+        let cap = limit.min(group_upper_bound);
+        let bytes = cap
+            .checked_mul(size_of::<std::cmp::Reverse<u64>>())
+            .ok_or_else(|| {
+                DataFusionError::ResourcesExhausted(format!(
+                    "radix global count floor heap overflow for cap={cap}"
+                ))
+            })?;
+        reservation.sync_exact(bytes)?;
+        let mut buf: Vec<std::cmp::Reverse<u64>> = Vec::new();
+        if let Err(e) = buf.try_reserve_exact(cap) {
+            let _ = reservation.sync_exact(0);
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "radix global count floor allocation failed: {e}"
+            )));
+        }
+        let actual_bytes = buf
+            .capacity()
+            .saturating_mul(size_of::<std::cmp::Reverse<u64>>());
+        if actual_bytes != bytes
+            && let Err(err) = reservation.sync_exact(actual_bytes)
+        {
+            drop(buf);
+            let _ = reservation.sync_exact(0);
+            return Err(err);
+        }
+        Ok(Some(Self {
+            floor: std::sync::atomic::AtomicU64::new(0),
+            top_counts: std::sync::Mutex::new(std::collections::BinaryHeap::from(buf)),
+            limit,
+        }))
+    }
+
+    /// Returns the current confirmed global `limit`-th count lower bound.
+    #[inline]
+    fn floor(&self) -> u64 {
+        self.floor.load(Ordering::Relaxed)
+    }
+
+    /// Records counts from one partition slice and advances [`Self::floor`].
+    fn observe_slice(&self, counts: &[u64]) {
+        if self.limit == 0 || counts.is_empty() {
+            return;
+        }
+        let Ok(mut heap) = self.top_counts.lock() else {
+            return;
+        };
+        let mut cur_floor = self.floor.load(Ordering::Relaxed);
+        for &c in counts {
+            if heap.len() < self.limit {
+                heap.push(std::cmp::Reverse(c));
+                if heap.len() == self.limit
+                    && let Some(&std::cmp::Reverse(min_top)) = heap.peek()
+                {
+                    cur_floor = cur_floor.max(min_top);
+                }
+            } else if c > cur_floor
+                && heap
+                    .peek()
+                    .is_some_and(|&std::cmp::Reverse(min_top)| c > min_top)
+            {
+                let _ = heap.pop();
+                heap.push(std::cmp::Reverse(c));
+                if let Some(&std::cmp::Reverse(min_top)) = heap.peek() {
+                    cur_floor = cur_floor.max(min_top);
+                }
+            }
+        }
+        self.floor.fetch_max(cur_floor, Ordering::Relaxed);
+    }
+}
+
 /// Shared monotonic global Top-K count floor paired with its governing
 /// [`FusedReservation`] so the floor heap drops strictly before its memory-pool
 /// reservation is released when the last `Arc<RadixMergeWorkerShared>` drops.
 struct ReservedRadixTopKFloor {
     /// Bounded min-heap tracking the global Top-K count floor (dropped first).
-    floor: CompactGlobalCountFloor,
+    floor: RadixTopKGlobalFloor,
     /// Query memory-pool reservation governing [`Self::floor`] (dropped second).
     _reservation: FusedReservation,
 }
@@ -729,7 +818,7 @@ struct ReservedRadixTopKFloor {
 impl ReservedRadixTopKFloor {
     /// Returns the shared monotonic global Top-K count floor.
     #[inline]
-    fn floor(&self) -> &CompactGlobalCountFloor {
+    fn floor(&self) -> &RadixTopKGlobalFloor {
         &self.floor
     }
 }
@@ -810,17 +899,7 @@ async fn run_radix_merge_worker(
         cancel: cancel_opt.as_ref(),
         pool: &shared.pool,
         worker_budget: shared.worker_budget,
-        dest_acc: {
-            let mut acc = DictGroupAccumulator::new(&shared.spec.aggs);
-            if let Some(pattern) = shared
-                .sources
-                .iter()
-                .find_map(DictGroupAccumulator::derived_fp_pattern)
-            {
-                acc.init_derived_fp_pattern(pattern);
-            }
-            acc
-        },
+        dest_acc: DictGroupAccumulator::new(&shared.spec.aggs),
         slot_remap: MergeSlotRemapScratch::default(),
         dest_res: FusedReservation::new(
             format!("FusedDictGroupExec[merge_dest:{worker_idx}]"),
@@ -1010,13 +1089,15 @@ fn compute_radix_merge_budget(
 ///
 /// Skips floor creation completely when `group_upper_bound <= limit` (no group
 /// can ever be eliminated) or when reserving the bounded floor heap would take
+/// Returns `Ok(None)` without failing the enclosing radix merge when the
+/// remaining finite pool headroom would force the floor heap to consume
 /// more than a quarter of remaining finite pool headroom or leave less than
 /// [`MIN_MERGE_DEST_BYTES`] for merge workers, degrading cleanly to `None`.
 ///
 /// # Errors
 ///
 /// Propagates any non-`ResourcesExhausted` error from
-/// [`CompactGlobalCountFloor::try_new_reserved_bounded`].
+/// [`RadixTopKGlobalFloor::try_new_reserved_bounded`].
 fn init_radix_top_k_global_floor(
     per_part_top_k: Option<DictTopKSpec>,
     per_part_having_floor: Option<DictHavingCountFloor>,
@@ -1043,7 +1124,7 @@ fn init_radix_top_k_global_floor(
         }
     }
     let mut floor_res = FusedReservation::new("FusedDictGroupExec[radix_top_k_floor]", pool);
-    match CompactGlobalCountFloor::try_new_reserved_bounded(
+    match RadixTopKGlobalFloor::try_new_reserved_bounded(
         tk.limit,
         group_upper_bound,
         &mut floor_res,

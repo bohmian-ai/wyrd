@@ -738,11 +738,6 @@ fn flat_dict_schema_matrix_invariants_and_zero_copy() {
 }
 
 #[test]
-fn decoded_onpair_cache_varbinview_entry_hashes_caching_and_budget_enforcement() {
-    flat_dict_and_adoption::decoded_onpair_cache_varbinview_entry_hashes_caching_and_budget_enforcement();
-}
-
-#[test]
 fn segment_cache_adoption_copy_budget() {
     flat_dict_and_adoption::segment_cache_adoption_copy_budget();
 }

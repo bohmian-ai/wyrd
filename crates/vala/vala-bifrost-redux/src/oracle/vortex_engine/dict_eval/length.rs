@@ -199,6 +199,23 @@ pub(super) fn try_eval_native_char_length(
     } else {
         out_elem_bytes
     };
+    if let Some(fc_lens) = crate::oracle::vortex_scan::extract_front_coded_lengths(values) {
+        let lens = fc_lens.char_lengths();
+        let validity = values
+            .validity()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        return build_reserved_byte_lengths(
+            lens.len(),
+            lens.iter().map(|&char_len| Some(u64::from(char_len))),
+            validity,
+            output_dt,
+            out_elem_bytes,
+            reservation,
+        );
+    }
+    if crate::oracle::vortex_scan::extract_front_coded_fingerprints(values).is_some() {
+        return Ok(None);
+    }
     if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict(values) {
         return eval_flat_dict_char_length(
             retained.flat(),
@@ -726,6 +743,21 @@ pub fn try_eval_native_byte_length(
             reservation,
         );
     }
+    if let Some(fp_entry) = crate::oracle::vortex_scan::extract_front_coded_fingerprints(values) {
+        let lens = fp_entry.byte_lengths.as_slice();
+        let validity = values
+            .validity()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        return build_reserved_byte_lengths(
+            lens.len(),
+            lens.iter()
+                .map(|&byte_len| u64::from(byte_len).checked_mul(mul)),
+            validity,
+            output_dt,
+            out_elem_bytes,
+            reservation,
+        );
+    }
     if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict_any(values) {
         let flat = retained.flat();
         let validity = values
@@ -943,6 +975,17 @@ pub(super) fn compute_native_dict_byte_lengths(
             reservation,
         }));
     }
+    if let Some(fp_entry) = crate::oracle::vortex_scan::extract_front_coded_fingerprints(values) {
+        return Ok(Some(CachedDictByteLengths {
+            lengths: Arc::clone(fp_entry.byte_lengths.as_arc()),
+            validity: fp_entry
+                .table
+                .validity
+                .as_ref()
+                .map(|bits| vortex::mask::Mask::from_buffer(bits.clone())),
+            reservation,
+        }));
+    }
     if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict_any(values) {
         return compute_flat_dict_byte_lengths(values, retained.flat(), reservation, ctx);
     }
@@ -1155,6 +1198,9 @@ pub(super) fn compute_native_dict_char_lengths(
             validity: fc_lens.validity().cloned(),
             reservation,
         }));
+    }
+    if crate::oracle::vortex_scan::extract_front_coded_fingerprints(values).is_some() {
+        return Ok(None);
     }
     if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict_any(values) {
         return compute_flat_dict_char_lengths(values, retained.flat(), reservation, ctx);

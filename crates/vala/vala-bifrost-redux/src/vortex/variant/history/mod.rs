@@ -29,6 +29,13 @@ mod native;
 mod occurrences;
 mod plan;
 mod region;
+pub mod search;
+#[cfg(test)]
+mod search_acceptance;
+#[cfg(test)]
+mod search_controls;
+#[cfg(test)]
+mod search_tests;
 #[cfg(test)]
 mod tests;
 mod variant;

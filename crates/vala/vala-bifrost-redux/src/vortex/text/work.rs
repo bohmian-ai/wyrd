@@ -71,7 +71,7 @@ impl WorkUnit {
 /// What a reservation pays for; output reservations can be refused on demand
 /// in tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ChargeKind {
+pub(in crate::vortex) enum ChargeKind {
     /// Compiled query state retained by a bound query.
     Compile,
     /// Temporary buffers released before the operation returns.
@@ -89,6 +89,16 @@ impl ChargeKind {
             Self::Output => "vortex_text_output",
         }
     }
+
+    /// Slot index in test-only per-kind held-byte counters.
+    #[cfg(test)]
+    const fn index(self) -> usize {
+        match self {
+            Self::Compile => 0,
+            Self::Scratch => 1,
+            Self::Output => 2,
+        }
+    }
 }
 
 /// One live reservation against the operation's grant and the caller's pool.
@@ -101,6 +111,9 @@ pub(crate) struct Charge {
     reservation: MemoryReservation,
     /// Operation-wide held bytes shared with [`TextWork`].
     held: Arc<AtomicUsize>,
+    /// Per-kind held bytes shared with [`TextWork`] in tests.
+    #[cfg(test)]
+    by_kind: Arc<[AtomicUsize; 3]>,
     /// What the bytes pay for.
     kind: ChargeKind,
 }
@@ -116,14 +129,16 @@ impl Drop for Charge {
     /// Returns this charge's bytes to the operation's held total; the pool
     /// reservation frees itself afterwards.
     fn drop(&mut self) {
-        self.held
-            .fetch_sub(self.reservation.size(), Ordering::AcqRel);
+        let size = self.reservation.size();
+        #[cfg(test)]
+        self.by_kind[self.kind.index()].fetch_sub(size, Ordering::AcqRel);
+        self.held.fetch_sub(size, Ordering::AcqRel);
     }
 }
 
 /// A vector whose every capacity change is reserved before it happens.
 #[derive(Debug)]
-pub(super) struct Charged<T> {
+pub(in crate::vortex) struct Charged<T> {
     /// The buffer itself.
     items: Vec<T>,
     /// Reservation covering `items.capacity()` elements.
@@ -132,7 +147,7 @@ pub(super) struct Charged<T> {
 
 impl<T> Charged<T> {
     /// Creates an empty buffer with no reserved bytes.
-    pub(super) fn new(work: &TextWork, kind: ChargeKind) -> Self {
+    pub(in crate::vortex) fn new(work: &TextWork, kind: ChargeKind) -> Self {
         Self {
             items: Vec::new(),
             charge: work.charge(kind),
@@ -145,7 +160,7 @@ impl<T> Charged<T> {
     ///
     /// Returns [`SearchError::Resource`] when the grant or pool refuses the
     /// bytes; nothing is allocated in that case.
-    pub(super) fn with_capacity(
+    pub(in crate::vortex) fn with_capacity(
         capacity: usize,
         work: &mut TextWork,
         kind: ChargeKind,
@@ -232,7 +247,11 @@ impl<T> Charged<T> {
     /// # Errors
     ///
     /// Returns [`SearchError::Resource`] when growth is refused.
-    pub(super) fn push(&mut self, item: T, work: &mut TextWork) -> Result<(), SearchError> {
+    pub(in crate::vortex) fn push(
+        &mut self,
+        item: T,
+        work: &mut TextWork,
+    ) -> Result<(), SearchError> {
         self.reserve(1, work)?;
         self.items.push(item);
         Ok(())
@@ -255,13 +274,30 @@ impl<T: Copy> Charged<T> {
     /// # Errors
     ///
     /// Returns [`SearchError::Resource`] when growth is refused.
-    pub(super) fn extend_from_slice(
+    pub(in crate::vortex) fn extend_from_slice(
         &mut self,
         items: &[T],
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
         self.reserve(items.len(), work)?;
         self.items.extend_from_slice(items);
+        Ok(())
+    }
+
+    /// Appends `count` copies of `value`, charging any growth first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when growth is refused.
+    pub(in crate::vortex) fn extend_filled(
+        &mut self,
+        count: usize,
+        value: T,
+        work: &mut TextWork,
+    ) -> Result<(), SearchError> {
+        self.reserve(count, work)?;
+        let len = self.items.len() + count;
+        self.items.resize(len, value);
         Ok(())
     }
 }
@@ -322,6 +358,9 @@ pub struct TextWork {
     grant_bytes: usize,
     /// Bytes every live charge of this operation holds.
     held: Arc<AtomicUsize>,
+    /// Per-kind live held bytes in tests.
+    #[cfg(test)]
+    by_kind: Arc<[AtomicUsize; 3]>,
     /// Caller-owned cancellation.
     cancel: CancellationToken,
     /// Caller-owned deadline.
@@ -353,6 +392,8 @@ impl TextWork {
             pool,
             grant_bytes,
             held: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            by_kind: Arc::new([const { AtomicUsize::new(0) }; 3]),
             cancel,
             deadline,
             since_check: [0; 4],
@@ -419,6 +460,8 @@ impl TextWork {
         Charge {
             reservation: MemoryConsumer::new(kind.consumer()).register(&self.pool),
             held: Arc::clone(&self.held),
+            #[cfg(test)]
+            by_kind: Arc::clone(&self.by_kind),
             kind,
         }
     }
@@ -429,7 +472,15 @@ impl TextWork {
     ///
     /// Returns [`SearchError::Resource`] when the grant or the pool refuses;
     /// nothing is held in that case.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `charge` was created by a different [`TextWork`].
     pub(super) fn grow(&mut self, charge: &mut Charge, bytes: usize) -> Result<(), SearchError> {
+        assert!(
+            Arc::ptr_eq(&charge.held, &self.held),
+            "cannot grow a charge under a different TextWork"
+        );
         if bytes == 0 {
             return Ok(());
         }
@@ -451,6 +502,8 @@ impl TextWork {
         if let Err(error) = charge.reservation.try_grow(bytes) {
             return Err(self.refuse(charge.kind, error.to_string()));
         }
+        #[cfg(test)]
+        charge.by_kind[charge.kind.index()].fetch_add(bytes, Ordering::AcqRel);
         let total = self.held.fetch_add(bytes, Ordering::AcqRel) + bytes;
         if let Some(probe) = self.probe.as_deref_mut() {
             probe.admitted(total);
@@ -505,7 +558,7 @@ impl TextWork {
     ///
     /// Returns [`SearchError::Cancelled`] or [`SearchError::Deadline`] when
     /// the early check observes either.
-    pub(super) fn input_room(&mut self, scalar: usize) -> Result<usize, SearchError> {
+    pub(in crate::vortex) fn input_room(&mut self, scalar: usize) -> Result<usize, SearchError> {
         let room = self.room(WorkUnit::InputBytes);
         if room >= scalar {
             return Ok(room);
@@ -523,7 +576,9 @@ impl TextWork {
             return Ok(scalar);
         }
         self.check()?;
-        Ok(self.room(WorkUnit::InputBytes))
+        Ok(self
+            .room(WorkUnit::InputBytes)
+            .max(scalar.min(WorkUnit::InputBytes.limit())))
     }
 
     /// Records `bytes` of consumed input, checking first when they would
@@ -550,7 +605,11 @@ impl TextWork {
     ///
     /// Returns [`SearchError::Cancelled`] or [`SearchError::Deadline`] when
     /// the check at the bound observes either.
-    pub(super) fn advance(&mut self, unit: WorkUnit, units: usize) -> Result<(), SearchError> {
+    pub(in crate::vortex) fn advance(
+        &mut self,
+        unit: WorkUnit,
+        units: usize,
+    ) -> Result<(), SearchError> {
         if units == 0 {
             return Ok(());
         }
@@ -574,7 +633,7 @@ impl TextWork {
     ///
     /// Returns [`SearchError::Cancelled`] when the token is cancelled, then
     /// [`SearchError::Deadline`] when the deadline has passed.
-    pub(super) fn check(&mut self) -> Result<(), SearchError> {
+    pub(in crate::vortex) fn check(&mut self) -> Result<(), SearchError> {
         self.since_check = [0; 4];
         let cancelled = self.cancel.is_cancelled();
         if let Some(probe) = self.probe.as_deref_mut() {
@@ -612,6 +671,16 @@ impl TextWork {
     /// Deadline distance for test operations; tests expire it by skewing the
     /// clock, never by sleeping.
     const TEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+    /// Returns the bytes currently held by scratch reservations of this work.
+    pub(crate) fn scratch_held_bytes(&self) -> usize {
+        self.by_kind[ChargeKind::Scratch.index()].load(Ordering::Acquire)
+    }
+
+    /// Returns the bytes currently held by output reservations of this work.
+    pub(crate) fn output_held_bytes(&self) -> usize {
+        self.by_kind[ChargeKind::Output.index()].load(Ordering::Acquire)
+    }
 
     /// Builds a work context over a fresh bounded test pool without diagnostics.
     pub(crate) fn bounded(grant_bytes: usize) -> Self {
@@ -768,5 +837,27 @@ mod tests {
         assert_eq!(extra[0].1, extra[1].1);
         assert_eq!(extra[1], extra[2]);
         assert!(!extra[0].0 && extra[1].0);
+    }
+
+    /// Growing a charge under a different [`TextWork`] panics immediately rather
+    /// than corrupting held-byte accounting across grants.
+    #[test]
+    #[should_panic(expected = "cannot grow a charge under a different TextWork")]
+    fn cross_work_charge_growth_is_rejected() {
+        let owner = TextWork::bounded(1 << 10);
+        let mut other = TextWork::bounded(1 << 10);
+        let mut charge = owner.charge(super::ChargeKind::Scratch);
+        let _ = other.grow(&mut charge, 8);
+    }
+
+    /// Even when an interruption is armed across an early boundary check, `input_room`
+    /// never returns fewer bytes than the next UTF-8 scalar width.
+    #[test]
+    fn input_room_never_returns_below_scalar_after_early_check() {
+        let mut work = TextWork::observed(1 << 10);
+        work.advance(WorkUnit::InputBytes, WorkUnit::InputBytes.limit() - 2)
+            .expect("below bound");
+        work.cancel_after_first_unit_for_test(WorkUnit::InputBytes);
+        assert_eq!(work.input_room(4).expect("early check resets room"), 4);
     }
 }

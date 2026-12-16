@@ -5,7 +5,7 @@ use arrow::record_batch::RecordBatch;
 
 use super::error::SearchError;
 
-/// One string column selected by field name.
+/// One string column selected by field name or borrowed from distinct strings.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum TextColumn<'a> {
     /// `Utf8` values.
@@ -14,9 +14,22 @@ pub(super) enum TextColumn<'a> {
     Large(&'a LargeStringArray),
     /// `Utf8View` values.
     View(&'a StringViewArray),
+    /// Borrowed non-null UTF-8 values.
+    Borrowed(&'a [&'a str]),
 }
 
 impl<'a> TextColumn<'a> {
+    /// Wraps a borrowed slice of non-null UTF-8 values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Invalid`] when `values.len()` exceeds `u32`
+    /// coordinates.
+    pub(super) fn from_strs(values: &'a [&'a str]) -> Result<Self, SearchError> {
+        super::error::coordinate(values.len(), "rows")?;
+        Ok(Self::Borrowed(values))
+    }
+
     /// Selects the only field named `field` in `batch`.
     ///
     /// # Errors
@@ -63,6 +76,7 @@ impl<'a> TextColumn<'a> {
             Self::Utf8(values) => values.len(),
             Self::Large(values) => values.len(),
             Self::View(values) => values.len(),
+            Self::Borrowed(values) => values.len(),
         }
     }
 
@@ -72,6 +86,7 @@ impl<'a> TextColumn<'a> {
             Self::Utf8(values) => values.is_valid(row).then(|| values.value(row)),
             Self::Large(values) => values.is_valid(row).then(|| values.value(row)),
             Self::View(values) => values.is_valid(row).then(|| values.value(row)),
+            Self::Borrowed(values) => Some(values[row]),
         }
     }
 }

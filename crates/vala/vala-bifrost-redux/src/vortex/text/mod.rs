@@ -39,6 +39,7 @@ pub use index::{PostingReader, Postings};
 pub use probe::Observations;
 pub use query::Predicate;
 pub use stats::FieldStats;
+pub(in crate::vortex) use work::{ChargeKind, Charged};
 pub use work::{TextWork, WorkUnit};
 
 #[cfg(test)]
@@ -78,9 +79,42 @@ impl<'a> BatchText<'a> {
         predicate: Predicate<'_>,
         work: &mut TextWork,
     ) -> Result<Self, SearchError> {
+        Self::bind_with(predicate, work, || TextColumn::resolve(batch, field))
+    }
+
+    /// Binds `predicate` to a borrowed slice of non-null UTF-8 values without
+    /// allocating an Arrow batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Profile`] when the linked Unicode data differs
+    /// from the analyzer profile, [`SearchError::Invalid`] when `values`
+    /// exceeds `u32` coordinates or `predicate` is invalid,
+    /// [`SearchError::Resource`] when compilation is refused, and
+    /// interruptions observed at the entry check.
+    pub(in crate::vortex) fn bind_strs(
+        values: &'a [&'a str],
+        predicate: Predicate<'_>,
+        work: &mut TextWork,
+    ) -> Result<Self, SearchError> {
+        Self::bind_with(predicate, work, || TextColumn::from_strs(values))
+    }
+
+    /// Verifies the analyzer profile, checks work limits, resolves `column`,
+    /// and compiles `predicate`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates profile, input, resource, and interruption failures from the
+    /// shared bind stages.
+    fn bind_with(
+        predicate: Predicate<'_>,
+        work: &mut TextWork,
+        column: impl FnOnce() -> Result<TextColumn<'a>, SearchError>,
+    ) -> Result<Self, SearchError> {
         analyzer::verify_profile()?;
         work.check()?;
-        let column = TextColumn::resolve(batch, field)?;
+        let column = column()?;
         let query = Query::compile(&predicate, work)?;
         Ok(Self { column, query })
     }

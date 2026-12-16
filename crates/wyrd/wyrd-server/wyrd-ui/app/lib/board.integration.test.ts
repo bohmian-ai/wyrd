@@ -26,6 +26,14 @@ const fixture = JSON.parse(process.env.WYRD_UI_BOARD ?? 'null') as Fixture;
 const [A, B] = fixture?.tenants ?? [];
 const timeout = 120_000;
 
+/**
+ * A desktop Chrome's user agent. React Router renders a whole document before sending it to a crawler, and
+ * `isbot` counts headless Chromium's own agent as one, so every page and document here presents this agent and
+ * streams as it does for a person.
+ */
+const userAgent = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
+const browserContext = { viewport: { width: 1440, height: 900 }, userAgent };
+
 /** Poll `read` until its assertion passes, for longer than a navigation that discovers routes first takes. */
 const eventually = <T>(read: () => T | Promise<T>, options?: { timeout?: number }) => expect.poll(read, { timeout: 15_000, interval: 100, ...options });
 
@@ -174,7 +182,7 @@ type Board = { context: BrowserContext; page: Page; requests: string[]; held: Se
  * one (or route discovery's) has been in flight for half a second.
  */
 async function signedIn(): Promise<Board> {
-  const context = await chrome.newContext({ viewport: { width: 1440, height: 900 } });
+  const context = await chrome.newContext(browserContext);
   const page = await context.newPage();
   page.setDefaultTimeout(15_000);
   for (const tenant of [B, A]) {
@@ -188,8 +196,9 @@ async function signedIn(): Promise<Board> {
   const flying = new Set<Request>();
   let last = Date.now();
   context.on('request', (request) => {
-    // Route discovery's manifest fetch may never report its end; it reads no data.
-    if (!new URL(request.url()).pathname.startsWith('/__manifest')) flying.add(request);
+    // Route discovery's manifest fetch and a static asset (a font Chromium stops wanting) may never report their end; neither reads data.
+    const { pathname } = new URL(request.url());
+    if (!pathname.startsWith('/__manifest') && !pathname.startsWith('/assets/')) flying.add(request);
     last = Date.now();
     const url = new URL(request.url());
     if (url.origin === fixture.origin && (url.pathname.endsWith('.data') || url.pathname.endsWith('/support'))) requests.push(url.pathname + url.search);
@@ -213,7 +222,9 @@ function kind(entry: Upstream): string {
   const sql = entry.sql ?? '';
   const facet = /^SELECT (\w+) AS value, count\(\*\)/.exec(sql);
   if (facet) return `facet:${facet[1]}`;
-  return / LIMIT 51$/.test(sql) && !/GROUP BY/.test(sql) ? 'list' : 'chart';
+  // Verify's derived `executions` relation groups inside; only the outer statement's grouping makes a chart.
+  const outer = sql.slice(sql.lastIndexOf(') AS ') + 1);
+  return / LIMIT 51$/.test(sql) && !/GROUP BY/.test(outer) ? 'list' : 'chart';
 }
 
 /** The upstream queries, by `kind`, since `mark`. */
@@ -412,20 +423,20 @@ test('07: drag and reset show only the resulting window, whatever order support 
 
     // Verify: a window before every execution shows none, and its replies never show the whole hour's.
     await open(board, verify(A));
-    await eventually(() => page.locator('main').innerText()).toContain('70 executions');
+    await eventually(() => page.locator('main').innerText()).toContain('70 in range');
     const verifySupport = await holding(board, /\/verify\/support\?/);
     await drag(page, 0.05, 0.3);
     await eventually(() => new URL(page.url()).searchParams.get('from')).not.toBeNull();
     await eventually(() => page.locator('main').innerText()).not.toContain('alpha-verifier');
-    expect(await page.locator('main').innerText()).not.toContain('70 executions');
+    expect(await page.locator('main').innerText()).not.toContain('70 in range');
     const before = verifySupport.held.length;
     await page.getByRole('button', { name: 'Reset zoom' }).click();
     await eventually(() => verifySupport.held.length).toBeGreaterThan(before);
     for (let index = before; index < verifySupport.held.length; index += 1) await verifySupport.release(index);
-    await eventually(() => page.locator('main').innerText()).toContain('70 executions');
+    await eventually(() => page.locator('main').innerText()).toContain('70 in range');
     for (let index = 0; index < before; index += 1) await verifySupport.release(index);
     await board.idle();
-    expect(await page.locator('main').innerText()).toContain('70 executions');
+    expect(await page.locator('main').innerText()).toContain('70 in range');
     await verifySupport.stop();
   } finally {
     await context.close();
@@ -648,7 +659,7 @@ test('03: the execution resource refuses a cancel from another origin before rea
 
 /** A browser context signed in to `A` as its local User by password and to `B` with its API key. */
 async function humanInA() {
-  const context = await chrome.newContext({ viewport: { width: 1440, height: 900 } });
+  const context = await chrome.newContext(browserContext);
   const page = await context.newPage();
   page.setDefaultTimeout(15_000);
   await page.goto(`${fixture.origin}/t/${A.key}/login`, { waitUntil: 'networkidle' });
@@ -691,7 +702,7 @@ test('05: Home and Account documents read the selected session and the profile o
     const { html, upstream } = await documentOf(context, `/t/${B.key}`);
     expect(count(upstream, selected(B))).toBe(1);
     expect(count(upstream, 'GET /v1/principals/me')).toBe(1);
-    expect(html).toContain('>API key<');
+    expect(html).toContain('aria-label="Signed in as API key"');
   } finally {
     await context.close();
   }
@@ -1088,7 +1099,7 @@ async function api<T = Record<string, unknown>>(tenant: Tenant, method: string, 
  */
 async function streamedDocument(context: BrowserContext, path: string) {
   const cookie = (await context.cookies(fixture.origin)).map(({ name, value }) => `${name}=${value}`).join('; ');
-  const headers = { host: new URL(fixture.origin).host, cookie, accept: 'text/html', 'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0 Safari/537.36' };
+  const headers = { host: new URL(fixture.origin).host, cookie, accept: 'text/html', 'user-agent': userAgent };
   let text = '';
   let status = 0;
   let ended = false;
@@ -1410,6 +1421,8 @@ test('review opens explicit report and reuses history', async () => {
     expect(proxy.seen.slice(mark).filter(s3History)).toEqual([]);
     expect(proxy.seen.slice(mark).some((entry) => s3Binds(entry, older!))).toBe(true);
 
+    // The member's execution ID, read before the modal report hides the page behind it.
+    const member = (await cancelled.locator('td').first().getByRole('link').getAttribute('title'))!;
     // Preview the cancelled member's report: one read of the execution's explicit report link, nothing on close.
     mark = proxy.seen.length;
     requests.length = 0;
@@ -1417,7 +1430,6 @@ test('review opens explicit report and reuses history', async () => {
     const drawer = page.getByRole('dialog', { name: 'Review report' });
     await eventually(() => drawer.innerText()).toContain('No completed details to read');
     await board.idle();
-    const member = (await cancelled.locator('td').first().getByRole('link').getAttribute('title'))!;
     expect(requests).toEqual([expect.stringMatching(new RegExp(`^/t/${B.key}/verify/executions/${member}\\.data\\?.*\\bnode=report\\b`))]);
     const preview = proxy.seen.slice(mark);
     expect(count(s2Calls(preview), `GET /auth/browser/session?tenant=${B.key}`)).toBe(1);
@@ -1491,6 +1503,8 @@ test('board support streams once and preserves facet errors', async () => {
   try {
     // An initial document starts support beside its list: with both charts held upstream, the list's rows arrive
     // in the streamed HTML while the document is still open, and support's facets have already been read.
+    // The signed-in Home's own chart reads settle first, so the gates hold Verify's.
+    await board.idle();
     const charts = [proxy.gate(s4Chart), proxy.gate(s4Chart)];
     let mark = proxy.seen.length;
     const document = await streamedDocument(context, at);
@@ -1821,6 +1835,8 @@ test('home streams independent results and links exact records', async () => {
   let clock: { stop: () => void; browser?: Browser; dir: string } | undefined;
   try {
     // A's Home is unset. Inventory is held: the failures and Services sections arrive in the document before it.
+    // The signed-in page's own Home reads settle first, so the gate holds this document's inventory.
+    await board.idle();
     let mark = proxy.seen.length;
     const inventory = proxy.gate((entry) => entry.method === 'GET' && inventoryPath.test(entry.path));
     const streamed = await streamedDocument(context, home);
@@ -1887,7 +1903,7 @@ test('home streams independent results and links exact records', async () => {
       child.once('exit', (code) => reject(new Error(`the frozen-clock BFF exited with ${code} before listening`)));
     });
     clock.browser = await chromium.launch({ args: [`--host-rules=MAP ${new URL(fixture.origin).host} 127.0.0.1:${port}`] });
-    const early = await (await clock.browser.newContext({ storageState: await context.storageState(), viewport: { width: 1440, height: 900 } })).newPage();
+    const early = await (await clock.browser.newContext({ ...browserContext, storageState: await context.storageState() })).newPage();
     mark = proxy.seen.length;
     await early.goto(`${fixture.origin}${home}?last=15m`, { waitUntil: 'load' });
     await eventually(() => early.locator('main').innerText()).toContain('No services reported telemetry in this window.');
@@ -2265,8 +2281,8 @@ test('trace selection and correlated logs stay scoped', async () => {
     await page.getByRole('button', { name: 'Logs for this span' }).click();
     await eventually(() => new URL(page.url()).searchParams.get('signal')).toBe('logs');
     const where = JSON.parse(new URL(page.url()).searchParams.get('where') ?? '[]') as { column: string; value: unknown }[];
-    expect(where).toEqual(expect.arrayContaining([{ column: 'trace_id', value: t1 }, { column: 'span_id', value: shared }]));
-    expect(where.map((clause) => clause.column)).not.toContain('service_name');
+    // The list's unrelated Service filter stays beside the span's trace and span clauses.
+    expect(where).toEqual([{ column: 'service_name', value: service }, { column: 'trace_id', value: t1 }, { column: 'span_id', value: shared }]);
     await eventually(() => page.locator('main').innerText()).toContain(bodies.second);
     await board.idle();
     expect(await page.locator('main').innerText()).toContain(bodies.first);
@@ -2396,7 +2412,7 @@ test('explorers preserve table controls and executed queries', async () => {
 
     // Choose columns: the URL keeps the choice and the order, the table heads exactly those.
     await main.getByRole('button', { name: 'Columns', exact: true }).click();
-    await step(board, () => main.getByRole('checkbox', { name: 'Exception' }).uncheck(), () => eventually(() => param('columns')).not.toBeNull());
+    await step(board, () => main.getByRole('checkbox', { name: 'Exception', exact: true }).uncheck(), () => eventually(() => param('columns')).not.toBeNull());
     const columns = ['time_unix_nano', 'severity_text', 'service_name', 'body_text'];
     expect(JSON.parse(param('columns')!)).toEqual(columns);
     await eventually(() => s6Headers(main)).toEqual(columns);
@@ -2700,7 +2716,8 @@ test('account pages keys without rediscovery or unrelated counts', async () => {
     const policy = new RegExp(`^/v1/bifrost/tables/[^/]+/[^/]+/expiration$`);
     mark = proxy.seen.length;
     await horizon.fill('400');
-    await settings.locator('tr', { has: horizon }).getByRole('button', { name: 'Set', exact: true }).click();
+    // `has` is queried inside each row, where `first()` matches every row's own field: name this table's.
+    await settings.locator('tr', { has: settings.getByLabel(`Horizon for ${table}`, { exact: true }) }).getByRole('button', { name: 'Set', exact: true }).click();
     await eventually(() => clear.count()).toBe(1);
     await admin.idle();
     expect(upstreamSince(mark, 'PUT', policy)).toHaveLength(1);

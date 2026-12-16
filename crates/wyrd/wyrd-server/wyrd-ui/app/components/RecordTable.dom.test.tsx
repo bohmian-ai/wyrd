@@ -4,11 +4,12 @@
  * CSV of the visible rows, Open in Query on the executed plan, and opening a
  * log record by its exact key.
  */
-import { act } from 'react';
+import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { RouterProvider, createMemoryRouter } from 'react-router';
 import type { RecordTableProps } from 'wyrd-ai-ui/loaders';
 import { afterEach, beforeAll, expect, test, vi } from 'vitest';
+import { useLiveHold } from '~/lib/board';
 import { LiveRecordTable } from './RecordTable';
 
 beforeAll(() => {
@@ -112,4 +113,43 @@ test('a log row opens by its exact key', async () => {
   const container = await render({ table: logs(), onOpen });
   await act(async () => container.querySelectorAll<HTMLTableRowElement>('tbody tr')[1].click());
   expect(onOpen).toHaveBeenCalledWith({ log: { time_unix_nano: '1765872001000000000', wyrd_row_id: 'r2' } });
+});
+
+test('a Live hold watches its notice with the list: moving onto the notice keeps the hold, and Resume shows the newest rows', async () => {
+  let arrive!: () => void;
+  const third = ['1765872002000000000', 'INFO', 'api', 'third', null, 't3', 's3', 'r3', 9];
+  const withThird = () => {
+    const table = logs() as unknown as { result: { data: { rows: { rows: unknown[][] } } } };
+    table.result.data.rows.rows.unshift(third);
+    return table as unknown as RecordTableProps;
+  };
+  function Held() {
+    const [table, setTable] = useState(logs);
+    arrive = () => setTable(withThird);
+    const hold = useLiveHold(table, { live: true, scope: 'acme', opened: false, keys: (each) => ('data' in each.result ? each.result.data.rows.rows.map((row) => String(row[7])) : []) });
+    return <LiveRecordTable table={hold.shown} hold={hold} />;
+  }
+  const router = createMemoryRouter([{ path: '/', Component: Held }], { initialEntries: ['/'] });
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  mounted.push(root);
+  await act(async () => root.render(<RouterProvider router={router} />));
+  const cell = () => container.querySelector('tbody td')!;
+  const notice = () => [...container.querySelectorAll('button')].find((button) => button.textContent?.startsWith('Live paused'));
+  const move = (from: Element | null, to: Element) =>
+    act(() => {
+      from?.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: to }));
+      to.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, relatedTarget: from }));
+    });
+
+  move(null, cell());
+  expect(notice()?.textContent).toBe('Live paused · Resume');
+  await act(async () => arrive());
+  expect(notice()?.textContent).toBe('Live paused · ↑ 1 new records');
+  // The pointer reaches the notice from the list: still the list's reader, so the hold and its count stay.
+  move(cell(), notice()!);
+  expect(notice()?.textContent).toBe('Live paused · ↑ 1 new records');
+  await act(async () => notice()!.click());
+  expect(notice()).toBeUndefined();
+  expect(container.querySelector('tbody')!.textContent).toContain('third');
 });

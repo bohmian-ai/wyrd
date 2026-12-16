@@ -589,6 +589,7 @@ export function LiveRecordTable({
       )}
     </span>
   );
+  const { onScroll: _scroll, ...watched } = hold?.region ?? {};
 
   return (
     <div className={flush ? 'min-w-0 bg-[var(--surface)]' : 'min-w-0 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--card-shadow)]'}>
@@ -603,125 +604,128 @@ export function LiveRecordTable({
         </div>
       )}
 
-      {hold && <HoldNotice hold={hold} noun={nouns[1]} />}
-      <div className={cn('overflow-x-auto', dense && 'max-h-[70vh] overflow-y-auto')} {...hold?.region}>
-        {/* Content-sized columns: a narrow viewport scrolls the table sideways instead of crushing its cells. */}
-        <table className="w-full text-left">
-          <thead>
-            <tr className="border-b border-[var(--border-soft)] font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]">
-              {visible.map((col) => (
-                <Fragment key={col}>
-                  {col === extrasBefore && renderExtraHeads()}
-                  <th scope="col" className={cn(head, pinned(col), 'relative')} title={col} style={widths[col] ? { width: widths[col], minWidth: widths[col], maxWidth: widths[col] } : undefined}>
-                    {isSortable(col) ? (
-                      <button
-                        type="button"
-                        onClick={() => handleSort(col)}
-                        className="inline-flex items-center gap-1 border-0 bg-transparent p-0 font-mono text-[11px] uppercase tracking-[0.05em] text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
-                      >
-                        {heading(col)}
-                        {order?.column === sortKey(col) && <span>{order.desc ? '↓' : '↑'}</span>}
-                      </button>
-                    ) : (
-                      heading(col)
-                    )}
-                    <span
-                      role="separator"
-                      tabIndex={0}
-                      aria-orientation="vertical"
-                      aria-label={`Resize ${heading(col)}`}
-                      aria-valuenow={widths[col]}
-                      aria-valuemin={MIN_WIDTH}
-                      aria-valuemax={MAX_WIDTH}
-                      onKeyDown={(e) => {
-                        const step = e.key === 'ArrowRight' ? RESIZE_STEP : e.key === 'ArrowLeft' ? -RESIZE_STEP : 0;
-                        if (!step) return;
-                        e.preventDefault();
-                        resize(col, (widths[col] ?? e.currentTarget.parentElement?.getBoundingClientRect().width ?? MIN_WIDTH) + step);
-                      }}
-                      onPointerDown={(e) => {
-                        const [startX, startW] = [e.clientX, e.currentTarget.parentElement?.getBoundingClientRect().width ?? MIN_WIDTH];
-                        const move = (ev: PointerEvent) => resize(col, startW + ev.clientX - startX);
-                        const up = () => {
-                          window.removeEventListener('pointermove', move);
-                          window.removeEventListener('pointerup', up);
-                        };
-                        window.addEventListener('pointermove', move);
-                        window.addEventListener('pointerup', up);
-                      }}
-                      className="absolute top-0 right-0 bottom-0 w-1.5 cursor-col-resize hover:bg-[var(--declare)]/40 focus-visible:bg-[var(--declare)]/40 focus-visible:outline-none"
-                    />
-                  </th>
-                </Fragment>
-              ))}
-              {extrasLast && renderExtraHeads()}
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-[var(--border-soft)] font-mono text-[12px]">
-            {groups.map(({ key, caption, members }) => {
-              const shut = collapsed.has(key);
-              return (
-                <Fragment key={key || 'all'}>
-                  {input.groupBy && (
-                    <tr className="bg-[var(--surface-2)]/60">
-                      <th colSpan={visible.length + extraCount} className="px-2.5 py-1.5 text-left font-sans text-[12px]">
-                        <span className="inline-flex items-center gap-2">
-                          {signal === 'executions' && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setCollapsed((prev) => {
-                                  const next = new Set(prev);
-                                  if (!next.delete(key)) next.add(key);
-                                  return next;
-                                })
-                              }
-                              className="border-0 bg-transparent p-0 font-mono text-[var(--muted)] cursor-pointer"
-                            >
-                              {shut ? '▸' : '▾'}
-                            </button>
-                          )}
-                          <strong className="text-[var(--text)]">{key === 'null' ? 'Ungrouped' : caption}</strong>
-                          <span className="font-mono text-[11px] text-[var(--muted)]">
-                            {signal === 'executions' ? tally(members) : `${members.length}`}
+      {/* The pointer and focus watch spans the notice too, so its arrival or Resume never moves the watched edge under a still pointer. */}
+      <div {...watched}>
+        {hold && <HoldNotice hold={hold} noun={nouns[1]} />}
+        <div className={cn('overflow-x-auto', dense && 'max-h-[70vh] overflow-y-auto')} onScroll={hold?.region.onScroll}>
+          {/* Content-sized columns: a narrow viewport scrolls the table sideways instead of crushing its cells. */}
+          <table className="w-full text-left">
+            <thead>
+              <tr className="border-b border-[var(--border-soft)] font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]">
+                {visible.map((col) => (
+                  <Fragment key={col}>
+                    {col === extrasBefore && renderExtraHeads()}
+                    <th scope="col" className={cn(head, pinned(col), 'relative')} title={col} style={widths[col] ? { width: widths[col], minWidth: widths[col], maxWidth: widths[col] } : undefined}>
+                      {isSortable(col) ? (
+                        <button
+                          type="button"
+                          onClick={() => handleSort(col)}
+                          className="inline-flex items-center gap-1 border-0 bg-transparent p-0 font-mono text-[11px] uppercase tracking-[0.05em] text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                        >
+                          {heading(col)}
+                          {order?.column === sortKey(col) && <span>{order.desc ? '↓' : '↑'}</span>}
+                        </button>
+                      ) : (
+                        heading(col)
+                      )}
+                      <span
+                        role="separator"
+                        tabIndex={0}
+                        aria-orientation="vertical"
+                        aria-label={`Resize ${heading(col)}`}
+                        aria-valuenow={widths[col]}
+                        aria-valuemin={MIN_WIDTH}
+                        aria-valuemax={MAX_WIDTH}
+                        onKeyDown={(e) => {
+                          const step = e.key === 'ArrowRight' ? RESIZE_STEP : e.key === 'ArrowLeft' ? -RESIZE_STEP : 0;
+                          if (!step) return;
+                          e.preventDefault();
+                          resize(col, (widths[col] ?? e.currentTarget.parentElement?.getBoundingClientRect().width ?? MIN_WIDTH) + step);
+                        }}
+                        onPointerDown={(e) => {
+                          const [startX, startW] = [e.clientX, e.currentTarget.parentElement?.getBoundingClientRect().width ?? MIN_WIDTH];
+                          const move = (ev: PointerEvent) => resize(col, startW + ev.clientX - startX);
+                          const up = () => {
+                            window.removeEventListener('pointermove', move);
+                            window.removeEventListener('pointerup', up);
+                          };
+                          window.addEventListener('pointermove', move);
+                          window.addEventListener('pointerup', up);
+                        }}
+                        className="absolute top-0 right-0 bottom-0 w-1.5 cursor-col-resize hover:bg-[var(--declare)]/40 focus-visible:bg-[var(--declare)]/40 focus-visible:outline-none"
+                      />
+                    </th>
+                  </Fragment>
+                ))}
+                {extrasLast && renderExtraHeads()}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border-soft)] font-mono text-[12px]">
+              {groups.map(({ key, caption, members }) => {
+                const shut = collapsed.has(key);
+                return (
+                  <Fragment key={key || 'all'}>
+                    {input.groupBy && (
+                      <tr className="bg-[var(--surface-2)]/60">
+                        <th colSpan={visible.length + extraCount} className="px-2.5 py-1.5 text-left font-sans text-[12px]">
+                          <span className="inline-flex items-center gap-2">
+                            {signal === 'executions' && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setCollapsed((prev) => {
+                                    const next = new Set(prev);
+                                    if (!next.delete(key)) next.add(key);
+                                    return next;
+                                  })
+                                }
+                                className="border-0 bg-transparent p-0 font-mono text-[var(--muted)] cursor-pointer"
+                              >
+                                {shut ? '▸' : '▾'}
+                              </button>
+                            )}
+                            <strong className="text-[var(--text)]">{key === 'null' ? 'Ungrouped' : caption}</strong>
+                            <span className="font-mono text-[11px] text-[var(--muted)]">
+                              {signal === 'executions' ? tally(members) : `${members.length}`}
+                            </span>
                           </span>
-                        </span>
-                      </th>
-                    </tr>
-                  )}
-                  {!shut &&
-                    members.map((row, idx) => (
-                      <tr
-                        key={idx}
-                        onClick={() => handleRowClick(row)}
-                        className={cn(
-                          'transition-colors hover:bg-[var(--surface-hover)]',
-                          onOpen && signal && signal !== 'metrics' && 'cursor-pointer'
-                        )}
-                      >
-                        {visible.map((col) => (
-                          <Fragment key={col}>
-                            {col === extrasBefore && renderExtraCells(row)}
-                            <td
-                              className={cn(
-                                cell,
-                                pinned(col),
-                                !tight(col) && (wrap ? 'whitespace-normal break-words' : cn('truncate whitespace-nowrap', !widths[col] && 'max-w-[360px]'))
-                              )}
-                              style={widths[col] ? { maxWidth: widths[col] } : undefined}
-                            >
-                              {renderCell(col, row)}
-                            </td>
-                          </Fragment>
-                        ))}
-                        {extrasLast && renderExtraCells(row)}
+                        </th>
                       </tr>
-                    ))}
-                </Fragment>
-              );
-            })}
-          </tbody>
-        </table>
+                    )}
+                    {!shut &&
+                      members.map((row, idx) => (
+                        <tr
+                          key={idx}
+                          onClick={() => handleRowClick(row)}
+                          className={cn(
+                            'transition-colors hover:bg-[var(--surface-hover)]',
+                            onOpen && signal && signal !== 'metrics' && 'cursor-pointer'
+                          )}
+                        >
+                          {visible.map((col) => (
+                            <Fragment key={col}>
+                              {col === extrasBefore && renderExtraCells(row)}
+                              <td
+                                className={cn(
+                                  cell,
+                                  pinned(col),
+                                  !tight(col) && (wrap ? 'whitespace-normal break-words' : cn('truncate whitespace-nowrap', !widths[col] && 'max-w-[360px]'))
+                                )}
+                                style={widths[col] ? { maxWidth: widths[col] } : undefined}
+                              >
+                                {renderCell(col, row)}
+                              </td>
+                            </Fragment>
+                          ))}
+                          {extrasLast && renderExtraCells(row)}
+                        </tr>
+                      ))}
+                  </Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       </div>
       {page && onPage && <Pager page={page} shown={counted(rows.rows.length)} onPage={onPage} />}
     </div>

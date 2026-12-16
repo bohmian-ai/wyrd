@@ -356,6 +356,8 @@ export function VerificationExecution({ executionId, base, result, selection, de
       : undefined;
   /** `list` with the chosen publication, which it lacks when another page holds it. */
   const listed = (list: readonly Shown[]): readonly Shown[] => (!chosen || list.some((each) => each.name === chosen.name && sameProducer(each.producer, chosen.producer)) ? list : [...list, chosen]);
+  /** The named publication's own refusal when no shown page holds its summary, so its failed read is never dropped with the card it would fill. */
+  const unshown = chosen || !data.publication || !selection.output ? null : refused(data.publication, 'Output');
   const produced = producer ? listed(outputs.filter((each) => sameProducer(each.producer, producer))) : [];
   const artifacts = listed(outputs);
   const judgments = type === 'req' ? judgedAll.filter((each) => each.id === id) : [];
@@ -630,15 +632,15 @@ export function VerificationExecution({ executionId, base, result, selection, de
           <p className="hint">{graph ? 'This step declares no input: it reads no execution input and no other step.' : 'Inputs need the Verifier definition, which is not available.'}</p>
         )
       ) : view === 'artifacts' ? (
-        produced.length ? (
-          produced.map((each) => artifact(each, false))
-        ) : data.publications?.state === 'populated' ? (
-          <p className="hint">{attempt ? 'This invocation retained no artifact. Its returned value is under Output.' : 'No invocation of this step is recorded, so it retained no artifact.'}</p>
-        ) : data.publications ? (
-          refused(data.publications, 'Retained outputs')
-        ) : (
-          readStep
-        )
+        <>
+          {unshown}
+          {produced.map((each) => artifact(each, false))}
+          {data.publications?.state === 'populated'
+            ? !produced.length && !unshown && <p className="hint">{attempt ? 'This invocation retained no artifact. Its returned value is under Output.' : 'No invocation of this step is recorded, so it retained no artifact.'}</p>
+            : data.publications
+              ? refused(data.publications, 'Retained outputs')
+              : !produced.length && readStep}
+        </>
       ) : (
         <>
           {declaration}
@@ -1191,17 +1193,17 @@ export function VerificationExecution({ executionId, base, result, selection, de
       {tab === 'artifacts' && (
         <>
           <Panel title="Retained artifacts" note="Every publication, with the invocation that produced it. Previews load when asked for.">
-            {artifacts.length ? (
-              artifacts.map((each) => artifact(each, true))
-            ) : data.publications?.state === 'populated' ? (
-              <p className="hint">No artifact is retained for this execution.</p>
-            ) : data.publications ? (
-              refused(data.publications, 'Retained outputs')
-            ) : (
-              <button type="button" className="open" onClick={() => onselect({ ...selection, tab: 'artifacts', node: 'outputs' })}>
-                Read retained outputs
-              </button>
-            )}
+            {unshown}
+            {artifacts.map((each) => artifact(each, true))}
+            {data.publications?.state === 'populated'
+              ? !artifacts.length && !unshown && <p className="hint">No artifact is retained for this execution.</p>
+              : data.publications
+                ? refused(data.publications, 'Retained outputs')
+                : !artifacts.length && (
+                    <button type="button" className="open" onClick={() => onselect({ ...selection, tab: 'artifacts', node: 'outputs' })}>
+                      Read retained outputs
+                    </button>
+                  )}
             {data.publications?.state === 'populated' && data.publications.data.next_cursor && (
               <button type="button" className="open more" disabled={off('execution.page')} onClick={() => onaction?.({ name: 'execution.page', input: { publications: data.publications?.state === 'populated' ? data.publications.data.next_cursor : undefined } })}>
                 Next page of artifacts

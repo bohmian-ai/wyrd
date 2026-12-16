@@ -53,11 +53,23 @@ export function verifyInputs(state: ObserveState, facets: readonly string[] = VE
 }
 
 /**
- * The refusal of the URL's WHERE expression exactly as it arrived, before
- * any state or filter could trim it, or `undefined` when it parses. Each
- * Verify entry checks it before issuing any read.
+ * The refusal of the URL's WHERE clauses and expression exactly as they
+ * arrived, before any state or filter could trim or drop them, or `undefined`
+ * when both parse. `where`, when present, must be a JSON array: state reading
+ * drops anything else, which would silently widen the read to every
+ * execution. Each Verify entry checks it before issuing any read.
  */
 export function verifyWhereProblem(search: URLSearchParams): Problem | undefined {
+  const where = search.get('where');
+  if (where !== null) {
+    let clauses: unknown;
+    try {
+      clauses = JSON.parse(where);
+    } catch {
+      clauses = undefined;
+    }
+    if (!Array.isArray(clauses)) return inputProblem('Verify', { path: ['where'], message: 'must be a JSON array of filter clauses' });
+  }
   const message = executionWhereProblem(search.get('where_sql') ?? undefined);
   return message ? inputProblem('Verify', { path: ['where_sql'], message }) : undefined;
 }

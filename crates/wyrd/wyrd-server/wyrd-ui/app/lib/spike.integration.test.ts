@@ -716,6 +716,9 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
     await eventually(() => new URL(page.url()).searchParams.get('finding')).toBe(findingId);
     await session.idle();
     const form = page.locator('[data-feedback-form]');
+    const change = page.getByRole('button', { name: 'Change feedback' });
+    await eventually(() => form.or(change).count()).toBe(1);
+    if (await change.isVisible()) await change.click();
     await eventually(() => form.count()).toBe(1);
     await form.locator('input[type="radio"]').first().check();
     await form.getByLabel('Note (optional)').fill(note);

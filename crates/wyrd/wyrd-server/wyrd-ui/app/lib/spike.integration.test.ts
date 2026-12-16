@@ -708,7 +708,7 @@ const planLines = (answer: Record<string, unknown>[], type: 'logical_plan' | 'ph
 const isScan = ({ text }: PlanLine) => /^(?:TableScan:|\w*(?:Scan|Source)\w*Exec:|ParquetExec:)/.test(text);
 const predicateOf = (line: PlanLine) => {
   if (/^Filter(?:Exec)?:/.test(line.text)) return line.text;
-  const pushed = /\b(?:full_filters|partial_filters|filters|predicate)=/.exec(line.text);
+  const pushed = /\b(?:full_filters|partial_filters|filters|predicate)\s*[:=]/.exec(line.text);
   return isScan(line) && pushed ? line.text.slice(pushed.index) : '';
 };
 const isAggregate = ({ text }: PlanLine) => /^Aggregate(?:Exec)?:/.test(text);

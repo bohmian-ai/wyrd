@@ -20,6 +20,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Browser, BrowserContext, Page, Request } from 'playwright';
 import { afterAll, beforeAll, expect, test } from 'vitest';
+import { executionsById } from 'wyrd-ai-ui/schemas';
 import { browserContext, kind, launch, type Bff, type RecordingProxy, type Upstream } from './board-test-support';
 
 const live = process.env.WYRD_UI_INTEGRATION === '1';
@@ -147,7 +148,7 @@ function python<T>(command: string, args: readonly string[] = [], input?: unknow
 
 type Producer = { step_id: string; item_index?: number | null; iteration_index?: number | null; attempt: number };
 type Approval = { approval_id: string; step_id: string; status: string; reason: string | null; actor_id: string | null };
-type Status = { execution_id: string; status: string; result?: { verdict?: string; result_id?: string }; approvals?: Approval[] };
+type Status = { execution_id: string; status: string; result?: { outcome: { verdict: string } }; approvals?: Approval[] };
 type Invocation = { producer: Producer; state: string };
 type Page_<T> = { items: T[]; next_cursor: string | null };
 type Publication = { name: string; kind: string; producer: Producer; manifest?: { files: { path: string; sha256: string; size_bytes: number }[] } };
@@ -516,6 +517,7 @@ test.skipIf(!live)('running approval publication and cursor', async () => {
       await eventually(() => new URL(page.url()).searchParams.get('invocations')).toBeTruthy();
       const cursor = new URL(page.url()).searchParams.get('invocations')!;
       await session.idle();
+      const paged = page.url();
       expect(since(mark).some((entry) => invocationsPath.test(entry.path) && new URLSearchParams(entry.forwarded!.split('?')[1]).get('cursor') === cursor)).toBe(true);
       const [next] = (await invocations(execution, 1, cursor)).items;
       expect(next).toBeTruthy();
@@ -525,6 +527,8 @@ test.skipIf(!live)('running approval publication and cursor', async () => {
       expect(new URL(page.url()).searchParams.get('invocations')).toBe(cursor);
 
       await page.goBack();
+      await page.goBack();
+      await eventually(() => page.url()).toBe(paged);
       await page.goBack();
       await eventually(() => page.url()).toBe(original);
       await declaration(first.producer.step_id).click();
@@ -572,6 +576,12 @@ test.skipIf(!live)('latest and pinned member cursors', async () => {
     const all = new Set(setup.executions);
     const placeholders = setup.executions.map((_, index) => `$${index + 1}`).join(', ');
     await ready(async () => (await rows(context, `SELECT DISTINCT execution_id FROM bifrost.verification.execution_inputs WHERE execution_id IN (${placeholders})`, setup.executions)).length).toBe(51);
+    await ready(async () =>
+      (await rows(context,
+        'SELECT DISTINCT execution_id FROM bifrost.github.pull_request_reviews WHERE host = $1 AND repository_id = $2 AND pr_number = $3 AND generation = $4',
+        [setup.host, setup.repository_id, 1, setup.generation],
+      )).length
+    ).toBe(51);
 
     const pull = `/t/${TENANT}/repositories/${REPOSITORY}/pulls/1?host=${encodeURIComponent(setup.host)}&repository_id=${encodeURIComponent(setup.repository_id)}`;
     const reviews = page.getByRole('navigation', { name: 'Reviews of #1' });
@@ -649,9 +659,12 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
     await ready(async () => TERMINAL.includes((await status(execution)).status)).toBe(true);
     const settled = await status(execution);
     expect(settled.status).toBe('completed');
-    const verdict = settled.result?.verdict;
+    const verdict = settled.result?.outcome.verdict;
     expect(verdict).toBeTruthy();
-    console.info(`spike PR control: generation ${generation}, execution ${execution}, result ${settled.result?.result_id}, verdict ${verdict}`);
+    const [selected] = await rows(context, `SELECT result_id FROM ${executionsById('$1')}`, [execution]);
+    const resultId = String(selected?.result_id ?? '');
+    expect(resultId).toBeTruthy();
+    console.info(`spike PR control: generation ${generation}, execution ${execution}, result ${resultId}, verdict ${verdict}`);
 
     // The real pull link: preview the member's report (one explicit report read, one details call), then close (nothing).
     await page.goto(`${ORIGIN}/t/${TENANT}/repositories/${REPOSITORY}/pulls/1?set=${encodeURIComponent(generation)}`, { waitUntil: 'load' });
@@ -736,8 +749,6 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
 
     // Replay each generated plan; then with a newer opposite-verdict copy of the selected result beside it.
     const opposite = verdict === 'passed' ? 'failed' : 'passed';
-    const resultId = String(settled.result?.result_id ?? '');
-    expect(resultId).toBeTruthy();
     const RESULTS = 'LEFT JOIN bifrost.verification.results r ON';
     const CHECKPOINT = "(i.origin = 'direct' OR r.result_id = s.result_id)";
     const decoy = `decoy-${randomUUID()}`;

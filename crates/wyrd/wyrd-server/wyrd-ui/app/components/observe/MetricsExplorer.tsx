@@ -6,9 +6,11 @@
  * rail's names when the population, the resolved range or the search changes, a Service or Card
  * choice's values when the reader opens it, the group keys when the reader
  * opens the picker, and a cumulative timeline's measured cadence, which
- * refines the chart once. None of those reads the series again.
+ * refines the chart once. None of those reads the series again. Every read
+ * is keyed by the tenant and the selection it answers and ends when the
+ * explorer unmounts, so a late answer never reaches another workspace.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router';
 import {
   HISTOGRAM_VIEWS,
@@ -22,6 +24,7 @@ import {
   type FacetRailProps,
   type Loaded,
   type MetricProps,
+  type QueryParam,
   type QueryResult,
   type RecordTableProps,
 } from 'wyrd-ai-ui/loaders';
@@ -81,6 +84,7 @@ export function MetricsExplorer({
   points,
   href,
   go,
+  queryHref,
 }: {
   base: string;
   /** The Observe state the URL holds. */
@@ -94,9 +98,18 @@ export function MetricsExplorer({
   /** The Observe URL of `next`. */
   href: (next: ObserveState) => string;
   go: (next: ObserveState) => void;
+  /** Open in Query on the exact SQL and binds that read the chart or the recorded points. */
+  queryHref?: (sql: string, params: readonly QueryParam[]) => string;
 }) {
   const themeMode = useThemeMode();
   const metric = selectedMetric(state);
+  // The explorer's lifetime: the reads the reader asks for (a choice's values, the group keys) end with it.
+  const life = useRef<AbortController>(undefined);
+  useEffect(() => {
+    const controller = new AbortController();
+    life.current = controller;
+    return () => controller.abort();
+  }, []);
 
   /** One `observe/metrics` read of `of` over the loader's range; `undefined` when the request itself failed or was abandoned. */
   const read = async (of: ObserveState, mode: Record<string, string>, signal?: AbortSignal) => {
@@ -111,7 +124,7 @@ export function MetricsExplorer({
 
   // The rail: its names are read for the population and the search, never with the chart.
   // The resolved range is part of the key, so reapplying or refreshing a relative preset reads them again.
-  const populationKey = `${writeState(population(state))}\n${range.from}\n${range.to}`;
+  const populationKey = `${base}\n${writeState(population(state))}\n${range.from}\n${range.to}`;
   const [find, setFind] = useState('');
   const q = find.trim();
   const namesKey = `${populationKey}\n${q}`;
@@ -166,7 +179,9 @@ export function MetricsExplorer({
   const openChoice = async (column: string) => {
     if (column in offeredValues) return;
     setChoices({ for: populationKey, values: { ...offeredValues, [column]: [] } });
-    const answer = await read(population(state), { facet: column });
+    const signal = life.current?.signal;
+    const answer = await read(population(state), { facet: column }, signal);
+    if (signal?.aborted) return;
     const counted = answer?.ok ? (answer.body as FacetRailProps).result : undefined;
     setChoices((now) => {
       if (now.for !== populationKey) return now;
@@ -193,7 +208,7 @@ export function MetricsExplorer({
    * series or range cancels both.
    */
   const seriesKey = series ? JSON.stringify(series.input) : '';
-  const refineKey = `${seriesKey} ${range.from} ${range.to}`;
+  const refineKey = `${base} ${seriesKey} ${range.from} ${range.to}`;
   const [refined, setRefined] = useState<{ for: string; series: MetricProps }>();
   useEffect(() => {
     const resolution = series?.resolution;
@@ -217,7 +232,9 @@ export function MetricsExplorer({
   const offerKeys = async () => {
     if (!seriesKey || offered?.for === refineKey) return;
     setOffered({ for: refineKey, keys: METRIC_GROUP_KEYS });
-    const answer = await read(state, { keys: '' });
+    const signal = life.current?.signal;
+    const answer = await read(state, { keys: '' }, signal);
+    if (signal?.aborted) return;
     const keys = answer?.ok ? answer.body : undefined;
     if (Array.isArray(keys)) setOffered((now) => (now?.for === refineKey ? { for: refineKey, keys: keys as string[] } : now));
   };
@@ -329,6 +346,11 @@ export function MetricsExplorer({
                       {meaningOf(metric)} · {chart.input.title?.replace(`${metric.metric} · `, '')}
                     </p>
                   </div>
+                  {queryHref && chart.executed && (
+                    <Link to={queryHref(chart.executed.sql, chart.executed.params)} className="font-mono text-[12px] whitespace-nowrap text-[var(--declare)] no-underline hover:underline">
+                      Open in Query ↗
+                    </Link>
+                  )}
                   <div className="flex flex-wrap items-center gap-2">
                     {histogram && (
                       <Seg
@@ -518,7 +540,7 @@ export function MetricsExplorer({
       {state.points && points && (
         <Drawer open onOpenChange={(open) => !open && go({ ...closed(state), points: false })} title="Recorded points" className="w-[884px]">
           <div data-panel="list">
-            <LiveRecordTable table={points} onSort={(sort) => go({ ...closed(state), sort, page: undefined })} onColumns={(columns) => go({ ...closed(state), columns })} />
+            <LiveRecordTable table={points} queryHref={queryHref} onSort={(sort) => go({ ...closed(state), sort, page: undefined })} onColumns={(columns) => go({ ...closed(state), columns })} />
             {page && (page.newer || page.older) && (
               <nav aria-label="Recorded points pages" className="mt-3 flex justify-end gap-2">
                 <Button disabled={!page.newer} onClick={() => page.newer && go({ ...closed(state), page: { before: page.newer } })}>

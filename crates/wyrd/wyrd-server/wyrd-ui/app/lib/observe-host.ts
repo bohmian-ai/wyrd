@@ -332,16 +332,7 @@ export function step(state: ObserveState, intent: ActionIntent, back: string): H
         }
       };
     case 'record.logs':
-      return {
-        state: {
-          ...closed(state),
-          signal: 'logs',
-          where: [{ column: 'trace_id', value: String(input.trace_id) }, { column: 'span_id', value: String(input.span_id) }],
-          where_sql: '',
-          group: undefined,
-          columns: undefined
-        }
-      };
+      return { state: spanLogs(state, String(input.trace_id), String(input.span_id)) };
     case 'record.sort':
       return { state: { ...closed(state), sort: { column: String(input.column), desc: input.desc === true }, page: undefined } };
     case 'record.page':
@@ -353,6 +344,46 @@ export function step(state: ObserveState, intent: ActionIntent, back: string): H
       return { query: new URLSearchParams({ sql: String(input.sql), params: JSON.stringify(input.params), back }) };
     default:
       return { unavailable: `Observe does not offer ${intent.name} yet` };
+  }
+}
+
+/**
+ * Logs of one span: `trace_id` and `span_id` replace any clause on either
+ * field, filters Logs cannot read are dropped with the list's grouping,
+ * columns, page and an order Logs does not offer. The range, the remaining
+ * filters and Live stay.
+ */
+export function spanLogs(state: ObserveState, traceId: string, spanId: string): ObserveState {
+  const offered: readonly string[] = SIGNALS.logs.filters;
+  const kept = state.where.filter((each) => each.column !== 'trace_id' && each.column !== 'span_id' && offered.includes(each.column));
+  return {
+    ...closed(state),
+    signal: 'logs',
+    where: [...kept, { column: 'trace_id', value: traceId }, { column: 'span_id', value: spanId }],
+    where_sql: state.signal === 'logs' ? state.where_sql : '',
+    group: undefined,
+    columns: undefined,
+    page: undefined,
+    sort: state.sort && sortColumns('logs').includes(state.sort.column) ? state.sort : undefined
+  };
+}
+
+/**
+ * The tenant trace page: `traceId` over the fixed `bounds` its list was read
+ * with, selecting `span` when given, returning to the exact list URL `back`.
+ */
+export function traceHref(base: string, traceId: string, bounds: { readonly from: string; readonly to: string }, back: string, span?: string): string {
+  const params = new URLSearchParams({ from: bounds.from, to: bounds.to, back });
+  if (span) params.set('span', span);
+  return `${base}/observe/traces/${encodeURIComponent(traceId)}?${params}`;
+}
+
+/** The log key a `log` search param names, as the record read validates it: its JSON, else the raw text. */
+export function logParam(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
   }
 }
 

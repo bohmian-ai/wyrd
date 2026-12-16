@@ -1,5 +1,6 @@
 import { Fragment, useState, useMemo } from 'react';
 import { createPortal } from 'react-dom';
+import { Link } from 'react-router';
 import {
   EXECUTION_MARKS,
   EXECUTION_VERDICTS,
@@ -67,10 +68,16 @@ export function Pager({ page, shown, onPage }: { page: ListPage; shown: string; 
 interface LiveRecordTableProps {
   table: RecordTableProps;
   labels?: Readonly<Record<string, string>>;
-  onOpen?: (target: { execution_id?: string; trace_id?: string; span_id?: string }) => void;
+  /** A row opened: an execution, a trace and span, or a log record by its exact key. */
+  onOpen?: (target: { execution_id?: string; trace_id?: string; span_id?: string; log?: { time_unix_nano: string; wyrd_row_id: string } }) => void;
   onOpenPullRequest?: (ref: PullRequestRef) => void;
   onSort?: (sort: ListSort) => void;
   onColumns?: (columns: readonly string[]) => void;
+  /** The columns Group by offers and the reader's choice, `undefined` ungrouping; absent, no Group by renders. */
+  groupColumns?: readonly string[];
+  onGroup?: (column: string | undefined) => void;
+  /** Open in Query on the exact SQL and binds that read this table; absent, or before planning, it does not render. */
+  queryHref?: (sql: string, params: readonly QueryParam[]) => string;
   /** Newer and Older: the page before the first row or after the last, by the server's cursors; absent, no pager renders. */
   onPage?: (page: PageAsk) => void;
   /** Where Wrap lines, Columns and CSV render, such as the host's list bar, instead of a bar above the table; `null` while the host mounts it. */
@@ -82,6 +89,9 @@ interface LiveRecordTableProps {
   /** Drawn on the page's surface, with no border or shadow of its own. */
   flush?: boolean;
 }
+
+/** A resized column's narrowest and widest width, and one arrow key's step, in pixels. */
+const [MIN_WIDTH, MAX_WIDTH, RESIZE_STEP] = [48, 960, 16];
 
 const NOUNS = {
   traces: ['trace', 'traces'],
@@ -104,6 +114,9 @@ export function LiveRecordTable({
   onOpenPullRequest,
   onSort,
   onColumns,
+  groupColumns,
+  onGroup,
+  queryHref,
   onPage,
   controls,
   dense,
@@ -120,6 +133,9 @@ export function LiveRecordTable({
   /** Columns the reader toggled here; any other column follows its default. */
   const [chosen, setChosen] = useState<ReadonlyMap<string, boolean>>(new Map());
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
+  /** Column widths the reader set here, in pixels; any other column takes its content's width. */
+  const [widths, setWidths] = useState<Readonly<Record<string, number>>>({});
+  const resize = (col: string, width: number) => setWidths((all) => ({ ...all, [col]: Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, Math.round(width))) }));
 
   const loaded = result.state === 'populated' ? result.data : result.state === 'empty' ? { rows: result.data.rows, counts: undefined, page: undefined } : undefined;
   const page = onPage && loaded?.page;
@@ -238,6 +254,10 @@ export function LiveRecordTable({
     if (signal === 'executions') {
       const id = at('execution_id');
       if (id) onOpen({ execution_id: String(id) });
+    } else if (signal === 'logs') {
+      const time = at('time_unix_nano');
+      const id = at('wyrd_row_id');
+      if (time !== undefined && id !== undefined) onOpen({ log: { time_unix_nano: String(time), wyrd_row_id: String(id) } });
     } else if (signal === 'traces' || signal === 'spans') {
       const tid = at('trace_id');
       const sid = at('span_id');
@@ -529,9 +549,31 @@ export function LiveRecordTable({
       >
         Columns
       </button>
+      {groupColumns && onGroup && (
+        <label className="inline-flex items-center gap-2 font-sans text-[12px] text-[var(--muted)]">
+          Group by
+          <select
+            value={input.groupBy ?? ''}
+            onChange={(e) => onGroup(e.target.value || undefined)}
+            className="h-7 w-auto rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2 font-mono text-[12px] text-[var(--text)] cursor-pointer"
+          >
+            <option value="">none</option>
+            {groupColumns.map((col) => (
+              <option key={col} value={col}>
+                {heading(col)}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       <button type="button" onClick={downloadCsv} className={cn(toolButton, 'border-[var(--border)] text-[var(--text)]')}>
         CSV
       </button>
+      {queryHref && table.executed && (
+        <Link to={queryHref(table.executed.sql, table.executed.params)} className={cn(toolButton, 'border-[var(--border)] text-[var(--declare)] no-underline')}>
+          Open in Query ↗
+        </Link>
+      )}
       {colsOpen && (
         <div className="absolute top-[30px] right-0 z-30 min-w-[180px] rounded-[2px] border border-[var(--border)] bg-[var(--surface)] p-2 shadow-lg">
           <div className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--muted)]">Columns</div>
@@ -570,7 +612,7 @@ export function LiveRecordTable({
               {visible.map((col) => (
                 <Fragment key={col}>
                   {col === extrasBefore && renderExtraHeads()}
-                  <th scope="col" className={cn(head, pinned(col))} title={col}>
+                  <th scope="col" className={cn(head, pinned(col), 'relative')} title={col} style={widths[col] ? { width: widths[col], minWidth: widths[col], maxWidth: widths[col] } : undefined}>
                     {isSortable(col) ? (
                       <button
                         type="button"
@@ -583,6 +625,32 @@ export function LiveRecordTable({
                     ) : (
                       heading(col)
                     )}
+                    <span
+                      role="separator"
+                      tabIndex={0}
+                      aria-orientation="vertical"
+                      aria-label={`Resize ${heading(col)}`}
+                      aria-valuenow={widths[col]}
+                      aria-valuemin={MIN_WIDTH}
+                      aria-valuemax={MAX_WIDTH}
+                      onKeyDown={(e) => {
+                        const step = e.key === 'ArrowRight' ? RESIZE_STEP : e.key === 'ArrowLeft' ? -RESIZE_STEP : 0;
+                        if (!step) return;
+                        e.preventDefault();
+                        resize(col, (widths[col] ?? e.currentTarget.parentElement?.getBoundingClientRect().width ?? MIN_WIDTH) + step);
+                      }}
+                      onPointerDown={(e) => {
+                        const [startX, startW] = [e.clientX, e.currentTarget.parentElement?.getBoundingClientRect().width ?? MIN_WIDTH];
+                        const move = (ev: PointerEvent) => resize(col, startW + ev.clientX - startX);
+                        const up = () => {
+                          window.removeEventListener('pointermove', move);
+                          window.removeEventListener('pointerup', up);
+                        };
+                        window.addEventListener('pointermove', move);
+                        window.addEventListener('pointerup', up);
+                      }}
+                      className="absolute top-0 right-0 bottom-0 w-1.5 cursor-col-resize hover:bg-[var(--declare)]/40 focus-visible:bg-[var(--declare)]/40 focus-visible:outline-none"
+                    />
                   </th>
                 </Fragment>
               ))}
@@ -638,8 +706,9 @@ export function LiveRecordTable({
                               className={cn(
                                 cell,
                                 pinned(col),
-                                !tight(col) && (wrap ? 'whitespace-normal break-words' : 'max-w-[360px] truncate whitespace-nowrap')
+                                !tight(col) && (wrap ? 'whitespace-normal break-words' : cn('truncate whitespace-nowrap', !widths[col] && 'max-w-[360px]'))
                               )}
+                              style={widths[col] ? { maxWidth: widths[col] } : undefined}
                             >
                               {renderCell(col, row)}
                             </td>

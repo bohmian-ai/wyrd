@@ -6,7 +6,7 @@
  * execution page, where its review report is read.
  */
 import { useEffect, useRef, useState } from 'react';
-import { Outlet, redirect, useFetcher, useLoaderData, useNavigate, useRouteLoaderData, useSearchParams } from 'react-router';
+import { Outlet, redirect, useFetcher, useLoaderData, useNavigate, useRevalidator, useRouteLoaderData, useSearchParams } from 'react-router';
 import type { LoaderFunctionArgs, ShouldRevalidateFunctionArgs } from 'react-router';
 import type { ActionIntent, ActionState, CardRef, QueryParam } from 'wyrd-ai-ui/contract';
 import { loadReview, loadReviewHistory, resolveRepository, reviewSets, validateIntent, validatePanel, type ReviewSetsInput } from 'wyrd-ai-ui/loaders';
@@ -38,8 +38,8 @@ import { requireTenantSession } from '~/server/session';
  */
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
-  const pull = { tenantKey, name: params.name ?? '', number: Number(params.number) };
   const { session, url } = await requireTenantSession(tenantKey, request);
+  const pull = { tenantKey, viewer: session.principalId, name: params.name ?? '', number: Number(params.number) };
   const context = { executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)), signal: request.signal };
   const host = url.searchParams.get('host');
   const repository_id = url.searchParams.get('repository_id');
@@ -80,6 +80,17 @@ export const meta = ({ params }: { params: { name?: string; number?: string } })
 export default function TenantRepositoryPr() {
   const data = useLoaderData<typeof loader>();
   const pinned = useRouteLoaderData<typeof reviewLoader>('routes/tenant-repository-pr-review') ?? undefined;
+  /**
+   * Either route is held while the other rereads, so after another tab signs
+   * in as someone else the history and the pinned review can name different
+   * viewers. Neither is shown beside the other then: the page draws no
+   * reviews until both are read again as the session's viewer.
+   */
+  const mixed = Boolean(pinned) && pinned?.viewer !== data.viewer;
+  const revalidator = useRevalidator();
+  useEffect(() => {
+    if (mixed) void revalidator.revalidate();
+  }, [mixed]);
   const navigate = useNavigate();
   const base = `/t/${encodeURIComponent(data.tenantKey)}`;
   const [params] = useSearchParams();
@@ -97,15 +108,16 @@ export default function TenantRepositoryPr() {
     if (latestHref) void latest.load(latestHref);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [latestHref]);
-  // A reply for another generation or member page than the link now names is dropped.
-  const reply = latestHref && latest.data && latest.data.generation === first && sameCursor(latest.data.membersCursor, members) ? latest.data : undefined;
+  // A reply for another viewer, generation or member page than the link now names is dropped.
+  const reply = latestHref && latest.data && latest.data.viewer === data.viewer && latest.data.generation === first && sameCursor(latest.data.membersCursor, members) ? latest.data : undefined;
   const current = set ? pinned : first ? (latestHref ? reply : data.reviews?.latest) : undefined;
   // While the latest review's next page is read, the page shown last stays, only when it is that same review.
-  const scope = identity && JSON.stringify([data.name, data.number, identity.host, identity.repository_id, data.reviews?.historyCursor ?? null, set ?? first ?? null]);
+  const scope = identity && JSON.stringify([data.viewer, data.name, data.number, identity.host, identity.repository_id, data.reviews?.historyCursor ?? null, set ?? first ?? null]);
   const last = useRef<{ scope: string; value: NonNullable<typeof current> }>(undefined);
   if (current && scope) last.current = { scope, value: current };
   const shown = current ?? (latestHref ? heldReview(last.current, scope) : undefined);
   const view =
+    !mixed &&
     data.reviews &&
     reviewSets(
       {

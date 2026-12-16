@@ -13,20 +13,22 @@ import { requireTenantSession } from '~/server/session';
  * The review the URL pins as `set`: its member page (P2), their executions
  * (P3) and failed requirements (P4), read beside the history. With none
  * pinned this reads nothing: the latest review is the history's first row, so
- * the parent route reads it after the history.
+ * the parent route reads it after the history. Names the principal it was
+ * read as, since the parent's history is held while a pin changes.
  */
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const { session, url } = await requireTenantSession(params.tenantKey ?? 'dev', request);
   const host = url.searchParams.get('host');
   const repository_id = url.searchParams.get('repository_id');
   const set = url.searchParams.get('set');
+  const viewer = session.principalId;
   if (!host || !repository_id || !set) return null;
   const members = readCursor(url.searchParams, 'members');
   const valid = validatePanel('ReviewSets', { host, repository_id, number: Number(params.number), generation: set, ...(members ? { members } : {}) });
-  if ('code' in valid) return { generation: set, membersCursor: members, selected: { state: 'error' as const, problem: valid } };
+  if ('code' in valid) return { viewer, generation: set, membersCursor: members, selected: { state: 'error' as const, problem: valid } };
   const input = valid.input as ReviewSetsInput;
   const selected = await loadReview(input, set, { executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)), signal: request.signal });
-  return { generation: set, membersCursor: members, selected };
+  return { viewer, generation: set, membersCursor: members, selected };
 }
 
 /**

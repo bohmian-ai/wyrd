@@ -4,10 +4,12 @@
  * `RecordDetail` for `?span=`) over the fixed bounds the link carries, and
  * `back` is the exact Observe list it was opened from. The URL's span is the
  * one selection; choosing another reads only its record, through
- * `observe/span`, and clearing it shows the trace's own facts.
+ * `observe/span` over the same bounds, and clearing it shows the trace's own
+ * facts. A Thread link, a span of this trace included, opens its full URL
+ * with the Service it names over the same bounds.
  */
-import { useEffect, useMemo, useState } from 'react';
-import { useFetcher, useLoaderData, useNavigate, useSearchParams } from 'react-router';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useFetcher, useLoaderData, useNavigate, useRevalidator, useSearchParams } from 'react-router';
 import type { LoaderFunctionArgs } from 'react-router';
 import { RangeSchema, cellText, inputProblem, loadPanel, spanTree, type LoadContext, type Problem, type RecordDetailProps, type TraceWaterfallProps } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
@@ -15,8 +17,9 @@ import { fmtCount, fmtDuration, fmtShortId } from 'wyrd-ai-ui/format';
 import { appliedRange, closed, moved, readState, spanLogs, stateRange, traceHref, withClause, writeState, type ObserveState } from '$lib/observe-host';
 import { requireTenantSession } from '~/server/session';
 import { boardRevalidation } from '~/lib/revalidate';
-import { LiveTraceWaterfall } from '~/components/TraceWaterfall';
-import { OWN_FRAME, ShellFrame } from '~/components/Shell';
+import { writeDetail } from '$lib/cards-host';
+import { LiveTraceWaterfall, type ThreadLinks } from '~/components/TraceWaterfall';
+import { OWN_FRAME, SPAN_FETCHER, ShellFrame, spanReads } from '~/components/Shell';
 import type { loader as spanLoader } from './tenant-observe-span';
 
 /** This page supplies its own breadcrumb and status line. */
@@ -31,7 +34,9 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const { session, url } = await requireTenantSession(tenantKey, request);
   const asked = closed(readState(url.searchParams));
   const applied = RangeSchema.safeParse(appliedRange(asked));
-  if (!applied.success) return { tenantKey, traceId, spanId: null, range: undefined, problem: inputProblem('Observe', applied.error.issues[0]) as Problem, waterfall: undefined, record: undefined };
+  const viewer = session.principalId;
+  if (!applied.success) return { tenantKey, viewer, traceId, spanId: null, range: undefined, problem: inputProblem('Observe', applied.error.issues[0]) as Problem, waterfall: undefined, record: undefined };
+  /** The fixed bounds this trace was read over; a relative range resolves once, here. */
   const range = stateRange(asked, applied.data);
   const context: LoadContext = {
     executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)),
@@ -43,7 +48,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     loadPanel('TraceWaterfall', { traceId, ...(spanId ? { spanId } : {}) }, context) as Promise<TraceWaterfallProps | Problem>,
     spanId ? (loadPanel('RecordDetail', { traceId, spanId }, context) as Promise<RecordDetailProps | Problem>) : undefined,
   ]);
-  return { tenantKey, traceId, spanId, range, problem: undefined, waterfall, record };
+  return { tenantKey, viewer, traceId, spanId, range, problem: undefined, waterfall, record };
 }
 
 const rootOf = (waterfall: TraceWaterfallProps | Problem | undefined) =>
@@ -57,7 +62,7 @@ export default function TenantObserveTrace() {
   const data = useLoaderData<typeof loader>();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const spanFetcher = useFetcher<typeof spanLoader>();
+  const spanFetcher = useFetcher<typeof spanLoader>({ key: SPAN_FETCHER });
   const base = `/t/${encodeURIComponent(data.tenantKey)}`;
 
   /** The Observe list this trace was opened from, exactly, when the link names one of this tenant's. */
@@ -68,7 +73,40 @@ export default function TenantObserveTrace() {
   const state = closed(data.range ? { ...listed, from: data.range.from, to: data.range.to, at: undefined } : listed);
   const observe = (next: ObserveState) => navigate(`${base}/observe?${writeState(moved(state, next))}`);
 
-  const waterfall = data.waterfall && !('code' in data.waterfall) ? data.waterfall : undefined;
+  /**
+   * The trace read this page's span reads were asked under, the first read's
+   * `seq` under it, and what the latest one asked for.
+   */
+  const reads = useRef<{ loaded: typeof data; first: number; key: string } | undefined>(undefined);
+  /**
+   * The shared span fetcher outlives this page, so it can still hold an
+   * answer from an earlier visit, or one asked before the trace was last read
+   * that settles after it. Only an answer to a read asked under the trace's
+   * latest read counts: that read, a refusal included, is never covered by an
+   * older record, and its viewer is never taken from one.
+   */
+  const answer = reads.current?.loaded === data && (spanFetcher.data?.seq ?? -1) >= reads.current.first ? spanFetcher.data : undefined;
+
+  /**
+   * The viewer the newest answer, the trace's or a span's, was read as. After
+   * another tab signs in as someone else, a span read names the new viewer
+   * before this page's trace is read again; every record read as anyone else
+   * is then dropped, so a refusal is never undone by a previous viewer's
+   * record on reselection. The trace read as the previous viewer is hidden
+   * and read again as the new one. The shell reads the same span fetcher, so
+   * its Recent follows the new viewer in the render the answer arrives in.
+   */
+  const [latest, setLatest] = useState({ loaded: data, fetched: answer, viewer: data.viewer });
+  const answered = latest.loaded !== data || latest.fetched !== answer;
+  const viewer = answered ? (latest.fetched !== answer && answer ? answer.viewer : data.viewer) : latest.viewer;
+  if (answered) setLatest({ loaded: data, fetched: answer, viewer });
+  const stale = data.viewer !== viewer;
+  const revalidator = useRevalidator();
+  useEffect(() => {
+    if (stale) void revalidator.revalidate();
+  }, [stale]);
+
+  const waterfall = !stale && data.waterfall && !('code' in data.waterfall) ? data.waterfall : undefined;
   const spans = useMemo(() => (waterfall?.result.state === 'populated' ? spanTree(waterfall.result.data) : []), [waterfall]);
   const summary = useMemo(() => {
     if (waterfall?.result.state !== 'populated') return undefined;
@@ -83,20 +121,8 @@ export default function TenantObserveTrace() {
     };
   }, [waterfall, spans]);
 
-  // The URL's span is the one selection: a click, a key, the graph and history all change only it.
-  // The loader read its first span; any other is read alone, keyed by tenant, trace, bounds and span.
+  // The URL's span is the one selection: a click, a key, the graph, a Thread link and history all change only it.
   const selectedSpanId = searchParams.get('span') ?? undefined;
-  const spanHref = selectedSpanId && data.range && `${base}/observe/span?${new URLSearchParams({ trace: data.traceId, span: selectedSpanId, from: data.range.from, to: data.range.to })}`;
-  const initial = selectedSpanId !== undefined && selectedSpanId === data.spanId ? data.record : undefined;
-  const [requested, setRequested] = useState<string>();
-  useEffect(() => {
-    if (!spanHref || initial || requested === spanHref) return;
-    setRequested(spanHref);
-    spanFetcher.load(spanHref);
-  }, [spanHref, initial]);
-  const fetched = requested === spanHref && spanFetcher.state === 'idle' ? spanFetcher.data?.record : undefined;
-  const shownRecord = initial ?? fetched;
-  const spanPending = Boolean(selectedSpanId) && !shownRecord;
   const clearSpan = () => {
     const next = new URLSearchParams(searchParams);
     next.delete('span');
@@ -108,11 +134,39 @@ export default function TenantObserveTrace() {
     next.set('span', spanId);
     setSearchParams(next, { preventScrollReset: true });
   };
+  /** A record answered during this visit, for this trace read, as this viewer, so one read for another trace or viewer never shows here. */
+  const fetched = answer?.viewer === viewer && answer.traceId === data.traceId ? answer : undefined;
+  const loaded = data.viewer === viewer ? data.record : undefined;
+  // Only the selected span's own record shows: while it is read, no other span's record stands in for it.
+  const shownRecord = selectedSpanId ? ((fetched?.spanId === selectedSpanId ? fetched.record : undefined) ?? (data.spanId === selectedSpanId ? loaded : undefined)) : undefined;
+  const spanPending = Boolean(selectedSpanId) && !shownRecord;
+  /**
+   * Whatever changed the span (a row, a same-trace Thread link, Back), a span
+   * whose record this page has not read as this viewer is read once, by
+   * viewer, trace and span, per trace read: a fresh trace read shows no span
+   * read before it, so it never counts one as asked. The loader read its first
+   * span; any other is read alone over the trace's fixed bounds.
+   */
+  useEffect(() => {
+    const key = `${viewer}/${data.traceId}/${selectedSpanId}`;
+    if (!selectedSpanId || !data.range || shownRecord || (reads.current?.loaded === data && reads.current.key === key)) return;
+    const seq = ++spanReads.seq;
+    spanReads.active = { seq, trace: data };
+    reads.current = { loaded: data, first: reads.current?.loaded === data ? reads.current.first : seq, key };
+    spanFetcher.load(`${base}/observe/span?${new URLSearchParams({ trace: data.traceId, span: selectedSpanId, from: data.range.from, to: data.range.to, seq: String(seq) })}`);
+  }, [viewer, data, selectedSpanId, shownRecord]);
 
   const onFilterAction = (act: 'include' | 'exclude' | 'logs' | 'trace', val: string) => {
     if (act === 'include' || act === 'exclude') observe(withClause({ ...state, signal: 'traces' }, { column: 'name', value: val, ...(act === 'exclude' ? { not: true } : {}) }));
     else if (act === 'logs') observe(spanLogs(state, data.traceId, val));
     else if (data.range) navigate(traceHref(base, val, data.range, back));
+  };
+
+  /** A Thread relationship opens its exact Card, or its span over the fixed window this trace was read in, scoped to the Service it names. */
+  const links: ThreadLinks = {
+    card: (ref) => `${base}/cards/detail${writeDetail(ref)}`,
+    span: (traceId, spanId, service) =>
+      data.range ? traceHref(base, traceId, data.range, `${base}/observe?${writeState({ ...state, signal: 'traces', where: service ? [{ column: 'service_name', value: service }] : [], where_sql: '' })}`, spanId) : back,
   };
 
   const rootName = summary?.root?.name ?? fmtShortId(data.traceId);
@@ -121,10 +175,6 @@ export default function TenantObserveTrace() {
 
   const facts = summary && (
     <div className="flex flex-col">
-      <div className="border-b border-[var(--border-soft)] px-3.5 pt-3 pb-2.5">
-        <p className="m-0 mb-1 text-[11.5px] text-[var(--muted)]">Trace</p>
-        <h2 className="m-0 truncate text-[14px] font-semibold">{rootName}</h2>
-      </div>
       <dl className="m-0 grid grid-cols-[92px_minmax(0,1fr)] gap-x-2.5 gap-y-[7px] px-3.5 py-3 text-[12.5px]">
         {(
           [
@@ -149,7 +199,7 @@ export default function TenantObserveTrace() {
   return (
     <ShellFrame
       crumbs={[{ label: 'Observe', to: back }, { label: 'Traces', to: back }, { label: rootName, title: data.traceId }]}
-      status={spans.length ? `${fmtCount(spans.length)} spans${selectedName ? ` · ${selectedName}` : ''}` : undefined}
+      status={spans.length ? `${fmtCount(spans.length)} spans${selectedName ? ` · ${selectedName}` : ''} · ↑↓ move · ←→ fold · Enter select` : undefined}
       scroll={false}
     >
       <div className="flex flex-none flex-wrap items-baseline gap-x-3.5 gap-y-1 px-4 pt-3.5 pb-3">
@@ -179,7 +229,7 @@ export default function TenantObserveTrace() {
         </span>
       </div>
       <div className="flex min-h-0 flex-1 flex-col border-t border-[var(--border-soft)]">
-        {data.problem ? (
+        {stale ? null : data.problem ? (
           <p className="m-0 px-4 py-6 font-mono text-[12px] text-[var(--danger-text)]">{data.problem.title}</p>
         ) : waterfall ? (
           <LiveTraceWaterfall
@@ -191,6 +241,7 @@ export default function TenantObserveTrace() {
             onSelectSpan={selectSpan}
             onClearSpan={clearSpan}
             onFilterAction={onFilterAction}
+            links={links}
             detail={
               !selectedSpanId ? (
                 (facts ?? undefined)

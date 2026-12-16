@@ -8,6 +8,7 @@ import {
   executionWhereProblem,
   inputProblem,
   loadPanel,
+  shownColumns,
   validatePanel,
   wyrdProblem,
   type ChartProps,
@@ -19,20 +20,20 @@ import {
 } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { verifySupport, type VerifyCharts, type VerifyFacets } from '$lib/server/support';
-import { PRESETS, appliedRange, clauseLabel, moved, population, readState, stateRange, writeState, zoomed, type ObserveState } from '$lib/observe-host';
+import { PRESETS, appliedRange, clauseLabel, isClause, moved, population, readState, serviceScope, stateRange, writeState, zoomed, type ObserveState } from '$lib/observe-host';
 import { pullHref } from '$lib/repositories-host';
 import { VERIFY_FACETS, VERIFY_GROUPS, VERIFY_OPEN, verifyInputs, verifyRails, verifySearchProblem } from '$lib/verify-host';
 import { boardRevalidation } from '~/lib/revalidate';
 import { failedRails, mergedRail, useBoard, useLiveHold, type Settled } from '~/lib/board';
 import { requireTenantSession } from '~/server/session';
 import { WyrdChart } from '~/components/CompactChart';
-import { LiveRecordTable } from '~/components/RecordTable';
+import { LiveRecordTable, loadedRows } from '~/components/RecordTable';
 import { LiveFacetRail } from '~/components/FacetRail';
 import { TimePicker } from '~/components/TimePicker';
-import { Filter } from 'lucide-react';
+import { Filter, RotateCcw } from 'lucide-react';
 import { cn } from '~/components/ui/primitives';
 import { useThemeMode } from '~/lib/chartTheme';
-import { OWN_FRAME, ShellFrame } from '~/components/Shell';
+import { OWN_FRAME, ScopeChip, ShellFrame } from '~/components/Shell';
 
 /** This page supplies its own breadcrumb, time control and status line. */
 export const handle = OWN_FRAME;
@@ -75,9 +76,9 @@ export const shouldRevalidate = boardRevalidation('facets');
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
   const { session, url } = await requireTenantSession(tenantKey, request);
+  const viewer = session.principalId;
   const asked = readState(url.searchParams);
-  const principal = session.principalId;
-  const refused = (problem: Problem, range?: AbsoluteRange, state: ObserveState = asked) => ({ tenantKey, principal, state, range, problem, list: undefined, support: undefined });
+  const refused = (problem: Problem, range?: AbsoluteRange, state: ObserveState = asked) => ({ tenantKey, viewer, state, range, problem, list: undefined, support: undefined });
   const unparsed = verifySearchProblem(url.searchParams);
   if (unparsed) return refused(unparsed);
   const applied = RangeSchema.safeParse(appliedRange(asked));
@@ -99,7 +100,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
         () => ({ problem: wyrdProblem('upstream', 'The section could not be read.') }),
       )
     : undefined;
-  return { tenantKey, principal, state, range, problem: undefined, list: (await loadPanel('RecordTable', listed.input, context)) as RecordTableProps, support };
+  return { tenantKey, viewer, state, range, problem: undefined, list: (await loadPanel('RecordTable', listed.input, context)) as RecordTableProps, support };
 }
 
 export default function TenantVerify() {
@@ -136,7 +137,7 @@ export default function TenantVerify() {
     return `${base}/verify/support?${search}`;
   };
   const board = useBoard<VerifyFacets & { charts: VerifyCharts }, VerifyFacets>({
-    scope: counts && !data.problem ? `${data.tenantKey}\n${data.principal}\n${counts}` : undefined,
+    scope: counts && !data.problem ? `${data.tenantKey}\n${data.viewer}\n${counts}` : undefined,
     support: () => supportHref(),
     facet: (column) => supportHref(column),
     facets: openedExtras,
@@ -197,7 +198,7 @@ export default function TenantVerify() {
   // Live holds the list while its reader works with it, keyed by execution; another tenant, population or list choice shows its own.
   const hold = useLiveHold(data.list, {
     live: current.live && !data.problem,
-    scope: `${data.tenantKey}\n${data.principal}\n${writeState({ ...current, at: undefined, live: false })}`,
+    scope: `${data.tenantKey}\n${data.viewer}\n${writeState({ ...current, at: undefined, live: false })}`,
     opened: false,
     keys: (list) => {
       if (list?.result.state !== 'populated') return [];
@@ -246,15 +247,33 @@ export default function TenantVerify() {
     ...railFailures.map(({ column, problem }) => ({ ...problem, title: `${columnLabel(column)}: ${problem.title}` })),
   ].filter((p) => p !== undefined);
 
-  const loaded = data.list?.result.state === 'populated' ? data.list.result.data.rows.rows.length : undefined;
+  /** A Service the list is scoped to, as a Service's Verify link applies it: one plain equality filter. */
+  const scope = serviceScope(current.where);
+  const unscoped = scope && href({ ...current, where: current.where.filter((w) => w !== scope) });
+  // Scoped to one Service, every row names it, so only that column is hidden; the reader's own column choices stay with the table.
+  const scoped = Boolean(scope);
+  const table = useMemo(() => {
+    const list = hold.shown;
+    if (!list || !scoped || !('signal' in list.input)) return list;
+    return { ...list, input: { ...list.input, columns: shownColumns(list.input).filter((c) => c !== 'service_name') } };
+  }, [hold.shown, scoped]);
+
+  const loaded = loadedRows(data.list);
+  /** The reader's own filters: the Service scope is removed by its chip alone, so the toolbar and Clear leave it. */
+  const filters = current.where.filter((w) => w !== scope);
   const tool = 'inline-flex h-[26px] items-center rounded-[2px] border-0 bg-[var(--surface-2)] px-2 text-[12.5px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-50';
 
   return (
     <ShellFrame
       crumbs={[{ label: 'Verify', to: `${base}/verify` }, { label: 'Executions' }]}
-      status={loaded === undefined ? undefined : `${loaded.toLocaleString('en-US')} executions loaded`}
+      status={
+        loaded === undefined
+          ? undefined
+          : `${loaded.toLocaleString('en-US')} executions loaded${totalExecutions === undefined ? '' : ` · ${totalExecutions.toLocaleString('en-US')} in range`}`
+      }
       tools={
         <>
+          {scope && unscoped && <ScopeChip service={String(scope.value)} remove={unscoped} />}
           <span className="inline-flex gap-px">
             <button type="button" aria-label="Zoom out" disabled={!data.range} onClick={() => zoom(2)} className={cn(tool, 'w-[26px] justify-center')}>
               −
@@ -263,6 +282,16 @@ export default function TenantVerify() {
               +
             </button>
           </span>
+          <button
+            type="button"
+            aria-label="Reset zoom"
+            title="Drag across either chart to zoom both"
+            disabled={!current.from}
+            onClick={() => go({ ...current, from: undefined, to: undefined })}
+            className={cn(tool, 'w-[26px] justify-center')}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+          </button>
           <TimePicker
             range={appliedRange(current)}
             zone={current.tz}
@@ -276,74 +305,71 @@ export default function TenantVerify() {
         </>
       }
     >
-      <div className="flex items-baseline gap-2.5 px-4 pt-3.5 pb-3">
-        <h1 className="m-0 text-[17px] font-semibold tracking-[-0.02em]">Executions</h1>
-        {totalExecutions !== undefined && <span className="font-mono text-[12px] text-[var(--muted)]">{totalExecutions.toLocaleString('en-US')} in range</span>}
-      </div>
-
-      <form
-        role="search"
-        aria-label="Search executions"
-        onSubmit={(event) => {
-          event.preventDefault();
-          applyDraft();
-        }}
-        className="flex flex-wrap items-center gap-2 border-t border-[var(--border-soft)] px-4 py-1.5 font-mono text-[12px] text-[var(--muted)]"
-      >
-        <label htmlFor="verify-where" className="select-none text-[11px] uppercase tracking-[0.04em]">
-          WHERE
-        </label>
-        <input
-          id="verify-where"
-          name="where_sql"
-          value={draft}
-          onChange={(event) => setDraft(event.target.value)}
-          aria-invalid={draftProblem !== undefined || undefined}
-          aria-describedby={draftProblem ? 'verify-where-error' : undefined}
-          placeholder="verdict = 'failed' AND subject_name LIKE 'support%'"
-          className="h-[26px] min-w-0 flex-1 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2 font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)]"
-        />
-        <button type="submit" className={tool}>
-          Apply
-        </button>
-        <button
-          type="button"
-          disabled={!current.where_sql && !draft}
-          onClick={() => {
-            setDraft('');
-            setDraftProblem(undefined);
-            if (current.where_sql) go({ ...current, where_sql: '' });
+      <h1 className="sr-only">Executions</h1>
+      {/* One toolbar: the WHERE editor, the applied filters, each removable, and Clear. */}
+      <div className="flex min-h-[36px] flex-wrap items-center gap-2 border-b border-[var(--border-soft)] bg-[var(--surface-2)] px-4 py-1 text-[12px] text-[var(--muted)]">
+        <form
+          role="search"
+          aria-label="Search executions"
+          onSubmit={(event) => {
+            event.preventDefault();
+            applyDraft();
           }}
-          className={tool}
+          className="flex min-w-[320px] flex-1 flex-wrap items-center gap-2 font-mono text-[12px]"
         >
-          Clear SQL
-        </button>
-        {draftProblem && (
-          <p id="verify-where-error" role="alert" className="m-0 basis-full text-[var(--danger-text)]">
-            {draftProblem}
-          </p>
-        )}
-      </form>
-
-      <div className="flex min-h-[36px] items-center gap-2 border-y border-[var(--border-soft)] bg-[var(--surface-2)] px-4 py-1 text-[12px] text-[var(--muted)]">
+          <label htmlFor="verify-where" className="select-none text-[11px] uppercase tracking-[0.04em]">
+            WHERE
+          </label>
+          <input
+            id="verify-where"
+            name="where_sql"
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            aria-invalid={draftProblem !== undefined || undefined}
+            aria-describedby={draftProblem ? 'verify-where-error' : undefined}
+            placeholder="verdict = 'failed' AND subject_name LIKE 'support%'"
+            className="h-[26px] min-w-0 flex-1 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2 font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)]"
+          />
+          <button type="submit" className={tool}>
+            Apply
+          </button>
+          <button
+            type="button"
+            disabled={!current.where_sql && !draft}
+            onClick={() => {
+              setDraft('');
+              setDraftProblem(undefined);
+              if (current.where_sql) go({ ...current, where_sql: '' });
+            }}
+            className={tool}
+          >
+            Clear SQL
+          </button>
+          {draftProblem && (
+            <p id="verify-where-error" role="alert" className="m-0 basis-full text-[var(--danger-text)]">
+              {draftProblem}
+            </p>
+          )}
+        </form>
         <Filter className="h-3 w-3 flex-none" aria-hidden="true" />
         <span className="text-[12px]">Filters</span>
-        {current.where.length === 0 ? (
+        {filters.length === 0 ? (
           <span className="font-mono text-[12px] text-[var(--muted)]">select facet values to filter</span>
         ) : (
           <>
             <span className="flex flex-1 flex-wrap gap-1.5">
-              {current.where.map((f, idx) => (
+              {filters.map((f, idx) => (
                 <Link
                   key={idx}
-                  to={href({ ...current, where: current.where.filter((_, i) => i !== idx) })}
+                  to={href({ ...current, where: current.where.filter((w) => w !== f) })}
+                  aria-label={isClause(f) ? `Remove ${columnLabel(f.column)} filter ${String(f.value)}` : undefined}
                   className="inline-flex h-5 items-center gap-1 rounded-[2px] bg-[var(--surface-hover)] px-1.5 font-mono text-[11.5px] text-[var(--text)] no-underline hover:text-[var(--declare)]"
                 >
                   {clauseLabel(f)} ×
                 </Link>
               ))}
             </span>
-            <Link to={href({ ...current, where: [] })} className="ml-auto text-[12px] text-[var(--declare)] no-underline hover:underline">
+            <Link to={href({ ...current, where: scope ? [scope] : [] })} className="ml-auto text-[12px] text-[var(--declare)] no-underline hover:underline">
               Clear
             </Link>
           </>
@@ -356,26 +382,12 @@ export default function TenantVerify() {
         </div>
       ) : (
         <>
-          {(charts || current.from) && (
+          {charts && (
             <section className="border-b border-[var(--border-soft)]" aria-label="Timelines" aria-busy={support.pending}>
-              {charts && (
-                <div className="grid grid-cols-2 divide-x divide-[var(--border-soft)]">
-                  <WyrdChart flat chart={charts.verdicts} bars colors={VERDICTS} headline={counted(charts.verdicts)} themeMode={themeMode} onRangeSelect={brushed} />
-                  <WyrdChart flat chart={charts.verifiers} bars colors={verifierColors} headline={counted(charts.verifiers)} themeMode={themeMode} onRangeSelect={brushed} />
-                </div>
-              )}
-              <p className="m-0 flex items-center gap-3 border-t border-[var(--border-soft)] px-4 py-1 font-mono text-[11px] text-[var(--muted)]">
-                Drag across either chart to zoom both
-                {current.from && (
-                  <button
-                    type="button"
-                    onClick={() => go({ ...current, from: undefined, to: undefined })}
-                    className="border-0 bg-transparent p-0 font-mono text-[11px] text-[var(--declare)] hover:underline cursor-pointer"
-                  >
-                    Reset zoom
-                  </button>
-                )}
-              </p>
+              <div className="grid grid-cols-2 divide-x divide-[var(--border-soft)]">
+                <WyrdChart flat chart={charts.verdicts} bars colors={VERDICTS} headline={counted(charts.verdicts)} themeMode={themeMode} onRangeSelect={brushed} />
+                <WyrdChart flat chart={charts.verifiers} bars colors={verifierColors} headline={counted(charts.verifiers)} themeMode={themeMode} onRangeSelect={brushed} />
+              </div>
             </section>
           )}
           {!charts && !support.problem && counts && (
@@ -389,7 +401,7 @@ export default function TenantVerify() {
             </p>
           ))}
 
-          <div className={cn('grid items-stretch', filtersOpen ? 'grid-cols-[184px_minmax(0,1fr)]' : 'grid-cols-1')}>
+          <div className={cn('grid items-stretch', filtersOpen ? 'grid-cols-[196px_minmax(0,1fr)]' : 'grid-cols-1')}>
             <div className="min-w-0 border-r border-[var(--border-soft)] px-3 py-3" hidden={!filtersOpen}>
               {combinedRail && <LiveFacetRail rail={combinedRail} labels={labels} onFilter={toggleWhere} />}
               {shownVerifiers.length > 0 && (
@@ -465,9 +477,9 @@ export default function TenantVerify() {
                 </button>
               </div>
 
-              {hold.shown && (
+              {table && (
                 <LiveRecordTable
-                  table={hold.shown}
+                  table={table}
                   hold={hold}
                   labels={labels}
                   dense

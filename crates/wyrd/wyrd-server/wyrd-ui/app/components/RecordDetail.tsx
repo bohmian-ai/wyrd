@@ -1,5 +1,6 @@
 import { useState, useMemo } from 'react';
-import { cellText, type RecordDetailProps } from 'wyrd-ai-ui/loaders';
+import { Link } from 'react-router';
+import { CARD_KINDS, cellText, type CardRef, type RecordDetailProps } from 'wyrd-ai-ui/loaders';
 import { fmtDuration } from 'wyrd-ai-ui/format';
 import { columnIndex, numeric } from 'wyrd-ai-ui/plot';
 import { Copy, Check, Search, ChevronRight, ChevronDown } from 'lucide-react';
@@ -147,11 +148,117 @@ export interface AncestorHop {
   name: string;
 }
 
+/** The host's destinations for a span's recorded relationships. */
+export interface ThreadLinks {
+  /** An exact Card's detail page. */
+  card(ref: CardRef): string;
+  /** One span of a trace in Observe, with the Service the relationship itself names, if any. */
+  span(traceId: string, spanId: string, service?: string): string;
+}
+
 interface LiveRecordDetailProps {
   record: RecordDetailProps;
   ancestors?: AncestorHop[];
   onSelectSpan?: (spanId: string) => void;
   onFilterAction?: (action: 'include' | 'exclude' | 'logs' | 'trace', value: string) => void;
+  links?: ThreadLinks;
+}
+
+/** One relationship of the Thread: its role, the exact record it reaches and that record's product. */
+interface Strand {
+  readonly role: 'Declared' | 'Observed' | 'Called' | 'Judged' | 'Retained';
+  readonly product: string;
+  readonly label?: string;
+  readonly href?: string;
+}
+
+const PRODUCTS = { Declared: 'Cards', Observed: 'Observe', Called: 'Gateway', Judged: 'Verify', Retained: 'Bifrost' } as const;
+const missing = (role: Strand['role']): Strand => ({ role, product: PRODUCTS[role] });
+const hex = (value: unknown, length: number): value is string => typeof value === 'string' && value.length === length && /^[0-9a-f]+$/i.test(value);
+const isKind = (value: unknown): value is CardRef['kind'] => CARD_KINDS.some((kind) => kind === value);
+const filled = (value: unknown): value is string => typeof value === 'string' && value !== '';
+
+/**
+ * The span's recorded relationships, in Thread order. Declared is the exact subject Card the row
+ * names in `subject_kind`, `subject_name` and `subject_version`; Observed is each `links[]` entry
+ * with a full trace and span ID other than the row's own. The spans schema has no typed Called,
+ * Judged or Retained target, so those are always missing. Undefined when nothing resolves.
+ */
+function threadOf(at: (name: string) => unknown, links: ThreadLinks): Strand[] | undefined {
+  const [kind, name, version] = [at('subject_kind'), at('subject_name'), at('subject_version')];
+  const declared: Strand | undefined =
+    isKind(kind) && filled(name) && filled(version)
+      ? { role: 'Declared', product: PRODUCTS.Declared, label: `${name} @ ${version}`, href: links.card({ kind, name, version }) }
+      : undefined;
+  const recorded = tryParseJson(at('links'));
+  const observed = (Array.isArray(recorded) ? recorded : []).flatMap((link): Strand[] => {
+    const { trace_id: traceId, span_id: spanId, attributes } = (link ?? {}) as { trace_id?: unknown; span_id?: unknown; attributes?: unknown };
+    if (!hex(traceId, 32) || !hex(spanId, 16) || (traceId === at('trace_id') && spanId === at('span_id'))) return [];
+    const service = parseObject(attributes)['service.name'];
+    const named = filled(service) ? service : undefined;
+    return [
+      {
+        role: 'Observed',
+        product: PRODUCTS.Observed,
+        label: `${named ? `${named} · ` : ''}span ${spanId}`,
+        href: links.span(traceId, spanId, named),
+      },
+    ];
+  });
+  if (!declared && observed.length === 0) return undefined;
+  return [declared ?? missing('Declared'), ...(observed.length ? observed : [missing('Observed')]), missing('Called'), missing('Judged'), missing('Retained')];
+}
+
+const GLYPH: Record<Strand['role'], string> = {
+  Declared: 'rounded-[1px] border-[1.5px] border-[var(--declare)]',
+  Observed: 'rounded-full bg-[var(--observe)]',
+  Called: 'rounded-full bg-[var(--observe)]',
+  Judged: 'rotate-45 scale-[0.86] bg-[var(--muted)]',
+  Retained: 'rotate-45 scale-[0.86] bg-[var(--observe)]',
+};
+
+/**
+ * The cross-product relationship list: a recorded relationship links to its exact record; a missing one does not.
+ * Every link opens its full URL, a span of this same trace included, so it keeps the Service and window the relationship names.
+ */
+function Thread({ strands }: { strands: readonly Strand[] }) {
+  const line = 'grid h-[30px] grid-cols-[16px_62px_minmax(0,1fr)_auto] items-center gap-2 rounded-[2px] px-1.5 text-[12.5px]';
+  return (
+    <section aria-label="Wyrd lineage" className="flex flex-col gap-1">
+      <h4 className={H4}>Wyrd lineage</h4>
+      <ol aria-label="Thread" className="m-0 grid list-none p-0">
+        {strands.map((strand, index) => {
+          const body = (
+            <>
+              <i aria-hidden="true" className={cn('ml-[3.5px] h-[9px] w-[9px]', strand.href ? GLYPH[strand.role] : 'rounded-full border-[1.5px] border-dashed border-[var(--muted)]')} />
+              <span className="text-[11.5px] text-[var(--muted)]">{strand.role}</span>
+              <span className={cn('min-w-0 truncate', strand.href ? 'text-[var(--text)]' : 'text-[var(--muted)]')} title={strand.label}>
+                {strand.label ?? 'not recorded'}
+              </span>
+              <span className="text-[11px] text-[var(--muted)]">
+                {strand.product}
+                {strand.href ? ' ↗' : ''}
+              </span>
+            </>
+          );
+          return (
+            <li key={`${strand.role}:${index}`} data-role={strand.role} data-missing={strand.href ? undefined : ''}>
+              {strand.href ? (
+                <Link
+                  to={strand.href}
+                  className={cn(line, 'no-underline hover:bg-[var(--surface-hover)]')}
+                >
+                  {body}
+                </Link>
+              ) : (
+                <div className={line}>{body}</div>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+    </section>
+  );
 }
 
 const H4 = 'm-0 mt-1 font-mono text-[11px] font-normal uppercase tracking-[0.06em] text-[var(--muted)]';
@@ -259,7 +366,7 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
  * a borderless attribute list and Raw. A span adds a sticky header with its path, counted tabs and
  * a pinned action footer; it fills its pane and scrolls only its tab body.
  */
-export function LiveRecordDetail({ record, ancestors = [], onSelectSpan, onFilterAction }: LiveRecordDetailProps) {
+export function LiveRecordDetail({ record, ancestors = [], onSelectSpan, onFilterAction, links }: LiveRecordDetailProps) {
   const isLog = 'log' in record.input;
   const data = record.result.state === 'populated' ? record.result.data : undefined;
   const row = data?.rows[0];
@@ -392,9 +499,9 @@ export function LiveRecordDetail({ record, ancestors = [], onSelectSpan, onFilte
   const plain = (key: string) => (attributes[key] === undefined ? undefined : asJson(attributes[key]));
   const [inputValue, outputValue] = [plain('input.value'), plain('output.value')];
   const shownElsewhere = new Set<string>([...MESSAGES_KEYS, 'input.value', 'output.value']);
-  const others = Object.entries(attributes).filter(([k]) => !shownElsewhere.has(k));
-  const lineage = others.filter(([k]) => k.startsWith('wyrd.'));
-  const rest = others.filter(([k]) => !k.startsWith('wyrd.'));
+  const rest = Object.entries(attributes).filter(([k]) => !shownElsewhere.has(k));
+  // Read from the returned row before any display filtering; attributes never become destinations.
+  const thread = links && threadOf(at, links);
   const exception = (['exception_type', 'exception_message', 'exception_stacktrace'] as const).filter(present);
   const query = attrFilter.trim().toLowerCase();
   const filtered = Object.entries(attributes).filter(
@@ -499,14 +606,10 @@ export function LiveRecordDetail({ record, ancestors = [], onSelectSpan, onFilte
                 {output.length > 0 ? <Messages blocks={output} /> : <pre className={LINES}>{outputValue}</pre>}
               </Section>
             )}
-            {lineage.length > 0 && (
-              <>
-                <h4 className={H4}>Wyrd lineage</h4>
-                <AttributeList entries={lineage} tree />
-              </>
-            )}
             <h4 className={H4}>Attributes</h4>
             <AttributeList entries={rest} tree />
+            {/* The Thread ends the record: it leads out of this span to the records it relates to. */}
+            {thread && <Thread strands={thread} />}
           </>
         )}
 

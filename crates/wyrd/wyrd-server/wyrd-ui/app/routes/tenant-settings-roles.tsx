@@ -27,7 +27,7 @@ export const shouldRevalidate = exceptParams('drawer', 'open');
  */
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const { session, url } = await requireTenantSession(params.tenantKey ?? '', request);
-  const shown = { tenant: { key: session.tenantKey, name: session.tenantName } };
+  const shown = { tenant: { key: session.tenantKey, name: session.tenantName }, viewer: session.principalId };
   const q = url.searchParams.get('q')?.trim() || null;
   const target = url.searchParams.get('edit') ?? url.searchParams.get('delete');
   try {

@@ -21,8 +21,14 @@ import {
 } from 'wyrd-ai-ui/loaders';
 import { fmtCount, fmtDuration } from 'wyrd-ai-ui/format';
 import { columnIndex, numeric } from 'wyrd-ai-ui/plot';
-import { Badge, cn } from './ui/primitives';
+import { cn } from './ui/primitives';
 import type { useLiveHold } from '~/lib/board';
+
+/** The rows a list read actually returned, zero for an empty read; undefined while it loads or when it was refused. Never a total or an estimate. */
+export function loadedRows(list: RecordTableProps | undefined): number | undefined {
+  if (list?.result.state === 'populated') return list.result.data.rows.rows.length;
+  return list?.result.state === 'empty' ? 0 : undefined;
+}
 
 /** A Live list's hold: its state, its Resume and the handlers of the region it watches. */
 export type ListHold = Pick<ReturnType<typeof useLiveHold>, 'holding' | 'fresh' | 'resume' | 'region'>;
@@ -34,7 +40,7 @@ export function HoldNotice({ hold, noun }: { hold: ListHold; noun: string }) {
     <button
       type="button"
       onClick={hold.resume}
-      className="flex w-full items-center gap-2 border-0 border-b border-[var(--border)] bg-[var(--declare-soft)] px-3.5 py-1.5 text-left font-mono text-[12px] text-[var(--declare)] cursor-pointer"
+      className="flex w-full items-center gap-2 border-0 border-b border-[var(--border)] bg-[var(--declare-soft)] px-3.5 py-1.5 text-left text-[12px] text-[var(--declare)] cursor-pointer"
     >
       Live paused · {hold.fresh > 0 ? `↑ ${fmtCount(hold.fresh)} new ${noun}` : 'Resume'}
     </button>
@@ -272,7 +278,7 @@ export function LiveRecordTable({
 
   const pad = signal === 'executions' ? 'px-2' : 'px-3.5';
   // Collapsed borders do not travel with a pinned cell, so a pinned header draws its rule as a shadow.
-  const head = cn(pad, 'h-[30px] py-0 font-normal whitespace-nowrap', dense && 'sticky top-0 z-10 bg-[var(--surface)] shadow-[inset_0_-1px_0_var(--border-soft)]');
+  const head = cn(pad, 'h-7 py-0 whitespace-nowrap', dense && 'sticky top-0 z-10 bg-[var(--surface)] shadow-[inset_0_-1px_0_var(--border-soft)]');
   const cell = cn(pad, dense ? 'h-[30px] tabular-nums' : signal === 'spans' ? 'h-[34px]' : 'h-10', 'py-0');
   /** Execution columns that take exactly their content's width and never wrap or clip, so a pill is never cut mid-word. */
   const tight = (col: string) => signal === 'executions' && ['recorded_at', 'run_id', 'service_name', 'status', 'verdict'].includes(col);
@@ -285,21 +291,21 @@ export function LiveRecordTable({
 
   if (result.state === 'loading') {
     return (
-      <div className="rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-4 py-8 text-center font-mono text-[12px] text-[var(--muted)]">
+      <div className="rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-4 py-8 text-center text-[12px] text-[var(--muted)]">
         Loading {nouns[1]}…
       </div>
     );
   }
   if (result.state === 'error' || result.state === 'denied') {
     return (
-      <div className="rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-4 py-4 font-mono text-[12px] text-[var(--danger-text)]">
+      <div className="rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-4 py-4 text-[12px] text-[var(--danger-text)]">
         {result.problem.title}: {result.problem.detail}
       </div>
     );
   }
   if (!rows || rows.rows.length === 0) {
     return (
-      <div className="rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-4 py-8 text-center font-mono text-[12px] text-[var(--muted)]">
+      <div className="rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-4 py-8 text-center text-[12px] text-[var(--muted)]">
         No {nouns[1]} recorded in this range.
       </div>
     );
@@ -396,7 +402,7 @@ export function LiveRecordTable({
 
     if (col === 'service_name') {
       return str ? (
-        <Badge tone="declare">{str}</Badge>
+        <span className="font-sans text-[var(--text)]">{str}</span>
       ) : (
         <span className="text-[var(--muted)]">{signal === 'executions' ? '—' : cellText(col, val)}</span>
       );
@@ -405,9 +411,27 @@ export function LiveRecordTable({
     if (col === 'status_code') {
       const code = Number(val ?? 0);
       const name = STATUS_NAMES[code] ?? String(code);
-      if (code === 1) return <Badge tone="ok">✓ {name}</Badge>;
-      if (code === 2) return <Badge tone="danger">✕ {name}</Badge>;
-      return <Badge tone="neutral">{name}</Badge>;
+      // Glyph and word, never a boxed badge or colour alone.
+      if (code === 1)
+        return (
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[var(--text)]">
+            <span aria-hidden="true" className="text-[var(--ok-text)]">✓</span>
+            {name}
+          </span>
+        );
+      if (code === 2)
+        return (
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap font-medium text-[var(--danger-text)]">
+            <span aria-hidden="true">✕</span>
+            {name}
+          </span>
+        );
+      return (
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[var(--muted)]">
+          <span aria-hidden="true">○</span>
+          {name}
+        </span>
+      );
     }
 
     if (signal === 'executions' && col === 'status') {
@@ -423,7 +447,7 @@ export function LiveRecordTable({
               ? 'text-[var(--declare)]'
               : 'text-[var(--muted)]';
       return (
-        <span className={cn('inline-flex items-center gap-1.5 font-mono text-[12px] whitespace-nowrap', color)}>
+        <span className={cn('inline-flex items-center gap-1.5 text-[12px] whitespace-nowrap', color)}>
           {glyph && <span aria-hidden="true">{glyph}</span>}
           {label}
         </span>
@@ -475,7 +499,7 @@ export function LiveRecordTable({
       const mark = str ? EXECUTION_MARKS[str] : undefined;
       const color = str === 'passed' ? 'text-[var(--ok-text)]' : str === 'failed' ? 'text-[var(--danger-text)] font-medium' : 'text-[var(--muted)]';
       return (
-        <span className={cn('inline-flex items-center gap-1.5 font-mono text-[12px] whitespace-nowrap', color)}>
+        <span className={cn('inline-flex items-center gap-1.5 text-[12px] whitespace-nowrap', color)}>
           {mark?.[0] && <span aria-hidden="true">{mark[0]}</span>}
           {str ? (mark?.[1] ?? str) : 'no verdict'}
         </span>
@@ -526,11 +550,9 @@ export function LiveRecordTable({
     }
 
     const formatted = cellText(signal ? col : '', val);
-    return (
-      <span className={cn(col === 'name' ? 'text-[var(--text)]' : 'text-[var(--text)]')}>
-        {formatted}
-      </span>
-    );
+    // Mono only for machine-shaped values: instants, identifiers and numbers; names and words stay in the interface face.
+    const machine = isInstant(col) || col.endsWith('_id') || col.endsWith('_uid') || typeof val === 'number' || typeof val === 'bigint';
+    return <span className={cn('text-[var(--text)]', machine && 'font-mono')}>{formatted}</span>;
   };
 
   const ordering = inputSort ? `by ${heading(inputSort.column)} ${inputSort.desc ? '↓' : '↑'}` : 'newest first';
@@ -601,7 +623,7 @@ export function LiveRecordTable({
       {controls !== undefined ? (
         controls && createPortal(tools, controls)
       ) : (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-3.5 py-2.5 font-mono text-[12px] text-[var(--text)]">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-3.5 py-2.5 text-[12px] text-[var(--text)]">
           <span>
             {counted(rows.rows.length)} · {ordering}
           </span>
@@ -616,7 +638,7 @@ export function LiveRecordTable({
           {/* Content-sized columns: a narrow viewport scrolls the table sideways instead of crushing its cells. */}
           <table className="w-full text-left">
             <thead>
-              <tr className="border-b border-[var(--border-soft)] font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]">
+              <tr className={cn('border-b border-[var(--border-soft)] text-[var(--muted)]', dense ? 'font-sans text-[11.5px]' : 'font-mono text-[11px] uppercase tracking-[0.06em]')}>
                 {visible.map((col) => (
                   <Fragment key={col}>
                     {col === extrasBefore && renderExtraHeads()}
@@ -625,7 +647,7 @@ export function LiveRecordTable({
                         <button
                           type="button"
                           onClick={() => handleSort(col)}
-                          className="inline-flex items-center gap-1 border-0 bg-transparent p-0 font-mono text-[11px] uppercase tracking-[0.05em] text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                          className="inline-flex items-center gap-1 border-0 bg-transparent p-0 text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
                         >
                           {heading(col)}
                           {order?.column === sortKey(col) && <span>{order.desc ? '↓' : '↑'}</span>}
@@ -665,7 +687,7 @@ export function LiveRecordTable({
                 {extrasLast && renderExtraHeads()}
               </tr>
             </thead>
-            <tbody className="divide-y divide-[var(--border-soft)] font-mono text-[12px]">
+            <tbody className="divide-y divide-[var(--border-soft)] text-[12px]">
               {groups.map(({ key, caption, members }) => {
                 const shut = collapsed.has(key);
                 return (

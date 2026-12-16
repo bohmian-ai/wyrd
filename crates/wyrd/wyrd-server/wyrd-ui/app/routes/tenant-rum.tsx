@@ -36,7 +36,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   if (resolved) throw redirect(resolved, 307);
   const { range: _range, ...ask } = readRum(url.searchParams);
   const tenant = session.context().tenant;
-  return { tenant: { key: tenant.key, name: tenant.name }, search: url.searchParams.toString(), explored: await explore(session, { ...ask, applications: true }) };
+  return { tenant: { key: tenant.key, name: tenant.name }, viewer: session.principalId, search: url.searchParams.toString(), explored: await explore(session, { ...ask, applications: true }) };
 }
 
 /** What the page shows: the state its sections were read for, and those sections. */

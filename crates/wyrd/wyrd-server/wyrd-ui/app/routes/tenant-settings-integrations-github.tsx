@@ -24,7 +24,7 @@ export const shouldRevalidate = exceptParams('confirm');
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const { session } = await requireTenantSession(params.tenantKey ?? '', request);
   const context = { executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)), signal: request.signal };
-  return { tenant: { key: session.tenantKey, name: session.tenantName }, github: (await loadPanel('GithubIntegration', {}, context)) as GithubIntegrationProps | Problem };
+  return { tenant: { key: session.tenantKey, name: session.tenantName }, viewer: session.principalId, github: (await loadPanel('GithubIntegration', {}, context)) as GithubIntegrationProps | Problem };
 }
 
 type Send = 'github.connect' | 'github.disconnect';

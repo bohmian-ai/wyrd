@@ -30,9 +30,9 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenant = { key: context.key, name: context.name };
   const selection = readOverview(url.searchParams);
   const range = applied(selection);
-  if (!range.success) return { tenant, selection, problem: inputProblem('Overview', range.error.issues[0]) as ShownProblem, overview: undefined };
+  if (!range.success) return { tenant, viewer: session.principalId, selection, problem: inputProblem('Overview', range.error.issues[0]) as ShownProblem, overview: undefined };
   const resolved = resolveRange(range.data);
-  return { tenant, selection, problem: undefined, overview: { range: resolved, bucket: overviewBucket(resolved) } };
+  return { tenant, viewer: session.principalId, selection, problem: undefined, overview: { range: resolved, bucket: overviewBucket(resolved) } };
 }
 
 /**

@@ -17,10 +17,10 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenant = { key: session.tenantKey, name: session.tenantName };
   try {
     const github = await read<CardTypes.GithubConnectionView>(session, '/integrations/github');
-    return { tenant, github: github.state, problem: null };
+    return { tenant, viewer: session.principalId, github: github.state, problem: null };
   } catch (cause) {
     if (!isHttpError(cause)) throw cause;
-    return { tenant, github: null, problem: safeProblem(cause) as ShownProblem };
+    return { tenant, viewer: session.principalId, github: null, problem: safeProblem(cause) as ShownProblem };
   }
 }
 

@@ -27,7 +27,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const archived = url.searchParams.get('archived') === '1';
   const after = url.searchParams.get('after');
   const query = new URLSearchParams({ kind: 'dashboard', ...(archived ? { include_archived: 'true' } : {}), ...(after ? { after } : {}) });
-  const shown = { tenant: { key: tenant.key, name: tenant.name }, archived };
+  const shown = { tenant: { key: tenant.key, name: tenant.name }, viewer: session.principalId, archived };
   try {
     const list = await read<AnalyticsAssetList>(session, `/analytics/assets?${query}`);
     return { ...shown, dashboards: list.assets, next: list.next_cursor, problem: undefined };

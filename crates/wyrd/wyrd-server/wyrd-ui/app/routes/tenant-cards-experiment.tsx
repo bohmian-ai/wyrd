@@ -17,6 +17,7 @@ import { refuse, requireApiSession } from '~/server/session';
  * `{ok: true, data}` or `{ok: false, problem}` with the server's own code and
  * status. A malformed body or read is refused whole with nothing read; a
  * missing session is the unauthenticated problem, never a redirect. The
+ * answer names the principal it was read as (`viewer`). The
  * browser cancels the reads by abandoning the request.
  */
 export async function action({ params, request }: ActionFunctionArgs) {
@@ -31,7 +32,7 @@ export async function action({ params, request }: ActionFunctionArgs) {
     const settled = await untilDeparted({ request }, (signal) =>
       nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body, signal)).run(reads.map(planExperimentRead), signal),
     );
-    return Response.json({ results: settled.map((result) => (result.ok ? { ok: true, data: result.value } : { ok: false, problem: result.problem })) });
+    return Response.json({ viewer: session.principalId, results: settled.map((result) => (result.ok ? { ok: true, data: result.value } : { ok: false, problem: result.problem })) });
   } catch (cause) {
     // The session guard refuses with its problem as a response; anything else thrown is a failed upstream call, answered without its diagnostics.
     return cause instanceof Response ? cause : refuse(safeProblem(cause));

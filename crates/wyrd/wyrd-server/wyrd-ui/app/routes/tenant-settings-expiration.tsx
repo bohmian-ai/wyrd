@@ -36,10 +36,10 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const cursor = url.searchParams.get('cursor');
   try {
     const { tables, next_cursor } = await read<{ tables: TableExpiration[]; next_cursor?: string }>(session, cursor ? `/bifrost/expiration?cursor=${id(cursor)}` : '/bifrost/expiration');
-    return { tenant, tables, next: next_cursor ?? null, cursor, problem: null };
+    return { tenant, viewer: session.principalId, tables, next: next_cursor ?? null, cursor, problem: null };
   } catch (cause) {
     if (!isHttpError(cause)) throw cause;
-    return { tenant, tables: [] as TableExpiration[], next: null, cursor, problem: safeProblem(cause) as ShownProblem };
+    return { tenant, viewer: session.principalId, tables: [] as TableExpiration[], next: null, cursor, problem: safeProblem(cause) as ShownProblem };
   }
 }
 

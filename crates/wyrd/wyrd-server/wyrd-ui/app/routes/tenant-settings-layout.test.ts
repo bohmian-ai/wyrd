@@ -37,10 +37,10 @@ beforeEach(() => {
 });
 
 test('account reads no access counts', async () => {
-  expect(await layout.loader(args('/t/acme/settings/account'))).toEqual({ tenantKey: 'acme', counts: null });
-  expect(await layout.loader(args('/t/acme/settings/account/'))).toEqual({ tenantKey: 'acme', counts: null });
+  expect(await layout.loader(args('/t/acme/settings/account'))).toEqual({ tenantKey: 'acme', viewer: 'user-1', counts: null });
+  expect(await layout.loader(args('/t/acme/settings/account/'))).toEqual({ tenantKey: 'acme', viewer: 'user-1', counts: null });
   expect(reads).toEqual([]);
-  expect(await layout.loader(args('/t/acme/settings/people'))).toEqual({ tenantKey: 'acme', counts: { people: 3, services: 1, roles: 4 } });
+  expect(await layout.loader(args('/t/acme/settings/people'))).toEqual({ tenantKey: 'acme', viewer: 'user-1', counts: { people: 3, services: 1, roles: 4 } });
   expect(reads).toEqual(['/access/counts']);
 });
 

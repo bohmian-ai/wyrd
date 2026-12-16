@@ -30,7 +30,7 @@ export const shouldRevalidate = exceptParams('drawer', 'filter');
  */
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const { session, url } = await requireTenantSession(params.tenantKey ?? '', request);
-  const shown = { tenant: session.tenantName, you: session.principalId };
+  const shown = { tenant: session.tenantName, viewer: session.principalId };
   const q = url.searchParams.get('q')?.trim() ?? '';
   const role = url.searchParams.get('role');
   const after = url.searchParams.get('after');
@@ -76,7 +76,7 @@ function Roles({ grants }: { grants: readonly { role: string; scope: CardTypes.P
  * words them, keeps filters and drawers in the URL and posts access actions.
  */
 export default function TenantSettingsPeople() {
-  const { tenant, you, people, problem } = useLoaderData<typeof loader>();
+  const { tenant, viewer, people, problem } = useLoaderData<typeof loader>();
   const fetcher = useFetcher<AccessActed>();
   const location = useLocation();
   const navigate = useNavigate();
@@ -200,7 +200,7 @@ export default function TenantSettingsPeople() {
                           <span className="min-w-0">
                             <b className="block font-medium">
                               {labelOf(person)}
-                              {person.principal_id === you ? ' (you)' : ''}
+                              {person.principal_id === viewer ? ' (you)' : ''}
                             </b>
                             {person.email && <span className={SUB}>{person.email}</span>}
                           </span>

@@ -14,7 +14,7 @@
  * `useResource` (a publication preview, a finding's feedback), or by selecting
  * what needs it. Selection, paging, opening and cancelling are host actions.
  */
-import { useEffect, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
 import type { CardTypes } from 'wyrd-ai';
 import type { ActionProps, Loaded } from 'wyrd-ai-ui/contract';
 import {
@@ -265,6 +265,65 @@ export function VerificationExecution({ executionId, base, result, selection, de
   const endDrag = useRef<(() => void) | undefined>(undefined);
   useEffect(() => () => endDrag.current?.(), []);
 
+  /**
+   * What every row and the inspector look up by step or node, built once per
+   * result: no row scans the invocations, steps or requirements again. Durations
+   * and the longest of them come from the completed record alone, so one scale
+   * serves every row and untimed nodes draw no bar.
+   */
+  const index = useMemo(() => {
+    const loaded = result.state === 'populated' ? result.data : undefined;
+    const graph = loaded?.definition.state === 'populated' ? loaded.definition.data.graph : undefined;
+    const items = loaded?.invocations?.state === 'populated' ? loaded.invocations.data.items : [];
+    const steps = (loaded?.details?.state === 'populated' ? loaded.details.data.outcome.steps : undefined) ?? [];
+    const byStep = new Map<string, (typeof items)[number][]>();
+    for (const item of items) {
+      const group = byStep.get(item.producer.step_id);
+      if (group) group.push(item);
+      else byStep.set(item.producer.step_id, [item]);
+    }
+    const attempts = new Map([...byStep].map(([step, group]) => [step, attemptsOf(group, step)]));
+    const durations = new Map<string, number>(steps.flatMap((step) => (Number.isFinite(step.duration_ms) ? [[`step:${step.id}`, step.duration_ms]] : [])));
+    const judged = loaded?.status.result?.outcome.requirements ?? [];
+    const last = new Map(judged.map((each) => [each.id, each]));
+    /** Each requirement's own judgments, so a requirement's state reads only its own records. */
+    const judgedBy = new Map<string, (typeof judged)[number][]>();
+    for (const each of judged) {
+      const own = judgedBy.get(each.id);
+      if (own) own.push(each);
+      else judgedBy.set(each.id, [each]);
+    }
+    /** Recorded state by node key. A step that recorded no invocation (a direct run records none) reads its completed record instead. */
+    const states: Record<string, NodeState> | undefined = graph &&
+      loaded && {
+        ...executionStates(graph, loaded.status, items),
+        ...Object.fromEntries(steps.filter((step) => !attempts.has(step.id)).map((step) => [`step:${step.id}`, { value: step.status }])),
+      };
+    return {
+      attempts,
+      byStep,
+      judgedBy,
+      kinds: new Map(graph ? [...graph.steps, ...graph.steps.flatMap((step) => step.requirements), ...graph.requirements].map((each) => [each.key, each.kind]) : []),
+      records: new Map(steps.map((step) => [step.id, step])),
+      durations,
+      longest: Math.max(0, ...durations.values()),
+      last,
+      states,
+    };
+  }, [result]);
+  const attemptsAt = (step: string) => index.attempts.get(step) ?? [];
+  /**
+   * One requirement's recorded state without the definition's states: given
+   * only that requirement's judgments and invocations, so a row never scans
+   * every judgment and invocation of the execution.
+   */
+  const requirementMark = (id: string): NodeState => {
+    if (result.state !== 'populated') return { value: 'not judged' };
+    const status = result.data.status;
+    const own = status.result && { ...status.result, outcome: { ...status.result.outcome, requirements: index.judgedBy.get(id) ?? [] } };
+    return requirementState({ ...status, result: own }, index.byStep.get(id) ?? [], id);
+  };
+
   if (result.state === 'loading') return renderFrame('', <EmptyState state="loading" title={`Loading execution ${executionId}`} />);
   if (result.state === 'empty') return renderFrame('', null);
   if (result.state !== 'populated') return renderFrame('', <EmptyState state={result.state} problem={result.problem} />);
@@ -289,7 +348,8 @@ export function VerificationExecution({ executionId, base, result, selection, de
   /** Steps known without the definition: those that recorded an invocation, then those that reached an approval. */
   const reached = [...new Set([...ran, ...approvals.map((each) => each.step_id)])];
   /** Whether `step` of this unfinished execution waits for a decision. */
-  const awaiting = (step: string) => !final && approvals.some((each) => each.step_id === step && each.status === 'pending');
+  const pending = new Set(approvals.flatMap((each) => (each.status === 'pending' ? [each.step_id] : [])));
+  const awaiting = (step: string) => !final && pending.has(step);
   /** Inputs this unfinished execution started without and still waits for. */
   const missing = missingInputs(status);
   /** The inputs each task reports waiting for, by step or requirement ID. */
@@ -297,19 +357,17 @@ export function VerificationExecution({ executionId, base, result, selection, de
   /** Requirements judged in the result or by a settled invocation, each once, in recorded order; the only requirements known when the definition is unavailable. */
   const judgedIds = [...new Set([...judgedAll.map((each) => each.id), ...items.flatMap((each) => (each.state === 'requirement' ? [each.producer.step_id] : []))])];
   /** Waiting tasks known by no recorded invocation, approval or judgment; without the definition their kind is unknown. */
-  const waitingOnly = [...waits.keys()].filter((task) => !reached.includes(task) && !judgedIds.includes(task));
+  const known = new Set([...reached, ...judgedIds]);
+  const waitingOnly = [...waits.keys()].filter((task) => !known.has(task));
 
-  /** Recorded state by node key. A step that recorded no invocation (a direct run records none) reads its completed record instead. */
-  const states: Record<string, NodeState> | undefined = graph && {
-    ...executionStates(graph, status, items),
-    ...Object.fromEntries((completed?.steps ?? []).filter((step) => !attemptsOf(items, step.id).length).map((step) => [`step:${step.id}`, { value: step.status }])),
-  };
+  const states = index.states;
   /** Every node in pipeline order: inputs, steps, then requirements. Prev and Next walk it. */
   const order = graph
     ? [...graph.inputs, ...graph.steps, ...graph.steps.flatMap((step) => step.requirements), ...graph.requirements].map((each) => each.key)
     : [...reached.map((step) => `step:${step}`), ...judgedIds.map((each) => `req:${each}`), ...waitingOnly.map((task) => `task:${task}`)];
   /** Where the pipeline opens: the first failed node, else the first step, else the first requirement. The inspector is never empty. */
-  const failing = states ? order.find((key) => FAILED.includes(states[key]?.value ?? '')) : judgedAll.find((each) => each.outcome === 'failed') && `req:${judgedAll.find((each) => each.outcome === 'failed')?.id}`;
+  const firstFailed = states ? undefined : judgedAll.find((each) => each.outcome === 'failed');
+  const failing = states ? order.find((key) => FAILED.includes(states[key]?.value ?? '')) : firstFailed && `req:${firstFailed.id}`;
   const opening = failing ?? order.find((key) => key.startsWith('step:')) ?? order.find((key) => key.startsWith('req:')) ?? order[0];
   // `none` is an explicit deselection: no node opens in its place.
   const node = selection.node === 'none' ? '' : selection.node?.includes(':') ? selection.node : (opening ?? '');
@@ -317,7 +375,7 @@ export function VerificationExecution({ executionId, base, result, selection, de
 
   const review = details?.review ?? undefined;
   const reported = review?.state === 'selected' || review?.state === 'invalid' || review?.state === 'ambiguous';
-  const reportValue = review?.state === 'selected' ? completed?.steps.find((each) => each.id === review.source.step)?.output : undefined;
+  const reportValue = review?.state === 'selected' ? index.records.get(review.source.step)?.output : undefined;
   const report = (review?.state === 'selected' && review.source.item != null && Array.isArray(reportValue) ? reportValue[review.source.item] : reportValue) as unknown;
   const stepOutputs = (completed?.steps ?? []).filter((each) => each.output !== undefined);
   const requirementRows = graph ? [...graph.steps.flatMap((step) => step.requirements), ...graph.requirements] : judgedIds.map((each) => ({ key: `req:${each}`, id: each, kind: '', statement: '', step: undefined }));
@@ -349,7 +407,7 @@ export function VerificationExecution({ executionId, base, result, selection, de
     return [...(definition.spec.requirements ?? []), ...steps.flatMap((step) => step.requirements ?? [])].find((each) => each.id === id);
   })();
 
-  const attempts = type === 'step' ? attemptsOf(items, id) : [];
+  const attempts = type === 'step' ? attemptsAt(id) : [];
   const attempt = attempts.find((each) => selection.producer && sameProducer(each.producer, selection.producer)) ?? attempts.at(-1);
   /** The invocation whose outputs the step shows: the one the link names, even when its record is on another invocation page, else the shown attempt. */
   const producer = type === 'step' ? (selection.producer ? { ...selection.producer, step_id: id } : attempt?.producer) : undefined;
@@ -365,9 +423,9 @@ export function VerificationExecution({ executionId, base, result, selection, de
   const unshown = chosen || !data.publication || !selection.output ? null : refused(data.publication, 'Output');
   const produced = producer ? listed(outputs.filter((each) => sameProducer(each.producer, producer))) : [];
   const artifacts = listed(outputs);
-  const judgments = type === 'req' ? judgedAll.filter((each) => each.id === id) : [];
+  const judgments = type === 'req' ? (index.judgedBy.get(id) ?? []) : [];
   /** Without a judgment in the result, the requirement's settled invocations are what was recorded of it. */
-  const progress = type === 'req' && !judgments.length ? requirementAttempts(items, id) : [];
+  const progress = type === 'req' && !judgments.length ? requirementAttempts(index.byStep.get(id) ?? [], id) : [];
 
   /** The check a requirement declares in the exact Verifier this execution ran, whole-Verifier or attached to a step. */
   const declaredCheck = (requirement: string) => [...(definition?.spec.requirements ?? []), ...(definition?.spec.steps ?? []).flatMap((step) => step.requirements ?? [])].find((each) => each.id === requirement)?.check;
@@ -521,7 +579,6 @@ export function VerificationExecution({ executionId, base, result, selection, de
     <p className="hint">Completed details were not read. {readDetails}</p>
   );
 
-  const kind = type === 'input' ? 'input' : type === 'step' ? (graph?.steps.find((each) => each.key === node)?.kind ?? 'step') : type === 'req' ? (requirementRows.find((each) => each.key === node)?.kind || 'requirement') : 'task';
   const position = order.indexOf(node);
   const views: { id: InspectorView; label: string; count?: number }[] =
     type === 'step'
@@ -547,7 +604,7 @@ export function VerificationExecution({ executionId, base, result, selection, de
   );
   let content: ReactNode = null;
   if (type === 'step') {
-    const record = completed?.steps.find((each) => each.id === id);
+    const record = index.records.get(id);
     const declaredStep = graph?.steps.find((each) => each.key === node);
     const feeds = (graph?.edges ?? []).filter((edge) => edge.target === node);
     content =
@@ -596,8 +653,8 @@ export function VerificationExecution({ executionId, base, result, selection, de
         feeds.length ? (
           feeds.map((edge) => {
             const [from, name] = edge.source.split(/:(.*)/s);
-            const upstream = completed?.steps.find((each) => each.id === name);
-            const last = attemptsOf(items, name).at(-1);
+            const upstream = index.records.get(name);
+            const last = attemptsAt(name).at(-1);
             const published = last ? outputs.filter((each) => sameProducer(each.producer, last.producer)) : [];
             return (
               <div key={`${edge.source}/${edge.label ?? ''}`} className="feed" data-feed={edge.source}>
@@ -757,11 +814,17 @@ export function VerificationExecution({ executionId, base, result, selection, de
                   )}
                   {each.citations && each.citations.length > 0 && (
                     <div className="field">
-                      <span className="label">Evidence</span>
-                      <ul className="cites">
+                      <span className="label">
+                        Evidence · {each.citations.length} {each.citations.length === 1 ? 'citation' : 'citations'}
+                      </span>
+                      <ul className="cites flex flex-col gap-2">
                         {each.citations.map((cite, at) => (
-                          <li key={at}>
-                            <span className="mono">{cite.slot}</span> {cite.locator ? locator(cite.locator) : null}
+                          <li key={at} className="border-l-2 border-[var(--evidence)] bg-[var(--surface-2)] px-3 py-2">
+                            {cite.quote && <p className="m-0 mb-1 font-sans text-[13px] text-[var(--text)]">{cite.quote}</p>}
+                            <span className="muted">
+                              {cite.slot}
+                              {cite.locator ? ` · ${locator(cite.locator)}` : ''}
+                            </span>
                           </li>
                         ))}
                       </ul>
@@ -826,23 +889,21 @@ export function VerificationExecution({ executionId, base, result, selection, de
 
   const inspector = type ? (
     <section className="inspector" aria-label={`${WORDS[type]} ${id}`} data-inspect={node}>
-      <header className="insp-head">
+      {/* One row: the node's name, its views and the stepper. Its kind and state are on its row in the list or graph. */}
+      <header className="insp-head [&>.tabs]:mr-auto [&>.tabs]:self-stretch [&>.tabs]:border-b-0!">
         <div className="insp-title">
-          <span className="kindbadge" data-kind={kind}>
-            {kind}
-          </span>
           <h2 title={id}>{id}</h2>
-          {type === 'step' && awaiting(id) ? <StatusMark value="awaiting_approval" /> : states?.[node] ? <StatusMark value={states[node].value} label={states[node].word} badge={type === 'req'} /> : attempt ? <span className="muted small">{recorded(attempt)}</span> : null}
         </div>
+        {type !== 'task' && <Tabs small label={`${WORDS[type]} ${id}`} tabs={views} value={view} onChange={(next) => select({ node, producer: selection.producer, output: next === 'artifacts' ? selection.output : undefined, view: next })} />}
         <span className="stepper" role="group" aria-label="Walk the pipeline">
-          <button type="button" className="tool" disabled={position <= 0} title={position > 0 ? order[position - 1] : undefined} onClick={() => select({ node: order[position - 1] })}>
-            ← Prev
-          </button>
           <span className="muted small mono at">
             {position + 1} / {order.length}
           </span>
-          <button type="button" className="tool" disabled={position < 0 || position >= order.length - 1} title={order[position + 1]} onClick={() => select({ node: order[position + 1] })}>
-            Next →
+          <button type="button" className="tool" aria-label="Previous node" disabled={position <= 0} title={position > 0 ? order[position - 1] : undefined} onClick={() => select({ node: order[position - 1] })}>
+            ↑
+          </button>
+          <button type="button" className="tool" aria-label="Next node" disabled={position < 0 || position >= order.length - 1} title={order[position + 1]} onClick={() => select({ node: order[position + 1] })}>
+            ↓
           </button>
         </span>
       </header>
@@ -855,7 +916,6 @@ export function VerificationExecution({ executionId, base, result, selection, de
       )}
       {type !== 'task' && (
         <>
-          <Tabs small label={`${WORDS[type]} ${id}`} tabs={views} value={view} onChange={(next) => select({ node, producer: selection.producer, output: next === 'artifacts' ? selection.output : undefined, view: next })} />
           <div className="insp-body" role="tabpanel" data-view={view}>
             {attempts.length > 1 && attempt && (
               <label className="attempt">
@@ -889,55 +949,63 @@ export function VerificationExecution({ executionId, base, result, selection, de
     </section>
   );
 
-  /** Each step's recorded duration; inputs and requirements record none. One scale serves every row. */
-  const durations = new Map((completed?.steps ?? []).map((step) => [`step:${step.id}`, step.duration_ms]));
-  const longest = Math.max(0, ...durations.values());
+  const { durations, longest } = index;
   const GROUP_WORDS = { input: 'Inputs', step: 'Steps', req: 'Requirements', task: 'Waiting tasks' } as const;
   const markOf = (key: string): { value: string; word?: string } | undefined => {
     const [kindOf, name] = key.split(/:(.*)/s) as [keyof typeof WORDS, string];
     if (kindOf === 'step' && awaiting(name)) return { value: 'awaiting_approval' };
     if (states?.[key]) return states[key];
-    if (kindOf === 'req') return requirementState(status, items, name);
+    if (kindOf === 'req') return requirementMark(name);
     if (kindOf === 'task') return { value: 'awaiting_input' };
-    const last = kindOf === 'step' ? attemptsOf(items, name).at(-1) : undefined;
+    const last = kindOf === 'step' ? attemptsAt(name).at(-1) : undefined;
     return last ? { value: recorded(last) } : undefined;
   };
-  const kindLabel = (key: string) =>
-    key.startsWith('step:') ? (graph?.steps.find((each) => each.key === key)?.kind ?? 'step') : key.startsWith('req:') ? requirementRows.find((each) => each.key === key)?.kind || 'requirement' : key.split(':')[0];
-  const nodeList = order.length ? (
-    <div className="nodes" role="listbox" aria-label="Pipeline nodes">
-      {order.map((key, at) => {
-        const [kindOf, name] = key.split(/:(.*)/s) as [keyof typeof GROUP_WORDS, string];
-        const heading = at === 0 || !order[at - 1].startsWith(`${kindOf}:`);
-        const mark = markOf(key);
-        const ms = durations.get(key);
-        return (
-          <div key={key} role="presentation">
-            {heading && (
-              <div className="nodes-head" role="presentation">
-                <span>{GROUP_WORDS[kindOf]}</span>
-                <span>State</span>
-                <span className="axis">{kindOf === 'step' && longest > 0 ? <>0 – {fmtDuration(longest)}</> : null}</span>
-                <span className="num">Time</span>
-              </div>
-            )}
-            <button type="button" role="option" className="node" aria-selected={key === node} onClick={() => select({ node: key })}>
-              <span className="nm" title={name}>
-                {name} <span className="muted small">{kindLabel(key)}</span>
-              </span>
-              <span>{mark ? <StatusMark value={mark.value} label={mark.word} /> : <span className="muted small">not recorded</span>}</span>
-              <span className="track" aria-hidden="true">
-                {ms !== undefined && longest > 0 && <i style={{ width: `${Math.max(1, (ms / longest) * 100)}%` }} />}
-              </span>
-              <span className="num mono small">{ms !== undefined ? fmtDuration(ms) : '—'}</span>
-            </button>
-          </div>
-        );
-      })}
-    </div>
-  ) : (
-    <p className="hint">{final ? 'This execution recorded no input, step or requirement.' : 'Nothing is recorded yet. Refresh to read the execution again.'}</p>
-  );
+  const kindLabel = (key: string) => index.kinds.get(key) || (key.startsWith('req:') ? 'requirement' : key.split(':')[0]);
+  /** Up and Down walk the list as Prev and Next do, keeping focus on the selected row. */
+  const walk = (event: KeyboardEvent<HTMLDivElement>) => {
+    const step = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
+    const next = step && position >= 0 ? order[position + step] : undefined;
+    if (!next) return;
+    event.preventDefault();
+    event.currentTarget.querySelectorAll<HTMLElement>('[role="option"]')[position + step]?.focus();
+    select({ node: next });
+  };
+  /** The grouped list, built only while it is the pipeline's view. */
+  function nodeList() {
+    if (!order.length) return <p className="hint">{final ? 'This execution recorded no input, step or requirement.' : 'Nothing is recorded yet. Refresh to read the execution again.'}</p>;
+    return (
+      <div className="nodes" role="listbox" aria-label="Pipeline nodes" onKeyDown={walk}>
+        {order.map((key, at) => {
+          const [kindOf, name] = key.split(/:(.*)/s) as [keyof typeof GROUP_WORDS, string];
+          const heading = at === 0 || !order[at - 1].startsWith(`${kindOf}:`);
+          const mark = markOf(key);
+          const ms = durations.get(key);
+          return (
+            <div key={key} role="presentation">
+              {heading && (
+                <div className="nodes-head" role="presentation">
+                  <span>{GROUP_WORDS[kindOf]}</span>
+                  <span>State</span>
+                  <span className="axis">{kindOf === 'step' && longest > 0 ? <>0 – {fmtDuration(longest)}</> : null}</span>
+                  <span className="num">Time</span>
+                </div>
+              )}
+              <button type="button" role="option" className="node" aria-selected={key === node} onClick={() => select({ node: key })}>
+                <span className="nm" title={name}>
+                  {name} <span className="muted small">{kindLabel(key)}</span>
+                </span>
+                <span>{mark ? <StatusMark value={mark.value} label={mark.word} /> : <span className="muted small">not recorded</span>}</span>
+                <span className="track" aria-hidden="true">
+                  {ms !== undefined && longest > 0 && <i style={{ width: `${Math.max(1, (ms / longest) * 100)}%` }} />}
+                </span>
+                <span className="num mono small">{ms !== undefined ? fmtDuration(ms) : '—'}</span>
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
 
   const invocations = data.invocations?.state === 'populated' ? data.invocations.data : undefined;
   const pull = status.pull_request;
@@ -951,6 +1019,14 @@ export function VerificationExecution({ executionId, base, result, selection, de
       <section className="xhead" aria-label="Execution">
         <div className="xtitle">
           <h1 title={`Execution ${status.execution_id}`}>{definition?.ref.name ?? status.result?.verifier.name ?? 'Execution'}</h1>
+          {status.result && (
+            <span className="muted small" title={fmtCardRef(status.result.subject)}>
+              judging{' '}
+              <span className="text-[var(--text)]">
+                {status.result.subject.name} @ {status.result.subject.version}
+              </span>
+            </span>
+          )}
           <span className="muted mono small">execution {fmtShortId(status.execution_id)}</span>
         </div>
         <dl className="summary">
@@ -974,7 +1050,6 @@ export function VerificationExecution({ executionId, base, result, selection, de
             <dt>Verdict</dt>
             <dd data-verdict={status.result?.outcome.verdict ?? ''}>{status.result ? <StatusMark value={status.result.outcome.verdict} badge /> : <span className="muted">{final ? 'no recorded verdict' : 'none while running'}</span>}</dd>
           </div>
-          {status.result && fact('Card', <span title={fmtCardRef(status.result.subject)}>{status.result.subject.name}</span>)}
           {definition && fact('Judged', `${judged} of ${declared} requirements`)}
           <div className="fact">
             <dt>Verifier</dt>
@@ -1048,7 +1123,15 @@ export function VerificationExecution({ executionId, base, result, selection, de
         </p>
       ) : null}
 
-      <Tabs label="Execution views" tabs={tabs} value={tab} onChange={(next) => onselect({ ...selection, tab: next, ...(next === 'artifacts' && !data.publications ? { node: 'outputs' } : {}) })} />
+      {/* The views, then the pipeline's own List and Graph, in one row above the work area. */}
+      <div className="flex flex-none items-center border-b border-[var(--border-soft)] pr-3 pl-2 [&>.tabs]:self-stretch [&>.tabs]:border-b-0! [&>.tabs:first-child>button]:p-2!">
+        <Tabs label="Execution views" tabs={tabs} value={tab} onChange={(next) => onselect({ ...selection, tab: next, ...(next === 'artifacts' && !data.publications ? { node: 'outputs' } : {}) })} />
+        {tab === 'pipeline' && (
+          <span className="ml-auto [&>.tabs]:border-b-0!">
+            <Tabs small label="Pipeline view" tabs={[{ id: 'list', label: 'List' }, { id: 'graph', label: 'Graph' }]} value={mode} onChange={setMode} />
+          </span>
+        )}
+      </div>
 
       {tab === 'review' && details && (
         <CodeReviewReport
@@ -1081,11 +1164,8 @@ export function VerificationExecution({ executionId, base, result, selection, de
           )}
           <div className="pipeline" ref={pipeline} data-expanded={expanded && mode === 'graph' ? 'true' : undefined} style={{ '--split': `${split}%` } as CSSProperties}>
             <div className="pipe-graph">
-              <div className="pipe-mode">
-                <Tabs small label="Pipeline view" tabs={[{ id: 'list', label: 'List' }, { id: 'graph', label: 'Graph' }]} value={mode} onChange={setMode} />
-              </div>
               {mode === 'list' ? (
-                nodeList
+                nodeList()
               ) : graph && states ? (
                 <VerifierGraph
                   key={`${fmtCardRef(definition.ref)}/${expanded}`}
@@ -1106,7 +1186,7 @@ export function VerificationExecution({ executionId, base, result, selection, de
                     <div className="recorded" role="group" aria-label="Recorded without the definition">
                       <p className="hint">Recorded requirements and invocations stay selectable. Declared order and edges need the definition.</p>
                       {judgedIds.map((requirement) => {
-                        const mark = requirementState(status, items, requirement);
+                        const mark = requirementMark(requirement);
                         return (
                           <button key={requirement} type="button" className="tool" aria-pressed={node === `req:${requirement}`} onClick={() => select({ node: `req:${requirement}` })}>
                             <span className="label">Requirement</span> {requirement} <span className="muted">{mark.word ?? mark.value.replace('_', ' ')}</span>
@@ -1114,7 +1194,7 @@ export function VerificationExecution({ executionId, base, result, selection, de
                         );
                       })}
                       {reached.map((step) => {
-                        const last = attemptsOf(items, step).at(-1);
+                        const last = attemptsAt(step).at(-1);
                         return (
                           <button key={step} type="button" className="tool" aria-pressed={node === `step:${step}`} onClick={() => select({ node: `step:${step}` })}>
                             <span className="label">Step</span> {step} {awaiting(step) ? <StatusMark value="awaiting_approval" /> : last ? <span className="muted">{recorded(last)}</span> : null}
@@ -1169,8 +1249,8 @@ export function VerificationExecution({ executionId, base, result, selection, de
                 </thead>
                 <tbody>
                   {requirementRows.map((each) => {
-                    const mark = states?.[each.key] ?? requirementState(status, items, each.id);
-                    const last = judgedAll.filter((one) => one.id === each.id).at(-1);
+                    const mark = states?.[each.key] ?? requirementMark(each.id);
+                    const last = index.last.get(each.id);
                     return (
                       <tr key={each.key} data-requirement={each.id}>
                         <td>

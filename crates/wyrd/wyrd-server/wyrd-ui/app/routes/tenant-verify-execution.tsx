@@ -39,10 +39,10 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const { session, url } = await requireTenantSession(tenantKey, request);
   const { input, report } = executionLoad(executionId, url.searchParams);
   const valid = validatePanel('VerificationExecution', input);
-  if ('code' in valid) return { tenantKey, executionId, problem: valid, result: undefined, input: undefined, report };
+  if ('code' in valid) return { tenantKey, viewer: session.principalId, executionId, problem: valid, result: undefined, input: undefined, report };
   const executor = nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body));
   const loaded = await loadExecution(valid.input as ExecutionInput, { executor, signal: request.signal, report });
-  return { tenantKey, executionId, problem: undefined, result: loaded.result, input: loaded.input, report };
+  return { tenantKey, viewer: session.principalId, executionId, problem: undefined, result: loaded.result, input: loaded.input, report };
 }
 
 /** The facts and parts of the execution the page draws, so a selection change can tell whether it needs a read. */

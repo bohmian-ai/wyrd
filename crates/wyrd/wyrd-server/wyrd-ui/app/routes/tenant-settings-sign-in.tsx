@@ -52,10 +52,10 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const methods = browserSessions.methods(session.tenantKey, url).catch((): LoginMethods | null => null);
   try {
     const [connections, policy] = await Promise.all([read<Connections>(session, '/identity/oidc/connections'), read<LoginPolicy>(session, '/identity/login-policy')]);
-    return { tenant, connections, policy, methods: await methods, problem: null };
+    return { tenant, viewer: session.principalId, connections, policy, methods: await methods, problem: null };
   } catch (cause) {
     if (!isHttpError(cause)) throw cause;
-    return { tenant, connections: null, policy: null, methods: await methods, problem: safeProblem(cause) as ShownProblem };
+    return { tenant, viewer: session.principalId, connections: null, policy: null, methods: await methods, problem: safeProblem(cause) as ShownProblem };
   }
 }
 

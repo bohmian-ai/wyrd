@@ -18,7 +18,7 @@ import {
   type RecordTableProps,
 } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
-import { fmtDuration, fmtNumber } from 'wyrd-ai-ui/format';
+import { fmtCount, fmtDuration, fmtNumber } from 'wyrd-ai-ui/format';
 import type { observeSupport } from '$lib/server/support';
 import {
   FACETS,
@@ -27,12 +27,14 @@ import {
   clauseLabel,
   closed,
   groupColumns,
+  isClause,
   listInputs,
   listSignal,
   logParam,
   moved,
   population,
   readState,
+  serviceScope,
   stateRange,
   traceHref,
   withClause,
@@ -44,10 +46,10 @@ import { Search, Filter, RotateCcw, X } from 'lucide-react';
 import { requireTenantSession } from '~/server/session';
 import { WyrdChart } from '~/components/CompactChart';
 import { LiveRecordDetail } from '~/components/RecordDetail';
-import { LiveRecordTable, type PageAsk } from '~/components/RecordTable';
+import { LiveRecordTable, loadedRows, type PageAsk } from '~/components/RecordTable';
 import { LiveFacetRail } from '~/components/FacetRail';
 import { TimePicker } from '~/components/TimePicker';
-import { ObserveTop } from '~/components/observe/Console';
+import { OWN_FRAME, ScopeChip, ShellFrame } from '~/components/Shell';
 import { MetricsExplorer } from '~/components/observe/MetricsExplorer';
 import { cn } from '~/components/ui/primitives';
 import { boardRevalidation } from '~/lib/revalidate';
@@ -55,6 +57,9 @@ import { queryHref as openInQuery } from '~/lib/overview';
 import { mergedRail, useBoard, useLiveHold } from '~/lib/board';
 import type { loader as spanLoader } from './tenant-observe-span';
 import { useThemeMode } from '~/lib/chartTheme';
+
+/** This page supplies its own breadcrumb, time control and status line. */
+export const handle = OWN_FRAME;
 
 /** Selecting a log record or opening a facet reads only that; the list is not read again. A trace opens on its own page, so the obsolete `trace` and `span` params change nothing here. */
 export const shouldRevalidate = boardRevalidation('log', 'facets', 'trace', 'span');
@@ -77,7 +82,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   if (!applied.success) {
     return {
       tenantKey,
-      principal: session.principalId,
+      viewer: session.principalId,
       state: asked,
       range: undefined,
       problem: inputProblem('Observe', applied.error.issues[0]),
@@ -101,7 +106,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   if ('code' in rail) {
     return {
       tenantKey,
-      principal: session.principalId,
+      viewer: session.principalId,
       state: listState,
       range,
       problem: rail,
@@ -115,7 +120,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   if ('code' in listed) {
     return {
       tenantKey,
-      principal: session.principalId,
+      viewer: session.principalId,
       state: listState,
       range,
       problem: listed,
@@ -140,7 +145,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     inputs.series ? loadMetric(inputs.series, context) : undefined,
   ]);
 
-  return { tenantKey, principal: session.principalId, state: listState, range, problem: undefined, list, series, record, openLogKey: log };
+  return { tenantKey, viewer: session.principalId, state: listState, range, problem: undefined, list, series, record, openLogKey: log };
 }
 
 export async function action({ params, request }: ActionFunctionArgs) {
@@ -195,7 +200,7 @@ export default function TenantObserve() {
     return `${base}/observe/support?${search}`;
   };
   const board = useBoard<Awaited<ReturnType<typeof observeSupport>>, FacetRailProps>({
-    scope: counts && !data.problem && !metrics ? `${data.tenantKey}\n${data.principal}\n${counts}` : undefined,
+    scope: counts && !data.problem && !metrics ? `${data.tenantKey}\n${data.viewer}\n${counts}` : undefined,
     support: () => supportHref(),
     facet: (column) => supportHref(column),
     facets: activeFacets,
@@ -220,7 +225,7 @@ export default function TenantObserve() {
   const detailOpen = Boolean(selectedLog);
   const hold = useLiveHold(data.list, {
     live: current.live,
-    scope: `${data.tenantKey}\n${data.principal}\n${writeState({ ...current, at: undefined, live: false })}`,
+    scope: `${data.tenantKey}\n${data.viewer}\n${writeState({ ...current, at: undefined, live: false })}`,
     opened: detailOpen,
     keys: (list) => {
       if (list?.result.state !== 'populated') return [];
@@ -389,290 +394,249 @@ export default function TenantObserve() {
     </div>
   );
 
+  /** A Service the list is scoped to, as a Service's Observe link applies it: one plain equality filter, removed by its chip alone. */
+  const scope = serviceScope(current.where);
+  const filters = current.where.filter((w) => w !== scope);
+  /** The rows the shown list returned, zero included, apart from the range's estimated totals. */
+  const loaded = current.signal === 'metrics' ? undefined : loadedRows(list);
+  const tool = 'inline-flex h-[26px] items-center justify-center rounded-[2px] border-0 bg-[var(--surface-2)] px-2 text-[12.5px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-50';
+  const signals = [
+    ['traces', 'Traces'],
+    ['logs', 'Logs'],
+    ['metrics', 'Metrics'],
+  ] as const;
+
   return (
     // One surface per workspace: another tenant mounts its own, so no draft, chip or pane choice crosses over.
-    <div key={data.tenantKey}>
-      {/* 58px Top Bar — 1:1 with Svelte observe/+layout.svelte */}
-      <h1 className="sr-only">Observe · {label}</h1>
-      <ObserveTop
-        base={base}
-        tenant={data.tenantKey}
-        current={current.signal}
-        trail={<strong>{label}</strong>}
-        links={{ logs: signalHref('logs'), metrics: signalHref('metrics'), traces: signalHref('traces') }}
-      />
-
-      <div className="flex flex-col gap-4 px-6 py-4 pb-6">
-        {/* Toolbar — 1:1 with Svelte observe/+layout.svelte */}
-        <div className="flex flex-wrap items-center gap-2">
-          <Form
-            method="post"
-            className="flex h-[34px] flex-1 basis-[360px] items-center gap-2.5 rounded-[2px] border border-[var(--selected-border)] bg-[var(--surface)] px-2.5 font-mono text-[12px] text-[var(--muted)] focus-within:shadow-[0_0_0_2px_var(--declare-soft)]"
-          >
-            <Search className="h-3.5 w-3.5 shrink-0" />
-            <label htmlFor="where_sql" className="select-none text-[11px] uppercase tracking-[0.04em]">
-              WHERE
-            </label>
-            <input
-              id="where_sql"
-              name="where_sql"
-              defaultValue={actionData?.draft ?? current.where_sql}
-              placeholder={isLogs ? "severity_number >= 13 AND body LIKE '%slow%'" : "service_name = 'support-desk'"}
-              className="min-w-0 flex-1 border-0 bg-transparent font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)] focus:outline-none"
-            />
-            <kbd className="rounded-[2px] border border-[var(--border)] px-1.5 font-mono text-[11px]">/</kbd>
-          </Form>
-
-          <span className="inline-flex">
-            <button
-              type="button"
-              aria-label="Zoom out"
-              disabled={!data.range}
-              onClick={() => zoom(2)}
-              className="inline-flex h-[34px] min-w-[34px] items-center justify-center rounded-l-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[13px] text-[var(--text)] cursor-pointer disabled:opacity-50"
-            >
+    <ShellFrame
+      key={data.tenantKey}
+      crumbs={[{ label: 'Observe', to: `${base}/observe/overview` }, { label }]}
+      status={
+        loaded !== undefined || totals ? (
+          <>
+            {loaded !== undefined && `${fmtCount(loaded)} ${listSignal(current)} loaded`}
+            {loaded !== undefined && totals && ' · '}
+            {totals && (
+              <>
+                ≈{fmtNumber(totals.traces)} traces in range · <span className={totals.errorShare > 0 ? 'text-[var(--danger-text)]' : ''}>{fmtNumber(totals.errorShare)}% error</span> · p95{' '}
+                {fmtDuration(totals.p95)}
+              </>
+            )}
+          </>
+        ) : undefined
+      }
+      tools={
+        <>
+          {!leaving && scope && <ScopeChip service={String(scope.value)} remove={buildUrl({ ...closed(current), where: filters })} />}
+          <span className="inline-flex gap-px">
+            <button type="button" aria-label="Zoom out" disabled={!data.range} onClick={() => zoom(2)} className={cn(tool, 'w-[26px]')}>
               −
             </button>
-            <button
-              type="button"
-              aria-label="Zoom in"
-              disabled={!data.range}
-              onClick={() => zoom(0.5)}
-              className="-ml-px inline-flex h-[34px] min-w-[34px] items-center justify-center rounded-r-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[13px] text-[var(--text)] cursor-pointer disabled:opacity-50"
-            >
+            <button type="button" aria-label="Zoom in" disabled={!data.range} onClick={() => zoom(0.5)} className={cn(tool, 'w-[26px]')}>
               +
             </button>
           </span>
-
-          <button
-            type="button"
-            aria-label="Reset zoom"
-            disabled={!current.from}
-            onClick={() => go({ ...closed(current), from: undefined, to: undefined })}
-            className="inline-flex h-[34px] min-w-[34px] items-center justify-center rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[var(--text)] cursor-pointer disabled:text-[var(--muted)] disabled:opacity-50"
-          >
+          <button type="button" aria-label="Reset zoom" disabled={!current.from} onClick={() => go({ ...closed(current), from: undefined, to: undefined })} className={cn(tool, 'w-[26px]')}>
             <RotateCcw className="h-3.5 w-3.5" />
           </button>
-
           <TimePicker
             range={appliedRange(current)}
             zone={current.tz}
             presets={PRESETS}
-            onApply={(range, tz) =>
-              go({ ...closed(current), tz, ...('last' in range ? { last: range.last, from: undefined, to: undefined } : range) })
-            }
+            onApply={(range, tz) => go({ ...closed(current), tz, ...('last' in range ? { last: range.last, from: undefined, to: undefined } : range) })}
           />
-
-          <button
-            type="button"
-            aria-pressed={current.live}
-            onClick={() => go({ ...closed(current), live: !current.live })}
-            className="inline-flex h-[34px] items-center gap-1.5 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-3 text-[13px] text-[var(--text)] cursor-pointer"
-          >
-            <span
-              className={cn(
-                'h-2 w-2 rounded-full border',
-                current.live ? 'border-[var(--ok)] bg-[var(--ok)]' : 'border-[var(--muted)]'
-              )}
-            />
+          <button type="button" aria-pressed={current.live} onClick={() => go({ ...closed(current), live: !current.live })} className={cn(tool, 'gap-1.5')}>
+            <span className={cn('h-2 w-2 rounded-full border', current.live ? 'border-[var(--ok)] bg-[var(--ok)]' : 'border-[var(--muted)]')} />
             Live
           </button>
-        </div>
-
-        {actionData?.problem && (
-          <p className="m-0 font-mono text-[12px] text-[var(--danger-text)]" role="alert">
-            Not applied: {actionData.problem.detail ?? actionData.problem.title} ({actionData.problem.code})
-          </p>
-        )}
-
-        {!leaving && current.where.length > 0 && (
-          <ul className="m-0 flex flex-wrap gap-1.5 p-0 list-none">
-            {current.where.map((clause, idx) => (
-              <li
-                key={idx}
-                className="inline-flex items-center gap-1.5 rounded-[2px] border border-[var(--selected-border)] bg-[var(--declare-soft)] px-2 py-0.5 font-mono text-[12px] text-[var(--text)]"
-              >
+        </>
+      }
+    >
+      <h1 className="sr-only">Observe · {label}</h1>
+      {/* One toolbar: the WHERE editor with its applied filters and Clear, then the signal it reads. */}
+      <div className="flex min-h-9 items-center gap-2 border-b border-[var(--border-soft)] bg-[var(--surface-2)] px-4 py-1">
+        <Form method="post" className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 font-mono text-[12px] text-[var(--muted)]">
+          <Search className="h-3.5 w-3.5 shrink-0" />
+          <label htmlFor="where_sql" className="select-none text-[11px] uppercase tracking-[0.04em]">
+            WHERE
+          </label>
+          {!leaving &&
+            filters.map((clause, idx) => (
+              <span key={idx} className="inline-flex h-5 items-center gap-1 rounded-[2px] bg-[var(--surface-hover)] px-1.5 text-[11.5px] text-[var(--text)]">
                 <code>{clauseLabel(clause)}</code>
                 <Link
-                  to={buildUrl({ ...closed(current), where: current.where.filter((_, i) => i !== idx) })}
+                  to={buildUrl({ ...closed(current), where: current.where.filter((w) => w !== clause) })}
+                  aria-label={isClause(clause) ? `Remove ${clause.column} filter` : undefined}
                   className="text-[var(--muted)] no-underline hover:text-[var(--text)]"
                 >
-                  ✕
+                  ×
                 </Link>
-              </li>
+              </span>
             ))}
-          </ul>
-        )}
+          <input
+            id="where_sql"
+            name="where_sql"
+            defaultValue={actionData?.draft ?? current.where_sql}
+            placeholder={isLogs ? "severity_number >= 13 AND body LIKE '%slow%'" : "service_name = 'support-desk'"}
+            className="h-6 min-w-[200px] flex-1 border-0 bg-transparent font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)] focus:outline-none"
+          />
+          {!leaving && filters.length > 0 && (
+            <Link to={buildUrl({ ...closed(current), where: scope ? [scope] : [] })} className="font-sans text-[12px] text-[var(--declare)] no-underline hover:underline">
+              Clear
+            </Link>
+          )}
+          <kbd className="rounded-[2px] border border-[var(--border)] px-1.5 font-mono text-[11px]">/</kbd>
+        </Form>
+        <nav aria-label="Signal" className="flex flex-none items-center gap-1 text-[12.5px]">
+          {signals.map(([sig, name]) => (
+            <Link
+              key={sig}
+              to={signalHref(sig)}
+              aria-current={current.signal === sig ? 'page' : undefined}
+              className={cn('px-2 no-underline', current.signal === sig ? 'font-medium text-[var(--text)]' : 'text-[var(--muted)] hover:text-[var(--text)]')}
+            >
+              {name}
+            </Link>
+          ))}
+        </nav>
+      </div>
 
-        {board.pending && !support.value && !support.problem && (
-          <p role="status" className="m-0 font-mono text-[12px] text-[var(--muted)]">
-            Reading {isLogs ? 'timeline' : 'overview'}…
-          </p>
-        )}
-        {boardProblems.map((issue, i) => (
-          <p key={i} role="alert" className="m-0 rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-3 font-mono text-[12px] text-[var(--danger-text)]">
-            {issue.title}: {issue.detail}
-          </p>
-        ))}
-        {data.problem ? (
-          <div className="rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-4 font-mono text-[12px] text-[var(--danger-text)]">
-            {data.problem.title}: {data.problem.detail}
-          </div>
-        ) : current.signal === 'metrics' && data.range ? (
-          // One explorer per workspace: another tenant mounts its own, and the outgoing one hides as soon as that navigation starts.
-          leaving ? null : (
+      {actionData?.problem && (
+        <p className="m-0 border-b border-[var(--border-soft)] px-4 py-2 font-mono text-[12px] text-[var(--danger-text)]" role="alert">
+          Not applied: {actionData.problem.detail ?? actionData.problem.title} ({actionData.problem.code})
+        </p>
+      )}
+
+      {board.pending && !support.value && !support.problem && (
+        <p role="status" className="m-0 border-b border-[var(--border-soft)] px-4 py-2 font-mono text-[12px] text-[var(--muted)]">
+          Reading {isLogs ? 'timeline' : 'overview'}…
+        </p>
+      )}
+      {boardProblems.map((issue, i) => (
+        <p key={i} role="alert" className="m-0 border-b border-[var(--border-soft)] bg-[var(--danger-soft)] px-4 py-2 font-mono text-[12px] text-[var(--danger-text)]">
+          {issue.title}: {issue.detail}
+        </p>
+      ))}
+      {data.problem ? (
+        <div className="m-4 font-mono text-[12px] text-[var(--danger-text)]">
+          {data.problem.title}: {data.problem.detail}
+        </div>
+      ) : current.signal === 'metrics' && data.range ? (
+        // One explorer per workspace: another tenant mounts its own, and the outgoing one hides as soon as that navigation starts.
+        leaving ? null : (
+          <div className="px-6 py-4">
             <MetricsExplorer key={data.tenantKey} base={base} state={current} range={data.range} series={data.series} points={data.list} href={buildUrl} go={(next) => void go(next)} queryHref={queryHref} />
-          )
-        ) : isLogs ? (
-          <>
-            {/* Logs Severity Timeline */}
-            {support.value?.timeline && (
+          </div>
+        )
+      ) : isLogs ? (
+        <div className="flex flex-col gap-4 px-6 py-4 pb-6">
+          {/* Logs Severity Timeline */}
+          {support.value?.timeline && (
+            <WyrdChart
+              chart={support.value.timeline}
+              title={`${support.value.timeline.input.title ?? 'Logs'} · drag to zoom`}
+              bars
+              colors={LEVELS}
+              themeMode={themeMode}
+              onRangeSelect={brushed}
+            />
+          )}
+
+          {/* Logs work region: facet rail and the scannable logs table. The open record floats over the right edge, so the table never narrows. */}
+          <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
+            <div className="w-full shrink-0 lg:w-[172px]">{renderFacetRail()}</div>
+
+            <div className="min-w-0 flex-1">
+              {list && (
+                <LiveRecordTable
+                  table={list}
+                  hold={hold}
+                  onSort={(sort) => go({ ...closed(current), sort })}
+                  onPage={onPage}
+                  onColumns={(columns) => go({ ...closed(current), columns })}
+                  groupColumns={groupColumns(current)}
+                  onGroup={(group) => go({ ...closed(current), group })}
+                  queryHref={queryHref}
+                  onOpen={({ log }) => log && openLog(log)}
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Traces: one contiguous strip of the three RED charts. */}
+          {support.value?.overview && (
+            <section className="grid grid-cols-3 divide-x divide-[var(--border-soft)] border-b border-[var(--border-soft)]" aria-label="Overview" title="Drag across any chart to zoom all three">
               <WyrdChart
-                chart={support.value.timeline}
-                title={`${support.value.timeline.input.title ?? 'Logs'} · drag to zoom`}
+                flat
+                chart={support.value.overview.spans}
+                title="Spans / min"
                 bars
-                colors={LEVELS}
+                colors={{ spans: 'var(--declare)' }}
+                headline={totals ? { value: fmtNumber(totals.spans / totals.minutes), detail: `≈${fmtNumber(totals.traces)} traces` } : undefined}
                 themeMode={themeMode}
                 onRangeSelect={brushed}
               />
-            )}
+              <WyrdChart
+                flat
+                chart={support.value.overview.errors}
+                title="Errors"
+                bars
+                colors={{ errors: 'var(--danger)' }}
+                headline={totals ? { value: `≈${fmtNumber(totals.errorTraces)}`, detail: `${fmtNumber(totals.errorShare)}% of traces`, tone: 'var(--danger)' } : undefined}
+                themeMode={themeMode}
+                onRangeSelect={brushed}
+              />
+              <WyrdChart
+                flat
+                chart={support.value.overview.duration}
+                title="Duration"
+                colors={DURATIONS}
+                headline={totals ? { value: `p95 ${fmtDuration(totals.p95)}` } : undefined}
+                themeMode={themeMode}
+                onRangeSelect={brushed}
+              />
+            </section>
+          )}
 
-            {/* Logs work region: facet rail and the scannable logs table. The open record floats over the right edge, so the table never narrows. */}
-            <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
-              <div className="w-full shrink-0 lg:w-[172px]">{renderFacetRail()}</div>
-
-              <div className="min-w-0 flex-1">
-                {list && (
-                  <LiveRecordTable
-                    table={list}
-                    hold={hold}
-                    onSort={(sort) => go({ ...closed(current), sort })}
-                    onPage={onPage}
-                    onColumns={(columns) => go({ ...closed(current), columns })}
-                    groupColumns={groupColumns(current)}
-                    onGroup={(group) => go({ ...closed(current), group })}
-                    queryHref={queryHref}
-                    onOpen={({ log }) => log && openLog(log)}
-                  />
-                )}
-              </div>
-            </div>
-          </>
-        ) : (
-          <>
-            {/* Traces: 3 Compact RED ECharts Tiles — 1:1 with Svelte */}
-            {support.value?.overview && (
-              <section className="grid gap-2" aria-label="Overview">
-                <p className="m-0 font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]">
-                  Drag across any chart to zoom all three
-                </p>
-                <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-                  <WyrdChart
-                    chart={support.value.overview.spans}
-                    title="Spans / min"
-                    bars
-                    colors={{ spans: 'var(--declare)' }}
-                    headline={
-                      totals
-                        ? {
-                            value: fmtNumber(totals.spans / totals.minutes),
-                            detail: `≈${fmtNumber(totals.traces)} traces`,
-                          }
-                        : undefined
-                    }
-                    themeMode={themeMode}
-                    onRangeSelect={brushed}
-                  />
-                  <WyrdChart
-                    chart={support.value.overview.errors}
-                    title="Errors"
-                    bars
-                    colors={{ errors: 'var(--danger)' }}
-                    headline={
-                      totals
-                        ? {
-                            value: `≈${fmtNumber(totals.errorTraces)}`,
-                            detail: `${fmtNumber(totals.errorShare)}% of traces`,
-                            tone: 'var(--danger)',
-                          }
-                        : undefined
-                    }
-                    themeMode={themeMode}
-                    onRangeSelect={brushed}
-                  />
-                  <WyrdChart
-                    chart={support.value.overview.duration}
-                    title="Duration"
-                    colors={DURATIONS}
-                    headline={totals ? { value: `p95 ${fmtDuration(totals.p95)}` } : undefined}
-                    themeMode={themeMode}
-                    onRangeSelect={brushed}
-                  />
-                </div>
-              </section>
-            )}
-
-            {/* Traces Listbar — 1:1 with Svelte */}
-            <div className="flex flex-wrap items-center gap-3 font-mono text-[12px]">
-              <span className="inline-flex">
-                {(['traces', 'spans'] as const).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => go({ ...closed(current), mode: m, group: undefined, columns: undefined })}
-                    className={cn(
-                      'h-7 border px-2.5 capitalize cursor-pointer first:rounded-l-[2px] last:rounded-r-[2px] last:-ml-px',
-                      current.mode === m
-                        ? 'z-10 border-[var(--selected-border)] bg-[var(--selected)] text-[var(--text)]'
-                        : 'border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--text)]'
-                    )}
-                  >
-                    {m}
-                  </button>
-                ))}
-              </span>
-
-              <button
-                type="button"
-                aria-expanded={filtersOpen}
-                onClick={() => setFiltersOpen((o) => !o)}
-                className={cn(
-                  'inline-flex h-7 items-center gap-1.5 rounded-[2px] border px-2.5 text-[12px] cursor-pointer',
-                  filtersOpen
-                    ? 'border-[var(--selected-border)] bg-[var(--selected)] text-[var(--text)]'
-                    : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text)]'
-                )}
-              >
-                <Filter className="h-3 w-3" />
-                Filters{current.where.length ? ` · ${current.where.length}` : ''}
-              </button>
-
-              {totals && (
-                <span className="text-[var(--muted)]">
-                  ≈{fmtNumber(totals.traces)} traces ·{' '}
-                  <span className={totals.errorShare > 0 ? 'text-[var(--danger-text)]' : ''}>
-                    {fmtNumber(totals.errorShare)}% error
-                  </span>{' '}
-                  · p95 {fmtDuration(totals.p95)}
+          {/* The 196px facet pane beside the list's tools and rows. */}
+          <div className={cn('grid items-stretch', filtersOpen ? 'grid-cols-[196px_minmax(0,1fr)]' : 'grid-cols-1')}>
+            {filtersOpen && <div className="min-w-0 border-r border-[var(--border-soft)] px-3 py-3">{renderFacetRail()}</div>}
+            <div className="min-w-0">
+              <div className="flex h-9 items-center gap-3 border-b border-[var(--border-soft)] px-4 text-[12.5px]">
+                <span className="inline-flex self-stretch">
+                  {(['traces', 'spans'] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      aria-pressed={current.mode === m}
+                      onClick={() => go({ ...closed(current), mode: m, group: undefined, columns: undefined })}
+                      className={cn(
+                        'relative border-0 bg-transparent px-2 text-[12.5px] cursor-pointer',
+                        current.mode === m
+                          ? 'font-medium text-[var(--text)] after:absolute after:right-2 after:bottom-0 after:left-2 after:h-[1.5px] after:bg-[var(--text)] after:content-[""]'
+                          : 'text-[var(--muted)] hover:text-[var(--text)]'
+                      )}
+                    >
+                      {m}
+                    </button>
+                  ))}
                 </span>
-              )}
-
-              <span ref={setListTools} className="ml-auto inline-flex" />
-            </div>
-
-            {/* Split: 1:1 FacetRail + 1:1 RecordTable */}
-            <div
-              className={cn(
-                'grid items-start gap-4',
-                filtersOpen ? 'grid-cols-1 lg:grid-cols-[220px_minmax(0,1fr)]' : 'grid-cols-1'
-              )}
-            >
-              {filtersOpen && renderFacetRail()}
+                <button type="button" aria-expanded={filtersOpen} onClick={() => setFiltersOpen((o) => !o)} className={cn(tool, 'ml-auto gap-1.5', filtersOpen && 'bg-[var(--surface-hover)]')}>
+                  <Filter className="h-3 w-3" />
+                  Filters{current.where.length ? ` · ${current.where.length}` : ''}
+                </button>
+                {/* The list's own Group by, Columns, CSV and Open in Query. */}
+                <span ref={setListTools} className="inline-flex" />
+              </div>
               {list && (
                 <LiveRecordTable
                   table={list}
                   hold={hold}
                   controls={listTools}
+                  dense
+                  flush
                   onSort={(sort) => go({ ...closed(current), sort })}
                   onPage={onPage}
                   onColumns={(columns) => go({ ...closed(current), columns })}
@@ -685,9 +649,9 @@ export default function TenantObserve() {
                 />
               )}
             </div>
-          </>
-        )}
-      </div>
+          </div>
+        </>
+      )}
 
       {/* Log record: fixed to the right edge, non-modal, no scrim. */}
       {selectedLog && (
@@ -733,6 +697,6 @@ export default function TenantObserve() {
         </aside>
       )}
 
-    </div>
+    </ShellFrame>
   );
 }

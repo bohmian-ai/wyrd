@@ -9,11 +9,11 @@
  */
 import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeAll, expect, test } from 'vitest';
+import { afterEach, beforeAll, expect, test, vi } from 'vitest';
 import type { CardTypes } from 'wyrd-ai';
 import type { ExperimentRead } from 'wyrd-ai-ui/loaders';
 import { nextExperimentState, readExperimentState, writeExperimentState, type ExperimentReadResult, type ExperimentUrlState } from '~/lib/experiment-host';
-import { ExperimentWorkspace } from './ExperimentWorkspace';
+import { ExperimentWorkspace, type ExperimentWorkspaceProps } from './ExperimentWorkspace';
 import { LineChart, type ChartSeries } from './LineChart';
 import type { ExperimentCard } from './types';
 
@@ -139,16 +139,30 @@ function recorder(hold: (reads: readonly ExperimentRead[]) => boolean = () => fa
   return { calls, executor, sent };
 }
 
-function Harness({ initial, executor, experiment = EXP }: { initial: string; executor: ReturnType<typeof recorder>['executor']; experiment?: ExperimentCard }) {
+function Harness({
+  initial,
+  executor,
+  experiment = EXP,
+  viewer = 'principal-1',
+  onRunOpened,
+}: {
+  initial: string;
+  executor: ReturnType<typeof recorder>['executor'];
+  experiment?: ExperimentCard;
+  viewer?: string;
+  onRunOpened?: ExperimentWorkspaceProps['onRunOpened'];
+}) {
   const [state, setState] = useState<ExperimentUrlState>(readExperimentState(new URLSearchParams(initial)));
   return (
     <ExperimentWorkspace
       experiment={experiment}
+      viewer={viewer}
       state={state}
       executor={executor}
       href={(patch) => writeExperimentState(nextExperimentState(state, patch)) || '?'}
       go={(patch) => setState((current) => nextExperimentState(current, patch))}
       artifactHref={(uid, path, inline) => `/artifact?uid=${uid}&path=${encodeURIComponent(path)}${inline ? '&inline=1' : ''}`}
+      onRunOpened={onRunOpened}
     />
   );
 }
@@ -316,6 +330,14 @@ test('a comparison link reads only its Runs; one Run is no comparison, and a ref
   expect(q(missing, '[data-state="error"]').dataset.code).toBe('WYRD_SPEC_404_NOT_FOUND');
 });
 
+test('the workspace reports its loaded Run and withdraws it when it leaves', async () => {
+  const reported = vi.fn();
+  await mount(<Harness initial="run=r1" executor={recorder().executor} onRunOpened={reported} />);
+  expect(reported).toHaveBeenLastCalledWith(expect.objectContaining({ run: 'r1' }));
+  act(() => mounted.pop()!.unmount());
+  expect(reported).toHaveBeenLastCalledWith(null);
+});
+
 test('another Experiment version starts clean: its selection, Runs and reads are its own, and a late refusal for the previous one is discarded', async () => {
   let holding = false;
   const server = recorder(() => holding);
@@ -352,6 +374,25 @@ test('another Experiment version starts clean: its selection, Runs and reads are
   await click(q(container, 'tr[data-run="r2"] .st'));
   await settle();
   expect(runIds(server.sent('run'))).toEqual(['r2']);
+});
+
+test("another viewer starts clean: the previous viewer's listing is gone in the first render as them", async () => {
+  let holding = false;
+  const server = recorder(() => holding);
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  mounted.push(root);
+  const show = (viewer: string) => act(async () => root.render(<Harness initial="" executor={server.executor} viewer={viewer} />));
+  await show('principal-1');
+  await settle();
+  expect(tableRows(container)).toEqual(FIRST_PAGE);
+
+  // The host names a new viewer; their own read has not answered yet.
+  holding = true;
+  await show('principal-2');
+  expect(tableRows(container)).toEqual([]);
+  // The listing is read again, as them.
+  expect(server.sent('runs')).toHaveLength(2);
 });
 
 test('status, order and pages are server reads; the search box narrows only the Runs on this page', async () => {

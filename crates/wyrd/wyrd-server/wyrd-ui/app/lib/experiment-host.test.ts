@@ -36,7 +36,7 @@ const signedIn: { session: unknown } = { session: null };
 vi.mock('wyrd-ai-ui/node', () => ({ nodeExecutor: () => executor }));
 vi.mock('$lib/server/auth/browser-sessions', () => ({ browserSessions: { read: async () => signedIn.session } }));
 
-const SESSION = { tenantKey: 'acme', tenantName: 'Acme', client: () => ({}), api: async () => Response.json({}) };
+const SESSION = { tenantKey: 'acme', tenantName: 'Acme', principalId: 'principal-1', client: () => ({}), api: async () => Response.json({}) };
 const RUN = 'run-1';
 const EXPERIMENT = { kind: 'Experiment', name: 'churn', version: '1.0.0', uid: 'exp_1' } as const;
 
@@ -129,22 +129,24 @@ test('the Run listing and file listing carry only the chosen filters, order and 
   expect(filesQuery({ ...defaults, q: 'roc', fcursor: 'f' })).toEqual({ search: 'roc', cursor: 'f' });
 });
 
-test('the browser reader posts one batch and returns each read outcome; a refused batch answers every read with its problem', async () => {
+test('the browser reader posts one batch, names the viewer it was read as and returns each read outcome; a refused batch answers every read with its problem', async () => {
   const calls: { url: string; init: RequestInit }[] = [];
+  const viewers: string[] = [];
   const results = [{ ok: true, data: { run_id: RUN } }, { ok: false, problem: { code: 'WYRD_EXPERIMENT_404_RUN_NOT_FOUND', title: 'Not found', status: 404 } }];
-  const read = experimentExecutor('ac me', async (url, init) => {
+  const read = experimentExecutor('ac me', (viewer) => viewers.push(viewer), async (url, init) => {
     calls.push({ url: String(url), init: init! });
-    return Response.json({ results });
+    return Response.json({ viewer: 'principal-b', results });
   });
   const reads = [{ read: 'run', run_id: RUN }, { read: 'run', run_id: 'gone' }] as const;
   expect(await read(reads)).toEqual(results);
+  expect(viewers).toEqual(['principal-b']);
   expect(calls[0].url).toBe('/t/ac%20me/cards/experiment');
   expect(calls[0].init).toMatchObject({ method: 'POST', headers: { 'content-type': 'application/json' } });
   expect(JSON.parse(String(calls[0].init.body))).toEqual({ reads });
 
-  const signedOut = experimentExecutor('acme', async () => Response.json({ code: 'WYRD_AUTH_401_UNAUTHENTICATED', title: 'Sign in', status: 401 }, { status: 401 }));
+  const signedOut = experimentExecutor('acme', undefined, async () => Response.json({ code: 'WYRD_AUTH_401_UNAUTHENTICATED', title: 'Sign in', status: 401 }, { status: 401 }));
   expect(await signedOut(reads)).toEqual(reads.map(() => ({ ok: false, problem: expect.objectContaining({ code: 'WYRD_AUTH_401_UNAUTHENTICATED' }) })));
-  const broken = experimentExecutor('acme', async () => new Response('<html>', { status: 502 }));
+  const broken = experimentExecutor('acme', undefined, async () => new Response('<html>', { status: 502 }));
   expect(await broken(reads)).toEqual(reads.map(() => ({ ok: false, problem: expect.objectContaining({ status: 502 }) })));
 });
 
@@ -273,7 +275,7 @@ test('parameters compare by recorded type and value, and a Run that did not reco
   expect(parameterRows([runs[0]]).every((row) => !row.differs)).toBe(true);
 });
 
-test('the workspace route validates every read before issuing any, then answers each outcome positionally', async () => {
+test('the workspace route validates every read before issuing any, then answers each outcome positionally as the viewer it names', async () => {
   answers.run = async (requests) =>
     requests.map((request, index) =>
       index === 1 ? { ok: false, problem: { code: 'WYRD_PERMISSION_403_DENIED_RBAC', title: 'Denied', status: 403 } } : { ok: true, value: { op: request.op } }
@@ -281,6 +283,7 @@ test('the workspace route validates every read before issuing any, then answers 
   const response = await post({ reads: [{ read: 'run', run_id: RUN }, { read: 'files', run_id: RUN, query: {} }] });
   expect(response.status).toBe(200);
   expect(await response.json()).toEqual({
+    viewer: 'principal-1',
     results: [
       { ok: true, data: { op: 'experiments.get_run' } },
       { ok: false, problem: { code: 'WYRD_PERMISSION_403_DENIED_RBAC', title: 'Denied', status: 403 } }

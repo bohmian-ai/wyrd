@@ -116,7 +116,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     .then(([read]): Loaded<CardTypes.CardInventoryResponse> => (read.ok ? { state: 'populated', data: read.value } : failed(read.problem)))
     .catch((cause): Loaded<CardTypes.CardInventoryResponse> => failed(safeProblem(cause)));
 
-  return { tenantKey, range, last, checked: new Date(now).toISOString(), charts, failures, services, inventory };
+  return { tenantKey, viewer: session.principalId, range, last, checked: new Date(now).toISOString(), charts, failures, services, inventory };
 }
 
 /** What a Home chart form answers. */

@@ -155,9 +155,23 @@ export function readState(params: Params): ObserveState {
  * own JSON, so a refused URL still renders the filters it named.
  */
 export function clauseLabel(clause: HostFilter): string {
-  const each: unknown = clause;
-  if (typeof each !== 'object' || each === null) return JSON.stringify(each) ?? String(each);
+  if (!isClause(clause)) return JSON.stringify(clause) ?? String(clause);
   return `${clause.column} ${clause.not ? '≠' : '='} ${JSON.stringify(clause.value)}`;
+}
+
+/**
+ * The Service a list is scoped to, as a Service's Observe or Verify link
+ * applies it: its one plain string equality on `service_name`. A refused URL
+ * keeps its malformed clauses, so this skips any clause that is not an object.
+ */
+export function serviceScope(where: readonly HostFilter[]): HostFilter | undefined {
+  return where.find((w) => isClause(w) && w.column === 'service_name' && !w.not && typeof w.value === 'string');
+}
+
+/** Whether a WHERE entry is a clause object; a refused URL may carry `null` or another malformed entry. */
+export function isClause(clause: HostFilter): boolean {
+  const each: unknown = clause;
+  return typeof each === 'object' && each !== null;
 }
 
 /** Write the state as search params, omitting defaults so links stay short. */

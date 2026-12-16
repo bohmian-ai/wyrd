@@ -147,10 +147,10 @@ test('a Verify list over a malformed WHERE is refused with its filters intact an
 test('Verify and Observe name the signed-in principal, so another reader’s board answers never show', async () => {
   for (const read of [() => loader(args(PAGE)), () => observeLoader(args(OBSERVE))]) {
     reader.id = 'principal-a';
-    const first = (await read()) as { principal: string };
+    const first = (await read()) as { viewer: string };
     reader.id = 'principal-b';
-    const second = (await read()) as { principal: string };
-    expect([first.principal, second.principal]).toEqual(['principal-a', 'principal-b']);
+    const second = (await read()) as { viewer: string };
+    expect([first.viewer, second.viewer]).toEqual(['principal-a', 'principal-b']);
   }
   reader.id = 'principal-a';
 });

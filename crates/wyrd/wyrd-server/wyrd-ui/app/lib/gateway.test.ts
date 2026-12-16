@@ -89,6 +89,7 @@ function session(calls: string[], overrides: Record<string, unknown> = {}) {
   return {
     tenantKey: 'acme',
     tenantName: 'Acme',
+    principalId: PRINCIPAL,
     client: () => ({}),
     api: async (method: string, path: string, body?: unknown) => {
       calls.push(`${method} ${path}${body === undefined ? '' : ` ${JSON.stringify(body)}`}`);
@@ -214,6 +215,8 @@ test('each Gateway tab reads one administration view; Overview reads seven flat 
   answer = () => undefined;
 
   const deployments = await visit('?tab=deployments&after=gemini');
+  // A tab holds the Settings layout's read, so the tab's own answer names the viewer it was read as.
+  expect(deployments.data.viewer).toBe(PRINCIPAL);
   expect(deployments.calls).toEqual(['GET /admin/gateway/views/deployments?after=gemini']);
   expect(deployments.reads).toHaveLength(0);
 

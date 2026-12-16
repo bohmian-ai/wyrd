@@ -12,7 +12,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { useMemo, useState } from 'react';
-import { Link, data as answer, redirect, useLoaderData, useLocation, useNavigate, useNavigation, type ActionFunctionArgs, type LoaderFunctionArgs, type ShouldRevalidateFunctionArgs } from 'react-router';
+import { Link, data as answer, redirect, useLoaderData, useLocation, useNavigate, useNavigation, useOutletContext, type ActionFunctionArgs, type LoaderFunctionArgs, type ShouldRevalidateFunctionArgs } from 'react-router';
 import { Cards, type AnalyticsAsset, type CardTypes, type DashboardExecution } from 'wyrd-ai';
 import type { ActionIntent, ActionState, CardRef, Loaded } from 'wyrd-ai-ui/contract';
 import type { CardRelationship, VersionPage } from 'wyrd-ai-ui/cards';
@@ -59,6 +59,7 @@ import { ServiceDeclared, ServiceOverview, SubjectOverview } from '~/components/
 import { ServiceCharts, type ChartsActed, type ServiceChartsData } from '~/components/cards/ServiceCharts';
 import { Crumbs } from '~/components/Crumbs';
 import { ExperimentWorkspace } from '~/components/experiments/ExperimentWorkspace';
+import type { ShellContext } from '~/components/Shell';
 import { BODY, CONTROL, LINK, MONO, ProblemNotice } from '~/components/repositories/parts';
 import { EmptyState, cn } from '~/components/ui/primitives';
 import { requireTenantSession, tenantAction } from '~/server/session';
@@ -91,6 +92,8 @@ interface DetailData {
   readonly ranges?: SubjectRanges;
   readonly prompt?: { readonly messages: PromptMessagesProps; readonly variables: PromptVariablesProps; readonly usedBy: UsedByProps };
   readonly experiment?: boolean;
+  /** The signed-in principal this page was read as; the shell's Recent follows it. */
+  readonly viewer?: string;
 }
 
 /** The kinds of referencing Cards a page's Relationships lists, when another panel already lists the rest. */
@@ -146,7 +149,7 @@ export async function loader({ params, request }: LoaderFunctionArgs): Promise<D
     const props = await loadPanel(component, input, context);
     return ('code' in props ? { input, result: { state: 'error', problem: props } } : props) as ComponentProps[C];
   };
-  const shown = { tenantKey, cardRef, tab, state };
+  const shown = { tenantKey, viewer: session.principalId, cardRef, tab, state };
 
   // The header shares the Card read; every other panel needs only that read, so it starts once the Card is readable.
   const heading = panel('CardHeader', { cardRef, tabs, tab, ...(state.chooser ? { chooser: state.chooser } : {}) });
@@ -383,7 +386,10 @@ export default function TenantCardsDetail() {
   const going = useNavigation().location;
   const base = `/t/${encodeURIComponent(data.tenantKey)}`;
   const [actions, setActions] = useState<Record<string, ActionState>>({});
-  const expExecutor = useMemo(() => experimentExecutor(data.tenantKey), [data.tenantKey]);
+  /** The tenant shell, when this page renders inside it: it keeps the Run this page loaded in Recent, under the viewer the workspace's reads answered as. */
+  const shell = useOutletContext<ShellContext | undefined>();
+  const viewerSeen = shell?.viewerSeen;
+  const expExecutor = useMemo(() => experimentExecutor(data.tenantKey, viewerSeen), [data.tenantKey, viewerSeen]);
   const { cardRef, state, header } = data;
   const card = header?.result.state === 'populated' ? header.result.data.card : undefined;
   /** The exact Card shown, by the UID its records and executions carry. */
@@ -515,6 +521,8 @@ export default function TenantCardsDetail() {
     body = (
       <ExperimentWorkspace
         experiment={{ kind: 'Experiment', name: cardRef.name, version: cardRef.version, uid }}
+        // The shell's viewer is the newest any read named, the workspace's own included: a Run or listing read as one viewer is never shown, or reported to Recent, as another.
+        viewer={shell?.viewer ?? data.viewer}
         state={expState}
         executor={expExecutor}
         href={expHref}
@@ -523,6 +531,7 @@ export default function TenantCardsDetail() {
           // Opening another Run or page starts at its top; a filter, tab or page of the same view keeps the reader's place.
           void navigate(expHref(patch), { preventScrollReset: experimentPage(next) === experimentPage(expState) && next.run === expState.run });
         }}
+        onRunOpened={shell?.runOpened}
         artifactHref={(artifactUid, path, inline) => `${base}/cards/artifact?${new URLSearchParams({ uid: artifactUid, path, ...(inline ? { inline: '1' } : {}) })}`}
       />
     );

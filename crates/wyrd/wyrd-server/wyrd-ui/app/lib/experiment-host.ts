@@ -180,14 +180,19 @@ function isProblem(body: unknown): body is Problem {
  * The browser's reader for one tenant's workspace resource route: one POST
  * per batch, aborted with `signal`. A batch the route refuses whole (no
  * session, a malformed read) answers every read with that problem, so callers
- * handle one outcome shape.
+ * handle one outcome shape. `onViewer` is told the principal an answered
+ * batch was read as, before its outcomes are returned.
  */
-export function experimentExecutor(tenantKey: string, fetcher: typeof fetch = (input, init) => fetch(input, init)): ExperimentExecutor {
+export function experimentExecutor(tenantKey: string, onViewer?: (viewer: string) => void, fetcher: typeof fetch = (input, init) => fetch(input, init)): ExperimentExecutor {
   const url = `/t/${encodeURIComponent(tenantKey)}/cards/experiment`;
   return async (reads, signal) => {
     const response = await fetcher(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reads }), signal });
     const body: unknown = await response.json().catch(() => null);
-    if (response.ok && Array.isArray((body as { results?: unknown } | null)?.results)) return (body as { results: ExperimentReadResult[] }).results;
+    if (response.ok && Array.isArray((body as { results?: unknown } | null)?.results)) {
+      const { viewer, results } = body as { viewer?: unknown; results: ExperimentReadResult[] };
+      if (typeof viewer === 'string' && viewer) onViewer?.(viewer);
+      return results;
+    }
     const problem = isProblem(body) ? body : wyrdProblem('upstream', `The workspace reads answered ${response.status}`);
     return reads.map(() => ({ ok: false, problem }));
   };

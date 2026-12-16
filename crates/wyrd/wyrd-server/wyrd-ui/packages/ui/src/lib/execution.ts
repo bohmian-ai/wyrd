@@ -391,14 +391,18 @@ export function executionStates(graph: DefinitionGraph, status: VerificationExec
   const idle: NodeState = { value: done ? 'not recorded' : 'not started', dim: done };
   const states: Record<string, NodeState> = {};
   const waits = inputWaits(status);
+  // Grouped once, so no node scans every invocation, approval or judgment.
+  const byStep = groupBy(items, (item) => item.producer.step_id);
+  const approvals = groupBy(status.approvals ?? [], (each) => each.step_id);
+  const judged = status.result && groupBy(status.result.outcome.requirements, (each) => each.id);
   for (const slot of missingInputs(status)) states[`input:${slot}`] = { value: 'not provided', wait: true };
   for (const step of graph.steps) {
     const latest = new Map<string, Invocation>();
-    for (const item of attemptsOf(items, step.id)) if ((latest.get(slotKey(item.producer))?.producer.attempt ?? 0) <= item.producer.attempt) latest.set(slotKey(item.producer), item);
+    for (const item of attemptsOf(byStep.get(step.id) ?? [], step.id)) if ((latest.get(slotKey(item.producer))?.producer.attempt ?? 0) <= item.producer.attempt) latest.set(slotKey(item.producer), item);
     const last = [...latest.values()];
     const speculation = last.find((item) => item.speculation !== 'none')?.speculation;
     const dim = speculation === 'discarded' || speculation === 'blocked';
-    const occurrences = status.approvals?.filter((each) => each.step_id === step.id) ?? [];
+    const occurrences = approvals.get(step.id) ?? [];
     if (!done && occurrences.some((each) => each.status === 'pending')) states[step.key] = { value: 'awaiting_approval', wait: true };
     else if (last.length === 0 && occurrences.length) states[step.key] = { value: occurrences.at(-1)!.status };
     else if (last.length === 0 && waits.has(step.id)) states[step.key] = { value: 'awaiting_input', wait: true };
@@ -409,8 +413,20 @@ export function executionStates(graph: DefinitionGraph, status: VerificationExec
       states[step.key] = { ...together(recorded), dim };
     }
   }
-  for (const requirement of [...graph.steps.flatMap((step) => step.requirements), ...graph.requirements]) states[requirement.key] = requirementState(status, items, requirement.id);
+  for (const requirement of [...graph.steps.flatMap((step) => step.requirements), ...graph.requirements])
+    states[requirement.key] = judgedState(judged?.get(requirement.id), byStep.get(requirement.id) ?? [], requirement.id, waits, done);
   return states;
+}
+
+/** `values` by `key`, each group in recorded order. */
+function groupBy<T>(values: readonly T[], key: (value: T) => string): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (const value of values) {
+    const group = groups.get(key(value));
+    if (group) group.push(value);
+    else groups.set(key(value), [value]);
+  }
+  return groups;
 }
 
 /**
@@ -419,10 +435,20 @@ export function executionStates(graph: DefinitionGraph, status: VerificationExec
  * else waiting for input when the status reports it waiting for one, else not judged.
  */
 export function requirementState(status: VerificationExecutionState, items: readonly Invocation[], id: string): NodeState {
-  const judged = status.result?.outcome.requirements.filter((each) => each.id === id).map((each) => each.outcome);
-  const recorded = judged?.length ? judged : requirementAttempts(items, id).map((item) => item.outcome);
+  return judgedState(
+    status.result?.outcome.requirements.filter((each) => each.id === id),
+    items,
+    id,
+    inputWaits(status),
+    settled(status.status),
+  );
+}
+
+/** {@link requirementState} from that requirement's own judgments (undefined without a result), the invocations to search, the status's waits and whether it settled. */
+function judgedState(judged: readonly { readonly outcome: string }[] | undefined, items: readonly Invocation[], id: string, waits: ReadonlyMap<string, readonly string[]>, done: boolean): NodeState {
+  const recorded = judged?.length ? judged.map((each) => each.outcome) : requirementAttempts(items, id).map((item) => item.outcome);
   if (recorded.length) return together(recorded);
-  return inputWaits(status).has(id) ? { value: 'awaiting_input', wait: true } : { value: 'not judged', dim: settled(status.status) };
+  return waits.has(id) ? { value: 'awaiting_input', wait: true } : { value: 'not judged', dim: done };
 }
 
 /** The settled requirement invocations of `id`, one per item, iteration and attempt, in first-seen order. */

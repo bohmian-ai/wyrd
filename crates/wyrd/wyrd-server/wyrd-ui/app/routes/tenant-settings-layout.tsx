@@ -32,7 +32,7 @@ export function shouldRevalidate({ currentUrl, nextUrl, formMethod, formAction, 
  */
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const { session, url } = await requireTenantSession(params.tenantKey ?? '', request);
-  const shown = (counts: SectionCounts) => ({ tenantKey: session.tenantKey, counts });
+  const shown = (counts: SectionCounts) => ({ tenantKey: session.tenantKey, viewer: session.principalId, counts });
   if (bare(url.pathname).endsWith('/settings/account')) return shown(null);
   try {
     const counts = await read<CardTypes.AccessCounts>(session, '/access/counts');

@@ -54,10 +54,10 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
       read<CredentialList>(session, keysPath(session, after)),
       browserSessions.methods(session.tenantKey, url),
     ]);
-    return { tenant, principal, after, tenants: await tenants, profile, keys, recovery: methods.email_discovery, problem: null };
+    return { tenant, viewer: principal, principal, after, tenants: await tenants, profile, keys, recovery: methods.email_discovery, problem: null };
   } catch (cause) {
     if (!isHttpError(cause)) throw cause;
-    return { tenant, principal, after, tenants: await tenants, profile: null, keys: null, recovery: false, problem: safeProblem(cause) as ShownProblem };
+    return { tenant, viewer: principal, principal, after, tenants: await tenants, profile: null, keys: null, recovery: false, problem: safeProblem(cause) as ShownProblem };
   }
 }
 

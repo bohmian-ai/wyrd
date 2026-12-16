@@ -40,7 +40,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const now = Date.now();
   const choices = periods(now);
   const period = choices.find(({ key }) => key === url.searchParams.get('period')) ?? choices[0];
-  const shown = { tenant: { key: session.tenantKey, name: session.tenantName }, now, periods: choices, period };
+  const shown = { tenant: { key: session.tenantKey, name: session.tenantName }, viewer: session.principalId, now, periods: choices, period };
   const range = new URLSearchParams({ from: new Date(period.start).toISOString(), to: new Date(period.end).toISOString(), granularity: 'day' });
   try {
     return { ...shown, report: await read<CardTypes.UsageReport>(session, `/usage?${range}`), problem: null };

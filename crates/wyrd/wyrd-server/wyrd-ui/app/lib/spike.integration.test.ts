@@ -532,11 +532,11 @@ test.skipIf(!live)('running approval publication and cursor', async () => {
       mark = proxy.seen.length;
       await page.goBack();
       await eventually(() => page.url()).toBe(original);
+      await eventually(() => row(first.producer.step_id, first.producer).count()).toBe(1);
       await session.idle();
       const restored = since(mark).filter((entry) => invocationsPath.test(entry.path));
       expect(restored).toHaveLength(1);
       expect(new URLSearchParams(restored[0].forwarded!.split('?')[1]).has('cursor')).toBe(false);
-      await eventually(() => row(first.producer.step_id, first.producer).count()).toBe(1);
       expect(page.url()).toBe(original);
     } finally {
       proxy.rewrite = undefined;
@@ -788,15 +788,21 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
     }
 
     // EXPLAIN each filtered SELECT beside its unfiltered counterpart, outside every counted interval.
+    const planKey = (entry: Upstream) => {
+      const label = kind(entry);
+      if (label !== 'chart') return label;
+      return entry.sql!.includes('AS place') ? 'chart:verifier' : 'chart:verdict';
+    };
+    const sorts = (plan: string) => (plan.match(/\b(?:Sort|SortExec|SortPreservingMergeExec):/g) ?? []).length;
     for (const { label, entry } of plans.filter((each) => each.label !== 'group')) {
-      const plain = unfiltered.find((each) => kind(each) === label);
+      const plain = unfiltered.find((each) => planKey(each) === planKey(entry));
       expect(plain, `${label} has an unfiltered counterpart`).toBeTruthy();
       const [narrow, wide] = await Promise.all([rows(context, `EXPLAIN ${entry.sql}`, entry.params ?? []), rows(context, `EXPLAIN ${plain!.sql}`, plain!.params ?? [])]);
       const [narrowPlan, widePlan] = [planOf(narrow), planOf(wide)];
       console.info(`spike EXPLAIN ${label} filtered:\n${narrowPlan}\nunfiltered:\n${widePlan}`);
       expect(narrowPlan, `${label}: the expression reaches the plan`).toMatch(/execution_id/);
       for (const bound of ['occurred_at', 'ended_at']) expect(narrowPlan, `${label}: bounded ${bound}`).toContain(bound);
-      expect((narrowPlan.match(/Sort/g) ?? []).length, `${label}: no added sort`).toBeLessThanOrEqual((widePlan.match(/Sort/g) ?? []).length);
+      expect(sorts(narrowPlan), `${label}: no added sort`).toBeLessThanOrEqual(sorts(widePlan));
     }
   } finally {
     proxy.releaseAll();

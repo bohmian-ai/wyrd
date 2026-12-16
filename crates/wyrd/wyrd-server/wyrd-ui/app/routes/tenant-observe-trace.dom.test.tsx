@@ -105,6 +105,8 @@ async function mount(search: string, refused: string[] = []) {
   const spanOf = (spanId: string) => (refused.includes(session.viewer) ? REFUSED : record(spanId));
   /** While set, a trace read waits for it, as a slow server read would. */
   let held: Promise<void> | undefined;
+  /** While set, a span read waits for it, answering what it read when asked. */
+  let heldSpan: Promise<void> | undefined;
   // The trace read as the real loader shapes it: a relative range resolved once to fixed bounds.
   const traceRead = vi.fn(async ({ params, request }: LoaderFunctionArgs) => {
     const spanId = new URL(request.url).searchParams.get('span');
@@ -112,9 +114,11 @@ async function mount(search: string, refused: string[] = []) {
     await held;
     return read;
   });
-  const spanRead = vi.fn(({ request }: LoaderFunctionArgs) => {
+  const spanRead = vi.fn(async ({ request }: LoaderFunctionArgs) => {
     const asked = new URL(request.url).searchParams;
-    return { viewer: session.viewer, traceId: asked.get('trace')!, spanId: asked.get('span')!, record: spanOf(asked.get('span')!) };
+    const read = { viewer: session.viewer, traceId: asked.get('trace')!, spanId: asked.get('span')!, record: spanOf(asked.get('span')!) };
+    await heldSpan;
+    return read;
   });
   const router = createMemoryRouter(
     [
@@ -157,9 +161,15 @@ async function mount(search: string, refused: string[] = []) {
     held = new Promise<void>((resolve) => (release = resolve));
     return () => act(async () => release());
   };
+  /** Hold span reads until the returned release is called. */
+  const holdSpanReads = () => {
+    let release = () => {};
+    heldSpan = new Promise<void>((resolve) => (release = resolve));
+    return () => act(async () => release());
+  };
   /** The session's viewer is refused every span from now on. */
   const refuse = () => void refused.push(session.viewer);
-  return { router, traceRead, spanRead, signInElsewhere, holdTraceReads, refuse, renders };
+  return { router, traceRead, spanRead, signInElsewhere, holdTraceReads, holdSpanReads, refuse, renders };
 }
 
 /** The labels the shell's Recent lists. */
@@ -292,6 +302,29 @@ test("a span record read earlier in this visit never covers the trace's fresh re
   const left = page.renders.slice(before).filter((each) => !each.detail.includes(`span ${ROOT}`));
   expect(left.length).toBeGreaterThan(0);
   expect(left.filter((each) => !each.detail.includes(REFUSED.title))).toEqual([]);
+});
+
+test("a span read still in flight never covers the trace's fresh refusal from a same-trace Thread link", async () => {
+  const trace = `/t/acme/observe/traces/${TRACE}?last=15m`;
+  const page = await mount(`last=15m&span=${ROOT}`);
+  // Select the load span while its read is held, then return to the root before it answers.
+  const release = page.holdSpanReads();
+  await act(async () => page.router.navigate(`${trace}&span=${LOAD}`));
+  expect(page.spanRead).toHaveBeenCalledTimes(1);
+  await act(async () => page.router.navigate(`${trace}&span=${ROOT}`));
+  expect(inspector().textContent).toContain(`span ${ROOT}`);
+
+  // Lose access and follow the root's Thread link to the load span: the trace is read again and refuses it.
+  page.refuse();
+  await click(observed()!);
+  expect(page.traceRead).toHaveBeenCalledTimes(2);
+  expect(inspector().textContent).toContain(REFUSED.title);
+
+  // The held read, asked before the refusal, answers with the load span's record; the refusal stays.
+  const before = page.renders.length;
+  await release();
+  expect(inspector().textContent).toContain(REFUSED.title);
+  expect(page.renders.slice(before).filter((each) => each.detail.includes(`span ${LOAD}`))).toEqual([]);
 });
 
 test('a span read before a same-trace Thread link is read again when reselected after it', async () => {

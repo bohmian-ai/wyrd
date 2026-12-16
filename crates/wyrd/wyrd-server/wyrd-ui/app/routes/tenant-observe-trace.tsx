@@ -115,16 +115,19 @@ export default function TenantObserveTrace() {
     next.set('span', spanId);
     setSearchParams(next, { replace: true, preventScrollReset: true });
   };
+  /** The trace read the span fetcher's latest read was asked under, and what it asked for. */
+  const asked = useRef<{ loaded: typeof data; key: string } | undefined>(undefined);
   /**
    * The shared span fetcher outlives this page, so it can still hold an
    * answer from an earlier visit to this trace, or from before the trace was
-   * last read. Only a span read since the trace's latest read is shown: that
+   * last read, or one asked before it that settles after it. Only a span read
+   * both asked and answered since the trace's latest read is shown: that
    * read, a refusal included, is never covered by an older record.
    */
   const [baseline, setBaseline] = useState({ loaded: data, earlier: spanFetcher.data });
   if (baseline.loaded !== data) setBaseline({ loaded: data, earlier: spanFetcher.data });
   const earlier = baseline.loaded === data ? baseline.earlier : spanFetcher.data;
-  const visited = spanFetcher.data === earlier ? undefined : spanFetcher.data;
+  const visited = spanFetcher.data === earlier || asked.current?.loaded !== data ? undefined : spanFetcher.data;
   /** A record answered during this visit for this trace as this viewer, so one read for another trace or viewer never shows here. */
   const fetched = visited?.traceId === data.traceId && visited.viewer === viewer ? visited : undefined;
   const loaded = data.viewer === viewer ? data.record : undefined;
@@ -138,7 +141,6 @@ export default function TenantObserveTrace() {
    * viewer, trace and span, per trace read: a fresh trace read shows no span
    * read before it, so it never counts one as asked.
    */
-  const asked = useRef<{ loaded: typeof data; key: string } | undefined>(undefined);
   useEffect(() => {
     const key = `${viewer}/${data.traceId}/${selectedSpanId}`;
     if (!selectedSpanId || spanRecord || (asked.current?.loaded === data && asked.current.key === key)) return;

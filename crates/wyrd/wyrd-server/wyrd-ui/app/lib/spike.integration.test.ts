@@ -694,6 +694,41 @@ const unordered = (answer: Record<string, unknown>[]) => answer.map((row) => JSO
 /** The plan text of an EXPLAIN answer. */
 const planOf = (answer: Record<string, unknown>[]) => answer.map((row) => Object.values(row).join(' ')).join('\n');
 
+/** One plan type's operator lines from an EXPLAIN answer, top-down, each with its indentation depth. */
+type PlanLine = { depth: number; text: string };
+const planLines = (answer: Record<string, unknown>[], type: 'logical_plan' | 'physical_plan'): PlanLine[] =>
+  answer
+    .map((row) => Object.values(row).map(String))
+    .filter(([kind]) => kind === type)
+    .flatMap(([, plan]) => plan.split('\n'))
+    .filter((line) => line.trim())
+    .map((line) => ({ depth: line.search(/\S/), text: line.trim() }));
+
+/** The predicate a Filter applies or a scan pushes down; empty for every other operator, so projections and sorts never match. */
+const isScan = ({ text }: PlanLine) => /^(?:TableScan:|\w*(?:Scan|Source)\w*Exec:|ParquetExec:)/.test(text);
+const predicateOf = (line: PlanLine) => {
+  if (/^Filter(?:Exec)?:/.test(line.text)) return line.text;
+  const pushed = /\b(?:full_filters|partial_filters|filters|predicate)=/.exec(line.text);
+  return isScan(line) && pushed ? line.text.slice(pushed.index) : '';
+};
+const isAggregate = ({ text }: PlanLine) => /^Aggregate(?:Exec)?:/.test(text);
+const isJoin = ({ text }: PlanLine) => /^(?:\w+ )*Join:|^\w*JoinExec:/.test(text);
+const TIME_BOUNDS = ['recorded_at', 'occurred_at', 'ended_at'] as const;
+/** Whether a predicate compares `column` with a bound, as opposed to merely naming it. */
+const compares = (predicate: string, column: string) => new RegExp(`\\b${column}(?:@\\d+)?\\s*(?:>=|<=|>|<)|(?:>=|<=|>|<)\\s*[\\w.]*\\b${column}\\b`).test(predicate);
+/** Line `at`'s ancestors in an indented top-down plan tree. */
+const ancestorsOf = (lines: PlanLine[], at: number) => {
+  const found: PlanLine[] = [];
+  let depth = lines[at].depth;
+  for (let k = at - 1; k >= 0; k--) if (lines[k].depth < depth) (found.push(lines[k]), (depth = lines[k].depth));
+  return found;
+};
+/** Line `at`'s descendants in an indented top-down plan tree. */
+const descendantsOf = (lines: PlanLine[], at: number) => {
+  const end = lines.findIndex((line, k) => k > at && line.depth <= lines[at].depth);
+  return lines.slice(at + 1, end < 0 ? undefined : end);
+};
+
 test.skipIf(!live)('completed PR feedback and verify explain control', async () => {
   const session = await signedIn();
   const { page, context, requests } = session;
@@ -763,13 +798,26 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
     const opened = await findings.locator("[data-finding][aria-current='true']").getAttribute('data-finding');
     expect(opened).toBeTruthy();
     expect(feedbackFor()).toEqual([opened]);
-    const finding = findings.locator('[data-finding]').first();
+    // Change to a finding other than the one the report opened on: exactly one more feedback read and nothing else.
+    expect(await findings.locator('[data-finding]').count(), 'the report has a second finding to change to').toBeGreaterThanOrEqual(2);
+    const finding = findings.locator("[data-finding]:not([aria-current='true'])").first();
     const findingId = (await finding.getAttribute('data-finding'))!;
+    expect(findingId).not.toBe(opened);
+    const selectMark = proxy.seen.length;
+    const selectFrom = requests.length;
     await finding.click();
     await eventually(() => new URL(page.url()).searchParams.get('finding')).toBe(findingId);
+    await eventually(() => findings.locator("[data-finding][aria-current='true']").getAttribute('data-finding')).toBe(findingId);
     await session.idle();
-    expect(feedbackFor()).toEqual(findingId === opened ? [opened] : [opened, findingId]);
-    expect(calls(since(reportMark)).filter((call) => call.startsWith(`GET /v1/verification/executions/${execution}/feedback`))).toHaveLength(feedbackFor().length);
+    const selectRequests = requests.slice(selectFrom);
+    expect(selectRequests, 'changing finding reads only its feedback').toHaveLength(1);
+    expect(new URLSearchParams(selectRequests[0].split('?')[1]).get('finding')).toBe(findingId);
+    expect(selectRequests.filter((path) => path.startsWith(`/t/${TENANT}/verify/executions/${execution}.data`)), 'no second node read').toEqual([]);
+    expect(feedbackFor()).toEqual([opened, findingId]);
+    expect(calls(since(selectMark)).filter((call) => call.startsWith(`GET /v1/verification/executions/${execution}/feedback`))).toHaveLength(1);
+    expect(calls(since(selectMark)).filter((call) => call.startsWith(`GET /v1/verification/executions/${execution}/details`))).toEqual([]);
+    expect(since(selectMark).filter((entry) => /\/(invocations|publications)\b/.test(entry.path))).toEqual([]);
+    expect(calls(since(reportMark)).filter((call) => call.startsWith(`GET /v1/verification/executions/${execution}/feedback`))).toHaveLength(2);
     expect(since(reportMark).filter((entry) => /\/(invocations|publications)\b/.test(entry.path))).toEqual([]);
     const form = page.locator('[data-feedback-form]');
     const change = page.getByRole('button', { name: 'Change feedback' });
@@ -817,8 +865,25 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
     const grouped = queries(mark).filter((entry) => !kind(entry).startsWith('facet:'));
     expect(grouped.filter((entry) => kind(entry) === 'list')).toHaveLength(1);
     // The pull request group, read independently of the board: this one pull request, holding exactly this one execution.
-    const [pr] = await rows(context, 'SELECT full_name, pr_number, count(DISTINCT execution_id) AS members FROM bifrost.github.pull_request_reviews WHERE execution_id = $1 GROUP BY full_name, pr_number', [execution]);
+    const [pr] = await rows(
+      context,
+      "SELECT full_name, pr_number, repository_policy_ref['name'] || '#' || CAST(pr_number AS VARCHAR) AS heading, count(DISTINCT execution_id) AS members FROM bifrost.github.pull_request_reviews WHERE execution_id = $1 GROUP BY full_name, pr_number, repository_policy_ref['name']",
+      [execution],
+    );
     expect([pr.full_name, Number(pr.pr_number), Number(pr.members)]).toEqual(['bohmian-ai/wyrd-example-py', 1, 1]);
+    // The board renders that truth: one pull request heading, its tally, and exactly its member rows beneath it.
+    const board = page.locator('main tbody');
+    await eventually(() => board.locator('th[colspan]').allInnerTexts()).toEqual([expect.stringContaining(String(pr.heading))]);
+    const heading = board.locator('th[colspan]');
+    expect(await heading.locator('strong').innerText(), 'rendered pull request heading').toBe(String(pr.heading));
+    expect(await heading.locator('span.font-mono').innerText(), 'rendered group tally').toBe(`${Number(pr.members)} execution · ${Number(pr.members)} ${verdict}`);
+    const memberRows = board.locator('tr:has(td)');
+    expect(await memberRows.count(), 'rendered pull request membership').toBe(Number(pr.members));
+    const memberRow = memberRows.first();
+    expect(await memberRow.innerText()).toContain(verdict!);
+    expect(await memberRow.innerText()).toContain(String(pr.heading));
+    const titles = await memberRow.locator('span[title]').evaluateAll((spans) => spans.map((span) => span.getAttribute('title') ?? ''));
+    expect(titles.map(Date.parse), 'the member row is this execution').toContain(Date.parse(String(input.recorded_at)));
     const plans = [...filtered.map((entry) => ({ label: kind(entry), entry })), ...grouped.map((entry) => ({ label: 'group', entry }))];
     expect(plans.map((each) => each.label).filter((label) => label === 'chart')).toHaveLength(2);
     expect(plans.map((each) => each.label)).toEqual(expect.arrayContaining(['list', 'facet:verdict', 'group']));
@@ -869,9 +934,29 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
       const [narrow, wide] = await Promise.all([rows(context, `EXPLAIN ${entry.sql}`, entry.params ?? []), rows(context, `EXPLAIN ${plain!.sql}`, plain!.params ?? [])]);
       const [narrowPlan, widePlan] = [planOf(narrow), planOf(wide)];
       console.info(`spike EXPLAIN ${label} filtered:\n${narrowPlan}\nunfiltered:\n${widePlan}`);
-      expect(narrowPlan, `${label}: the expression is applied at a filter or scan`).toMatch(/(?:predicate=|FilterExec:|Filter:)[^\n]*execution_id/);
-      expect(narrowPlan, `${label}: the selected checkpoint joins by result_id`).toMatch(/(?:Join|Filter)[^\n]*result_id/);
-      for (const bound of ['recorded_at', 'occurred_at', 'ended_at']) expect(narrowPlan, `${label}: bounded ${bound}`).toContain(bound);
+      for (const type of ['logical_plan', 'physical_plan'] as const) {
+        const [lines, wideLines] = [planLines(narrow, type), planLines(wide, type)];
+        expect(lines.length, `${label} ${type}: EXPLAIN returned this plan`).toBeGreaterThan(0);
+        const bounded = (each: PlanLine[]) => TIME_BOUNDS.filter((bound) => each.some((line) => compares(predicateOf(line), bound)));
+        const unboundedScans = (each: PlanLine[]) => each.filter((line) => isScan(line) && !TIME_BOUNDS.some((bound) => compares(predicateOf(line), bound))).length;
+        const expressionAt = lines.flatMap((line, at) => (predicateOf(line).includes(execution) && /execution_id/.test(predicateOf(line)) ? [at] : []));
+        const checkpoint = lines.filter((line) => (isJoin(line) || /^Filter(?:Exec)?:/.test(line.text)) && /result_id/.test(line.text));
+        const summary = [
+          `bounds: ${lines.filter((line) => TIME_BOUNDS.some((bound) => compares(predicateOf(line), bound))).map((line) => line.text).join(' | ')}`,
+          `expression: ${expressionAt.map((at) => lines[at].text).join(' | ')}`,
+          `aggregates: ${lines.filter(isAggregate).map((line) => line.text).join(' | ')}`,
+          `checkpoint: ${checkpoint.map((line) => line.text).join(' | ')}`,
+          `unbounded scans: ${unboundedScans(lines)} filtered, ${unboundedScans(wideLines)} unfiltered`,
+        ].join('\n');
+        const why = (claim: string) => `${label} ${type}: ${claim}\n${summary}`;
+        expect(bounded(lines), why('every time window is a filter or scan comparison')).toEqual([...TIME_BOUNDS]);
+        expect(bounded(lines), why('bounds at least the unfiltered plan does')).toEqual(expect.arrayContaining(bounded(wideLines)));
+        expect(unboundedScans(lines), why('no full-history scan beyond the unfiltered plan')).toBeLessThanOrEqual(unboundedScans(wideLines));
+        expect(expressionAt.length, why('the expression is applied at a filter or scan')).toBeGreaterThan(0);
+        for (const at of expressionAt) expect(descendantsOf(lines, at).filter(isAggregate), why('the expression is never applied above aggregation')).toEqual([]);
+        if (lines.some(isAggregate)) expect(expressionAt.some((at) => ancestorsOf(lines, at).some(isAggregate)), why('the expression is pushed below aggregation')).toBe(true);
+        expect(checkpoint.length, why('the selected checkpoint joins by result_id')).toBeGreaterThan(0);
+      }
       expect(sorts(narrowPlan), `${label}: no added sort`).toBeLessThanOrEqual(sorts(widePlan));
     }
   } finally {

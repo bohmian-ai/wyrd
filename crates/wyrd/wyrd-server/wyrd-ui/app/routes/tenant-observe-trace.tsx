@@ -117,11 +117,13 @@ export default function TenantObserveTrace() {
   };
   /**
    * The shared span fetcher outlives this page, so it can still hold an
-   * answer from an earlier visit to this trace. Only a span read during this
-   * visit is shown: the trace's fresh read, a refusal included, is never
-   * covered by an older visit's record.
+   * answer from an earlier visit to this trace, or from before the trace was
+   * last read. Only a span read since the trace's latest read is shown: that
+   * read, a refusal included, is never covered by an older record.
    */
-  const [earlier] = useState(spanFetcher.data);
+  const [baseline, setBaseline] = useState({ loaded: data, earlier: spanFetcher.data });
+  if (baseline.loaded !== data) setBaseline({ loaded: data, earlier: spanFetcher.data });
+  const earlier = baseline.loaded === data ? baseline.earlier : spanFetcher.data;
   const visited = spanFetcher.data === earlier ? undefined : spanFetcher.data;
   /** A record answered during this visit for this trace as this viewer, so one read for another trace or viewer never shows here. */
   const fetched = visited?.traceId === data.traceId && visited.viewer === viewer ? visited : undefined;

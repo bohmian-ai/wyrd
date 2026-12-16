@@ -273,6 +273,27 @@ test("a span record kept from an earlier visit never covers the trace's fresh re
   expect(page.renders.slice(before).filter((each) => each.detail.includes(`span ${TOOL}`))).toEqual([]);
 });
 
+test("a span record read earlier in this visit never covers the trace's fresh refusal from a same-trace Thread link", async () => {
+  const trace = `/t/acme/observe/traces/${TRACE}?last=15m`;
+  const page = await mount(`last=15m&span=${ROOT}`);
+  // Selecting the load span reads it through the shared span fetcher; returning to the root shows the trace's own record.
+  await act(async () => page.router.navigate(`${trace}&span=${LOAD}`));
+  expect(inspector().textContent).toContain(`span ${LOAD}`);
+  await act(async () => page.router.navigate(`${trace}&span=${ROOT}`));
+  expect(inspector().textContent).toContain(`span ${ROOT}`);
+
+  // Lose access and follow the root's Thread link to the load span: the trace is read again and refuses it.
+  page.refuse();
+  const before = page.renders.length;
+  await click(observed()!);
+  expect(page.traceRead).toHaveBeenCalledTimes(2);
+  expect(inspector().textContent).toContain(REFUSED.title);
+  // The root's record names the load span in its Thread; every render after it shows the refusal, never the load span's record.
+  const left = page.renders.slice(before).filter((each) => !each.detail.includes(`span ${ROOT}`));
+  expect(left.length).toBeGreaterThan(0);
+  expect(left.filter((each) => !each.detail.includes(REFUSED.title))).toEqual([]);
+});
+
 test('Thread follows Attributes and links over the fixed window the trace was read in', async () => {
   await mount(`last=15m&span=${ROOT}`);
   const href = new URL(observed()!.getAttribute('href')!, 'http://wyrd.test');

@@ -529,10 +529,15 @@ test.skipIf(!live)('running approval publication and cursor', async () => {
       await page.goBack();
       await page.goBack();
       await eventually(() => page.url()).toBe(paged);
+      mark = proxy.seen.length;
       await page.goBack();
       await eventually(() => page.url()).toBe(original);
-      await declaration(first.producer.step_id).click();
+      await session.idle();
+      const restored = since(mark).filter((entry) => invocationsPath.test(entry.path));
+      expect(restored).toHaveLength(1);
+      expect(new URLSearchParams(restored[0].forwarded!.split('?')[1]).has('cursor')).toBe(false);
       await eventually(() => row(first.producer.step_id, first.producer).count()).toBe(1);
+      expect(page.url()).toBe(original);
     } finally {
       proxy.rewrite = undefined;
     }
@@ -678,8 +683,17 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
     const drawer = page.getByRole('dialog', { name: 'Review report' });
     await eventually(() => drawer.locator('[data-finding]').count()).toBeGreaterThan(0);
     await session.idle();
-    expect(requests).toEqual([expect.stringMatching(new RegExp(`^/t/${TENANT}/verify/executions/${execution}\\.data\\?.*\\bnode=report\\b`))]);
+    const openFinding = await drawer.locator("[data-finding][aria-current='true']").getAttribute('data-finding');
+    expect(openFinding).toBeTruthy();
+    expect(requests).toHaveLength(2);
+    expect(requests.filter((path) => new RegExp(`^/t/${TENANT}/verify/executions/${execution}\\.data\\?.*\\bnode=report\\b`).test(path))).toHaveLength(1);
+    const feedbackReads = requests.filter((path) => path.startsWith(`/t/${TENANT}/verify/executions/${execution}/feedback.data?`));
+    expect(feedbackReads).toHaveLength(1);
+    const feedbackQuery = new URLSearchParams(feedbackReads[0].split('?')[1]);
+    expect(feedbackQuery.get('step')).toBe('report');
+    expect(feedbackQuery.get('finding')).toBe(openFinding);
     expect(calls(since(mark)).filter((call) => call.startsWith(`GET /v1/verification/executions/${execution}/details`))).toHaveLength(1);
+    expect(calls(since(mark)).filter((call) => call.startsWith(`GET /v1/verification/executions/${execution}/feedback`))).toHaveLength(1);
     expect(since(mark).filter((entry) => /\/publications\b/.test(entry.path))).toEqual([]);
     mark = proxy.seen.length;
     requests.length = 0;
@@ -709,7 +723,7 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
     await form.getByRole('button', { name: 'Submit feedback' }).click();
     await eventually(() => page.locator('[data-feedback-saved] [data-feedback-note]').innerText()).toBe(note);
     await session.idle();
-    expect(calls(since(mark)).filter((call) => call.startsWith('POST ') && call.includes('/feedback'))).toEqual([expect.stringMatching(new RegExp(`^POST /v1/verification/executions/${execution}/feedback`))]);
+    expect(calls(since(mark)).filter((call) => call.startsWith('PUT ') && call.includes('/feedback'))).toEqual([expect.stringMatching(new RegExp(`^PUT /v1/verification/executions/${execution}/feedback`))]);
     await page.reload({ waitUntil: 'load' });
     await session.idle();
     expect(new URL(page.url()).searchParams.get('finding')).toBe(findingId);

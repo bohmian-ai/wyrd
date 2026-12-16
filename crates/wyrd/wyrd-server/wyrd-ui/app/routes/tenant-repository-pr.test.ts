@@ -67,6 +67,7 @@ test('pull request history is read once and reused for the latest review', async
   // The generation read follows a pinned review and its members; the history page alone reads nothing there.
   expect(moved(child, identity, `${identity}&set=${GEN_OLD}`)).toBe(true);
   expect(moved(child, `${identity}&set=${GEN_OLD}`, `${identity}&set=${GEN_OLD}&members=%5B%5D`)).toBe(true);
+  expect(moved(child, identity, `${identity}&members=%5B%5D`)).toBe(false);
   expect(moved(child, `${identity}&set=${GEN_OLD}`, `${identity}&set=${GEN_OLD}&history=%5B%5D`)).toBe(false);
 });
 

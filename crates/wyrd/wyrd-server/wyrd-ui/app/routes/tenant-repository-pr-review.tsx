@@ -29,10 +29,15 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   return { generation: set, membersCursor: members, selected };
 }
 
-/** Rereads for another pull request, review or member page; following the history rereads nothing here. */
+/**
+ * Rereads for another pull request, review or pinned member page; following
+ * the history, or the latest review's member pages (which the parent reads),
+ * rereads nothing here.
+ */
 export function shouldRevalidate({ currentUrl, nextUrl, defaultShouldRevalidate }: ShouldRevalidateFunctionArgs) {
   if (currentUrl.pathname !== nextUrl.pathname || currentUrl.search === nextUrl.search) return defaultShouldRevalidate;
-  return ['host', 'repository_id', 'set', 'members'].some((name) => currentUrl.searchParams.get(name) !== nextUrl.searchParams.get(name));
+  const changed = (name: string) => currentUrl.searchParams.get(name) !== nextUrl.searchParams.get(name);
+  return changed('host') || changed('repository_id') || changed('set') || (Boolean(nextUrl.searchParams.get('set')) && changed('members'));
 }
 
 export default function TenantRepositoryPrReview() {

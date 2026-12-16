@@ -294,6 +294,24 @@ test("a span record read earlier in this visit never covers the trace's fresh re
   expect(left.filter((each) => !each.detail.includes(REFUSED.title))).toEqual([]);
 });
 
+test('a span read before a same-trace Thread link is read again when reselected after it', async () => {
+  const trace = `/t/acme/observe/traces/${TRACE}?last=15m`;
+  const page = await mount(`last=15m&span=${ROOT}`);
+  await act(async () => page.router.navigate(`${trace}&span=${TOOL}`));
+  expect(inspector().textContent).toContain(`span ${TOOL}`);
+  await act(async () => page.router.navigate(`${trace}&span=${ROOT}`));
+
+  // Following the root's Thread link reads the trace again; reselecting the tool span then reads its record again.
+  await click(observed()!);
+  expect(page.traceRead).toHaveBeenCalledTimes(2);
+  const again = new URLSearchParams(page.router.state.location.search);
+  again.set('span', TOOL);
+  await act(async () => page.router.navigate(`${page.router.state.location.pathname}?${again}`));
+  expect(page.spanRead.mock.calls.map(([args]) => new URL(args.request.url).searchParams.get('span'))).toEqual([TOOL, TOOL]);
+  expect(inspector().textContent).toContain(`span ${TOOL}`);
+  expect(inspector().textContent).not.toContain(`span ${LOAD}`);
+});
+
 test('Thread follows Attributes and links over the fixed window the trace was read in', async () => {
   await mount(`last=15m&span=${ROOT}`);
   const href = new URL(observed()!.getAttribute('href')!, 'http://wyrd.test');

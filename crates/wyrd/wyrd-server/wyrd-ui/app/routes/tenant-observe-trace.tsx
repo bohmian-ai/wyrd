@@ -135,17 +135,18 @@ export default function TenantObserveTrace() {
   /**
    * Whatever changed the span (a row, a same-trace Thread link, Back), a span
    * whose record this page has not read as this viewer is read once, by
-   * viewer, trace and span.
+   * viewer, trace and span, per trace read: a fresh trace read shows no span
+   * read before it, so it never counts one as asked.
    */
-  const asked = useRef<string | undefined>(undefined);
+  const asked = useRef<{ loaded: typeof data; key: string } | undefined>(undefined);
   useEffect(() => {
     const key = `${viewer}/${data.traceId}/${selectedSpanId}`;
-    if (!selectedSpanId || spanRecord || asked.current === key) return;
-    asked.current = key;
+    if (!selectedSpanId || spanRecord || (asked.current?.loaded === data && asked.current.key === key)) return;
+    asked.current = { loaded: data, key };
     const read = writeState({ ...fixed, span: selectedSpanId });
     read.set('trace', data.traceId);
     spanFetcher.load(`${base}/observe/span?${read}`);
-  }, [viewer, data.traceId, selectedSpanId, spanRecord]);
+  }, [viewer, data, selectedSpanId, spanRecord]);
 
   const onFilterAction = (act: 'include' | 'exclude' | 'logs' | 'trace', val: string) => {
     if (act === 'include' || act === 'exclude') observe({ ...state, signal: 'traces', where: [...state.where, { column: 'name', value: val, ...(act === 'exclude' ? { not: true } : {}) }] });

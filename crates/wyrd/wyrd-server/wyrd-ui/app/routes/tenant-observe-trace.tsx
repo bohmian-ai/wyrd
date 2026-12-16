@@ -14,7 +14,8 @@ import { fmtCount, fmtDuration, fmtShortId } from 'wyrd-ai-ui/format';
 import { appliedRange, closed, moved, readState, stateRange, writeState, type ObserveState } from '$lib/observe-host';
 import { requireTenantSession } from '~/server/session';
 import { boardRevalidation } from '~/lib/revalidate';
-import { LiveTraceWaterfall } from '~/components/TraceWaterfall';
+import { writeDetail } from '$lib/cards-host';
+import { LiveTraceWaterfall, type ThreadLinks } from '~/components/TraceWaterfall';
 import { OWN_FRAME, ShellFrame } from '~/components/Shell';
 import type { loader as spanLoader } from './tenant-observe-span';
 
@@ -102,16 +103,19 @@ export default function TenantObserveTrace() {
     else navigate(`${base}/observe/traces/${encodeURIComponent(val)}?${writeState({ ...state, at: undefined, signal: 'traces', where: [], where_sql: '' })}`);
   };
 
+  /** A Thread relationship opens its exact Card, or its span over this page's range scoped to the Service it names. */
+  const links: ThreadLinks = {
+    card: (ref) => `${base}/cards/detail${writeDetail(ref)}`,
+    span: (traceId, spanId, service) =>
+      `${base}/observe/traces/${encodeURIComponent(traceId)}?${writeState({ ...state, signal: 'traces', where: service ? [{ column: 'service_name', value: service }] : [], where_sql: '', span: spanId })}`,
+  };
+
   const rootName = summary?.root?.name ?? fmtShortId(data.traceId);
   const selectedName = spans.find((s) => s.spanId === selectedSpanId)?.name;
   const recordProblem = shownRecord && 'code' in shownRecord ? shownRecord : undefined;
 
   const facts = summary && (
     <div className="flex flex-col">
-      <div className="border-b border-[var(--border-soft)] px-3.5 pt-3 pb-2.5">
-        <p className="m-0 mb-1 text-[11.5px] text-[var(--muted)]">Trace</p>
-        <h2 className="m-0 truncate text-[14px] font-semibold">{rootName}</h2>
-      </div>
       <dl className="m-0 grid grid-cols-[92px_minmax(0,1fr)] gap-x-2.5 gap-y-[7px] px-3.5 py-3 text-[12.5px]">
         {(
           [
@@ -177,6 +181,7 @@ export default function TenantObserveTrace() {
             selectFirst={false}
             onSelectSpan={selectSpan}
             onFilterAction={onFilterAction}
+            links={links}
             detail={
               !selectedSpanId ? (
                 (facts ?? undefined)

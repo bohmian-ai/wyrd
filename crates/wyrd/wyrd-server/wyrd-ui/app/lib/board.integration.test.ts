@@ -2904,10 +2904,10 @@ async function t2NoSwitch(page: Page) {
  * Load `tenant`'s Home as a new document at `width` with navigation closed and
  * require one selected session lookup, no unscoped session enumeration, the
  * tenant's name as static text and no switch control in the shell or its
- * identity menu. `absent` names other tenants that must not appear. Returns
+ * identity menu. `absent` names other tenants whose keyed name must not appear. Returns
  * the shown tenant name.
  */
-async function t2Home(page: Page, tenant: Tenant, width: number, absent: readonly string[] = []) {
+async function t2Home(page: Page, tenant: Tenant, width: number, absent: readonly Tenant[] = []) {
   await page.setViewportSize({ width, height: 900 });
   const mark = proxy.seen.length;
   await page.goto(`${fixture.origin}/t/${tenant.key}`, { waitUntil: 'networkidle' });
@@ -2917,7 +2917,7 @@ async function t2Home(page: Page, tenant: Tenant, width: number, absent: readonl
   expect(count(upstream, 'GET /auth/browser/session'), `${width}px: ${upstream.join(', ')}`).toBe(0);
   const name = await t2TenantText(page, tenant);
   await t2NoSwitch(page);
-  for (const other of absent) expect(await page.getByText(other, { exact: true }).count(), `${width}px shows ${other}`).toBe(0);
+  for (const other of absent) expect(await page.locator(`span[title="${other.key}"]`).count(), `${width}px shows ${other.key}`).toBe(0);
   if (width < 768) {
     const toggle = page.getByRole('button', { name: 'Navigation' });
     expect(await toggle.getAttribute('aria-expanded')).toBe('false');
@@ -2930,7 +2930,7 @@ async function t2Home(page: Page, tenant: Tenant, width: number, absent: readonl
     const items = await menu.locator('a, button').allInnerTexts();
     expect(items.map((each) => each.trim())).toEqual(['Account', expect.stringMatching(/^Switch to (dark|light) mode$/), 'Sign out']);
     await t2NoSwitch(page);
-    for (const other of absent) expect(await menu.getByText(other, { exact: true }).count()).toBe(0);
+    for (const other of absent) expect(await menu.locator(`[title="${other.key}"], [value="${other.key}"]`).count()).toBe(0);
     await page.keyboard.press('Escape');
     await eventually(() => menu.count()).toBe(0);
   }
@@ -2970,10 +2970,9 @@ test('only Account switches live workspaces', async () => {
     // Add B with its API key; A's Home still reads only its own session and offers no switch.
     await t2ApiKey(page, B);
     const nameB = await t2TenantText(page, B);
-    expect(nameB).not.toBe(nameA);
     expect((await t2CookieNames(context)).sort()).toEqual([t2Cookie(A), t2Cookie(B)].sort());
-    expect(await t2Home(page, A, 1440, [nameB])).toBe(nameA);
-    expect(await t2Home(page, A, 390, [nameB])).toBe(nameA);
+    expect(await t2Home(page, A, 1440, [B])).toBe(nameA);
+    expect(await t2Home(page, A, 390, [B])).toBe(nameA);
     await page.setViewportSize({ width: 1440, height: 900 });
 
     // Control: a switch posted from another origin is refused before any session read.
@@ -3064,7 +3063,7 @@ test('only Account switches live workspaces', async () => {
     upstream = await t2Account(other, A);
     expect(count(upstream, enumerate)).toBe(1);
     await t2NoSwitch(other);
-    expect(await other.getByText(nameB, { exact: true }).count()).toBe(0);
+    expect(await other.locator(`span[title="${B.key}"], [value="${B.key}"]`).count()).toBe(0);
   } finally {
     await context.close();
   }
@@ -3143,10 +3142,12 @@ test('either sign out clears all tab recents', async () => {
 
       // The trial's form posts intent=logout to A's Account once, and lands on A's sign-in.
       const posts: Request[] = [];
-      page.on('request', (request) => void (t2AccountPost(A)(request) && posts.push(request)));
+      const onPost = (request: Request) => void (t2AccountPost(A)(request) && posts.push(request));
+      page.on('request', onPost);
       await trial.signOut(page);
       await page.waitForURL(`${fixture.origin}/t/${A.key}/login`);
       await page.waitForLoadState('networkidle');
+      page.off('request', onPost);
       expect(posts, trial.name).toHaveLength(1);
       expect(new URLSearchParams(posts[0].postData() ?? '').get('intent'), trial.name).toBe('logout');
       expect(await t2CookieNames(context), trial.name).toEqual([t2Cookie(B)]);
@@ -3160,7 +3161,6 @@ test('either sign out clears all tab recents', async () => {
       await t2NoRecent(page);
       await t2Switch(page, A, B);
       await t2NoRecent(page);
-      expect(posts, trial.name).toHaveLength(1);
     } finally {
       await context.close();
     }

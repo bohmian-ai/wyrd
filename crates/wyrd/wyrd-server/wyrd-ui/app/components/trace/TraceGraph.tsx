@@ -44,7 +44,7 @@ function SpanNode({ data }: NodeProps) {
         title={span.name}
         onClick={() => view.select(span.spanId)}
         className={cn(
-          'grid h-full w-full cursor-pointer content-center gap-px rounded-[2px] border px-2.5 text-left',
+          'pointer-events-auto grid h-full w-full cursor-pointer content-center gap-px rounded-[2px] border px-2.5 text-left',
           on ? 'border-[var(--declare)] bg-[var(--declare-soft)]' : 'border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-hover)]'
         )}
         style={{ boxShadow: `inset 2px 0 0 ${color}` }}

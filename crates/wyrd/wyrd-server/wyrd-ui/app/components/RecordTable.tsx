@@ -20,7 +20,7 @@ import {
 } from 'wyrd-ai-ui/loaders';
 import { fmtCount, fmtDuration } from 'wyrd-ai-ui/format';
 import { columnIndex, numeric } from 'wyrd-ai-ui/plot';
-import { Badge, cn } from './ui/primitives';
+import { cn } from './ui/primitives';
 import type { useLiveHold } from '~/lib/board';
 
 /** A Live list's hold: its state, its Resume and the handlers of the region it watches. */
@@ -371,7 +371,7 @@ export function LiveRecordTable({
 
     if (col === 'service_name') {
       return str ? (
-        <Badge tone="declare">{str}</Badge>
+        <span className="font-sans text-[var(--text)]">{str}</span>
       ) : (
         <span className="text-[var(--muted)]">{signal === 'executions' ? '—' : cellText(col, val)}</span>
       );
@@ -380,9 +380,22 @@ export function LiveRecordTable({
     if (col === 'status_code') {
       const code = Number(val ?? 0);
       const name = STATUS_NAMES[code] ?? String(code);
-      if (code === 1) return <Badge tone="ok">✓ {name}</Badge>;
-      if (code === 2) return <Badge tone="danger">✕ {name}</Badge>;
-      return <Badge tone="neutral">{name}</Badge>;
+      // Glyph and word, never a boxed badge or colour alone.
+      if (code === 1)
+        return (
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[var(--text)]">
+            <span aria-hidden="true" className="text-[var(--ok-text)]">✓</span>
+            {name}
+          </span>
+        );
+      if (code === 2)
+        return (
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap font-medium text-[var(--danger-text)]">
+            <span aria-hidden="true">✕</span>
+            {name}
+          </span>
+        );
+      return <span className="text-[var(--muted)]">{name}</span>;
     }
 
     if (signal === 'executions' && col === 'status') {
@@ -566,7 +579,7 @@ export function LiveRecordTable({
         {/* Content-sized columns: a narrow viewport scrolls the table sideways instead of crushing its cells. */}
         <table className="w-full text-left">
           <thead>
-            <tr className="border-b border-[var(--border-soft)] font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]">
+            <tr className={cn('border-b border-[var(--border-soft)] text-[var(--muted)]', dense ? 'font-sans text-[11.5px]' : 'font-mono text-[11px] uppercase tracking-[0.06em]')}>
               {visible.map((col) => (
                 <Fragment key={col}>
                   {col === extrasBefore && renderExtraHeads()}
@@ -575,7 +588,7 @@ export function LiveRecordTable({
                       <button
                         type="button"
                         onClick={() => handleSort(col)}
-                        className="inline-flex items-center gap-1 border-0 bg-transparent p-0 font-mono text-[11px] uppercase tracking-[0.05em] text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                        className="inline-flex items-center gap-1 border-0 bg-transparent p-0 text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
                       >
                         {heading(col)}
                         {order?.column === sortKey(col) && <span>{order.desc ? '↓' : '↑'}</span>}

@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Form, Link, redirect, useActionData, useFetcher, useLoaderData, useLocation, useNavigate, useNavigation, useSearchParams } from 'react-router';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Form, Link, redirect, useActionData, useFetcher, useLoaderData, useLocation, useNavigate, useNavigation, useRevalidator, useSearchParams } from 'react-router';
 import type { ActionFunctionArgs, LoaderFunctionArgs } from 'react-router';
 import {
   SIGNALS,
@@ -49,7 +49,7 @@ import { LiveRecordDetail } from '~/components/RecordDetail';
 import { LiveRecordTable, loadedRows, type PageAsk } from '~/components/RecordTable';
 import { LiveFacetRail } from '~/components/FacetRail';
 import { TimePicker } from '~/components/TimePicker';
-import { OWN_FRAME, ScopeChip, ShellFrame } from '~/components/Shell';
+import { OWN_FRAME, SPAN_FETCHER, ScopeChip, ShellFrame, spanReads } from '~/components/Shell';
 import { MetricsExplorer } from '~/components/observe/MetricsExplorer';
 import { cn } from '~/components/ui/primitives';
 import { boardRevalidation } from '~/lib/revalidate';
@@ -180,7 +180,29 @@ export default function TenantObserve() {
   const navigation = useNavigation();
   /** A navigation to another workspace is under way, whose explorer and filters this one must not stand in for. */
   const leaving = navigation.state === 'loading' && !navigation.location.pathname.startsWith(`/t/${encodeURIComponent(data.tenantKey)}/`);
-  const logFetcher = useFetcher<typeof spanLoader>();
+  /** The shared record fetcher the shell also reads, so the viewer a log answer names reaches Recent in the render that delivers it. */
+  const logFetcher = useFetcher<typeof spanLoader>({ key: SPAN_FETCHER });
+  /** This page's log reads: the first one's `seq`, and the latest one's `seq` and the viewer and log URL it asked for. */
+  const reads = useRef<{ first: number; seq: number; viewer: string; href: string } | undefined>(undefined);
+  /** The shared fetcher outlives this page; only an answer to a read this page asked counts. */
+  const answer = reads.current && (logFetcher.data?.seq ?? -1) >= reads.current.first ? logFetcher.data : undefined;
+
+  /**
+   * The viewer the newest answer, the list's or a log record's, was read as.
+   * After another tab signs in as someone else, a log read names the new
+   * viewer before this page's list is read again; the list, and every record
+   * read as anyone else, is then hidden, and the list is read again as them.
+   */
+  const [latest, setLatest] = useState({ loaded: data, fetched: answer, viewer: data.viewer });
+  const answered = latest.loaded !== data || latest.fetched !== answer;
+  const viewer = answered ? (latest.fetched !== answer && answer ? answer.viewer : data.viewer) : latest.viewer;
+  if (answered) setLatest({ loaded: data, fetched: answer, viewer });
+  const stale = data.viewer !== viewer;
+  const revalidator = useRevalidator();
+  // A navigation that reruns no loader (Back to another selection) cancels the read again; it is asked again until it lands.
+  useEffect(() => {
+    if (stale && revalidator.state === 'idle') void revalidator.revalidate();
+  }, [stale, revalidator.state]);
 
   const base = `/t/${encodeURIComponent(data.tenantKey)}`;
   const current = data.state;
@@ -234,7 +256,7 @@ export default function TenantObserve() {
       return rows.rows.map((row) => JSON.stringify(at.map((i) => row[i])));
     },
   });
-  const list = hold.shown;
+  const list = stale ? undefined : hold.shown;
   const brushed = ({ from, to }: { from: string; to: string }) => go(zoomed(current, Date.parse(from), Date.parse(to)));
   const onPage = (page: PageAsk) => go({ ...closed(current), page: 'after' in page ? { after: [...page.after] } : { before: [...page.before] } });
 
@@ -304,16 +326,19 @@ export default function TenantObserve() {
   const queryHref = (sql: string, params: readonly QueryParam[]) => openInQuery(base, { sql, params: [...params] }, here);
 
   // The open log record lives in the URL and is read alone over the list's frozen bounds; the list is not read again.
-  // A deep link's record came with the list; any other selection is read once, keyed by tenant, bounds and log key.
+  // A deep link's record came with the list; any other selection is read once, by viewer, bounds and log key.
+  // Only a record read as the current viewer shows, so Back never redisplays a previous viewer's record.
   const logHref = selectedLog && data.range && `${base}/observe/span?${new URLSearchParams({ log: selectedLog, from: data.range.from, to: data.range.to })}`;
-  const initialLog = selectedLog !== null && selectedLog === data.openLogKey ? data.record : undefined;
-  const [requestedLog, setRequestedLog] = useState<string>();
+  const initialLog = selectedLog !== null && selectedLog === data.openLogKey && data.viewer === viewer ? data.record : undefined;
+  const fetchedLog = answer && answer.viewer === viewer && answer.seq === reads.current?.seq && reads.current.href === logHref ? answer.record : undefined;
+  const logRecord = initialLog ?? fetchedLog;
   useEffect(() => {
-    if (!logHref || initialLog || requestedLog === logHref) return;
-    setRequestedLog(logHref);
-    logFetcher.load(logHref);
-  }, [logHref, initialLog]);
-  const logRecord = initialLog ?? (requestedLog === logHref && logFetcher.state === 'idle' ? logFetcher.data?.record : undefined);
+    if (!logHref || logRecord || (reads.current?.viewer === viewer && reads.current.href === logHref)) return;
+    const seq = ++spanReads.seq;
+    spanReads.active = { seq, trace: data };
+    reads.current = { first: reads.current?.first ?? seq, seq, viewer, href: logHref };
+    logFetcher.load(`${logHref}&seq=${seq}`);
+  }, [viewer, logHref, logRecord]);
 
   const openLog = (key: { time_unix_nano: string; wyrd_row_id: string }) => {
     const next = new URLSearchParams(searchParams);
@@ -412,7 +437,7 @@ export default function TenantObserve() {
       key={data.tenantKey}
       crumbs={[{ label: 'Observe', to: `${base}/observe/overview` }, { label }]}
       status={
-        loaded !== undefined || totals ? (
+        !stale && (loaded !== undefined || totals) ? (
           <>
             {loaded !== undefined && `${fmtCount(loaded)} ${listSignal(current)} loaded`}
             {loaded !== undefined && totals && ' · '}
@@ -517,7 +542,8 @@ export default function TenantObserve() {
           {issue.title}: {issue.detail}
         </p>
       ))}
-      {data.problem ? (
+      {/* A list read as a previous viewer, with its charts, shows nothing until it is read again as the current one. */}
+      {stale ? null : data.problem ? (
         <div className="m-4 font-mono text-[12px] text-[var(--danger-text)]">
           {data.problem.title}: {data.problem.detail}
         </div>
@@ -604,7 +630,8 @@ export default function TenantObserve() {
           <div className={cn('grid items-stretch', filtersOpen ? 'grid-cols-[196px_minmax(0,1fr)]' : 'grid-cols-1')}>
             {filtersOpen && <div className="min-w-0 border-r border-[var(--border-soft)] px-3 py-3">{renderFacetRail()}</div>}
             <div className="min-w-0">
-              <div className="flex h-9 items-center gap-3 border-b border-[var(--border-soft)] px-4 text-[12.5px]">
+              {/* The list's tools wrap onto further lines as the pane narrows, growing the bar rather than overlapping the table below. */}
+              <div data-list-tools className="flex min-h-9 flex-wrap items-center gap-x-3 gap-y-1 border-b border-[var(--border-soft)] px-4 py-1 text-[12.5px]">
                 <span className="inline-flex self-stretch">
                   {(['traces', 'spans'] as const).map((m) => (
                     <button
@@ -628,7 +655,7 @@ export default function TenantObserve() {
                   Filters{current.where.length ? ` · ${current.where.length}` : ''}
                 </button>
                 {/* The list's own Group by, Columns, CSV and Open in Query. */}
-                <span ref={setListTools} className="inline-flex" />
+                <span ref={setListTools} className="flex min-w-0 max-w-full" />
               </div>
               {list && (
                 <LiveRecordTable

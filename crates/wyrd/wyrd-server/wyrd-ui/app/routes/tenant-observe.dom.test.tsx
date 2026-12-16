@@ -5,9 +5,12 @@
  * alone without the list, and trace and Query handoffs keep the exact list.
  * Scoped to one Service, it names a removable scope chip the WHERE toolbar and
  * Clear leave alone, and a status line reports the rows actually loaded, zero
- * included, apart from any range total.
+ * included, apart from any range total. Inside the tenant shell, a log read
+ * that names a new viewer hides the previous viewer's list, record and Recent
+ * until the list is read as them, and Back never redisplays their record. The
+ * Traces list's tools wrap rather than sit in a fixed-height bar.
  */
-import { act } from 'react';
+import { Profiler, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { RouterProvider, createMemoryRouter, useLocation, type LoaderFunctionArgs } from 'react-router';
 import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest';
@@ -19,6 +22,7 @@ vi.mock('wyrd-ai-ui/node', () => ({ nodeExecutor: vi.fn() }));
 vi.mock('~/server/session', () => ({ requireTenantSession: vi.fn() }));
 vi.mock('~/components/CompactChart', () => ({ WyrdChart: () => null }));
 const { default: TenantObserve, shouldRevalidate } = await import('./tenant-observe');
+const { default: TenantLayout, shouldRevalidate: shellRevalidates } = await import('./tenant-layout');
 
 beforeAll(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -31,12 +35,15 @@ let lists: string[] = [];
 let records: string[] = [];
 /** Held page loads by tenant, released by the test. */
 let held: Record<string, Promise<void>> = {};
+/** The principal every read answers as; another tab signing in changes it. */
+let session = { viewer: 'principal-1' };
 
 beforeEach(() => {
   reads = [];
   lists = [];
   records = [];
   held = {};
+  session = { viewer: 'principal-1' };
   vi.stubGlobal(
     'Request',
     class {
@@ -63,6 +70,7 @@ afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount());
   document.body.innerHTML = '';
   vi.unstubAllGlobals();
+  sessionStorage.clear();
 });
 
 const RANGE = { from: '2026-12-16T08:00:00.000Z', to: '2026-12-16T09:01:00.000Z' };
@@ -85,6 +93,7 @@ const LOGS = {
 };
 const SPANS = {
   input: { signal: 'spans', where: [] },
+  executed: { sql: 'SELECT * FROM bifrost.traces.spans WHERE start_time_unix_nano >= $1 AND start_time_unix_nano < $2', params: [RANGE.from, RANGE.to] },
   result: {
     state: 'populated',
     data: {
@@ -95,7 +104,7 @@ const SPANS = {
     },
   },
 };
-const record = (key: string) => ({ input: { log: JSON.parse(key) }, result: { state: 'populated', data: { columns: [{ name: 'body' }], rows: [[`record ${key}`]] } } });
+const record = (key: string, viewer?: string) => ({ input: { log: JSON.parse(key) }, result: { state: 'populated', data: { columns: [{ name: 'body' }], rows: [[`record ${key}${viewer ? ` as ${viewer}` : ''}`]] } } });
 
 /** The page loader's answer: the list for Logs, nothing for Metrics, and a deep-linked log's record. */
 async function pageLoader({ params, request }: LoaderFunctionArgs) {
@@ -104,7 +113,7 @@ async function pageLoader({ params, request }: LoaderFunctionArgs) {
   await held[params.tenantKey!];
   const state = { ...readState(url.searchParams), at: undefined };
   const log = url.searchParams.get('log');
-  return { tenantKey: params.tenantKey!, state, range: RANGE, problem: undefined, list: state.signal === 'logs' ? LOGS : state.signal === 'traces' ? SPANS : undefined, series: undefined, record: log ? record(log) : undefined, openLogKey: log };
+  return { tenantKey: params.tenantKey!, viewer: session.viewer, state, range: RANGE, problem: undefined, list: state.signal === 'logs' ? LOGS : state.signal === 'traces' ? SPANS : undefined, series: undefined, record: log ? record(log) : undefined, openLogKey: log };
 }
 
 function Where() {
@@ -121,7 +130,8 @@ async function render(path: string) {
         loader: ({ request }: LoaderFunctionArgs) => {
           const url = new URL(request.url);
           records.push(`${url.pathname}${url.search}`);
-          return { record: record(url.searchParams.get('log')!) };
+          // As the real loader answers: the viewer it read as and the read's `seq`.
+          return { viewer: session.viewer, traceId: null, spanId: null, seq: Number(url.searchParams.get('seq')), record: record(url.searchParams.get('log')!) };
         },
       },
       { path: '*', Component: Where },
@@ -233,7 +243,7 @@ test('selecting a log record reads only it, and closing reads nothing', async ()
   await settle();
   const key = JSON.stringify({ time_unix_nano: '1765872001000000000', wyrd_row_id: 'r2' });
   expect(lists).toHaveLength(1);
-  expect(records.map((each) => Object.fromEntries(new URL(each, 'http://ui').searchParams))).toEqual([{ log: key, ...RANGE }]);
+  expect(records.map((each) => Object.fromEntries(new URL(each, 'http://ui').searchParams))).toEqual([{ log: key, ...RANGE, seq: expect.any(String) }]);
   expect(container.querySelector('aside[aria-label="Log record"]')?.textContent).toContain(`record ${key}`);
 
   await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Close log record"]')!.click());
@@ -302,4 +312,110 @@ test('observe names its Service scope apart from the filters and reports zero lo
   expect([...document.querySelectorAll('a, button')].some((each) => each.textContent?.includes('support-desk') && !chip.contains(each))).toBe(false);
 
   expect(document.body.textContent).toContain('0 traces loaded');
+});
+
+/** The Observe Logs list inside the tenant shell, as in the app; every read answers as `session.viewer`. */
+async function renderInShell(path: string) {
+  const router = createMemoryRouter(
+    [
+      {
+        path: '/t/:tenantKey',
+        // The shell's own read, which stays settled while another tab signs in as someone else.
+        loader: () => ({ tenant: { key: 'a', name: 'Alpha' }, me: { name: 'Ada Lovelace', detail: null }, principalId: 'principal-1' }),
+        shouldRevalidate: shellRevalidates,
+        Component: TenantLayout,
+        HydrateFallback: () => null,
+        children: [
+          { path: 'observe', Component: TenantObserve, loader: pageLoader, shouldRevalidate },
+          {
+            path: 'observe/span',
+            loader: ({ request }: LoaderFunctionArgs) => {
+              const url = new URL(request.url);
+              records.push(`${url.pathname}${url.search}`);
+              const key = url.searchParams.get('log')!;
+              return { viewer: session.viewer, traceId: null, spanId: null, seq: Number(url.searchParams.get('seq')), record: record(key, session.viewer) };
+            },
+          },
+        ],
+      },
+    ],
+    { initialEntries: [path] },
+  );
+  /** What Recent listed and the open record showed in every committed render. */
+  const renders: { recent: (string | null)[]; record: string }[] = [];
+  const commit = () =>
+    renders.push({
+      recent: [...document.querySelectorAll('nav[aria-label="Recent"] a')].map((link) => link.textContent),
+      record: document.querySelector('aside[aria-label="Log record"]')?.textContent ?? '',
+    });
+  const root = createRoot(document.body.appendChild(document.createElement('div')));
+  mounted.push(root);
+  await act(async () =>
+    root.render(
+      <Profiler id="shell" onRender={commit}>
+        <RouterProvider router={router} />
+      </Profiler>,
+    ),
+  );
+  await settle();
+  return { router, renders };
+}
+
+const recent = () => [...document.querySelectorAll('nav[aria-label="Recent"] a')].map((link) => link.textContent);
+const logRows = () => document.querySelectorAll<HTMLTableRowElement>('tbody tr');
+const shownRecord = () => document.querySelector('aside[aria-label="Log record"]')?.textContent ?? '';
+
+test("a log read as a new viewer hides the previous viewer's list and Recent, and Back never redisplays their record", async () => {
+  sessionStorage.setItem('wyrd-recent:principal-1:a', JSON.stringify([{ key: 'verify/executions/E1', href: '/t/a/verify/executions/E1', label: 'private run' }]));
+  const first = JSON.stringify({ time_unix_nano: '1765872000000000000', wyrd_row_id: 'r1' });
+  const second = JSON.stringify({ time_unix_nano: '1765872001000000000', wyrd_row_id: 'r2' });
+  const page = await renderInShell(`/t/a/observe?signal=logs&log=${encodeURIComponent(first)}`);
+  expect(recent()).toEqual(['private run']);
+  expect(shownRecord()).toContain(`record ${first}`);
+  expect(lists).toHaveLength(1);
+
+  // Another tab signs in as someone else; selecting the second log reads it as them while the list's own read is held.
+  session.viewer = 'principal-2';
+  let release!: () => void;
+  held.a = new Promise((resolve) => (release = resolve));
+  const before = page.renders.length;
+  await act(async () => logRows()[1].click());
+  await settle();
+  expect(shownRecord()).toContain(`record ${second} as principal-2`);
+  // From the render that delivered the answer on, nothing of the first viewer's shows: their Recent and list are hidden and the list is read again.
+  const after = page.renders.slice(before);
+  const answered = after.findIndex((each) => each.record.includes('as principal-2'));
+  expect(answered).toBeGreaterThanOrEqual(0);
+  expect(after.slice(answered).flatMap((each) => each.recent)).not.toContain('private run');
+  expect(recent()).toEqual([]);
+  expect(logRows()).toHaveLength(0);
+  expect(lists).toHaveLength(2);
+
+  // Back to the first log, while the list is still read as the first viewer: their record never returns; it is read again as the new viewer.
+  const back = page.renders.length;
+  await act(async () => void page.router.navigate(-1));
+  await settle();
+  expect(page.renders.slice(back).filter((each) => each.record.includes(`record ${first}`) && !each.record.includes('as principal-2'))).toEqual([]);
+  expect(shownRecord()).toContain(`record ${first} as principal-2`);
+
+  // Once the list is read as the new viewer, it shows again, under their own Recent.
+  await act(async () => release());
+  await settle();
+  expect(logRows()).toHaveLength(2);
+  expect(page.renders.slice(before + answered).flatMap((each) => each.recent)).not.toContain('private run');
+});
+
+test('the Traces list tools wrap onto further lines instead of overflowing a fixed-height bar', async () => {
+  const { container } = await render('/t/a/observe?mode=spans&last=6h');
+  const bar = container.querySelector<HTMLElement>('[data-list-tools]')!;
+  // The bar grows with its wrapped tools: no fixed height, and every tool, Open in Query included, sits inside it.
+  expect(bar.className).not.toMatch(/(^|\s)h-\d/);
+  expect(bar.className).toMatch(/\bflex-wrap\b/);
+  const open = [...bar.querySelectorAll('a')].find((a) => a.textContent?.startsWith('Open in Query'));
+  expect(open).toBeDefined();
+  // The tools' own host can shrink to the bar's width, so its tools wrap within it rather than overflowing sideways.
+  const host = open!.parentElement!.parentElement!;
+  expect(bar.contains(host) && host !== bar).toBe(true);
+  expect(host.className).toMatch(/\bmin-w-0\b/);
+  expect(host.className).toMatch(/\bmax-w-full\b/);
 });

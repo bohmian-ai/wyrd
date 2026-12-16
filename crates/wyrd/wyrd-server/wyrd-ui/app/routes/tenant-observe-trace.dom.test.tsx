@@ -9,7 +9,7 @@
  * a record read as a previous viewer never returns once another viewer's read
  * is refused, a span read as a new viewer hides the previous viewer's trace and
  * Recent until the trace is read as them, and the status line names the
- * keyboard shortcuts.
+ * shown view's keyboard shortcuts.
  */
 import { Profiler, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -583,6 +583,21 @@ test('Thread follows Attributes and links over the fixed window the trace was re
 test('the status line names the trace keyboard shortcuts', async () => {
   await mount('last=15m');
   expect(document.body.textContent).toContain('3 spans · ↑↓ move · ←→ fold · Enter select');
+});
+
+test("the status line names only the shown view's shortcuts", async () => {
+  await mount('last=15m');
+  const view = (name: string) => act(async () => [...document.querySelectorAll<HTMLButtonElement>('[aria-label="View"] button')].find((b) => b.textContent === name)!.click());
+  const status = () => document.body.textContent!;
+  await view('tree');
+  expect(status()).toContain('3 spans · ↑↓ move · ←→ fold · Enter select');
+  // Graph nodes are buttons: no arrow or fold keys are bound there.
+  await view('graph');
+  expect(status()).toContain('3 spans · Tab move · Enter or click select');
+  expect(status()).not.toContain('←→ fold');
+  expect(status()).not.toContain('↑↓ move');
+  await view('waterfall');
+  expect(status()).toContain('3 spans · ↑↓ move · ←→ fold · Enter select');
 });
 
 test("a span read as the previous viewer that settles with the trace's fresh read never lists their Recent", async () => {

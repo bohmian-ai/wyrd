@@ -5,7 +5,8 @@ import { fmtDuration } from 'wyrd-ai-ui/format';
 import { columnIndex, numeric } from 'wyrd-ai-ui/plot';
 import { Copy, Check, Search, ChevronRight, ChevronDown } from 'lucide-react';
 import type { ReactNode } from 'react';
-import { Badge, cn } from './ui/primitives';
+import { cn } from './ui/primitives';
+import { SpanStatus } from './RecordTable';
 
 const MESSAGES_KEYS = ['gen_ai.system_instructions', 'gen_ai.input.messages', 'gen_ai.output.messages'] as const;
 
@@ -16,12 +17,6 @@ const SPAN_KIND_LABELS: Record<number, string> = {
   3: 'CLIENT',
   4: 'PRODUCER',
   5: 'CONSUMER',
-};
-
-const STATUS_CODE_LABELS: Record<number, { label: string; tone: 'neutral' | 'ok' | 'danger' }> = {
-  0: { label: 'UNSET', tone: 'neutral' },
-  1: { label: 'OK', tone: 'ok' },
-  2: { label: 'ERROR', tone: 'danger' },
 };
 
 interface MessagePart {
@@ -486,7 +481,7 @@ export function LiveRecordDetail({ record, ancestors = [], onSelectSpan, onFilte
 
   const erring = present('status_code') && numeric(at('status_code')) === 2;
   const kind = present('kind') ? (SPAN_KIND_LABELS[numeric(at('kind'))] ?? String(at('kind'))) : undefined;
-  const status = present('status_code') ? STATUS_CODE_LABELS[numeric(at('status_code'))] : undefined;
+  const status = present('status_code') ? numeric(at('status_code')) : undefined;
   const model = attributes['gen_ai.response.model'] ?? attributes['gen_ai.request.model'];
   const tiles = (
     [
@@ -540,8 +535,8 @@ export function LiveRecordDetail({ record, ancestors = [], onSelectSpan, onFilte
           <h3 className={cn('m-0 font-mono text-[13px] leading-[1.3] font-semibold [overflow-wrap:anywhere]', erring && 'text-[var(--danger-text)]')}>
             {String(at('name'))}
           </h3>
-          {kind && <Badge tone="neutral">{kind}</Badge>}
-          {status && <Badge tone={status.tone}>{status.label}</Badge>}
+          {kind && <span className="font-mono text-[11px] text-[var(--muted)]">{kind}</span>}
+          {status !== undefined && <span className="text-[12px]"><SpanStatus code={status} /></span>}
         </div>
         {spanId && (
           <p className="m-0 flex items-center gap-1.5 font-mono text-[11px] text-[var(--muted)]">

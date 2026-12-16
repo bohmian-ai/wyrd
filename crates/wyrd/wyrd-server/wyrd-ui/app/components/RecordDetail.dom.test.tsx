@@ -1,5 +1,9 @@
 // @vitest-environment jsdom
-/** A log record reads as its body: a string body is recorded as `body_text`, any other value as `body`. */
+/**
+ * A log record reads as its body: a string body is recorded as `body_text`, any
+ * other value as `body`. A span's header names its kind as plain text and its
+ * status as a glyph and a word, never in a boxed badge.
+ */
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { RouterProvider, createMemoryRouter } from 'react-router';
@@ -38,4 +42,29 @@ test('a log record shows its string body from body_text, any other body from bod
   expect(await shown(logRecord(null, 'checkout failed'))).not.toContain('No body recorded');
   expect(await shown(logRecord('{"code":7}', null))).toContain('code');
   expect(await shown(logRecord(null, null))).toContain('No body recorded');
+});
+
+test("a span's header shows its kind as plain text and its status as a glyph and a word, unboxed", async () => {
+  const span = {
+    input: { traceId: 't1', spanId: 's1' },
+    result: {
+      state: 'populated',
+      data: {
+        columns: ['trace_id', 'span_id', 'name', 'service_name', 'start_time_unix_nano', 'duration_nano', 'status_code', 'kind'].map((name) => ({ name })),
+        rows: [['t1', 's1', 'tool.call', 'api', '1765872000000000000', 5e6, 2, 3]],
+      },
+    },
+  } as unknown as Parameters<typeof LiveRecordDetail>[0]['record'];
+  const router = createMemoryRouter([{ path: '/', Component: () => <LiveRecordDetail record={span} onFilterAction={() => {}} /> }], { initialEntries: ['/'] });
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  await act(async () => root.render(<RouterProvider router={router} />));
+  const heading = container.querySelector('h3')!.parentElement!;
+  const marks = [...heading.children].slice(1);
+  expect(marks.map((each) => each.textContent)).toEqual(['CLIENT', '✕error']);
+  expect(marks[1].querySelector('[aria-hidden="true"]')?.textContent).toBe('✕');
+  // Neither mark, nor anything inside it, draws a border or a filled box.
+  for (const element of marks.flatMap((each) => [each, ...each.querySelectorAll('*')])) expect(element.className).not.toMatch(/\bborder\b|\bbg-|rounded/);
+  act(() => root.unmount());
+  container.remove();
 });

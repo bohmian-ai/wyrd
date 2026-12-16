@@ -525,6 +525,39 @@ checks separately. Review the live combined result and differences with
 the maintainer. Record decisions in design notes. No wider rollout or
 deletion of the preserved spike.
 
+**Evidence · 2026-12-16, base 09d4fb0fb · combined-review F01–F06** ·
+Each new test failed against the HEAD sources and passes with the fix.
+F01: the Observe list reads its log records through the shared
+`SPAN_FETCHER` with `seq`, exactly as the trace page reads spans, and
+reconciles the newest viewer from its loader and log answers; a log
+answer naming a new viewer hides the list, charts, status totals and
+any record read as anyone else, switches the shell's Recent in the
+same render, and re-reads the list. The re-read is asked again while
+still stale once the revalidator is idle, because a loader-free Back
+cancels it (the same one-line fix applied to the trace page). Test:
+`a log read as a new viewer hides the previous viewer's list and
+Recent, and Back never redisplays their record`. The existing log
+selection test now also expects the read's `seq`; its fixtures echo
+`viewer` and `seq` as the real loader does. F02: the Traces list bar
+is `min-h-9 flex-wrap py-1` and its tools host `min-w-0 max-w-full`;
+test `the Traces list tools wrap…` (jsdom asserts classes; no live
+1280 capture was taken). F03: an inward duration sits on an opaque
+`--surface` chip stacked above the bar, `pointer-events-none` so the
+bar keeps its hover; test `waterfall inward duration sits on a surface
+above its bar`. F04: the trace page keeps the view (`view` /
+`onViewChange` on `LiveTraceWaterfall`) and names Graph's own
+shortcuts (`Tab move · Enter or click select`); test `the status line
+names only the shown view's shortcuts`. F05: Errors only keeps the
+selected span and its ancestors; test `Errors only keeps a span
+selected in the graph visible in Waterfall and Tree`. F06: the
+inspector header shows kind as plain muted text and status through
+`SpanStatus`, extracted from `RecordTable`'s status cell and shared by
+both; test `a span's header shows its kind as plain text and its
+status as a glyph and a word, unboxed`. Status words are now the
+table's lowercase `ok`/`error`/`unset`. `NODE_OPTIONS=--max-old-space-size=2048
+CI=true mise run ui:check` passed (typecheck, 47 files, 298 tests);
+`git diff --check` clean. No Rust, SDK, migration or example edits.
+
 ## Planning handoff
 
 Revision 4, steps 1–9. Start with the valid direct Verifier and

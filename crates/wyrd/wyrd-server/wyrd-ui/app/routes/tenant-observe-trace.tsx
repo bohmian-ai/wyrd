@@ -18,7 +18,7 @@ import { appliedRange, closed, moved, readState, spanLogs, stateRange, traceHref
 import { requireTenantSession } from '~/server/session';
 import { boardRevalidation } from '~/lib/revalidate';
 import { writeDetail } from '$lib/cards-host';
-import { LiveTraceWaterfall, type ThreadLinks } from '~/components/TraceWaterfall';
+import { LiveTraceWaterfall, type ThreadLinks, type TraceView } from '~/components/TraceWaterfall';
 import { OWN_FRAME, SPAN_FETCHER, ShellFrame, spanReads } from '~/components/Shell';
 import type { loader as spanLoader } from './tenant-observe-span';
 
@@ -102,9 +102,10 @@ export default function TenantObserveTrace() {
   if (answered) setLatest({ loaded: data, fetched: answer, viewer });
   const stale = data.viewer !== viewer;
   const revalidator = useRevalidator();
+  // A navigation that reruns no loader (Back to another selection) cancels the read again; it is asked again until it lands.
   useEffect(() => {
-    if (stale) void revalidator.revalidate();
-  }, [stale]);
+    if (stale && revalidator.state === 'idle') void revalidator.revalidate();
+  }, [stale, revalidator.state]);
 
   const waterfall = !stale && data.waterfall && !('code' in data.waterfall) ? data.waterfall : undefined;
   const spans = useMemo(() => (waterfall?.result.state === 'populated' ? spanTree(waterfall.result.data) : []), [waterfall]);
@@ -169,6 +170,11 @@ export default function TenantObserveTrace() {
       data.range ? traceHref(base, traceId, data.range, `${base}/observe?${writeState({ ...state, signal: 'traces', where: service ? [{ column: 'service_name', value: service }] : [], where_sql: '' })}`, spanId) : back,
   };
 
+  /** The view the reader chose; the status line names only that view's shortcuts. */
+  const [view, setView] = useState<TraceView>('waterfall');
+  /** Waterfall and Tree rows move and fold by arrow keys; Graph nodes are buttons, reached by Tab and selected by Enter or a click. */
+  const shortcuts = view === 'graph' ? 'Tab move · Enter or click select' : '↑↓ move · ←→ fold · Enter select';
+
   const rootName = summary?.root?.name ?? fmtShortId(data.traceId);
   const selectedName = spans.find((s) => s.spanId === selectedSpanId)?.name;
   const recordProblem = shownRecord && 'code' in shownRecord ? shownRecord : undefined;
@@ -199,7 +205,7 @@ export default function TenantObserveTrace() {
   return (
     <ShellFrame
       crumbs={[{ label: 'Observe', to: back }, { label: 'Traces', to: back }, { label: rootName, title: data.traceId }]}
-      status={spans.length ? `${fmtCount(spans.length)} spans${selectedName ? ` · ${selectedName}` : ''} · ↑↓ move · ←→ fold · Enter select` : undefined}
+      status={spans.length ? `${fmtCount(spans.length)} spans${selectedName ? ` · ${selectedName}` : ''} · ${shortcuts}` : undefined}
       scroll={false}
     >
       <div className="flex flex-none flex-wrap items-baseline gap-x-3.5 gap-y-1 px-4 pt-3.5 pb-3">
@@ -242,6 +248,8 @@ export default function TenantObserveTrace() {
             onClearSpan={clearSpan}
             onFilterAction={onFilterAction}
             links={links}
+            view={view}
+            onViewChange={setView}
             detail={
               !selectedSpanId ? (
                 (facts ?? undefined)

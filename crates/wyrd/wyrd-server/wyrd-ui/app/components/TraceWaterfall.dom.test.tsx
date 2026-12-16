@@ -3,7 +3,8 @@
  * The trace workstation: the inspector follows the host's selection and keeps
  * its dock and fits the live workspace, the waterfall reads one fixed 0–100ms
  * trace, and the graph draws every loaded span with its recorded parent
- * links, a self-parent included.
+ * links, a self-parent included. An inward duration sits on an opaque surface
+ * above its bar, and Errors only keeps the selected span and its path.
  */
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -527,5 +528,50 @@ test('graph preserves every real span and selection', () => {
     click(button(view.container, 'graph'));
     expect(nodes().filter((each) => each.getAttribute('aria-pressed') === 'true').map((each) => each.dataset.span)).toEqual(['9']);
     expect($(view.container, '[aria-label="Inspector"]')!.textContent).toBe('span nine');
+  }
+});
+
+// An inward duration sits on an opaque surface above its bar's end, so the bar never strikes through it, and leaves the bar's hover to the bar.
+test('waterfall inward duration sits on a surface above its bar', () => {
+  const view = mount({ waterfall: WATERFALL, onSelectSpan: vi.fn() });
+  const extent = $(row(view.container, 'root')!, '[data-extent]')!;
+  const label = $(extent, '[data-duration]')!;
+  expect(label.dataset.flip).toBe('inward');
+  expect(label.textContent).toBe('100ms');
+  // Drawn after the bar and stacked over it, on the row's own surface.
+  const [drawnBar] = all(extent, '[data-bar]');
+  expect(drawnBar.compareDocumentPosition(label) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(label.className).toMatch(/\bz-\[1\]/);
+  expect(drawnBar.className).not.toMatch(/\bz-/);
+  expect(label.className).toContain('bg-[var(--surface)]');
+  expect(label.className).toContain('pointer-events-none');
+  // An outward label lies beyond the bar's end and needs no surface.
+  const outward = $(row(view.container, 'load')!, '[data-duration]')!;
+  expect(outward.dataset.flip).toBe('outward');
+  expect(outward.className).not.toContain('bg-[var(--surface)]');
+  // The bar under the label still shows its hover card.
+  pointer(drawnBar, 'pointerover');
+  expect(tooltip(view.container)!.textContent).toContain('desk.request');
+});
+
+// Errors only keeps the span selected in the graph, and the path to it, visible and selected in Waterfall and Tree.
+test('Errors only keeps a span selected in the graph visible in Waterfall and Tree', () => {
+  const failing = trace(GRAPH);
+  // Span 8 failed; 10, under 3, succeeded.
+  (failing.result as unknown as { data: { rows: unknown[][] } }).data.rows.find((each) => each[0] === '8')![6] = 2;
+  const onSelectSpan = vi.fn();
+  const props: Props = { waterfall: failing, onSelectSpan, selectFirst: false };
+  const view = mount(props);
+  click(button(view.container, 'Errors only'));
+  expect(shownSpans(view.container)).toEqual(['1', '2', '8']);
+  click(button(view.container, 'graph'));
+  click(all(view.container, '.react-flow__node button[data-span]').find((each) => each.dataset.span === '10')!);
+  expect(onSelectSpan).toHaveBeenLastCalledWith('10');
+  view.render({ ...props, selectedSpanId: '10' });
+  for (const mode of ['waterfall', 'tree']) {
+    click(button(view.container, mode));
+    expect(button(view.container, 'Errors only')!.getAttribute('aria-pressed')).toBe('true');
+    expect(shownSpans(view.container)).toEqual(['1', '2', '8', '3', '10']);
+    expect(row(view.container, '10')!.getAttribute('aria-selected')).toBe('true');
   }
 });

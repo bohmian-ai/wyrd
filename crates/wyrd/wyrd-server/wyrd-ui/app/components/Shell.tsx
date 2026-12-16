@@ -38,19 +38,19 @@ export type ShellContext = {
 };
 
 /**
- * The fetcher key of a trace page's span record read. The shell reads the
- * same fetcher, so the viewer a span answer names reaches Recent in the
- * render that delivers it.
+ * The fetcher key of a page's record read: a trace page's span, or an Observe
+ * list's log record. The shell reads the same fetcher, so the viewer an
+ * answer names reaches Recent in the render that delivers it.
  */
 export const SPAN_FETCHER = 'observe-span';
 
 /**
  * The span fetcher's reads, numbered by a counter that only grows: each read
  * sends its number as `seq` and its answer echoes it. `active` is the read
- * the trace page asked last, with the trace read it was asked under. The shell
- * takes the viewer only from that read's answer, and only while that trace
+ * a page asked last, with the page read it was asked under. The shell
+ * takes the viewer only from that read's answer, and only while that page
  * read is still a route's data in the same render, so an answer asked before
- * the trace was read again, or after the page closed, never names a viewer.
+ * the page was read again, or after it closed, never names a viewer.
  */
 export const spanReads: { seq: number; active?: { seq: number; trace: unknown } } = { seq: 0 };
 

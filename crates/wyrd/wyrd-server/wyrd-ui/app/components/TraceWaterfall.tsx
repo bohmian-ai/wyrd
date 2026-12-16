@@ -26,7 +26,14 @@ interface LiveTraceWaterfallProps {
   selectFirst?: boolean;
   /** The host's destinations for the record's recorded relationships; without them the record shows no Thread. */
   links?: ThreadLinks;
+  /** The host's view, when it keeps one; without it the component keeps its own, starting at the waterfall. */
+  view?: TraceView;
+  /** Told the view the reader switched to, so the host can keep it and name that view's own shortcuts. */
+  onViewChange?: (view: TraceView) => void;
 }
+
+/** How the spans are drawn; each view has its own keyboard shortcuts. */
+export type TraceView = (typeof VIEWS)[number];
 
 type Span = WaterfallSpan;
 /** One visible row: a span, or a run of repeated sibling calls shown as one. */
@@ -123,6 +130,8 @@ export function LiveTraceWaterfall({
   detail,
   selectFirst = true,
   links,
+  view,
+  onViewChange,
 }: LiveTraceWaterfallProps) {
   const spans = useMemo(
     () => (waterfall.result.state === 'populated' ? spanTree(waterfall.result.data) : []),
@@ -140,7 +149,8 @@ export function LiveTraceWaterfall({
   const [groupsOpen, setGroupsOpen] = useState<ReadonlySet<string>>(new Set());
   const [errorsOnly, setErrorsOnly] = useState(false);
   const [spanQuery, setSpanQuery] = useState('');
-  const [viewMode, setViewMode] = useState<(typeof VIEWS)[number]>('waterfall');
+  const [ownView, setViewMode] = useState<TraceView>('waterfall');
+  const viewMode = view ?? ownView;
   /** The reader's dock; until they choose, the inspector docks below when the two panes cannot sit side by side. */
   const [dockChoice, setDock] = useState<'right' | 'below'>();
   /** The inspector's requested width when docked right and height when docked below, in CSS px; shown clamped to the split's live size. */
@@ -214,6 +224,8 @@ export function LiveTraceWaterfall({
 
   const erring = useMemo(() => ancestorsOf(spans.filter((s) => s.error).map((s) => s.spanId)), [spans, byId]);
   const isErring = (s: Span) => s.error || erring.has(s.spanId);
+  /** Errors only keeps erring spans, and the selected span with its path, so a selection made in any view stays visible. */
+  const keptByErrors = (s: Span) => isErring(s) || s.spanId === activeSpanId || selectedAncestors.has(s.spanId);
 
   /** Open as the reader left it; a search only opens the path to its matches until it is cleared. */
   const manuallyOpen = (s: Span) => (opened ? opened.has(s.spanId) : s.depth === 0 || selectedAncestors.has(s.spanId));
@@ -239,7 +251,7 @@ export function LiveTraceWaterfall({
         // The first member of a run the reader expanded carries the control that folds it again.
         const folds = run.length >= GROUP_MIN && groupsOpen.has(run[0].spanId) ? run.length : undefined;
         for (const span of run) {
-          if (errorsOnly && !isErring(span)) continue;
+          if (errorsOnly && !keptByErrors(span)) continue;
           out.push({ kind: 'span', key: span.spanId, depth, span, run: span === run[0] ? folds : undefined });
           if (errorsOnly || isOpen(span)) walk(span.spanId, depth + 1);
         }
@@ -545,11 +557,16 @@ export function LiveTraceWaterfall({
             style={{ ...style, height: childCount(s) === 0 ? 12 : 9, background: color }}
           />
         )}
+        {/* Near the right edge the label sits inside the bar's end on an opaque surface, above the bar, so the bar never strikes through it; the bar beneath keeps its hover. */}
         <span
           data-duration
           data-flip={inward ? 'inward' : 'outward'}
-          className={cn('absolute top-0 text-[11px] whitespace-nowrap tabular-nums', s.error ? 'text-[var(--danger-text)]' : 'text-[var(--muted)]')}
-          style={{ lineHeight: `${ROW}px`, ...(inward ? { right: `${100 - at.right}%`, marginRight: 6 } : { left: `${at.right}%`, marginLeft: 6 }) }}
+          className={cn(
+            'absolute text-[11px] whitespace-nowrap tabular-nums',
+            inward ? 'pointer-events-none top-1/2 z-[1] -translate-y-1/2 rounded-[2px] bg-[var(--surface)] px-1 leading-[16px]' : 'top-0',
+            s.error ? 'text-[var(--danger-text)]' : 'text-[var(--muted)]'
+          )}
+          style={inward ? { right: `${100 - at.right}%`, marginRight: 4 } : { lineHeight: `${ROW}px`, left: `${at.right}%`, marginLeft: 6 }}
         >
           {fmtDuration(Math.round(s.durationMs))}
         </span>
@@ -743,7 +760,10 @@ export function LiveTraceWaterfall({
               key={mode}
               type="button"
               aria-pressed={viewMode === mode}
-              onClick={() => setViewMode(mode)}
+              onClick={() => {
+                setViewMode(mode);
+                onViewChange?.(mode);
+              }}
               className={cn(
                 'h-[26px] cursor-pointer border-0 bg-transparent px-2 text-[12.5px]',
                 viewMode === mode ? 'font-medium text-[var(--text)] shadow-[inset_0_-1.5px_0_var(--text)]' : 'text-[var(--muted)] hover:text-[var(--text)]'

@@ -24,6 +24,31 @@ import { columnIndex, numeric } from 'wyrd-ai-ui/plot';
 import { cn } from './ui/primitives';
 import type { useLiveHold } from '~/lib/board';
 
+/** A span's recorded status as a glyph and its word, never a boxed badge or colour alone. */
+export function SpanStatus({ code }: { code: number }) {
+  const name = STATUS_NAMES[code] ?? String(code);
+  if (code === 1)
+    return (
+      <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[var(--text)]">
+        <span aria-hidden="true" className="text-[var(--ok-text)]">✓</span>
+        {name}
+      </span>
+    );
+  if (code === 2)
+    return (
+      <span className="inline-flex items-center gap-1.5 whitespace-nowrap font-medium text-[var(--danger-text)]">
+        <span aria-hidden="true">✕</span>
+        {name}
+      </span>
+    );
+  return (
+    <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[var(--muted)]">
+      <span aria-hidden="true">○</span>
+      {name}
+    </span>
+  );
+}
+
 /** The rows a list read actually returned, zero for an empty read; undefined while it loads or when it was refused. Never a total or an estimate. */
 export function loadedRows(list: RecordTableProps | undefined): number | undefined {
   if (list?.result.state === 'populated') return list.result.data.rows.rows.length;
@@ -408,31 +433,7 @@ export function LiveRecordTable({
       );
     }
 
-    if (col === 'status_code') {
-      const code = Number(val ?? 0);
-      const name = STATUS_NAMES[code] ?? String(code);
-      // Glyph and word, never a boxed badge or colour alone.
-      if (code === 1)
-        return (
-          <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[var(--text)]">
-            <span aria-hidden="true" className="text-[var(--ok-text)]">✓</span>
-            {name}
-          </span>
-        );
-      if (code === 2)
-        return (
-          <span className="inline-flex items-center gap-1.5 whitespace-nowrap font-medium text-[var(--danger-text)]">
-            <span aria-hidden="true">✕</span>
-            {name}
-          </span>
-        );
-      return (
-        <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[var(--muted)]">
-          <span aria-hidden="true">○</span>
-          {name}
-        </span>
-      );
-    }
+    if (col === 'status_code') return <SpanStatus code={Number(val ?? 0)} />;
 
     if (signal === 'executions' && col === 'status') {
       const mark = EXECUTION_MARKS[str];

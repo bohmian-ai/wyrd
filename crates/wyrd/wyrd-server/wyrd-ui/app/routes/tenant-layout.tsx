@@ -284,15 +284,16 @@ export default function TenantLayout() {
    * tenant, so after another tab signs in as someone else, the pages' own
    * authenticated reads name the new viewer first: every page loader under
    * the tenant reports its session's principal as `viewer`, a trace page's
-   * span read reports it through the shared span fetcher, and any other read
-   * a page makes in the browser reports its answer's through `viewerSeen`.
+   * span read and an Observe list's log read report it through the shared
+   * span fetcher, and any other read a page makes in the browser reports its
+   * answer's through `viewerSeen`.
    * The newest report wins: a read counts in the render that first delivers
    * it (a held loader's data is the same object), so a held route, parent or
    * child, never takes back a viewer a newer read named, and no render shows
    * the previous viewer's Recent once a newer read named another. This shell
-   * keeps that viewer until its own read runs again. A span answer counts
-   * only when it answers the trace page's active read, so one asked before
-   * the trace was read again never names a viewer.
+   * keeps that viewer until its own read runs again. A record answer counts
+   * only when it answers the page's active read, so one asked before the
+   * page was read again never names a viewer.
    */
   const spanRead = useFetcher<typeof spanLoader>({ key: SPAN_FETCHER }).data;
   const active = spanReads.active;

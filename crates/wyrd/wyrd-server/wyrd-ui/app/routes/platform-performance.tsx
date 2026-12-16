@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useMemo, type ReactNode } from 'react';
+import { Suspense, useEffect, useMemo, useRef, type ReactNode } from 'react';
 import { Await, Link, useFetcher, useLoaderData, useLocation, useNavigate, type LoaderFunctionArgs } from 'react-router';
 import {
   DEFAULT_RANGE,
@@ -30,6 +30,7 @@ import { BODY, DataTable, LINK, MONO, NUM, TD } from '~/components/repositories/
 import { FOOT, Pill, SELECTED } from '~/components/settings/parts';
 import { SeriesChart, type Series } from '~/components/settings/SeriesChart';
 import { EmptyState, Notice, PageHeader, Section, Select, Tabs, cn } from '~/components/ui/primitives';
+import { exceptParams } from '~/lib/revalidate';
 import { consoleRead } from '~/server/platform';
 
 /** Slowest traces per section. */
@@ -68,10 +69,10 @@ async function readMetrics(session: PlatformSession, section: PerfSection, range
 
 /**
  * One section of Performance at one range and replica. Opening it, or
- * changing the section, range or replica, reads the telemetry status, the
- * section's metrics and its slowest recent traces, which stream so the page
- * never waits on the search. The page's 15-second refresh asks with
- * `only=metrics` and costs the one metrics read: it repeats neither the
+ * changing the section or range, reads the telemetry status, the section's
+ * metrics and its slowest recent traces, which stream so the page never
+ * waits on the search. A replica change and the page's 15-second refresh ask
+ * with `only=metrics` and cost the one metrics read: they repeat neither the
  * status read nor the trace search.
  */
 export function loader(args: LoaderFunctionArgs) {
@@ -106,6 +107,13 @@ export function loader(args: LoaderFunctionArgs) {
     return { ...page, status, traces, metrics: status.metrics === 'unconfigured' ? none : await metrics() };
   });
 }
+
+/**
+ * A navigation that changes only the replica reruns no loader: the status and
+ * slowest traces stay, and the page reads that replica's metrics alone through
+ * its metrics-only read. Section, range, identity and form changes read again.
+ */
+export const shouldRevalidate = exceptParams('replica');
 
 /** A served series' label, by the panel's closed dimension. */
 const OPERATIONS: Record<string, string> = { write: 'Writes', query: 'Queries' };
@@ -279,28 +287,41 @@ export default function PlatformPerformance() {
   const { pathname, search } = useLocation();
   const navigate = useNavigate();
   const refresh = useFetcher<typeof loader>();
-  const { section, range, replica, status } = data;
+  const { section, range, status } = data;
+  // The replica is the URL's: changing it reruns no loader, so the page data still names the one it first read.
+  const replica = new URLSearchParams(search).get('replica') || null;
+  const view = `${section}|${range}|${replica ?? ''}`;
   const charted = status !== null && status.metrics !== 'unconfigured';
+  /** Whether the page's own read is of the shown view; otherwise the metrics-only read supplies it. */
+  const loaded = data.metrics.view === view;
+  /** Whether a metrics-only read is running, read by the tick, which outlives renders. */
+  const reading = useRef(false);
+  reading.current = refresh.state !== 'idle';
 
   useEffect(() => {
     if (!charted) return;
     const params = new URLSearchParams(search);
     params.set('only', 'metrics');
-    const reread = () => {
-      if (document.visibilityState === 'visible') void refresh.load(`${pathname}?${params}`);
+    const reread = () => void refresh.load(`${pathname}?${params}`);
+    // A replica the page did not read is read at once; a newer load replaces any still running for an older view.
+    if (!loaded) reread();
+    const tick = () => {
+      if (document.visibilityState === 'visible' && !reading.current) reread();
     };
-    const timer = setInterval(reread, REFRESH_MS);
-    document.addEventListener('visibilitychange', reread);
+    const timer = setInterval(tick, REFRESH_MS);
+    document.addEventListener('visibilitychange', tick);
     return () => {
       clearInterval(timer);
-      document.removeEventListener('visibilitychange', reread);
+      document.removeEventListener('visibilitychange', tick);
     };
     // The fetcher is the same reader across renders; only the view it rereads changes.
   }, [charted, pathname, search]);
 
-  // A refresh counts only for the view it read, and only when newer than the page's own read.
+  // A metrics-only read counts only for the view it read, and, over the page's own read of that view, only when newer.
+  // A view neither has read yet shows every panel loading rather than another replica's lines.
   const fresh = refresh.data?.metrics;
-  const metrics = fresh && fresh.view === data.metrics.view && fresh.now > data.metrics.now ? fresh : data.metrics;
+  const metrics: Metrics =
+    fresh && fresh.view === view && (!loaded || fresh.now > data.metrics.now) ? fresh : loaded ? data.metrics : { view, panels: {}, now: data.metrics.now };
 
   /** A link to this page with `changes` applied; `null` removes a parameter. */
   const here = (changes: Record<string, string | null>) => {
